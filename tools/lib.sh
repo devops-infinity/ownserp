@@ -7,6 +7,14 @@ die() {
 	exit 1
 }
 
+usage_error() {
+	[[ $# -eq 0 ]] || log_line FAILED "$*"
+	if declare -F usage >/dev/null; then
+		usage >&2
+	fi
+	exit 2
+}
+
 version_at_least() {
 	local have="$1" want="$2" index left right
 	local -a have_parts=() want_parts=()
@@ -43,9 +51,26 @@ workspace_root() {
 	cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd
 }
 
+workspace_field() {
+	local key="$1" manifest="$2/Cargo.toml" field_value
+	field_value="$(awk -v key="$key" '
+		/^\[/ { is_in_package = ($0 == "[workspace.package]") }
+		is_in_package && $1 == key && $2 == "=" {
+			gsub(/[",]/, "", $3)
+			print $3
+			exit
+		}
+	' "$manifest")"
+	[[ -n "$field_value" ]] || die "could not read $key from [workspace.package] in $manifest"
+	printf '%s\n' "$field_value"
+}
+
 workspace_version() {
-	local manifest="$1/Cargo.toml"
-	awk '/^\[workspace\.package\]/{found=1; next} found && /^version = /{gsub(/[",]/, "", $3); print $3; exit}' "$manifest"
+	workspace_field version "$1"
+}
+
+workspace_rust_version() {
+	workspace_field rust-version "$1"
 }
 
 sha256_of() {
@@ -141,18 +166,46 @@ insert_changelog_heading() {
 }
 
 add_changelog_link() {
-	local new="$1" previous="$2" url
-	url="https://github.com/devops-infinity/ownserp/compare/v$previous...v$new"
-	if grep -qF "[$new]: $url" CHANGELOG.md; then
+	local new="$1" previous="$2" base tmp
+	base="https://github.com/devops-infinity/ownserp/compare"
+	if grep -qF "[$new]: $base/v$previous...v$new" CHANGELOG.md; then
 		return 0
 	fi
-	printf '\n[%s]: %s\n' "$new" "$url" >>CHANGELOG.md
+	if ! grep -q '^\[Unreleased\]: ' CHANGELOG.md; then
+		printf '\n[%s]: %s/v%s...v%s\n' "$new" "$base" "$previous" "$new" >>CHANGELOG.md
+		return 0
+	fi
+	tmp="$(mktemp "$(dirname -- CHANGELOG.md)/.stamp.XXXXXX")"
+	awk -v new="$new" -v previous="$previous" -v base="$base" '
+		!done && /^\[Unreleased\]: / {
+			print "[Unreleased]: " base "/v" new "...HEAD"
+			print "[" new "]: " base "/v" previous "...v" new
+			done=1
+			next
+		}
+		{ print }
+	' CHANGELOG.md >"$tmp" || {
+		rm -f "$tmp"
+		die "could not rewrite the CHANGELOG.md links"
+	}
+	mv "$tmp" CHANGELOG.md
+}
+
+keep_log() {
+	local source_log="$1" kept_log="$2"
+	if mkdir -p "${kept_log%/*}" && cp -f "$source_log" "$kept_log"; then
+		log_line INFO "full output: $kept_log"
+	fi
+}
+
+gitleaks_has_dir_command() {
+	grep -Eq '^[[:space:]]+dir[[:space:]]' <<<"$(gitleaks --help 2>&1 || true)"
 }
 
 check_shell_syntax() {
 	local file
 	for file in "$@"; do
-		bash -n "$file" || die "syntax error in $file"
+		"$BASH" -n "$file" || die "syntax error in $file"
 	done
 }
 
@@ -164,4 +217,8 @@ require_packaged_dist() {
 
 host_target() {
 	rustc -vV | awk '/^host:/{print $2}'
+}
+
+sbom_file_name() {
+	printf 'ownserp-%s.cdx.json\n' "$1"
 }

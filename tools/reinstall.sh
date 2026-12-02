@@ -8,13 +8,13 @@ require_bash 4.4
 shopt -s inherit_errexit
 
 PROFILE="release"
-INSTALL_DIR="${OWN_SERPER_INSTALL_DIR:-$HOME/.local/bin}"
+INSTALL_DIR="${OWNSERP_INSTALL_DIR:-$HOME/.local/bin}"
 SKIP_GATE=0
 RUN_DOCTOR=0
 FULL_CLEAN=0
 KEEP_BUILD=0
 PRUNE_ONLY=0
-STALE_DAYS="${OWN_SERPER_STALE_DAYS:-7}"
+STALE_DAYS="${OWNSERP_STALE_DAYS:-7}"
 KEEP_INCREMENTAL=8
 BUILD_DIR=""
 STALE_HASHES=""
@@ -40,8 +40,8 @@ it reclaimed. The caches the next build reuses are kept, so a rebuild stays
 fast. Use --full-clean to reclaim all of it and pay for one cold build.
 
 Environment:
-  OWN_SERPER_INSTALL_DIR   same as --dir
-  OWN_SERPER_STALE_DAYS    same as --stale-days
+  OWNSERP_INSTALL_DIR   same as --dir
+  OWNSERP_STALE_DAYS    same as --stale-days
 USAGE
 }
 

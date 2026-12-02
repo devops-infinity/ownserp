@@ -4,7 +4,7 @@ set -Eeuo pipefail
 REPO="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
 source "$REPO/tools/lib.sh"
 require_bash 4.4
-require_tool npm "install Node.js 18 or newer"
+require_tool npm "install Node.js 22 or newer"
 
 NPMRC="${NPM_CONFIG_USERCONFIG:-$HOME/.npmrc}"
 KEY="//registry.npmjs.org/:_authToken="

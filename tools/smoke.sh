@@ -2,62 +2,183 @@
 set -Eeuo pipefail
 
 REPO="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
-BASE="${1:-http://127.0.0.1:8777}"
 source "$REPO/tools/lib.sh"
 require_bash 4.4
+shopt -s inherit_errexit
+
+usage() {
+	cat <<'USAGE'
+Usage: tools/smoke.sh [BASE_URL]
+
+Call a running OwnSERP server (default http://127.0.0.1:8777) and check its
+health routes, its metrics route, the REST tool list, usage report, and OpenAPI
+document, the MCP handshake, and tools/list. It starts no server. When a probe
+fails, the first 400 bytes of the answer are printed, because the server puts
+its remedy there.
+
+Plain http is allowed for a loopback host only, so a bearer token never crosses
+a network in clear text. Proxy settings and ~/.curlrc are ignored, and the
+token is handed to curl through a file descriptor, never on its command line.
+
+Environment:
+  OWNSERP_BEARER_TOKEN_FILE a file of name:token lines, blank lines and # lines
+                            skipped; the token of the first entry is sent to
+                            every probe, and the file wins over the variable
+                            below, as it does in the server
+  OWNSERP_BEARER_TOKENS     comma-separated name:token entries; the token of
+                            the first entry is sent to every probe
+  OWNSERP_PROTOCOL_VERSION  MCP protocol version to announce, default 2025-11-25
+
+Example:
+  OWNSERP_BEARER_TOKENS=... tools/smoke.sh http://127.0.0.1:8777
+
+Exit codes:
+  0  every check passed
+  1  a check failed
+  2  the command line was wrong
+USAGE
+}
+
+BASE=""
+while [[ $# -gt 0 ]]; do
+	case "$1" in
+	-h | --help)
+		usage
+		exit 0
+		;;
+	-*)
+		usage_error "unknown option: $1"
+		;;
+	*)
+		[[ -z "$BASE" ]] || usage_error "only one base URL is accepted"
+		BASE="$1"
+		shift
+		;;
+	esac
+done
+BASE="${BASE:-http://127.0.0.1:8777}"
+BASE="${BASE%/}"
+[[ "$BASE" =~ ^https?://[^[:space:]/@]+$ ]] || usage_error "the base URL must look like http://host:port, with no path and no credentials, got: $BASE"
+
+PROTOCOL_VERSION="${OWNSERP_PROTOCOL_VERSION:-2025-11-25}"
+[[ "$PROTOCOL_VERSION" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}$ ]] || usage_error "OWNSERP_PROTOCOL_VERSION must look like 2025-11-25, got: $PROTOCOL_VERSION"
+
 require_tool curl "install curl to run the smoke test"
 require_tool python3 "install python3 to run the smoke test"
 
-TOKEN_HEADER=()
-if [[ -n "${OWN_SERPER_BEARER_TOKENS:-}" ]]; then
-	TOKEN_HEADER=(-H "Authorization: Bearer ${OWN_SERPER_BEARER_TOKENS%%,*}")
+IS_LOOPBACK=0
+if [[ "$BASE" =~ ^https?://(127\.0\.0\.1|localhost|\[::1\])(:[0-9]+)?$ ]]; then
+	IS_LOOPBACK=1
 fi
-PROTOCOL_VERSION="${OWN_SERPER_PROTOCOL_VERSION:-2025-11-25}"
+
+BEARER=""
+TOKEN_ENTRY=""
+TOKEN_SOURCE=""
+if [[ -n "${OWNSERP_BEARER_TOKEN_FILE:-}" ]]; then
+	TOKEN_SOURCE="OWNSERP_BEARER_TOKEN_FILE"
+	[[ -f "$OWNSERP_BEARER_TOKEN_FILE" && -r "$OWNSERP_BEARER_TOKEN_FILE" ]] || die "$TOKEN_SOURCE is not a readable file: $OWNSERP_BEARER_TOKEN_FILE"
+	while IFS= read -r line || [[ -n "$line" ]]; do
+		line="${line#"${line%%[![:space:]]*}"}"
+		line="${line%"${line##*[![:space:]]}"}"
+		if [[ -n "$line" && "$line" != \#* ]]; then
+			TOKEN_ENTRY="$line"
+			break
+		fi
+	done <"$OWNSERP_BEARER_TOKEN_FILE"
+	[[ -n "$TOKEN_ENTRY" ]] || die "$TOKEN_SOURCE holds no name:token line"
+elif [[ -n "${OWNSERP_BEARER_TOKENS:-}" ]]; then
+	TOKEN_SOURCE="OWNSERP_BEARER_TOKENS"
+	TOKEN_ENTRY="$OWNSERP_BEARER_TOKENS"
+fi
+if [[ -n "$TOKEN_ENTRY" ]]; then
+	BEARER="${TOKEN_ENTRY%%,*}"
+	BEARER="${BEARER#"${BEARER%%[![:space:]]*}"}"
+	BEARER="${BEARER%"${BEARER##*[![:space:]]}"}"
+	[[ "$BEARER" == *:* ]] || die "$TOKEN_SOURCE must hold name:token entries"
+	BEARER="${BEARER#*:}"
+	[[ "$BEARER" != *[[:cntrl:]]* ]] || die "$TOKEN_SOURCE holds a control character"
+	if [[ "$BASE" == http://* && $IS_LOOPBACK -eq 0 ]]; then
+		die "refusing to send a bearer token over plain http to $BASE; use https or a loopback address"
+	fi
+	BEARER="${BEARER//\\/\\\\}"
+	BEARER="${BEARER//\"/\\\"}"
+fi
+
+CURL_COMMAND=(curl -q --fail-with-body -sS --connect-timeout 3 --max-time 30 --proto '=http,https')
+if [[ $IS_LOOPBACK -eq 1 ]]; then
+	CURL_COMMAND+=(--noproxy '*')
+fi
+
+curl_public() {
+	"${CURL_COMMAND[@]}" "$@"
+}
+
+curl_authorized() {
+	if [[ -n "$BEARER" ]]; then
+		"${CURL_COMMAND[@]}" --config <(printf 'header = "Authorization: Bearer %s"\n' "$BEARER") "$@"
+	else
+		"${CURL_COMMAND[@]}" "$@"
+	fi
+}
+
+body_excerpt() {
+	head -c 400 | tr -c '[:print:]\n' '?'
+}
 
 check() {
-	local name="$1"
+	local name="$1" body
 	shift
-	if "$@" >/dev/null 2>&1; then
+	if body="$("$@" 2>/dev/null)"; then
 		log_line SUCCESS "$name"
 	else
+		if [[ -n "$body" ]]; then
+			log_line INFO "the server answered: $(body_excerpt <<<"$body")"
+		fi
 		die "$name failed against $BASE"
 	fi
 }
 
-check "healthz" curl -fsS "$BASE/healthz"
-check "readyz" curl -fsS "${TOKEN_HEADER[@]}" "$BASE/readyz"
-check "metrics" curl -fsS "${TOKEN_HEADER[@]}" "$BASE/metrics"
+fail_with_body() {
+	local file="$1" message="$2"
+	if [[ -s "$file" ]]; then
+		log_line INFO "the server answered: $(body_excerpt <"$file")"
+	fi
+	die "$message"
+}
 
-initialize_body="$(mktemp)"
-tools_body="$(mktemp)"
-trap 'rm -f "$initialize_body" "$tools_body"' EXIT
+INITIALIZE_BODY="$(mktemp)"
+TOOLS_BODY="$(mktemp)"
+trap 'rm -f -- "$INITIALIZE_BODY" "$TOOLS_BODY"' EXIT
 
-curl -fsS -X POST "$BASE/" \
-	"${TOKEN_HEADER[@]}" \
+check "healthz" curl_public "$BASE/healthz"
+check "startupz" curl_public "$BASE/startupz"
+check "readyz" curl_public "$BASE/readyz"
+check "metrics" curl_authorized "$BASE/metrics"
+
+curl_authorized -X POST "$BASE/" \
 	-H 'content-type: application/json' \
 	-H 'accept: application/json, text/event-stream' \
 	-d "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"$PROTOCOL_VERSION\",\"capabilities\":{},\"clientInfo\":{\"name\":\"ownserp-smoke\",\"version\":\"0\"}}}" \
-	>"$initialize_body"
+	>"$INITIALIZE_BODY" || fail_with_body "$INITIALIZE_BODY" "the MCP initialize call failed against $BASE"
 
-curl -fsS -X POST "$BASE/" \
-	"${TOKEN_HEADER[@]}" \
+curl_authorized -X POST "$BASE/" \
 	-H 'content-type: application/json' \
 	-H 'accept: application/json, text/event-stream' \
 	-H "MCP-Protocol-Version: $PROTOCOL_VERSION" \
 	-d '{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}' \
-	>"$tools_body"
+	>"$TOOLS_BODY" || fail_with_body "$TOOLS_BODY" "the MCP tools/list call failed against $BASE"
 
-python3 - "$initialize_body" "$tools_body" <<'PYJSON'
+env -u OWNSERP_BEARER_TOKENS -u OWNSERP_BEARER_TOKEN_FILE python3 -I - "$INITIALIZE_BODY" "$TOOLS_BODY" <<'PYJSON' || die "the MCP answers are not a handshake and a tool list"
 import json
 import sys
 
-with open(sys.argv[1]) as handle:
+with open(sys.argv[1], encoding="utf-8") as handle:
     handshake = json.load(handle)
 server = handshake.get("result", {}).get("serverInfo", {})
 if not server.get("version"):
     raise SystemExit("initialize answered without a server version")
 
-with open(sys.argv[2]) as handle:
+with open(sys.argv[2], encoding="utf-8") as handle:
     listing = json.load(handle)
 tools = listing.get("result", {}).get("tools", [])
 if not tools:
@@ -65,4 +186,10 @@ if not tools:
 print(f"server {server['version']}, {len(tools)} tools")
 PYJSON
 log_line SUCCESS "mcp handshake and tools/list"
+
+check "rest tool list" curl_authorized "$BASE/v1/tools"
+check "rest usage" curl_authorized "$BASE/v1/usage"
+check "openapi document" curl_authorized "$BASE/v1/openapi.json"
+log_line SUCCESS "rest tool list, usage report, and openapi document"
+
 log_line SUCCESS "smoke test passed against $BASE"

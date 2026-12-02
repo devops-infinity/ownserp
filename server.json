@@ -14,6 +14,20 @@
       "registryType": "npm",
       "identifier": "@devops-infinity/ownserp",
       "version": "2.4.0",
+      "packageArguments": [
+        {
+          "type": "positional",
+          "value": "serve"
+        }
+      ],
+      "environmentVariables": [
+        {
+          "name": "SERPER_API_KEY",
+          "description": "Serper.dev API key, issued at https://serper.dev/api-keys",
+          "isRequired": true,
+          "isSecret": true
+        }
+      ],
       "transport": {
         "type": "stdio"
       }

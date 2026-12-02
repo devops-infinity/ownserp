@@ -1,0 +1,272 @@
+#!/usr/bin/env bats
+
+setup() {
+	REPO="$(cd "$BATS_TEST_DIRNAME/../.." && pwd)"
+	export HOME="$BATS_TEST_TMPDIR/home"
+	mkdir -p "$HOME" "$BATS_TEST_TMPDIR/tmp" "$BATS_TEST_TMPDIR/fake"
+	local variable_name
+	while IFS= read -r variable_name; do
+		unset "$variable_name"
+	done < <(compgen -e | grep '^OWNSERP_' || true)
+	command -v python3 >/dev/null || skip "python3 is not installed"
+	command -v curl >/dev/null || skip "curl is not installed"
+	SERVER_PID=""
+}
+
+teardown() {
+	if [[ -n "$SERVER_PID" ]]; then
+		kill "$SERVER_PID" 2>/dev/null || true
+	fi
+}
+
+start_server() {
+	local mode="$1"
+	cat >"$BATS_TEST_TMPDIR/server.py" <<'PYSERVER'
+import http.server
+import json
+import sys
+
+MODE = sys.argv[2]
+
+
+class StubRequestHandler(http.server.BaseHTTPRequestHandler):
+    def log_message(self, *_):
+        pass
+
+    def send_body(self, status, body, content_type="application/json"):
+        encoded_body = body.encode()
+        self.send_response(status)
+        self.send_header("content-type", content_type)
+        self.send_header("content-length", str(len(encoded_body)))
+        self.end_headers()
+        self.wfile.write(encoded_body)
+
+    def authorized(self):
+        return self.headers.get("authorization") == "Bearer secret"
+
+    def do_GET(self):
+        if self.path in ("/healthz", "/startupz", "/readyz"):
+            self.send_body(200, "ok", "text/plain")
+        elif self.path == "/v1/usage" and MODE == "nousage":
+            self.send_body(404, "{}")
+        elif self.path in ("/metrics", "/v1/tools", "/v1/usage", "/v1/openapi.json"):
+            if self.authorized():
+                self.send_body(200, "ok", "text/plain")
+            else:
+                self.send_body(401, json.dumps({"remedy": "send the bearer token from your token file" + "Q" * 600}))
+        else:
+            self.send_body(404, "{}")
+
+    def do_POST(self):
+        request = json.loads(self.rfile.read(int(self.headers.get("content-length", 0))))
+        if not self.authorized():
+            self.send_body(401, "{}")
+        elif request.get("method") == "initialize":
+            self.send_body(
+                200,
+                json.dumps({"jsonrpc": "2.0", "id": 1, "result": {"serverInfo": {"name": "stub", "version": "9.9.9"}}}),
+            )
+        elif MODE == "empty":
+            self.send_body(200, json.dumps({"jsonrpc": "2.0", "id": 2, "result": {"tools": []}}))
+        else:
+            self.send_body(200, json.dumps({"jsonrpc": "2.0", "id": 2, "result": {"tools": [{"name": "search"}]}}))
+
+
+server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), StubRequestHandler)
+with open(sys.argv[1], "w") as handle:
+    handle.write(str(server.server_address[1]))
+server.serve_forever()
+PYSERVER
+	python3 "$BATS_TEST_TMPDIR/server.py" "$BATS_TEST_TMPDIR/port" "$mode" >/dev/null 2>&1 3>&- &
+	SERVER_PID=$!
+	local _
+	for _ in {1..50}; do
+		[[ -s "$BATS_TEST_TMPDIR/port" ]] && break
+		sleep 0.1
+	done
+	BASE_URL="http://127.0.0.1:$(cat "$BATS_TEST_TMPDIR/port")"
+}
+
+@test "smoke help exits zero and documents the token handling and the exit codes" {
+	run "$REPO/tools/smoke.sh" --help
+	[ "$status" -eq 0 ]
+	[[ "$output" == *"Usage: tools/smoke.sh [BASE_URL]"* ]]
+	[[ "$output" == *"OWNSERP_BEARER_TOKENS"* ]]
+	[[ "$output" == *"OWNSERP_BEARER_TOKEN_FILE"* ]]
+	[[ "$output" == *"first 400 bytes"* ]]
+	[[ "$output" == *"loopback host only"* ]]
+	[[ "$output" == *"Exit codes:"* ]]
+}
+
+@test "smoke usage errors exit 2" {
+	run "$REPO/tools/smoke.sh" --nonsense
+	[ "$status" -eq 2 ]
+	[[ "$output" == *"unknown option: --nonsense"* ]]
+	run "$REPO/tools/smoke.sh" http://127.0.0.1:1 http://127.0.0.1:2
+	[ "$status" -eq 2 ]
+	[[ "$output" == *"only one base URL"* ]]
+	OWNSERP_PROTOCOL_VERSION=latest run "$REPO/tools/smoke.sh" http://127.0.0.1:1
+	[ "$status" -eq 2 ]
+	[[ "$output" == *"OWNSERP_PROTOCOL_VERSION must look like"* ]]
+}
+
+@test "smoke refuses a base URL that is not a bare http or https origin" {
+	local url
+	for url in ftp://example.test http://127.0.0.1:8777/mcp "http://user:pass@127.0.0.1:8777" "http://" "127.0.0.1:8777"; do
+		run "$REPO/tools/smoke.sh" "$url"
+		[ "$status" -eq 2 ]
+		[[ "$output" == *"the base URL must look like http://host:port"* ]]
+	done
+}
+
+@test "smoke refuses to send a token over plain http to another host" {
+	OWNSERP_BEARER_TOKENS=smoke:secret run "$REPO/tools/smoke.sh" http://example.test:8777
+	[ "$status" -eq 1 ]
+	[[ "$output" == *"refusing to send a bearer token over plain http"* ]]
+}
+
+@test "smoke refuses a lookalike of a loopback host for a token over http" {
+	OWNSERP_BEARER_TOKENS=smoke:secret run "$REPO/tools/smoke.sh" http://localhost.example.test:8777
+	[ "$status" -eq 1 ]
+	[[ "$output" == *"refusing to send a bearer token over plain http"* ]]
+}
+
+@test "smoke refuses a token that holds a control character" {
+	OWNSERP_BEARER_TOKENS=$'smoke:a\nb' run "$REPO/tools/smoke.sh" http://127.0.0.1:1
+	[ "$status" -eq 1 ]
+	[[ "$output" == *"control character"* ]]
+}
+
+@test "smoke says which probe failed when nothing listens" {
+	run "$REPO/tools/smoke.sh" http://127.0.0.1:1
+	[ "$status" -eq 1 ]
+	[[ "$output" == *"healthz failed against http://127.0.0.1:1"* ]]
+}
+
+@test "smoke passes against a server that accepts the token" {
+	start_server ok
+	OWNSERP_BEARER_TOKENS=smoke:secret run "$REPO/tools/smoke.sh" "$BASE_URL"
+	[ "$status" -eq 0 ]
+	[[ "$output" == *"mcp handshake and tools/list"* ]]
+	[[ "$output" == *"readyz"* ]]
+	[[ "$output" == *"rest usage"* ]]
+	[[ "$output" == *"rest tool list, usage report, and openapi document"* ]]
+	[[ "$output" == *"smoke test passed against $BASE_URL"* ]]
+}
+
+@test "smoke sends only the first token of a list and trims it" {
+	start_server ok
+	OWNSERP_BEARER_TOKENS=" smoke:secret ,other:other-token" run "$REPO/tools/smoke.sh" "$BASE_URL"
+	[ "$status" -eq 0 ]
+}
+
+@test "smoke fails when the server wants a token and none is set" {
+	start_server ok
+	run "$REPO/tools/smoke.sh" "$BASE_URL"
+	[ "$status" -eq 1 ]
+	[[ "$output" == *"[SUCCESS] readyz"* ]]
+	[[ "$output" == *"metrics failed against $BASE_URL"* ]]
+	[[ "$output" != *"readyz failed"* ]]
+}
+
+@test "smoke prints the first 400 bytes of the body of a failed probe" {
+	start_server ok
+	run "$REPO/tools/smoke.sh" "$BASE_URL"
+	[ "$status" -eq 1 ]
+	[[ "$output" == *"the server answered: {\"remedy\": \"send the bearer token from your token file"* ]]
+	local filler
+	filler="$(grep -o 'Q' <<<"$output" | wc -l)"
+	[ "$filler" -gt 300 ]
+	[ "$filler" -lt 400 ]
+}
+
+@test "smoke reports the usage probe when the REST usage route is missing" {
+	start_server nousage
+	OWNSERP_BEARER_TOKENS=smoke:secret run "$REPO/tools/smoke.sh" "$BASE_URL"
+	[ "$status" -eq 1 ]
+	[[ "$output" == *"rest usage failed against $BASE_URL"* ]]
+}
+
+@test "smoke reads the first entry of OWNSERP_BEARER_TOKEN_FILE and skips comments and blank lines" {
+	start_server ok
+	printf '# smoke token\n\n  \nsmoke:secret\nother:other-token\n' >"$BATS_TEST_TMPDIR/tokens"
+	chmod 600 "$BATS_TEST_TMPDIR/tokens"
+	OWNSERP_BEARER_TOKEN_FILE="$BATS_TEST_TMPDIR/tokens" run "$REPO/tools/smoke.sh" "$BASE_URL"
+	[ "$status" -eq 0 ]
+	[[ "$output" == *"smoke test passed against $BASE_URL"* ]]
+}
+
+@test "smoke prefers the token file over OWNSERP_BEARER_TOKENS" {
+	start_server ok
+	printf 'smoke:secret\n' >"$BATS_TEST_TMPDIR/tokens"
+	OWNSERP_BEARER_TOKEN_FILE="$BATS_TEST_TMPDIR/tokens" OWNSERP_BEARER_TOKENS=smoke:wrong run "$REPO/tools/smoke.sh" "$BASE_URL"
+	[ "$status" -eq 0 ]
+}
+
+@test "smoke refuses a token file that is missing or holds no entry" {
+	OWNSERP_BEARER_TOKEN_FILE="$BATS_TEST_TMPDIR/absent" run "$REPO/tools/smoke.sh" http://127.0.0.1:1
+	[ "$status" -eq 1 ]
+	[[ "$output" == *"OWNSERP_BEARER_TOKEN_FILE is not a readable file"* ]]
+	printf '# only a comment\n\n' >"$BATS_TEST_TMPDIR/tokens"
+	OWNSERP_BEARER_TOKEN_FILE="$BATS_TEST_TMPDIR/tokens" run "$REPO/tools/smoke.sh" http://127.0.0.1:1
+	[ "$status" -eq 1 ]
+	[[ "$output" == *"OWNSERP_BEARER_TOKEN_FILE holds no name:token line"* ]]
+	printf 'bare-token-without-name\n' >"$BATS_TEST_TMPDIR/tokens"
+	OWNSERP_BEARER_TOKEN_FILE="$BATS_TEST_TMPDIR/tokens" run "$REPO/tools/smoke.sh" http://127.0.0.1:1
+	[ "$status" -eq 1 ]
+	[[ "$output" == *"OWNSERP_BEARER_TOKEN_FILE must hold name:token entries"* ]]
+}
+
+@test "smoke keeps a file token off the curl command line" {
+	start_server ok
+	printf 'smoke:secret\n' >"$BATS_TEST_TMPDIR/tokens"
+	cat >"$BATS_TEST_TMPDIR/fake/curl" <<CURL
+#!/bin/sh
+echo "\$*" >>"$BATS_TEST_TMPDIR/curl-arguments"
+exec "$(command -v curl)" "\$@"
+CURL
+	chmod +x "$BATS_TEST_TMPDIR/fake/curl"
+	PATH="$BATS_TEST_TMPDIR/fake:$PATH" OWNSERP_BEARER_TOKEN_FILE="$BATS_TEST_TMPDIR/tokens" run "$REPO/tools/smoke.sh" "$BASE_URL"
+	[ "$status" -eq 0 ]
+	run grep -q 'secret' "$BATS_TEST_TMPDIR/curl-arguments"
+	[ "$status" -ne 0 ]
+}
+
+@test "smoke fails when tools/list answers with no tools" {
+	start_server empty
+	OWNSERP_BEARER_TOKENS=smoke:secret run "$REPO/tools/smoke.sh" "$BASE_URL"
+	[ "$status" -eq 1 ]
+	[[ "$output" == *"the MCP answers are not a handshake and a tool list"* ]]
+	[[ "$output" != *"smoke test passed"* ]]
+}
+
+@test "smoke keeps the token off the curl command line" {
+	start_server ok
+	cat >"$BATS_TEST_TMPDIR/fake/curl" <<CURL
+#!/bin/sh
+echo "\$*" >>"$BATS_TEST_TMPDIR/curl-arguments"
+exec "$(command -v curl)" "\$@"
+CURL
+	chmod +x "$BATS_TEST_TMPDIR/fake/curl"
+	PATH="$BATS_TEST_TMPDIR/fake:$PATH" OWNSERP_BEARER_TOKENS=smoke:secret run "$REPO/tools/smoke.sh" "$BASE_URL"
+	[ "$status" -eq 0 ]
+	[ -s "$BATS_TEST_TMPDIR/curl-arguments" ]
+	run grep -q 'secret' "$BATS_TEST_TMPDIR/curl-arguments"
+	[ "$status" -ne 0 ]
+	grep -q -- '--config' "$BATS_TEST_TMPDIR/curl-arguments"
+}
+
+@test "smoke ignores proxy variables and ~/.curlrc for a loopback server" {
+	start_server ok
+	printf 'proxy = "http://127.0.0.1:1"\nfail-with-body\n' >"$HOME/.curlrc"
+	http_proxy=http://127.0.0.1:1 HTTP_PROXY=http://127.0.0.1:1 ALL_PROXY=http://127.0.0.1:1 all_proxy=http://127.0.0.1:1 \
+		OWNSERP_BEARER_TOKENS=smoke:secret run "$REPO/tools/smoke.sh" "$BASE_URL"
+	[ "$status" -eq 0 ]
+}
+
+@test "smoke leaves no temp file and writes the token to no file" {
+	start_server ok
+	TMPDIR="$BATS_TEST_TMPDIR/tmp" OWNSERP_BEARER_TOKENS=smoke:secret run "$REPO/tools/smoke.sh" "$BASE_URL"
+	[ "$status" -eq 0 ]
+	[ -z "$(ls -A "$BATS_TEST_TMPDIR/tmp")" ]
+}

@@ -1,26 +1,72 @@
 import datetime
 import pathlib
 import re
+import sys
 
-text = pathlib.Path("deny.toml").read_text()
+WARN_DAYS = 14
+CLEAR_STEPS = (
+    "recheck each advisory; if it is fixed upstream, remove it from deny.toml and .cargo/audit.toml, "
+    "and if it still applies, move its 'by YYYY-MM-DD' date in deny.toml to a later day"
+)
 today = datetime.date.today()
-stale = []
-undated = []
-for match in re.finditer(r'\{\s*id = "(RUSTSEC-[^"]+)"(.*?)\}', text, re.S):
-    identifier, body = match.group(1), match.group(2)
-    stamp = re.search(r"by (\d{4}-\d{2}-\d{2})", body)
-    if stamp is None:
-        undated.append(identifier)
+root = pathlib.Path(__file__).resolve().parent.parent
+deny_config = root / "deny.toml"
+if not deny_config.is_file():
+    raise SystemExit(f"no deny.toml at {deny_config}")
+text = deny_config.read_text(encoding="utf-8")
+expired_ids = []
+soon_ids = []
+soonest_days = WARN_DAYS
+undated_ids = []
+advisory_ids = set()
+for suppression in re.finditer(r'\{\s*id = "(RUSTSEC-[^"]+)"(.*?)\}', text, re.DOTALL):
+    advisory_id, suppression_body = suppression.group(1), suppression.group(2)
+    advisory_ids.add(advisory_id)
+    recheck_date = re.search(r"by (\d{4}-\d{2}-\d{2})", suppression_body)
+    if recheck_date is None:
+        undated_ids.append(advisory_id)
         continue
-    if datetime.date.fromisoformat(stamp.group(1)) < today:
-        stale.append(identifier)
-if undated:
+    days_left = (datetime.date.fromisoformat(recheck_date.group(1)) - today).days
+    if days_left < 0:
+        expired_ids.append(advisory_id)
+    elif days_left <= WARN_DAYS:
+        soon_ids.append(advisory_id)
+        soonest_days = min(soonest_days, days_left)
+if undated_ids:
     raise SystemExit(
         "no recheck date in the reason, so nobody is told when to look again: "
-        + ", ".join(undated)
+        + ", ".join(undated_ids)
+        + "; add 'by YYYY-MM-DD' to the reason of each in deny.toml"
     )
-if stale:
+if expired_ids:
     raise SystemExit(
         "past the recheck date, so the suppression must be decided again: "
-        + ", ".join(stale)
+        + ", ".join(expired_ids)
+        + "; "
+        + CLEAR_STEPS
+    )
+
+audit_config = root / ".cargo" / "audit.toml"
+audit_ids = set()
+if audit_config.is_file():
+    ignore_list = re.search(
+        r"ignore = \[(.*?)\]", audit_config.read_text(encoding="utf-8"), re.DOTALL
+    )
+    if ignore_list:
+        audit_ids = set(re.findall(r'"(RUSTSEC-[^"]+)"', ignore_list.group(1)))
+if audit_ids != advisory_ids:
+    raise SystemExit(
+        ".cargo/audit.toml ignores differ from deny.toml; only in audit.toml: "
+        + ", ".join(sorted(audit_ids - advisory_ids))
+        + "; only in deny.toml: "
+        + ", ".join(sorted(advisory_ids - audit_ids))
+    )
+
+if soon_ids:
+    print(
+        f"WARNING: recheck date due within {WARN_DAYS} days (soonest in {soonest_days}): "
+        + ", ".join(soon_ids)
+        + "; "
+        + CLEAR_STEPS,
+        file=sys.stderr,
     )

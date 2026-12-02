@@ -9,11 +9,27 @@ if ! command -v gitleaks >/dev/null 2>&1; then
 	exit 1
 fi
 
-if gitleaks git --staged --redact --config "$REPO/.gitleaks.toml" --exit-code 1 >/dev/null 2>&1; then
+if gitleaks_has_dir_command; then
+	SCAN=(gitleaks git --staged)
+else
+	SCAN=(gitleaks protect --staged)
+fi
+SCAN+=(--redact --config "$REPO/.gitleaks.toml" --exit-code 2)
+
+scan_status=0
+scan_output="$("${SCAN[@]}" 2>&1)" || scan_status=$?
+
+case "$scan_status" in
+0)
 	log_line SUCCESS "staged secret scan clean"
 	exit 0
-fi
-
-log_line FAILED "a credential pattern is staged; fix it before committing"
-gitleaks git --staged --redact --config "$REPO/.gitleaks.toml" || true
+	;;
+2)
+	log_line FAILED "a credential pattern is staged; fix it before committing"
+	;;
+*)
+	log_line FAILED "gitleaks failed with exit code $scan_status before it could scan; this is not a finding"
+	;;
+esac
+printf '%s\n' "$scan_output" >&2
 exit 1

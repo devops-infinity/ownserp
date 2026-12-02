@@ -60,7 +60,8 @@ setup() {
 
 @test "the version stamp reaches the manifest, the requirement, and the readme" {
 	local tree
-	tree="$(mktemp -d)"
+	tree="$BATS_TEST_TMPDIR/tree"
+	mkdir -p "$tree"
 	mkdir -p "$tree/crates/ownserp"
 	printf '[workspace.package]\nversion = "1.2.3"\n' >"$tree/Cargo.toml"
 	printf '[dependencies]\nownserp-core = { path = "../ownserp-core", version = "1.2.0" }\n' >"$tree/crates/ownserp/Cargo.toml"
@@ -70,12 +71,12 @@ setup() {
 	grep -q '^version = "1.3.0"$' "$tree/Cargo.toml"
 	grep -qF 'ownserp-core = { path = "../ownserp-core", version = "1.3.0" }' "$tree/crates/ownserp/Cargo.toml"
 	grep -qF 'VERSION=1.3.0' "$tree/README.md"
-	rm -rf "$tree"
 }
 
 @test "the version check refuses a stale requirement or readme" {
 	local tree
-	tree="$(mktemp -d)"
+	tree="$BATS_TEST_TMPDIR/tree"
+	mkdir -p "$tree"
 	mkdir -p "$tree/crates/ownserp"
 	printf '[workspace.package]\nversion = "1.3.0"\n' >"$tree/Cargo.toml"
 	printf '[dependencies]\nownserp-core = { path = "../ownserp-core", version = "1.2.0" }\n' >"$tree/crates/ownserp/Cargo.toml"
@@ -85,12 +86,12 @@ setup() {
 	[ "$status" -ne 0 ]
 	[[ "$output" == *"crates/ownserp/Cargo.toml"* ]]
 	[[ "$output" == *"README.md"* ]]
-	rm -rf "$tree"
 }
 
 @test "the changelog heading keeps unreleased on top and moves the notes under the new version" {
 	local tree
-	tree="$(mktemp -d)"
+	tree="$BATS_TEST_TMPDIR/tree"
+	mkdir -p "$tree"
 	printf '# Changelog\n\n## [Unreleased]\n\n### Fixed\n\n- a fresh fix\n\n## [1.3.1] - 2026-10-25\n\n### Fixed\n\n- an older fix\n' >"$tree/CHANGELOG.md"
 	pushd "$tree" >/dev/null
 	source "$REPO/tools/lib.sh"
@@ -102,12 +103,12 @@ setup() {
 	[[ "${lines[1]}" == *"## [1.3.2] - 2026-10-26"* ]]
 	[[ "${lines[2]}" == *"## [1.3.1] - 2026-10-25"* ]]
 	grep -A5 '^## \[1.3.2\]' "$tree/CHANGELOG.md" | grep -q 'a fresh fix'
-	rm -rf "$tree"
 }
 
 @test "the changelog compare link is added once" {
 	local tree
-	tree="$(mktemp -d)"
+	tree="$BATS_TEST_TMPDIR/tree"
+	mkdir -p "$tree"
 	printf '# Changelog\n' >"$tree/CHANGELOG.md"
 	pushd "$tree" >/dev/null
 	source "$REPO/tools/lib.sh"
@@ -116,12 +117,12 @@ setup() {
 	popd >/dev/null
 	[ "$(grep -c '^\[1.3.2\]: ' "$tree/CHANGELOG.md")" -eq 1 ]
 	grep -q 'compare/v1.3.1...v1.3.2' "$tree/CHANGELOG.md"
-	rm -rf "$tree"
 }
 
 @test "the shell syntax check fails and names the broken file" {
 	local tree
-	tree="$(mktemp -d)"
+	tree="$BATS_TEST_TMPDIR/tree"
+	mkdir -p "$tree"
 	printf '#!/usr/bin/env bash\nset -e\n' >"$tree/good.sh"
 	printf '#!/usr/bin/env bash\nif then\n' >"$tree/broken.sh"
 	source "$REPO/tools/lib.sh"
@@ -130,12 +131,12 @@ setup() {
 	run check_shell_syntax "$tree/good.sh" "$tree/broken.sh"
 	[ "$status" -ne 0 ]
 	[[ "$output" == *"syntax error in $tree/broken.sh"* ]]
-	rm -rf "$tree"
 }
 
 @test "the tag step refuses a dist built for another version" {
 	local tree
-	tree="$(mktemp -d)"
+	tree="$BATS_TEST_TMPDIR/tree"
+	mkdir -p "$tree"
 	: >"$tree/sha256.sum"
 	source "$REPO/tools/lib.sh"
 	run require_packaged_dist 1.3.2 "$tree"
@@ -144,12 +145,12 @@ setup() {
 	touch "$tree/ownserp-1.3.2.mcpb"
 	run require_packaged_dist 1.3.2 "$tree"
 	[ "$status" -eq 0 ]
-	rm -rf "$tree"
 }
 
 @test "registry auth passes the MCP token through the environment" {
 	local tree
-	tree="$(mktemp -d)"
+	tree="$BATS_TEST_TMPDIR/tree"
+	mkdir -p "$tree"
 	cat >"$tree/mcp-publisher" <<'EOF'
 #!/usr/bin/env bash
 printf '%s' "$MCP_GITHUB_TOKEN" >"$TOKEN_OUT"
@@ -166,7 +167,6 @@ EOF
 	[ "$(cat "$tree/token")" = "token-value" ]
 	run grep -q 'env MCP_GITHUB_TOKEN=' "$REPO/tools/registry-auth.sh"
 	[ "$status" -ne 0 ]
-	rm -rf "$tree"
 }
 
 @test "the git hooks do not require bash 4.4 and the push checks the tree" {
