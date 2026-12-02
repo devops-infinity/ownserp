@@ -10,7 +10,7 @@ How to run OwnSERP, what each HTTP route does, the limits the server holds, the 
 ownserp serve
 ```
 
-An MCP client starts this command and talks over standard input and output. `ownserp mcp-config --tool <client>` prints the entry for Claude Code, Claude Desktop, Codex, Cursor, VS Code, Windsurf, Zed, or Command Code.
+An MCP client starts this command and talks over standard input and output. `ownserp mcp-config --client <client>` prints the entry for Claude Code, Claude Desktop, Codex, Cursor, VS Code, Windsurf, Zed, or Command Code.
 
 ### Streamable HTTP
 
@@ -25,7 +25,7 @@ ownserp serve --http --bind 127.0.0.1:9000 --bearer-token-file /etc/ownserp/toke
 - A bind beyond loopback needs a bearer token, or the server refuses to start with `ownserp.config_error`.
 - At startup the server logs a warning when it has no bearer token, when neither `session_budget_credits` nor `per_call_credit_ceiling` is set, and when the bind is `0.0.0.0` or `::` with no allowed hosts. It logs the trusted proxies when there are any. `ownserp doctor` lists the same spending warning: `spending is not capped; set session_budget_credits and per_call_credit_ceiling`.
 - The startup work that touches files or the OS runs on a blocking thread, outside the async runtime: opening the ledger, loading the arguments key, and loading the TLS roots. This holds for stdio too.
-- `ownserp mcp-config --tool <client> --http <URL>` prints a client entry for a running server. The token never appears in it: the entry refers to `OWNSERP_BEARER_TOKEN` in the client's environment, or holds a placeholder where the client cannot read a variable. A plain `http://` URL is accepted only for `127.0.0.1`, `localhost`, or `[::1]`.
+- `ownserp mcp-config --client <client> --url <URL>` prints a client entry for a running server. The token never appears in it: the entry refers to `OWNSERP_BEARER_TOKEN` in the client's environment, or holds a placeholder where the client cannot read a variable. A plain `http://` URL is accepted only for `127.0.0.1`, `localhost`, or `[::1]`.
 
 ### Container
 

@@ -28,10 +28,10 @@ OwnSERP has 18 tools. Each one is defined once, in `SPECS` in `crates/ownserp-co
 Every tool is also a command, such as `ownserp search "rust async"`.
 
 - Each argument becomes a flag in kebab case: `placeId` becomes `--place-id`, and `resultText` becomes `--result-text`. The help names each value after its flag, such as `--place-id <PLACE_ID>`.
-- A tool argument whose flag would be `--json`, `--profile`, `--ledger-dir`, `--summary`, `--help`, `--version`, `--verbose`, `--quiet`, or `--log-level` stops the CLI from building its command tree, with an error that names the property. Rename the property in the tool's schema.
+- A tool argument whose flag would be `--args`, `--profile`, `--ledger-dir`, `--summary`, `--help`, `--version`, `--verbose`, `--quiet`, or `--log-level` stops the CLI from building its command tree, with an error that names the property. Rename the property in the tool's schema.
 - `q`, `url`, `links`, and `queries` can be given without a flag. `links` and `queries` repeat once per value.
 - A boolean flag alone means `true`; `--resolve-links=false` sets `false`.
-- `--json '<object>'` passes the whole argument object instead of flags. `--json -` reads it from standard input.
+- `--args '<object>'` passes the whole argument object instead of flags. `--args -` reads it from standard input.
 - `--profile` and `--ledger-dir` pick the profile and the ledger, as they do for `serve`.
 - The result is printed as JSON on standard output, indented on a terminal. `--summary` prints only the one-line summary.
 - A failure prints the error body on standard error and exits with the code `docs/troubleshooting.md` lists.

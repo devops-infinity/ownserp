@@ -45,7 +45,7 @@ The server is one binary and needs no language runtime. It speaks MCP revision 2
 ## Requirements
 
 - To run a published binary: no runtime, no toolchain. Prebuilt binaries cover macOS, Linux, and Windows.
-- To build from source: Rust 1.89 or newer, pinned to 1.99.1 in `rust-toolchain.toml`.
+- To build from source: Rust 1.89 or newer, pinned to 1.100.1 in `rust-toolchain.toml`.
 - A Serper.dev account and API key from https://serper.dev/api-keys.
 - A client that speaks MCP over stdio, or any HTTP client for Streamable HTTP and the REST API.
 
@@ -154,7 +154,7 @@ To connect a client, add the server as shown in the next section.
 
 Every client runs `ownserp serve` as a stdio process and passes `SERPER_API_KEY` in the environment. When a desktop client cannot resolve `ownserp` on its PATH, use the absolute path printed by `command -v ownserp`.
 
-`ownserp mcp-config --tool <client>` prints the entry below for one client, in that client's format, with the key left as an environment reference or a placeholder. The clients are `claude-code`, `claude-desktop`, `codex`, `cursor`, `vscode`, `windsurf`, `zed`, and `command-code`. `--http <url>` prints a Streamable HTTP entry instead; it takes `https://`, or `http://` only for `127.0.0.1`, `localhost`, or `[::1]`, so a token never crosses a network in clear text.
+`ownserp mcp-config --client <client>` prints the entry below for one client, in that client's format, with the key left as an environment reference or a placeholder. The clients are `claude-code`, `claude-desktop`, `codex`, `cursor`, `vscode`, `windsurf`, `zed`, and `command-code`. `--url <url>` prints a Streamable HTTP entry instead; it takes `https://`, or `http://` only for `127.0.0.1`, `localhost`, or `[::1]`, so a token never crosses a network in clear text.
 
 ### Claude Code
 
@@ -393,7 +393,7 @@ Response:
 
 ## Command line
 
-Every tool also runs as a command, so `ownserp search "rust async"` makes the same call as `tools/call` and records it in the same ledger. A tool command takes its arguments as kebab-case flags, such as `--num`, `--resolve-links=false`, or `--result-text full`, or the whole argument object with `--json '{"q":"rust async"}'`, or `--json -` to read it from stdin. It prints the structured result as JSON, or only the one-line summary with `--summary`, and it accepts `--profile` and `--ledger-dir`. Run `ownserp <tool> --help` for the flags of one tool.
+Every tool also runs as a command, so `ownserp search "rust async"` makes the same call as `tools/call` and records it in the same ledger. A tool command takes its arguments as kebab-case flags, such as `--num`, `--resolve-links=false`, or `--result-text full`, or the whole argument object with `--args '{"q":"rust async"}'`, or `--args -` to read it from stdin. It prints the structured result as JSON, or only the one-line summary with `--summary`, and it accepts `--profile` and `--ledger-dir`. Run `ownserp <tool> --help` for the flags of one tool.
 
 The other commands:
 
@@ -403,7 +403,7 @@ The other commands:
 - `ownserp audit verify`, `ownserp audit rotate`, and `ownserp audit remove` check, archive, and delete the ledger. `audit remove` without `--yes` lists the files it would delete and exits 2.
 - `ownserp skill show` prints the built-in agent skill, and `ownserp skill install` writes it to `~/.claude/skills/ownserp/SKILL.md`, or to `--dir`. An existing file with other content is replaced only with `--force`. It exits 2 when `HOME` (or `USERPROFILE` on Windows) is missing or relative and no `--dir` is given, when the target is a symbolic link or not a regular file, and when it holds other content and `--force` is not given.
 - `ownserp sbom` writes a CycloneDX 1.6 bill of materials from the `Cargo.lock` of the matching ownserp source, to stdout or to `--output`. It lists the runtime and build dependencies only, so dev-dependencies such as `wiremock` are absent. It refuses a lockfile from another project or another version, and it replaces an existing `--output` file only with `--force`.
-- `ownserp mcp-config --tool <client>` prints a client entry, as described in [Connect a client](#connect-a-client).
+- `ownserp mcp-config --client <client>` prints a client entry, as described in [Connect a client](#connect-a-client).
 - `ownserp update`, `ownserp completions <shell>`, and `ownserp man [command]` check for a release, print completions, and print a manual page.
 
 `ownserp doctor`, `ownserp config show`, and `ownserp audit verify` take `--json` and print one JSON document. The global flags `-v`, `-q`, and `--log-level` set the log level on standard error, and `RUST_LOG` still wins.
@@ -618,7 +618,7 @@ Each error carries a stable code, a message, a remedy, `isRetryable`, and, for a
 
 ## Development
 
-This path needs Rust 1.89 or newer, pinned to 1.99.1 in `rust-toolchain.toml`.
+This path needs Rust 1.89 or newer, pinned to 1.100.1 in `rust-toolchain.toml`.
 
 ```sh
 cargo install --path crates/ownserp --locked

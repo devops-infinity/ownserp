@@ -64,7 +64,7 @@ The boundary is the central rule. Behavior lives in `ownserp-core`. The binary p
 
 ### The binary
 
-- `tool.rs` builds one command per tool from the registry, turns flags or `--json` into arguments, and prints the result or the error body.
+- `tool.rs` builds one command per tool from the registry, turns flags or `--args` into arguments, and prints the result or the error body.
 - `doctor.rs` prints every setting, lists every problem `serve` would raise, checks the ledger and `args.key`, and probes the Serper API.
 - `config.rs` stores, shows, and removes the API key in the OS keychain.
 - `audit.rs` runs `audit verify`, `audit rotate`, and `audit remove`.

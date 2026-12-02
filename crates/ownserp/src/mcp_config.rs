@@ -36,11 +36,11 @@ pub(crate) struct McpConfigArgs {
         value_name = "CLIENT",
         help = "Client to print the entry for"
     )]
-    pub(crate) tool: Client,
+    pub(crate) client: Client,
     #[arg(
         long,
         value_name = "PATH",
-        conflicts_with = "http",
+        conflicts_with = "url",
         help = "Command the client starts [default: ownserp, or the absolute path of this binary for claude-desktop]"
     )]
     pub(crate) command: Option<String>,
@@ -56,7 +56,7 @@ pub(crate) struct McpConfigArgs {
         value_name = "URL",
         help = "Print a Streamable HTTP entry for a running ownserp serve --http at this URL; the bearer token stays a reference or a placeholder"
     )]
-    pub(crate) http: Option<String>,
+    pub(crate) url: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -158,8 +158,8 @@ impl Secrets {
 }
 
 pub(crate) fn run(args: McpConfigArgs) -> anyhow::Result<()> {
-    let transport = transport_of(args.tool, args.command, args.http, std::env::current_exe)?;
-    let entry = render(args.tool, &args.name, &transport)?;
+    let transport = transport_of(args.client, args.command, args.url, std::env::current_exe)?;
+    let entry = render(args.client, &args.name, &transport)?;
     crate::write_output(io::stdout().lock(), entry.body.as_bytes())?;
     let _ = writeln!(io::stderr(), "ownserp: {}", entry.note);
     Ok(())
@@ -172,10 +172,10 @@ fn bad_arguments(message: String) -> anyhow::Error {
 fn transport_of(
     client: Client,
     command: Option<String>,
-    http: Option<String>,
+    url: Option<String>,
     current_exe: impl FnOnce() -> io::Result<PathBuf>,
 ) -> anyhow::Result<Transport> {
-    if let Some(url) = http {
+    if let Some(url) = url {
         validate_url(&url)?;
         return Ok(Transport::Http { url });
     }
@@ -218,14 +218,14 @@ fn validate_url(url: &str) -> anyhow::Result<()> {
             .any(|character| character.is_whitespace() || character.is_control());
     if !is_clean {
         return Err(bad_arguments(format!(
-            "--http needs an http:// or https:// URL without spaces, for example http://127.0.0.1:8777/mcp; got {url:?}"
+            "--url needs an http:// or https:// URL without spaces, for example http://127.0.0.1:8777/mcp; got {url:?}"
         )));
     }
     if let Some(rest) = plain
         && !is_loopback_authority(rest)
     {
         return Err(bad_arguments(format!(
-            "--http sends the bearer token in plain text to {url}; use https:// for a host beyond this machine, or http:// only with 127.0.0.1, localhost, or [::1]"
+            "--url sends the bearer token in plain text to {url}; use https:// for a host beyond this machine, or http:// only with 127.0.0.1, localhost, or [::1]"
         )));
     }
     Ok(())
@@ -271,7 +271,7 @@ fn render(client: Client, name: &str, transport: &Transport) -> anyhow::Result<E
     validate_name(name)?;
     if client == Client::ClaudeDesktop && matches!(transport, Transport::Http { .. }) {
         return Err(bad_arguments(
-            "claude_desktop_config.json holds stdio servers only; drop --http to print the stdio entry".to_owned(),
+            "claude_desktop_config.json holds stdio servers only; drop --url to print the stdio entry".to_owned(),
         ));
     }
     let body = match client {
@@ -703,7 +703,7 @@ mod tests {
     }
 
     #[test]
-    fn the_flags_parse_and_command_conflicts_with_http() {
+    fn the_flags_parse_and_command_conflicts_with_url() {
         #[derive(Debug, Parser)]
         struct Probe {
             #[command(flatten)]
@@ -729,7 +729,7 @@ mod tests {
         );
         let parsed = Probe::try_parse_from([
             "probe",
-            "--tool",
+            "--client",
             "codex",
             "--name",
             "serp",
@@ -737,23 +737,25 @@ mod tests {
             "/bin/ownserp",
         ])
         .expect("parse");
-        assert_eq!(parsed.args.tool, Client::Codex);
+        assert_eq!(parsed.args.client, Client::Codex);
         assert_eq!(parsed.args.name, "serp");
         assert_eq!(parsed.args.command.as_deref(), Some("/bin/ownserp"));
-        let defaults = Probe::try_parse_from(["probe", "--tool", "zed"]).expect("parse");
+        let defaults = Probe::try_parse_from(["probe", "--client", "zed"]).expect("parse");
         assert_eq!(defaults.args.name, "ownserp");
         assert!(
             Probe::try_parse_from([
                 "probe",
-                "--tool",
+                "--client",
                 "cursor",
-                "--http",
+                "--url",
                 URL,
                 "--command",
                 "/bin/x"
             ])
             .is_err()
         );
-        assert!(Probe::try_parse_from(["probe", "--tool", "emacs"]).is_err());
+        assert!(Probe::try_parse_from(["probe", "--client", "emacs"]).is_err());
+        assert!(Probe::try_parse_from(["probe", "--tool", "zed"]).is_err());
+        assert!(Probe::try_parse_from(["probe", "--client", "zed", "--http", URL]).is_err());
     }
 }

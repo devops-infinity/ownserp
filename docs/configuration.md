@@ -187,7 +187,7 @@ All logs go to standard error.
 ## Other variables
 
 - `OWNSERP_IN_CONTAINER`, set to `1`, tells `ownserp update` that the binary runs in a container, so it prints the `docker pull` command. A `/.dockerenv` file has the same effect. The image sets it.
-- `OWNSERP_BEARER_TOKEN` is not read by the server. `ownserp mcp-config --http <URL>` writes it into a client entry as the place where the client keeps its token.
+- `OWNSERP_BEARER_TOKEN` is not read by the server. `ownserp mcp-config --url <URL>` writes it into a client entry as the place where the client keeps its token.
 - The old `OWN_SERPER_*` names and `SERPER_USD_PER_1K` are not read. When one is set, `serve`, the tool commands, and `doctor` print one warning that names it and its new `OWNSERP_*` name. `SERPER_USD_PER_1K` is now `OWNSERP_USD_PER_1K`. The other old names are `OWN_SERPER_PROFILE`, `OWN_SERPER_BIND`, `OWN_SERPER_BEARER_TOKENS`, `OWN_SERPER_ALLOWED_HOSTS`, `OWN_SERPER_CACHE_TTL_SECS`, `OWN_SERPER_LEDGER_DIR`, `OWN_SERPER_PER_CALL_CREDIT_CEILING`, `OWN_SERPER_SESSION_BUDGET_CREDITS`, `OWN_SERPER_DEFAULT_FRESHNESS`, `OWN_SERPER_AUTO_RESOLVE_LINKS`, `OWN_SERPER_LOG_FORMAT`, and `OWN_SERPER_IN_CONTAINER`.
 - The scripts under `tools/` read their own variables: `OWNSERP_STRICT_GATE` (`tools/verify.sh`), `OWNSERP_INSTALL_DIR` and `OWNSERP_STALE_DAYS` (`tools/reinstall.sh`), `OWNSERP_PROTOCOL_VERSION` (`tools/smoke.sh`), and `OWNSERP_ALLOW_PARTIAL` (`tools/release.sh`).
 

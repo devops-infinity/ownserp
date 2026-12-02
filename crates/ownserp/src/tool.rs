@@ -11,12 +11,12 @@ use ownserp_core::{CallIdentity, CancellationToken, Overrides, OwnserpHandler, S
 use crate::exit::{self, CommandExit};
 use crate::runtime;
 
-const JSON_ID: &str = "json";
+const ARGS_ID: &str = "args";
 const PROFILE_ID: &str = "profile";
 const LEDGER_DIR_ID: &str = "ledger_dir";
 const SUMMARY_ID: &str = "summary";
 const RESERVED_FLAGS: [&str; 9] = [
-    "json",
+    "args",
     "profile",
     "ledger-dir",
     "summary",
@@ -312,7 +312,7 @@ pub(crate) fn tool_command(entry: &'static ToolEntry) -> Command {
             .value_name(argument.value_name.as_str())
             .help(argument.help.as_str());
         if entry.positional == Some(position) {
-            arg = apply_shape(arg.index(1), &argument.shape).required_unless_present(JSON_ID);
+            arg = apply_shape(arg.index(1), &argument.shape).required_unless_present(ARGS_ID);
             if matches!(argument.shape, Shape::List(_)) {
                 arg = arg.num_args(1..);
             }
@@ -324,9 +324,9 @@ pub(crate) fn tool_command(entry: &'static ToolEntry) -> Command {
     }
     command
         .arg(
-            Arg::new(JSON_ID)
-                .long("json")
-                .value_name("ARGS")
+            Arg::new(ARGS_ID)
+                .long("args")
+                .value_name("JSON")
                 .conflicts_with_all(flag_ids)
                 .help_heading(COMMON_HEADING)
                 .help(
@@ -431,7 +431,7 @@ fn arguments_from_flags(
     Ok(arguments)
 }
 
-fn arguments_from_json(source: &str) -> anyhow::Result<Map<String, Value>> {
+fn arguments_from_args_flag(source: &str) -> anyhow::Result<Map<String, Value>> {
     let text = if source == "-" {
         let mut text = String::new();
         std::io::stdin()
@@ -443,9 +443,9 @@ fn arguments_from_json(source: &str) -> anyhow::Result<Map<String, Value>> {
     };
     match serde_json::from_str::<Value>(&text) {
         Ok(Value::Object(object)) => Ok(object),
-        Ok(_) => Err(bad_arguments("--json must hold one JSON object".to_owned())),
+        Ok(_) => Err(bad_arguments("--args must hold one JSON object".to_owned())),
         Err(error) => Err(bad_arguments(format!(
-            "--json must be a JSON object or - for stdin ({error})"
+            "--args must be a JSON object or - for stdin ({error})"
         ))),
     }
 }
@@ -466,8 +466,8 @@ pub(crate) fn run(name: &str, matches: &ArgMatches) -> anyhow::Result<()> {
         .iter()
         .find(|entry| entry.name == name)
         .ok_or_else(|| bad_arguments(format!("{name} is not a tool")))?;
-    let arguments = match matches.try_get_one::<String>(JSON_ID).ok().flatten() {
-        Some(source) => arguments_from_json(source)?,
+    let arguments = match matches.try_get_one::<String>(ARGS_ID).ok().flatten() {
+        Some(source) => arguments_from_args_flag(source)?,
         None => arguments_from_flags(entry, matches)?,
     };
     let overrides = Overrides {
@@ -575,7 +575,7 @@ mod tests {
     }
 
     #[test]
-    fn every_schema_property_is_a_flag_or_reachable_through_json() {
+    fn every_schema_property_is_a_flag_or_reachable_through_args() {
         let tools = ownserp_core::tool_catalog().expect("tools");
         for tool in tools {
             let entry = entry(&tool.name);
@@ -583,8 +583,8 @@ mod tests {
             assert!(
                 command
                     .get_arguments()
-                    .any(|arg| arg.get_long() == Some(JSON_ID)),
-                "{} has no --json",
+                    .any(|arg| arg.get_long() == Some(ARGS_ID)),
+                "{} has no --args",
                 entry.name
             );
             let properties = tool
@@ -615,7 +615,7 @@ mod tests {
 
     #[test]
     fn a_property_that_collides_with_a_common_option_is_an_error() {
-        for name in ["verbose", "quiet", "logLevel", "json", "ledger_dir"] {
+        for name in ["verbose", "quiet", "logLevel", "args", "ledger_dir"] {
             let schema = serde_json::json!({
                 "type": "object",
                 "properties": { name: { "type": "string" } },
@@ -721,22 +721,23 @@ mod tests {
     fn an_unknown_choice_and_a_missing_positional_are_usage_errors() {
         assert!(parse("search", &["x", "--fields", "huge"]).is_err());
         assert!(parse("search", &[]).is_err());
-        assert!(parse("search", &["--json", r#"{"q":"x"}"#]).is_ok());
+        assert!(parse("search", &["--args", r#"{"q":"x"}"#]).is_ok());
+        assert!(parse("search", &["--json", r#"{"q":"x"}"#]).is_err());
     }
 
     #[test]
-    fn json_conflicts_with_the_flags() {
-        assert!(parse("search", &["x", "--json", r#"{"q":"x"}"#]).is_err());
+    fn args_conflicts_with_the_flags() {
+        assert!(parse("search", &["x", "--args", r#"{"q":"x"}"#]).is_err());
     }
 
     #[test]
-    fn the_json_argument_must_be_an_object() {
-        assert!(arguments_from_json(r#"{"q":"x"}"#).is_ok());
-        let error = arguments_from_json("[1]").expect_err("array");
+    fn the_args_value_must_be_an_object() {
+        assert!(arguments_from_args_flag(r#"{"q":"x"}"#).is_ok());
+        let error = arguments_from_args_flag("[1]").expect_err("array");
         assert_eq!(
             error.downcast_ref::<CommandExit>().map(|exit| exit.code),
             Some(exit::USAGE)
         );
-        assert!(arguments_from_json("{").is_err());
+        assert!(arguments_from_args_flag("{").is_err());
     }
 }

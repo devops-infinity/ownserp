@@ -99,13 +99,14 @@ fn a_tool_help_lists_its_schema_flags() {
     for flag in [
         "--num",
         "--gl",
-        "--json",
+        "--args",
         "--summary",
         "--profile",
         "--ledger-dir",
     ] {
         assert!(text.contains(flag), "{flag} is missing from search help");
     }
+    assert!(!text.contains("--json"), "search help still lists --json");
 }
 
 #[test]
@@ -142,9 +143,9 @@ fn a_disabled_batch_tool_exits_with_the_tool_disabled_code() {
 }
 
 #[test]
-fn json_arguments_conflict_with_the_flags() {
+fn the_args_object_conflicts_with_the_flags() {
     let output = ownserp()
-        .args(["search", "rust", "--json", r#"{"q":"rust"}"#])
+        .args(["search", "rust", "--args", r#"{"q":"rust"}"#])
         .output()
         .expect("run");
     assert_eq!(output.status.code(), Some(2));
@@ -587,9 +588,9 @@ fn each_failure_class_exits_with_its_documented_code() {
     let plain = ownserp()
         .args([
             "mcp-config",
-            "--tool",
+            "--client",
             "cursor",
-            "--http",
+            "--url",
             "http://search.example.com/mcp",
         ])
         .output()
@@ -738,11 +739,11 @@ fn the_usage_summary_is_one_line() {
 }
 
 #[test]
-fn the_usage_tool_reads_its_json_arguments_from_stdin() {
+fn the_usage_tool_reads_its_args_object_from_stdin() {
     let (dir, profile) = scratch_with_profile("usage-stdin");
     let output = run_with_stdin(
         isolated(&dir)
-            .args(["usage", "--json", "-"])
+            .args(["usage", "--args", "-"])
             .args(profile_flags(&dir, &profile)),
         b"{}",
     );

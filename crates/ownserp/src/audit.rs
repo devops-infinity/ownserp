@@ -77,7 +77,7 @@ fn remove(dir: &Path, yes: bool) -> anyhow::Result<()> {
         emit_lines(&lines)?;
         return Err(CommandExit::error(
             exit::USAGE,
-            "nothing was removed; pass --yes to delete the files listed above",
+            "nothing was removed; pass --yes to remove the files listed above",
         ));
     }
     let (removed, failure) = ownserp_core::remove(dir);

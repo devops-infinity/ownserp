@@ -145,7 +145,7 @@ pub(crate) enum Command {
     Audit(AuditArgs),
     #[command(about = "Check the latest release and print the command that upgrades this install")]
     Update {
-        #[arg(long, help = "Print the answer as JSON")]
+        #[arg(long, help = "Print one JSON document instead of text")]
         json: bool,
     },
     #[command(
@@ -194,9 +194,9 @@ pub(crate) struct ServeArgs {
     pub(crate) no_http: bool,
     #[arg(long, help = "Bind address for HTTP mode, for example 127.0.0.1:8777")]
     pub(crate) bind: Option<String>,
-    #[arg(long, help = "Path to a TOML profile file")]
+    #[arg(long, value_name = "PATH", help = "Path to a TOML profile file")]
     pub(crate) profile: Option<PathBuf>,
-    #[arg(long, help = "Directory that holds the call ledger")]
+    #[arg(long, value_name = "DIR", help = "Directory that holds the call ledger")]
     pub(crate) ledger_dir: Option<PathBuf>,
     #[arg(
         long,
@@ -263,9 +263,9 @@ impl ServeArgs {
 
 #[derive(Debug, Args)]
 pub(crate) struct DoctorArgs {
-    #[arg(long, help = "Path to a TOML profile file")]
+    #[arg(long, value_name = "PATH", help = "Path to a TOML profile file")]
     pub(crate) profile: Option<PathBuf>,
-    #[arg(long, help = "Directory that holds the call ledger")]
+    #[arg(long, value_name = "DIR", help = "Directory that holds the call ledger")]
     pub(crate) ledger_dir: Option<PathBuf>,
     #[arg(long, help = "Print one JSON document instead of text")]
     pub(crate) json: bool,
@@ -314,15 +314,15 @@ pub(crate) enum ConfigAction {
         about = "Print every resolved setting with its source, the key masked; doctor also lists problems and probes the API"
     )]
     Show(ConfigShowArgs),
-    #[command(about = "Remove the stored API key from the OS keychain")]
+    #[command(about = "Delete the stored API key from the OS keychain")]
     DeleteApiKey,
 }
 
 #[derive(Debug, Args)]
 pub(crate) struct ConfigShowArgs {
-    #[arg(long, help = "Path to a TOML profile file")]
+    #[arg(long, value_name = "PATH", help = "Path to a TOML profile file")]
     pub(crate) profile: Option<PathBuf>,
-    #[arg(long, help = "Directory that holds the call ledger")]
+    #[arg(long, value_name = "DIR", help = "Directory that holds the call ledger")]
     pub(crate) ledger_dir: Option<PathBuf>,
     #[arg(long, help = "Print one JSON document instead of text")]
     pub(crate) json: bool,
@@ -350,12 +350,13 @@ pub(crate) enum AuditAction {
     Verify {
         #[arg(
             long = "file",
+            value_name = "PATH",
             help = "Ledger file, defaulting to calls.jsonl in the ledger directory"
         )]
         ledger_file: Option<PathBuf>,
-        #[arg(long, help = "Path to a TOML profile file")]
+        #[arg(long, value_name = "PATH", help = "Path to a TOML profile file")]
         profile: Option<PathBuf>,
-        #[arg(long, help = "Directory that holds the call ledger")]
+        #[arg(long, value_name = "DIR", help = "Directory that holds the call ledger")]
         ledger_dir: Option<PathBuf>,
         #[arg(long, help = "Print one JSON document instead of text")]
         json: bool,
@@ -367,12 +368,13 @@ pub(crate) enum AuditAction {
     Rotate {
         #[arg(
             long = "file",
+            value_name = "PATH",
             help = "Ledger file, defaulting to calls.jsonl in the ledger directory"
         )]
         ledger_file: Option<PathBuf>,
-        #[arg(long, help = "Path to a TOML profile file")]
+        #[arg(long, value_name = "PATH", help = "Path to a TOML profile file")]
         profile: Option<PathBuf>,
-        #[arg(long, help = "Directory that holds the call ledger")]
+        #[arg(long, value_name = "DIR", help = "Directory that holds the call ledger")]
         ledger_dir: Option<PathBuf>,
         #[arg(
             long = "archive-damaged",
@@ -381,16 +383,16 @@ pub(crate) enum AuditAction {
         archive_damaged: bool,
     },
     #[command(
-        about = "Delete the local ledger, its archives, and the arguments key; without --yes it lists what it would delete"
+        about = "Remove the local ledger, its archives, and the arguments key; without --yes it lists what it would remove"
     )]
     Remove {
-        #[arg(long, help = "Path to a TOML profile file")]
+        #[arg(long, value_name = "PATH", help = "Path to a TOML profile file")]
         profile: Option<PathBuf>,
-        #[arg(long, help = "Directory that holds the call ledger")]
+        #[arg(long, value_name = "DIR", help = "Directory that holds the call ledger")]
         ledger_dir: Option<PathBuf>,
         #[arg(
             long,
-            help = "Confirm the deletion; without this flag nothing is removed"
+            help = "Confirm the removal; without this flag nothing is removed"
         )]
         yes: bool,
     },
@@ -642,6 +644,32 @@ mod tests {
     #[test]
     fn the_tree_with_tool_commands_is_internally_consistent() {
         command().expect("command").debug_assert();
+    }
+
+    #[test]
+    fn a_shared_flag_shows_one_value_name_on_every_command() {
+        fn walk(command: &clap::Command, seen: &mut Vec<(String, String)>) {
+            for arg in command.get_arguments() {
+                if let (Some(long), Some(names)) = (arg.get_long(), arg.get_value_names()) {
+                    let names: Vec<String> = names.iter().map(ToString::to_string).collect();
+                    seen.push((long.to_owned(), names.join(" ")));
+                }
+            }
+            for subcommand in command.get_subcommands() {
+                walk(subcommand, seen);
+            }
+        }
+        let mut seen = Vec::new();
+        walk(&command().expect("command"), &mut seen);
+        for (flag, expected) in [("profile", "PATH"), ("ledger-dir", "DIR"), ("file", "PATH")] {
+            let found: Vec<&String> = seen
+                .iter()
+                .filter(|(long, _)| long == flag)
+                .map(|(_, name)| name)
+                .collect();
+            assert!(!found.is_empty(), "--{flag} is missing");
+            assert!(found.iter().all(|name| *name == expected), "--{flag}: {found:?}");
+        }
     }
 
     #[test]

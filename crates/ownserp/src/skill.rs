@@ -29,7 +29,7 @@ pub(crate) enum SkillCommand {
 pub(crate) struct InstallArgs {
     #[arg(
         long,
-        value_name = "PATH",
+        value_name = "DIR",
         help = "Folder to write SKILL.md into [default: ~/.claude/skills/ownserp]"
     )]
     pub(crate) dir: Option<PathBuf>,

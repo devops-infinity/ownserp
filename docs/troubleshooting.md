@@ -116,7 +116,7 @@ A local fault: a file or stream that could not be read or written, an answer tha
   - `ownserp audit remove` without `--yes` could not list the files it would delete. The message names the folder.
 - 2: a usage error.
   - `ownserp.bad_request`, `ownserp.tool_not_found`, and `ownserp.tool_disabled`.
-  - A flag or a command that does not parse, an unknown `ownserp man` page, a `--json` value that is not one JSON object, and an `ownserp sbom` refusal.
+  - A flag or a command that does not parse, an unknown `ownserp man` page, a `--args` value that is not one JSON object, and an `ownserp sbom` refusal.
   - `ownserp config set-api-key` when standard input is a terminal, or when the key is empty, longer than 512 characters, holds whitespace or a control character, or is not UTF-8.
   - `ownserp skill install` when `HOME` (or `USERPROFILE` on Windows) is missing or relative and no `--dir` is given, when the target is a symbolic link or not a regular file, or when it holds other content and `--force` is not given.
   - `ownserp audit remove` without `--yes` when there are files to delete. It lists them first and deletes nothing.
