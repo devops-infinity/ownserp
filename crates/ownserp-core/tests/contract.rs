@@ -5,7 +5,7 @@
     clippy::indexing_slicing
 )]
 
-use ownserp_core::{Overrides, SerperClient, Settings, ToolContext};
+use ownserp_core::{Overrides, Settings, ToolContext};
 
 mod contexts {
     use super::*;
@@ -56,10 +56,7 @@ mod contexts {
     }
 
     fn connected(settings: Settings, base_url: &str) -> ToolContext {
-        let client = SerperClient::with_base_url(&settings, base_url).expect("client");
-        let mut context = ToolContext::new(settings).expect("context");
-        context.client = client;
-        context
+        ToolContext::with_base_url(settings, base_url).expect("context")
     }
 }
 
@@ -278,7 +275,7 @@ async fn serve(verb: &str, route: &str, response: ResponseTemplate) -> MockServe
 }
 
 async fn assert_booked_free_and_counted(ctx: &ToolContext, failure: &str) {
-    let ledger = std::fs::read_to_string(ctx.ledger.path()).expect("ledger");
+    let ledger = std::fs::read_to_string(ctx.ledger().path()).expect("ledger");
     assert!(
         ledger.contains("\"credits_actual\":0"),
         "{failure} must be booked at zero: {ledger}"
@@ -413,10 +410,10 @@ async fn every_call_lands_in_the_ledger_chain() {
     .await;
     let ctx = context("ledger", &server.uri(), 0);
     call(&ctx, "search", json!({"q": "apple inc"})).await;
-    let path = ctx.ledger.path().to_owned();
+    let path = ctx.ledger().path().to_owned();
     let rows = ownserp_core::verify(&path).expect("chain verifies");
     assert_eq!(rows, 1);
-    let totals = ctx.ledger.totals().expect("totals");
+    let totals = ctx.ledger().totals().expect("totals");
     assert_eq!(totals.calls, 1);
     assert_eq!(totals.credits, 1);
     assert_eq!(
@@ -455,7 +452,7 @@ async fn a_cache_hit_costs_nothing_and_says_so() {
             .and_then(Value::as_bool),
         Some(true)
     );
-    let totals = ctx.ledger.totals().expect("totals");
+    let totals = ctx.ledger().totals().expect("totals");
     assert_eq!(totals.cache_hits, 1);
     assert_eq!(totals.credits, 1);
 }
@@ -476,7 +473,7 @@ async fn a_reported_credit_count_is_not_charged_again_on_a_cache_hit() {
     for _ in 0..2 {
         call(&ctx, "search", json!({"q": "apple inc"})).await;
     }
-    let totals = ctx.ledger.totals().expect("totals");
+    let totals = ctx.ledger().totals().expect("totals");
     assert_eq!(totals.cache_hits, 1);
     assert_eq!(totals.credits, 2);
 }
@@ -765,7 +762,7 @@ async fn a_scrape_without_a_reported_price_books_the_maximum_estimate() {
     let ctx = context("scrape-estimate", &server.uri(), 0);
     let result = call(&ctx, "scrape", json!({"url": "https://example.org/page"})).await;
     assert_eq!(error_code(&result), None);
-    let ledger = std::fs::read_to_string(ctx.ledger.path()).expect("ledger");
+    let ledger = std::fs::read_to_string(ctx.ledger().path()).expect("ledger");
     assert!(
         ledger.contains("\"credits_estimated\":10"),
         "an unknown scrape price must keep the maximum estimate: {ledger}"
@@ -825,7 +822,7 @@ async fn a_recorded_call_survives_a_ledger_lock() {
     )
     .await;
     let ctx = context("locked-ledger", &server.uri(), 0);
-    let path = ctx.ledger.path().to_owned();
+    let path = ctx.ledger().path().to_owned();
     let holder = std::fs::OpenOptions::new()
         .read(true)
         .append(true)
@@ -974,20 +971,145 @@ async fn the_batch_tool_reports_each_query() {
 }
 
 #[tokio::test]
-async fn the_session_tool_reads_the_local_ledger() {
+async fn the_usage_tool_reads_the_local_ledger() {
     let server = serve(
         "POST",
         "/search",
         ResponseTemplate::new(200).set_body_json(fixture()),
     )
     .await;
-    let ctx = context("sessiontool", &server.uri(), 0);
+    let ctx = context("usagetool", &server.uri(), 0);
     call(&ctx, "search", json!({"q": "apple inc"})).await;
     let value = call(&ctx, "usage", json!({})).await;
     let body = value.get("structuredContent").expect("structured content");
     assert_eq!(body.get("calls").and_then(Value::as_u64), Some(1));
     assert_eq!(body.get("credits").and_then(Value::as_u64), Some(1));
     assert!(body.get("liveBalance").is_none());
+}
+
+#[tokio::test]
+async fn a_batch_above_the_query_limit_is_refused_before_any_request() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!([])))
+        .expect(0)
+        .mount(&server)
+        .await;
+    let ctx = context_with("batch-limit", &server.uri(), 0, true);
+    let queries: Vec<Value> = (0..101).map(|index| json!({"q": format!("q{index}")})).collect();
+    let value = call(&ctx, "batch", json!({"kind": "search", "queries": queries})).await;
+    assert_eq!(error_code(&value), Some("ownserp.bad_request"), "{value}");
+    let message = error_message(&value);
+    assert!(message.contains("queries holds 101 items"), "{message}");
+    let requests = server.received_requests().await.expect("recording");
+    assert!(requests.is_empty(), "no query may reach the upstream");
+}
+
+fn keyed_context(label: &str, base_url: &str) -> ToolContext {
+    let dir = std::env::temp_dir().join(format!("ownserp-keyed-{}-{label}", std::process::id()));
+    std::fs::create_dir_all(&dir).expect("temp dir");
+    let profile = dir.join("profile.toml");
+    std::fs::write(&profile, "").expect("profile");
+    let settings = Settings::load_with_keychain(
+        Overrides {
+            profile: Some(profile),
+            ledger_dir: Some(dir),
+            cache_ttl_secs: Some(0),
+            ..Overrides::default()
+        },
+        |name| (name == "SERPER_API_KEY").then(|| "test-key".to_owned()),
+        || Ok(None),
+    )
+    .expect("settings load");
+    ToolContext::with_base_url(settings, base_url).expect("context")
+}
+
+async fn live_usage(ctx: &ToolContext) -> Value {
+    let value = call(ctx, "usage", json!({"live": true})).await;
+    assert_eq!(value.get("isError"), Some(&Value::Bool(false)), "{value}");
+    value
+        .get("structuredContent")
+        .cloned()
+        .expect("structured content")
+}
+
+#[tokio::test]
+async fn a_live_usage_call_reads_the_account_balance() {
+    let server = serve(
+        "GET",
+        "/account",
+        ResponseTemplate::new(200).set_body_json(json!({"credits": 1234})),
+    )
+    .await;
+    let body = live_usage(&keyed_context("live-balance", &server.uri())).await;
+    assert_eq!(body.get("liveBalance").and_then(Value::as_u64), Some(1234));
+    assert!(body.get("liveBalanceError").is_none(), "{body}");
+}
+
+#[tokio::test]
+async fn a_live_usage_call_names_why_the_balance_was_not_read() {
+    let refused = serve("GET", "/account", ResponseTemplate::new(401)).await;
+    let empty = serve(
+        "GET",
+        "/account",
+        ResponseTemplate::new(200).set_body_json(json!({"plan": "starter"})),
+    )
+    .await;
+    let cases = [
+        (
+            keyed_context("live-refused", &refused.uri()),
+            "answered 401",
+        ),
+        (
+            keyed_context("live-empty", &empty.uri()),
+            "carried no credit balance",
+        ),
+        (
+            ToolContext::with_base_url(keyless_settings("live-keyless"), &empty.uri())
+                .expect("context"),
+            "no API key",
+        ),
+    ];
+    for (ctx, reason) in cases {
+        let body = live_usage(&ctx).await;
+        assert!(body.get("liveBalance").is_none(), "{body}");
+        let error = body
+            .get("liveBalanceError")
+            .and_then(Value::as_str)
+            .expect("liveBalanceError");
+        assert!(error.contains(reason), "{error}");
+    }
+}
+
+#[tokio::test]
+async fn a_held_ledger_lock_reports_the_last_known_usage_snapshot() {
+    let server = MockServer::start().await;
+    let ctx = context("usage-locked", &server.uri(), 0);
+    let holder = std::fs::OpenOptions::new()
+        .read(true)
+        .append(true)
+        .open(ctx.ledger().path())
+        .expect("holder");
+    holder.try_lock().expect("exclusive lock");
+    let releaser = std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_secs(7));
+        let _ = holder.unlock();
+    });
+    let value = call(&ctx, "usage", json!({})).await;
+    assert_eq!(value.get("isError"), Some(&Value::Bool(false)), "{value}");
+    assert_eq!(
+        value
+            .pointer("/structuredContent/ledger/creditsStale")
+            .and_then(Value::as_bool),
+        Some(true),
+        "{value}"
+    );
+    let text = value
+        .pointer("/content/0/text")
+        .and_then(Value::as_str)
+        .expect("summary text");
+    assert!(text.contains("last known snapshot"), "{text}");
+    let _ = releaser.join();
 }
 
 #[tokio::test]
@@ -1159,8 +1281,12 @@ async fn the_health_and_balance_probes_read_their_own_paths() {
     )
     .await;
     let ctx = context("probes", &server.uri(), 0);
-    assert!(ctx.client.health().await.is_some());
-    assert_eq!(ctx.client.account_probe().await, Some((200, Some(1234))));
+    let cancellation = CancellationToken::new();
+    assert!(ctx.client().health(&cancellation).await.is_some());
+    assert_eq!(
+        ctx.client().account_probe(&cancellation).await,
+        Some((200, Some(1234)))
+    );
 }
 
 #[tokio::test]
@@ -1168,12 +1294,16 @@ async fn a_failed_probe_reports_nothing() {
     let server = serve("GET", "/health", ResponseTemplate::new(503)).await;
     mount(&server, "GET", "/account", ResponseTemplate::new(401)).await;
     let ctx = context("probesfail", &server.uri(), 0);
-    assert!(ctx.client.health().await.is_none());
-    assert_eq!(ctx.client.account_probe().await, Some((401, None)));
+    let cancellation = CancellationToken::new();
+    assert!(ctx.client().health(&cancellation).await.is_none());
+    assert_eq!(
+        ctx.client().account_probe(&cancellation).await,
+        Some((401, None))
+    );
 }
 
 #[tokio::test]
-async fn the_health_tool_reports_the_service_state() {
+async fn the_status_tool_reports_the_service_state() {
     let server = serve(
         "GET",
         "/health",
@@ -1183,7 +1313,7 @@ async fn the_health_tool_reports_the_service_state() {
         })),
     )
     .await;
-    let ctx = context("health", &server.uri(), 0);
+    let ctx = context("status", &server.uri(), 0);
     let value = call(&ctx, "status", json!({})).await;
     assert_eq!(value.get("isError"), Some(&Value::Bool(false)), "{value}");
     let body = value.get("structuredContent").expect("structured content");
@@ -1213,7 +1343,7 @@ async fn reported_credits_replace_the_estimate() {
         Some(3),
         "the cost object carries the reported figure"
     );
-    let ledger = std::fs::read_to_string(ctx.ledger.path()).expect("ledger");
+    let ledger = std::fs::read_to_string(ctx.ledger().path()).expect("ledger");
     assert!(
         ledger.contains("\"credits_actual\":3"),
         "ledger was: {ledger}"

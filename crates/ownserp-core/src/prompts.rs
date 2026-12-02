@@ -1,6 +1,8 @@
 use rmcp::ErrorData as McpError;
 use rmcp::model::{GetPromptResult, JsonObject, Prompt, PromptArgument, PromptMessage, Role};
 
+use crate::text;
+
 pub(crate) const FIND_SOURCES: &str = "find_sources";
 pub(crate) const LOCAL_BUSINESS_LOOKUP: &str = "local_business_lookup";
 pub(crate) const CHECK_BUDGET: &str = "check_budget";
@@ -50,7 +52,7 @@ pub(crate) fn get(name: &str, arguments: Option<&JsonObject>) -> Result<GetPromp
         LOCAL_BUSINESS_LOOKUP => local_business_lookup(arguments)?,
         CHECK_BUDGET => check_budget(),
         other => {
-            let shown = crate::projection::cap(&crate::projection::sanitize(other), 64).0;
+            let shown = text::clean(other, text::LABEL_CHARS);
             return Err(McpError::invalid_params(
                 format!(
                     "no prompt is named {shown}; use one of: {FIND_SOURCES}, {LOCAL_BUSINESS_LOOKUP}, {CHECK_BUDGET}"
@@ -107,7 +109,7 @@ fn required(arguments: Option<&JsonObject>, name: &str) -> Result<String, McpErr
             None,
         ));
     };
-    let cleaned = crate::projection::cap(&crate::projection::sanitize(text), MAX_ARGUMENT_CHARS).0;
+    let cleaned = crate::text::clean(text, MAX_ARGUMENT_CHARS);
     let trimmed = cleaned.trim();
     if trimmed.is_empty() {
         return Err(missing(name));

@@ -457,7 +457,7 @@ pub struct ToolUsage {
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
-pub struct SessionOutput {
+pub struct UsageOutput {
     pub calls: u64,
     pub credits: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -534,7 +534,7 @@ impl<T> ListOutput<T> {
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
-pub struct HealthOutput {
+pub struct StatusOutput {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub status: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

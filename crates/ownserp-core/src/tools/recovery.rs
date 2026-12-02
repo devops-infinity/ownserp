@@ -2,7 +2,7 @@ use serde_json::{Map, Value, json};
 
 use crate::cost::Endpoint;
 use crate::error::Error;
-use crate::tools::specs::{ToolKind, ToolSpec};
+use crate::tools::specs::{STATUS_TOOL, ToolKind, ToolSpec, USAGE_TOOL};
 
 const MAX_NEXT_CALLS: usize = 3;
 const SMALLER_RESULT_COUNT: u8 = 10;
@@ -34,7 +34,7 @@ pub(crate) fn next_calls(
         Error::BudgetRefused(_) => {
             if spec.kind != ToolKind::Usage {
                 calls.push(NextCall {
-                    tool: "usage",
+                    tool: USAGE_TOOL,
                     arguments: json!({}),
                     reason: "Free: shows the credits spent and the budget left.".to_owned(),
                 });
@@ -57,7 +57,7 @@ pub(crate) fn next_calls(
 
 fn status_check(spec: &ToolSpec, reason: &str) -> Option<NextCall> {
     (spec.kind != ToolKind::Status).then(|| NextCall {
-        tool: "status",
+        tool: STATUS_TOOL,
         arguments: json!({}),
         reason: reason.to_owned(),
     })

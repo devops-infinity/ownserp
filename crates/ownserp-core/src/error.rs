@@ -2,6 +2,10 @@ use std::error::Error as StdError;
 
 use serde_json::{Value, json};
 
+use crate::text;
+
+const ERROR_MESSAGE_CHARS: usize = 500;
+
 pub type Result<T, E = Error> = std::result::Result<T, E>;
 
 pub(crate) mod code {
@@ -285,7 +289,7 @@ impl Error {
 
     pub fn to_json(&self) -> Value {
         let redacted = redact_paths(&self.to_string());
-        let message = crate::projection::cap(&crate::projection::sanitize(&redacted), 500).0;
+        let message = text::clean(&redacted, ERROR_MESSAGE_CHARS);
         let mut body = serde_json::Map::new();
         body.insert("code".to_owned(), json!(self.code()));
         body.insert("message".to_owned(), json!(message));
@@ -302,7 +306,7 @@ impl Error {
                 .causes()
                 .into_iter()
                 .take(3)
-                .map(|cause| crate::projection::cap(&crate::projection::sanitize(&cause), 300).0)
+                .map(|cause| text::clean(&cause, text::MESSAGE_CHARS))
                 .collect();
             if !causes.is_empty() {
                 body.insert("causes".to_owned(), json!(causes));

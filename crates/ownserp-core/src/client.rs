@@ -11,14 +11,17 @@ use url::Url;
 use crate::config::Settings;
 use crate::cost::{Endpoint, Host};
 use crate::error::{Error, Result};
+use crate::text::{self, MESSAGE_CHARS};
 
 const MAX_UPSTREAM_BYTES: usize = 4 * 1024 * 1024;
 pub(crate) const MAX_ATTEMPTS: u32 = 3;
 const BASE_BACKOFF_MS: u64 = 250;
 const MAX_JITTER_MS: u64 = 250;
 pub(crate) const BACKOFF_BUDGET_MS: u64 = backoff_budget_ms();
-const MAX_ERROR_MESSAGE_CHARS: usize = 300;
 const CONNECT_TIMEOUT_SECS: u64 = 5;
+const HEALTH_TIMEOUT_SECS: u64 = 5;
+pub(crate) const HEALTH_PATH: &str = "/health";
+const ACCOUNT_PATH: &str = "/account";
 const API_KEY_HEADER: &str = "X-API-KEY";
 const SCRUBBED_KEY: &str = "[redacted]";
 
@@ -91,10 +94,6 @@ impl SerperClient {
         Ok(client)
     }
 
-    pub fn has_api_key(&self) -> bool {
-        self.api_key.is_some()
-    }
-
     fn base_for(&self, host: Host) -> String {
         match &self.base_override {
             Some(base) => base.to_string(),
@@ -103,15 +102,6 @@ impl SerperClient {
     }
 
     pub async fn post(
-        &self,
-        endpoint: Endpoint,
-        body: &Value,
-        cancellation: &CancellationToken,
-    ) -> Result<Value> {
-        self.post_many(endpoint, body, cancellation).await
-    }
-
-    pub async fn post_many(
         &self,
         endpoint: Endpoint,
         body: &Value,
@@ -202,45 +192,39 @@ impl SerperClient {
     }
 
     fn timeout_for(&self, endpoint: Endpoint) -> Duration {
-        Duration::from_secs(crate::tools::specs::endpoint_timeout_secs(
-            endpoint,
-            self.request_timeout_secs,
-        ))
+        Duration::from_secs(endpoint.request_timeout_secs(self.request_timeout_secs))
     }
 
-    pub async fn health(&self) -> Option<Value> {
-        let url = format!("{}/health", self.base_for(Host::Api));
-        let response = self
+    pub async fn health(&self, cancellation: &CancellationToken) -> Option<Value> {
+        let url = format!("{}{HEALTH_PATH}", self.base_for(Host::Api));
+        let request = self
             .http
             .get(&url)
-            .timeout(Duration::from_secs(5))
-            .send()
-            .await
-            .ok()?;
+            .timeout(Duration::from_secs(HEALTH_TIMEOUT_SECS));
+        let response = probe(request, cancellation, "health").await?;
         if !response.status().is_success() {
             return None;
         }
-        let (_, bytes) = read_capped(response).await.ok()?;
-        serde_json::from_slice(&bytes).ok()
+        probe_body(response, "health").await
     }
 
-    pub async fn account_probe(&self) -> Option<(u16, Option<u64>)> {
+    pub async fn account_probe(
+        &self,
+        cancellation: &CancellationToken,
+    ) -> Option<(u16, Option<u64>)> {
         let api_key = self.attached_key()?;
-        let url = format!("{}/account", self.base_for(Host::Google));
-        let response = self
+        let url = format!("{}{ACCOUNT_PATH}", self.base_for(Host::Google));
+        let request = self
             .http
             .get(&url)
             .header(API_KEY_HEADER, api_key.clone())
-            .timeout(Duration::from_secs(5))
-            .send()
-            .await
-            .ok()?;
+            .timeout(Duration::from_secs(HEALTH_TIMEOUT_SECS));
+        let response = probe(request, cancellation, "account").await?;
         let status = response.status().as_u16();
         if !(200..300).contains(&status) {
             return Some((status, None));
         }
-        let (_, bytes) = read_capped(response).await.ok()?;
-        let body: Value = serde_json::from_slice(&bytes).ok()?;
+        let body = probe_body(response, "account").await?;
         let credits = body
             .get("credits")
             .or_else(|| body.get("balance"))
@@ -291,6 +275,44 @@ impl SerperClient {
                     return Err(Error::network("calling Serper", error));
                 }
             }
+        }
+    }
+}
+
+async fn probe(
+    request: reqwest::RequestBuilder,
+    cancellation: &CancellationToken,
+    name: &str,
+) -> Option<Response> {
+    let sent = tokio::select! {
+        result = request.send() => result,
+        () = cancellation.cancelled() => {
+            tracing::warn!(probe = name, "the probe was cancelled");
+            return None;
+        }
+    };
+    match sent {
+        Ok(response) => Some(response),
+        Err(error) => {
+            tracing::warn!(probe = name, %error, "the probe could not be sent");
+            None
+        }
+    }
+}
+
+async fn probe_body(response: Response, name: &str) -> Option<Value> {
+    let bytes = match read_capped(response).await {
+        Ok((_, bytes)) => bytes,
+        Err(error) => {
+            tracing::warn!(probe = name, %error, "the probe body could not be read");
+            return None;
+        }
+    };
+    match serde_json::from_slice(&bytes) {
+        Ok(body) => Some(body),
+        Err(error) => {
+            tracing::warn!(probe = name, %error, "the probe body is not JSON");
+            None
         }
     }
 }
@@ -396,8 +418,8 @@ async fn read_response(response: Response, scrub: impl Fn(&str) -> String) -> Re
         .get("message")
         .and_then(Value::as_str)
         .unwrap_or_else(|| status_text(code));
-    let cleaned = scrub(&crate::projection::sanitize(&scrub(raw)));
-    let (message, _) = crate::projection::cap(&cleaned, MAX_ERROR_MESSAGE_CHARS);
+    let cleaned = scrub(&text::sanitize(&scrub(raw)));
+    let (message, _) = text::cap(&cleaned, MESSAGE_CHARS);
     let exhausted = code == 400 && mentions_exhausted_credits(&message);
     if exhausted {
         return Err(Error::CreditsExhausted { message });
@@ -513,7 +535,7 @@ mod tests {
     #[test]
     fn a_client_builds_with_the_shared_tls_config() {
         let client = SerperClient::new(&settings()).expect("client");
-        assert!(client.has_api_key());
+        assert!(client.attached_key().is_some());
     }
 
     #[test]

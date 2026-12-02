@@ -10,6 +10,10 @@ use crate::types::{MapViewport, Preset, TextMode, TimeFilter};
 pub(crate) const MAX_BATCH_QUERIES: usize = 100;
 pub(crate) const MAX_RESOLVE_LINKS: usize = 100;
 pub(crate) const DEFAULT_RESULT_COUNT: u8 = 10;
+pub(crate) const MAX_QUERY_CHARS: usize = 2048;
+pub(crate) const MAX_URL_CHARS: usize = 2048;
+pub(crate) const MAX_RESULT_NUM: u8 = 100;
+pub(crate) const MAX_IDENTIFIER_CHARS: usize = 512;
 
 const QUERY: &str = "Search query, 1 to 2048 characters.";
 const COUNTRY: &str = "Two-letter country code the results come from, such as us.";
@@ -28,10 +32,41 @@ const FIELDS: &str = "How much of each result to return: minimal, standard (the 
 const RESULT_TEXT: &str =
     "Text part of the answer: summary, a one-line default, or full, the whole JSON.";
 
+pub trait PresentedArgs {
+    fn fields(&self) -> Option<Preset>;
+    fn result_text(&self) -> Option<TextMode>;
+
+    fn preset(&self) -> Preset {
+        self.fields().unwrap_or_default()
+    }
+
+    fn text_mode(&self) -> TextMode {
+        self.result_text().unwrap_or_default()
+    }
+}
+
+macro_rules! presented_args {
+    ($($args:ty),+ $(,)?) => {
+        $(
+            impl PresentedArgs for $args {
+                fn fields(&self) -> Option<Preset> {
+                    self.fields
+                }
+
+                fn result_text(&self) -> Option<TextMode> {
+                    self.result_text
+                }
+            }
+        )+
+    };
+}
+
+presented_args!(SearchArgs, ReviewsArgs, LensArgs, ScrapeArgs, BatchArgs);
+
 #[derive(Debug, Clone, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub struct SearchArgs {
-    #[schemars(description = QUERY, length(min = 1, max = 2048))]
+    #[schemars(description = QUERY, length(min = 1, max = MAX_QUERY_CHARS))]
     pub q: String,
     #[serde(default)]
     #[schemars(description = COUNTRY, length(min = 2, max = 2))]
@@ -40,7 +75,7 @@ pub struct SearchArgs {
     #[schemars(description = LANGUAGE, length(min = 2, max = 7))]
     pub hl: Option<String>,
     #[serde(default)]
-    #[schemars(description = RESULT_COUNT, range(min = 1, max = 100))]
+    #[schemars(description = RESULT_COUNT, range(min = 1, max = MAX_RESULT_NUM))]
     pub num: Option<u8>,
     #[serde(default)]
     #[schemars(description = PAGE, range(min = 1))]
@@ -69,49 +104,72 @@ pub struct SearchArgs {
 }
 
 impl SearchArgs {
-    pub fn preset(&self) -> Preset {
-        self.fields.unwrap_or_default()
-    }
-
-    pub fn text_mode(&self) -> TextMode {
-        self.result_text.unwrap_or_default()
-    }
-
     pub fn body(&self, endpoint: Endpoint, default_freshness: Option<TimeFilter>) -> Result<Value> {
-        let mut body = Map::new();
-        body.insert("q".to_owned(), Value::String(validate_query(&self.q)?));
-        insert_text(&mut body, "gl", self.gl.as_ref(), validate_code)?;
-        insert_text(&mut body, "hl", self.hl.as_ref(), validate_language)?;
-        if let Some(num) = self.num.or(default_result_count(endpoint)) {
-            body.insert("num".to_owned(), json!(within_hundred(num, "num")?));
-        }
-        if let Some(page) = self.page {
-            if page == 0 {
-                return Err(Error::InvalidArgs("page starts at 1".into()));
-            }
-            body.insert("page".to_owned(), json!(page));
-        }
-        let tbs = match self.tbs {
-            Some(filter) => Some(filter),
-            None if endpoint.accepts_freshness() => default_freshness,
-            None => None,
+        let fields = QueryFields {
+            q: &self.q,
+            gl: self.gl.as_ref(),
+            hl: self.hl.as_ref(),
+            num: self.num,
+            page: self.page,
+            tbs: self.tbs,
+            autocorrect: self.autocorrect,
+            location: self.location.as_ref(),
+            ll: self.ll.as_ref(),
         };
-        if let Some(value) = tbs.and_then(TimeFilter::as_str) {
-            body.insert("tbs".to_owned(), Value::String(value.to_owned()));
-        }
-        if let Some(autocorrect) = self.autocorrect {
-            body.insert("autocorrect".to_owned(), Value::Bool(autocorrect));
-        }
-        if let Some(location) = &self.location {
-            let location = crate::types::LocationQuery::try_from(location.clone())?;
-            body.insert("location".to_owned(), Value::String(location.into()));
-        }
-        if let Some(ll) = &self.ll {
-            body.insert("ll".to_owned(), Value::String(ll.as_str().to_owned()));
-        }
-        reject_unsupported(endpoint, &body)?;
-        Ok(Value::Object(body))
+        search_body(&fields, endpoint, default_freshness)
     }
+}
+
+struct QueryFields<'a> {
+    q: &'a str,
+    gl: Option<&'a String>,
+    hl: Option<&'a String>,
+    num: Option<u8>,
+    page: Option<u32>,
+    tbs: Option<TimeFilter>,
+    autocorrect: Option<bool>,
+    location: Option<&'a String>,
+    ll: Option<&'a MapViewport>,
+}
+
+fn search_body(
+    fields: &QueryFields<'_>,
+    endpoint: Endpoint,
+    default_freshness: Option<TimeFilter>,
+) -> Result<Value> {
+    let mut body = Map::new();
+    body.insert("q".to_owned(), Value::String(validate_query(fields.q)?));
+    insert_text(&mut body, "gl", fields.gl, validate_code)?;
+    insert_text(&mut body, "hl", fields.hl, validate_language)?;
+    if let Some(num) = fields.num.or(default_result_count(endpoint)) {
+        body.insert("num".to_owned(), json!(within_hundred(num, "num")?));
+    }
+    if let Some(page) = fields.page {
+        if page == 0 {
+            return Err(Error::InvalidArgs("page starts at 1".into()));
+        }
+        body.insert("page".to_owned(), json!(page));
+    }
+    let tbs = match fields.tbs {
+        Some(filter) => Some(filter),
+        None if endpoint.accepts_freshness() => default_freshness,
+        None => None,
+    };
+    if let Some(value) = tbs.and_then(TimeFilter::as_str) {
+        body.insert("tbs".to_owned(), Value::String(value.to_owned()));
+    }
+    if let Some(autocorrect) = fields.autocorrect {
+        body.insert("autocorrect".to_owned(), Value::Bool(autocorrect));
+    }
+    if let Some(location) = fields.location {
+        let location = crate::types::LocationQuery::try_from(location.clone())?;
+        body.insert("location".to_owned(), Value::String(location.into()));
+    }
+    if let Some(ll) = fields.ll {
+        body.insert("ll".to_owned(), Value::String(ll.as_str().to_owned()));
+    }
+    reject_unsupported(endpoint, &body)?;
+    Ok(Value::Object(body))
 }
 
 fn default_result_count(endpoint: Endpoint) -> Option<u8> {
@@ -149,11 +207,11 @@ fn insert_text(
 }
 
 fn within_hundred(value: u8, field: &str) -> Result<u8> {
-    if (1..=100).contains(&value) {
+    if (1..=MAX_RESULT_NUM).contains(&value) {
         Ok(value)
     } else {
         Err(Error::InvalidArgs(format!(
-            "{field} {value} is outside 1..100"
+            "{field} {value} is outside 1..{MAX_RESULT_NUM}"
         )))
     }
 }
@@ -163,10 +221,10 @@ fn validate_query(raw: &str) -> Result<String> {
     if trimmed.is_empty() {
         return Err(Error::InvalidArgs("q is empty".into()));
     }
-    if trimmed.chars().count() > 2048 {
-        return Err(Error::InvalidArgs(
-            "q is longer than 2048 characters".into(),
-        ));
+    if trimmed.chars().count() > MAX_QUERY_CHARS {
+        return Err(Error::InvalidArgs(format!(
+            "q is longer than {MAX_QUERY_CHARS} characters"
+        )));
     }
     Ok(trimmed.to_owned())
 }
@@ -220,19 +278,19 @@ pub struct ReviewsArgs {
     #[serde(default)]
     #[schemars(
         description = "Google cid of the place; pass exactly one of cid, fid, or placeId.",
-        length(min = 1, max = 512)
+        length(min = 1, max = MAX_IDENTIFIER_CHARS)
     )]
     pub cid: Option<String>,
     #[serde(default)]
     #[schemars(
         description = "Google fid of the place; pass exactly one of cid, fid, or placeId.",
-        length(min = 1, max = 512)
+        length(min = 1, max = MAX_IDENTIFIER_CHARS)
     )]
     pub fid: Option<String>,
     #[serde(default)]
     #[schemars(
         description = "Place ID from the places or maps tool; pass exactly one of cid, fid, or placeId.",
-        length(min = 1, max = 512)
+        length(min = 1, max = MAX_IDENTIFIER_CHARS)
     )]
     pub place_id: Option<String>,
     #[serde(default)]
@@ -244,25 +302,25 @@ pub struct ReviewsArgs {
     #[serde(default)]
     #[schemars(
         description = "Cursor from the nextPageToken of the previous page.",
-        length(min = 1, max = 512)
+        length(min = 1, max = MAX_IDENTIFIER_CHARS)
     )]
     pub next_page_token: Option<String>,
     #[serde(default)]
     #[schemars(
         description = "Review order, passed to Serper unchanged, such as newest.",
-        length(min = 1, max = 512)
+        length(min = 1, max = MAX_IDENTIFIER_CHARS)
     )]
     pub sort_by: Option<String>,
     #[serde(default)]
     #[schemars(
         description = "Review topic ID, passed to Serper unchanged, to narrow the reviews to one topic.",
-        length(min = 1, max = 512)
+        length(min = 1, max = MAX_IDENTIFIER_CHARS)
     )]
     pub topic_id: Option<String>,
     #[serde(default)]
     #[schemars(
         description = "Number of reviews to ask for, 1 to 100.",
-        range(min = 1, max = 100)
+        range(min = 1, max = MAX_RESULT_NUM)
     )]
     pub num: Option<u8>,
     #[serde(default)]
@@ -274,14 +332,6 @@ pub struct ReviewsArgs {
 }
 
 impl ReviewsArgs {
-    pub fn preset(&self) -> Preset {
-        self.fields.unwrap_or_default()
-    }
-
-    pub fn text_mode(&self) -> TextMode {
-        self.result_text.unwrap_or_default()
-    }
-
     pub fn body(&self) -> Result<Value> {
         let identifiers = [&self.cid, &self.fid, &self.place_id]
             .iter()
@@ -315,7 +365,7 @@ impl ReviewsArgs {
 
 fn identifier(raw: &str, field: &str) -> Result<String> {
     let trimmed = raw.trim();
-    if trimmed.is_empty() || trimmed.chars().count() > 512 {
+    if trimmed.is_empty() || trimmed.chars().count() > MAX_IDENTIFIER_CHARS {
         return Err(Error::InvalidArgs(format!("{field} is empty or too long")));
     }
     if trimmed.chars().any(char::is_control) {
@@ -331,7 +381,7 @@ fn identifier(raw: &str, field: &str) -> Result<String> {
 pub struct LensArgs {
     #[schemars(
         description = "Public http or https URL of the image, up to 2048 characters.",
-        length(min = 1, max = 2048)
+        length(min = 1, max = MAX_URL_CHARS)
     )]
     pub url: String,
     #[serde(default)]
@@ -349,14 +399,6 @@ pub struct LensArgs {
 }
 
 impl LensArgs {
-    pub fn preset(&self) -> Preset {
-        self.fields.unwrap_or_default()
-    }
-
-    pub fn text_mode(&self) -> TextMode {
-        self.result_text.unwrap_or_default()
-    }
-
     pub fn body(&self) -> Result<Value> {
         let mut body = Map::new();
         body.insert("url".to_owned(), Value::String(valid_url(&self.url)?));
@@ -371,7 +413,7 @@ impl LensArgs {
 pub struct ScrapeArgs {
     #[schemars(
         description = "Public http or https URL of the page, up to 2048 characters.",
-        length(min = 1, max = 2048)
+        length(min = 1, max = MAX_URL_CHARS)
     )]
     pub url: String,
     #[serde(default)]
@@ -395,14 +437,6 @@ pub struct ScrapeArgs {
 }
 
 impl ScrapeArgs {
-    pub fn preset(&self) -> Preset {
-        self.fields.unwrap_or_default()
-    }
-
-    pub fn text_mode(&self) -> TextMode {
-        self.result_text.unwrap_or_default()
-    }
-
     pub fn body(&self) -> Result<Value> {
         let mut body = Map::new();
         body.insert("url".to_owned(), Value::String(valid_url(&self.url)?));
@@ -444,10 +478,10 @@ fn valid_url(raw: &str) -> Result<String> {
         ));
     }
     let normalized = parsed.as_str().to_owned();
-    if normalized.chars().count() > 2048 {
-        return Err(Error::InvalidArgs(
-            "url is longer than 2048 characters".into(),
-        ));
+    if normalized.chars().count() > MAX_URL_CHARS {
+        return Err(Error::InvalidArgs(format!(
+            "url is longer than {MAX_URL_CHARS} characters"
+        )));
     }
     Ok(normalized)
 }
@@ -457,13 +491,13 @@ fn valid_url(raw: &str) -> Result<String> {
 pub struct LocationsArgs {
     #[schemars(
         description = "Place term to look up, such as dhaka; 1 to 2048 characters.",
-        length(min = 1, max = 2048)
+        length(min = 1, max = MAX_QUERY_CHARS)
     )]
     pub q: String,
     #[serde(default)]
     #[schemars(
         description = "Most location names to return, 1 to 100.",
-        range(min = 1, max = 100)
+        range(min = 1, max = MAX_RESULT_NUM)
     )]
     pub limit: Option<u8>,
 }
@@ -484,7 +518,7 @@ impl LocationsArgs {
 pub struct ResolveArgs {
     #[schemars(
         description = "Google redirect links from a recent search, 1 to 100 links of the form https://www.google.com/goto?...",
-        length(min = 1, max = 100)
+        length(min = 1, max = MAX_RESOLVE_LINKS)
     )]
     pub links: Vec<String>,
 }
@@ -560,7 +594,7 @@ impl BatchKind {
 #[derive(Debug, Clone, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub struct BatchQueryArgs {
-    #[schemars(description = QUERY, length(min = 1, max = 2048))]
+    #[schemars(description = QUERY, length(min = 1, max = MAX_QUERY_CHARS))]
     pub q: String,
     #[serde(default)]
     #[schemars(description = COUNTRY, length(min = 2, max = 2))]
@@ -569,7 +603,7 @@ pub struct BatchQueryArgs {
     #[schemars(description = LANGUAGE, length(min = 2, max = 7))]
     pub hl: Option<String>,
     #[serde(default)]
-    #[schemars(description = RESULT_COUNT, range(min = 1, max = 100))]
+    #[schemars(description = RESULT_COUNT, range(min = 1, max = MAX_RESULT_NUM))]
     pub num: Option<u8>,
     #[serde(default)]
     #[schemars(description = PAGE, range(min = 1))]
@@ -590,21 +624,18 @@ pub struct BatchQueryArgs {
 
 impl BatchQueryArgs {
     fn body(&self, endpoint: Endpoint, default_freshness: Option<TimeFilter>) -> Result<Value> {
-        SearchArgs {
-            q: self.q.clone(),
-            gl: self.gl.clone(),
-            hl: self.hl.clone(),
+        let fields = QueryFields {
+            q: &self.q,
+            gl: self.gl.as_ref(),
+            hl: self.hl.as_ref(),
             num: self.num,
             page: self.page,
             tbs: self.tbs,
             autocorrect: self.autocorrect,
-            resolve_links: None,
-            location: self.location.clone(),
-            ll: self.ll.clone(),
-            fields: None,
-            result_text: None,
-        }
-        .body(endpoint, default_freshness)
+            location: self.location.as_ref(),
+            ll: self.ll.as_ref(),
+        };
+        search_body(&fields, endpoint, default_freshness)
     }
 }
 
@@ -615,7 +646,7 @@ pub struct BatchArgs {
     pub kind: BatchKind,
     #[schemars(
         description = "Queries to run, 1 to 100, each with its own q and filters.",
-        length(min = 1, max = 100)
+        length(min = 1, max = MAX_BATCH_QUERIES)
     )]
     pub queries: Vec<BatchQueryArgs>,
     #[serde(default)]
@@ -627,23 +658,9 @@ pub struct BatchArgs {
 }
 
 impl BatchArgs {
-    pub fn preset(&self) -> Preset {
-        self.fields.unwrap_or_default()
-    }
-
-    pub fn text_mode(&self) -> TextMode {
-        self.result_text.unwrap_or_default()
-    }
-
     pub fn bodies(&self, default_freshness: Option<TimeFilter>) -> Result<Vec<Value>> {
         if self.queries.is_empty() {
             return Err(Error::InvalidArgs("queries is empty".into()));
-        }
-        if self.queries.len() > MAX_BATCH_QUERIES {
-            return Err(Error::InvalidArgs(format!(
-                "queries holds {} items, above the {MAX_BATCH_QUERIES} limit",
-                self.queries.len()
-            )));
         }
         self.queries
             .iter()
@@ -654,7 +671,7 @@ impl BatchArgs {
 
 #[derive(Debug, Clone, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
-pub struct SessionArgs {
+pub struct UsageArgs {
     #[serde(default)]
     #[schemars(
         description = "Set true to also ask Serper for the account balance, a network call."
@@ -664,7 +681,7 @@ pub struct SessionArgs {
 
 #[derive(Debug, Clone, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
-pub struct HealthArgs {}
+pub struct StatusArgs {}
 
 #[cfg(test)]
 mod tests {
@@ -820,16 +837,28 @@ mod tests {
     fn a_resolve_body_refuses_no_links_a_crowd_or_a_non_http_link() {
         let empty: ResolveArgs =
             serde_json::from_value(serde_json::json!({"links": []})).expect("parse");
-        assert!(empty.body().is_err());
+        assert_eq!(
+            empty.body().expect_err("no links").to_string(),
+            "invalid arguments: links is empty"
+        );
         let crowd: ResolveArgs = serde_json::from_value(serde_json::json!({
             "links": vec!["https://www.google.com/goto?url=a"; MAX_RESOLVE_LINKS + 1]
         }))
         .expect("parse");
-        assert!(crowd.body().is_err());
+        assert_eq!(
+            crowd.body().expect_err("too many links").to_string(),
+            format!(
+                "invalid arguments: links holds {} items, above the {MAX_RESOLVE_LINKS} limit",
+                MAX_RESOLVE_LINKS + 1
+            )
+        );
         let bad: ResolveArgs =
             serde_json::from_value(serde_json::json!({"links": ["ftp://example.org/a"]}))
                 .expect("parse");
-        assert!(bad.body().is_err());
+        assert_eq!(
+            bad.body().expect_err("ftp link").to_string(),
+            "invalid arguments: url must start with http:// or https://"
+        );
     }
 
     #[test]
@@ -899,11 +928,11 @@ mod tests {
     }
 
     #[test]
-    fn the_session_tool_parses_the_live_flag() {
-        let live: SessionArgs =
+    fn the_usage_tool_parses_the_live_flag() {
+        let live: UsageArgs =
             serde_json::from_value(serde_json::json!({"live": true})).expect("parse");
         assert_eq!(live.live, Some(true));
-        let default: SessionArgs = serde_json::from_value(serde_json::json!({})).expect("parse");
+        let default: UsageArgs = serde_json::from_value(serde_json::json!({})).expect("parse");
         assert_eq!(default.live, None);
     }
 
@@ -931,7 +960,10 @@ mod tests {
         let empty: BatchArgs =
             serde_json::from_value(serde_json::json!({"kind": "search", "queries": []}))
                 .expect("parse");
-        assert!(empty.bodies(None).is_err());
+        assert_eq!(
+            empty.bodies(None).expect_err("no queries").to_string(),
+            "invalid arguments: queries is empty"
+        );
         let one: BatchArgs = serde_json::from_value(
             serde_json::json!({"kind": "search", "queries": [{"q": "a"}, {"q": "b"}]}),
         )

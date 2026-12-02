@@ -92,12 +92,6 @@ impl From<MapViewport> for String {
 #[serde(try_from = "String", into = "String")]
 pub struct LocationQuery(String);
 
-impl LocationQuery {
-    pub fn as_str(&self) -> &str {
-        &self.0
-    }
-}
-
 impl TryFrom<String> for LocationQuery {
     type Error = Error;
 

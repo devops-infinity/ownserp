@@ -10,7 +10,13 @@ use crate::error::{Error, Result};
 
 const ENTRY_OVERHEAD_BYTES: usize = 128;
 
-type FlightAnswer = Option<Arc<Value>>;
+#[derive(Debug, Clone)]
+pub struct CachedBody {
+    pub body: Arc<Value>,
+    pub bytes: usize,
+}
+
+type FlightAnswer = Option<CachedBody>;
 type Flights = HashMap<String, watch::Sender<FlightAnswer>>;
 
 pub(crate) enum Flight<'a> {
@@ -24,11 +30,11 @@ pub(crate) struct FlightLead<'a> {
 }
 
 impl FlightLead<'_> {
-    pub(crate) fn finish(mut self, body: &Arc<Value>) {
+    pub(crate) fn finish(mut self, answer: &CachedBody) {
         if let Some(key) = self.key.take()
             && let Some(sender) = self.cache.lock_flights().remove(&key)
         {
-            sender.send_replace(Some(Arc::clone(body)));
+            sender.send_replace(Some(answer.clone()));
         }
     }
 }
@@ -43,7 +49,7 @@ impl Drop for FlightLead<'_> {
 
 pub(crate) enum Joined<'a> {
     Lead(FlightLead<'a>),
-    Shared(Arc<Value>),
+    Shared(CachedBody),
 }
 
 pub(crate) struct FlightWait(watch::Receiver<FlightAnswer>);
@@ -69,7 +75,7 @@ impl FlightWait {
 
 #[derive(Debug)]
 struct Entry {
-    body: Arc<Value>,
+    body: CachedBody,
     stored_at: Instant,
     bytes: usize,
     generation: u64,
@@ -154,7 +160,7 @@ impl ResponseCache {
         }
     }
 
-    pub fn get(&self, key: &str) -> Option<(Arc<Value>, u64)> {
+    pub fn get(&self, key: &str) -> Option<(CachedBody, u64)> {
         if !self.enabled() {
             return None;
         }
@@ -168,7 +174,7 @@ impl ResponseCache {
             }
             return None;
         }
-        Some((Arc::clone(&entry.body), age.as_secs()))
+        Some((entry.body.clone(), age.as_secs()))
     }
 
     #[cfg(test)]
@@ -187,20 +193,16 @@ impl ResponseCache {
         }
     }
 
-    pub fn put(&self, key: String, body: Arc<Value>) -> Result<()> {
+    pub fn put(&self, key: String, body: CachedBody) {
         if !self.enabled() {
-            return Ok(());
+            return;
         }
-        let bytes = serde_json::to_vec(body.as_ref())
-            .map_err(|error| Error::Json {
-                context: "measuring a cached response",
-                source: error,
-            })?
-            .len()
+        let bytes = body
+            .bytes
             .saturating_add(key.len().saturating_mul(2))
             .saturating_add(ENTRY_OVERHEAD_BYTES);
         if bytes > self.max_bytes {
-            return Ok(());
+            return;
         }
         let mut state = self.lock();
         if let Some(replaced) = state.entries.remove(&key) {
@@ -233,7 +235,6 @@ impl ResponseCache {
             }
         }
         prune_stale_order(&mut state);
-        Ok(())
     }
 }
 
@@ -253,8 +254,16 @@ mod tests {
     use super::*;
     use serde_json::json;
 
+    fn cached(body: Value) -> CachedBody {
+        let bytes = serde_json::to_vec(&body).expect("measure").len();
+        CachedBody {
+            body: Arc::new(body),
+            bytes,
+        }
+    }
+
     fn store(cache: &ResponseCache, key: &str, body: Value) {
-        cache.put(key.to_owned(), Arc::new(body)).expect("put");
+        cache.put(key.to_owned(), cached(body));
     }
 
     fn lead_and_follow(cache: &ResponseCache) -> (FlightLead<'_>, FlightWait) {
@@ -273,14 +282,10 @@ mod tests {
     #[test]
     fn the_byte_cap_evicts_the_oldest_entry() {
         let cache = ResponseCache::new(60, 500);
-        let body = Arc::new(json!({"x": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}));
-        cache
-            .put("first".to_owned(), Arc::clone(&body))
-            .expect("put");
-        cache
-            .put("second".to_owned(), Arc::clone(&body))
-            .expect("put");
-        cache.put("third".to_owned(), body).expect("put");
+        let body = cached(json!({"x": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}));
+        cache.put("first".to_owned(), body.clone());
+        cache.put("second".to_owned(), body.clone());
+        cache.put("third".to_owned(), body);
         assert!(cache.get("first").is_none());
         assert!(cache.get("third").is_some());
     }
@@ -289,11 +294,9 @@ mod tests {
     fn a_long_run_of_inserts_stays_under_the_byte_cap() {
         let cap = 4 * 1024;
         let cache = ResponseCache::new(600, cap);
-        let body = Arc::new(json!({"x": "a".repeat(200)}));
+        let body = cached(json!({"x": "a".repeat(200)}));
         for index in 0..10_000 {
-            cache
-                .put(format!("key-{index}"), Arc::clone(&body))
-                .expect("put");
+            cache.put(format!("key-{index}"), body.clone());
         }
         let (entries, bytes) = cache.usage();
         assert!(
@@ -309,8 +312,7 @@ mod tests {
     fn an_entry_larger_than_the_cap_is_not_stored() {
         let cache = ResponseCache::new(60, 300);
         store(&cache, "small", json!({"a": 1}));
-        let oversized = Arc::new(json!({"big": "a".repeat(400)}));
-        cache.put("big".to_owned(), oversized).expect("put");
+        cache.put("big".to_owned(), cached(json!({"big": "a".repeat(400)})));
         assert!(
             cache.get("small").is_some(),
             "an oversized entry must not empty the cache"
@@ -340,8 +342,9 @@ mod tests {
     fn a_hit_reports_its_age() {
         let cache = ResponseCache::new(60, 1024);
         store(&cache, "k", json!({"a": 1}));
-        let (body, age) = cache.get("k").expect("hit");
-        assert_eq!(*body, json!({"a": 1}));
+        let (hit, age) = cache.get("k").expect("hit");
+        assert_eq!(*hit.body, json!({"a": 1}));
+        assert_eq!(hit.bytes, 7);
         assert_eq!(age, 0);
     }
 
@@ -363,14 +366,14 @@ mod tests {
     async fn a_follower_gets_the_leader_answer_even_with_the_cache_off_and_nothing_is_stored() {
         let cache = ResponseCache::new(0, 4096);
         let (lead, wait) = lead_and_follow(&cache);
-        let body = Arc::new(json!({"a": 1}));
-        lead.finish(&body);
+        lead.finish(&cached(json!({"a": 1})));
         let shared = wait
             .answer(&CancellationToken::new())
             .await
             .expect("answer")
             .expect("the leader's body");
-        assert_eq!(*shared, json!({"a": 1}));
+        assert_eq!(*shared.body, json!({"a": 1}));
+        assert_eq!(shared.bytes, 7);
         assert!(cache.get("k").is_none());
         let _next = leader(cache.begin_flight("k"));
     }
@@ -399,7 +402,7 @@ mod tests {
                     match cache.join_flight("k", &CancellationToken::new()).await {
                         Ok(Joined::Lead(next)) => {
                             tokio::time::sleep(Duration::from_millis(50)).await;
-                            next.finish(&Arc::new(json!({"a": 1})));
+                            next.finish(&cached(json!({"a": 1})));
                             "lead"
                         }
                         Ok(Joined::Shared(_)) => "shared",
@@ -448,11 +451,9 @@ mod tests {
     #[test]
     fn replacing_a_key_does_not_grow_the_order_queue_without_bound() {
         let cache = ResponseCache::new(600, 4096);
-        let body = Arc::new(json!({"a": 1}));
+        let body = cached(json!({"a": 1}));
         for _ in 0..10_000 {
-            cache
-                .put("same-key".to_owned(), Arc::clone(&body))
-                .expect("put");
+            cache.put("same-key".to_owned(), body.clone());
         }
         assert!(
             cache.order_len() < 200,

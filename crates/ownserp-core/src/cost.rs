@@ -40,6 +40,7 @@ pub enum Endpoint {
 
 pub const BATCH_MULTIPLIER: u32 = 3;
 pub(crate) const SCRAPE_RESERVATION_CREDITS: u32 = 10;
+const RESOLVE_TIMEOUT_SECS: u64 = 90;
 
 impl Endpoint {
     pub const fn path(self) -> &'static str {
@@ -77,6 +78,20 @@ impl Endpoint {
             Self::Scrape => CreditCost::new(2),
             Self::Locations | Self::Resolve => CreditCost::new(0),
             _ => CreditCost::new(1),
+        }
+    }
+
+    pub const fn timeout_override_secs(self) -> Option<u64> {
+        match self {
+            Self::Resolve => Some(RESOLVE_TIMEOUT_SECS),
+            _ => None,
+        }
+    }
+
+    pub const fn request_timeout_secs(self, profile_secs: u64) -> u64 {
+        match self.timeout_override_secs() {
+            Some(secs) if secs > profile_secs => secs,
+            _ => profile_secs,
         }
     }
 
@@ -165,6 +180,14 @@ mod tests {
     fn an_unset_custom_rate_stays_unknown() {
         assert_eq!(usd_for_call(1, PackTier::Custom, None), None);
         assert_eq!(usd_for_credits(500, PackTier::Custom, None), None);
+    }
+
+    #[test]
+    fn resolve_waits_longer_than_the_default_and_never_less_than_the_profile() {
+        assert_eq!(Endpoint::Resolve.request_timeout_secs(30), 90);
+        assert_eq!(Endpoint::Resolve.request_timeout_secs(300), 300);
+        assert_eq!(Endpoint::Search.request_timeout_secs(45), 45);
+        assert_eq!(Endpoint::Search.timeout_override_secs(), None);
     }
 
     #[test]

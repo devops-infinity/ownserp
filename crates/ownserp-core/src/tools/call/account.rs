@@ -1,0 +1,192 @@
+use std::time::Instant;
+
+use rmcp::model::CallToolResult;
+use serde_json::{Map, Value};
+use tokio_util::sync::CancellationToken;
+
+use super::ToolContext;
+use super::record::{
+    Attempt, Payload, append_call_or_log, args_hash, cost_info, deliver, measure,
+    placeholder_cost, recorded, tool_result, usd_text,
+};
+use crate::client::HEALTH_PATH;
+use crate::cost::usd_for_credits;
+use crate::error::{Error, Result, json};
+use crate::ledger::Totals;
+use crate::projection;
+use crate::response::{LedgerHealth, StatusOutput, ToolUsage, UsageOutput};
+use crate::text::{self, LABEL_CHARS};
+use crate::tools::args::{StatusArgs, UsageArgs};
+use crate::tools::specs::STATUS_TOOL;
+use crate::types::TextMode;
+
+pub(super) async fn status(
+    ctx: &ToolContext,
+    _args: StatusArgs,
+    cancellation: &CancellationToken,
+) -> Result<CallToolResult> {
+    let hashed = args_hash(ctx, &Value::Object(Map::new()))?;
+    let attempt = Attempt {
+        tool: STATUS_TOOL,
+        endpoint: HEALTH_PATH,
+        args_hash: &hashed,
+        credits: 0,
+        started: Instant::now(),
+    };
+    let outcome = match ctx.client.health(cancellation).await {
+        Some(answer) => Ok(answer),
+        None if cancellation.is_cancelled() => Err(Error::Cancelled),
+        None => Err(Error::Upstream {
+            status: 503,
+            message: "api.serper.dev/health did not answer".to_owned(),
+        }),
+    };
+    let health = recorded(ctx, &attempt, outcome).await?;
+    let service_status = health
+        .get("status")
+        .and_then(Value::as_str)
+        .map(|raw| text::clean(raw, LABEL_CHARS));
+    let info = health.get("info").map(projection::sanitize_value);
+    let response_bytes = measure(&health)?;
+    append_call_or_log(ctx, attempt.success(Some(0), response_bytes as u64), None).await;
+    let output = StatusOutput {
+        status: service_status.clone(),
+        info,
+        cost: placeholder_cost(),
+    };
+    let payload =
+        Payload::measured(serde_json::to_value(&output).map_err(json("shaping a result"))?)?;
+    let cost = cost_info(ctx, 0, None);
+    deliver(payload, &cost, TextMode::Summary, |_| {
+        format!(
+            "service status: {}",
+            service_status.as_deref().unwrap_or("unknown")
+        )
+    })
+}
+
+pub(super) async fn usage(
+    ctx: &ToolContext,
+    args: UsageArgs,
+    cancellation: &CancellationToken,
+) -> Result<CallToolResult> {
+    let (totals, pending, stale) = read_totals(ctx).await;
+    let per_tool = tool_usage(&totals);
+    let (live_balance, live_balance_error) = if args.live.unwrap_or(false) {
+        live_balance(ctx, cancellation).await
+    } else {
+        (None, None)
+    };
+    let committed = ctx.ledger.committed_credits();
+    let budget_remaining = ctx
+        .settings
+        .session_budget_credits()
+        .map(|budget| budget.saturating_sub(committed.saturating_add(pending)));
+    let ledger = ledger_health(ctx, stale);
+    let lost = ledger.lost;
+    let output = UsageOutput {
+        calls: totals.calls,
+        credits: totals.credits,
+        usd: usd_for_credits(
+            totals.credits,
+            ctx.settings.pack(),
+            ctx.settings.usd_per_1k(),
+        ),
+        tokens: totals.tokens,
+        tokens_saved: totals.tokens_saved,
+        cache_hits: totals.cache_hits,
+        per_tool,
+        budget_credits: ctx.settings.session_budget_credits(),
+        budget_remaining,
+        live_balance,
+        live_balance_error,
+        ledger: Some(ledger),
+    };
+    let payload = serde_json::to_value(&output).map_err(json("shaping a result"))?;
+    Ok(tool_result(payload, usage_text(&output, stale, lost)))
+}
+
+fn tool_usage(totals: &Totals) -> Vec<ToolUsage> {
+    totals
+        .per_tool
+        .iter()
+        .map(|(tool, entry)| ToolUsage {
+            tool: text::clean(tool, LABEL_CHARS),
+            calls: entry.calls,
+            credits: entry.credits,
+            tokens: entry.tokens,
+            cache_hits: entry.cache_hits,
+        })
+        .collect()
+}
+
+fn usage_text(output: &UsageOutput, stale: bool, lost: u64) -> String {
+    let mut line = format!(
+        "{} calls; {} credits ({}); {} tokens, {} saved",
+        output.calls,
+        output.credits,
+        usd_text(output.usd),
+        output.tokens,
+        output.tokens_saved
+    );
+    if stale {
+        line.push_str("; the ledger totals are the last known snapshot");
+    }
+    if lost > 0 {
+        line.push_str(&format!("; {lost} earlier calls could not be recorded"));
+    }
+    line
+}
+
+async fn read_totals(ctx: &ToolContext) -> (Totals, u64, bool) {
+    let ledger = ctx.ledger.clone();
+    match tokio::task::spawn_blocking(move || (ledger.totals(), ledger.pending())).await {
+        Ok((Ok(totals), pending)) => (totals, pending, false),
+        Ok((Err(error), pending)) => {
+            tracing::warn!(
+                %error,
+                "the ledger totals could not be caught up; reporting the last known snapshot"
+            );
+            (ctx.ledger.snapshot(), pending, true)
+        }
+        Err(join_error) => {
+            tracing::warn!(
+                %join_error,
+                "the ledger task failed; reporting the last known snapshot"
+            );
+            (ctx.ledger.snapshot(), ctx.ledger.pending(), true)
+        }
+    }
+}
+
+async fn live_balance(
+    ctx: &ToolContext,
+    cancellation: &CancellationToken,
+) -> (Option<u64>, Option<String>) {
+    match ctx.client.account_probe(cancellation).await {
+        None => (
+            None,
+            Some("not read: no API key is attached to this client".to_owned()),
+        ),
+        Some((_, Some(credits))) => (Some(credits), None),
+        Some((status, None)) if !(200..300).contains(&status) => (
+            None,
+            Some(format!("not read: the account probe answered {status}")),
+        ),
+        Some((_, None)) => (
+            None,
+            Some("not read: the account probe carried no credit balance".to_owned()),
+        ),
+    }
+}
+
+fn ledger_health(ctx: &ToolContext, stale: bool) -> LedgerHealth {
+    LedgerHealth {
+        healthy: ctx.ledger.healthy(),
+        queued: ctx.ledger.queued(),
+        queued_oldest_secs: ctx.ledger.queued_oldest_secs(),
+        lost: ctx.ledger.lost(),
+        lost_credits: ctx.ledger.lost_credits(),
+        credits_stale: stale,
+    }
+}
