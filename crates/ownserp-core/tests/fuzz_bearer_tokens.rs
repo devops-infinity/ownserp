@@ -59,8 +59,8 @@ fn write_private(path: &Path, bytes: &[u8]) {
     std::fs::write(path, bytes).expect("token file");
 }
 
-fn token_file() -> PathBuf {
-    SCRATCH.join("tokens")
+fn token_file(label: &str) -> PathBuf {
+    SCRATCH.join(format!("tokens-{label}"))
 }
 
 fn secret_token(index: usize) -> impl Strategy<Value = String> {
@@ -227,7 +227,7 @@ proptest! {
         (pool, raw) in mixed_list(),
         as_lines in any::<bool>(),
     ) {
-        let path = token_file();
+        let path = token_file("bytes");
         let body = if as_lines { raw.replace(',', "\n").into_bytes() } else { bytes };
         write_private(&path, &body);
         let file = path.display().to_string();
@@ -245,7 +245,7 @@ proptest! {
         pairs in unique_list(),
         comments in prop::collection::vec("#[^\n]{0,20}", 0..3),
     ) {
-        let path = token_file();
+        let path = token_file("round-trip");
         let mut body = comments.join("\n");
         for (name, token) in &pairs {
             body.push_str(&format!("\n  {name}:{token}  \n\n"));
