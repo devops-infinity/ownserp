@@ -94,6 +94,7 @@ fn resolve(
     if !settings.spending_is_capped() {
         warnings.push(UNCAPPED_SPEND_WARNING.to_owned());
     }
+    warnings.extend(settings.per_call_ceiling_warning());
     let ledger_dir = settings.ledger_dir();
     if !ledger_dir.as_os_str().is_empty() {
         let (ledger_problems, ledger_warnings) = ledger_checks(ledger_dir);
@@ -651,6 +652,76 @@ mod tests {
             ));
             assert!(capped.warnings.is_empty(), "{name}: {:?}", capped.warnings);
         }
+    }
+
+    #[test]
+    fn spend_cap_the_http_preview_refuses_an_open_bind_without_a_budget() {
+        let open_bind = || Overrides {
+            http: Some(true),
+            bind: Some("0.0.0.0:8777".to_owned()),
+            ..Overrides::default()
+        };
+        let token = (
+            "OWNSERP_BEARER_TOKENS",
+            "ci:cccccccccccccccccccccccccccccccccccc",
+        );
+        let uncapped = finished(report(
+            "spend-cap-uncapped",
+            &[("SERPER_API_KEY", "abcdefgh-test-key"), token],
+            open_bind(),
+        ));
+        assert_eq!(uncapped.problems.len(), 1, "{:?}", uncapped.problems);
+        let problem = &uncapped.problems[0];
+        for expected in [
+            "OWNSERP_SESSION_BUDGET_CREDITS",
+            "OWNSERP_PER_CALL_CREDIT_CEILING",
+            "ownserp doctor --http --bind 0.0.0.0:8777",
+            "loopback bind",
+        ] {
+            assert!(problem.contains(expected), "{expected}: {problem}");
+        }
+        assert_eq!(uncapped.outcome_code().map(|(code, _)| code), Some(1));
+
+        let budget_only = finished(report(
+            "spend-cap-budget",
+            &[
+                ("SERPER_API_KEY", "abcdefgh-test-key"),
+                token,
+                ("OWNSERP_SESSION_BUDGET_CREDITS", "500"),
+            ],
+            open_bind(),
+        ));
+        assert!(budget_only.problems.is_empty(), "{:?}", budget_only.problems);
+        assert_eq!(budget_only.warnings.len(), 1, "{:?}", budget_only.warnings);
+        assert!(
+            budget_only.warnings[0].contains("OWNSERP_PER_CALL_CREDIT_CEILING"),
+            "{:?}",
+            budget_only.warnings
+        );
+
+        let both = finished(report(
+            "spend-cap-both",
+            &[
+                ("SERPER_API_KEY", "abcdefgh-test-key"),
+                token,
+                ("OWNSERP_SESSION_BUDGET_CREDITS", "500"),
+                ("OWNSERP_PER_CALL_CREDIT_CEILING", "100"),
+            ],
+            open_bind(),
+        ));
+        assert!(both.problems.is_empty(), "{:?}", both.problems);
+        assert!(both.warnings.is_empty(), "{:?}", both.warnings);
+
+        let loopback = finished(report(
+            "spend-cap-loopback",
+            &[("SERPER_API_KEY", "abcdefgh-test-key")],
+            Overrides {
+                http: Some(true),
+                ..Overrides::default()
+            },
+        ));
+        assert!(loopback.problems.is_empty(), "{:?}", loopback.problems);
+        assert_eq!(loopback.warnings, vec![UNCAPPED_SPEND_WARNING.to_owned()]);
     }
 
     #[test]

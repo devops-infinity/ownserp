@@ -33,7 +33,7 @@ use tower_http::timeout::RequestBodyDeadlineLayer;
 
 use super::{Metrics, OwnserpHandler, lock, rest, shutdown_signal};
 use crate::client::call_deadline;
-use crate::config::{IpNetwork, Settings, bind_is_loopback};
+use crate::config::{IpNetwork, Settings, bind_is_loopback, spend_cap_problem};
 use crate::error::{Error, Result, code};
 
 use auth::{FailedAuth, NamedToken};
@@ -333,11 +333,42 @@ pub async fn serve_http_on(listener: TcpListener, settings: Settings) -> Result<
 }
 
 async fn start_handler(settings: &Settings) -> Result<OwnserpHandler> {
-    if let Some(refusal) = settings.http_refusals().into_iter().next() {
+    if let Some(refusal) = joined_refusal(settings.http_refusals()) {
         return Err(refusal);
     }
     let request_deadline = call_deadline(settings.request_timeout_secs());
     OwnserpHandler::start(settings.clone(), request_deadline).await
+}
+
+fn joined_refusal(refusals: Vec<Error>) -> Option<Error> {
+    if refusals.is_empty() {
+        return None;
+    }
+    let messages: Vec<String> = refusals
+        .into_iter()
+        .map(|refusal| match refusal {
+            Error::Config(message) => message,
+            other => other.to_string(),
+        })
+        .collect();
+    Some(Error::Config(messages.join("; ")))
+}
+
+fn resolved_refusal(settings: &Settings, listener_loopback: bool) -> Option<Error> {
+    if listener_loopback {
+        return None;
+    }
+    let mut problems = Vec::new();
+    if settings.bearer_tokens().is_empty() {
+        problems.push(format!(
+            "{} resolved to a non-loopback address; set OWNSERP_BEARER_TOKENS, OWNSERP_BEARER_TOKEN_FILE, or serve --bearer-token-file before serving beyond this machine",
+            settings.bind()
+        ));
+    }
+    if settings.session_budget_credits().is_none() {
+        problems.push(spend_cap_problem(settings.bind()));
+    }
+    (!problems.is_empty()).then(|| Error::Config(problems.join("; ")))
 }
 
 fn listener_is_loopback(listener: &TcpListener) -> bool {
@@ -377,11 +408,8 @@ async fn serve_listener(
     timing: ShutdownTiming,
     shutdown: impl Future<Output = ()>,
 ) -> Result<()> {
-    if settings.bearer_tokens().is_empty() && !listener_is_loopback(&listener) {
-        return Err(Error::Config(format!(
-            "{} resolved to a non-loopback address; set OWNSERP_BEARER_TOKENS, OWNSERP_BEARER_TOKEN_FILE, or serve --bearer-token-file before serving beyond this machine",
-            settings.bind()
-        )));
+    if let Some(refusal) = resolved_refusal(settings, listener_is_loopback(&listener)) {
+        return Err(refusal);
     }
     announce_startup(settings);
     let cancel = handler.cancellation_token();
@@ -605,6 +633,10 @@ mod tests {
     const CORRUPT_ROW: &[u8] = b"{not a row}\n";
     const MINIMAL_PROBLEM_KEYS: [&str; 5] = ["code", "detail", "status", "title", "type"];
     const BUDGET_ENV: (&str, &str) = ("OWNSERP_SESSION_BUDGET_CREDITS", "1000");
+    const SPEND_CAP_TOKENS: (&str, &str) = (
+        "OWNSERP_BEARER_TOKENS",
+        "alpha:alpha-token-0123456789abcdefghijklmnop",
+    );
     const QUICK_STOP: ShutdownTiming = ShutdownTiming {
         drain: Duration::ZERO,
         grace: Duration::from_secs(10),
@@ -935,6 +967,43 @@ mod tests {
         let scratch = ScratchDir::new("budget");
         let budget = test_settings(&scratch, &[("OWNSERP_SESSION_BUDGET_CREDITS", "40")], false);
         assert!(budget.spending_is_capped());
+    }
+
+    #[test]
+    fn spend_cap_a_listener_beyond_this_machine_needs_a_token_and_a_budget() {
+        let scratch = ScratchDir::new("spend-cap-open");
+        let open = test_settings(&scratch, &[], false);
+        assert!(resolved_refusal(&open, true).is_none());
+        let refusal = resolved_refusal(&open, false)
+            .expect("an open listener is refused")
+            .to_string();
+        assert!(refusal.contains("OWNSERP_BEARER_TOKENS"), "{refusal}");
+        assert!(refusal.contains("OWNSERP_SESSION_BUDGET_CREDITS"), "{refusal}");
+        let scratch = ScratchDir::new("spend-cap-budget");
+        let capped = test_settings(
+            &scratch,
+            &[SPEND_CAP_TOKENS, BUDGET_ENV],
+            false,
+        );
+        assert!(resolved_refusal(&capped, false).is_none());
+        let scratch = ScratchDir::new("spend-cap-token");
+        let uncapped = test_settings(&scratch, &[SPEND_CAP_TOKENS], false);
+        let refusal = resolved_refusal(&uncapped, false)
+            .expect("an uncapped listener is refused")
+            .to_string();
+        assert!(!refusal.contains("OWNSERP_BEARER_TOKENS"), "{refusal}");
+        assert!(refusal.contains("per_call_credit_ceiling"), "{refusal}");
+    }
+
+    #[test]
+    fn spend_cap_every_startup_refusal_is_joined_into_one_error() {
+        assert!(joined_refusal(Vec::new()).is_none());
+        let joined = joined_refusal(vec![
+            Error::Config("first".to_owned()),
+            Error::Config("second".to_owned()),
+        ])
+        .expect("refusal");
+        assert_eq!(joined.to_string(), "configuration: first; second");
     }
 
     #[tokio::test]

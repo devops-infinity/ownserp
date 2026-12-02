@@ -255,10 +255,76 @@ fn doctor_previews_the_http_refusals() {
     assert_eq!(output.status.code(), Some(1));
     let text = String::from_utf8(output.stdout).expect("utf8");
     assert!(text.contains("reaches beyond this machine"), "{text}");
+    assert!(text.contains("needs a spending cap"), "{text}");
+    assert!(text.contains("OWNSERP_SESSION_BUDGET_CREDITS"), "{text}");
     assert!(
         text.contains("http: true (flag, --http/--no-http)"),
         "{text}"
     );
+}
+
+#[test]
+fn spend_cap_serve_refuses_an_open_bind_with_every_problem_in_one_error() {
+    let (dir, profile) = scratch_with_profile("spend-cap-serve");
+    let output = isolated(&dir)
+        .args(["serve", "--http", "--bind", "0.0.0.0:0"])
+        .args(profile_flags(&dir, &profile))
+        .output()
+        .expect("run");
+    let _ = std::fs::remove_dir_all(&dir);
+    assert_eq!(output.status.code(), Some(1), "{}", text_of(&output));
+    let text = String::from_utf8_lossy(&output.stderr).to_string();
+    assert!(text.contains("needs a bearer token"), "{text}");
+    assert!(text.contains("needs a spending cap"), "{text}");
+    assert!(text.contains("OWNSERP_SESSION_BUDGET_CREDITS"), "{text}");
+    assert!(text.contains("OWNSERP_PER_CALL_CREDIT_CEILING"), "{text}");
+    assert!(
+        text.contains("ownserp doctor --http --bind 0.0.0.0:0"),
+        "{text}"
+    );
+}
+
+#[test]
+fn spend_cap_serve_on_loopback_starts_uncapped_and_warns() {
+    use std::io::{BufRead, BufReader};
+    let (dir, profile) = scratch_with_profile("spend-cap-loopback");
+    let mut child = isolated(&dir)
+        .env("RUST_LOG", "warn")
+        .args(["serve", "--http", "--bind", "127.0.0.1:0"])
+        .args(profile_flags(&dir, &profile))
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .expect("spawn");
+    let stderr = child.stderr.take().expect("stderr");
+    let (sender, receiver) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        for line in BufReader::new(stderr).lines().map_while(Result::ok) {
+            if sender.send(line).is_err() {
+                break;
+            }
+        }
+    });
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    let mut seen = Vec::new();
+    let mut warned = false;
+    while let Some(left) = deadline.checked_duration_since(std::time::Instant::now()) {
+        match receiver.recv_timeout(left) {
+            Ok(line) => {
+                warned = line.contains("spending is not capped");
+                seen.push(line);
+                if warned {
+                    break;
+                }
+            }
+            Err(_) => break,
+        }
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(warned, "{}", seen.join("\n"));
 }
 
 #[test]

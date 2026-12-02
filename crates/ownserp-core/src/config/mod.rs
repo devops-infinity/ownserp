@@ -29,6 +29,8 @@ const BEARER_TOKENS_ENV: &str = "OWNSERP_BEARER_TOKENS";
 const BEARER_TOKEN_FILE_ENV: &str = "OWNSERP_BEARER_TOKEN_FILE";
 const REQUIRE_TOKEN_ENV: &str = "OWNSERP_REQUIRE_TOKEN";
 const IN_CONTAINER_ENV: &str = "OWNSERP_IN_CONTAINER";
+const SESSION_BUDGET_ENV: &str = "OWNSERP_SESSION_BUDGET_CREDITS";
+const PER_CALL_CEILING_ENV: &str = "OWNSERP_PER_CALL_CREDIT_CEILING";
 
 #[derive(Debug, Clone, Default)]
 pub struct Overrides {
@@ -209,14 +211,14 @@ const KNOBS: &[Knob] = &[
     ),
     knob(
         "per_call_credit_ceiling",
-        Some("OWNSERP_PER_CALL_CREDIT_CEILING"),
+        Some(PER_CALL_CEILING_ENV),
         Some("per_call_credit_ceiling"),
         None,
         show_per_call_credit_ceiling,
     ),
     knob(
         "session_budget_credits",
-        Some("OWNSERP_SESSION_BUDGET_CREDITS"),
+        Some(SESSION_BUDGET_ENV),
         Some("session_budget_credits"),
         None,
         show_session_budget_credits,
@@ -525,6 +527,19 @@ impl Settings {
         self.costs.session_budget_credits.is_some() || self.costs.per_call_credit_ceiling.is_some()
     }
 
+    pub fn per_call_ceiling_warning(&self) -> Option<String> {
+        let uncapped_call = self.access.http
+            && !bind_is_loopback(&self.access.bind)
+            && self.costs.session_budget_credits.is_some()
+            && self.costs.per_call_credit_ceiling.is_none();
+        uncapped_call.then(|| {
+            format!(
+                "bind {} reaches beyond this machine and per_call_credit_ceiling is not set, so one call may spend the whole session budget; set per_call_credit_ceiling ({PER_CALL_CEILING_ENV}, or the per_call_credit_ceiling profile key)",
+                self.access.bind
+            )
+        })
+    }
+
     pub fn enable_batch(&self) -> bool {
         self.tools.enable_batch
     }
@@ -633,6 +648,9 @@ impl Settings {
                 )));
             }
         }
+        if self.costs.session_budget_credits.is_none() && !bind_is_loopback(&self.access.bind) {
+            refusals.push(Error::Config(spend_cap_problem(&self.access.bind)));
+        }
         for (name, token) in &self.access.bearer_tokens {
             let token = token.expose_secret();
             if token.chars().count() < MIN_BEARER_TOKEN_CHARS {
@@ -650,6 +668,12 @@ impl Settings {
         }
         refusals
     }
+}
+
+pub(crate) fn spend_cap_problem(bind: &str) -> String {
+    format!(
+        "bind {bind} reaches beyond this machine, so the server needs a spending cap; set session_budget_credits ({SESSION_BUDGET_ENV}, or the session_budget_credits profile key) to the most credits all callers may spend together, and per_call_credit_ceiling ({PER_CALL_CEILING_ENV}, or the per_call_credit_ceiling profile key) to cap one call, then check the result with ownserp doctor --http --bind {bind}; a loopback bind such as 127.0.0.1:8777 may run uncapped with a warning"
+    )
 }
 
 pub fn parse_pack_name(raw: &str) -> Option<PackTier> {

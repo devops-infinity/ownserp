@@ -16,6 +16,8 @@ use ownserp_core::{
 };
 use scratch::ScratchDir;
 
+const SPEND_CAP_PROFILE: &str = "session_budget_credits = 500\n";
+
 fn overrides(dir: &Path, profile_body: &str) -> Overrides {
     let profile = dir.join("profile.toml");
     std::fs::write(&profile, profile_body).expect("profile");
@@ -332,7 +334,7 @@ fn a_tolerant_load_without_a_home_still_describes_the_ledger() {
 #[test]
 fn the_serve_checks_refuse_an_open_bind_a_short_token_and_a_missing_required_token() {
     let dir = ScratchDir::new("refusals");
-    let base = overrides(&dir, "");
+    let base = overrides(&dir, SPEND_CAP_PROFILE);
     let open = strict(
         Overrides {
             http: Some(true),
@@ -864,7 +866,7 @@ fn every_token_set_meets_every_bind() {
                         bind: Some(bind.to_owned()),
                         require_token: require.then_some(true),
                         bearer_token_file: uses_file.then(|| file.clone()),
-                        ..overrides(&dir, "")
+                        ..overrides(&dir, SPEND_CAP_PROFILE)
                     },
                     &env,
                 );
@@ -918,4 +920,128 @@ fn every_token_set_meets_every_bind() {
             }
         }
     }
+}
+
+fn open_bind(dir: &Path, profile_body: &str) -> Overrides {
+    Overrides {
+        http: Some(true),
+        bind: Some("0.0.0.0:8777".to_owned()),
+        ..overrides(dir, profile_body)
+    }
+}
+
+const SPEND_CAP_TOKEN: (&str, &str) = (
+    "OWNSERP_BEARER_TOKENS",
+    "ci:jjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjj",
+);
+
+#[test]
+fn spend_cap_an_open_bind_without_a_budget_is_refused_with_every_way_to_set_one() {
+    let dir = ScratchDir::new("spend-cap-refused");
+    let settings = strict(
+        open_bind(&dir, ""),
+        &[("SERPER_API_KEY", "test-key"), SPEND_CAP_TOKEN],
+    )
+    .expect("settings");
+    let refusals: Vec<String> = settings
+        .serve_refusals()
+        .iter()
+        .map(ToString::to_string)
+        .collect();
+    assert_eq!(refusals.len(), 1, "{refusals:?}");
+    let refusal = &refusals[0];
+    for expected in [
+        "bind 0.0.0.0:8777 reaches beyond this machine, so the server needs a spending cap",
+        "session_budget_credits",
+        "OWNSERP_SESSION_BUDGET_CREDITS",
+        "per_call_credit_ceiling",
+        "OWNSERP_PER_CALL_CREDIT_CEILING",
+        "profile key",
+        "ownserp doctor --http --bind 0.0.0.0:8777",
+        "a loopback bind such as 127.0.0.1:8777 may run uncapped with a warning",
+    ] {
+        assert!(refusal.contains(expected), "{expected}: {refusal}");
+    }
+    assert!(!refusal.contains("jjjjjjjj"), "{refusal}");
+}
+
+#[test]
+fn spend_cap_an_open_bind_reports_every_problem_together() {
+    let dir = ScratchDir::new("spend-cap-all");
+    let settings = strict(
+        open_bind(&dir, ""),
+        &[
+            ("SERPER_API_KEY", "test-key"),
+            ("OWNSERP_PER_CALL_CREDIT_CEILING", "100"),
+        ],
+    )
+    .expect("settings");
+    let refusals: Vec<String> = settings
+        .serve_refusals()
+        .iter()
+        .map(ToString::to_string)
+        .collect();
+    assert_eq!(refusals.len(), 2, "{refusals:?}");
+    assert!(
+        refusals[0].contains("the server needs a bearer token"),
+        "{refusals:?}"
+    );
+    assert!(
+        refusals[1].contains("the server needs a spending cap"),
+        "{refusals:?}"
+    );
+}
+
+#[test]
+fn spend_cap_a_budget_from_any_source_lets_an_open_bind_serve() {
+    let dir = ScratchDir::new("spend-cap-sources");
+    let from_profile = strict(
+        open_bind(&dir, SPEND_CAP_PROFILE),
+        &[("SERPER_API_KEY", "test-key"), SPEND_CAP_TOKEN],
+    )
+    .expect("settings");
+    assert!(from_profile.serve_refusals().is_empty());
+    assert!(from_profile.per_call_ceiling_warning().is_some());
+
+    let from_env = strict(
+        open_bind(&dir, ""),
+        &[
+            ("SERPER_API_KEY", "test-key"),
+            SPEND_CAP_TOKEN,
+            ("OWNSERP_SESSION_BUDGET_CREDITS", "500"),
+            ("OWNSERP_PER_CALL_CREDIT_CEILING", "100"),
+        ],
+    )
+    .expect("settings");
+    assert!(from_env.serve_refusals().is_empty());
+    assert!(from_env.per_call_ceiling_warning().is_none());
+}
+
+#[test]
+fn spend_cap_a_loopback_bind_and_stdio_may_run_uncapped() {
+    let dir = ScratchDir::new("spend-cap-loopback");
+    for bind in ["127.0.0.1:8777", "[::1]:8777", "localhost:8777"] {
+        let loopback = strict(
+            Overrides {
+                http: Some(true),
+                bind: Some(bind.to_owned()),
+                ..overrides(&dir, "")
+            },
+            &[("SERPER_API_KEY", "test-key")],
+        )
+        .expect("settings");
+        assert!(loopback.serve_refusals().is_empty(), "{bind}");
+        assert!(!loopback.spending_is_capped(), "{bind}");
+        assert!(loopback.per_call_ceiling_warning().is_none(), "{bind}");
+    }
+    let stdio = strict(
+        Overrides {
+            bind: Some("0.0.0.0:8777".to_owned()),
+            ..overrides(&dir, "")
+        },
+        &[("SERPER_API_KEY", "test-key")],
+    )
+    .expect("settings");
+    assert!(stdio.serve_refusals().is_empty());
+    assert!(stdio.per_call_ceiling_warning().is_none());
 }

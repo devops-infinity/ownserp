@@ -6,7 +6,10 @@
     reason = "a test fails loudly on any value it did not expect"
 )]
 
-use ownserp_core::{Settings, serve_http};
+use std::time::Duration;
+
+use ownserp_core::{Overrides, Settings, serve_http, serve_http_on};
+use tokio::net::TcpListener;
 
 mod live_server;
 
@@ -118,4 +121,82 @@ async fn a_short_named_token_is_refused_before_the_server_binds() {
     let text = error.to_string();
     assert!(text.contains("bearer token ci"), "{text}");
     assert!(!text.contains("short;"), "{text}");
+}
+
+fn open_bind_settings(
+    scratch: &ScratchDir,
+    port: u16,
+    env: &[(&str, String)],
+) -> ownserp_core::Result<Settings> {
+    Settings::load_with_keychain(
+        Overrides {
+            http: Some(true),
+            bind: Some(format!("0.0.0.0:{port}")),
+            profile: Some(scratch.profile()),
+            ledger_dir: Some(scratch.path().to_path_buf()),
+            cache_ttl_secs: Some(0),
+            ..Overrides::default()
+        },
+        env_lookup(env),
+        || Ok(None),
+    )
+}
+
+async fn healthz_answers(port: u16) -> bool {
+    for _ in 0..100 {
+        if let Ok(reply) = exchange(port, &request(port, "GET", "/healthz", &[])).await
+            && reply.status == 200
+        {
+            return true;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    false
+}
+
+#[tokio::test]
+async fn spend_cap_an_open_bind_without_a_budget_is_refused_before_the_server_binds() {
+    let scratch = ScratchDir::new("spend-cap-open");
+    let settings =
+        open_bind_settings(&scratch, UNBOUND_PORT, &[named_tokens()]).expect("settings load");
+    let text = serve_http(settings).await.expect_err("must fail").to_string();
+    assert!(text.contains("needs a spending cap"), "{text}");
+    assert!(text.contains("OWNSERP_SESSION_BUDGET_CREDITS"), "{text}");
+    assert!(text.contains("OWNSERP_PER_CALL_CREDIT_CEILING"), "{text}");
+    assert!(!text.contains(TOKEN), "{text}");
+
+    let settings = open_bind_settings(&scratch, UNBOUND_PORT, &[]).expect("settings load");
+    let text = serve_http(settings).await.expect_err("must fail").to_string();
+    assert!(text.contains("needs a bearer token"), "{text}");
+    assert!(text.contains("needs a spending cap"), "{text}");
+}
+
+#[tokio::test]
+async fn spend_cap_an_open_bind_with_a_budget_starts() {
+    let scratch = ScratchDir::new("spend-cap-budget");
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let port = listener.local_addr().expect("address").port();
+    let settings = open_bind_settings(
+        &scratch,
+        port,
+        &[
+            named_tokens(),
+            ("OWNSERP_SESSION_BUDGET_CREDITS", "500".to_owned()),
+        ],
+    )
+    .expect("settings load");
+    assert!(settings.serve_refusals().is_empty());
+    let server = tokio::spawn(serve_http_on(listener, settings));
+    assert!(healthz_answers(port).await, "the capped server did not start");
+    server.abort();
+}
+
+#[tokio::test]
+async fn spend_cap_a_loopback_bind_without_a_budget_starts() {
+    let scratch = ScratchDir::new("spend-cap-loopback");
+    let settings = load(&scratch, &[named_tokens()]).expect("settings load");
+    assert!(!settings.spending_is_capped());
+    assert!(settings.serve_refusals().is_empty());
+    let server = start("spend-cap-loopback-live", false, env_lookup(&[named_tokens()])).await;
+    assert_eq!(get(server.port, "/healthz", &[]).await.status, 200);
 }
