@@ -22,8 +22,8 @@ ownserp serve --http --bind 127.0.0.1:9000 --bearer-token-file /etc/ownserp/toke
 - The default bind is `127.0.0.1:8777`.
 - The MCP endpoint answers on `/` and on every other path that is not a health route, `/metrics`, or `/v1`. `/mcp` works.
 - The server keeps no MCP session and answers each request with one JSON body. It speaks the MCP protocol versions `2026-07-28` and `2025-11-25`.
-- A bind beyond loopback needs a bearer token, or the server refuses to start with `ownserp.config_error`.
-- At startup the server logs a warning when it has no bearer token, when neither `session_budget_credits` nor `per_call_credit_ceiling` is set, and when the bind is `0.0.0.0` or `::` with no allowed hosts. It logs the trusted proxies when there are any. `ownserp doctor` lists the same spending warning: `spending is not capped; set session_budget_credits and per_call_credit_ceiling`.
+- A bind beyond loopback needs a bearer token and `session_budget_credits`, or the server refuses to start with `ownserp.config_error`. The message names every missing setting at once. `per_call_credit_ceiling` stays optional, and `ownserp doctor --http` warns when it is missing on such a bind.
+- At startup the server logs a warning when it has no bearer token, when neither `session_budget_credits` nor `per_call_credit_ceiling` is set, and when the bind is `0.0.0.0` or `::` with no allowed hosts. The first two can only happen on a loopback bind, because a bind beyond loopback refuses to start without a token and a budget. It logs the trusted proxies when there are any. `ownserp doctor` lists the same spending warning: `spending is not capped; set session_budget_credits and per_call_credit_ceiling`.
 - The startup work that touches files or the OS runs on a blocking thread, outside the async runtime: opening the ledger, loading the arguments key, and loading the TLS roots. This holds for stdio too.
 - `ownserp mcp-config --client <client> --url <URL>` prints a client entry for a running server. The token never appears in it: the entry refers to `OWNSERP_BEARER_TOKEN` in the client's environment, or holds a placeholder where the client cannot read a variable. A plain `http://` URL is accepted only for `127.0.0.1`, `localhost`, or `[::1]`.
 
@@ -37,7 +37,7 @@ The image is `ghcr.io/devops-infinity/ownserp`. It runs `ownserp serve --http` a
 
 `/var/lib/ownserp` is a volume, so the ledger and its key survive a new container. A health check reads `/readyz` every 30 seconds.
 
-The bind reaches beyond the container, so the server needs a bearer token and an allowed host list:
+The bind reaches beyond the container, so the server needs a bearer token, an allowed host list, and a session budget. Without `OWNSERP_SESSION_BUDGET_CREDITS` the container refuses to start. Add `OWNSERP_PER_CALL_CREDIT_CEILING` to cap one call too:
 
 ```sh
 docker volume create ownserp-data
@@ -156,6 +156,7 @@ On `SIGTERM`, `SIGHUP`, or Ctrl-C the server shuts down in steps:
 The ledger is `calls.jsonl` in the ledger folder. Each line is one call: the tool, the endpoint, an HMAC of the arguments under `args.key`, the estimated and actual credits, the duration, the status, the bytes and tokens served, and whether the cache answered. Each line holds the SHA-256 hash of the line before it, so an edit or a cut breaks the chain.
 
 - Several servers and commands may share one ledger. Each holds a file lock only while it reads or writes, and waits up to 5 seconds for it.
+- `calls.reservations.jsonl` beside the ledger holds one record per process that has credits reserved but not yet recorded: its owner id, its process id, the credits, and the time in Unix milliseconds. It is rewritten under the same lock through `calls.reservations.jsonl.tmp`, so the session budget holds across every process that shares the folder. A record older than 600 seconds, or dated that far in the future, is ignored and dropped on the next write. A damaged file refuses paid calls with `ownserp.ledger_fault` until you remove it or run `ownserp audit rotate`. `ownserp audit verify` does not read it.
 - When a write fails, the row waits in memory, up to 256 rows, and is retried from 500 milliseconds up to every 30 seconds. The ledger counts as unhealthy until a write succeeds. A row that cannot wait is counted as lost.
 - The chain is not keyed. A local user who can write the folder can rewrite the whole chain, so keep the folder owner-only.
 - `ownserp doctor` warns when `calls.jsonl` passes 64 MiB.
@@ -164,10 +165,10 @@ The commands:
 
 - `ownserp audit verify` reads the chain and names its state: `absent`, `healthy`, `repairable_tail`, `damaged_chain`, `newer_format`, `foreign`, `not_regular`, or `busy`, each with the next step. It exits 0 for `absent`, `healthy`, and `repairable_tail`, and 1 otherwise. `--json` prints `verified`, `state`, `path`, `exists`, `rows`, and `error`. `--ledger-file` checks another file, such as an archive.
 - A `repairable_tail` needs nothing by hand. The next `serve` or recorded call trims the partial last line and keeps every complete row.
-- `ownserp audit rotate` verifies the chain and renames the file to `calls-<unix seconds>.jsonl`. The next write starts a fresh chain, and the session budget starts again at 0. A running server on Linux or macOS picks up the fresh chain on its next write. On Windows, restart it.
+- `ownserp audit rotate` verifies the chain, renames the file to `calls-<unix seconds>.jsonl`, and deletes `calls.reservations.jsonl` and its `.tmp` file. The next write starts a fresh chain, and the session budget starts again at 0. A running server on Linux or macOS picks up the fresh chain on its next write. On Windows, restart it.
 - `ownserp audit rotate --archive-damaged` archives a `damaged_chain` ledger and counts the good rows before the break. The archive keeps every row for review. It refuses a `newer_format` ledger and leaves the file in place.
 - `ownserp audit remove` lists the files it would delete, one `would remove` line each, and exits 2 without deleting anything. With nothing to delete it says so and exits 0. When it cannot list the folder, it exits 1 and the message names the folder.
-- `ownserp audit remove --yes` deletes `calls.jsonl`, every `calls-*.jsonl` archive, `args.key`, and any `args.key.*` temporary file. It names each file it removed. A new key is made on the next call.
+- `ownserp audit remove --yes` deletes `calls.jsonl`, every `calls-*.jsonl` archive, `calls.reservations.jsonl` and `calls.reservations.jsonl.tmp`, `args.key`, and any `args.key.*` temporary file. It names each file it removed. A new key is made on the next call.
 
 Every audit command takes `--profile` and `--ledger-dir`, and reads only the ledger folder, so it works without an API key or a token.
 
@@ -180,6 +181,8 @@ ownserp sbom --output ownserp.cdx.json
 `ownserp sbom` writes a CycloneDX 1.6 JSON bill of materials from `Cargo.lock`, on standard output or to `--output`. It finds the first `Cargo.lock` in the current folder or a folder above it, or reads `--lockfile`. It refuses, with exit code 2, a lock file whose `ownserp` version differs from the binary, and an `--output` file that exists unless `--force` is given.
 
 The bill lists only what ships: the crates reachable from the workspace members through their normal and build dependencies. Dev-dependencies, such as `wiremock`, and the crates only they pull in are left out.
+
+Every GitHub release attaches the bill for its version as `ownserp-X.Y.Z.cdx.json`. Its checksum is in `sha256.sum`, which the release signs with minisign as `sha256.sum.minisig`, so `minisign -Vm sha256.sum` and `grep "ownserp-X.Y.Z.cdx.json" sha256.sum | sha256sum --check` prove the file. `README.md` holds the public key.
 
 ## Caddy in front
 

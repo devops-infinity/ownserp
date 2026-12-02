@@ -30,7 +30,7 @@ Each entry lists the environment variable, the profile key, the flag, the defaul
 - bind: the listen address in HTTP mode.
   - Environment variable: `OWNSERP_BIND`. Profile key: `bind`. Flag: `--bind`.
   - Default: `127.0.0.1:8777`.
-  - Bounds: a host and a port. A bind that is not loopback needs a bearer token. In stdio mode `--bind` is ignored with a warning.
+  - Bounds: a host and a port. A bind that is not loopback needs a bearer token and `session_budget_credits`. In stdio mode `--bind` is ignored with a warning.
 - bearer_token_file: a file that holds the bearer tokens.
   - Environment variable: `OWNSERP_BEARER_TOKEN_FILE`. Profile key: none. Flag: `--bearer-token-file`.
   - Default: none.
@@ -67,10 +67,12 @@ Each entry lists the environment variable, the profile key, the flag, the defaul
 - per_call_credit_ceiling: the most credits one call may cost.
   - Environment variable: `OWNSERP_PER_CALL_CREDIT_CEILING`. Profile key: `per_call_credit_ceiling`. Flag: none.
   - Default: unset, so there is no ceiling. A call whose estimate is above the ceiling is refused with `ownserp.budget_refused` before anything is sent.
+  - It stays optional on every bind. When `serve --http` would bind beyond loopback with `session_budget_credits` set and no ceiling, `ownserp doctor --http` lists the warning `bind <address> reaches beyond this machine and per_call_credit_ceiling is not set, so one call may spend the whole session budget`. The warning does not change the exit code.
 - session_budget_credits: the most credits the current ledger chain may hold.
   - Environment variable: `OWNSERP_SESSION_BUDGET_CREDITS`. Profile key: `session_budget_credits`. Flag: none.
   - Default: unset, so there is no budget. `docs/tools.md` explains how the budget counts.
-  - When neither this nor `per_call_credit_ceiling` is set, `ownserp doctor` lists the warning `spending is not capped; set session_budget_credits and per_call_credit_ceiling`, and `serve --http` logs it at startup. The warning does not change the exit code.
+  - Required for `serve --http` on a bind beyond loopback, the container image included. Without it the server refuses to start with `ownserp.config_error`, and `ownserp doctor --http` lists the same refusal as a problem and exits 1.
+  - On a loopback bind it stays optional. When neither this nor `per_call_credit_ceiling` is set, `ownserp doctor` lists the warning `spending is not capped; set session_budget_credits and per_call_credit_ceiling`, and `serve --http` logs it at startup. The warning does not change the exit code.
 - enable_batch: turn on the `batch` tool.
   - Environment variable: `OWNSERP_ENABLE_BATCH`. Profile key: `enable_batch`. Flag: `--enable-batch`, or `--no-batch` to turn it off when the profile turns it on.
   - Default: `false`. The variable takes `true` or `false`.
@@ -114,6 +116,7 @@ The API key and the bearer tokens never go in the profile.
 - The ledger folder holds:
   - `calls.jsonl`, the live ledger.
   - `calls-<unix seconds>.jsonl`, each archive that `ownserp audit rotate` made.
+  - `calls.reservations.jsonl`, the credits each running process has reserved but not yet recorded, so the session budget holds across processes. `calls.reservations.jsonl.tmp` exists only while it is rewritten. `ownserp audit rotate` and `ownserp audit remove --yes` delete both.
   - `args.key`, the 32 byte key behind the hash of each call's arguments. It is created at mode `0600` on first use. `args.key.*` files are temporary and are swept after 60 seconds.
 - On Linux and macOS the arguments key is checked before use. The ledger folder must not be writable by its group or by other users. The key must be a regular file of exactly 32 bytes, owned by the user that runs ownserp, that the group and other users cannot read or write. A failed check is refused with `ownserp.config_error`, and the message names the fix.
 - A ledger folder under the default data folder is set to mode `0700` on Linux and macOS.
@@ -200,4 +203,4 @@ ownserp doctor
 ownserp doctor --http --bind 0.0.0.0:8777 --require-token
 ```
 
-`config show` prints each setting with its value and source. `doctor` adds every problem `serve` would refuse, the ledger state, the arguments key check, and a probe of the Serper API. `doctor --http` checks the settings as `serve --http` would, and `--bind` implies `--http`.
+`config show` prints each setting with its value and source. `doctor` adds every problem `serve` would refuse, the ledger state, the arguments key check, and a probe of the Serper API. `doctor --http` checks the settings as `serve --http` would, and `--bind` implies `--http`. For a bind beyond loopback, such as `0.0.0.0:8777` above, it lists a missing bearer token and a missing `session_budget_credits` as problems and exits 1, and it warns when the budget is set but `per_call_credit_ceiling` is not.

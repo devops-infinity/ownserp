@@ -12,10 +12,10 @@ The minimum supported Rust version is 1.89. Raising it is recorded in this file 
 - Every MCP tool runs as a command, such as `ownserp search "rust async"`, with kebab-case flags, `--args` for the whole argument object or `-` for stdin, `--summary` for the one-line text, and `--profile` and `--ledger-dir`. A failed call exits with the code of its error class.
 - `ownserp skill show` prints the built-in agent skill, and `ownserp skill install` writes it to `~/.claude/skills/ownserp/SKILL.md` or to `--dir`, replacing a different file only with `--force`. It exits 2 when `HOME` (or `USERPROFILE` on Windows) is missing or relative and no `--dir` is given, when the target is a symbolic link or not a regular file, and when it holds other content and `--force` is not given. The server serves the same file as the MCP resource `skill://ownserp/SKILL.md`, and its instructions point the client at it.
 - Three MCP prompts: `find_sources`, `local_business_lookup`, and `check_budget`.
-- `ownserp sbom` writes a CycloneDX 1.6 bill of materials from the `Cargo.lock` of the matching ownserp source. It lists the crates reachable through normal and build dependencies only, so dev-dependencies such as `wiremock` are absent. It refuses a lockfile from another project or version, and it replaces an existing `--output` file only with `--force`. `tools/release.sh --package` writes `ownserp-X.Y.Z.cdx.json` and lists it in `sha256.sum`.
+- `ownserp sbom` writes a CycloneDX 1.6 bill of materials from the `Cargo.lock` of the matching ownserp source. It lists the crates reachable through normal and build dependencies only, so dev-dependencies such as `wiremock` are absent. It refuses a lockfile from another project or version, and it replaces an existing `--output` file only with `--force`. `tools/release.sh --package` writes `ownserp-X.Y.Z.cdx.json` and lists it in `sha256.sum`, and the release workflow builds the same file and attaches it to every GitHub release.
 - `ownserp mcp-config --client <client>` prints the server entry for Claude Code, Claude Desktop, Codex, Cursor, VS Code, Windsurf, Zed, or Command Code, and `--url <url>` prints a Streamable HTTP entry. A plain `http://` URL is accepted for a loopback host only.
 - `--json` on `ownserp doctor`, `ownserp config show`, and `ownserp audit verify`.
-- `ownserp doctor --http`, `--bind`, `--bearer-token-file`, and `--require-token` preview every refusal `serve --http` would raise. Doctor also checks the bind address, that the ledger directory can be written, the ledger file's state, and the arguments key, and a new warnings section names old `OWN_SERPER_*` variables and `SERPER_USD_PER_1K` when still set, a ledger file above 64 MiB, and `spending is not capped; set session_budget_credits and per_call_credit_ceiling` when neither limit is set. The warnings also appear in `--json`, and none of them changes the exit code.
+- `ownserp doctor --http`, `--bind`, `--bearer-token-file`, and `--require-token` preview every refusal `serve --http` would raise. Doctor also checks the bind address, that the ledger directory can be written, the ledger file's state, and the arguments key, and a new warnings section names old `OWN_SERPER_*` variables and `SERPER_USD_PER_1K` when still set, a ledger file above 64 MiB, `spending is not capped; set session_budget_credits and per_call_credit_ceiling` when neither limit is set, and a missing `per_call_credit_ceiling` when an HTTP bind beyond loopback has a session budget but no ceiling. The warnings also appear in `--json`, and none of them changes the exit code.
 - Bearer token files: `--bearer-token-file` and `OWNSERP_BEARER_TOKEN_FILE` read `name:token` entries from an owner-only file, which replaces `OWNSERP_BEARER_TOKENS`.
 - `--require-token`, `OWNSERP_REQUIRE_TOKEN`, and the `require_token` profile key refuse to serve HTTP without a token, even on a loopback bind.
 - `OWNSERP_TRUSTED_PROXIES` and the `trusted_proxies` profile key name the proxies whose `X-Forwarded-For` is read, so the lockout and the logs see the real client.
@@ -48,7 +48,10 @@ The minimum supported Rust version is 1.89. Raising it is recorded in this file 
 - **Breaking:** `ownserp audit remove` without `--yes` lists each path it would delete, then exits 2 with nothing removed, where it exited 1 before. When it cannot list the folder, it exits 1 with a message that names the folder.
 - `ownserp audit verify`, `rotate`, and `remove` resolve only the ledger directory, so a bad token file or an unreadable keychain no longer stops them. `audit verify` names the ledger's state and the next step for that state.
 - A keychain that does not answer within 5 seconds is reported as unreadable instead of hanging the command. The stuck read is abandoned, and later reads in the same process fail at once with the same timeout text.
-- A server that starts HTTP with no spending cap logs a warning naming `session_budget_credits` and `per_call_credit_ceiling`, and `ownserp doctor` lists the same warning. No cap is set by default.
+- A server that starts HTTP on a loopback bind with no spending cap logs a warning naming `session_budget_credits` and `per_call_credit_ceiling`, and `ownserp doctor` lists the same warning. A bind beyond loopback refuses to start without a session budget instead.
+- **Breaking:** `serve --http` on a bind beyond loopback refuses to start with `ownserp.config_error` unless `session_budget_credits` is set, so a leaked bearer token cannot drain the account. The container image binds `0.0.0.0:8777`, so it needs `OWNSERP_SESSION_BUDGET_CREDITS`. The message names both limits, their environment variables and profile keys, and `ownserp doctor --http --bind <address>`. `per_call_credit_ceiling` stays optional. A loopback bind still runs uncapped with the warning.
+- When several startup checks of `serve --http` fail, the error names every one, separated by semicolons, instead of the first one only.
+- The session budget holds across processes that share one ledger directory. Each process writes the credits it has reserved but not yet recorded to `calls.reservations.jsonl`, under the ledger lock, and a reservation counts the chain total plus every live record of the other processes, so two processes can no longer both pass the check. The budget is stricter: a call that passed before can be refused with `ownserp.budget_refused` while other processes hold credits, and the refusal ends with `already spent or reserved in this ledger chain`. A record older than 600 seconds, or dated that far ahead, is ignored and dropped. A damaged reservation file refuses paid calls with `ownserp.ledger_fault` until it is removed or the ledger is rotated. `ownserp audit rotate` and `ownserp audit remove --yes` delete the file and its `.tmp` sibling, and `ownserp audit verify` does not read it.
 - An empty `NO_COLOR` counts as unset and no longer turns log color off. A non-empty `NO_COLOR` still turns color off and wins over `CLICOLOR_FORCE`.
 - A second Ctrl-C during a tool command exits 130 at once. The first one still cancels the call.
 - A refused connection is logged at most once every 10 seconds; the rest are counted in `/metrics`.
@@ -59,7 +62,7 @@ The minimum supported Rust version is 1.89. Raising it is recorded in this file 
   - `Ledger::pending`, `Ledger::path`, and `ResponseCache::get` return plain values instead of a `Result`.
   - `ScrapeContent` and `Metrics::begin_call` are no longer public.
   - `Error` no longer converts from `std::io::Error`, `serde_json::Error`, or `url::ParseError` through `From`.
-  - New public items: `Settings::spending_is_capped`, `Settings::removed_variables`, `Ledger::inspect`, `Ledger::recover_if_unhealthy`, `Ledger::committed_credits`, `Ledger::queued_oldest_secs`, `args_key_path`, `removable_files`, `CallStatus`, `LedgerState`, and `LedgerInspection`. `SerperClient`, `ToolContext`, and `OwnserpHandler` implement `Debug`.
+  - New public items: `Settings::spending_is_capped`, `Settings::per_call_ceiling_warning`, `Settings::removed_variables`, `Ledger::inspect`, `Ledger::recover_if_unhealthy`, `Ledger::committed_credits`, `Ledger::queued_oldest_secs`, `args_key_path`, `removable_files`, `CallStatus`, `LedgerState`, and `LedgerInspection`. `SerperClient`, `ToolContext`, and `OwnserpHandler` implement `Debug`.
 
 ### Fixed
 
@@ -78,6 +81,7 @@ The minimum supported Rust version is 1.89. Raising it is recorded in this file 
 - Startup work that touches files or the OS (opening the ledger, loading the arguments key, and loading the TLS roots) runs on a blocking thread instead of the async runtime, and ledger rows still queued at shutdown are written before the process exits, over stdio and HTTP.
 - `/readyz` skips the ledger recovery step when the ledger is healthy.
 - A reader that closes the output early no longer turns a failed `doctor` or `audit verify` into exit 0.
+- Opening a ledger whose first line is blank no longer truncates the line after it. Such a file is refused and left untouched.
 
 ### Security
 
@@ -85,6 +89,12 @@ The minimum supported Rust version is 1.89. Raising it is recorded in this file 
 - A bearer token file must be a regular file, not a link, owned by the running user, owner-only, and at most 64 KiB.
 - The arguments key file `args.key` must be owned by the user that runs ownserp. Both owner checks read the effective user id through `rustix`, so on Unix the check always runs.
 - Error messages keep only the last part of a file path, Windows and quoted paths included.
+- An error body sent to a client cleans `message` and `causes` the same way: control and invisible characters are stripped, URL query strings are dropped, and every absolute path is cut to its file name. A message no longer keeps a query string, a cause no longer keeps a path, and a path after a newline or an invisible character no longer escapes the cut.
+- Every release signs `sha256.sum` with minisign as `sha256.sum.minisig`. The release workflow fails when the `MINISIGN_KEY` secret is missing or does not match `minisign.pub`, so no release ships unsigned checksums.
+- The release workflow builds the CycloneDX SBOM before it signs, so `sha256.sum` covers the SBOM and the MCPB bundle.
+- The release workflow uploads into a draft and refuses a release that is already published, so the files of a published release are never replaced.
+- Release binaries are built with `cargo auditable`, so `cargo audit bin` reads the dependency list inside each one. The release build uses cargo-dist 0.34.0.
+- The npm tarball is published after the release is signed, so it is not in `sha256.sum`. Its SHA-256 line is attached to the release as `ownserp-npm.sha256`.
 
 ## [2.4.0] - 2026-10-30
 

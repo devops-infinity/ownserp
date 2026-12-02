@@ -107,6 +107,20 @@ After: every token is a named `name:token` entry, such as `ci:` followed by the 
 
 Fix: prefix each existing token with a name, for example `OWNSERP_BEARER_TOKENS="ci:<old token>"`, and leave the clients as they are. Run `ownserp doctor --http --bind <your bind>` to confirm the server would start.
 
+## Spending cap beyond loopback
+
+Before: `serve --http` on a bind beyond loopback, such as `0.0.0.0:8777`, started without a spending cap and only logged the warning `spending is not capped`.
+
+After: `serve --http` on a bind beyond loopback refuses to start with `ownserp.config_error` unless `session_budget_credits` is set. The message reads `bind <address> reaches beyond this machine, so the server needs a spending cap` and names both limits. The container image binds `0.0.0.0:8777`, so an image started without `OWNSERP_SESSION_BUDGET_CREDITS` exits at once. `per_call_credit_ceiling` stays optional, and `ownserp doctor --http` warns when it is missing on such a bind. When several startup checks fail, the error now names every one, separated by semicolons, instead of the first one only. A loopback bind still runs uncapped with the warning.
+
+Fix: set the most credits all callers may spend together, and a per-call ceiling too:
+
+- Environment: `OWNSERP_SESSION_BUDGET_CREDITS=5000` and `OWNSERP_PER_CALL_CREDIT_CEILING=100`.
+- Profile: `session_budget_credits = 5000` and `per_call_credit_ceiling = 100`.
+- Container: add `-e OWNSERP_SESSION_BUDGET_CREDITS=5000` to `docker run`, or the same variable to the Compose `environment` block.
+
+Then run `ownserp doctor --http --bind <your bind>` and confirm it prints `problems: none`.
+
 ## Probes
 
 Before: `/readyz` needed the bearer token whenever one was set, and its 503 body carried the full error.
@@ -163,6 +177,14 @@ The ledger format did not change. Older rows keep the old tool names, such as `s
 
 Optional: run `ownserp audit rotate` before the first start of the new version to archive the old rows and begin a fresh chain with only new tool names. This also starts the session budget again at zero.
 
+## The session budget across processes
+
+Before: each process counted only its own reserved credits, so several processes on one ledger could each pass the budget check at the same moment and spend past `session_budget_credits`.
+
+After: each process writes the credits it holds to `calls.reservations.jsonl` in the ledger folder, under the ledger lock, and a reservation counts the chain total plus every live record of the other processes. The budget is stricter: a call that passed before can now be refused with `ownserp.budget_refused` while other processes hold credits. The refusal ends with `already spent or reserved in this ledger chain`. A record older than 600 seconds is ignored, so a killed process holds its credits for at most 10 minutes. A damaged reservation file refuses paid calls with `ownserp.ledger_fault`. `ownserp audit rotate` and `ownserp audit remove --yes` delete the file.
+
+Fix: none for a single process. When several servers or commands share one ledger, size `session_budget_credits` for all of them together, or give each its own `OWNSERP_LEDGER_DIR`. Run every process that shares a ledger at this version, because an older process neither writes nor reads the file. A script that lists or backs up the ledger folder sees `calls.reservations.jsonl`, and `calls.reservations.jsonl.tmp` while it is rewritten; neither needs a backup.
+
 ## The resolve tool
 
 Before: `serper_resolve` sent any `http` or `https` link to Serper.
@@ -177,7 +199,7 @@ Before: the image kept the ledger in the container's home folder, so it was lost
 
 After: the image keeps the ledger at `/var/lib/ownserp/ledger` inside a `/var/lib/ownserp` volume owned by uid 10001, sets `OWNSERP_BIND` and `OWNSERP_IN_CONTAINER`, and its health check calls the open `/readyz`.
 
-Fix: mount a named volume, such as `-v ownserp-data:/var/lib/ownserp`, so spend history and the session budget survive a restart. A bind-mounted host folder must be owned by uid 10001 and must not be writable by its group or by other users. Rename the `OWN_SERPER_*` variables in the run command, and give `OWNSERP_BEARER_TOKENS` the `name:token` form.
+Fix: mount a named volume, such as `-v ownserp-data:/var/lib/ownserp`, so spend history and the session budget survive a restart. A bind-mounted host folder must be owned by uid 10001 and must not be writable by its group or by other users. Rename the `OWN_SERPER_*` variables in the run command, give `OWNSERP_BEARER_TOKENS` the `name:token` form, and set `OWNSERP_SESSION_BUDGET_CREDITS`, because the image binds `0.0.0.0:8777` and refuses to start without it. See Spending cap beyond loopback.
 
 ## The ownserp-core Rust API
 
@@ -192,7 +214,7 @@ Fix: add a `_` arm to every `match` on an `ownserp-core` enum, drop the `?` or `
 ## Verify the upgrade
 
 1. Run `ownserp --version` and confirm the version you installed.
-2. Run `ownserp doctor` and confirm it prints `problems: none` and names no old variable under warnings. The `spending is not capped` warning stays until you set `session_budget_credits` or `per_call_credit_ceiling`.
+2. Run `ownserp doctor` and confirm it prints `problems: none` and names no old variable under warnings. The `spending is not capped` warning stays until you set `session_budget_credits` or `per_call_credit_ceiling`. For an HTTP server beyond loopback, run `ownserp doctor --http --bind <your bind>`: a missing `session_budget_credits` shows as a problem there, not a warning.
 3. Run `ownserp audit verify` and confirm the chain verifies.
 4. Run one call: `ownserp search "rust async" --summary`.
 5. For an HTTP deployment, run `tools/smoke.sh <base url>` with `OWNSERP_BEARER_TOKENS` or `OWNSERP_BEARER_TOKEN_FILE` set to the same tokens the server uses.

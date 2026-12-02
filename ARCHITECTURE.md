@@ -41,7 +41,7 @@ The boundary is the central rule. Behavior lives in `ownserp-core`. The binary p
 
 ### Ledger, audit, and the arguments key
 
-- `ledger/` writes `calls.jsonl`: one JSON row per call, chained by SHA-256, under a file lock. It reserves credits against the session budget, queues a row when a write fails, heals itself once a write works again, and rotates, verifies, inspects, and removes ledger files.
+- `ledger/` writes `calls.jsonl`: one JSON row per call, chained by SHA-256, under a file lock. It reserves credits against the session budget and shares each process's held credits through `calls.reservations.jsonl` under the same lock (`ledger/reservations.rs`), queues a row when a write fails, heals itself once a write works again, and rotates, verifies, inspects, and removes ledger files.
 - `hash_key.rs` creates and checks `args.key` inside the ledger directory. On Unix it refuses a key that the user running ownserp does not own, read through `rustix`. The ledger stores an HMAC of the arguments under that key, never the arguments.
 - `audit.rs` writes the `ownserp::audit` log line for every tool call: surface, caller, tool, outcome, duration, and argument names.
 - `trace.rs` reads a W3C `traceparent` header and carries its trace id into the audit line.

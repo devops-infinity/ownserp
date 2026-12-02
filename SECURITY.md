@@ -4,6 +4,8 @@
 
 Security fixes ship in the latest release published on crates.io as `ownserp`, on npm as `@devops-infinity/ownserp`, and on the GitHub releases page. Upgrade to that release before reporting an issue that may already be fixed. Pre-release versions receive no separate support.
 
+Every GitHub release signs `sha256.sum` with minisign as `sha256.sum.minisig`. That file lists every archive, the installers, the CycloneDX SBOM `ownserp-X.Y.Z.cdx.json`, and the MCPB bundle. The README section "Release archive" shows how to check a download against the public key in `minisign.pub`.
+
 ## Report a vulnerability
 
 Use GitHub private vulnerability reporting: open the repository's Security tab and choose "Report a vulnerability". That channel is private between you and the maintainer.
