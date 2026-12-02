@@ -2,6 +2,7 @@ mod chain;
 mod file;
 mod inner;
 mod maintenance;
+mod reservations;
 #[cfg(test)]
 mod scratch;
 #[cfg(test)]
@@ -225,7 +226,13 @@ struct Hold {
 impl Hold {
     fn release(&self) {
         if !self.settled.swap(true, Ordering::AcqRel) {
-            self.inner.settle(self.credits);
+            self.inner.settle(self.credits, true);
+        }
+    }
+
+    fn release_in_lock(&self) {
+        if !self.settled.swap(true, Ordering::AcqRel) {
+            self.inner.settle(self.credits, false);
         }
     }
 }
@@ -300,7 +307,7 @@ impl Ledger {
         };
         let outcome = self
             .inner
-            .write_queued(Some(queued), self.inner.deadline())
+            .write_queued(Some(queued), reservation.as_ref(), self.inner.deadline())
             .and_then(|row| row.ok_or_else(|| Error::Ledger("no ledger row was written".into())));
         match &outcome {
             Ok(_) => {
@@ -334,10 +341,14 @@ impl Ledger {
         }
         let outcome = self
             .inner
-            .with_chain(false, self.inner.deadline(), |chain, _| {
-                Ok(chain.cursor.totals.credits)
-            })
-            .and_then(|chained| self.claim(credits, budget, self.inner.committed_from(chained)));
+            .with_chain(true, self.inner.deadline(), |chain, _| {
+                let committed = self.inner.committed_from(chain.cursor.totals.credits);
+                let board = self.inner.read_board()?;
+                let elsewhere = board.held_by_others(&self.inner.owner);
+                let reservation = self.claim(credits, budget, committed, elsewhere)?;
+                self.inner.publish_board(&board)?;
+                Ok(reservation)
+            });
         if let Err(error) = &outcome
             && !matches!(error, Error::LedgerBusy(_) | Error::BudgetRefused(_))
         {
@@ -346,14 +357,20 @@ impl Ledger {
         outcome
     }
 
-    fn claim(&self, credits: u32, budget: u64, committed: u64) -> Result<Reservation> {
+    fn claim(
+        &self,
+        credits: u32,
+        budget: u64,
+        committed: u64,
+        elsewhere: u64,
+    ) -> Result<Reservation> {
         let wanted = u64::from(credits);
         let mut held = self.inner.pending.load(Ordering::Acquire);
         loop {
-            let already = committed.saturating_add(held);
+            let already = committed.saturating_add(held).saturating_add(elsewhere);
             if already.saturating_add(wanted) > budget {
                 return Err(Error::BudgetRefused(format!(
-                    "the ledger's budget of {budget} credits would be passed: {credits} more on top of {already} already committed in this ledger chain"
+                    "the ledger's budget of {budget} credits would be passed: {credits} more on top of {already} already spent or reserved in this ledger chain"
                 )));
             }
             match self.inner.pending.compare_exchange_weak(
@@ -387,10 +404,10 @@ impl Ledger {
             }
             *last = Some(Instant::now());
         }
-        match self.inner.write_queued(None, self.inner.deadline()) {
+        match self.inner.write_queued(None, None, self.inner.deadline()) {
             Ok(_) => {
                 self.inner.mark_healthy();
-                true
+                self.healthy()
             }
             Err(error) => {
                 if !matches!(error, Error::LedgerBusy(_)) {
@@ -433,11 +450,13 @@ impl Ledger {
     }
 
     pub fn healthy(&self) -> bool {
-        self.inner.healthy.load(Ordering::Acquire)
+        self.inner.healthy.load(Ordering::Acquire) && guard(&self.inner.board_fault).is_none()
     }
 
     pub fn last_fault(&self) -> Option<String> {
-        guard(&self.inner.last_fault).clone()
+        guard(&self.inner.last_fault)
+            .clone()
+            .or_else(|| guard(&self.inner.board_fault).clone())
     }
 
     pub fn lost(&self) -> u64 {
@@ -460,7 +479,7 @@ impl Ledger {
         if self.inner.queued_len() == 0 {
             return Ok(());
         }
-        match self.inner.write_queued(None, self.inner.deadline()) {
+        match self.inner.write_queued(None, None, self.inner.deadline()) {
             Ok(_) => {
                 self.inner.mark_healthy();
                 Ok(())
@@ -552,8 +571,9 @@ mod tests {
         let path = scratch.join("calls.jsonl");
         let (first, second) = open_pair(&path);
         let held = first.reserve(8, 10).expect("reservation");
-        first.append(record_cost(8)).expect("append");
-        drop(held);
+        first
+            .append_reserved(record_cost(8), Some(held))
+            .expect("append");
         assert!(
             second.reserve(3, 10).is_err(),
             "8 already written and 3 more passes a budget of 10"
@@ -779,15 +799,16 @@ mod tests {
     }
 
     #[test]
-    fn two_handles_can_reserve_at_once_within_one_ceiling() {
+    fn two_handles_cannot_reserve_past_one_budget_at_once() {
         let scratch = ScratchDir::new("ledger-overshoot");
         let path = scratch.join("calls.jsonl");
         let (first, second) = open_pair(&path);
-        assert!(first.reserve(8, 10).is_ok());
+        let held = first.reserve(8, 10).expect("first reservation");
         assert!(
-            second.reserve(8, 10).is_ok(),
-            "a reservation held in one process is invisible to the other"
+            matches!(second.reserve(8, 10), Err(Error::BudgetRefused(_))),
+            "a reservation held in one process must count in the other"
         );
+        drop(held);
         drop((first, second));
     }
 

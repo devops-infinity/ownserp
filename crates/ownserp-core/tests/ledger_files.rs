@@ -39,7 +39,14 @@ fn remove_deletes_every_ledger_file_and_nothing_else() {
     write_rows(&ledger, 1);
     let (_, archive) = rotate(&ledger).expect("rotate");
     write_rows(&ledger, 1);
-    for name in ["args.key", "args.key.9-t", "notes.txt"] {
+    for name in [
+        "args.key",
+        "args.key.9-t",
+        "notes.txt",
+        "calls.reservations.jsonl",
+        "calls.reservations.jsonl.tmp",
+        "reservations.jsonl",
+    ] {
         std::fs::write(dir.join(name), b"x").expect("write");
     }
     let (removed, failed) = remove(&dir);
@@ -48,12 +55,14 @@ fn remove_deletes_every_ledger_file_and_nothing_else() {
         archive,
         dir.join("args.key"),
         dir.join("args.key.9-t"),
+        dir.join("calls.reservations.jsonl"),
+        dir.join("calls.reservations.jsonl.tmp"),
         ledger.clone(),
     ];
     expected.sort();
     assert_eq!(removed, expected);
     assert!(
-        dir.join("notes.txt").exists(),
+        dir.join("notes.txt").exists() && dir.join("reservations.jsonl").exists(),
         "a file ownserp did not write stays"
     );
     let (again, failed) = remove(&dir);
@@ -116,4 +125,26 @@ fn inspect_names_the_state_and_a_next_step() {
     for state in LedgerState::ALL {
         assert!(!state.next_step().is_empty(), "{state}");
     }
+}
+
+#[test]
+fn ledger_rotate_drops_the_reservation_file_and_inspect_ignores_it() {
+    let dir = ScratchDir::new("ledger-files-rotate-reservations");
+    let path = dir.join("calls.jsonl");
+    write_rows(&path, 2);
+    let board = dir.join("calls.reservations.jsonl");
+    std::fs::write(&board, b"{not a record}\n").expect("damaged reservation file");
+    let inspected = Ledger::inspect(&path);
+    assert_eq!(
+        (inspected.state, inspected.rows),
+        (LedgerState::Healthy, 2),
+        "the chain state does not depend on the reservation file"
+    );
+    assert_eq!(verify(&path).expect("verify"), 2);
+    let (rows, archive) = rotate(&path).expect("rotate");
+    assert_eq!(rows, 2);
+    assert!(archive.exists());
+    assert!(!board.exists(), "rotate starts a fresh reservation file");
+    let ledger = Ledger::open(&path).expect("reopen");
+    assert!(ledger.reserve(3, 10).is_ok(), "the new chain reserves");
 }

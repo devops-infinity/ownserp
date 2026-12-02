@@ -114,6 +114,23 @@ fn open_ledger_file(path: &Path) -> Result<File> {
     options.open(path).map_err(io("opening the ledger"))
 }
 
+pub(super) fn create_private(path: &Path) -> Result<File> {
+    ensure_regular_file(path)?;
+    let mut options = OpenOptions::new();
+    options.create(true).write(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    no_follow(&mut options);
+    let file = options
+        .open(path)
+        .map_err(io("opening the reservation file"))?;
+    lock_down_file(path, &file)?;
+    Ok(file)
+}
+
 pub(super) fn open_read_only(path: &Path) -> std::io::Result<File> {
     let mut options = OpenOptions::new();
     options.read(true);

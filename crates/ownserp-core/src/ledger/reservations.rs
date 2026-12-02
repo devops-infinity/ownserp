@@ -1,0 +1,523 @@
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use serde::{Deserialize, Serialize};
+
+use crate::error::{Error, Result, io, json};
+
+use super::file::{create_private, file_label, open_read_only};
+
+pub(super) const RESERVATION_STALE_AFTER: Duration = Duration::from_secs(600);
+const REFRESH_AFTER: Duration = Duration::from_secs(60);
+const MAX_FILE_BYTES: u64 = 1024 * 1024;
+const FILE_SUFFIX: &str = ".reservations.jsonl";
+const TEMP_SUFFIX: &str = ".tmp";
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Claim {
+    pub(super) owner: String,
+    pub(super) pid: u32,
+    pub(super) credits: u64,
+    pub(super) ts_unix_ms: u64,
+}
+
+#[derive(Debug)]
+pub(super) struct Board {
+    claims: Vec<Claim>,
+    now_ms: u64,
+}
+
+impl Board {
+    pub(super) fn read(path: &Path, now_ms: u64) -> Result<Self> {
+        let claims = match read_text(path)? {
+            Some(text) => parse(&text, path)?,
+            None => Vec::new(),
+        };
+        Ok(Self { claims, now_ms })
+    }
+
+    pub(super) fn held_by_others(&self, owner: &str) -> u64 {
+        self.others_live(owner)
+            .map(|claim| claim.credits)
+            .fold(0u64, u64::saturating_add)
+    }
+
+    pub(super) fn publish(&self, path: &Path, owner: &str, credits: u64) -> Result<()> {
+        if !self.needs_write(owner, credits) {
+            return Ok(());
+        }
+        let mut next: Vec<Claim> = self.others_live(owner).cloned().collect();
+        if credits > 0 {
+            next.push(Claim {
+                owner: owner.to_owned(),
+                pid: std::process::id(),
+                credits,
+                ts_unix_ms: self.now_ms,
+            });
+        }
+        write(path, &next)
+    }
+
+    fn others_live<'a>(&'a self, owner: &'a str) -> impl Iterator<Item = &'a Claim> + 'a {
+        self.claims
+            .iter()
+            .filter(move |claim| claim.owner != owner && self.is_live(claim))
+    }
+
+    fn needs_write(&self, owner: &str, credits: u64) -> bool {
+        if self.claims.iter().any(|claim| !self.is_live(claim)) {
+            return true;
+        }
+        match self.claims.iter().find(|claim| claim.owner == owner) {
+            None => credits > 0,
+            Some(own) => {
+                own.credits != credits
+                    || self.now_ms.abs_diff(own.ts_unix_ms) >= millis(REFRESH_AFTER)
+            }
+        }
+    }
+
+    fn is_live(&self, claim: &Claim) -> bool {
+        self.now_ms.abs_diff(claim.ts_unix_ms) < millis(RESERVATION_STALE_AFTER)
+    }
+}
+
+pub(super) fn board_path(ledger: &Path) -> PathBuf {
+    let stem = ledger
+        .file_stem()
+        .and_then(|stem| stem.to_str())
+        .unwrap_or("calls");
+    ledger.with_file_name(format!("{stem}{FILE_SUFFIX}"))
+}
+
+pub(super) fn temp_path(board: &Path) -> PathBuf {
+    let mut name = board.as_os_str().to_owned();
+    name.push(TEMP_SUFFIX);
+    PathBuf::from(name)
+}
+
+pub(super) fn discard(board: &Path) -> Result<()> {
+    for path in [temp_path(board), board.to_path_buf()] {
+        match std::fs::remove_file(&path) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(source) => {
+                return Err(Error::Io {
+                    context: "removing the reservation file",
+                    source,
+                });
+            }
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn new_owner() -> String {
+    static FALLBACK: AtomicU64 = AtomicU64::new(0);
+    let mut bytes = [0u8; 8];
+    if getrandom::fill(&mut bytes).is_ok() {
+        return hex::encode(bytes);
+    }
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |elapsed| elapsed.as_nanos());
+    format!(
+        "{:x}-{nanos:x}-{:x}",
+        std::process::id(),
+        FALLBACK.fetch_add(1, Ordering::Relaxed)
+    )
+}
+
+pub(super) fn unix_millis() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(millis)
+        .unwrap_or(0)
+}
+
+fn millis(span: Duration) -> u64 {
+    u64::try_from(span.as_millis()).unwrap_or(u64::MAX)
+}
+
+fn read_text(path: &Path) -> Result<Option<String>> {
+    match std::fs::symlink_metadata(path) {
+        Ok(found) if found.file_type().is_symlink() || !found.is_file() => {
+            return Err(damaged(path, "it is not a regular file"));
+        }
+        Ok(_) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(source) => {
+            return Err(Error::Io {
+                context: "reading the reservation file",
+                source,
+            });
+        }
+    }
+    let file = match open_read_only(path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(source) => {
+            return Err(Error::Io {
+                context: "opening the reservation file",
+                source,
+            });
+        }
+    };
+    let mut bytes = Vec::new();
+    file.take(MAX_FILE_BYTES.saturating_add(1))
+        .read_to_end(&mut bytes)
+        .map_err(io("reading the reservation file"))?;
+    if bytes.len() as u64 > MAX_FILE_BYTES {
+        return Err(damaged(
+            path,
+            &format!("it passes the {MAX_FILE_BYTES} byte cap"),
+        ));
+    }
+    String::from_utf8(bytes)
+        .map(Some)
+        .map_err(|_| damaged(path, "it is not UTF-8 text"))
+}
+
+fn parse(text: &str, path: &Path) -> Result<Vec<Claim>> {
+    if !text.is_empty() && !text.ends_with('\n') {
+        return Err(damaged(path, "it ends with a partial line"));
+    }
+    let mut claims: Vec<Claim> = Vec::new();
+    for (index, line) in text.lines().enumerate() {
+        let number = index.saturating_add(1);
+        if line.trim().is_empty() {
+            continue;
+        }
+        let claim: Claim = serde_json::from_str(line).map_err(|error| {
+            damaged(
+                path,
+                &format!("line {number} is not a reservation record: {error}"),
+            )
+        })?;
+        if claim.owner.is_empty() || claims.iter().any(|held| held.owner == claim.owner) {
+            return Err(damaged(
+                path,
+                &format!("line {number} lacks its owner or repeats one"),
+            ));
+        }
+        claims.push(claim);
+    }
+    Ok(claims)
+}
+
+fn write(path: &Path, claims: &[Claim]) -> Result<()> {
+    if claims.is_empty() {
+        return match std::fs::remove_file(path) {
+            Ok(()) => Ok(()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(source) => Err(Error::Io {
+                context: "removing the reservation file",
+                source,
+            }),
+        };
+    }
+    let mut text = String::new();
+    for claim in claims {
+        text.push_str(&serde_json::to_string(claim).map_err(json("encoding a reservation"))?);
+        text.push('\n');
+    }
+    let temp = temp_path(path);
+    let mut file = create_private(&temp)?;
+    file.write_all(text.as_bytes())
+        .and_then(|()| file.sync_data())
+        .map_err(io("writing the reservation file"))?;
+    drop(file);
+    std::fs::rename(&temp, path).map_err(io("replacing the reservation file"))
+}
+
+fn damaged(path: &Path, detail: &str) -> Error {
+    Error::Ledger(format!(
+        "{} is damaged ({detail}), so credits reserved by other processes cannot be counted against the session budget; remove the file or run `ownserp audit rotate`",
+        file_label(path)
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::Path;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::time::Duration;
+
+    use super::{Claim, RESERVATION_STALE_AFTER, board_path, millis, unix_millis};
+    use crate::error::Error;
+    use crate::ledger::scratch::ScratchDir;
+    use crate::ledger::testing::{open_pair, record, record_cost, wait_until};
+    use crate::ledger::{Ledger, rotate, verify};
+
+    fn claims_on_disk(ledger: &Path) -> Vec<Claim> {
+        match std::fs::read_to_string(board_path(ledger)) {
+            Ok(text) => text
+                .lines()
+                .map(|line| serde_json::from_str(line).expect("claim"))
+                .collect(),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+            Err(error) => panic!("read the reservation file: {error}"),
+        }
+    }
+
+    fn plant(ledger: &Path, owner: &str, credits: u64, ts_unix_ms: u64) {
+        let claim = Claim {
+            owner: owner.to_owned(),
+            pid: 1,
+            credits,
+            ts_unix_ms,
+        };
+        let line = format!("{}\n", serde_json::to_string(&claim).expect("claim"));
+        std::fs::write(board_path(ledger), line).expect("plant a claim");
+    }
+
+    fn board_is_empty(ledger: &Path) -> bool {
+        !board_path(ledger).exists()
+    }
+
+    #[test]
+    fn a_reservation_held_in_one_process_refuses_another_until_it_settles() {
+        let scratch = ScratchDir::new("ledger-board-shared");
+        let path = scratch.join("calls.jsonl");
+        let (first, second) = open_pair(&path);
+        let held = first.reserve(6, 10).expect("first reservation");
+        let refused = second.reserve(6, 10);
+        assert!(
+            matches!(refused, Err(Error::BudgetRefused(_))),
+            "6 held elsewhere plus 6 passes a budget of 10: {refused:?}"
+        );
+        held.disarm();
+        assert!(
+            wait_until(Duration::from_secs(5), || board_is_empty(&path)),
+            "a settled reservation must leave the file"
+        );
+        let second_held = second.reserve(6, 10).expect("the budget frees once settled");
+        second
+            .append_reserved(record_cost(6), Some(second_held))
+            .expect("append");
+        assert!(board_is_empty(&path), "the write and the void share one lock");
+        assert!(first.reserve(5, 10).is_err(), "6 spent and 5 more passes 10");
+        assert!(first.reserve(4, 10).is_ok(), "6 spent and 4 more fits 10");
+        drop((first, second));
+    }
+
+    #[test]
+    fn dropping_a_reservation_voids_its_record() {
+        let scratch = ScratchDir::new("ledger-board-drop");
+        let path = scratch.join("calls.jsonl");
+        let ledger = Ledger::open(&path).expect("ledger");
+        let held = ledger.reserve(3, 100).expect("reservation");
+        let claims = claims_on_disk(&path);
+        assert_eq!(claims.len(), 1, "{claims:?}");
+        assert_eq!(claims.first().map(|claim| claim.credits), Some(3));
+        assert_eq!(
+            claims.first().map(|claim| claim.pid),
+            Some(std::process::id())
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(board_path(&path))
+                .expect("stat")
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+        drop(held);
+        assert_eq!(ledger.pending(), 0, "the process share frees at once");
+        assert!(
+            wait_until(Duration::from_secs(5), || board_is_empty(&path)),
+            "a dropped reservation must be voided on disk"
+        );
+        drop(ledger);
+    }
+
+    #[test]
+    fn a_fresh_record_from_another_process_counts_and_a_stale_one_is_dropped() {
+        let scratch = ScratchDir::new("ledger-board-stale");
+        let path = scratch.join("calls.jsonl");
+        let ledger = Ledger::open(&path).expect("ledger");
+        let window = millis(RESERVATION_STALE_AFTER);
+        plant(&path, "elsewhere", 9, unix_millis());
+        assert!(
+            matches!(ledger.reserve(6, 10), Err(Error::BudgetRefused(_))),
+            "a live record from another process must count"
+        );
+        plant(
+            &path,
+            "killed",
+            9,
+            unix_millis().saturating_sub(window.saturating_add(1_000)),
+        );
+        let held = ledger
+            .reserve(6, 10)
+            .expect("a record past the stale window is ignored");
+        let claims = claims_on_disk(&path);
+        assert_eq!(claims.len(), 1, "the stale record is compacted: {claims:?}");
+        assert_ne!(claims.first().map(|claim| claim.owner.as_str()), Some("killed"));
+        drop(held);
+        assert!(wait_until(Duration::from_secs(5), || board_is_empty(&path)));
+        plant(
+            &path,
+            "future",
+            9,
+            unix_millis().saturating_add(window.saturating_add(1_000)),
+        );
+        assert!(
+            ledger.reserve(6, 10).is_ok(),
+            "a record stamped past the window ahead of the clock is ignored"
+        );
+        drop(ledger);
+    }
+
+    #[test]
+    fn a_damaged_reservation_file_fails_closed_until_it_is_removed() {
+        let scratch = ScratchDir::new("ledger-board-damaged");
+        let path = scratch.join("calls.jsonl");
+        let ledger = Ledger::open(&path).expect("ledger");
+        std::fs::write(board_path(&path), b"{not a record}\n").expect("damage");
+        let message = ledger
+            .reserve(1, 100)
+            .expect_err("a damaged file must refuse")
+            .to_string();
+        assert!(
+            message.contains("calls.reservations.jsonl is damaged"),
+            "{message}"
+        );
+        assert!(!ledger.healthy(), "readiness must show the fault");
+        std::fs::remove_file(board_path(&path)).expect("remove");
+        assert!(ledger.recover_if_unhealthy(), "a removed file heals");
+        assert!(ledger.healthy());
+        assert!(ledger.reserve(1, 100).is_ok());
+        drop(ledger);
+    }
+
+    #[test]
+    fn a_truncated_reservation_file_fails_closed_until_it_is_repaired() {
+        let scratch = ScratchDir::new("ledger-board-truncated");
+        let path = scratch.join("calls.jsonl");
+        let ledger = Ledger::open(&path).expect("ledger");
+        plant(&path, "elsewhere", 2, unix_millis());
+        let whole = std::fs::read(board_path(&path)).expect("read");
+        let cut = whole.get(..whole.len().saturating_sub(1)).expect("cut");
+        std::fs::write(board_path(&path), cut).expect("truncate");
+        let message = ledger
+            .reserve(1, 100)
+            .expect_err("a truncated file must refuse")
+            .to_string();
+        assert!(message.contains("partial line"), "{message}");
+        std::fs::write(board_path(&path), &whole).expect("repair");
+        assert!(
+            ledger.reserve(1, 100).is_ok(),
+            "the next reservation heals once the file is whole"
+        );
+        assert!(ledger.healthy());
+        drop(ledger);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_symlinked_reservation_file_is_refused() {
+        use std::os::unix::fs::symlink;
+        let scratch = ScratchDir::new("ledger-board-link");
+        let path = scratch.join("calls.jsonl");
+        let ledger = Ledger::open(&path).expect("ledger");
+        let target = scratch.join("target");
+        std::fs::write(&target, b"").expect("target");
+        symlink(&target, board_path(&path)).expect("link");
+        assert!(ledger.reserve(1, 100).is_err(), "a link must be refused");
+        assert_eq!(std::fs::read(&target).expect("read"), b"");
+        drop(ledger);
+    }
+
+    #[test]
+    fn rotate_starts_a_fresh_reservation_file_and_live_holds_return() {
+        let scratch = ScratchDir::new("ledger-board-rotate");
+        let path = scratch.join("calls.jsonl");
+        let ledger = Ledger::open(&path).expect("ledger");
+        ledger.append(record()).expect("row");
+        plant(&path, "elsewhere", 4, unix_millis());
+        let held = ledger.reserve(2, 100).expect("reservation");
+        assert_eq!(claims_on_disk(&path).len(), 2);
+        rotate(&path).expect("rotate");
+        assert!(board_is_empty(&path), "rotate drops every record");
+        ledger.append(record()).expect("row in the new chain");
+        let claims = claims_on_disk(&path);
+        assert_eq!(
+            claims.iter().map(|claim| claim.credits).collect::<Vec<_>>(),
+            vec![2],
+            "a hold that is still live is written again: {claims:?}"
+        );
+        drop(held);
+        drop(ledger);
+        assert!(
+            wait_until(Duration::from_secs(5), || board_is_empty(&path)),
+            "the last handle voids its record"
+        );
+        assert_eq!(verify(&path).expect("chain verifies"), 1);
+    }
+
+    #[test]
+    fn concurrent_handles_never_pass_the_budget() {
+        let scratch = ScratchDir::new("ledger-board-stress");
+        let path = scratch.join("calls.jsonl");
+        let budget = 41u64;
+        let admitted = Arc::new(AtomicU64::new(0));
+        let handles: Vec<Ledger> = (0..6)
+            .map(|_| Ledger::open(&path).expect("handle"))
+            .collect();
+        let workers: Vec<_> = handles
+            .iter()
+            .flat_map(|ledger| [ledger.clone(), ledger.clone()])
+            .enumerate()
+            .map(|(worker, ledger)| {
+                let admitted = Arc::clone(&admitted);
+                std::thread::spawn(move || {
+                    let mut refusals = 0u32;
+                    for round in 0..60usize {
+                        match ledger.reserve(2, budget) {
+                            Ok(held) if (worker + round) % 4 == 0 => drop(held),
+                            Ok(held) => {
+                                admitted.fetch_add(2, Ordering::SeqCst);
+                                ledger
+                                    .append_reserved(record_cost(2), Some(held))
+                                    .expect("append");
+                            }
+                            Err(Error::BudgetRefused(_)) => {
+                                refusals = refusals.saturating_add(1);
+                                if refusals >= 8 {
+                                    break;
+                                }
+                            }
+                            Err(Error::LedgerBusy(_)) => {}
+                            Err(error) => panic!("reserve: {error}"),
+                        }
+                    }
+                })
+            })
+            .collect();
+        for worker in workers {
+            worker.join().expect("join");
+        }
+        let spent = handles
+            .first()
+            .expect("handle")
+            .totals()
+            .expect("totals")
+            .credits;
+        assert_eq!(spent, admitted.load(Ordering::SeqCst));
+        assert!(spent <= budget, "{spent} credits passed the budget of {budget}");
+        assert!(spent > 0, "some calls must be admitted");
+        drop(handles);
+        assert!(
+            wait_until(Duration::from_secs(5), || board_is_empty(&path)),
+            "every record is voided at the end"
+        );
+        assert_eq!(verify(&path).expect("chain verifies"), spent / 2);
+    }
+}

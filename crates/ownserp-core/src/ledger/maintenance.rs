@@ -12,6 +12,7 @@ use super::file::{
     ensure_regular_file, ensure_same_file, file_label, file_matches, open_for_rotate,
     open_read_only, sync_dir, sync_parent_dir, wait_for_lock,
 };
+use super::reservations::{board_path, discard, temp_path};
 use super::{
     ARGS_KEY_FILE, LOCK_WAIT_LIMIT, LedgerInspection, LedgerRow, LedgerState, unix_seconds,
 };
@@ -56,6 +57,7 @@ fn archive_ledger(
     let archived = ensure_same_file(path, &file)
         .and_then(|()| count_rows(&file, path))
         .and_then(|rows| {
+            discard(&board_path(path))?;
             let archive = archive_path(path);
             std::fs::rename(path, &archive).map_err(io("archiving the ledger"))?;
             sync_parent_dir(path);
@@ -132,7 +134,10 @@ pub fn removable_files(ledger_dir: &Path) -> Result<Vec<PathBuf>> {
 }
 
 fn is_ledger_owned(name: &str) -> bool {
+    let board = board_path(Path::new(LEDGER_FILE));
     name == LEDGER_FILE
+        || Path::new(name) == board
+        || Path::new(name) == temp_path(&board)
         || name == ARGS_KEY_FILE
         || name.starts_with("args.key.")
         || (name.starts_with("calls-") && name.ends_with(".jsonl"))

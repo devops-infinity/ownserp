@@ -9,7 +9,8 @@ use crate::error::{Error, Result};
 
 use super::chain::{ChainState, Cursor, WriteFault, Written};
 use super::file::{FileId, Gate};
-use super::{CallRecord, LedgerRow, Totals, guard, record_credits};
+use super::reservations::{Board, board_path, new_owner, unix_millis};
+use super::{CallRecord, LedgerRow, Reservation, Totals, guard, record_credits};
 
 const QUEUE_CAPACITY: usize = 256;
 const FLUSH_FIRST_RETRY: Duration = Duration::from_millis(500);
@@ -26,6 +27,10 @@ pub(super) struct Queued {
 pub(super) struct Inner {
     weak_self: Weak<Inner>,
     pub(super) path: PathBuf,
+    pub(super) owner: String,
+    board_path: PathBuf,
+    board_dirty: AtomicBool,
+    pub(super) board_fault: Mutex<Option<String>>,
     lock_wait: Duration,
     chain: Mutex<ChainState>,
     pub(super) snapshot: Mutex<Totals>,
@@ -43,11 +48,14 @@ pub(super) struct Inner {
 
 impl Drop for Inner {
     fn drop(&mut self) {
-        if self.queued_len() == 0 {
+        if !self.has_work() {
             return;
         }
-        if let Err(error) = self.write_queued(None, self.deadline()) {
+        if let Err(error) = self.write_queued(None, None, self.deadline()) {
             let unwritten = self.take_queued();
+            if unwritten.is_empty() {
+                return;
+            }
             for item in &unwritten {
                 self.count_lost(record_credits(&item.record));
             }
@@ -70,6 +78,10 @@ impl Inner {
         let published = cursor.totals.clone();
         Arc::new_cyclic(|weak_self| Self {
             weak_self: weak_self.clone(),
+            owner: new_owner(),
+            board_path: board_path(&path),
+            board_dirty: AtomicBool::new(false),
+            board_fault: Mutex::new(None),
             path,
             lock_wait,
             chain: Mutex::new(ChainState { cursor, identity }),
@@ -109,49 +121,106 @@ impl Inner {
     pub(super) fn write_queued(
         &self,
         own: Option<Queued>,
+        settles: Option<&Reservation>,
         deadline: Instant,
     ) -> Result<Option<LedgerRow>> {
         let mut own = own;
         let has_own = own.is_some();
         let outcome = self.with_chain(true, deadline, |chain, file| {
-            let mut batch = self.take_queued();
-            batch.extend(own.take());
-            if batch.is_empty() {
-                return Ok(None);
+            let written = self.write_locked(chain, file, own.take(), has_own);
+            if let (Ok(Some(_)), Some(reservation)) = (&written, settles) {
+                reservation.hold.release_in_lock();
             }
-            let report = chain.write_batch(file, &self.path, batch, self.next_fault());
-            let mut unwritten = Vec::new();
-            let mut last: Option<Result<LedgerRow>> = None;
-            for item in report.items {
-                match item {
-                    Written::Row(row) => last = Some(Ok(row)),
-                    Written::Rejected(error, credits) => {
-                        self.count_lost(credits);
-                        tracing::error!(%error, "a call could not be encoded as a ledger row and was not recorded");
-                        last = Some(Err(error));
-                    }
-                    Written::Unwritten(queued) => {
-                        unwritten.push(queued);
-                        last = None;
-                    }
-                }
-            }
-            self.restore(unwritten);
-            if let Some(failure) = report.failure {
-                return Err(failure);
-            }
-            if !has_own {
-                return Ok(None);
-            }
-            match last {
-                Some(written) => written.map(Some),
-                None => Err(Error::Ledger("no ledger row was written".into())),
-            }
+            self.sync_board();
+            written
         });
         if let Some(queued) = own.take() {
             self.enqueue(queued);
         }
         outcome
+    }
+
+    fn write_locked(
+        &self,
+        chain: &mut ChainState,
+        file: &File,
+        own: Option<Queued>,
+        has_own: bool,
+    ) -> Result<Option<LedgerRow>> {
+        let mut batch = self.take_queued();
+        batch.extend(own);
+        if batch.is_empty() {
+            return Ok(None);
+        }
+        let report = chain.write_batch(file, &self.path, batch, self.next_fault());
+        let mut unwritten = Vec::new();
+        let mut last: Option<Result<LedgerRow>> = None;
+        for item in report.items {
+            match item {
+                Written::Row(row) => last = Some(Ok(row)),
+                Written::Rejected(error, credits) => {
+                    self.count_lost(credits);
+                    tracing::error!(%error, "a call could not be encoded as a ledger row and was not recorded");
+                    last = Some(Err(error));
+                }
+                Written::Unwritten(queued) => {
+                    unwritten.push(queued);
+                    last = None;
+                }
+            }
+        }
+        self.restore(unwritten);
+        if let Some(failure) = report.failure {
+            return Err(failure);
+        }
+        if !has_own {
+            return Ok(None);
+        }
+        match last {
+            Some(written) => written.map(Some),
+            None => Err(Error::Ledger("no ledger row was written".into())),
+        }
+    }
+
+    pub(super) fn read_board(&self) -> Result<Board> {
+        let board = Board::read(&self.board_path, unix_millis());
+        if let Err(error) = &board {
+            *guard(&self.board_fault) = Some(error.to_string());
+        }
+        board
+    }
+
+    pub(super) fn publish_board(&self, board: &Board) -> Result<()> {
+        self.board_dirty.store(false, Ordering::Release);
+        let published = board.publish(&self.board_path, &self.owner, self.own_credits());
+        match &published {
+            Ok(()) => *guard(&self.board_fault) = None,
+            Err(error) => {
+                self.board_dirty.store(true, Ordering::Release);
+                *guard(&self.board_fault) = Some(error.to_string());
+            }
+        }
+        published
+    }
+
+    fn sync_board(&self) {
+        let synced = self
+            .read_board()
+            .and_then(|board| self.publish_board(&board));
+        if let Err(error) = synced {
+            self.board_dirty.store(true, Ordering::Release);
+            tracing::warn!(%error, "the ledger's reservation file could not be updated");
+        }
+    }
+
+    fn own_credits(&self) -> u64 {
+        self.pending
+            .load(Ordering::Acquire)
+            .saturating_add(self.queued_credits())
+    }
+
+    fn has_work(&self) -> bool {
+        self.queued_len() > 0 || self.board_dirty.load(Ordering::Acquire)
     }
 
     #[cfg(test)]
@@ -209,7 +278,7 @@ impl Inner {
             }
             queue.push_back(item);
         }
-        self.wake_flusher();
+        self.wake_flusher(FLUSH_FIRST_RETRY);
     }
 
     fn restore(&self, batch: Vec<Queued>) {
@@ -227,14 +296,14 @@ impl Inner {
                 }
             }
         }
-        self.wake_flusher();
+        self.wake_flusher(FLUSH_FIRST_RETRY);
     }
 
     fn take_queued(&self) -> Vec<Queued> {
         guard(&self.queue).drain(..).collect()
     }
 
-    pub(super) fn settle(&self, credits: u32) {
+    pub(super) fn settle(&self, credits: u32, wake: bool) {
         let delta = u64::from(credits);
         let mut held = self.pending.load(Ordering::Acquire);
         loop {
@@ -244,9 +313,13 @@ impl Inner {
                 Ordering::AcqRel,
                 Ordering::Acquire,
             ) {
-                Ok(_) => return,
+                Ok(_) => break,
                 Err(current) => held = current,
             }
+        }
+        self.board_dirty.store(true, Ordering::Release);
+        if wake {
+            self.wake_flusher(Duration::ZERO);
         }
     }
 
@@ -254,7 +327,7 @@ impl Inner {
         *guard(&self.snapshot) = totals.clone();
     }
 
-    fn wake_flusher(&self) {
+    fn wake_flusher(&self, first_delay: Duration) {
         if self.weak_self.strong_count() == 0 || self.flusher.swap(true, Ordering::AcqRel) {
             return;
         }
@@ -266,7 +339,7 @@ impl Inner {
             .name("ownserp-ledger-flush".to_owned())
             .spawn(move || {
                 let _exit = exit;
-                flush_until_empty(&weak_self);
+                flush_until_empty(&weak_self, first_delay);
             });
         if let Err(error) = spawned {
             self.flusher.store(false, Ordering::Release);
@@ -290,28 +363,32 @@ impl Drop for FlusherExit {
     }
 }
 
-fn flush_until_empty(weak_self: &Weak<Inner>) {
-    let mut delay = FLUSH_FIRST_RETRY;
+fn flush_until_empty(weak_self: &Weak<Inner>, first_delay: Duration) {
+    let mut delay = first_delay;
     loop {
-        std::thread::sleep(delay);
+        if !delay.is_zero() {
+            std::thread::sleep(delay);
+        }
         let Some(inner) = weak_self.upgrade() else {
             return;
         };
-        if inner.queued_len() > 0 {
-            match inner.write_queued(None, Instant::now() + FLUSH_LOCK_WAIT) {
+        if inner.has_work() {
+            match inner.write_queued(None, None, Instant::now() + FLUSH_LOCK_WAIT) {
                 Ok(_) => inner.mark_healthy(),
                 Err(Error::LedgerBusy(_)) => {}
                 Err(error) => inner.mark_fault(&error),
             }
         }
-        if inner.queued_len() == 0 {
+        if !inner.has_work() {
             inner.flusher.store(false, Ordering::Release);
-            if inner.queued_len() == 0 || inner.flusher.swap(true, Ordering::AcqRel) {
+            if !inner.has_work() || inner.flusher.swap(true, Ordering::AcqRel) {
                 return;
             }
         }
         drop(inner);
-        delay = delay.saturating_mul(2).min(FLUSH_MAX_RETRY);
+        delay = delay
+            .saturating_mul(2)
+            .clamp(FLUSH_FIRST_RETRY, FLUSH_MAX_RETRY);
     }
 }
 
