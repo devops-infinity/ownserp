@@ -84,6 +84,10 @@ PYSERVER
 		[[ -s "$BATS_TEST_TMPDIR/port" ]] && break
 		sleep 0.1
 	done
+	[[ -s "$BATS_TEST_TMPDIR/port" ]] || {
+		printf 'the stub server did not write its port\n' >&2
+		return 1
+	}
 	BASE_URL="http://127.0.0.1:$(cat "$BATS_TEST_TMPDIR/port")"
 }
 

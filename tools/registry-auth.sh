@@ -32,8 +32,7 @@ case "${1:-}" in
 	;;
 "") ;;
 *)
-	usage
-	die "unknown option: $1"
+	usage_error "unknown option: $1"
 	;;
 esac
 

@@ -1,16 +1,136 @@
 #!/usr/bin/env bats
-# shellcheck disable=SC2016 # the single-quoted patterns match literal script text
 
 setup() {
 	REPO="$(cd "$BATS_TEST_DIRNAME/../.." && pwd)"
+	export HOME="$BATS_TEST_TMPDIR/home"
+	mkdir -p "$HOME"
+	local variable_name
+	while IFS= read -r variable_name; do
+		unset "$variable_name"
+	done < <(compgen -e | grep '^OWNSERP_' || true)
+	unset SDKROOT SOURCE_DATE_EPOCH
+	FAKE_BIN="$BATS_TEST_TMPDIR/fake"
+	BARE="$BATS_TEST_TMPDIR/bare"
+	mkdir -p "$FAKE_BIN" "$BARE"
+	export CALL_LOG="$BATS_TEST_TMPDIR/calls.log"
+	export OWNSERP_INSTALL_DIR="$BATS_TEST_TMPDIR/installed"
 }
 
 call_library() {
 	"$BASH" -c 'set -Eeuo pipefail; source "$1/tools/lib.sh"; shift; "$@"' _ "$REPO" "$@"
 }
 
-line_of() {
-	grep -nF -- "$1" "$REPO/tools/release.sh" | head -n 1 | cut -d: -f1
+fake_tool() {
+	printf '#!/bin/sh\n%s\n' "$2" >"$FAKE_BIN/$1"
+	chmod +x "$FAKE_BIN/$1"
+}
+
+fake_release_tools() {
+	local tool
+	for tool in awk basename cat chmod cp cut date dirname env find git grep head install jq ln ls mkdir mktemp mv rm sed sha256sum shasum sort tail tar touch tr uname wc; do
+		if command -v "$tool" >/dev/null; then
+			ln -sf "$(command -v "$tool")" "$BARE/$tool"
+		fi
+	done
+	export FAKE_BINARY_SRC="$BATS_TEST_TMPDIR/fake-ownserp"
+	cat >"$FAKE_BINARY_SRC" <<'BINARY'
+#!/bin/sh
+echo "ownserp $*" >>"$CALL_LOG"
+case "$1" in
+--version)
+	if [ -f "$PKG_ROOT/dist/COMMIT" ]; then
+		echo "ownserp 1.2.3 with dist swapped"
+	else
+		echo "ownserp 1.2.3 before the dist swap"
+	fi
+	;;
+sbom)
+	[ -z "${FAKE_SBOM_FAILS:-}" ] || exit 1
+	out=""
+	while [ $# -gt 0 ]; do
+		[ "$1" = "--output" ] && out="$2"
+		shift
+	done
+	printf '{"bomFormat":"CycloneDX","components":[{"name":"a"}]}\n' >"$out"
+	;;
+esac
+BINARY
+	chmod +x "$FAKE_BINARY_SRC"
+	fake_tool cargo 'echo "cargo $*" >>"$CALL_LOG"
+[ "$1" != "${FAKE_CARGO_FAILS_ON:-none}" ] || exit 1'
+	fake_tool rustc 'echo "host: x86_64-unknown-linux-gnu"'
+	fake_tool cargo-zigbuild 'exit 0'
+	fake_tool zig 'exit 0'
+	fake_tool zip 'echo "zip $*" >>"$CALL_LOG"
+printf bundle >"$2"'
+	fake_tool minisign 'echo "minisign $*" >>"$CALL_LOG"
+case "$1" in
+-Sm) echo signature >"$2.minisig" ;;
+-Vm) [ -z "${FAKE_MINISIGN_VERIFY_FAILS:-}" ] || exit 1 ;;
+esac'
+	fake_tool dist 'echo "dist $*" >>"$CALL_LOG"
+[ "$1" != "plan" ] || {
+	printf "{\"ci\":{\"github\":{\"artifacts_matrix\":{\"include\":[{\"targets\":["
+	separator=""
+	for t in ${FAKE_DIST_TARGETS:-x86_64-unknown-linux-gnu}; do
+		printf "%s\"%s\"" "$separator" "$t"
+		separator=","
+	done
+	printf "]}]}}}}\n"
+	exit 0
+}
+case "$*" in
+*--artifacts=local*)
+	[ -z "${FAKE_DIST_FAILS:-}" ] || exit 1
+	for a in "$@"; do
+		case "$a" in --target=*) target="${a#--target=}" ;; esac
+	done
+	work="$(mktemp -d)"
+	mkdir -p "$work/ownserp-$target" target/distrib
+	cp "$FAKE_BINARY_SRC" "$work/ownserp-$target/ownserp"
+	tar -czf "target/distrib/ownserp-$target.tar.gz" -C "$work" "ownserp-$target"
+	rm -rf "$work"
+	echo "{}"
+	;;
+*--artifacts=global*)
+	mkdir -p target/distrib
+	echo "0000  ownserp-installer.sh" >target/distrib/sha256.sum
+	echo "formula" >target/distrib/ownserp.rb
+	;;
+esac'
+}
+
+package_repository() {
+	PKG_ROOT="$BATS_TEST_TMPDIR/pkgrepo"
+	export PKG_ROOT
+	mkdir -p "$PKG_ROOT/tools" "$PKG_ROOT/mcpb"
+	cp "$REPO/tools/release.sh" "$REPO/tools/lib.sh" "$PKG_ROOT/tools/"
+	printf '#!/bin/sh\necho "verify strict=${OWNSERP_STRICT_GATE:-0}" >>"$CALL_LOG"\n' >"$PKG_ROOT/tools/verify.sh"
+	chmod +x "$PKG_ROOT/tools/verify.sh"
+	printf '[workspace.package]\nversion = "1.2.3"\nrepository = "https://github.com/example-org/example"\n' >"$PKG_ROOT/Cargo.toml"
+	printf '# Changelog\n\n## [Unreleased]\n\n## [1.2.3] - 2026-01-01\n\n- Entry.\n\n[Unreleased]: https://github.com/example-org/example/compare/v1.2.3...HEAD\n' >"$PKG_ROOT/CHANGELOG.md"
+	printf '{"version": "1.2.3"}\n' >"$PKG_ROOT/mcpb/manifest.json"
+	printf '{"version": "1.2.3", "packages": [{"version": "1.2.3"}]}\n' >"$PKG_ROOT/server.json"
+	printf 'LABEL org.opencontainers.image.version="1.2.3"\n' >"$PKG_ROOT/Dockerfile"
+	printf 'pub\n' >"$PKG_ROOT/minisign.pub"
+	printf '/target\n/dist\n' >"$PKG_ROOT/.gitignore"
+	git -C "$PKG_ROOT" init -q -b main
+	git -C "$PKG_ROOT" add -A
+	git -C "$PKG_ROOT" -c user.name=t -c user.email=t@example.test -c commit.gpgsign=false commit -q -m one
+	fake_release_tools
+}
+
+signing_key() {
+	mkdir -p "$HOME/.minisign"
+	printf 'key\n' >"$HOME/.minisign/minisign.key"
+}
+
+release_run() {
+	PATH="$FAKE_BIN:$BARE" "$BASH" "$PKG_ROOT/tools/release.sh" "$@"
+}
+
+log_position() {
+	grep -n -m 1 -- "$1" "$CALL_LOG" | cut -d: -f1
 }
 
 @test "sbom_file_name names the SBOM after the release version" {
@@ -25,25 +145,174 @@ line_of() {
 	[ "$output" = "ownserp-3.0.0-rc.1.cdx.json" ]
 }
 
-@test "the package step writes the SBOM after the checksums and before signing" {
-	local checksums sbom signing
-	checksums="$(line_of 'die "missing $DIST_DIR/sha256.sum')"
-	sbom="$(line_of 'write_sbom "$host"')"
-	signing="$(line_of 'minisign -Sm "$DIST_DIR/sha256.sum"')"
-	[ -n "$checksums" ] && [ -n "$sbom" ] && [ -n "$signing" ]
-	[ "$checksums" -lt "$sbom" ]
-	[ "$sbom" -lt "$signing" ]
+@test "package stops on a missing tool before the gate runs" {
+	local tool
+	for tool in dist cargo-zigbuild zig zip; do
+		package_repository
+		rm -f "$FAKE_BIN/$tool"
+		run release_run --package
+		[ "$status" -eq 1 ]
+		[[ "$output" == *"$tool is not installed"* ]]
+		[ ! -e "$CALL_LOG" ]
+		rm -rf "$PKG_ROOT" "$BARE"
+		mkdir -p "$BARE"
+	done
 }
 
-@test "the SBOM step lists the file in sha256.sum and fails the package on error" {
-	grep -qF 'sha256_line_of "$sbom" >>"$DIST_DIR/sha256.sum"' "$REPO/tools/release.sh"
-	grep -qF 'die "ownserp sbom failed' "$REPO/tools/release.sh"
-	grep -qF -- 'sbom --lockfile "$REPO/Cargo.lock" --output "$sbom"' "$REPO/tools/release.sh"
+@test "package runs the strict gate, builds, writes the SBOM, signs, bundles, and swaps dist in that order" {
+	package_repository
+	signing_key
+	run release_run --package
+	[ "$status" -eq 0 ]
+	grep -q '^verify strict=1$' "$CALL_LOG"
+	[ "$(log_position '^verify ')" -lt "$(log_position '^dist plan ')" ]
+	[ "$(log_position '^dist plan ')" -lt "$(log_position '^dist build .*--artifacts=local')" ]
+	[ "$(log_position '^dist build .*--artifacts=local')" -lt "$(log_position '^dist build .*--artifacts=global')" ]
+	[ "$(log_position '^dist build .*--artifacts=global')" -lt "$(log_position '^ownserp sbom ')" ]
+	[ "$(log_position '^ownserp sbom ')" -lt "$(log_position '^minisign -Sm ')" ]
+	[ "$(log_position '^minisign -Sm ')" -lt "$(log_position '^minisign -Vm ')" ]
+	[ "$(log_position '^minisign -Vm ')" -lt "$(log_position '^zip ')" ]
+	grep -q 'ownserp-1.2.3.cdx.json$' "$PKG_ROOT/dist/sha256.sum"
+	[ -f "$PKG_ROOT/dist/ownserp-1.2.3.cdx.json" ]
+	[ -f "$PKG_ROOT/dist/ownserp-1.2.3.mcpb" ]
+	[ -f "$PKG_ROOT/dist/sha256.sum.minisig" ]
+	[ "$(<"$PKG_ROOT/dist/COMMIT")" = "$(git -C "$PKG_ROOT" rev-parse HEAD)" ]
+	[ -z "$(find "$PKG_ROOT/target" -maxdepth 1 -name 'dist-build.*' -o -maxdepth 1 -name '*-stage')" ]
+}
+
+@test "package installs the host binary only after the finished build is in dist" {
+	package_repository
+	run release_run --package
+	[ "$status" -eq 0 ]
+	[[ "$output" == *"installed ownserp 1.2.3 with dist swapped to $OWNSERP_INSTALL_DIR/ownserp"* ]]
+	[ -z "$(find "$OWNSERP_INSTALL_DIR" -mindepth 1 -name '.ownserp.new.*')" ]
+	[ -x "$OWNSERP_INSTALL_DIR/ownserp" ]
+}
+
+@test "package warns that the checksums are unsigned when there is no signing key" {
+	package_repository
+	run release_run --package
+	[ "$status" -eq 0 ]
+	[[ "$output" == *"sha256.sum is unsigned"* ]]
+	run grep -q '^minisign ' "$CALL_LOG"
+	[ "$status" -ne 0 ]
+}
+
+@test "package fails and keeps the old dist when the signature does not verify" {
+	package_repository
+	signing_key
+	mkdir -p "$PKG_ROOT/dist"
+	printf 'old\n' >"$PKG_ROOT/dist/marker"
+	FAKE_MINISIGN_VERIFY_FAILS=1 run release_run --package
+	[ "$status" -eq 1 ]
+	[[ "$output" == *"the signature does not verify against"* ]]
+	[ -f "$PKG_ROOT/dist/marker" ]
+	[ ! -e "$OWNSERP_INSTALL_DIR" ]
+}
+
+@test "package keeps the old dist and leaves no temp folder when a target fails to build" {
+	package_repository
+	mkdir -p "$PKG_ROOT/dist"
+	printf 'old\n' >"$PKG_ROOT/dist/marker"
+	FAKE_DIST_FAILS=1 run release_run --package
+	[ "$status" -eq 1 ]
+	[[ "$output" == *"x86_64-unknown-linux-gnu failed to build"* ]]
+	[ -f "$PKG_ROOT/dist/marker" ]
+	[ ! -e "$PKG_ROOT/dist/COMMIT" ]
+	[ -z "$(find "$PKG_ROOT/target" -maxdepth 1 -name 'dist-build.*')" ]
+	[ ! -e "$OWNSERP_INSTALL_DIR" ]
+}
+
+@test "package fails the run and keeps the old dist when the SBOM step fails" {
+	package_repository
+	mkdir -p "$PKG_ROOT/dist"
+	printf 'old\n' >"$PKG_ROOT/dist/marker"
+	FAKE_SBOM_FAILS=1 run release_run --package
+	[ "$status" -eq 1 ]
+	[[ "$output" == *"ownserp sbom failed"* ]]
+	[ -f "$PKG_ROOT/dist/marker" ]
+	[ -z "$(find "$PKG_ROOT/target" -maxdepth 1 -name 'dist-build.*' -o -maxdepth 1 -name '*-stage')" ]
+	[ ! -e "$OWNSERP_INSTALL_DIR" ]
+}
+
+@test "package refuses a partial target set unless OWNSERP_ALLOW_PARTIAL=1" {
+	package_repository
+	mkdir -p "$PKG_ROOT/dist"
+	printf 'old\n' >"$PKG_ROOT/dist/marker"
+	FAKE_DIST_TARGETS="x86_64-unknown-linux-gnu aarch64-apple-darwin" run release_run --package
+	[ "$status" -eq 1 ]
+	[[ "$output" == *"aarch64-apple-darwin needs macOS or an Apple SDK"* ]]
+	[[ "$output" == *"built 1 of 2 targets"* ]]
+	[ -f "$PKG_ROOT/dist/marker" ]
+	FAKE_DIST_TARGETS="x86_64-unknown-linux-gnu aarch64-apple-darwin" OWNSERP_ALLOW_PARTIAL=1 run release_run --package
+	[ "$status" -eq 0 ]
+	[ -f "$PKG_ROOT/dist/COMMIT" ]
+	[ ! -e "$PKG_ROOT/dist/marker" ]
+}
+
+@test "package refuses a dirty tree and a changelog with no entries, and a dry run runs no tool" {
+	package_repository
+	printf 'x\n' >"$PKG_ROOT/untracked.txt"
+	run release_run --package
+	[ "$status" -eq 1 ]
+	[[ "$output" == *"the working tree is not clean"* ]]
+	rm "$PKG_ROOT/untracked.txt"
+	run release_run --package --dry-run
+	[ "$status" -eq 0 ]
+	[[ "$output" == *"dry run: would run tools/verify.sh"* ]]
+	[ ! -e "$CALL_LOG" ]
+	[ ! -e "$PKG_ROOT/dist" ]
+	printf '# Changelog\n\n## [Unreleased]\n\n## [1.2.3] - 2026-01-01\n' >"$PKG_ROOT/CHANGELOG.md"
+	git -C "$PKG_ROOT" -c user.name=t -c user.email=t@example.test -c commit.gpgsign=false commit -q -am two
+	run release_run --package
+	[ "$status" -eq 1 ]
+	[[ "$output" == *"CHANGELOG.md has no entries under ## [1.2.3]"* ]]
+}
+
+@test "prepare stamps every file, keeps them readable, and prints no undo hint" {
+	package_repository
+	run release_run --prepare --patch
+	[ "$status" -eq 0 ]
+	[[ "$output" == *"prepared 1.2.4"* ]]
+	[[ "$output" != *"prepare stopped"* ]]
+	grep -q '^version = "1.2.4"$' "$PKG_ROOT/Cargo.toml"
+	[ "$(jq -r .version "$PKG_ROOT/server.json")" = "1.2.4" ]
+	[ "$(jq -r '.packages[0].version' "$PKG_ROOT/server.json")" = "1.2.4" ]
+	[ "$(jq -r .version "$PKG_ROOT/mcpb/manifest.json")" = "1.2.4" ]
+	grep -qF 'org.opencontainers.image.version="1.2.4"' "$PKG_ROOT/Dockerfile"
+	[[ "$(ls -ld "$PKG_ROOT/server.json")" == "-rw-r--r--"* ]]
+	[[ "$(ls -ld "$PKG_ROOT/mcpb/manifest.json")" == "-rw-r--r--"* ]]
+	[[ "$(ls -ld "$PKG_ROOT/CHANGELOG.md")" == "-rw-r--r--"* ]]
+	grep -q '^## \[1.2.4\] - ' "$PKG_ROOT/CHANGELOG.md"
+	grep -qF '[1.2.4]: https://github.com/example-org/example/compare/v1.2.3...v1.2.4' "$PKG_ROOT/CHANGELOG.md"
+	grep -qF '[Unreleased]: https://github.com/example-org/example/compare/v1.2.4...HEAD' "$PKG_ROOT/CHANGELOG.md"
+	grep -q '^cargo metadata ' "$CALL_LOG"
+}
+
+@test "prepare prints the undo hint and exits non-zero when a step fails halfway" {
+	package_repository
+	FAKE_CARGO_FAILS_ON=metadata run release_run --prepare --patch
+	[ "$status" -ne 0 ]
+	[[ "$output" == *"prepare stopped before it finished; undo the partial change with: git checkout -- ."* ]]
+	[[ "$output" != *"prepared 1.2.4"* ]]
+}
+
+@test "prepare dry run changes nothing and refuses a version that is not newer" {
+	package_repository
+	run release_run --prepare --patch --dry-run
+	[ "$status" -eq 0 ]
+	[[ "$output" == *"dry run: would set the version"* ]]
+	[ -z "$(git -C "$PKG_ROOT" status --porcelain)" ]
+	run release_run --prepare --version 1.2.3
+	[ "$status" -eq 1 ]
+	[[ "$output" == *"1.2.3 is not newer than 1.2.3"* ]]
 }
 
 changelog_fixture() {
-	mkdir -p "$BATS_TEST_TMPDIR/changes"
-	cat >"$BATS_TEST_TMPDIR/changes/CHANGELOG.md" <<'MD'
+	CHANGES="$BATS_TEST_TMPDIR/changes"
+	mkdir -p "$CHANGES"
+	printf '[workspace.package]\nversion = "1.0.0"\nrepository = "https://github.com/devops-infinity/ownserp"\n' >"$CHANGES/Cargo.toml"
+	cat >"$CHANGES/CHANGELOG.md" <<'MD'
 # Changelog
 
 ## [Unreleased]
@@ -55,37 +324,56 @@ changelog_fixture() {
 [Unreleased]: https://github.com/devops-infinity/ownserp/compare/v1.0.0...HEAD
 [1.0.0]: https://github.com/devops-infinity/ownserp/releases/tag/v1.0.0
 MD
-	cd "$BATS_TEST_TMPDIR/changes"
 }
 
 @test "add_changelog_link moves the Unreleased compare link and adds the new link under it" {
 	changelog_fixture
-	run call_library add_changelog_link 1.1.0 1.0.0
+	run call_library add_changelog_link "$CHANGES" 1.1.0 1.0.0
 	[ "$status" -eq 0 ]
-	run tail -n 3 CHANGELOG.md
+	run tail -n 3 "$CHANGES/CHANGELOG.md"
 	[ "${lines[0]}" = "[Unreleased]: https://github.com/devops-infinity/ownserp/compare/v1.1.0...HEAD" ]
 	[ "${lines[1]}" = "[1.1.0]: https://github.com/devops-infinity/ownserp/compare/v1.0.0...v1.1.0" ]
 	[ "${lines[2]}" = "[1.0.0]: https://github.com/devops-infinity/ownserp/releases/tag/v1.0.0" ]
 }
 
+@test "add_changelog_link builds the link from the repository in Cargo.toml" {
+	changelog_fixture
+	printf '[workspace.package]\nversion = "1.0.0"\nrepository = "https://github.com/example-org/example"\n' >"$CHANGES/Cargo.toml"
+	run call_library add_changelog_link "$CHANGES" 1.1.0 1.0.0
+	[ "$status" -eq 0 ]
+	grep -qF '[1.1.0]: https://github.com/example-org/example/compare/v1.0.0...v1.1.0' "$CHANGES/CHANGELOG.md"
+}
+
 @test "add_changelog_link twice leaves one link and no blank line in the footer" {
 	changelog_fixture
-	call_library add_changelog_link 1.1.0 1.0.0
-	call_library add_changelog_link 1.1.0 1.0.0
-	[ "$(grep -c '^\[1.1.0\]: ' CHANGELOG.md)" -eq 1 ]
-	[ "$(grep -c '^\[Unreleased\]: ' CHANGELOG.md)" -eq 1 ]
-	run tail -n 4 CHANGELOG.md
+	call_library add_changelog_link "$CHANGES" 1.1.0 1.0.0
+	call_library add_changelog_link "$CHANGES" 1.1.0 1.0.0
+	[ "$(grep -c '^\[1.1.0\]: ' "$CHANGES/CHANGELOG.md")" -eq 1 ]
+	[ "$(grep -c '^\[Unreleased\]: ' "$CHANGES/CHANGELOG.md")" -eq 1 ]
+	run tail -n 4 "$CHANGES/CHANGELOG.md"
 	[[ "$output" != *$'\n\n'* ]]
-	[ -z "$(find . -maxdepth 1 -name '.stamp*')" ]
+	[ -z "$(find "$CHANGES" -maxdepth 1 -name '.stamp*')" ]
 }
 
 @test "add_changelog_link appends the link when the file has no Unreleased link" {
 	changelog_fixture
-	grep -v '^\[Unreleased\]: ' CHANGELOG.md >without
-	mv without CHANGELOG.md
-	run call_library add_changelog_link 1.1.0 1.0.0
+	grep -v '^\[Unreleased\]: ' "$CHANGES/CHANGELOG.md" >"$BATS_TEST_TMPDIR/without"
+	mv "$BATS_TEST_TMPDIR/without" "$CHANGES/CHANGELOG.md"
+	run call_library add_changelog_link "$CHANGES" 1.1.0 1.0.0
 	[ "$status" -eq 0 ]
-	[ "$(tail -n 1 CHANGELOG.md)" = "[1.1.0]: https://github.com/devops-infinity/ownserp/compare/v1.0.0...v1.1.0" ]
+	[ "$(tail -n 1 "$CHANGES/CHANGELOG.md")" = "[1.1.0]: https://github.com/devops-infinity/ownserp/compare/v1.0.0...v1.1.0" ]
+}
+
+@test "the changelog helpers work from another folder and keep the file readable" {
+	changelog_fixture
+	cd "$BATS_TEST_TMPDIR"
+	run call_library insert_changelog_heading "$CHANGES" 1.1.0 2026-02-02
+	[ "$status" -eq 0 ]
+	grep -q '^## \[1.1.0\] - 2026-02-02$' "$CHANGES/CHANGELOG.md"
+	[[ "$(ls -ld "$CHANGES/CHANGELOG.md")" == "-rw-r--r--"* ]]
+	run call_library add_changelog_link "$CHANGES" 1.1.0 1.0.0
+	[ "$status" -eq 0 ]
+	[[ "$(ls -ld "$CHANGES/CHANGELOG.md")" == "-rw-r--r--"* ]]
 }
 
 @test "the repository CHANGELOG footer compares Unreleased from the newest release and has no blank line" {
@@ -94,38 +382,6 @@ MD
 	grep -qF "[Unreleased]: https://github.com/devops-infinity/ownserp/compare/v$newest...HEAD" "$REPO/CHANGELOG.md"
 	footer="$(sed -n '/^\[Unreleased\]: /,$p' "$REPO/CHANGELOG.md")"
 	[[ "$footer" != *$'\n\n'* ]]
-}
-
-@test "prepare traps ERR to print the undo hint and clears the trap when it succeeds" {
-	local trap_line clear_line
-	trap_line="$(line_of "trap 'log_line FAILED \"prepare stopped before it finished")"
-	clear_line="$(line_of 'trap - ERR')"
-	[ -n "$trap_line" ] && [ -n "$clear_line" ]
-	[ "$trap_line" -lt "$(line_of 'stamp_version "$REPO" "$CURRENT" "$new"')" ]
-	[ "$clear_line" -gt "$trap_line" ]
-	grep -qF 'git checkout -- .' "$REPO/tools/release.sh"
-}
-
-@test "package builds in a temp folder, writes dist/COMMIT, and swaps into dist only at the end" {
-	local build swap commit install
-	build="$(line_of 'BUILD_DIR="$(mktemp -d "$REPO/target/dist-build.XXXXXX")"')"
-	commit="$(line_of 'git rev-parse HEAD >"$BUILD_DIR/COMMIT"')"
-	swap="$(line_of 'mv "$BUILD_DIR" "$DIST_DIR"')"
-	install="$(line_of 'mv -f "$installed_binary"')"
-	[ -n "$build" ] && [ -n "$commit" ] && [ -n "$swap" ] && [ -n "$install" ]
-	[ "$build" -lt "$(line_of 'write_sbom "$host"')" ]
-	[ "$install" -lt "$commit" ]
-	[ "$commit" -lt "$swap" ]
-	run grep -n 'rm -rf -- "\$DIST_DIR"' "$REPO/tools/release.sh"
-	[ "$status" -ne 0 ]
-	grep -qF 'rm -rf "$BUILD_DIR"' "$REPO/tools/release.sh"
-}
-
-@test "the installed binary is staged with mktemp and removed by the cleanup trap" {
-	grep -qF 'installed_binary="$(mktemp "$install_dir/.ownserp.new.XXXXXX")"' "$REPO/tools/release.sh"
-	grep -qF 'TEMP_FILES+=("$installed_binary")' "$REPO/tools/release.sh"
-	run grep -F '.ownserp.new"' "$REPO/tools/release.sh"
-	[ "$status" -ne 0 ]
 }
 
 tag_fixture() {

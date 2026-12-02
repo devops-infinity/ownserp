@@ -27,7 +27,6 @@ gate_repository() {
 	printf '%s\n' "$repository"
 }
 
-# shellcheck disable=SC2016 # the fake tools expand these when they run, not here
 fake_gate_tools() {
 	export GATE_LOG="$BATS_TEST_TMPDIR/gate.log"
 	fake_tool cargo 'echo "cargo $*" >>"$GATE_LOG"
@@ -244,4 +243,73 @@ line_of() {
 	FAKE_SUPPRESSION_WARNING="recheck date due within 14 days (soonest in 3): RUSTSEC-2000-0001; recheck each advisory" run gate "$repository"
 	[ "$status" -eq 0 ]
 	[[ "$output" == *"[WARNING] recheck date due within 14 days (soonest in 3): RUSTSEC-2000-0001; recheck each advisory"* ]]
+}
+
+@test "verify denies clippy warnings and holds coverage at the 80 percent floor" {
+	local repository
+	repository="$(gate_repository)"
+	fake_gate_tools
+	run gate "$repository" --strict
+	[ "$status" -eq 0 ]
+	grep -q '^cargo clippy .* -- -D warnings$' "$GATE_LOG"
+	grep -q '^cargo llvm-cov --workspace --all-features --fail-under-lines 80 --summary-only$' "$GATE_LOG"
+}
+
+@test "verify names the coverage floor in the hint when coverage fails" {
+	local repository
+	repository="$(gate_repository)"
+	fake_gate_tools
+	FAKE_CARGO_FAILS_ON=llvm-cov run gate "$repository"
+	[ "$status" -eq 1 ]
+	[[ "$output" == *"line coverage is below the 80 percent floor"* ]]
+}
+
+@test "verify runs nextest when it is installed and cargo test when it is not" {
+	local repository
+	repository="$(gate_repository)"
+	fake_gate_tools
+	run gate "$repository"
+	[ "$status" -eq 0 ]
+	grep -q '^cargo nextest run --workspace --all-features --locked ' "$GATE_LOG"
+	run grep -q '^cargo test --workspace --all-features --locked --color=never$' "$GATE_LOG"
+	[ "$status" -ne 0 ]
+	: >"$GATE_LOG"
+	rm "$FAKE_BIN/cargo-nextest"
+	run gate "$repository"
+	[ "$status" -eq 0 ]
+	grep -q '^cargo test --workspace --all-features --locked --color=never$' "$GATE_LOG"
+	run grep -q '^cargo nextest ' "$GATE_LOG"
+	[ "$status" -ne 0 ]
+}
+
+@test "verify counts a missing cargo-llvm-cov as a skipped coverage check, and --strict fails" {
+	local repository
+	repository="$(gate_repository)"
+	fake_gate_tools
+	rm "$FAKE_BIN/cargo-llvm-cov"
+	run gate "$repository"
+	[ "$status" -eq 0 ]
+	[[ "$output" == *"cargo-llvm-cov is not installed, so the coverage floor was skipped"* ]]
+	[[ "$output" == *"gate passed with skipped checks: coverage"* ]]
+	run grep -q '^cargo llvm-cov ' "$GATE_LOG"
+	[ "$status" -ne 0 ]
+	run gate "$repository" --strict
+	[ "$status" -eq 1 ]
+	[[ "$output" == *"coverage was skipped"* ]]
+}
+
+@test "verify checks the Python format beside the lint, and a missing ruff skips both" {
+	local repository
+	repository="$(gate_repository)"
+	fake_gate_tools
+	run gate "$repository" --strict
+	[ "$status" -eq 0 ]
+	grep -q '^ruff format --check tools$' "$GATE_LOG"
+	[ "$(line_of '^ruff format --check tools$')" -lt "$(line_of '^cargo check ')" ]
+	: >"$GATE_LOG"
+	rm "$FAKE_BIN/ruff"
+	run gate "$repository"
+	[ "$status" -eq 0 ]
+	run grep -q '^ruff ' "$GATE_LOG"
+	[ "$status" -ne 0 ]
 }

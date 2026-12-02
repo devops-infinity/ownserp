@@ -9,6 +9,8 @@ shopt -s inherit_errexit
 
 STEP="startup"
 STRICT=0
+COVERAGE_FLOOR=80
+CHECK_OUTPUT=""
 FAILED_LOG="$REPO/target/verify-failed.log"
 if [[ "${OWNSERP_STRICT_GATE:-0}" == "1" ]]; then
 	STRICT=1
@@ -19,10 +21,10 @@ usage() {
 Usage: tools/verify.sh [--strict]
 
 Run the local quality gate. The cheap checks run first so a mistake fails in
-seconds: shell syntax, ShellCheck, shell tests, shfmt, ruff, cargo fmt, version
-stamps, suppression dates, unused dependencies, secret scans, advisories and
-policy. Then come check, clippy, tests, the MSRV build, coverage, doc tests,
-and docs.
+seconds: shell syntax, ShellCheck, shell tests, shfmt, ruff and its format
+check, cargo fmt, version stamps, suppression dates, unused dependencies,
+secret scans, advisories and policy. Then come check, clippy, tests, the MSRV
+build, coverage, doc tests, and docs.
 
   --strict    fail on a skipped check
   -h, --help  show this
@@ -80,6 +82,7 @@ run_check() {
 		keep_log "$LOG" "$FAILED_LOG"
 		die "$hint"
 	fi
+	CHECK_OUTPUT="$(<"$LOG")"
 	log_line SUCCESS "$STEP"
 }
 
@@ -122,6 +125,7 @@ fi
 run_check "shfmt" "run: shfmt -w tools" shfmt -d "${SHELL_FILES[@]}"
 if command -v ruff >/dev/null 2>&1; then
 	run_check "ruff" "fix what ruff reported in the Python scripts under tools" ruff check tools
+	run_check "ruff format" "run: ruff format tools" ruff format --check tools
 else
 	skip_check "ruff" "ruff is not installed, so the Python lint was skipped; run: brew install ruff, or: uv tool install ruff"
 fi
@@ -130,9 +134,11 @@ STEP="version stamps"
 verify_version_stamps "$REPO" "$VERSION"
 log_line SUCCESS "version stamps"
 run_check "suppression dates" "a deny.toml suppression is past its recheck date, or .cargo/audit.toml differs from it; see the message above" python3 tools/check-suppressions.py
-while IFS= read -r suppression_warning; do
-	warn "${suppression_warning#WARNING: }"
-done < <(grep '^WARNING: ' "$LOG" || true)
+while IFS= read -r suppression_line; do
+	if [[ "$suppression_line" == "WARNING: "* ]]; then
+		warn "${suppression_line#WARNING: }"
+	fi
+done <<<"$CHECK_OUTPUT"
 run_check "unused dependencies" "remove the dependency machete reports" cargo machete
 if gitleaks_has_dir_command; then
 	TREE_SCAN=(gitleaks dir . --redact --exit-code 1 --config .gitleaks.toml)
@@ -159,7 +165,7 @@ else
 	skip_check "msrv" "Rust $MSRV is not installed through rustup, so the MSRV check was skipped; run: rustup toolchain install $MSRV"
 fi
 if command -v cargo-llvm-cov >/dev/null 2>&1; then
-	run_check "coverage" "line coverage is below the 80 percent floor; add a test for the changed code" cargo llvm-cov --workspace --all-features --fail-under-lines 80 --summary-only
+	run_check "coverage" "line coverage is below the $COVERAGE_FLOOR percent floor; add a test for the changed code" cargo llvm-cov --workspace --all-features --fail-under-lines "$COVERAGE_FLOOR" --summary-only
 else
 	skip_check "coverage" "cargo-llvm-cov is not installed, so the coverage floor was skipped"
 fi

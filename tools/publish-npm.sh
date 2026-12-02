@@ -5,11 +5,6 @@ REPO="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$REPO"
 source "$REPO/tools/lib.sh"
 require_bash 4.4
-require_tool npm "install Node.js 22 or newer"
-require_tool jq "run: brew install jq"
-
-PACKAGE_DIR="$REPO/target/distrib/ownserp-npm-package"
-WORKSPACE_VERSION="$(workspace_version "$REPO")"
 
 usage() {
 	cat <<'USAGE'
@@ -22,42 +17,65 @@ publishing, so the published package is not byte-identical to the
 ownserp-npm-package.tar.gz listed in the signed sha256.sum. The version and
 the files are the same.
 
+Needs Node.js 22 or newer, and a dist/ packaged from the current commit.
+
   --dry-run  pack and print the file list, publish nothing
   -h, --help show this
 USAGE
 }
 
 DRY_RUN=0
-case "${1:-}" in
---dry-run)
-	DRY_RUN=1
-	;;
--h | --help)
-	usage
-	exit 0
-	;;
-"")
-	;;
-*)
-	usage
-	die "unknown option: $1"
-	;;
-esac
+while [[ $# -gt 0 ]]; do
+	case "$1" in
+	--dry-run)
+		DRY_RUN=1
+		shift
+		;;
+	-h | --help)
+		usage
+		exit 0
+		;;
+	*)
+		usage_error "unknown option: $1"
+		;;
+	esac
+done
+
+require_tool npm "install Node.js 22 or newer"
+require_tool jq "run: brew install jq"
+
+TEMP_FILES=()
+cleanup() {
+	if ((${#TEMP_FILES[@]})); then
+		rm -f -- "${TEMP_FILES[@]}"
+	fi
+}
+trap cleanup EXIT
+
+PACKAGE_DIR="$REPO/target/distrib/ownserp-npm-package"
+WORKSPACE_VERSION="$(workspace_version "$REPO")"
+REPOSITORY_URL="$(workspace_field repository "$REPO")"
+[[ "$REPOSITORY_URL" == https://github.com/*/* ]] || die "the workspace repository is $REPOSITORY_URL, not a github.com owner/name URL"
+REPOSITORY_SLUG="${REPOSITORY_URL#https://github.com/}"
 
 [[ -f "$PACKAGE_DIR/package.json" ]] || die "missing $PACKAGE_DIR; run tools/release.sh --package first"
 PACKAGE_NAME="$(jq -r .name "$PACKAGE_DIR/package.json")"
 PACKAGE_VERSION="$(jq -r .version "$PACKAGE_DIR/package.json")"
-[[ "$PACKAGE_NAME" == "@devops-infinity/ownserp" ]] || die "the generated package is $PACKAGE_NAME; check the dist config"
+[[ "$PACKAGE_NAME" == "@$REPOSITORY_SLUG" ]] || die "the generated package is $PACKAGE_NAME; check the dist config"
 [[ "$PACKAGE_VERSION" == "$WORKSPACE_VERSION" ]] || die "the generated package is at $PACKAGE_VERSION but the workspace is at $WORKSPACE_VERSION; rebuild with --package"
 if [[ -n "$(git status --porcelain)" ]]; then
 	die "the working tree is not clean; commit first"
 fi
+require_dist_commit_at_head "$REPO/dist"
 npm whoami >/dev/null 2>&1 || die "npm is not authenticated; run tools/npm-auth-setup.sh first"
 
-MCP_NAME="io.github.devops-infinity/ownserp"
+MCP_NAME="io.github.$REPOSITORY_SLUG"
+PACKAGE_TMP="$(mktemp "$PACKAGE_DIR/package.json.XXXXXX")"
+TEMP_FILES+=("$PACKAGE_TMP")
 jq --arg mcpName "$MCP_NAME" 'if .mcpName == $mcpName then . else .mcpName = $mcpName end' \
-	"$PACKAGE_DIR/package.json" >"$PACKAGE_DIR/package.json.tmp"
-mv "$PACKAGE_DIR/package.json.tmp" "$PACKAGE_DIR/package.json"
+	"$PACKAGE_DIR/package.json" >"$PACKAGE_TMP"
+chmod 644 "$PACKAGE_TMP"
+mv "$PACKAGE_TMP" "$PACKAGE_DIR/package.json"
 jq -e --arg mcpName "$MCP_NAME" '.mcpName == $mcpName' "$PACKAGE_DIR/package.json" >/dev/null ||
 	die "could not set mcpName in the generated package"
 
@@ -67,7 +85,7 @@ if [[ "$DRY_RUN" -eq 1 ]]; then
 fi
 
 LOG="$(mktemp "${TMPDIR:-/tmp}/ownserp-npm-publish.XXXXXX")"
-trap 'rm -f -- "$LOG"' EXIT
+TEMP_FILES+=("$LOG")
 
 log_line INFO "publishing $PACKAGE_NAME $PACKAGE_VERSION"
 if ! npm publish "$PACKAGE_DIR" --access public 2>&1 | tee "$LOG"; then

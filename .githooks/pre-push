@@ -5,7 +5,7 @@ REPO="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
 source "$REPO/tools/lib.sh"
 
 if [[ -n "$(git -C "$REPO" status --porcelain)" ]]; then
-	log_line FAILED "the working tree is not clean; the gate must run on the commits being pushed, so commit or stash first"
+	log_line FAILED "the working tree is not clean; the gate checks HEAD and the working tree, so commit or stash first"
 	exit 1
 fi
 
@@ -15,5 +15,5 @@ if [[ -x "$REPO/tools/reinstall.sh" ]]; then
 		log_line WARNING "the build cache prune did not finish; the gate still runs"
 fi
 
-log_line INFO "running the gate before push"
+log_line INFO "running the gate on HEAD and the working tree before push"
 exec "$REPO/tools/verify.sh"

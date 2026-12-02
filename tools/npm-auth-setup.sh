@@ -4,10 +4,6 @@ set -Eeuo pipefail
 REPO="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
 source "$REPO/tools/lib.sh"
 require_bash 4.4
-require_tool npm "install Node.js 22 or newer"
-
-NPMRC="${NPM_CONFIG_USERCONFIG:-$HOME/.npmrc}"
-KEY="//registry.npmjs.org/:_authToken="
 
 usage() {
 	cat <<'USAGE'
@@ -33,10 +29,16 @@ case "${1:-}" in
 	;;
 "") ;;
 *)
-	usage
-	die "unknown option: $1"
+	usage_error "unknown option: $1"
 	;;
 esac
+
+require_tool npm "install Node.js 22 or newer"
+
+NPMRC="${NPM_CONFIG_USERCONFIG:-$HOME/.npmrc}"
+NPMRC_TARGET="$(readlink -f -- "$NPMRC" 2>/dev/null || true)"
+NPMRC_TARGET="${NPMRC_TARGET:-$NPMRC}"
+KEY="//registry.npmjs.org/:_authToken="
 
 log_line INFO "paste the granular token, then press Enter (input is hidden)"
 IFS= read -rs TOKEN
@@ -44,10 +46,10 @@ printf '\n' >&2
 [[ -n "${TOKEN//[[:space:]]/}" ]] || die "no token entered"
 
 umask 077
-SCRATCH="$(mktemp)"
+SCRATCH="$(mktemp "$(dirname -- "$NPMRC_TARGET")/.npmrc.XXXXXX")"
 trap 'rm -f "$SCRATCH"' EXIT
-if [[ -f "$NPMRC" ]]; then
-	grep -vF "$KEY" "$NPMRC" >"$SCRATCH" || true
+if [[ -f "$NPMRC_TARGET" ]]; then
+	grep -vF "$KEY" "$NPMRC_TARGET" >"$SCRATCH" || true
 fi
 printf '%s%s\n' "$KEY" "$TOKEN" >>"$SCRATCH"
 chmod 600 "$SCRATCH"
@@ -59,6 +61,6 @@ unset TOKEN
 if [[ "$STATUS" -ne 0 ]]; then
 	die "the token was not accepted, so $NPMRC is unchanged: $WHO"
 fi
-mv "$SCRATCH" "$NPMRC"
-chmod 600 "$NPMRC"
+mv "$SCRATCH" "$NPMRC_TARGET"
+chmod 600 "$NPMRC_TARGET"
 log_line SUCCESS "npm authenticated as $WHO; publishing no longer needs a one-time code"

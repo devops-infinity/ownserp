@@ -47,10 +47,6 @@ require_tool() {
 	die "$tool is not installed; $hint"
 }
 
-workspace_root() {
-	cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd
-}
-
 workspace_field() {
 	local key="$1" manifest="$2/Cargo.toml" field_value
 	field_value="$(awk -v key="$key" '
@@ -86,6 +82,19 @@ sha256_line_of() {
 	printf '%s  %s\n' "$(sha256_of "$file")" "$(basename "$file")"
 }
 
+set_manifest_version() {
+	local file="$1" version="$2" tmp
+	[[ -f "$file" ]] || die "missing $file"
+	require_tool jq "run: brew install jq"
+	tmp="$(mktemp "$(dirname -- "$file")/.stamp.XXXXXX")"
+	jq --arg version "$version" '.version = $version | (.packages[]?.version) = $version' "$file" >"$tmp" || {
+		rm -f "$tmp"
+		die "could not rewrite $file"
+	}
+	chmod 644 "$tmp"
+	mv "$tmp" "$file"
+}
+
 stamp_version() {
 	local root="$1" from="$2" to="$3"
 	local manifest="$root/Cargo.toml"
@@ -101,6 +110,17 @@ stamp_version() {
 	if [[ -f "$readme" ]]; then
 		sed -i.bak -E "s|^VERSION=[0-9][0-9.]*$|VERSION=$to|" "$readme"
 		rm -f "$readme.bak"
+	fi
+	local manifest_file
+	for manifest_file in server.json mcpb/manifest.json; do
+		if [[ -f "$root/$manifest_file" ]]; then
+			set_manifest_version "$root/$manifest_file" "$to"
+		fi
+	done
+	local dockerfile="$root/Dockerfile"
+	if [[ -f "$dockerfile" ]]; then
+		sed -i.bak "s/org.opencontainers.image.version=\"[0-9.]*\"/org.opencontainers.image.version=\"$to\"/" "$dockerfile"
+		rm -f "$dockerfile.bak"
 	fi
 }
 
@@ -144,9 +164,10 @@ verify_version_stamps() {
 }
 
 insert_changelog_heading() {
-	local version="$1" date="$2" tmp heading
+	local root="$1" version="$2" date="$3" tmp heading
+	local changelog="$root/CHANGELOG.md"
 	heading="## [$version] - $date"
-	tmp="$(mktemp "$(dirname -- CHANGELOG.md)/.stamp.XXXXXX")"
+	tmp="$(mktemp "$root/.stamp.XXXXXX")"
 	awk -v heading="$heading" '
 		!done && /^## \[Unreleased\]/ {
 			print "## [Unreleased]"
@@ -158,24 +179,26 @@ insert_changelog_heading() {
 		!done && /^## \[[0-9]/ { print heading; print ""; done=1 }
 		{ print }
 		END { if (!done) { print ""; print heading; print "" } }
-	' CHANGELOG.md >"$tmp" || {
+	' "$changelog" >"$tmp" || {
 		rm -f "$tmp"
 		die "could not rewrite CHANGELOG.md"
 	}
-	mv "$tmp" CHANGELOG.md
+	chmod 644 "$tmp"
+	mv "$tmp" "$changelog"
 }
 
 add_changelog_link() {
-	local new="$1" previous="$2" base tmp
-	base="https://github.com/devops-infinity/ownserp/compare"
-	if grep -qF "[$new]: $base/v$previous...v$new" CHANGELOG.md; then
+	local root="$1" new="$2" previous="$3" base tmp
+	local changelog="$root/CHANGELOG.md"
+	base="$(workspace_field repository "$root")/compare"
+	if grep -qF "[$new]: $base/v$previous...v$new" "$changelog"; then
 		return 0
 	fi
-	if ! grep -q '^\[Unreleased\]: ' CHANGELOG.md; then
-		printf '\n[%s]: %s/v%s...v%s\n' "$new" "$base" "$previous" "$new" >>CHANGELOG.md
+	if ! grep -q '^\[Unreleased\]: ' "$changelog"; then
+		printf '\n[%s]: %s/v%s...v%s\n' "$new" "$base" "$previous" "$new" >>"$changelog"
 		return 0
 	fi
-	tmp="$(mktemp "$(dirname -- CHANGELOG.md)/.stamp.XXXXXX")"
+	tmp="$(mktemp "$root/.stamp.XXXXXX")"
 	awk -v new="$new" -v previous="$previous" -v base="$base" '
 		!done && /^\[Unreleased\]: / {
 			print "[Unreleased]: " base "/v" new "...HEAD"
@@ -184,11 +207,12 @@ add_changelog_link() {
 			next
 		}
 		{ print }
-	' CHANGELOG.md >"$tmp" || {
+	' "$changelog" >"$tmp" || {
 		rm -f "$tmp"
 		die "could not rewrite the CHANGELOG.md links"
 	}
-	mv "$tmp" CHANGELOG.md
+	chmod 644 "$tmp"
+	mv "$tmp" "$changelog"
 }
 
 keep_log() {
@@ -213,6 +237,14 @@ require_packaged_dist() {
 	local version="$1" dir="$2"
 	[[ -f "$dir/sha256.sum" ]] || die "missing $dir/sha256.sum; run tools/release.sh --package first"
 	[[ -f "$dir/ownserp-$version.mcpb" ]] || die "missing $dir/ownserp-$version.mcpb; the packaged files do not belong to $version"
+}
+
+require_dist_commit_at_head() {
+	local dir="$1" head packaged
+	[[ -f "$dir/COMMIT" ]] || die "missing $dir/COMMIT; run tools/release.sh --package again"
+	head="$(git rev-parse HEAD)"
+	packaged="$(<"$dir/COMMIT")"
+	[[ "$packaged" == "$head" ]] || die "${dir##*/}/ was packaged from ${packaged:-an unknown commit}, but HEAD is $head; run tools/release.sh --package again"
 }
 
 host_target() {

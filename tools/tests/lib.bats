@@ -5,7 +5,6 @@ setup() {
 }
 
 call_library() {
-	# shellcheck disable=SC2016 # the inner shell expands these, not this one
 	"$BASH" -c 'set -Eeuo pipefail; source "$1/tools/lib.sh"; shift; "$@"' _ "$REPO" "$@"
 }
 
@@ -99,7 +98,6 @@ TOML
 }
 
 @test "usage_error prints the message and the usage on stderr and exits 2" {
-	# shellcheck disable=SC2016 # the inner shell expands these, not this one
 	run "$BASH" -c 'source "$1/tools/lib.sh"; usage() { echo "the usage text"; }; usage_error "bad flag" 2>&1' _ "$REPO"
 	[ "$status" -eq 2 ]
 	[[ "$output" == *"bad flag"* ]]
@@ -195,10 +193,96 @@ suppression_repository() {
 	[[ "$output" == *"remove it from deny.toml and .cargo/audit.toml"* ]]
 }
 
-@test "check-suppressions passes on this repository" {
+@test "check-suppressions fails a suppression whose reason has no recheck date" {
 	command -v python3 >/dev/null || skip "python3 is not installed"
-	run python3 "$REPO/tools/check-suppressions.py"
+	local repository_copy
+	repository_copy="$(suppression_repository 100 RUSTSEC-2000-0001)"
+	printf '[advisories]\nignore = [{ id = "RUSTSEC-2000-0001", reason = "no date is written here" }]\n' >"$repository_copy/deny.toml"
+	run python3 "$repository_copy/tools/check-suppressions.py"
+	[ "$status" -eq 1 ]
+	[[ "$output" == *"no recheck date in the reason, so nobody is told when to look again: RUSTSEC-2000-0001"* ]]
+	[[ "$output" == *"add 'by YYYY-MM-DD' to the reason of each in deny.toml"* ]]
+}
+
+@test "check-suppressions accepts the suppressions and audit ignores of this repository whatever today is" {
+	command -v python3 >/dev/null || skip "python3 is not installed"
+	local repository_copy="$BATS_TEST_TMPDIR/repository-copy"
+	mkdir -p "$repository_copy/tools" "$repository_copy/.cargo"
+	cp "$REPO/tools/check-suppressions.py" "$repository_copy/tools/"
+	cp "$REPO/.cargo/audit.toml" "$repository_copy/.cargo/"
+	sed -E 's/by [0-9]{4}-[0-9]{2}-[0-9]{2}/by 2999-01-01/g' "$REPO/deny.toml" >"$repository_copy/deny.toml"
+	run python3 "$repository_copy/tools/check-suppressions.py"
 	[ "$status" -eq 0 ]
+	[ -z "$output" ]
+}
+
+@test "stamp_version moves the manifests, the Dockerfile label, and the requirement, and keeps the files readable" {
+	command -v jq >/dev/null || skip "jq is not installed"
+	local directory
+	directory="$(workspace_fixture)"
+	printf '{"version": "1.2.3", "packages": [{"version": "1.2.3"}]}\n' >"$directory/server.json"
+	run call_library stamp_version "$directory" 1.2.3 1.3.0
+	[ "$status" -eq 0 ]
+	[ "$(call_library workspace_version "$directory")" = "1.3.0" ]
+	[ "$(jq -r .version "$directory/server.json")" = "1.3.0" ]
+	[ "$(jq -r '.packages[0].version' "$directory/server.json")" = "1.3.0" ]
+	[ "$(jq -r .version "$directory/mcpb/manifest.json")" = "1.3.0" ]
+	grep -qF 'org.opencontainers.image.version="1.3.0"' "$directory/Dockerfile"
+	grep -qF 'ownserp-core = { path = "../ownserp-core", version = "1.3.0" }' "$directory/crates/ownserp/Cargo.toml"
+	grep -qF 'VERSION=1.3.0' "$directory/README.md"
+	[[ "$(ls -ld "$directory/server.json")" == "-rw-r--r--"* ]]
+	[[ "$(ls -ld "$directory/mcpb/manifest.json")" == "-rw-r--r--"* ]]
+	[ -z "$(find "$directory" -name '.stamp*' -o -name '*.bak')" ]
+}
+
+@test "stamp_version skips the manifests and the Dockerfile a tree does not have" {
+	local directory
+	directory="$(workspace_fixture)"
+	rm "$directory/server.json" "$directory/mcpb/manifest.json" "$directory/Dockerfile"
+	run call_library stamp_version "$directory" 1.2.3 1.3.0
+	[ "$status" -eq 0 ]
+	[ "$(call_library workspace_version "$directory")" = "1.3.0" ]
+}
+
+@test "stamp_version stops with a message and leaves no temp file when a manifest is not JSON" {
+	command -v jq >/dev/null || skip "jq is not installed"
+	local directory
+	directory="$(workspace_fixture)"
+	printf 'not json\n' >"$directory/server.json"
+	run call_library stamp_version "$directory" 1.2.3 1.3.0
+	[ "$status" -eq 1 ]
+	[[ "$output" == *"could not rewrite $directory/server.json"* ]]
+	[ -z "$(find "$directory" -name '.stamp*')" ]
+}
+
+dist_repository() {
+	local root="$BATS_TEST_TMPDIR/distrepo"
+	mkdir -p "$root/dist"
+	git -C "$root" init -q -b main
+	git -C "$root" -c user.name=t -c user.email=t@example.test -c commit.gpgsign=false commit -q --allow-empty -m one
+	printf '%s\n' "$root"
+}
+
+@test "require_dist_commit_at_head accepts a dist packaged from HEAD" {
+	local root
+	root="$(dist_repository)"
+	git -C "$root" rev-parse HEAD >"$root/dist/COMMIT"
+	cd "$root"
+	run call_library require_dist_commit_at_head "$root/dist"
+	[ "$status" -eq 0 ]
+}
+
+@test "require_dist_commit_at_head names the packaged commit when it is not HEAD, and a missing COMMIT file" {
+	local root
+	root="$(dist_repository)"
+	cd "$root"
+	run call_library require_dist_commit_at_head "$root/dist"
+	[ "$status" -eq 1 ]
+	[[ "$output" == *"missing $root/dist/COMMIT"* ]]
+	printf 'abc123\n' >"$root/dist/COMMIT"
+	run call_library require_dist_commit_at_head "$root/dist"
+	[ "$status" -eq 1 ]
+	[[ "$output" == *"dist/ was packaged from abc123, but HEAD is "* ]]
 }
 
 hook_gitleaks() {

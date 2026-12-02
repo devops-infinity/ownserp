@@ -11,17 +11,27 @@ MODE=""
 VERSION=""
 BUMP=""
 DRY_RUN=0
-MAKE_TAG=0
 DIST_DIR="$REPO/dist"
 STAGE=""
-BUILD_DIR=""
+OUT_DIR=""
+OLD_DIR=""
 TEMP_FILES=()
+TARGETS=()
+BUILT=()
+SKIPPED=()
 cleanup() {
 	if [[ -n "$STAGE" ]]; then
 		rm -rf "$STAGE"
 	fi
-	if [[ -n "$BUILD_DIR" ]]; then
-		rm -rf "$BUILD_DIR"
+	if [[ -n "$OUT_DIR" ]]; then
+		rm -rf "$OUT_DIR"
+	fi
+	if [[ -n "$OLD_DIR" ]]; then
+		if [[ -e "$DIST_DIR" ]]; then
+			rm -rf -- "$OLD_DIR"
+		else
+			mv -- "$OLD_DIR" "$DIST_DIR"
+		fi
 	fi
 	if ((${#TEMP_FILES[@]})); then
 		rm -f -- "${TEMP_FILES[@]}"
@@ -49,14 +59,14 @@ Everything runs on this machine. Nothing is committed, pushed, or published.
                    folder, and swap it into dist/ only when every step worked,
                    with dist/COMMIT naming the commit it was built from,
                    write the CycloneDX SBOM with the host binary and list it
-                   in sha256.sum, build the MCPB bundle, and install the
-                   host binary into ~/.local/bin (override with
+                   in sha256.sum, build the MCPB bundle, and, after the swap,
+                   install the host binary into ~/.local/bin (override with
                    OWNSERP_INSTALL_DIR).
                    Run this on macOS to include the two Darwin targets, and
                    on Windows for the Windows target; a target that needs
                    another host is skipped. A set that skips a target is
                    refused unless OWNSERP_ALLOW_PARTIAL=1 is set.
-                   Needs cargo-dist, cargo-zigbuild, zig, and zip.
+                   Needs cargo-dist, cargo-zigbuild, zig, zip, jq, and tar.
   --tag            require a clean tree on main equal to origin/main and a
                    dist/ packaged for the current version at HEAD, run the
                    strict gate, then create vX.Y.Z at HEAD
@@ -78,14 +88,25 @@ Release order on this machine:
 USAGE
 }
 
+set_mode() {
+	if [[ -n "$MODE" ]]; then
+		usage_error "choose one mode: --prepare, --package, or --tag; --tag runs after --package, so run --package, then --tag"
+	fi
+	MODE="$1"
+}
+
 while [[ $# -gt 0 ]]; do
 	case "$1" in
 	--prepare)
-		MODE="prepare"
+		set_mode prepare
 		shift
 		;;
 	--package)
-		MODE="package"
+		set_mode package
+		shift
+		;;
+	--tag)
+		set_mode tag
 		shift
 		;;
 	--patch | --minor | --major)
@@ -93,16 +114,9 @@ while [[ $# -gt 0 ]]; do
 		shift
 		;;
 	--version)
-		[[ $# -ge 2 ]] || die "--version needs X.Y.Z"
+		[[ $# -ge 2 ]] || usage_error "--version needs X.Y.Z"
 		VERSION="$2"
 		shift 2
-		;;
-	--tag)
-		MAKE_TAG=1
-		if [[ -z "$MODE" ]]; then
-			MODE="tag"
-		fi
-		shift
 		;;
 	--dry-run)
 		DRY_RUN=1
@@ -113,17 +127,12 @@ while [[ $# -gt 0 ]]; do
 		exit 0
 		;;
 	*)
-		usage
-		die "unknown option: $1"
+		usage_error "unknown option: $1"
 		;;
 	esac
 done
 
-[[ -n "$MODE" ]] || {
-	usage
-	die "choose --prepare, --package, or --tag"
-}
-[[ "$MODE" == "package" && "$MAKE_TAG" -eq 1 ]] && die "--tag runs after --package; run --package, then --tag"
+[[ -n "$MODE" ]] || usage_error "choose --prepare, --package, or --tag"
 require_tool cargo "install Rust from https://rustup.rs"
 require_tool jq "run: brew install jq"
 
@@ -151,15 +160,6 @@ require_clean_tree() {
 	[[ -z "$(git status --porcelain)" ]] || die "the working tree is not clean; commit or stash first"
 }
 
-set_manifest_version() {
-	local file="$1" version="$2" tmp
-	[[ -f "$file" ]] || die "missing $file"
-	tmp="$(mktemp "$(dirname -- "$file")/.stamp.XXXXXX")"
-	TEMP_FILES+=("$tmp")
-	jq --arg version "$version" '.version = $version | (.packages[]?.version) = $version' "$file" >"$tmp"
-	mv "$tmp" "$file"
-}
-
 changelog_has_entries() {
 	local version="$1"
 	awk -v needle="## [$version]" '
@@ -184,14 +184,8 @@ prepare() {
 	trap 'log_line FAILED "prepare stopped before it finished; undo the partial change with: git checkout -- ."' ERR
 	stamp_version "$REPO" "$CURRENT" "$new"
 	cargo metadata --format-version 1 >/dev/null
-	set_manifest_version server.json "$new"
-	set_manifest_version mcpb/manifest.json "$new"
-	if [[ -f Dockerfile ]]; then
-		sed -i.bak "s/org.opencontainers.image.version=\"[0-9.]*\"/org.opencontainers.image.version=\"$new\"/" Dockerfile
-		rm -f Dockerfile.bak
-	fi
-	insert_changelog_heading "$new" "$date"
-	add_changelog_link "$new" "$CURRENT"
+	insert_changelog_heading "$REPO" "$new" "$date"
+	add_changelog_link "$REPO" "$new" "$CURRENT"
 	if ! (verify_version_stamps "$REPO" "$new"); then
 		log_line FAILED "the version stamp did not reach every file; undo with: git checkout -- ."
 		exit 1
@@ -207,95 +201,98 @@ write_sbom() {
 	STAGE="$sbom_stage"
 	rm -rf "$sbom_stage"
 	mkdir -p "$sbom_stage"
-	if [[ -f "$DIST_DIR/ownserp-$host.tar.gz" ]]; then
-		tar -xzf "$DIST_DIR/ownserp-$host.tar.gz" -C "$sbom_stage"
-	elif [[ -f "$DIST_DIR/ownserp-$host.zip" ]]; then
+	if [[ -f "$OUT_DIR/ownserp-$host.tar.gz" ]]; then
+		tar -xzf "$OUT_DIR/ownserp-$host.tar.gz" -C "$sbom_stage"
+	elif [[ -f "$OUT_DIR/ownserp-$host.zip" ]]; then
 		require_tool unzip "install unzip"
-		unzip -q "$DIST_DIR/ownserp-$host.zip" -d "$sbom_stage"
+		unzip -q "$OUT_DIR/ownserp-$host.zip" -d "$sbom_stage"
 	else
-		die "missing the $host archive in $DIST_DIR; the SBOM step runs the binary built for this host"
+		die "missing the $host archive in $OUT_DIR; the SBOM step runs the binary built for this host"
 	fi
 	binary="$(find "$sbom_stage" -type f \( -name ownserp -o -name ownserp.exe \) -print -quit)"
 	[[ -n "$binary" ]] || die "the $host archive holds no ownserp binary"
-	sbom="$DIST_DIR/$(sbom_file_name "$CURRENT")"
+	sbom="$OUT_DIR/$(sbom_file_name "$CURRENT")"
 	epoch="${SOURCE_DATE_EPOCH:-$(git log -1 --format=%ct)}"
 	SOURCE_DATE_EPOCH="$epoch" "$binary" sbom --lockfile "$REPO/Cargo.lock" --output "$sbom" >/dev/null ||
 		die "ownserp sbom failed; $sbom was not written"
 	jq -e '.bomFormat == "CycloneDX" and (.components | length > 0)' "$sbom" >/dev/null ||
 		die "$sbom is not a CycloneDX document with components"
-	sha256_line_of "$sbom" >>"$DIST_DIR/sha256.sum"
+	sha256_line_of "$sbom" >>"$OUT_DIR/sha256.sum"
 	rm -rf "$sbom_stage"
 	STAGE=""
 	log_line SUCCESS "wrote ${sbom##*/}"
 }
 
-package() {
-	local host target archive stage install_dir bundle tmpstage manifests final_dist installed_binary replaced=""
-	local -a targets=() built=() skipped=()
-	require_clean_tree
-	changelog_has_entries "$CURRENT" || die "CHANGELOG.md has no entries under ## [$CURRENT]; write them before packaging"
-	host="$(host_target)"
-	if [[ "$DRY_RUN" -eq 1 ]]; then
-		log_line INFO "dry run: would run tools/verify.sh, build every cargo-dist target this host supports, and write the archives, installers, formula, npm package, and $(sbom_file_name "$CURRENT") under $DIST_DIR"
-		return 0
-	fi
-	OWNSERP_STRICT_GATE=1 "$REPO/tools/verify.sh"
+require_package_tools() {
 	require_tool dist "run: cargo install --locked cargo-dist --version 0.32.0"
 	require_tool cargo-zigbuild "run: cargo install --locked cargo-zigbuild"
 	require_tool zig "run: brew install zig"
-	while IFS= read -r target; do
-		[[ -n "$target" ]] && targets+=("$target")
-	done < <(dist plan --tag="v$CURRENT" --output-format=json | jq -r '.ci.github.artifacts_matrix.include[].targets[]' | sort -u)
-	[[ ${#targets[@]} -gt 0 ]] || die "dist plan returned no targets"
-	final_dist="$DIST_DIR"
+	require_tool zip "run: brew install zip"
+	require_tool jq "run: brew install jq"
+	require_tool tar "install tar"
+}
+
+plan_targets() {
+	local plan
+	plan="$(dist plan --tag="v$CURRENT" --output-format=json | jq -r '.ci.github.artifacts_matrix.include[].targets[]' | sort -u)" ||
+		die "dist plan failed"
+	[[ -n "$plan" ]] || die "dist plan returned no targets"
+	mapfile -t TARGETS <<<"$plan"
+}
+
+build_targets() {
+	local host="$1" target manifests="$REPO/target/dist-manifests"
 	rm -rf -- target/distrib target/dist-manifests
 	mkdir -p target/distrib target/dist-manifests
-	BUILD_DIR="$(mktemp -d "$REPO/target/dist-build.XXXXXX")"
-	chmod 755 "$BUILD_DIR"
-	DIST_DIR="$BUILD_DIR"
-	manifests="$REPO/target/dist-manifests"
-	for target in "${targets[@]}"; do
+	OUT_DIR="$(mktemp -d "$REPO/target/dist-build.XXXXXX")"
+	chmod 755 "$OUT_DIR"
+	for target in "${TARGETS[@]}"; do
 		if [[ "$target" == *-apple-darwin && "$host" != *-apple-darwin && -z "${SDKROOT:-}" ]]; then
-			skipped+=("$target")
+			SKIPPED+=("$target")
 			log_line WARNING "$target needs macOS or an Apple SDK; build it on the Mac"
 			continue
 		fi
 		if [[ "$target" == *-windows-* && "$host" != *-windows-* ]]; then
-			skipped+=("$target")
+			SKIPPED+=("$target")
 			log_line WARNING "$target needs a Windows host; build it on Windows"
 			continue
 		fi
 		if dist build --tag="v$CURRENT" --artifacts=local --target="$target" --no-local-paths --output-format=json >"$manifests/$target.json"; then
 			cp "$manifests/$target.json" "target/distrib/$target-dist-manifest.json"
-			built+=("$target")
+			BUILT+=("$target")
 			log_line SUCCESS "built $target"
 		else
 			die "$target failed to build"
 		fi
 	done
-	[[ ${#built[@]} -gt 0 ]] || die "no target built"
+	[[ ${#BUILT[@]} -gt 0 ]] || die "no target built"
 	dist build --tag="v$CURRENT" --artifacts=global --no-local-paths
-	find target/distrib -maxdepth 1 -type f -exec cp -p {} "$DIST_DIR"/ \;
-	[[ -f "$DIST_DIR/sha256.sum" ]] || die "missing $DIST_DIR/sha256.sum; dist did not produce the installer checksums"
-	write_sbom "$host"
+	find target/distrib -maxdepth 1 -type f -exec cp -p {} "$OUT_DIR"/ \;
+	[[ -f "$OUT_DIR/sha256.sum" ]] || die "missing $OUT_DIR/sha256.sum; dist did not produce the installer checksums"
+	if ((${#SKIPPED[@]})); then
+		log_line WARNING "skipped targets: ${SKIPPED[*]}"
+		log_line WARNING "the installers and formula still name every target; build the skipped ones on their own host before publishing"
+		if [[ "${OWNSERP_ALLOW_PARTIAL:-0}" != "1" ]]; then
+			die "built ${#BUILT[@]} of ${#TARGETS[@]} targets; run --package on macOS for the Darwin targets and on Windows for the Windows target, or set OWNSERP_ALLOW_PARTIAL=1 to publish this partial set on purpose"
+		fi
+	fi
+}
+
+sign_checksums() {
 	if command -v minisign >/dev/null 2>&1 && [[ -f "${HOME}/.minisign/minisign.key" ]]; then
-		minisign -Sm "$DIST_DIR/sha256.sum" -s "${HOME}/.minisign/minisign.key" >/dev/null
-		cp "$REPO/minisign.pub" "$DIST_DIR/minisign.pub"
-		minisign -Vm "$DIST_DIR/sha256.sum" -p "$REPO/minisign.pub" >/dev/null 2>&1 ||
+		minisign -Sm "$OUT_DIR/sha256.sum" -s "${HOME}/.minisign/minisign.key" >/dev/null
+		cp "$REPO/minisign.pub" "$OUT_DIR/minisign.pub"
+		minisign -Vm "$OUT_DIR/sha256.sum" -p "$REPO/minisign.pub" >/dev/null 2>&1 ||
 			die "the signature does not verify against $REPO/minisign.pub; check that the signing key matches the published key"
 		log_line SUCCESS "signed sha256.sum with minisign"
 	else
 		log_line WARNING "minisign or ~/.minisign/minisign.key is missing; sha256.sum is unsigned"
 	fi
-	if ((${#skipped[@]})); then
-		log_line WARNING "skipped targets: ${skipped[*]}"
-		log_line WARNING "the installers and formula still name every target; build the skipped ones on their own host before publishing"
-		if [[ "${OWNSERP_ALLOW_PARTIAL:-0}" != "1" ]]; then
-			die "built ${#built[@]} of ${#targets[@]} targets; run --package on macOS for the Darwin targets and on Windows for the Windows target, or set OWNSERP_ALLOW_PARTIAL=1 to publish this partial set on purpose"
-		fi
-	fi
-	require_tool zip "run: brew install zip"
-	archive="$DIST_DIR/ownserp-x86_64-unknown-linux-gnu.tar.gz"
+}
+
+build_mcpb() {
+	local archive stage bundle
+	archive="$OUT_DIR/ownserp-x86_64-unknown-linux-gnu.tar.gz"
 	[[ -f "$archive" ]] || die "missing $archive; the MCPB bundle needs the Linux x86_64 build"
 	stage="$REPO/target/package-stage"
 	STAGE="$stage"
@@ -305,52 +302,85 @@ package() {
 	install -m 0755 "$stage/unpack/ownserp-x86_64-unknown-linux-gnu/ownserp" "$stage/bundle/server/ownserp"
 	cp mcpb/manifest.json "$stage/bundle/manifest.json"
 	find "$stage/bundle" -exec touch -t 198001010000 {} +
-	bundle="$DIST_DIR/ownserp-$CURRENT.mcpb"
+	bundle="$OUT_DIR/ownserp-$CURRENT.mcpb"
 	(cd "$stage/bundle" && zip -qXr "$bundle" manifest.json server)
 	sha256_line_of "$bundle" >"$bundle.sha256"
+	rm -rf "$stage"
+	STAGE=""
 	log_line SUCCESS "wrote ${bundle##*/}"
-	archive="$DIST_DIR/ownserp-$host.tar.gz"
-	if [[ "$host" != *windows* && -f "$archive" ]]; then
-		install_dir="${OWNSERP_INSTALL_DIR:-$HOME/.local/bin}"
-		tmpstage="$stage/install"
-		mkdir -p "$tmpstage"
-		tar -xzf "$archive" -C "$tmpstage"
-		mkdir -p "$install_dir"
-		installed_binary="$(mktemp "$install_dir/.ownserp.new.XXXXXX")"
-		TEMP_FILES+=("$installed_binary")
-		install -m 0755 "$tmpstage/ownserp-$host/ownserp" "$installed_binary"
-		mv -f "$installed_binary" "$install_dir/ownserp"
-		log_line SUCCESS "installed $("$install_dir/ownserp" --version) to $install_dir/ownserp"
-	else
-		log_line WARNING "no host archive for $host; the local binary was not replaced"
-	fi
-	git rev-parse HEAD >"$BUILD_DIR/COMMIT"
-	DIST_DIR="$final_dist"
+}
+
+swap_dist() {
+	git rev-parse HEAD >"$OUT_DIR/COMMIT"
 	if [[ -e "$DIST_DIR" ]]; then
-		replaced="$BUILD_DIR.old"
-		mv "$DIST_DIR" "$replaced"
+		OLD_DIR="$OUT_DIR.old"
+		mv "$DIST_DIR" "$OLD_DIR"
 	fi
-	mv "$BUILD_DIR" "$DIST_DIR"
-	BUILD_DIR=""
-	if [[ -n "$replaced" ]]; then
-		rm -rf -- "$replaced"
+	mv "$OUT_DIR" "$DIST_DIR" || die "could not move the finished build into $DIST_DIR"
+	OUT_DIR=""
+	if [[ -n "$OLD_DIR" ]]; then
+		rm -rf -- "$OLD_DIR"
+		OLD_DIR=""
 	fi
 	log_line SUCCESS "swapped the finished build into $DIST_DIR"
-	[[ -f "$DIST_DIR/ownserp.rb" ]] && log_line INFO "the Homebrew formula is $DIST_DIR/ownserp.rb"
+}
+
+install_host_binary() {
+	local host="$1" archive install_dir stage installed_binary
+	archive="$DIST_DIR/ownserp-$host.tar.gz"
+	if [[ "$host" == *windows* || ! -f "$archive" ]]; then
+		log_line WARNING "no host archive for $host; the local binary was not replaced"
+		return 0
+	fi
+	install_dir="${OWNSERP_INSTALL_DIR:-$HOME/.local/bin}"
+	stage="$REPO/target/install-stage"
+	STAGE="$stage"
+	rm -rf "$stage"
+	mkdir -p "$stage"
+	tar -xzf "$archive" -C "$stage"
+	mkdir -p "$install_dir"
+	installed_binary="$(mktemp "$install_dir/.ownserp.new.XXXXXX")"
+	TEMP_FILES+=("$installed_binary")
+	install -m 0755 "$stage/ownserp-$host/ownserp" "$installed_binary"
+	mv -f "$installed_binary" "$install_dir/ownserp"
+	rm -rf "$stage"
+	STAGE=""
+	log_line SUCCESS "installed $("$install_dir/ownserp" --version) to $install_dir/ownserp"
+}
+
+package() {
+	local host
+	require_clean_tree
+	changelog_has_entries "$CURRENT" || die "CHANGELOG.md has no entries under ## [$CURRENT]; write them before packaging"
+	host="$(host_target)"
+	if [[ "$DRY_RUN" -eq 1 ]]; then
+		log_line INFO "dry run: would run tools/verify.sh, build every cargo-dist target this host supports, and write the archives, installers, formula, npm package, and $(sbom_file_name "$CURRENT") under $DIST_DIR"
+		return 0
+	fi
+	require_package_tools
+	OWNSERP_STRICT_GATE=1 "$REPO/tools/verify.sh"
+	plan_targets
+	build_targets "$host"
+	write_sbom "$host"
+	sign_checksums
+	build_mcpb
+	swap_dist
+	install_host_binary "$host"
+	if [[ -f "$DIST_DIR/ownserp.rb" ]]; then
+		log_line INFO "the Homebrew formula is $DIST_DIR/ownserp.rb"
+	fi
 	log_line INFO "next: run tools/release.sh --tag, then push the tag; the release workflow publishes"
 }
 
 require_dist_matches_head() {
-	local branch head packaged remote
+	local branch head remote
 	branch="$(git symbolic-ref --short -q HEAD || true)"
 	[[ "$branch" == "main" ]] || die "HEAD is on ${branch:-a detached commit}, not main; tag the merged release commit on main"
 	git fetch --quiet origin main || die "could not fetch origin/main to compare it with HEAD"
 	head="$(git rev-parse HEAD)"
 	remote="$(git rev-parse refs/remotes/origin/main)"
 	[[ "$head" == "$remote" ]] || die "main is not equal to origin/main; pull or push main first"
-	[[ -f "$DIST_DIR/COMMIT" ]] || die "missing $DIST_DIR/COMMIT; run tools/release.sh --package again"
-	packaged="$(<"$DIST_DIR/COMMIT")"
-	[[ "$packaged" == "$head" ]] || die "dist/ was packaged from ${packaged:-an unknown commit}, but HEAD is $head; run tools/release.sh --package again"
+	require_dist_commit_at_head "$DIST_DIR"
 }
 
 tag_release() {

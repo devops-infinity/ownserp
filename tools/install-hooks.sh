@@ -29,8 +29,7 @@ while [[ $# -gt 0 ]]; do
 		exit 0
 		;;
 	*)
-		usage
-		die "unknown option: $1"
+		usage_error "unknown option: $1"
 		;;
 	esac
 done
