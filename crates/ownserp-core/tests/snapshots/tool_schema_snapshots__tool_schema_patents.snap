@@ -1,5 +1,5 @@
 ---
-source: crates/ownserp-core/tests/gap_contract_snapshots.rs
+source: crates/ownserp-core/tests/tool_schema_snapshots.rs
 expression: contract
 ---
 {
@@ -171,7 +171,7 @@ expression: contract
       "truncated"
     ],
     "$defs": {
-      "PlaceItem": {
+      "PatentItem": {
         "type": "object",
         "properties": {
           "title": {
@@ -180,110 +180,72 @@ expression: contract
               "null"
             ]
           },
-          "address": {
+          "link": {
             "type": [
               "string",
               "null"
             ]
           },
-          "latitude": {
-            "type": [
-              "number",
-              "null"
-            ],
-            "format": "double"
-          },
-          "longitude": {
-            "type": [
-              "number",
-              "null"
-            ],
-            "format": "double"
-          },
-          "rating": {
-            "type": [
-              "number",
-              "null"
-            ],
-            "format": "double"
-          },
-          "ratingCount": {
-            "type": [
-              "integer",
-              "null"
-            ],
-            "format": "uint64",
-            "minimum": 0
-          },
-          "type": {
+          "snippet": {
             "type": [
               "string",
               "null"
             ]
           },
-          "phone": {
+          "assignee": {
             "type": [
               "string",
               "null"
             ]
           },
-          "priceLevel": {
+          "inventor": {
             "type": [
               "string",
               "null"
             ]
           },
-          "placeId": {
+          "language": {
             "type": [
               "string",
               "null"
             ]
           },
-          "fid": {
+          "publicationDate": {
             "type": [
               "string",
               "null"
             ]
           },
-          "openingHours": true,
-          "thumbnailUrl": {
+          "publicationNumber": {
             "type": [
               "string",
               "null"
             ]
           },
-          "website": {
+          "filingDate": {
             "type": [
               "string",
               "null"
             ]
           },
-          "cid": {
+          "grantDate": {
             "type": [
               "string",
               "null"
             ]
           },
-          "category": {
+          "priorityDate": {
             "type": [
               "string",
               "null"
             ]
           },
-          "description": {
-            "type": [
-              "string",
-              "null"
-            ]
-          },
-          "types": {
+          "figures": {
             "type": [
               "array",
               "null"
             ],
-            "items": {
-              "type": "string"
-            }
+            "items": true
           },
           "position": {
             "type": [
@@ -354,7 +316,7 @@ expression: contract
       "results": {
         "type": "array",
         "items": {
-          "$ref": "#/$defs/PlaceItem"
+          "$ref": "#/$defs/PatentItem"
         }
       },
       "nextPageToken": {

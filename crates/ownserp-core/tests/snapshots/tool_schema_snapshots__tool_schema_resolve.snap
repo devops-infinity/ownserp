@@ -1,31 +1,23 @@
 ---
-source: crates/ownserp-core/tests/gap_contract_snapshots.rs
+source: crates/ownserp-core/tests/tool_schema_snapshots.rs
 expression: contract
 ---
 {
   "inputSchema": {
     "additionalProperties": false,
     "required": [
-      "q"
+      "links"
     ],
     "type": "object",
     "properties": {
-      "q": {
-        "description": "Place term to look up, such as dhaka; 1 to 2048 characters.",
-        "type": "string",
-        "minLength": 1,
-        "maxLength": 2048
-      },
-      "limit": {
-        "description": "Most location names to return, 1 to 100.",
-        "type": [
-          "integer",
-          "null"
-        ],
-        "format": "uint8",
-        "minimum": 1,
-        "maximum": 100,
-        "default": null
+      "links": {
+        "description": "Google redirect links from a recent search, 1 to 100 links of the form https://www.google.com/goto?...",
+        "type": "array",
+        "items": {
+          "type": "string"
+        },
+        "minItems": 1,
+        "maxItems": 100
       }
     }
   },
@@ -36,34 +28,16 @@ expression: contract
       "truncated"
     ],
     "$defs": {
-      "LocationItem": {
+      "ResolvedLink": {
         "type": "object",
         "properties": {
-          "name": {
+          "link": {
             "type": [
               "string",
               "null"
             ]
           },
-          "canonicalName": {
-            "type": [
-              "string",
-              "null"
-            ]
-          },
-          "googleId": {
-            "type": [
-              "string",
-              "null"
-            ]
-          },
-          "countryCode": {
-            "type": [
-              "string",
-              "null"
-            ]
-          },
-          "targetType": {
+          "resolved": {
             "type": [
               "string",
               "null"
@@ -124,14 +98,16 @@ expression: contract
       "results": {
         "type": "array",
         "items": {
-          "$ref": "#/$defs/LocationItem"
+          "$ref": "#/$defs/ResolvedLink"
         }
       },
-      "nextPageToken": {
+      "retryAfter": {
         "type": [
-          "string",
+          "integer",
           "null"
-        ]
+        ],
+        "format": "uint64",
+        "minimum": 0
       },
       "cost": {
         "$ref": "#/$defs/CostInfo"

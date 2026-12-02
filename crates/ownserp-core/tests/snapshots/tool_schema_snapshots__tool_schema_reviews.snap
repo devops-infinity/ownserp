@@ -1,12 +1,10 @@
 ---
-source: crates/ownserp-core/tests/gap_contract_snapshots.rs
+source: crates/ownserp-core/tests/tool_schema_snapshots.rs
 expression: contract
 ---
 {
   "inputSchema": {
-    "required": [
-      "url"
-    ],
+    "additionalProperties": false,
     "$defs": {
       "Preset": {
         "type": "string",
@@ -26,11 +24,35 @@ expression: contract
     },
     "type": "object",
     "properties": {
-      "url": {
-        "description": "Public http or https URL of the image, up to 2048 characters.",
-        "type": "string",
+      "cid": {
+        "description": "Google cid of the place; pass exactly one of cid, fid, or placeId.",
+        "type": [
+          "string",
+          "null"
+        ],
         "minLength": 1,
-        "maxLength": 2048
+        "maxLength": 512,
+        "default": null
+      },
+      "fid": {
+        "description": "Google fid of the place; pass exactly one of cid, fid, or placeId.",
+        "type": [
+          "string",
+          "null"
+        ],
+        "minLength": 1,
+        "maxLength": 512,
+        "default": null
+      },
+      "placeId": {
+        "description": "Place ID from the places or maps tool; pass exactly one of cid, fid, or placeId.",
+        "type": [
+          "string",
+          "null"
+        ],
+        "minLength": 1,
+        "maxLength": 512,
+        "default": null
       },
       "gl": {
         "description": "Two-letter country code the results come from, such as us.",
@@ -50,6 +72,47 @@ expression: contract
         ],
         "minLength": 2,
         "maxLength": 7,
+        "default": null
+      },
+      "nextPageToken": {
+        "description": "Cursor from the nextPageToken of the previous page.",
+        "type": [
+          "string",
+          "null"
+        ],
+        "minLength": 1,
+        "maxLength": 512,
+        "default": null
+      },
+      "sortBy": {
+        "description": "Review order, passed to Serper unchanged, such as newest.",
+        "type": [
+          "string",
+          "null"
+        ],
+        "minLength": 1,
+        "maxLength": 512,
+        "default": null
+      },
+      "topicId": {
+        "description": "Review topic ID, passed to Serper unchanged, to narrow the reviews to one topic.",
+        "type": [
+          "string",
+          "null"
+        ],
+        "minLength": 1,
+        "maxLength": 512,
+        "default": null
+      },
+      "num": {
+        "description": "Number of reviews to ask for, 1 to 100.",
+        "type": [
+          "integer",
+          "null"
+        ],
+        "format": "uint8",
+        "minimum": 1,
+        "maximum": 100,
         "default": null
       },
       "fields": {
@@ -76,8 +139,7 @@ expression: contract
         ],
         "default": null
       }
-    },
-    "additionalProperties": false
+    }
   },
   "outputSchema": {
     "required": [
@@ -86,34 +148,35 @@ expression: contract
       "truncated"
     ],
     "$defs": {
-      "LensItem": {
+      "ReviewItem": {
         "type": "object",
         "properties": {
+          "rating": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "format": "double"
+          },
+          "date": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "snippet": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "author": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "title": {
-            "type": [
-              "string",
-              "null"
-            ]
-          },
-          "imageUrl": {
-            "type": [
-              "string",
-              "null"
-            ]
-          },
-          "link": {
-            "type": [
-              "string",
-              "null"
-            ]
-          },
-          "source": {
-            "type": [
-              "string",
-              "null"
-            ]
-          },
-          "thumbnailUrl": {
             "type": [
               "string",
               "null"
@@ -188,7 +251,7 @@ expression: contract
       "results": {
         "type": "array",
         "items": {
-          "$ref": "#/$defs/LensItem"
+          "$ref": "#/$defs/ReviewItem"
         }
       },
       "nextPageToken": {

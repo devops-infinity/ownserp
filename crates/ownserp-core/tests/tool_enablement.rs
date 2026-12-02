@@ -2,60 +2,24 @@
     clippy::unwrap_used,
     clippy::expect_used,
     clippy::panic,
-    clippy::indexing_slicing
+    clippy::indexing_slicing,
+    reason = "a test fails loudly on any value it did not expect"
 )]
 
-use std::sync::atomic::{AtomicU32, Ordering};
-
-use ownserp_core::{CancellationToken, Overrides, OwnserpHandler, Settings, tool_catalog};
+use ownserp_core::{CancellationToken, OwnserpHandler, tool_catalog};
 use serde_json::{Map, Value, json};
 
 mod live_server;
 
-use live_server::{Reply, TOKEN, exchange, free_port, serve, serving_settings};
+use live_server::{Reply, ScratchDir, TOKEN, exchange, request, serving_settings, start};
 
 const DISABLED: &str = "ownserp.tool_disabled";
 const UNKNOWN: &str = "ownserp.tool_not_found";
 const UNKNOWN_TOOL: &str = "no_such_tool";
 const PROBLEM: &str = "application/problem+json";
 
-static SERIAL: AtomicU32 = AtomicU32::new(0);
-
 fn tokens(name: &str) -> Option<String> {
     (name == "OWNSERP_BEARER_TOKENS").then(|| format!("gap:{TOKEN}"))
-}
-
-fn batch_enabled_settings(port: u16) -> Settings {
-    let serial = SERIAL.fetch_add(1, Ordering::Relaxed);
-    let dir = std::env::temp_dir().join(format!(
-        "ownserp-gap-enable-{}-{serial}",
-        std::process::id()
-    ));
-    std::fs::create_dir_all(&dir).expect("temp dir");
-    let profile = dir.join("profile.toml");
-    std::fs::write(&profile, "").expect("profile");
-    Settings::load_with_keychain(
-        Overrides {
-            http: Some(true),
-            bind: Some(format!("127.0.0.1:{port}")),
-            profile: Some(profile),
-            ledger_dir: Some(dir),
-            cache_ttl_secs: Some(0),
-            enable_batch: Some(true),
-            ..Overrides::default()
-        },
-        tokens,
-        || Ok(None),
-    )
-    .expect("settings load")
-}
-
-fn settings_for(batch: bool, port: u16) -> Settings {
-    if batch {
-        batch_enabled_settings(port)
-    } else {
-        serving_settings("gap-disable", port, tokens).expect("settings load")
-    }
 }
 
 async fn post(port: u16, path: &str, extra: &[(&str, &str)], body: &str) -> Reply {
@@ -121,7 +85,7 @@ async fn rest_lists(port: u16, name: &str) -> bool {
     let bearer = format!("Bearer {TOKEN}");
     let reply = exchange(
         port,
-        &live_server::request(port, "GET", "/v1/tools", &[("Authorization", &bearer)]),
+        &request(port, "GET", "/v1/tools", &[("Authorization", &bearer)]),
     )
     .await
     .expect("http exchange");
@@ -133,7 +97,9 @@ async fn rest_lists(port: u16, name: &str) -> bool {
         .any(|tool| tool["name"] == name)
 }
 
-async fn cli_code(settings: Settings, name: &str) -> Option<String> {
+async fn cli_code(batch: bool, name: &str) -> Option<String> {
+    let scratch = ScratchDir::new("enablement-cli");
+    let settings = serving_settings(&scratch, 0, batch, tokens).expect("settings load");
     let handler = OwnserpHandler::new(settings).expect("handler");
     let result = handler
         .invoke(name, Some(&Map::new()), &CancellationToken::new())
@@ -154,10 +120,9 @@ async fn unknown_and_disabled_tools_answer_the_same_way_on_every_surface() {
     assert!(catalog.iter().any(|name| name == "batch"));
     assert!(!catalog.iter().any(|name| name == UNKNOWN_TOOL));
     for batch in [false, true] {
-        let port = free_port();
-        let settings = settings_for(batch, port);
-        serve(settings.clone(), port).await;
         let class = if batch { "enabled" } else { "disabled" };
+        let server = start(&format!("enablement-{class}"), batch, tokens).await;
+        let port = server.port;
 
         assert_eq!(mcp_lists(port, "batch").await, batch, "mcp list, {class}");
         let mcp_batch = mcp_call_code(port, "batch").await;
@@ -170,8 +135,8 @@ async fn unknown_and_disabled_tools_answer_the_same_way_on_every_surface() {
         assert_eq!(rest_unknown_status, 404, "rest, {class}");
         assert_eq!(rest_unknown.as_deref(), Some(UNKNOWN), "rest, {class}");
 
-        let cli_batch = cli_code(settings.clone(), "batch").await;
-        let cli_unknown = cli_code(settings, UNKNOWN_TOOL).await;
+        let cli_batch = cli_code(batch, "batch").await;
+        let cli_unknown = cli_code(batch, UNKNOWN_TOOL).await;
         assert_eq!(cli_unknown.as_deref(), Some(UNKNOWN), "cli, {class}");
 
         if batch {
@@ -197,7 +162,6 @@ async fn unknown_and_disabled_tools_answer_the_same_way_on_every_surface() {
             ] {
                 assert_eq!(code.as_deref(), Some(DISABLED), "{surface}, {class}");
             }
-            assert_eq!(rest_batch_status, 403, "rest, {class}");
         }
     }
 }

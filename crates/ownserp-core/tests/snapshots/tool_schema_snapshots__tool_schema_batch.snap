@@ -1,5 +1,5 @@
 ---
-source: crates/ownserp-core/tests/gap_contract_snapshots.rs
+source: crates/ownserp-core/tests/tool_schema_snapshots.rs
 expression: contract
 ---
 {

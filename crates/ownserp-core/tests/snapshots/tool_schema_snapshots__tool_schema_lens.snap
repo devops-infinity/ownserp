@@ -1,27 +1,13 @@
 ---
-source: crates/ownserp-core/tests/gap_contract_snapshots.rs
+source: crates/ownserp-core/tests/tool_schema_snapshots.rs
 expression: contract
 ---
 {
   "inputSchema": {
     "required": [
-      "q"
+      "url"
     ],
     "$defs": {
-      "TimeFilter": {
-        "type": "string",
-        "enum": [
-          "qdr:h",
-          "qdr:d",
-          "qdr:w",
-          "qdr:m",
-          "qdr:y",
-          "all"
-        ]
-      },
-      "MapViewport": {
-        "type": "string"
-      },
       "Preset": {
         "type": "string",
         "enum": [
@@ -40,8 +26,8 @@ expression: contract
     },
     "type": "object",
     "properties": {
-      "q": {
-        "description": "Search query, 1 to 2048 characters.",
+      "url": {
+        "description": "Public http or https URL of the image, up to 2048 characters.",
         "type": "string",
         "minLength": 1,
         "maxLength": 2048
@@ -64,77 +50,6 @@ expression: contract
         ],
         "minLength": 2,
         "maxLength": 7,
-        "default": null
-      },
-      "num": {
-        "description": "Number of results to ask for, 1 to 100; web search defaults to 10.",
-        "type": [
-          "integer",
-          "null"
-        ],
-        "format": "uint8",
-        "minimum": 1,
-        "maximum": 100,
-        "default": null
-      },
-      "page": {
-        "description": "Result page to return, starting at 1.",
-        "type": [
-          "integer",
-          "null"
-        ],
-        "format": "uint32",
-        "minimum": 1,
-        "default": null
-      },
-      "tbs": {
-        "description": "Time window for the results; all lifts the server's default window.",
-        "anyOf": [
-          {
-            "$ref": "#/$defs/TimeFilter"
-          },
-          {
-            "type": "null"
-          }
-        ],
-        "default": null
-      },
-      "autocorrect": {
-        "description": "Set false to stop Google from correcting the query's spelling.",
-        "type": [
-          "boolean",
-          "null"
-        ],
-        "default": null
-      },
-      "resolveLinks": {
-        "description": "Set false to keep Google redirect links as sent; the server setting decides by default.",
-        "type": [
-          "boolean",
-          "null"
-        ],
-        "default": null
-      },
-      "location": {
-        "description": "Location name from the locations tool, such as Dhaka, Bangladesh; up to 256 characters.",
-        "type": [
-          "string",
-          "null"
-        ],
-        "minLength": 1,
-        "maxLength": 256,
-        "default": null
-      },
-      "ll": {
-        "description": "Map viewport as @latitude,longitude,zoomz with zoom 1 to 21, such as @40.75,-73.98,14z.",
-        "anyOf": [
-          {
-            "$ref": "#/$defs/MapViewport"
-          },
-          {
-            "type": "null"
-          }
-        ],
         "default": null
       },
       "fields": {
@@ -171,10 +86,16 @@ expression: contract
       "truncated"
     ],
     "$defs": {
-      "PatentItem": {
+      "LensItem": {
         "type": "object",
         "properties": {
           "title": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "imageUrl": {
             "type": [
               "string",
               "null"
@@ -186,66 +107,17 @@ expression: contract
               "null"
             ]
           },
-          "snippet": {
+          "source": {
             "type": [
               "string",
               "null"
             ]
           },
-          "assignee": {
+          "thumbnailUrl": {
             "type": [
               "string",
               "null"
             ]
-          },
-          "inventor": {
-            "type": [
-              "string",
-              "null"
-            ]
-          },
-          "language": {
-            "type": [
-              "string",
-              "null"
-            ]
-          },
-          "publicationDate": {
-            "type": [
-              "string",
-              "null"
-            ]
-          },
-          "publicationNumber": {
-            "type": [
-              "string",
-              "null"
-            ]
-          },
-          "filingDate": {
-            "type": [
-              "string",
-              "null"
-            ]
-          },
-          "grantDate": {
-            "type": [
-              "string",
-              "null"
-            ]
-          },
-          "priorityDate": {
-            "type": [
-              "string",
-              "null"
-            ]
-          },
-          "figures": {
-            "type": [
-              "array",
-              "null"
-            ],
-            "items": true
           },
           "position": {
             "type": [
@@ -316,7 +188,7 @@ expression: contract
       "results": {
         "type": "array",
         "items": {
-          "$ref": "#/$defs/PatentItem"
+          "$ref": "#/$defs/LensItem"
         }
       },
       "nextPageToken": {

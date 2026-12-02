@@ -2,22 +2,28 @@
     clippy::unwrap_used,
     clippy::expect_used,
     clippy::panic,
-    clippy::indexing_slicing
+    clippy::indexing_slicing,
+    reason = "a test fails loudly on any value it did not expect"
 )]
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::Duration;
 
 use ownserp_core::{
-    Metrics, Overrides, OwnserpHandler, SKILL_URI, SerperClient, Settings, ToolContext, serve_io,
-    skill_markdown, tool_definitions,
+    Metrics, Overrides, OwnserpHandler, SKILL_URI, Settings, ToolContext, serve_io, skill_markdown,
+    tool_definitions,
 };
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
-static SERIAL: AtomicU32 = AtomicU32::new(0);
+#[path = "../src/server/scratch_dir.rs"]
+mod scratch_dir;
+
+use scratch_dir::ScratchDir;
+
 const ANSWER_WAIT: Duration = Duration::from_secs(20);
+const STATELESS_VERSION: &str = "2026-07-28";
+const CACHE_TTL_MS: u64 = 60_000;
 
 struct Session {
     reader: tokio::io::Lines<BufReader<tokio::io::ReadHalf<tokio::io::DuplexStream>>>,
@@ -25,53 +31,12 @@ struct Session {
     metrics: Arc<Metrics>,
     settings: Settings,
     skipped: Vec<Value>,
-    directory: std::path::PathBuf,
+    _scratch: ScratchDir,
 }
 
 impl Session {
     async fn open(label: &str, base_url: &str) -> (Self, Value) {
-        let serial = SERIAL.fetch_add(1, Ordering::Relaxed);
-        let directory = std::env::temp_dir().join(format!(
-            "ownserp-protocol-{}-{label}-{serial}",
-            std::process::id()
-        ));
-        let _ = std::fs::remove_dir_all(&directory);
-        std::fs::create_dir_all(&directory).expect("temp dir");
-        let profile = directory.join("profile.toml");
-        std::fs::write(&profile, "").expect("profile");
-        let settings = Settings::load_with_keychain(
-            Overrides {
-                profile: Some(profile),
-                ledger_dir: Some(directory.clone()),
-                cache_ttl_secs: Some(0),
-                enable_batch: Some(false),
-                ..Overrides::default()
-            },
-            |name| (name == "SERPER_API_KEY").then(|| "test-key".to_owned()),
-            || Ok(None),
-        )
-        .expect("settings");
-        let mut context = ToolContext::new(settings.clone()).expect("context");
-        context.client = SerperClient::with_base_url(&settings, base_url).expect("client");
-        let handler = OwnserpHandler::from_context(context, None).expect("handler");
-        let metrics = handler.metrics();
-        let (client_side, server_side) = tokio::io::duplex(1 << 20);
-        let (server_read, server_write) = tokio::io::split(server_side);
-        tokio::spawn(serve_io(
-            handler,
-            server_read,
-            server_write,
-            std::future::pending(),
-        ));
-        let (client_read, client_write) = tokio::io::split(client_side);
-        let mut session = Self {
-            reader: BufReader::new(client_read).lines(),
-            writer: client_write,
-            metrics,
-            settings,
-            skipped: Vec::new(),
-            directory,
-        };
+        let mut session = Self::connect(label, base_url);
         let initialized = session
             .request(
                 0,
@@ -87,6 +52,42 @@ impl Session {
             .send(json!({"jsonrpc": "2.0", "method": "notifications/initialized"}))
             .await;
         (session, initialized)
+    }
+
+    fn connect(label: &str, base_url: &str) -> Self {
+        let scratch = ScratchDir::new(label);
+        let settings = Settings::load_with_keychain(
+            Overrides {
+                profile: Some(scratch.profile()),
+                ledger_dir: Some(scratch.path().to_path_buf()),
+                cache_ttl_secs: Some(0),
+                enable_batch: Some(false),
+                ..Overrides::default()
+            },
+            |name| (name == "SERPER_API_KEY").then(|| "test-key".to_owned()),
+            || Ok(None),
+        )
+        .expect("settings");
+        let context = ToolContext::with_base_url(settings.clone(), base_url).expect("context");
+        let handler = OwnserpHandler::from_context(context, None).expect("handler");
+        let metrics = handler.metrics();
+        let (client_side, server_side) = tokio::io::duplex(1 << 20);
+        let (server_read, server_write) = tokio::io::split(server_side);
+        tokio::spawn(serve_io(
+            handler,
+            server_read,
+            server_write,
+            std::future::pending(),
+        ));
+        let (client_read, client_write) = tokio::io::split(client_side);
+        Self {
+            reader: BufReader::new(client_read).lines(),
+            writer: client_write,
+            metrics,
+            settings,
+            skipped: Vec::new(),
+            _scratch: scratch,
+        }
     }
 
     async fn send(&mut self, message: Value) {
@@ -117,10 +118,14 @@ impl Session {
     }
 }
 
-impl Drop for Session {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.directory);
-    }
+fn stateless_params() -> Value {
+    json!({
+        "_meta": {
+            "io.modelcontextprotocol/protocolVersion": STATELESS_VERSION,
+            "io.modelcontextprotocol/clientInfo": {"name": "protocol-test", "version": "1"},
+            "io.modelcontextprotocol/clientCapabilities": {},
+        }
+    })
 }
 
 const NO_UPSTREAM: &str = "http://127.0.0.1:9";
@@ -135,6 +140,31 @@ async fn initialize_answers_with_the_protocol_version_and_every_capability() {
         assert!(
             result["capabilities"][capability].is_object(),
             "{capability} is not declared: {answer}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_2026_07_28_session_discovers_and_lists_with_a_private_cache() {
+    let mut session = Session::connect("stateless", NO_UPSTREAM);
+    let discovered = session
+        .request(1, "server/discover", stateless_params())
+        .await;
+    let result = &discovered["result"];
+    assert_eq!(result["ttlMs"], CACHE_TTL_MS, "{discovered}");
+    assert!(
+        result["supportedVersions"]
+            .as_array()
+            .is_some_and(|versions| versions.iter().any(|version| version == STATELESS_VERSION)),
+        "{discovered}"
+    );
+    for (id, method) in [(2, "tools/list"), (3, "resources/list")] {
+        let listed = session.request(id, method, stateless_params()).await;
+        assert!(listed.get("error").is_none(), "{method}: {listed}");
+        assert_eq!(listed["result"]["ttlMs"], CACHE_TTL_MS, "{method}: {listed}");
+        assert_eq!(
+            listed["result"]["cacheScope"], "private",
+            "{method}: {listed}"
         );
     }
 }

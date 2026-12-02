@@ -16,6 +16,9 @@ use crate::audit::CallIdentity;
 use crate::error::{Error, code};
 use crate::tools::specs::{self, ToolKind};
 
+pub(super) const REST_PREFIX: &str = "/v1";
+pub(super) const TOOLS_PATH: &str = "/v1/tools";
+pub(super) const OPENAPI_PATH: &str = "/v1/openapi.json";
 pub(super) const PROBLEM_TYPE_PREFIX: &str = "tag:DevOps,2026:ownserp:";
 pub(super) const PROBLEM_CONTENT_TYPE: &str = "application/problem+json";
 const CODE_PREFIX: &str = "ownserp.";
@@ -209,13 +212,25 @@ pub(super) fn reads_by_get(name: &str) -> bool {
 }
 
 pub(super) fn rest_path(name: &str) -> String {
-    specs::find(name).map_or_else(|| format!("/v1/{name}"), specs::ToolSpec::rest_path)
+    specs::find(name).map_or_else(
+        || format!("{REST_PREFIX}/{name}"),
+        specs::ToolSpec::rest_path,
+    )
+}
+
+pub(super) fn is_rest_path(path: &str) -> bool {
+    path.strip_prefix(REST_PREFIX)
+        .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+}
+
+fn nested(path: &'static str) -> &'static str {
+    path.strip_prefix(REST_PREFIX).unwrap_or(path)
 }
 
 pub(super) fn router() -> Router<HttpState> {
     Router::new()
-        .route("/tools", any(list_tools))
-        .route("/openapi.json", any(openapi_document))
+        .route(nested(TOOLS_PATH), any(list_tools))
+        .route(nested(OPENAPI_PATH), any(openapi_document))
         .route("/{tool}", any(dispatch))
         .fallback(no_route)
 }
@@ -481,9 +496,9 @@ mod tests {
     use wiremock::matchers::{method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
-    use super::super::http::tests::test_settings;
     use super::*;
     use crate::server::OwnserpHandler;
+    use crate::server::test_support::{ScratchDir, test_settings};
 
     const TOKEN: &str = "0123456789abcdefghijklmnopqrstuvwxyzABCD";
     const NAMED_TOKEN: &str = concat!("rest:", "0123456789abcdefghijklmnopqrstuvwxyzABCD");
@@ -634,7 +649,12 @@ mod tests {
         );
     }
 
-    fn router_against(label: &str, upstream: &str) -> Router {
+    struct Served {
+        router: Router,
+        _scratch: ScratchDir,
+    }
+
+    fn router_against(label: &str, upstream: &str) -> Served {
         router_with(label, upstream, None)
     }
 
@@ -642,24 +662,60 @@ mod tests {
         label: &str,
         upstream: &str,
         deadline_cap: Option<std::time::Duration>,
-    ) -> Router {
+    ) -> Served {
+        let scratch = ScratchDir::new(label);
         let settings = test_settings(
-            label,
+            &scratch,
             &[
                 ("SERPER_API_KEY", "test-key"),
                 ("OWNSERP_BEARER_TOKENS", NAMED_TOKEN),
             ],
             false,
         );
-        let mut context = crate::tools::ToolContext::new(settings.clone()).expect("context");
-        context.client =
-            crate::client::SerperClient::with_base_url(&settings, upstream).expect("client");
+        let context =
+            crate::tools::ToolContext::with_base_url(settings.clone(), upstream).expect("context");
         let mut handler = OwnserpHandler::new(settings.clone()).expect("handler");
         handler.context = Arc::new(context);
         if let Some(cap) = deadline_cap {
             handler = handler.with_deadline_cap(cap);
         }
-        super::super::http::app(handler, &settings)
+        Served {
+            router: super::super::http::app(handler, &settings),
+            _scratch: scratch,
+        }
+    }
+
+    async fn assert_problem(response: Response, status: StatusCode, code: &str) -> Value {
+        assert_eq!(response.status(), status);
+        assert_eq!(
+            response.headers().get(CONTENT_TYPE),
+            Some(&HeaderValue::from_static(PROBLEM_CONTENT_TYPE))
+        );
+        let request_id = response
+            .headers()
+            .get("x-request-id")
+            .and_then(|value| value.to_str().ok())
+            .map(str::to_owned);
+        let body = json_body(response).await;
+        assert_eq!(body["status"], status.as_u16(), "{body}");
+        assert_eq!(body["code"], code, "{body}");
+        let short = code.strip_prefix(CODE_PREFIX).expect("ownserp code");
+        assert_eq!(body["type"], format!("{PROBLEM_TYPE_PREFIX}{short}"));
+        assert!(
+            body["title"]
+                .as_str()
+                .is_some_and(|title| !title.is_empty()),
+            "{body}"
+        );
+        for member in ["detail", "message", "remedy"] {
+            assert!(body[member].is_string(), "{member}: {body}");
+        }
+        assert_eq!(
+            body["instance"].as_str(),
+            request_id.as_deref(),
+            "the instance names the request id"
+        );
+        body
     }
 
     fn request(method: &str, uri: &str, body: &str) -> HttpRequest<Body> {
@@ -694,7 +750,7 @@ mod tests {
             .expect(1)
             .mount(&server)
             .await;
-        let router = router_against("search", &server.uri());
+        let Served { router, _scratch } = router_against("search", &server.uri());
         let response = router
             .clone()
             .oneshot(request("POST", "/v1/search", r#"{"q": "apple"}"#))
@@ -724,7 +780,7 @@ mod tests {
 
     #[tokio::test]
     async fn an_empty_body_counts_as_no_arguments() {
-        let router = router_against("empty", "http://127.0.0.1:9");
+        let Served { router, _scratch } = router_against("empty", "http://127.0.0.1:9");
         let response = router
             .oneshot(request("POST", "/v1/usage", ""))
             .await
@@ -734,7 +790,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_free_read_answers_over_get() {
-        let router = router_against("get", "http://127.0.0.1:9");
+        let Served { router, _scratch } = router_against("get", "http://127.0.0.1:9");
         let response = router
             .oneshot(request("GET", "/v1/usage", ""))
             .await
@@ -744,53 +800,45 @@ mod tests {
 
     #[tokio::test]
     async fn a_body_that_is_not_an_object_is_a_bad_request() {
-        let router = router_against("array", "http://127.0.0.1:9");
+        let Served { router, _scratch } = router_against("array", "http://127.0.0.1:9");
         for body in ["[1]", "\"q\"", "{"] {
             let response = router
                 .clone()
                 .oneshot(request("POST", "/v1/search", body))
                 .await
                 .expect("response");
-            assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{body}");
-            assert_eq!(
-                response.headers().get(CONTENT_TYPE),
-                Some(&HeaderValue::from_static(PROBLEM_CONTENT_TYPE))
-            );
-            let problem = json_body(response).await;
-            assert_eq!(problem["code"], "ownserp.bad_request");
+            assert_problem(response, StatusCode::BAD_REQUEST, code::BAD_REQUEST).await;
         }
     }
 
     #[tokio::test]
     async fn a_paid_tool_refuses_get_and_names_the_allowed_method() {
-        let router = router_against("method", "http://127.0.0.1:9");
+        let Served { router, _scratch } = router_against("method", "http://127.0.0.1:9");
         let response = router
             .oneshot(request("GET", "/v1/search", ""))
             .await
             .expect("response");
-        assert_eq!(response.status(), StatusCode::METHOD_NOT_ALLOWED);
         assert_eq!(
             response.headers().get(ALLOW),
             Some(&HeaderValue::from_static("POST"))
         );
-        let problem = json_body(response).await;
+        let problem =
+            assert_problem(response, StatusCode::METHOD_NOT_ALLOWED, code::BAD_REQUEST).await;
         assert_eq!(problem["title"], "Method not allowed");
-        assert_eq!(problem["status"], 405);
     }
 
     #[tokio::test]
     async fn an_oversized_body_is_a_payload_too_large_problem() {
-        let router = router_against("too-large", "http://127.0.0.1:9");
+        let Served { router, _scratch } = router_against("too-large", "http://127.0.0.1:9");
         let mut oversized = request("POST", "/v1/search", "{}");
         oversized.headers_mut().insert(
             CONTENT_LENGTH,
             HeaderValue::from_str(&(MAX_BODY_BYTES + 1).to_string()).expect("length"),
         );
         let response = router.oneshot(oversized).await.expect("response");
-        assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE);
-        let problem = json_body(response).await;
+        let problem =
+            assert_problem(response, StatusCode::PAYLOAD_TOO_LARGE, code::BAD_REQUEST).await;
         assert_eq!(problem["title"], "Payload too large");
-        assert_eq!(problem["code"], "ownserp.bad_request");
     }
 
     #[tokio::test]
@@ -805,7 +853,7 @@ mod tests {
             )
             .mount(&server)
             .await;
-        let router = router_with(
+        let Served { router, _scratch } = router_with(
             "deadline",
             &server.uri(),
             Some(std::time::Duration::from_millis(100)),
@@ -827,7 +875,7 @@ mod tests {
 
     #[tokio::test]
     async fn an_unknown_route_under_v1_is_a_not_found_problem() {
-        let router = router_against("nested", "http://127.0.0.1:9");
+        let Served { router, _scratch } = router_against("nested", "http://127.0.0.1:9");
         for uri in ["/v1/nope", "/v1/a/b"] {
             let response = router
                 .clone()
@@ -843,34 +891,81 @@ mod tests {
 
     #[tokio::test]
     async fn a_disabled_tool_is_a_forbidden_problem() {
-        let router = router_against("disabled", "http://127.0.0.1:9");
+        let Served { router, _scratch } = router_against("disabled", "http://127.0.0.1:9");
         let response = router
             .oneshot(request("POST", "/v1/batch", "{}"))
             .await
             .expect("response");
-        assert_eq!(response.status(), StatusCode::FORBIDDEN);
-        let problem = json_body(response).await;
-        assert_eq!(problem["code"], "ownserp.tool_disabled");
+        let problem = assert_problem(response, StatusCode::FORBIDDEN, code::TOOL_DISABLED).await;
+        assert!(problem.to_string().contains("enable_batch"), "{problem}");
     }
 
     #[tokio::test]
     async fn the_tool_list_names_every_enabled_tool() {
-        let router = router_against("list", "http://127.0.0.1:9");
+        let Served { router, _scratch } = router_against("list", "http://127.0.0.1:9");
         let response = router
-            .oneshot(request("GET", "/v1/tools", ""))
+            .oneshot(request("GET", TOOLS_PATH, ""))
             .await
             .expect("response");
         assert_eq!(response.status(), StatusCode::OK);
         let body = json_body(response).await;
         let tools = body["tools"].as_array().expect("tools");
+        assert_eq!(tools.len(), specs::SPECS.len() - 1, "every tool but batch");
+        for tool in tools {
+            let name = tool["name"].as_str().expect("name");
+            assert_eq!(tool["restPath"], format!("{REST_PREFIX}/{name}"));
+            assert!(tool["inputSchema"].is_object(), "{name}");
+            assert!(tool["annotations"].is_object(), "{name}");
+        }
         let search = tools
             .iter()
             .find(|tool| tool["name"] == "search")
             .expect("search");
         assert_eq!(search["restPath"], "/v1/search");
-        assert!(search["inputSchema"].is_object());
         assert!(search["outputSchema"].is_object());
-        assert!(search["annotations"].is_object());
         assert!(!tools.iter().any(|tool| tool["name"] == "batch"));
+    }
+
+    #[tokio::test]
+    async fn the_openapi_route_documents_every_enabled_tool() {
+        let Served { router, _scratch } = router_against("openapi-route", "http://127.0.0.1:9");
+        let response = router
+            .oneshot(request("GET", OPENAPI_PATH, ""))
+            .await
+            .expect("response");
+        assert_eq!(response.status(), StatusCode::OK);
+        let document = json_body(response).await;
+        assert!(
+            document["openapi"]
+                .as_str()
+                .is_some_and(|version| version.starts_with("3.1"))
+        );
+        let paths = document["paths"].as_object().expect("paths");
+        for spec in specs::SPECS {
+            let path = spec.rest_path();
+            if spec.name == "batch" {
+                assert!(!paths.contains_key(&path), "batch is disabled");
+            } else {
+                assert!(paths[&path]["post"].is_object(), "{path} has no POST");
+            }
+        }
+        assert!(paths[TOOLS_PATH]["get"].is_object());
+        assert!(paths[OPENAPI_PATH]["get"].is_object());
+        assert!(paths["/v1/status"]["get"].is_object());
+        assert!(paths["/v1/usage"]["get"].is_object());
+        assert_eq!(
+            document["components"]["securitySchemes"]["bearerAuth"]["scheme"],
+            "bearer"
+        );
+    }
+
+    #[test]
+    fn only_the_prefix_and_its_subpaths_are_rest_paths() {
+        assert!(is_rest_path("/v1"));
+        assert!(is_rest_path("/v1/search"));
+        assert!(!is_rest_path("/v1x"));
+        assert!(!is_rest_path("/mcp"));
+        assert_eq!(nested(TOOLS_PATH), "/tools");
+        assert_eq!(nested(OPENAPI_PATH), "/openapi.json");
     }
 }

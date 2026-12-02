@@ -2,7 +2,8 @@
     clippy::unwrap_used,
     clippy::expect_used,
     clippy::panic,
-    clippy::indexing_slicing
+    clippy::indexing_slicing,
+    reason = "a test fails loudly on any value it did not expect"
 )]
 
 use ownserp_core::{SPECS, tool_catalog};
@@ -10,7 +11,7 @@ use serde_json::{Value, json};
 
 mod live_server;
 
-use live_server::{TOKEN, exchange, free_port, request, serve, serving_settings};
+use live_server::{TOKEN, exchange, request, start};
 
 #[test]
 fn every_tool_schema_matches_its_snapshot() {
@@ -31,12 +32,11 @@ fn every_tool_schema_matches_its_snapshot() {
 
 #[tokio::test]
 async fn the_openapi_document_matches_its_snapshot() {
-    let port = free_port();
-    let settings = serving_settings("openapi-snapshot", port, |name| {
+    let server = start("openapi-snapshot", false, |name| {
         (name == "OWNSERP_BEARER_TOKENS").then(|| format!("snap:{TOKEN}"))
     })
-    .expect("settings load");
-    serve(settings, port).await;
+    .await;
+    let port = server.port;
     let bearer = format!("Bearer {TOKEN}");
     let reply = exchange(
         port,

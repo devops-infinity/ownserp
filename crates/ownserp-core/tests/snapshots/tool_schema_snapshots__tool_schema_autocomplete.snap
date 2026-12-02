@@ -1,5 +1,5 @@
 ---
-source: crates/ownserp-core/tests/gap_contract_snapshots.rs
+source: crates/ownserp-core/tests/tool_schema_snapshots.rs
 expression: contract
 ---
 {
@@ -171,60 +171,16 @@ expression: contract
       "truncated"
     ],
     "$defs": {
-      "NewsItem": {
+      "Suggestion": {
         "type": "object",
         "properties": {
-          "title": {
-            "type": [
-              "string",
-              "null"
-            ]
-          },
-          "link": {
-            "type": [
-              "string",
-              "null"
-            ]
-          },
-          "snippet": {
-            "type": [
-              "string",
-              "null"
-            ]
-          },
-          "date": {
-            "type": [
-              "string",
-              "null"
-            ]
-          },
-          "source": {
-            "type": [
-              "string",
-              "null"
-            ]
-          },
-          "imageUrl": {
-            "type": [
-              "string",
-              "null"
-            ]
-          },
-          "position": {
-            "type": [
-              "integer",
-              "null"
-            ],
-            "format": "uint32",
-            "minimum": 0
-          },
-          "truncated": {
-            "type": [
-              "boolean",
-              "null"
-            ]
+          "value": {
+            "type": "string"
           }
-        }
+        },
+        "required": [
+          "value"
+        ]
       },
       "CostInfo": {
         "type": "object",
@@ -279,7 +235,7 @@ expression: contract
       "results": {
         "type": "array",
         "items": {
-          "$ref": "#/$defs/NewsItem"
+          "$ref": "#/$defs/Suggestion"
         }
       },
       "nextPageToken": {

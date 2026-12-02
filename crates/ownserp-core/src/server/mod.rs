@@ -1,18 +1,21 @@
 mod http;
 mod openapi;
 mod rest;
+#[cfg(test)]
+mod scratch_dir;
 mod stdio;
+#[cfg(test)]
+mod test_support;
 
-pub use http::serve_http;
+pub use http::{serve_http, serve_http_on};
 pub use stdio::{serve_io, serve_stdio};
 
 use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::Arc;
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use rmcp::model::{
@@ -75,9 +78,9 @@ impl Metrics {
     }
 
     pub fn count_tool_call(&self, tool: &str) {
-        if let Ok(mut counts) = self.per_tool.lock() {
-            *counts.entry(tool.to_owned()).or_insert(0) += 1;
-        }
+        let mut counts = lock(&self.per_tool);
+        let count = counts.entry(tool.to_owned()).or_insert(0);
+        *count = count.saturating_add(1);
     }
 
     pub fn snapshot(&self) -> (u64, u64, i64) {
@@ -89,11 +92,12 @@ impl Metrics {
     }
 
     pub fn per_tool(&self) -> BTreeMap<String, u64> {
-        self.per_tool
-            .lock()
-            .map(|counts| counts.clone())
-            .unwrap_or_default()
+        lock(&self.per_tool).clone()
     }
+}
+
+pub(crate) fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 #[derive(Clone)]
@@ -103,6 +107,7 @@ pub struct OwnserpHandler {
     metrics: Arc<Metrics>,
     shutdown: CancellationToken,
     call_deadline: Option<Duration>,
+    #[cfg(test)]
     deadline_cap: Option<Duration>,
 }
 
@@ -155,6 +160,7 @@ impl OwnserpHandler {
             metrics: Arc::new(Metrics::default()),
             shutdown: CancellationToken::new(),
             call_deadline,
+            #[cfg(test)]
             deadline_cap: None,
         })
     }
@@ -165,13 +171,22 @@ impl OwnserpHandler {
         self
     }
 
-    fn deadline_for(&self, name: &str) -> Option<Duration> {
+    fn floored_deadline(&self, name: &str) -> Option<Duration> {
         let own = tools::specs::find(name).map(|spec| spec.call_deadline(&self.context.settings));
-        let floored = match (own, self.call_deadline) {
+        match (own, self.call_deadline) {
             (Some(own), Some(floor)) => Some(own.max(floor)),
             (own, floor) => own.or(floor),
-        };
-        match (floored, self.deadline_cap) {
+        }
+    }
+
+    #[cfg(not(test))]
+    fn deadline_for(&self, name: &str) -> Option<Duration> {
+        self.floored_deadline(name)
+    }
+
+    #[cfg(test)]
+    fn deadline_for(&self, name: &str) -> Option<Duration> {
+        match (self.floored_deadline(name), self.deadline_cap) {
             (Some(deadline), Some(cap)) => Some(deadline.min(cap)),
             (deadline, _) => deadline,
         }
@@ -209,15 +224,16 @@ impl OwnserpHandler {
 
 impl std::fmt::Debug for OwnserpHandler {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter
-            .debug_struct("OwnserpHandler")
+        let mut debug = formatter.debug_struct("OwnserpHandler");
+        debug
             .field("context", &self.context)
             .field("tools", &self.tools.len())
             .field("metrics", &self.metrics)
             .field("shutdown", &self.shutdown)
-            .field("call_deadline", &self.call_deadline)
-            .field("deadline_cap", &self.deadline_cap)
-            .finish()
+            .field("call_deadline", &self.call_deadline);
+        #[cfg(test)]
+        debug.field("deadline_cap", &self.deadline_cap);
+        debug.finish()
     }
 }
 
@@ -481,22 +497,22 @@ fn identity_from(
     }
     if identity.request_id().is_none() {
         let request_id = header("x-request-id")
-            .filter(|value| is_safe_request_id(value))
-            .or_else(|| is_safe_request_id(rpc_id).then_some(rpc_id));
+            .filter(|value| valid_request_id(value))
+            .or_else(|| valid_request_id(rpc_id).then_some(rpc_id));
         identity = identity.with_request_id(request_id);
     }
     identity
 }
 
-fn is_safe_request_id(value: &str) -> bool {
+fn valid_request_id(value: &str) -> bool {
     !value.is_empty()
         && value.len() <= MAX_REQUEST_ID_CHARS
         && value
             .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b':'))
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.'))
 }
 
-fn sanitize_tool_name(name: &str) -> String {
+pub(crate) fn sanitize_tool_name(name: &str) -> String {
     name.chars()
         .filter(|character| !character.is_control())
         .take(64)
@@ -606,6 +622,7 @@ async fn finish_signal(registration: std::io::Result<()>) {
 
 #[cfg(test)]
 mod tests {
+    use super::test_support::{ScratchDir, test_settings};
     use super::*;
 
     fn cancelled_result() -> rmcp::model::CallToolResult {
@@ -701,7 +718,7 @@ mod tests {
             )
             .mount(&server)
             .await;
-        let (handler, dir) = handler_at("detached", &server.uri());
+        let (handler, scratch) = handler_at("detached", &server.uri());
         let arguments = serde_json::json!({"q": "dropped"}).as_object().cloned();
         let cancellation = CancellationToken::new();
         let caller = handler.invoke_detached(
@@ -712,21 +729,30 @@ mod tests {
         );
         let dropped = tokio::time::timeout(Duration::from_millis(50), caller).await;
         assert!(dropped.is_err(), "the caller must still be waiting");
-        tokio::time::sleep(Duration::from_millis(600)).await;
+        let ledger = scratch.path().join("calls.jsonl");
+        let read_rows = || -> Vec<Value> {
+            std::fs::read_to_string(&ledger)
+                .unwrap_or_default()
+                .lines()
+                .filter_map(|line| serde_json::from_str(line).ok())
+                .collect()
+        };
+        let dropped_at = Instant::now();
+        while read_rows().is_empty() || handler.metrics.snapshot().2 != 0 {
+            assert!(
+                dropped_at.elapsed() < Duration::from_secs(5),
+                "the detached call never finished"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
         assert_eq!(
             server.received_requests().await.map(|seen| seen.len()),
             Some(1)
         );
-        let rows = std::fs::read_to_string(dir.join("calls.jsonl")).unwrap_or_default();
-        let rows: Vec<Value> = rows
-            .lines()
-            .filter_map(|line| serde_json::from_str(line).ok())
-            .collect();
+        let rows = read_rows();
         assert_eq!(rows.len(), 1, "{rows:?}");
         assert_eq!(rows[0]["status"], "error:ownserp.cancelled");
         assert!(rows[0]["credits_actual"].is_null());
-        assert_eq!(handler.metrics.snapshot().2, 0);
-        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[tokio::test]
@@ -758,36 +784,44 @@ mod tests {
 
     const TRACEPARENT: &str = "00-0af7651916cd43dd8448eb211c80319c-00f067aa0ba902b7-01";
 
-    fn handler_at(label: &str, base_url: &str) -> (OwnserpHandler, std::path::PathBuf) {
-        let dir =
-            std::env::temp_dir().join(format!("ownserp-handler-{label}-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).expect("temp dir");
-        let profile = dir.join("profile.toml");
-        std::fs::write(&profile, "").expect("profile");
-        let settings = Settings::load_with_keychain(
-            crate::config::Overrides {
-                profile: Some(profile),
-                ledger_dir: Some(dir.clone()),
-                cache_ttl_secs: Some(0),
-                ..crate::config::Overrides::default()
-            },
-            |name| (name == "SERPER_API_KEY").then(|| "test-key".to_owned()),
-            || Ok(None),
-        )
-        .expect("settings");
-        let mut context = ToolContext::new(settings.clone()).expect("context");
-        context.client =
-            crate::client::SerperClient::with_base_url(&settings, base_url).expect("client");
+    fn handler_at(label: &str, base_url: &str) -> (OwnserpHandler, ScratchDir) {
+        let scratch = ScratchDir::new(label);
+        let settings = test_settings(&scratch, &[("SERPER_API_KEY", "test-key")], false);
+        let context = ToolContext::with_base_url(settings, base_url).expect("context");
         (
             OwnserpHandler::from_context(context, None).expect("handler"),
-            dir,
+            scratch,
         )
     }
 
     #[test]
+    fn request_id_validation_accepts_only_the_documented_characters() {
+        assert!(valid_request_id("d1f2-3a4b"));
+        assert!(valid_request_id("req.123_ABC"));
+        assert!(valid_request_id(&"a".repeat(MAX_REQUEST_ID_CHARS)));
+        assert!(!valid_request_id(""));
+        assert!(!valid_request_id("has space"));
+        assert!(!valid_request_id("urn:req:1"));
+        assert!(!valid_request_id(&"a".repeat(MAX_REQUEST_ID_CHARS + 1)));
+    }
+
+    #[test]
+    fn a_poisoned_counter_keeps_counting() {
+        let metrics = Arc::new(Metrics::default());
+        let poisoner = Arc::clone(&metrics);
+        let _ = std::thread::spawn(move || {
+            let _held = poisoner.per_tool.lock();
+            panic!("poison the per-tool counter");
+        })
+        .join();
+        assert!(metrics.per_tool.is_poisoned());
+        metrics.count_tool_call("search");
+        assert_eq!(metrics.per_tool().get("search"), Some(&1));
+    }
+
+    #[test]
     fn each_tool_gets_its_own_deadline_with_the_constructor_value_as_a_floor() {
-        let (handler, dir) = handler_at("deadline-rule", "http://127.0.0.1:9");
+        let (handler, _scratch) = handler_at("deadline-rule", "http://127.0.0.1:9");
         let search = handler.deadline_for("search").expect("search deadline");
         let resolve = handler.deadline_for("resolve").expect("resolve deadline");
         assert!(
@@ -810,7 +844,6 @@ mod tests {
             capped.deadline_for("resolve"),
             Some(Duration::from_millis(50))
         );
-        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[tokio::test]
@@ -824,7 +857,7 @@ mod tests {
             )
             .mount(&server)
             .await;
-        let (handler, dir) = handler_at("short-deadline", &server.uri());
+        let (handler, _scratch) = handler_at("short-deadline", &server.uri());
         let handler = handler.with_deadline_cap(Duration::from_millis(100));
         let arguments = serde_json::json!({"q": "slow"})
             .as_object()
@@ -849,12 +882,11 @@ mod tests {
             "{:?}",
             started.elapsed()
         );
-        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[tokio::test]
     async fn every_call_writes_one_audit_event_including_refused_ones() {
-        let (handler, dir) = handler_at("audit", "http://127.0.0.1:9");
+        let (handler, _scratch) = handler_at("audit", "http://127.0.0.1:9");
         let events = crate::audit::capture::Events::default();
         let _subscriber = tracing::subscriber::set_default(crate::audit::capture::AuditCapture(
             Arc::clone(&events),
@@ -891,7 +923,6 @@ mod tests {
             assert_eq!(event["span_id"].len(), 16);
             assert_ne!(event["span_id"], "00f067aa0ba902b7");
         }
-        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

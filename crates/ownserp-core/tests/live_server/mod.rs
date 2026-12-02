@@ -1,21 +1,16 @@
-#![allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::indexing_slicing
-)]
-
-use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::Duration;
 
-use ownserp_core::{Overrides, Settings, serve_http};
+use ownserp_core::{Overrides, Settings, serve_http_on};
 use serde_json::Value;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::TcpStream;
+use tokio::net::{TcpListener, TcpStream};
+
+#[path = "../../src/server/scratch_dir.rs"]
+mod scratch_dir;
+
+pub(crate) use scratch_dir::ScratchDir;
 
 pub(crate) const TOKEN: &str = "0123456789abcdefghijklmnopqrstuvwxyzABCD";
-
-static SERIAL: AtomicU32 = AtomicU32::new(0);
 
 pub(crate) struct Reply {
     pub(crate) status: u16,
@@ -40,26 +35,28 @@ impl Reply {
     }
 }
 
-pub(crate) fn serving_settings<F>(label: &str, port: u16, env: F) -> ownserp_core::Result<Settings>
+pub(crate) struct LiveServer {
+    pub(crate) port: u16,
+    _scratch: ScratchDir,
+}
+
+pub(crate) fn serving_settings<F>(
+    scratch: &ScratchDir,
+    port: u16,
+    enable_batch: bool,
+    env: F,
+) -> ownserp_core::Result<Settings>
 where
     F: Fn(&str) -> Option<String>,
 {
-    let serial = SERIAL.fetch_add(1, Ordering::Relaxed);
-    let dir = std::env::temp_dir().join(format!(
-        "ownserp-http-{}-{label}-{serial}",
-        std::process::id()
-    ));
-    std::fs::create_dir_all(&dir).expect("temp dir");
-    let profile = dir.join("profile.toml");
-    std::fs::write(&profile, "").expect("profile");
     Settings::load_with_keychain(
         Overrides {
             http: Some(true),
             bind: Some(format!("127.0.0.1:{port}")),
-            profile: Some(profile),
-            ledger_dir: Some(dir),
+            profile: Some(scratch.profile()),
+            ledger_dir: Some(scratch.path().to_path_buf()),
             cache_ttl_secs: Some(0),
-            enable_batch: Some(false),
+            enable_batch: Some(enable_batch),
             ..Overrides::default()
         },
         env,
@@ -67,21 +64,23 @@ where
     )
 }
 
-pub(crate) fn free_port() -> u16 {
-    std::net::TcpListener::bind("127.0.0.1:0")
-        .expect("bind")
-        .local_addr()
-        .expect("address")
-        .port()
-}
-
-pub(crate) async fn serve(settings: Settings, port: u16) {
-    tokio::spawn(serve_http(settings));
+pub(crate) async fn start<F>(label: &str, enable_batch: bool, env: F) -> LiveServer
+where
+    F: Fn(&str) -> Option<String>,
+{
+    let scratch = ScratchDir::new(label);
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let port = listener.local_addr().expect("address").port();
+    let settings = serving_settings(&scratch, port, enable_batch, env).expect("settings load");
+    tokio::spawn(serve_http_on(listener, settings));
     for _ in 0..100 {
         if let Ok(reply) = exchange(port, &request(port, "GET", "/healthz", &[])).await
             && reply.status == 200
         {
-            return;
+            return LiveServer {
+                port,
+                _scratch: scratch,
+            };
         }
         tokio::time::sleep(Duration::from_millis(50)).await;
     }

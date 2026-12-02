@@ -1,11 +1,27 @@
 ---
-source: crates/ownserp-core/tests/gap_contract_snapshots.rs
+source: crates/ownserp-core/tests/tool_schema_snapshots.rs
 expression: contract
 ---
 {
   "inputSchema": {
-    "additionalProperties": false,
+    "required": [
+      "q"
+    ],
     "$defs": {
+      "TimeFilter": {
+        "type": "string",
+        "enum": [
+          "qdr:h",
+          "qdr:d",
+          "qdr:w",
+          "qdr:m",
+          "qdr:y",
+          "all"
+        ]
+      },
+      "MapViewport": {
+        "type": "string"
+      },
       "Preset": {
         "type": "string",
         "enum": [
@@ -24,35 +40,11 @@ expression: contract
     },
     "type": "object",
     "properties": {
-      "cid": {
-        "description": "Google cid of the place; pass exactly one of cid, fid, or placeId.",
-        "type": [
-          "string",
-          "null"
-        ],
+      "q": {
+        "description": "Search query, 1 to 2048 characters.",
+        "type": "string",
         "minLength": 1,
-        "maxLength": 512,
-        "default": null
-      },
-      "fid": {
-        "description": "Google fid of the place; pass exactly one of cid, fid, or placeId.",
-        "type": [
-          "string",
-          "null"
-        ],
-        "minLength": 1,
-        "maxLength": 512,
-        "default": null
-      },
-      "placeId": {
-        "description": "Place ID from the places or maps tool; pass exactly one of cid, fid, or placeId.",
-        "type": [
-          "string",
-          "null"
-        ],
-        "minLength": 1,
-        "maxLength": 512,
-        "default": null
+        "maxLength": 2048
       },
       "gl": {
         "description": "Two-letter country code the results come from, such as us.",
@@ -74,38 +66,8 @@ expression: contract
         "maxLength": 7,
         "default": null
       },
-      "nextPageToken": {
-        "description": "Cursor from the nextPageToken of the previous page.",
-        "type": [
-          "string",
-          "null"
-        ],
-        "minLength": 1,
-        "maxLength": 512,
-        "default": null
-      },
-      "sortBy": {
-        "description": "Review order, passed to Serper unchanged, such as newest.",
-        "type": [
-          "string",
-          "null"
-        ],
-        "minLength": 1,
-        "maxLength": 512,
-        "default": null
-      },
-      "topicId": {
-        "description": "Review topic ID, passed to Serper unchanged, to narrow the reviews to one topic.",
-        "type": [
-          "string",
-          "null"
-        ],
-        "minLength": 1,
-        "maxLength": 512,
-        "default": null
-      },
       "num": {
-        "description": "Number of reviews to ask for, 1 to 100.",
+        "description": "Number of results to ask for, 1 to 100; web search defaults to 10.",
         "type": [
           "integer",
           "null"
@@ -113,6 +75,66 @@ expression: contract
         "format": "uint8",
         "minimum": 1,
         "maximum": 100,
+        "default": null
+      },
+      "page": {
+        "description": "Result page to return, starting at 1.",
+        "type": [
+          "integer",
+          "null"
+        ],
+        "format": "uint32",
+        "minimum": 1,
+        "default": null
+      },
+      "tbs": {
+        "description": "Time window for the results; all lifts the server's default window.",
+        "anyOf": [
+          {
+            "$ref": "#/$defs/TimeFilter"
+          },
+          {
+            "type": "null"
+          }
+        ],
+        "default": null
+      },
+      "autocorrect": {
+        "description": "Set false to stop Google from correcting the query's spelling.",
+        "type": [
+          "boolean",
+          "null"
+        ],
+        "default": null
+      },
+      "resolveLinks": {
+        "description": "Set false to keep Google redirect links as sent; the server setting decides by default.",
+        "type": [
+          "boolean",
+          "null"
+        ],
+        "default": null
+      },
+      "location": {
+        "description": "Location name from the locations tool, such as Dhaka, Bangladesh; up to 256 characters.",
+        "type": [
+          "string",
+          "null"
+        ],
+        "minLength": 1,
+        "maxLength": 256,
+        "default": null
+      },
+      "ll": {
+        "description": "Map viewport as @latitude,longitude,zoomz with zoom 1 to 21, such as @40.75,-73.98,14z.",
+        "anyOf": [
+          {
+            "$ref": "#/$defs/MapViewport"
+          },
+          {
+            "type": "null"
+          }
+        ],
         "default": null
       },
       "fields": {
@@ -139,7 +161,8 @@ expression: contract
         ],
         "default": null
       }
-    }
+    },
+    "additionalProperties": false
   },
   "outputSchema": {
     "required": [
@@ -148,9 +171,35 @@ expression: contract
       "truncated"
     ],
     "$defs": {
-      "ReviewItem": {
+      "PlaceItem": {
         "type": "object",
         "properties": {
+          "title": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "address": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "latitude": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "format": "double"
+          },
+          "longitude": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "format": "double"
+          },
           "rating": {
             "type": [
               "number",
@@ -158,29 +207,83 @@ expression: contract
             ],
             "format": "double"
           },
-          "date": {
+          "ratingCount": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "uint64",
+            "minimum": 0
+          },
+          "type": {
             "type": [
               "string",
               "null"
             ]
           },
-          "snippet": {
+          "phone": {
             "type": [
               "string",
               "null"
             ]
           },
-          "author": {
+          "priceLevel": {
             "type": [
               "string",
               "null"
             ]
           },
-          "title": {
+          "placeId": {
             "type": [
               "string",
               "null"
             ]
+          },
+          "fid": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "openingHours": true,
+          "thumbnailUrl": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "website": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "cid": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "category": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "description": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "types": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "type": "string"
+            }
           },
           "position": {
             "type": [
@@ -251,7 +354,7 @@ expression: contract
       "results": {
         "type": "array",
         "items": {
-          "$ref": "#/$defs/ReviewItem"
+          "$ref": "#/$defs/PlaceItem"
         }
       },
       "nextPageToken": {

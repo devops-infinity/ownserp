@@ -3,7 +3,9 @@ use std::collections::BTreeSet;
 use rmcp::model::{JsonObject, Tool};
 use serde_json::{Map, Value, json};
 
-use super::rest::{PROBLEM_CONTENT_TYPE, STATUS_TABLE, reads_by_get, rest_path};
+use super::rest::{
+    OPENAPI_PATH, PROBLEM_CONTENT_TYPE, STATUS_TABLE, TOOLS_PATH, reads_by_get, rest_path,
+};
 use crate::{APP_NAME, VERSION};
 
 const SCHEMA_REF_PREFIX: &str = "#/components/schemas/";
@@ -39,11 +41,11 @@ pub(super) fn document(tools: &[Tool]) -> Value {
         paths.insert(rest_path(name), Value::Object(item));
     }
     paths.insert(
-        "/v1/tools".to_owned(),
+        TOOLS_PATH.to_owned(),
         json!({ "get": meta_operation("listTools", "List the enabled tools with their schemas and REST paths.") }),
     );
     paths.insert(
-        "/v1/openapi.json".to_owned(),
+        OPENAPI_PATH.to_owned(),
         json!({ "get": meta_operation("openapi", "This OpenAPI document, built from the enabled tools.") }),
     );
     json!({
@@ -245,6 +247,7 @@ mod tests {
     use std::sync::Arc;
 
     use super::*;
+    use crate::server::test_support::{ScratchDir, test_settings};
 
     fn collect_refs(value: &Value, found: &mut Vec<String>) {
         match value {
@@ -285,7 +288,8 @@ mod tests {
 
     #[test]
     fn every_tool_gets_a_path_and_every_ref_resolves() {
-        let settings = super::super::http::tests::test_settings("openapi", &[], true);
+        let scratch = ScratchDir::new("openapi");
+        let settings = test_settings(&scratch, &[], true);
         let tools = crate::tools::definitions(&settings).expect("definitions");
         let document = document(&tools);
         assert_eq!(document["openapi"], "3.1.1");

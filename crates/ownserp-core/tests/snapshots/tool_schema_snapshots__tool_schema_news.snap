@@ -1,5 +1,5 @@
 ---
-source: crates/ownserp-core/tests/gap_contract_snapshots.rs
+source: crates/ownserp-core/tests/tool_schema_snapshots.rs
 expression: contract
 ---
 {
@@ -171,16 +171,10 @@ expression: contract
       "truncated"
     ],
     "$defs": {
-      "ShoppingItem": {
+      "NewsItem": {
         "type": "object",
         "properties": {
           "title": {
-            "type": [
-              "string",
-              "null"
-            ]
-          },
-          "price": {
             "type": [
               "string",
               "null"
@@ -192,40 +186,25 @@ expression: contract
               "null"
             ]
           },
+          "snippet": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "date": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "source": {
             "type": [
               "string",
               "null"
             ]
           },
-          "delivery": {
-            "type": [
-              "string",
-              "null"
-            ]
-          },
           "imageUrl": {
-            "type": [
-              "string",
-              "null"
-            ]
-          },
-          "rating": {
-            "type": [
-              "number",
-              "null"
-            ],
-            "format": "double"
-          },
-          "ratingCount": {
-            "type": [
-              "integer",
-              "null"
-            ],
-            "format": "uint64",
-            "minimum": 0
-          },
-          "productId": {
             "type": [
               "string",
               "null"
@@ -300,7 +279,7 @@ expression: contract
       "results": {
         "type": "array",
         "items": {
-          "$ref": "#/$defs/ShoppingItem"
+          "$ref": "#/$defs/NewsItem"
         }
       },
       "nextPageToken": {

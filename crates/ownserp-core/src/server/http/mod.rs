@@ -1,0 +1,1245 @@
+mod auth;
+mod gate;
+mod hosts;
+mod listener;
+mod metrics;
+#[cfg(test)]
+mod test_support;
+
+use std::collections::HashMap;
+use std::future::Future;
+use std::hash::Hash;
+use std::net::SocketAddr;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use axum::extract::{OriginalUri, Request, State};
+use axum::http::{HeaderValue, StatusCode};
+use axum::middleware::Next;
+use axum::response::{IntoResponse, Response};
+use axum::routing::get;
+use axum::serve::ListenerExt;
+use axum::{Router, middleware};
+use rmcp::transport::StreamableHttpServerConfig;
+use rmcp::transport::StreamableHttpService;
+use rmcp::transport::streamable_http_server::session::never::NeverSessionManager;
+use serde_json::{Value, json};
+use tokio::net::TcpListener;
+use tokio::sync::{Semaphore, watch};
+use tokio::task::JoinHandle;
+use tokio_util::sync::CancellationToken;
+use tower_http::timeout::RequestBodyDeadlineLayer;
+
+use super::{Metrics, OwnserpHandler, lock, rest, shutdown_signal};
+use crate::client::call_deadline;
+use crate::config::{IpNetwork, Settings, bind_is_loopback};
+use crate::error::{Error, Result, code};
+
+use auth::{FailedAuth, NamedToken};
+use gate::CallerGate;
+use listener::{LimitedListener, ListenerLimits};
+use metrics::HttpMetrics;
+
+pub(super) use auth::Caller;
+pub(super) use gate::request_id_of;
+
+pub(super) const MAX_BODY_BYTES: usize = 1024 * 1024;
+const HEADER_READ_SECS: u64 = 10;
+const MAX_CONCURRENT_REQUESTS: usize = 128;
+const BODY_DEADLINE_SECS: u64 = 30;
+const READY_DRAIN_SECS: u64 = 3;
+const SHUTDOWN_GRACE_SECS: u64 = 10;
+const SHUTDOWN_CLOSE_SECS: u64 = 3;
+const IDLE_POLL_MS: u64 = 50;
+const READINESS_LOG_SECS: u64 = 60;
+
+type McpService = StreamableHttpService<OwnserpHandler, NeverSessionManager>;
+
+#[derive(Clone)]
+pub(super) struct HttpState {
+    tokens: Arc<Vec<NamedToken>>,
+    metrics: Arc<Metrics>,
+    pub(super) http_metrics: Arc<HttpMetrics>,
+    failed_auth: Arc<FailedAuth>,
+    gate: Arc<Semaphore>,
+    caller_gate: Option<Arc<CallerGate>>,
+    trusted_proxies: Arc<Vec<IpNetwork>>,
+    request_seq: Arc<AtomicU64>,
+    readiness_failure: Option<Arc<Value>>,
+    readiness_log: Arc<LogLimiter>,
+    draining: Arc<AtomicBool>,
+    allowed_hosts: Arc<Vec<String>>,
+    request_deadline: Duration,
+    pub(super) handler: OwnserpHandler,
+}
+
+#[derive(Clone)]
+struct Shared {
+    http_metrics: Arc<HttpMetrics>,
+    draining: Arc<AtomicBool>,
+    gate: Arc<Semaphore>,
+    gate_capacity: usize,
+}
+
+impl Shared {
+    fn new(max_concurrent_requests: usize) -> Self {
+        Self {
+            http_metrics: Arc::default(),
+            draining: Arc::default(),
+            gate: Arc::new(Semaphore::new(max_concurrent_requests)),
+            gate_capacity: max_concurrent_requests,
+        }
+    }
+}
+
+struct InFlight {
+    gate: Arc<Semaphore>,
+    gate_capacity: usize,
+    calls: Arc<Metrics>,
+}
+
+impl InFlight {
+    fn idle(&self) -> bool {
+        self.gate.available_permits() >= self.gate_capacity && self.calls.snapshot().2 <= 0
+    }
+
+    fn requests(&self) -> usize {
+        self.gate_capacity
+            .saturating_sub(self.gate.available_permits())
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct ShutdownTiming {
+    drain: Duration,
+    grace: Duration,
+    close: Duration,
+}
+
+impl Default for ShutdownTiming {
+    fn default() -> Self {
+        Self {
+            drain: Duration::from_secs(READY_DRAIN_SECS),
+            grace: Duration::from_secs(SHUTDOWN_GRACE_SECS),
+            close: Duration::from_secs(SHUTDOWN_CLOSE_SECS),
+        }
+    }
+}
+
+#[derive(Debug, Default)]
+struct LogWindow {
+    last: Option<Instant>,
+    suppressed: u64,
+}
+
+#[derive(Debug)]
+struct LogLimiter {
+    interval: Duration,
+    window: Mutex<LogWindow>,
+}
+
+impl LogLimiter {
+    fn new(interval: Duration) -> Self {
+        Self {
+            interval,
+            window: Mutex::new(LogWindow::default()),
+        }
+    }
+
+    fn admit(&self, now: Instant) -> Option<u64> {
+        let mut window = lock(&self.window);
+        let open = window
+            .last
+            .is_none_or(|last| now.saturating_duration_since(last) >= self.interval);
+        if open {
+            let suppressed = window.suppressed;
+            window.last = Some(now);
+            window.suppressed = 0;
+            Some(suppressed)
+        } else {
+            window.suppressed = window.suppressed.saturating_add(1);
+            None
+        }
+    }
+}
+
+fn full_path(request: &Request) -> &str {
+    request
+        .extensions()
+        .get::<OriginalUri>()
+        .map_or_else(|| request.uri().path(), |uri| uri.path())
+}
+
+fn refusal(error: Error, instance: Option<&str>, retry_after: Option<&str>) -> Response {
+    rest::problem(&error.to_json(), instance, retry_after)
+}
+
+fn take_slot<K: Eq + Hash>(held: &mut HashMap<K, usize>, key: K, limit: usize) -> bool {
+    let count = held.entry(key).or_insert(0);
+    if *count >= limit {
+        return false;
+    }
+    *count = count.saturating_add(1);
+    true
+}
+
+fn release_slot<K: Eq + Hash>(held: &mut HashMap<K, usize>, key: &K) {
+    if let Some(count) = held.get_mut(key) {
+        *count = count.saturating_sub(1);
+        if *count == 0 {
+            held.remove(key);
+        }
+    }
+}
+
+fn unix_nanos() -> u128 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|value| value.as_nanos())
+        .unwrap_or(0)
+}
+
+#[cfg(test)]
+pub(super) fn app(handler: OwnserpHandler, settings: &Settings) -> Router {
+    build_app(handler, settings, Shared::new(MAX_CONCURRENT_REQUESTS))
+}
+
+fn build_app(handler: OwnserpHandler, settings: &Settings, shared: Shared) -> Router {
+    let state = build_state(settings, handler, shared);
+    let service = mcp_service(&state);
+    Router::<HttpState>::new()
+        .route("/healthz", get(healthz))
+        .route("/startupz", get(healthz))
+        .route("/readyz", get(readyz))
+        .with_state(state.clone())
+        .merge(protected_router(state.clone(), service))
+        .layer(middleware::from_fn_with_state(state, metrics::track_route))
+        .layer(middleware::from_fn(security_headers))
+}
+
+fn build_state(settings: &Settings, handler: OwnserpHandler, shared: Shared) -> HttpState {
+    let readiness_failure = settings.api_key().is_none().then(|| {
+        Arc::new(
+            Error::MissingApiKey {
+                cause: settings.api_key_error().map(str::to_owned),
+            }
+            .to_json(),
+        )
+    });
+    let tokens: Vec<NamedToken> = settings
+        .bearer_tokens()
+        .iter()
+        .map(|(name, secret)| NamedToken::new(name, secret.clone()))
+        .collect();
+    let caller_gate = (tokens.len() > 1).then(|| Arc::new(CallerGate::new(shared.gate_capacity)));
+    HttpState {
+        tokens: Arc::new(tokens),
+        metrics: handler.metrics(),
+        http_metrics: shared.http_metrics,
+        failed_auth: Arc::new(FailedAuth::default()),
+        gate: shared.gate,
+        caller_gate,
+        trusted_proxies: Arc::new(settings.trusted_proxies().to_vec()),
+        request_seq: Arc::new(AtomicU64::new(0)),
+        readiness_failure,
+        readiness_log: Arc::new(LogLimiter::new(Duration::from_secs(READINESS_LOG_SECS))),
+        draining: shared.draining,
+        allowed_hosts: Arc::new(hosts::allowed_hosts(
+            settings.bind(),
+            settings.allowed_hosts(),
+        )),
+        request_deadline: longest_call_deadline(settings),
+        handler,
+    }
+}
+
+fn mcp_service(state: &HttpState) -> McpService {
+    let mut config = StreamableHttpServerConfig::default();
+    config.json_response = true;
+    config.legacy_session_mode = false;
+    config = config.enforce_origin_validation();
+    config.max_request_body_bytes = MAX_BODY_BYTES;
+    config.allowed_hosts = state.allowed_hosts.as_ref().clone();
+    let handler = state.handler.clone();
+    StreamableHttpService::new(
+        move || Ok(handler.clone()),
+        Arc::new(NeverSessionManager::default()),
+        config,
+    )
+}
+
+fn protected_router(state: HttpState, service: McpService) -> Router {
+    Router::new()
+        .route("/metrics", get(metrics::metrics_handler))
+        .nest(rest::REST_PREFIX, rest::router())
+        .fallback_service(service)
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            gate::count_mcp_tool_calls,
+        ))
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            gate::gate_requests,
+        ))
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            auth::require_bearer,
+        ))
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            hosts::require_host,
+        ))
+        .layer(middleware::from_fn(hosts::reject_origin))
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            gate::assign_request_id,
+        ))
+        .layer(RequestBodyDeadlineLayer::new(Duration::from_secs(
+            BODY_DEADLINE_SECS,
+        )))
+        .with_state(state)
+}
+
+pub async fn serve_http(settings: Settings) -> Result<()> {
+    let handler = start_handler(&settings).await?;
+    let listener = TcpListener::bind(settings.bind())
+        .await
+        .map_err(|error| Error::Io {
+            context: "binding the HTTP listener",
+            source: error,
+        })?;
+    serve_listener(
+        listener,
+        handler,
+        &settings,
+        ShutdownTiming::default(),
+        shutdown_signal(),
+    )
+    .await
+}
+
+#[doc(hidden)]
+pub async fn serve_http_on(listener: TcpListener, settings: Settings) -> Result<()> {
+    let handler = start_handler(&settings).await?;
+    serve_listener(
+        listener,
+        handler,
+        &settings,
+        ShutdownTiming::default(),
+        shutdown_signal(),
+    )
+    .await
+}
+
+async fn start_handler(settings: &Settings) -> Result<OwnserpHandler> {
+    if let Some(refusal) = settings.http_refusals().into_iter().next() {
+        return Err(refusal);
+    }
+    let request_deadline = call_deadline(settings.request_timeout_secs());
+    OwnserpHandler::start(settings.clone(), request_deadline).await
+}
+
+fn listener_is_loopback(listener: &TcpListener) -> bool {
+    listener
+        .local_addr()
+        .is_ok_and(|address| bind_is_loopback(&address.to_string()))
+}
+
+fn announce_startup(settings: &Settings) {
+    let bind = settings.bind();
+    if settings.bearer_tokens().is_empty() {
+        tracing::warn!(
+            bind = %bind,
+            "serving HTTP without a bearer token; anything that can reach this port, including a tunnel or proxy, can spend credits"
+        );
+    }
+    if !settings.spending_is_capped() {
+        tracing::warn!(
+            bind = %bind,
+            "spending is not capped; set session_budget_credits and per_call_credit_ceiling"
+        );
+    }
+    let trusted_proxies = settings.trusted_proxies();
+    if !trusted_proxies.is_empty() {
+        let listed: Vec<String> = trusted_proxies.iter().map(ToString::to_string).collect();
+        tracing::info!(
+            trusted_proxies = %listed.join(","),
+            "X-Forwarded-For is read from these proxies only"
+        );
+    }
+}
+
+async fn serve_listener(
+    listener: TcpListener,
+    handler: OwnserpHandler,
+    settings: &Settings,
+    timing: ShutdownTiming,
+    shutdown: impl Future<Output = ()>,
+) -> Result<()> {
+    if settings.bearer_tokens().is_empty() && !listener_is_loopback(&listener) {
+        return Err(Error::Config(format!(
+            "{} resolved to a non-loopback address; set OWNSERP_BEARER_TOKENS, OWNSERP_BEARER_TOKEN_FILE, or serve --bearer-token-file before serving beyond this machine",
+            settings.bind()
+        )));
+    }
+    announce_startup(settings);
+    let cancel = handler.cancellation_token();
+    let shared = Shared::new(MAX_CONCURRENT_REQUESTS);
+    let in_flight = InFlight {
+        gate: Arc::clone(&shared.gate),
+        gate_capacity: shared.gate_capacity,
+        calls: handler.metrics(),
+    };
+    let flusher = handler.clone();
+    let app = build_app(handler, settings, shared.clone());
+    let (stop_tx, mut stop_rx) = watch::channel(false);
+    let listener = LimitedListener::new(
+        listener,
+        Duration::from_secs(HEADER_READ_SECS),
+        ListenerLimits::default(),
+        Arc::new(settings.trusted_proxies().to_vec()),
+        Arc::clone(&shared.http_metrics),
+    )
+    // axum implements Connected for SocketAddr only on TcpListener and TapIo.
+    .tap_io(|_| {});
+    let server = axum::serve(
+        listener,
+        app.into_make_service_with_connect_info::<SocketAddr>(),
+    )
+    .with_graceful_shutdown(async move {
+        let _ = stop_rx.changed().await;
+    });
+    let mut handle = tokio::spawn(async move { server.await });
+    let outcome = tokio::select! {
+        result = &mut handle => http_result(result),
+        () = shutdown => {
+            drain_and_stop(&mut handle, &shared, &in_flight, timing, &cancel, &stop_tx).await
+        }
+    };
+    flusher.flush_ledger().await;
+    outcome
+}
+
+async fn drain_and_stop(
+    handle: &mut JoinHandle<std::io::Result<()>>,
+    shared: &Shared,
+    in_flight: &InFlight,
+    timing: ShutdownTiming,
+    cancel: &CancellationToken,
+    stop: &watch::Sender<bool>,
+) -> Result<()> {
+    begin_shutdown(&shared.draining, timing.drain, stop).await;
+    if !wait_for_idle(in_flight, timing.grace).await {
+        tracing::warn!(
+            grace_secs = timing.grace.as_secs(),
+            requests = in_flight.requests(),
+            calls = in_flight.calls.snapshot().2,
+            "shutdown grace period elapsed with work still running; cancelling it"
+        );
+    }
+    cancel.cancel();
+    match tokio::time::timeout(timing.close, &mut *handle).await {
+        Ok(result) => http_result(result),
+        Err(_) => {
+            tracing::warn!(
+                close_secs = timing.close.as_secs(),
+                "connections were still open after the calls were cancelled; closing them"
+            );
+            handle.abort();
+            let _ = handle.await;
+            Ok(())
+        }
+    }
+}
+
+async fn begin_shutdown(draining: &AtomicBool, drain: Duration, stop: &watch::Sender<bool>) {
+    draining.store(true, Ordering::SeqCst);
+    tracing::info!(
+        drain_secs = drain.as_secs(),
+        "shutting down: /readyz now answers 503; new connections are accepted until the drain ends, then running calls get the grace period to finish"
+    );
+    tokio::time::sleep(drain).await;
+    let _ = stop.send(true);
+}
+
+async fn wait_for_idle(in_flight: &InFlight, grace: Duration) -> bool {
+    let settled = async {
+        while !in_flight.idle() {
+            tokio::time::sleep(Duration::from_millis(IDLE_POLL_MS)).await;
+        }
+    };
+    tokio::time::timeout(grace, settled).await.is_ok()
+}
+
+fn http_result(
+    result: std::result::Result<std::io::Result<()>, tokio::task::JoinError>,
+) -> Result<()> {
+    match result {
+        Ok(Ok(())) => Ok(()),
+        Ok(Err(error)) => Err(Error::Io {
+            context: "serving HTTP",
+            source: error,
+        }),
+        Err(error) => Err(Error::Io {
+            context: "waiting for the HTTP server task",
+            source: std::io::Error::other(error),
+        }),
+    }
+}
+
+async fn security_headers(request: Request, next: Next) -> Response {
+    let mut response = next.run(request).await;
+    let headers = response.headers_mut();
+    headers.insert(
+        "x-content-type-options",
+        HeaderValue::from_static("nosniff"),
+    );
+    headers.insert(
+        axum::http::header::CACHE_CONTROL,
+        HeaderValue::from_static("no-store"),
+    );
+    headers.insert("x-frame-options", HeaderValue::from_static("DENY"));
+    headers.insert(
+        axum::http::header::REFERRER_POLICY,
+        HeaderValue::from_static("no-referrer"),
+    );
+    response
+}
+
+async fn healthz() -> impl IntoResponse {
+    (StatusCode::OK, "ok")
+}
+
+async fn readiness_problem(state: &HttpState) -> Option<Value> {
+    if state.draining.load(Ordering::SeqCst) {
+        return Some(
+            Error::Refused {
+                code: code::SHUTTING_DOWN,
+                message: "the server is shutting down and takes no new work".to_owned(),
+                remedy: "Send new requests to another instance; this one stops accepting connections in a few seconds.",
+            }
+            .to_json(),
+        );
+    }
+    if let Some(body) = &state.readiness_failure {
+        return Some(body.as_ref().clone());
+    }
+    if state.handler.context.ledger.healthy() {
+        return None;
+    }
+    let ledger = state.handler.context.ledger.clone();
+    let recovery = tokio::task::spawn_blocking(move || {
+        let _ = ledger.recover_if_unhealthy();
+        ledger.healthy()
+    })
+    .await;
+    let healthy = match recovery {
+        Ok(healthy) => healthy,
+        Err(error) => {
+            tracing::warn!(%error, "the ledger recovery task failed; readiness stays off");
+            false
+        }
+    };
+    (!healthy).then(|| {
+        let message = state.handler.context.ledger.last_fault().map_or_else(
+            || "the call ledger failed its last write".to_owned(),
+            |fault| format!("the call ledger failed its last write: {fault}"),
+        );
+        Error::Refused {
+            code: code::LEDGER_FAULT,
+            message,
+            remedy: "Check free space and permissions in the ledger directory; `ownserp doctor` names the path. Readiness returns once the ledger writes again.",
+        }
+        .to_json()
+    })
+}
+
+fn minimal_problem(problem: &Value) -> Response {
+    let code = problem
+        .get("code")
+        .and_then(Value::as_str)
+        .unwrap_or(code::INTERNAL_ERROR);
+    rest::problem(&json!({ "code": code }), None, None)
+}
+
+async fn readyz(State(state): State<HttpState>) -> Response {
+    let Some(problem) = readiness_problem(&state).await else {
+        return (StatusCode::OK, "ready").into_response();
+    };
+    if let Some(suppressed) = state.readiness_log.admit(Instant::now()) {
+        tracing::warn!(
+            %problem,
+            suppressed,
+            "/readyz answered 503; the detail is logged at most once a minute and shown in /metrics"
+        );
+    }
+    minimal_problem(&problem)
+}
+
+fn longest_call_deadline(settings: &Settings) -> Duration {
+    crate::tools::specs::enabled_specs(settings)
+        .into_iter()
+        .map(|spec| spec.call_deadline(settings))
+        .fold(
+            call_deadline(settings.request_timeout_secs()),
+            Duration::max,
+        )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::test_support::{
+        ALPHA, KEY_ENV, answer_to, delayed_upstream, full_app, get_with, handler_against,
+        json_of, ledger_rows, upstream_count, wait_until,
+    };
+    use super::*;
+    use crate::server::test_support::{ScratchDir, test_settings};
+    use axum::body::Body;
+    use axum::http::Request as HttpRequest;
+    use axum::http::header::RETRY_AFTER;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpStream;
+    use tower::ServiceExt;
+
+    const CORRUPT_ROW: &[u8] = b"{not a row}\n";
+    const MINIMAL_PROBLEM_KEYS: [&str; 5] = ["code", "detail", "status", "title", "type"];
+    const BUDGET_ENV: (&str, &str) = ("OWNSERP_SESSION_BUDGET_CREDITS", "1000");
+    const QUICK_STOP: ShutdownTiming = ShutdownTiming {
+        drain: Duration::ZERO,
+        grace: Duration::from_secs(10),
+        close: Duration::from_secs(3),
+    };
+
+    struct Answer {
+        status: u16,
+        content_type: Option<String>,
+        body: String,
+    }
+
+    impl Answer {
+        fn json(&self) -> Value {
+            serde_json::from_str(&self.body).expect("json body")
+        }
+    }
+
+    fn ledger_file(settings: &Settings) -> std::path::PathBuf {
+        settings.ledger_dir().join("calls.jsonl")
+    }
+
+    fn corrupt_tail(path: &std::path::Path) -> u64 {
+        let length = std::fs::metadata(path).expect("ledger metadata").len();
+        let mut file = std::fs::OpenOptions::new()
+            .append(true)
+            .open(path)
+            .expect("open the ledger");
+        std::io::Write::write_all(&mut file, CORRUPT_ROW).expect("corrupt the ledger");
+        length
+    }
+
+    fn repair_tail(path: &std::path::Path, length: u64) {
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(path)
+            .expect("open the ledger")
+            .set_len(length)
+            .expect("repair the ledger");
+    }
+
+    fn assert_minimal_problem(answer: &Answer, code: &str, hidden: &[&str]) {
+        assert_eq!(answer.status, 503, "{}", answer.body);
+        assert_eq!(
+            answer.content_type.as_deref(),
+            Some(rest::PROBLEM_CONTENT_TYPE)
+        );
+        let body = answer.json();
+        assert_eq!(body["code"], code, "{body}");
+        assert_eq!(body["status"], 503);
+        assert_eq!(
+            body["detail"], body["title"],
+            "the detail is only the title"
+        );
+        let mut keys: Vec<&str> = body
+            .as_object()
+            .expect("object")
+            .keys()
+            .map(String::as_str)
+            .collect();
+        keys.sort_unstable();
+        assert_eq!(keys, MINIMAL_PROBLEM_KEYS, "{body}");
+        let lowered = answer.body.to_lowercase();
+        for text in hidden
+            .iter()
+            .chain(&["keychain", "hash chain", "unreadable"])
+        {
+            assert!(
+                !lowered.contains(&text.to_lowercase()),
+                "{text} leaked: {}",
+                answer.body
+            );
+        }
+    }
+
+    async fn ask(router: &Router, path: &str) -> Answer {
+        let request = HttpRequest::builder()
+            .uri(path)
+            .header(axum::http::header::HOST, "localhost")
+            .body(Body::empty())
+            .expect("request");
+        let response = router.clone().oneshot(request).await.expect("response");
+        let status = response.status().as_u16();
+        let content_type = response
+            .headers()
+            .get(axum::http::header::CONTENT_TYPE)
+            .and_then(|value| value.to_str().ok())
+            .map(str::to_owned);
+        let bytes = axum::body::to_bytes(response.into_body(), MAX_BODY_BYTES)
+            .await
+            .expect("body");
+        Answer {
+            status,
+            content_type,
+            body: String::from_utf8_lossy(&bytes).into_owned(),
+        }
+    }
+
+    async fn exchange(address: SocketAddr, method: &str, path: &str, body: &str) -> Answer {
+        let mut stream = TcpStream::connect(address).await.expect("connect");
+        let raw = format!(
+            "{method} {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nContent-Type: application/json\r\nAccept: application/json, text/event-stream\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        );
+        stream.write_all(raw.as_bytes()).await.expect("write");
+        let mut received = Vec::new();
+        tokio::time::timeout(Duration::from_secs(30), stream.read_to_end(&mut received))
+            .await
+            .expect("the answer took too long")
+            .expect("read");
+        let text = String::from_utf8_lossy(&received).into_owned();
+        let (head, body) = text.split_once("\r\n\r\n").expect("header terminator");
+        let status = head
+            .split(' ')
+            .nth(1)
+            .and_then(|code| code.parse().ok())
+            .expect("status line");
+        let content_type = head.lines().find_map(|line| {
+            line.split_once(':')
+                .filter(|(name, _)| name.eq_ignore_ascii_case("content-type"))
+                .map(|(_, value)| value.trim().to_owned())
+        });
+        Answer {
+            status,
+            content_type,
+            body: body.to_owned(),
+        }
+    }
+
+    async fn start(
+        handler: OwnserpHandler,
+        settings: Settings,
+        shutdown: impl Future<Output = ()> + Send + 'static,
+        timing: ShutdownTiming,
+    ) -> (SocketAddr, JoinHandle<Result<()>>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let address = listener.local_addr().expect("address");
+        let server = tokio::spawn(async move {
+            serve_listener(listener, handler, &settings, timing, shutdown).await
+        });
+        (address, server)
+    }
+
+    fn search_request() -> String {
+        let body = r#"{"q": "apple"}"#;
+        format!(
+            "POST {}/search HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            rest::REST_PREFIX,
+            body.len()
+        )
+    }
+
+    fn expected_readiness(draining: bool, key: bool, healthy: bool) -> Option<&'static str> {
+        if draining {
+            Some(code::SHUTTING_DOWN)
+        } else if !key {
+            Some(code::AUTH_MISSING)
+        } else if !healthy {
+            Some(code::LEDGER_FAULT)
+        } else {
+            None
+        }
+    }
+
+    #[tokio::test]
+    async fn readyz_is_open_and_answers_only_a_minimal_problem() {
+        let scratch = ScratchDir::new("readyz");
+        let (router, shared) = full_app(
+            &scratch,
+            &[(
+                "OWNSERP_BEARER_TOKENS",
+                "alpha:alpha-token-0123456789abcdefghijklmnop",
+            )],
+            MAX_CONCURRENT_REQUESTS,
+        );
+        let keyless = router
+            .clone()
+            .oneshot(get_with("/readyz", None))
+            .await
+            .expect("response");
+        assert_eq!(keyless.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(
+            keyless.headers().get(axum::http::header::CONTENT_TYPE),
+            Some(&HeaderValue::from_static(rest::PROBLEM_CONTENT_TYPE))
+        );
+        let body = json_of(keyless).await;
+        assert_eq!(body["code"], "ownserp.auth_missing");
+        assert_eq!(body["title"], "API key missing");
+        for hidden in ["causes", "message", "remedy", "isRetryable"] {
+            assert!(body.get(hidden).is_none(), "{hidden} leaked: {body}");
+        }
+        let metrics = router
+            .clone()
+            .oneshot(get_with("/metrics", None))
+            .await
+            .expect("response");
+        assert_eq!(metrics.status(), StatusCode::UNAUTHORIZED);
+        let detailed = router
+            .clone()
+            .oneshot(get_with("/metrics", Some(ALPHA)))
+            .await
+            .expect("response");
+        let detailed = json_of(detailed).await;
+        assert_eq!(detailed["readiness"]["ready"], false);
+        assert_eq!(
+            detailed["readiness"]["problem"]["code"],
+            "ownserp.auth_missing"
+        );
+        assert!(detailed["readiness"]["problem"]["remedy"].is_string());
+        shared.draining.store(true, Ordering::SeqCst);
+        let draining = router
+            .oneshot(get_with("/readyz", None))
+            .await
+            .expect("response");
+        assert_eq!(draining.status(), StatusCode::SERVICE_UNAVAILABLE);
+        let draining = json_of(draining).await;
+        assert_eq!(draining["code"], "ownserp.shutting_down");
+        assert!(draining.get("message").is_none(), "{draining}");
+    }
+
+    #[tokio::test]
+    async fn every_response_carries_the_security_headers() {
+        let scratch = ScratchDir::new("security-headers");
+        let (router, _) = full_app(
+            &scratch,
+            &[
+                KEY_ENV,
+                (
+                    "OWNSERP_BEARER_TOKENS",
+                    "alpha:alpha-token-0123456789abcdefghijklmnop",
+                ),
+            ],
+            MAX_CONCURRENT_REQUESTS,
+        );
+        let expected_status = [
+            ("/healthz", StatusCode::OK),
+            ("/startupz", StatusCode::OK),
+            ("/readyz", StatusCode::OK),
+            ("/metrics", StatusCode::UNAUTHORIZED),
+            ("/v1/nope", StatusCode::UNAUTHORIZED),
+        ];
+        for (path, status) in expected_status {
+            let response = router
+                .clone()
+                .oneshot(get_with(path, None))
+                .await
+                .expect("response");
+            assert_eq!(response.status(), status, "{path}");
+            let headers = response.headers();
+            assert_eq!(
+                headers.get("x-frame-options"),
+                Some(&HeaderValue::from_static("DENY")),
+                "{path}"
+            );
+            assert_eq!(
+                headers.get(axum::http::header::REFERRER_POLICY),
+                Some(&HeaderValue::from_static("no-referrer")),
+                "{path}"
+            );
+            assert_eq!(
+                headers.get("x-content-type-options"),
+                Some(&HeaderValue::from_static("nosniff")),
+                "{path}"
+            );
+            assert_eq!(
+                headers.get(axum::http::header::CACHE_CONTROL),
+                Some(&HeaderValue::from_static("no-store")),
+                "{path}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn the_shutdown_turns_readiness_off_before_it_stops_the_server() {
+        let draining = AtomicBool::new(false);
+        let (stop_tx, stop_rx) = watch::channel(false);
+        let drain = Duration::from_millis(150);
+        let shutdown = begin_shutdown(&draining, drain, &stop_tx);
+        tokio::pin!(shutdown);
+        let early = tokio::time::timeout(Duration::from_millis(50), &mut shutdown).await;
+        assert!(early.is_err(), "the drain must wait");
+        assert!(draining.load(Ordering::SeqCst));
+        assert!(!*stop_rx.borrow());
+        shutdown.await;
+        assert!(*stop_rx.borrow());
+    }
+
+    #[tokio::test]
+    async fn the_idle_wait_ends_when_the_last_request_and_call_end() {
+        let gate = Arc::new(Semaphore::new(2));
+        let calls = Arc::new(Metrics::default());
+        let in_flight = InFlight {
+            gate: Arc::clone(&gate),
+            gate_capacity: 2,
+            calls: Arc::clone(&calls),
+        };
+        assert!(in_flight.idle());
+        let permit = Arc::clone(&gate).try_acquire_owned().expect("permit");
+        let call = calls.begin_call();
+        assert!(!in_flight.idle());
+        assert_eq!(in_flight.requests(), 1);
+        assert!(!wait_for_idle(&in_flight, Duration::from_millis(120)).await);
+        drop(permit);
+        assert!(!in_flight.idle(), "a detached call still counts");
+        let release = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            drop(call);
+        });
+        assert!(wait_for_idle(&in_flight, Duration::from_secs(5)).await);
+        release.await.expect("release");
+    }
+
+    #[test]
+    fn the_log_limiter_admits_one_line_per_interval_and_counts_the_rest() {
+        let limiter = LogLimiter::new(Duration::from_secs(10));
+        let start = Instant::now();
+        assert_eq!(limiter.admit(start), Some(0));
+        assert_eq!(limiter.admit(start + Duration::from_secs(1)), None);
+        assert_eq!(limiter.admit(start + Duration::from_secs(9)), None);
+        assert_eq!(limiter.admit(start + Duration::from_secs(10)), Some(2));
+        assert_eq!(limiter.admit(start + Duration::from_secs(11)), None);
+    }
+
+    #[test]
+    fn spending_is_uncapped_only_without_a_budget_and_a_ceiling() {
+        let scratch = ScratchDir::new("uncapped");
+        assert!(!test_settings(&scratch, &[], false).spending_is_capped());
+        let scratch = ScratchDir::new("budget");
+        let budget = test_settings(
+            &scratch,
+            &[("OWNSERP_SESSION_BUDGET_CREDITS", "40")],
+            false,
+        );
+        assert!(budget.spending_is_capped());
+    }
+
+    #[tokio::test]
+    async fn the_loopback_rule_reads_the_resolved_listener_address() {
+        let loopback = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        assert!(listener_is_loopback(&loopback));
+        if let Ok(ipv6) = TcpListener::bind("[::1]:0").await {
+            assert!(listener_is_loopback(&ipv6));
+        }
+    }
+
+    #[test]
+    fn a_transport_failure_is_an_io_error_not_a_config_error() {
+        let error = http_result(Ok(Err(std::io::Error::new(
+            std::io::ErrorKind::AddrInUse,
+            "address already in use",
+        ))))
+        .expect_err("must fail");
+        assert_eq!(error.code(), "ownserp.internal_error");
+    }
+
+    #[tokio::test]
+    async fn a_transport_refusal_carries_the_error_contract() {
+        let response = refusal(
+            Error::Refused {
+                code: "ownserp.origin_refused",
+                message: "no origin".to_owned(),
+                remedy: "Connect over stdio.",
+            },
+            Some("req-7"),
+            Some("1"),
+        );
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+        assert_eq!(
+            response.headers().get(RETRY_AFTER),
+            Some(&HeaderValue::from_static("1"))
+        );
+        assert_eq!(
+            response.headers().get(axum::http::header::CONTENT_TYPE),
+            Some(&HeaderValue::from_static("application/problem+json"))
+        );
+        let value = json_of(response).await;
+        assert_eq!(value["type"], "tag:DevOps,2026:ownserp:origin_refused");
+        assert_eq!(value["status"], 403);
+        assert_eq!(value["detail"], "no origin");
+        assert_eq!(value["instance"], "req-7");
+        assert!(
+            value["title"]
+                .as_str()
+                .is_some_and(|title| !title.is_empty())
+        );
+        assert_eq!(value["code"], "ownserp.origin_refused");
+        assert_eq!(value["message"], "no origin");
+        assert_eq!(value["remedy"], "Connect over stdio.");
+    }
+
+    #[tokio::test]
+    async fn a_client_that_hangs_up_mid_call_still_leaves_one_ledger_row() {
+        let scratch = ScratchDir::new("hangup");
+        let upstream = delayed_upstream(Duration::from_millis(300)).await;
+        let (handler, settings) = handler_against(&scratch, &[KEY_ENV], &upstream.uri());
+        let ledger = ledger_file(&settings);
+        let (address, server) = start(
+            handler,
+            settings,
+            std::future::pending(),
+            ShutdownTiming::default(),
+        )
+        .await;
+        let mut stream = TcpStream::connect(address).await.expect("connect");
+        stream
+            .write_all(search_request().as_bytes())
+            .await
+            .expect("write");
+        let sent = Instant::now();
+        while upstream_count(&upstream).await == 0 && sent.elapsed() < Duration::from_millis(250) {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        tokio::time::sleep(Duration::from_millis(50).saturating_sub(sent.elapsed())).await;
+        drop(stream);
+        wait_until(Duration::from_secs(5), || !ledger_rows(&ledger).is_empty()).await;
+        assert_eq!(upstream_count(&upstream).await, 1);
+        let rows = ledger_rows(&ledger);
+        assert_eq!(rows.len(), 1, "{rows:?}");
+        assert_eq!(rows[0]["status"], "error:ownserp.cancelled");
+        assert!(rows[0]["credits_actual"].is_null(), "{rows:?}");
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn a_shutdown_lets_a_running_call_finish_before_it_cancels() {
+        let scratch = ScratchDir::new("drain");
+        let upstream = delayed_upstream(Duration::from_secs(1)).await;
+        let (handler, settings) = handler_against(&scratch, &[KEY_ENV], &upstream.uri());
+        let ledger = ledger_file(&settings);
+        let timing = ShutdownTiming {
+            drain: Duration::from_millis(100),
+            grace: Duration::from_secs(5),
+            close: Duration::from_secs(3),
+        };
+        let (address, server) = start(
+            handler,
+            settings,
+            tokio::time::sleep(Duration::from_millis(200)),
+            timing,
+        )
+        .await;
+        let mut stream = TcpStream::connect(address).await.expect("connect");
+        let text = answer_to(&mut stream, search_request().as_bytes()).await;
+        assert!(text.starts_with("HTTP/1.1 200"), "{text}");
+        let stopped = tokio::time::timeout(Duration::from_secs(10), server)
+            .await
+            .expect("the server must stop after the call")
+            .expect("server task");
+        assert!(stopped.is_ok(), "{stopped:?}");
+        let rows = ledger_rows(&ledger);
+        assert_eq!(rows.len(), 1, "{rows:?}");
+        assert_eq!(rows[0]["status"], "ok");
+    }
+
+    #[tokio::test]
+    async fn every_readiness_class_answers_its_own_status_and_body() {
+        for draining in [false, true] {
+            for key in [false, true] {
+                for healthy in [false, true] {
+                    let class = format!("draining={draining} key={key} healthy={healthy}");
+                    let env: &[(&'static str, &'static str)] = if key { &[KEY_ENV] } else { &[] };
+                    let scratch = ScratchDir::new("ready-class");
+                    let settings = test_settings(&scratch, env, false);
+                    let handler = OwnserpHandler::new(settings.clone()).expect("handler");
+                    let shared = Shared::new(MAX_CONCURRENT_REQUESTS);
+                    let router = build_app(handler.clone(), &settings, shared.clone());
+                    let ledger = ledger_file(&settings);
+                    if !healthy {
+                        corrupt_tail(&ledger);
+                        assert!(handler.context.ledger.reserve(1, 100).is_err(), "{class}");
+                        assert!(!handler.context.ledger.healthy(), "{class}");
+                    }
+                    shared.draining.store(draining, Ordering::SeqCst);
+                    let ready = ask(&router, "/readyz").await;
+                    let metrics = ask(&router, "/metrics").await.json();
+                    match expected_readiness(draining, key, healthy) {
+                        None => {
+                            assert_eq!(ready.status, 200, "{class}: {}", ready.body);
+                            assert_eq!(ready.body, "ready", "{class}");
+                            assert_eq!(metrics["readiness"]["ready"], true, "{class}");
+                            assert!(metrics["readiness"]["problem"].is_null(), "{class}");
+                        }
+                        Some(expected) => {
+                            let ledger_path = ledger.display().to_string();
+                            assert_minimal_problem(
+                                &ready,
+                                expected,
+                                &[ledger_path.as_str(), "calls.jsonl", "SERPER_API_KEY"],
+                            );
+                            assert_eq!(metrics["readiness"]["ready"], false, "{class}");
+                            assert_eq!(
+                                metrics["readiness"]["problem"]["code"], expected,
+                                "{class}"
+                            );
+                            assert!(
+                                metrics["readiness"]["problem"]["remedy"].is_string(),
+                                "{class}"
+                            );
+                        }
+                    }
+                    assert_eq!(metrics["ledger"]["healthy"], healthy, "{class}: {metrics}");
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn readiness_drops_on_a_damaged_ledger_and_returns_once_it_is_repaired() {
+        let scratch = ScratchDir::new("ready-heal");
+        let upstream = delayed_upstream(Duration::ZERO).await;
+        let (handler, settings) =
+            handler_against(&scratch, &[KEY_ENV, BUDGET_ENV], &upstream.uri());
+        let ledger = ledger_file(&settings);
+        let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
+        let (address, server) = start(
+            handler,
+            settings,
+            async move {
+                let _ = stop_rx.await;
+            },
+            QUICK_STOP,
+        )
+        .await;
+        let search = r#"{"q": "apple"}"#;
+        let search_path = format!("{}/search", rest::REST_PREFIX);
+
+        assert_eq!(exchange(address, "GET", "/readyz", "").await.status, 200);
+        let first = exchange(address, "POST", &search_path, search).await;
+        assert_eq!(first.status, 200, "{}", first.body);
+        assert_eq!(ledger_rows(&ledger).len(), 1);
+
+        let length = corrupt_tail(&ledger);
+        let refused = exchange(address, "POST", &search_path, search).await;
+        assert_eq!(refused.status, 503, "{}", refused.body);
+        assert_eq!(refused.json()["code"], code::LEDGER_FAULT);
+        assert_eq!(upstream_count(&upstream).await, 1, "no upstream call");
+
+        let ledger_path = ledger.display().to_string();
+        let unready = exchange(address, "GET", "/readyz", "").await;
+        assert_minimal_problem(
+            &unready,
+            code::LEDGER_FAULT,
+            &[ledger_path.as_str(), "calls.jsonl", "SERPER_API_KEY"],
+        );
+
+        repair_tail(&ledger, length);
+        let repaired = Instant::now();
+        let mut last = exchange(address, "GET", "/readyz", "").await;
+        while last.status != 200 && repaired.elapsed() < Duration::from_secs(8) {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            last = exchange(address, "GET", "/readyz", "").await;
+        }
+        assert_eq!(last.status, 200, "no heal without a restart: {}", last.body);
+        assert_eq!(last.body, "ready");
+
+        let again = exchange(address, "POST", &search_path, search).await;
+        assert_eq!(again.status, 200, "{}", again.body);
+        assert_eq!(upstream_count(&upstream).await, 2);
+        assert!(crate::ledger::verify(&ledger).expect("the chain verifies") >= 2);
+        let _ = stop_tx.send(());
+        let _ = tokio::time::timeout(Duration::from_secs(10), server).await;
+    }
+
+    #[tokio::test]
+    async fn an_mcp_client_that_hangs_up_mid_call_leaves_one_row_and_no_held_slot() {
+        let scratch = ScratchDir::new("mcp-hangup");
+        let upstream = delayed_upstream(Duration::from_millis(500)).await;
+        let (handler, settings) = handler_against(&scratch, &[KEY_ENV], &upstream.uri());
+        let ledger = ledger_file(&settings);
+        let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
+        let (address, server) = start(
+            handler,
+            settings,
+            async move {
+                let _ = stop_rx.await;
+            },
+            QUICK_STOP,
+        )
+        .await;
+        let body = json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": { "name": "search", "arguments": { "q": "apple" } },
+        })
+        .to_string();
+        let mut stream = TcpStream::connect(address).await.expect("connect");
+        let raw = format!(
+            "POST /mcp HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nContent-Type: application/json\r\nAccept: application/json, text/event-stream\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        );
+        stream.write_all(raw.as_bytes()).await.expect("write");
+        let sent = Instant::now();
+        while upstream_count(&upstream).await == 0 && sent.elapsed() < Duration::from_secs(5) {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert_eq!(
+            upstream_count(&upstream).await,
+            1,
+            "the call reached upstream"
+        );
+        drop(stream);
+
+        let closed = Instant::now();
+        let mut inflight = Value::Null;
+        while closed.elapsed() < Duration::from_secs(5) {
+            inflight = exchange(address, "GET", "/metrics", "").await.json()["inflight"].clone();
+            if inflight == 0 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert_eq!(inflight, 0, "the call slot was not released");
+        tokio::time::sleep(Duration::from_millis(700)).await;
+        assert_eq!(
+            upstream_count(&upstream).await,
+            1,
+            "exactly one upstream call"
+        );
+        let rows = ledger_rows(&ledger);
+        assert_eq!(rows.len(), 1, "{rows:?}");
+        assert_eq!(rows[0]["tool"], "search", "{rows:?}");
+
+        let stopping = Instant::now();
+        let _ = stop_tx.send(());
+        let stopped = tokio::time::timeout(Duration::from_secs(20), server)
+            .await
+            .expect("the server must stop")
+            .expect("server task");
+        assert!(stopped.is_ok(), "{stopped:?}");
+        assert!(
+            stopping.elapsed() < Duration::from_secs(5),
+            "a held request permit kept the server busy for {:?}",
+            stopping.elapsed()
+        );
+        assert_eq!(ledger_rows(&ledger).len(), 1);
+    }
+}

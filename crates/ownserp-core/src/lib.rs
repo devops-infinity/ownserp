@@ -21,13 +21,14 @@ mod prompts;
 mod response;
 mod server;
 mod skill;
+mod text;
 mod tools;
 mod trace;
 mod types;
 mod update;
 
 pub use audit::{CallIdentity, Surface};
-pub use cache::ResponseCache;
+pub use cache::{CachedBody, ResponseCache};
 pub use client::SerperClient;
 pub use config::{
     KEYRING_SERVICE, KEYRING_USER, KeychainDeletion, KeychainLookup, Overrides, SettingRow,
@@ -41,20 +42,21 @@ pub use ledger::{
     ToolTotals, Totals, args_key_path, removable_files, remove, rotate, rotate_damaged, verify,
 };
 pub use projection::{
-    MAX_RESULT_BYTES, SearchSections, fit_to_budget, sanitize, search_sections, summary_text,
+    MAX_RESULT_BYTES, SearchSections, fit_to_budget, search_sections, summary_text,
 };
 pub use response::{
-    AnswerBox, BatchEntry, BatchOutput, CostInfo, Envelope, HealthOutput, ImageItem,
-    KnowledgeGraph, LedgerHealth, LensItem, ListOutput, LocationItem, NewsItem, OrganicItem,
-    PatentItem, PeopleAlsoAsk, PlaceItem, ResolveOutput, ResolvedLink, ReviewItem, ScholarItem,
-    ScrapeOutput, SessionOutput, ShoppingItem, Suggestion, ToolUsage, VideoItem,
+    AnswerBox, BatchEntry, BatchOutput, CostInfo, Envelope, ImageItem, KnowledgeGraph,
+    LedgerHealth, LensItem, ListOutput, LocationItem, NewsItem, OrganicItem, PatentItem,
+    PeopleAlsoAsk, PlaceItem, ResolveOutput, ResolvedLink, ReviewItem, ScholarItem, ScrapeOutput,
+    ShoppingItem, StatusOutput, Suggestion, ToolUsage, UsageOutput, VideoItem,
 };
 pub use secrecy::SecretString;
 pub use serde_json;
 #[doc(hidden)]
-pub use server::serve_io;
+pub use server::{serve_http_on, serve_io};
 pub use server::{Metrics, OwnserpHandler, serve_http, serve_stdio};
 pub use skill::{SKILL_NAME, SKILL_URI, read_skill_resource, skill_markdown, skill_resources};
+pub use text::sanitize;
 pub use tokio_util::sync::CancellationToken;
 pub use tools::specs::{SPECS, ToolKind, ToolSpec};
 pub use tools::{
