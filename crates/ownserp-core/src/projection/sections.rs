@@ -51,7 +51,10 @@ fn limited(entries: &[Value], preset: Preset) -> (&[Value], bool) {
         Preset::Standard => STANDARD_RELATED,
         _ => entries.len(),
     };
-    (entries.get(..limit).unwrap_or(entries), entries.len() > limit)
+    (
+        entries.get(..limit).unwrap_or(entries),
+        entries.len() > limit,
+    )
 }
 
 fn knowledge_graph(raw: &Value, preset: Preset) -> Option<KnowledgeGraph> {
@@ -112,7 +115,11 @@ fn related_searches(raw: &Value, preset: Preset) -> (Option<Vec<String>>, bool) 
         .iter()
         .filter_map(|value| text_field(value, "query"))
         .collect();
-    let values = if values.is_empty() { None } else { Some(values) };
+    let values = if values.is_empty() {
+        None
+    } else {
+        Some(values)
+    };
     (values, dropped)
 }
 

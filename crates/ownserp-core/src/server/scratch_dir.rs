@@ -10,10 +10,8 @@ pub(crate) struct ScratchDir {
 impl ScratchDir {
     pub(crate) fn new(label: &str) -> Self {
         let serial = SERIAL.fetch_add(1, Ordering::Relaxed);
-        let path = std::env::temp_dir().join(format!(
-            "ownserp-{label}-{}-{serial}",
-            std::process::id()
-        ));
+        let path =
+            std::env::temp_dir().join(format!("ownserp-{label}-{}-{serial}", std::process::id()));
         if path.exists() {
             std::fs::remove_dir_all(&path).expect("wipe a stale scratch directory");
         }

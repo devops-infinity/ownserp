@@ -109,8 +109,11 @@ fn a_bare_bearer_token_is_refused_at_startup() {
 #[tokio::test]
 async fn a_short_named_token_is_refused_before_the_server_binds() {
     let scratch = ScratchDir::new("short");
-    let settings = load(&scratch, &[("OWNSERP_BEARER_TOKENS", "ci:short".to_owned())])
-        .expect("settings load");
+    let settings = load(
+        &scratch,
+        &[("OWNSERP_BEARER_TOKENS", "ci:short".to_owned())],
+    )
+    .expect("settings load");
     let error = serve_http(settings).await.expect_err("must fail");
     let text = error.to_string();
     assert!(text.contains("bearer token ci"), "{text}");

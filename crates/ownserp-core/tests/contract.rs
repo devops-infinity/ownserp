@@ -996,7 +996,9 @@ async fn a_batch_above_the_query_limit_is_refused_before_any_request() {
         .mount(&server)
         .await;
     let ctx = context_with("batch-limit", &server.uri(), 0, true);
-    let queries: Vec<Value> = (0..101).map(|index| json!({"q": format!("q{index}")})).collect();
+    let queries: Vec<Value> = (0..101)
+        .map(|index| json!({"q": format!("q{index}")}))
+        .collect();
     let value = call(&ctx, "batch", json!({"kind": "search", "queries": queries})).await;
     assert_eq!(error_code(&value), Some("ownserp.bad_request"), "{value}");
     let message = error_message(&value);

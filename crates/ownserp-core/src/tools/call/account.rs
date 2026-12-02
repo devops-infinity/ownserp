@@ -6,8 +6,8 @@ use tokio_util::sync::CancellationToken;
 
 use super::ToolContext;
 use super::record::{
-    Attempt, Payload, append_call_or_log, args_hash, cost_info, deliver, measure,
-    placeholder_cost, recorded, tool_result, usd_text,
+    Attempt, Payload, append_call_or_log, args_hash, cost_info, deliver, measure, placeholder_cost,
+    recorded, tool_result, usd_text,
 };
 use crate::client::HEALTH_PATH;
 use crate::cost::usd_for_credits;

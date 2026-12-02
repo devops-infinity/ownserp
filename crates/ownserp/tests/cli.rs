@@ -802,7 +802,10 @@ fn a_caller_fixable_invocation_exits_with_the_usage_code() {
 #[test]
 fn skill_show_prints_the_built_in_skill_file() {
     let dir = scratch_dir("skill-show");
-    let output = isolated(&dir).args(["skill", "show"]).output().expect("run");
+    let output = isolated(&dir)
+        .args(["skill", "show"])
+        .output()
+        .expect("run");
     let _ = std::fs::remove_dir_all(&dir);
     assert_eq!(output.status.code(), Some(0), "{}", text_of(&output));
     assert_eq!(output.stdout, ownserp_core::skill_markdown().as_bytes());

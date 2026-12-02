@@ -1,8 +1,7 @@
 #![allow(
-    clippy::unwrap_used,
     clippy::expect_used,
-    clippy::panic,
-    clippy::indexing_slicing
+    clippy::indexing_slicing,
+    reason = "the document helpers fail loudly when a document lost its expected shape"
 )]
 
 use std::collections::BTreeSet;
@@ -15,7 +14,7 @@ const TOOLS: &str = include_str!("../../../docs/tools.md");
 const TROUBLESHOOTING: &str = include_str!("../../../docs/troubleshooting.md");
 const ERROR_SOURCE: &str = include_str!("../src/error.rs");
 
-const VARIABLES_OUTSIDE_THE_SETTINGS: [&str; 8] = [
+const VARIABLES_WITHOUT_A_SETTING_ROW: [&str; 8] = [
     "OWNSERP_LOG_FORMAT",
     "OWNSERP_IN_CONTAINER",
     "OWNSERP_BEARER_TOKEN",
@@ -92,7 +91,7 @@ fn the_configuration_page_names_every_variable_and_profile_key() {
             );
         }
     }
-    for variable in VARIABLES_OUTSIDE_THE_SETTINGS {
+    for variable in VARIABLES_WITHOUT_A_SETTING_ROW {
         assert!(
             in_backticks(CONFIGURATION, variable),
             "docs/configuration.md does not name {variable}"
@@ -106,7 +105,7 @@ fn the_readme_and_the_configuration_page_name_only_real_variables() {
     let known: BTreeSet<&str> = rows
         .iter()
         .filter_map(|row| row.env_var)
-        .chain(VARIABLES_OUTSIDE_THE_SETTINGS)
+        .chain(VARIABLES_WITHOUT_A_SETTING_ROW)
         .collect();
     for (page, text) in [
         ("README.md", README),

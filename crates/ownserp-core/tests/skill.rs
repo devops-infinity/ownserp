@@ -1,8 +1,6 @@
 #![allow(
-    clippy::unwrap_used,
     clippy::expect_used,
-    clippy::panic,
-    clippy::indexing_slicing
+    reason = "the frontmatter helper fails loudly when the skill lost its fences"
 )]
 
 mod common;

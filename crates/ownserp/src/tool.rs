@@ -471,7 +471,12 @@ fn execute(
             }
         });
         let result = handler
-            .invoke_with(&CallIdentity::cli(), &entry.name, Some(arguments), cancellation)
+            .invoke_with(
+                &CallIdentity::cli(),
+                &entry.name,
+                Some(arguments),
+                cancellation,
+            )
             .await;
         interrupt.abort();
         Outcome {
@@ -626,7 +631,14 @@ mod tests {
     #[test]
     fn a_property_that_collides_with_a_common_option_is_an_error() {
         for name in [
-            "verbose", "quiet", "logLevel", "args", "ledger_dir", "profile", "summary", "help",
+            "verbose",
+            "quiet",
+            "logLevel",
+            "args",
+            "ledger_dir",
+            "profile",
+            "summary",
+            "help",
         ] {
             let schema = serde_json::json!({
                 "type": "object",
@@ -660,7 +672,12 @@ mod tests {
     fn the_path_options_become_overrides() {
         let matches = parse(
             "usage",
-            &["--profile", "/tmp/profile.toml", "--ledger-dir", "/tmp/ledger"],
+            &[
+                "--profile",
+                "/tmp/profile.toml",
+                "--ledger-dir",
+                "/tmp/ledger",
+            ],
         )
         .expect("parse");
         let overrides = overrides_from(&matches);
@@ -779,7 +796,9 @@ mod tests {
     #[test]
     fn the_args_value_must_be_an_object() {
         assert_eq!(
-            arguments_from_args_flag(r#"{"q":"x"}"#).expect("object").get("q"),
+            arguments_from_args_flag(r#"{"q":"x"}"#)
+                .expect("object")
+                .get("q"),
             Some(&Value::from("x"))
         );
         let error = arguments_from_args_flag("[1]").expect_err("array");

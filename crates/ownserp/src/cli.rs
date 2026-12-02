@@ -650,7 +650,10 @@ mod tests {
                 .map(|(_, name)| name)
                 .collect();
             assert!(!found.is_empty(), "--{flag} is missing");
-            assert!(found.iter().all(|name| *name == expected), "--{flag}: {found:?}");
+            assert!(
+                found.iter().all(|name| *name == expected),
+                "--{flag}: {found:?}"
+            );
         }
     }
 
@@ -665,7 +668,12 @@ mod tests {
 
     #[test]
     fn the_path_flags_parse_on_every_command_that_takes_them() {
-        let words = ["--profile", "/tmp/profile.toml", "--ledger-dir", "/tmp/ledger"];
+        let words = [
+            "--profile",
+            "/tmp/profile.toml",
+            "--ledger-dir",
+            "/tmp/ledger",
+        ];
         let parse = |command: &[&str]| {
             Cli::try_parse_from(["ownserp"].iter().chain(command).chain(&words).copied())
                 .expect("parse")

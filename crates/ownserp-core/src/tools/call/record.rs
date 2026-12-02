@@ -88,7 +88,9 @@ pub(super) fn deliver(
         value = projection::fit_to_budget(value, MAX_RESULT_BYTES);
     }
     let text = match mode {
-        TextMode::Full => serde_json::to_string(&value).map_err(json("writing a result as text"))?,
+        TextMode::Full => {
+            serde_json::to_string(&value).map_err(json("writing a result as text"))?
+        }
         TextMode::Summary => summary(&value),
     };
     Ok(tool_result(value, text))

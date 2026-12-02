@@ -207,7 +207,11 @@ impl HttpMetrics {
 fn route_label(path: &str) -> String {
     let unknown = || format!("{}/unknown", rest::REST_PREFIX);
     match path {
-        "/healthz" | "/startupz" | "/readyz" | "/metrics" | rest::TOOLS_PATH
+        "/healthz"
+        | "/startupz"
+        | "/readyz"
+        | "/metrics"
+        | rest::TOOLS_PATH
         | rest::OPENAPI_PATH => path.to_owned(),
         rest::REST_PREFIX => unknown(),
         _ => match path

@@ -167,8 +167,8 @@ mod tests {
     use std::collections::BTreeMap;
 
     use super::*;
-    use crate::exit;
     use crate::atomic_file::fixtures::leftover_temporaries;
+    use crate::exit;
     use crate::scratch::scratch_folder;
 
     fn usage_code(error: &anyhow::Error) -> Option<u8> {

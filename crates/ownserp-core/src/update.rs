@@ -3,12 +3,14 @@ use std::time::Duration;
 
 use serde_json::Value;
 
+use crate::config::{in_container_from, process_env};
 use crate::error::{Error, Result, code};
 
 const OWNER: &str = "devops-infinity";
 const REPO: &str = "ownserp";
 const LATEST_URL: &str = "https://api.github.com/repos/{owner}/{repo}/releases/latest";
 const TIMEOUT_SECS: u64 = 10;
+const CONNECT_TIMEOUT_SECS: u64 = 5;
 const MAX_BODY_BYTES: usize = 64 * 1024;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -57,16 +59,28 @@ impl UpdateStatus {
 }
 
 pub async fn check_for_update() -> Result<UpdateStatus> {
-    let client = reqwest::Client::builder()
+    let url = LATEST_URL.replace("{owner}", OWNER).replace("{repo}", REPO);
+    let in_container = in_container_from(&process_env) || container_marker_present();
+    check_within(&update_client()?, &url, in_container).await
+}
+
+fn update_client() -> Result<reqwest::Client> {
+    reqwest::Client::builder()
         .timeout(Duration::from_secs(TIMEOUT_SECS))
-        .connect_timeout(Duration::from_secs(5))
+        .connect_timeout(Duration::from_secs(CONNECT_TIMEOUT_SECS))
         .user_agent(format!("ownserp/{}", crate::VERSION))
         .tls_backend_preconfigured(crate::client::tls_client_config()?)
         .build()
-        .map_err(|error| Error::network("building the update client", error))?;
-    let url = LATEST_URL.replace("{owner}", OWNER).replace("{repo}", REPO);
+        .map_err(|error| Error::network("building the update client", error))
+}
+
+async fn check_within(
+    client: &reqwest::Client,
+    url: &str,
+    in_container: bool,
+) -> Result<UpdateStatus> {
     let response = client
-        .get(&url)
+        .get(url)
         .header("accept", "application/vnd.github+json")
         .send()
         .await
@@ -94,7 +108,12 @@ pub async fn check_for_update() -> Result<UpdateStatus> {
         .get("tag_name")
         .and_then(Value::as_str)
         .map(str::to_owned);
-    Ok(describe(tag.as_deref(), crate::VERSION, &current_exe()))
+    Ok(describe(
+        tag.as_deref(),
+        crate::VERSION,
+        &current_exe(),
+        in_container,
+    ))
 }
 
 async fn read_capped(mut response: reqwest::Response, status: u16) -> Result<Vec<u8>> {
@@ -134,7 +153,12 @@ fn release_tag(tag: &str) -> Option<String> {
     (numeric(major) && numeric(minor) && patch_len > 0).then(|| normalize_version(tag))
 }
 
-fn describe(tag: Option<&str>, current: &str, executable: &Path) -> UpdateStatus {
+fn describe(
+    tag: Option<&str>,
+    current: &str,
+    executable: &Path,
+    in_container: bool,
+) -> UpdateStatus {
     let latest = tag.and_then(release_tag).filter(|tag| !tag.is_empty());
     let update_available = latest
         .as_deref()
@@ -143,7 +167,7 @@ fn describe(tag: Option<&str>, current: &str, executable: &Path) -> UpdateStatus
         current: current.to_owned(),
         latest,
         update_available,
-        command: upgrade_command(executable),
+        command: upgrade_command(executable, in_container),
     }
 }
 
@@ -171,11 +195,7 @@ fn parse_version(text: &str) -> Option<(u64, u64, u64)> {
     Some((major, minor, patch))
 }
 
-fn upgrade_command(executable: &Path) -> Option<&'static str> {
-    upgrade_command_for(executable, in_container())
-}
-
-fn upgrade_command_for(executable: &Path, container: bool) -> Option<&'static str> {
+fn upgrade_command(executable: &Path, container: bool) -> Option<&'static str> {
     if container {
         return Some(
             "docker pull ghcr.io/devops-infinity/ownserp:latest, then restart the container",
@@ -194,10 +214,8 @@ fn upgrade_command_for(executable: &Path, container: bool) -> Option<&'static st
     None
 }
 
-fn in_container() -> bool {
-    std::env::var("OWNSERP_IN_CONTAINER").as_deref() == Ok("1")
-        || Path::new("/.dockerenv").exists()
-        || Path::new("/run/.containerenv").exists()
+fn container_marker_present() -> bool {
+    Path::new("/.dockerenv").exists() || Path::new("/run/.containerenv").exists()
 }
 
 fn current_exe() -> std::path::PathBuf {
@@ -206,7 +224,118 @@ fn current_exe() -> std::path::PathBuf {
 
 #[cfg(test)]
 mod tests {
+    use wiremock::matchers::{header, method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
     use super::*;
+
+    fn status_for(tag: &str, current: &str) -> UpdateStatus {
+        describe(
+            Some(tag),
+            current,
+            Path::new("/usr/local/bin/ownserp"),
+            false,
+        )
+    }
+
+    async fn release_answering(template: ResponseTemplate) -> (MockServer, String) {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/releases/latest"))
+            .and(header("accept", "application/vnd.github+json"))
+            .respond_with(template)
+            .mount(&server)
+            .await;
+        let url = format!("{}/releases/latest", server.uri());
+        (server, url)
+    }
+
+    async fn check(template: ResponseTemplate, in_container: bool) -> Result<UpdateStatus> {
+        let (_server, url) = release_answering(template).await;
+        check_within(&update_client()?, &url, in_container).await
+    }
+
+    #[tokio::test]
+    async fn a_refused_or_throttled_lookup_is_a_rate_limit() {
+        for status in [403, 429] {
+            let error = check(ResponseTemplate::new(status), false)
+                .await
+                .expect_err("refused");
+            assert_eq!(error.code(), code::UPDATE_RATE_LIMITED, "{status}");
+        }
+    }
+
+    #[tokio::test]
+    async fn another_failed_status_is_an_upstream_failure() {
+        let error = check(ResponseTemplate::new(500), false)
+            .await
+            .expect_err("failed");
+        assert!(
+            matches!(error, Error::Upstream { status: 500, .. }),
+            "{error:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_answer_past_the_size_cap_is_refused() {
+        let body = format!("{{\"tag_name\":\"{}\"}}", "9".repeat(MAX_BODY_BYTES));
+        let error = check(ResponseTemplate::new(200).set_body_string(body), false)
+            .await
+            .expect_err("too large");
+        assert!(error.to_string().contains("larger than"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn an_answer_that_is_not_json_is_refused() {
+        let error = check(ResponseTemplate::new(200).set_body_string("<html>"), false)
+            .await
+            .expect_err("not json");
+        assert!(error.to_string().contains("not JSON"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn a_release_answer_names_the_latest_version() {
+        let answer = serde_json::json!({ "tag_name": "v999.0.0" });
+        let status = check(ResponseTemplate::new(200).set_body_json(answer), true)
+            .await
+            .expect("status");
+        assert_eq!(status.current, crate::VERSION);
+        assert_eq!(status.latest.as_deref(), Some("999.0.0"));
+        assert!(status.update_available);
+        assert_eq!(
+            status.command,
+            Some("docker pull ghcr.io/devops-infinity/ownserp:latest, then restart the container")
+        );
+        let untagged = check(
+            ResponseTemplate::new(200).set_body_json(serde_json::json!({})),
+            false,
+        )
+        .await
+        .expect("status");
+        assert!(untagged.latest.is_none());
+        assert!(!untagged.update_available);
+    }
+
+    #[test]
+    fn the_json_status_carries_every_field() {
+        let json = status_for("v2.0.1", "2.0.0").to_json();
+        assert_eq!(
+            json,
+            serde_json::json!({
+                "current": "2.0.0",
+                "latest": "2.0.1",
+                "updateAvailable": true,
+                "command": null,
+            })
+        );
+        let unread = describe(None, "2.0.0", Path::new("/usr/local/bin/ownserp"), true).to_json();
+        assert_eq!(unread["latest"], Value::Null);
+        assert_eq!(unread["updateAvailable"], false);
+        assert_eq!(
+            unread["command"],
+            "docker pull ghcr.io/devops-infinity/ownserp:latest, then restart the container"
+        );
+    }
 
     #[test]
     fn a_tag_is_read_without_its_prefix_or_suffix() {
@@ -242,11 +371,7 @@ mod tests {
         ] {
             assert_eq!(release_tag(bad), None, "{bad:?}");
         }
-        let status = describe(
-            Some("nightly"),
-            "2.0.0",
-            Path::new("/usr/local/bin/ownserp"),
-        );
+        let status = status_for("nightly", "2.0.0");
         assert!(status.latest.is_none());
         assert!(!status.update_available);
         assert!(status.summary().contains("could not be read"));
@@ -255,7 +380,7 @@ mod tests {
 
     #[test]
     fn a_build_ahead_of_the_release_says_so() {
-        let status = describe(Some("v2.0.0"), "2.1.0", Path::new("/usr/local/bin/ownserp"));
+        let status = status_for("v2.0.0", "2.1.0");
         assert!(!status.update_available);
         assert_eq!(
             status.summary(),
@@ -266,40 +391,40 @@ mod tests {
     #[test]
     fn the_channel_decides_the_upgrade_command() {
         assert_eq!(
-            upgrade_command_for(
+            upgrade_command(
                 Path::new("/opt/homebrew/Cellar/ownserp/2.0.0/bin/ownserp"),
                 false
             ),
             Some("brew upgrade ownserp")
         );
         assert_eq!(
-            upgrade_command_for(Path::new("/home/someone/.cargo/bin/ownserp"), false),
+            upgrade_command(Path::new("/home/someone/.cargo/bin/ownserp"), false),
             Some("cargo install --locked ownserp")
         );
         assert_eq!(
-            upgrade_command_for(Path::new("/usr/lib/node_modules/.bin/ownserp"), false),
+            upgrade_command(Path::new("/usr/lib/node_modules/.bin/ownserp"), false),
             Some("npm install -g @devops-infinity/ownserp")
         );
         assert_eq!(
-            upgrade_command_for(Path::new("/usr/local/bin/ownserp"), false),
+            upgrade_command(Path::new("/usr/local/bin/ownserp"), false),
             None
         );
         assert_eq!(
-            upgrade_command_for(Path::new("/usr/local/bin/ownserp"), true),
+            upgrade_command(Path::new("/usr/local/bin/ownserp"), true),
             Some("docker pull ghcr.io/devops-infinity/ownserp:latest, then restart the container")
         );
     }
 
     #[test]
     fn an_up_to_date_status_says_so() {
-        let status = describe(Some("v2.0.0"), "2.0.0", Path::new("/usr/local/bin/ownserp"));
+        let status = status_for("v2.0.0", "2.0.0");
         assert!(!status.update_available);
         assert!(status.summary().contains("is the latest release"));
     }
 
     #[test]
     fn a_newer_release_names_the_command() {
-        let status = describe(Some("v2.0.1"), "2.0.0", Path::new("/usr/local/bin/ownserp"));
+        let status = status_for("v2.0.1", "2.0.0");
         assert!(status.update_available);
         assert!(status.summary().contains("releases"));
     }

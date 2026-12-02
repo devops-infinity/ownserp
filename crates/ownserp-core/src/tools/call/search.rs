@@ -1,5 +1,5 @@
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use rmcp::model::CallToolResult;
 use serde::Serialize;
@@ -8,8 +8,8 @@ use tokio_util::sync::CancellationToken;
 
 use super::ToolContext;
 use super::record::{
-    Attempt, Payload, append_call_or_log, args_hash, cost_info, deliver, measure,
-    placeholder_cost, recorded, reserve_budget,
+    Attempt, Payload, append_call_or_log, args_hash, cost_info, deliver, measure, placeholder_cost,
+    recorded, reserve_budget,
 };
 use crate::cache::{CachedBody, Joined};
 use crate::cost::Endpoint;
@@ -113,7 +113,12 @@ pub(super) async fn lens(
     args: LensArgs,
     cancellation: &CancellationToken,
 ) -> Result<CallToolResult> {
-    let plan = bypass_plan(Endpoint::Lens, args.body()?, args.preset(), args.text_mode());
+    let plan = bypass_plan(
+        Endpoint::Lens,
+        args.body()?,
+        args.preset(),
+        args.text_mode(),
+    );
     search_and_record(ctx, plan, cancellation).await
 }
 
@@ -258,7 +263,10 @@ async fn fetch_or_join(
         return Ok(Fetched::shared(answer, age));
     }
     let reservation = reserve_budget(ctx, plan.credits).await?;
-    let outcome = ctx.client.post(plan.endpoint, &plan.body, cancellation).await;
+    let outcome = ctx
+        .client
+        .post(plan.endpoint, &plan.body, cancellation)
+        .await;
     let mut raw = recorded(ctx, attempt, outcome).await?;
     let storable = plan.links == LinkPolicy::Keep
         || resolve_in_place(ctx, &mut raw, plan.deadline, cancellation).await;
@@ -335,20 +343,31 @@ async fn resolve_in_place(
     if !projection::holds_goto_link(raw) {
         return true;
     }
-    let remaining = deadline.map_or(ctx.client.default_timeout(), |deadline| {
-        deadline.saturating_duration_since(Instant::now())
-    });
-    let timeout = ctx.client.default_timeout().min(remaining);
-    if timeout.is_zero() {
+    let Some(timeout) = resolve_timeout(ctx, deadline) else {
         tracing::warn!("no time was left in the call deadline to resolve the redirect links");
         return false;
-    }
+    };
     let outcome = tokio::time::timeout(
         timeout,
         ctx.client
             .post_within(Endpoint::Resolve, &*raw, timeout, cancellation),
     )
     .await;
+    adopt_resolution(raw, outcome)
+}
+
+fn resolve_timeout(ctx: &ToolContext, deadline: Option<Instant>) -> Option<Duration> {
+    let remaining = deadline.map_or(ctx.client.default_timeout(), |deadline| {
+        deadline.saturating_duration_since(Instant::now())
+    });
+    let timeout = ctx.client.default_timeout().min(remaining);
+    (!timeout.is_zero()).then_some(timeout)
+}
+
+fn adopt_resolution(
+    raw: &mut Value,
+    outcome: std::result::Result<Result<Value>, tokio::time::error::Elapsed>,
+) -> bool {
     match outcome {
         Ok(Ok(resolved)) => {
             let adopted = projection::adopt_resolved_links(raw, &resolved);

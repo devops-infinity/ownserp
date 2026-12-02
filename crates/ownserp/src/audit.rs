@@ -421,7 +421,10 @@ mod tests {
             ledger_dir: None,
         };
         let outcome = verification(None, paths.into_overrides());
-        assert!(matches!(outcome, Verification::Unresolved(_)), "{outcome:?}");
+        assert!(
+            matches!(outcome, Verification::Unresolved(_)),
+            "{outcome:?}"
+        );
         let text = outcome.text_lines().join("\n");
         assert!(text.contains("could not be resolved"), "{text}");
         assert!(text.contains("next step: "), "{text}");

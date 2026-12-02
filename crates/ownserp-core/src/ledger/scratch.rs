@@ -8,10 +8,8 @@ pub(crate) struct ScratchDir {
 
 impl ScratchDir {
     pub(crate) fn new(label: &str) -> Self {
-        let path = std::env::temp_dir().join(format!(
-            "ownserp-scratch-{}-{label}",
-            std::process::id()
-        ));
+        let path =
+            std::env::temp_dir().join(format!("ownserp-scratch-{}-{label}", std::process::id()));
         let _ = std::fs::remove_dir_all(&path);
         std::fs::create_dir_all(&path).expect("create the scratch directory");
         Self { path }

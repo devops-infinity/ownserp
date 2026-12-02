@@ -824,7 +824,9 @@ mod tests {
         let error = default_command(Client::ClaudeDesktop, || Err(io::Error::other("gone")))
             .expect_err("no binary");
         assert!(
-            error.to_string().contains("finding the path of this binary"),
+            error
+                .to_string()
+                .contains("finding the path of this binary"),
             "{error}"
         );
         let error = validate_command(Client::Zed, "own\nserp").expect_err("control");
@@ -839,7 +841,10 @@ mod tests {
     #[test]
     fn each_note_names_the_destination_and_the_secret_step() {
         let codex = note(Client::Codex, &stdio("ownserp"));
-        assert!(codex.starts_with("add it to ~/.codex/config.toml"), "{codex}");
+        assert!(
+            codex.starts_with("add it to ~/.codex/config.toml"),
+            "{codex}"
+        );
         assert!(
             codex.contains("env_vars passes SERPER_API_KEY from the environment Codex starts with"),
             "{codex}"

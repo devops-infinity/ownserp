@@ -45,9 +45,13 @@ const fn deletion_message(deletion: KeychainDeletion) -> &'static str {
 
 fn set_key() -> anyhow::Result<()> {
     let stdin = std::io::stdin();
-    let environment_key =
-        std::env::var_os("SERPER_API_KEY").is_some_and(|value| !value.is_empty());
-    let lines = store_key(stdin.is_terminal(), stdin.lock(), keychain_set, environment_key)?;
+    let environment_key = std::env::var_os("SERPER_API_KEY").is_some_and(|value| !value.is_empty());
+    let lines = store_key(
+        stdin.is_terminal(),
+        stdin.lock(),
+        keychain_set,
+        environment_key,
+    )?;
     emit_lines(&lines)?;
     Ok(())
 }
@@ -111,10 +115,7 @@ fn show(args: ConfigShowArgs) -> anyhow::Result<()> {
     Ok(())
 }
 
-fn show_with(
-    settings: &Settings,
-    lookup: impl FnOnce() -> KeychainLookup,
-) -> (Value, Vec<String>) {
+fn show_with(settings: &Settings, lookup: impl FnOnce() -> KeychainLookup) -> (Value, Vec<String>) {
     let shadow = (settings.api_key_source() == ApiKeySource::Environment).then(lookup);
     let notes = notes(settings, shadow.as_ref());
     (summary_json(settings, &notes), summary(settings, &notes))
@@ -316,15 +317,20 @@ mod tests {
             stored.set(stored.get() + 1);
             Ok(())
         };
-        let lines = store_key(false, std::io::Cursor::new(b"  abc123\n"), store, false)
-            .expect("stored");
+        let lines =
+            store_key(false, std::io::Cursor::new(b"  abc123\n"), store, false).expect("stored");
         assert_eq!(lines, vec![STORED.to_owned()]);
-        let lines = store_key(false, std::io::Cursor::new(b"abc123\n"), store, true)
-            .expect("stored");
+        let lines =
+            store_key(false, std::io::Cursor::new(b"abc123\n"), store, true).expect("stored");
         assert_eq!(lines, vec![STORED.to_owned(), ENVIRONMENT_WINS.to_owned()]);
         assert_eq!(stored.get(), 2);
         assert_eq!(
-            usage_code(store_key(false, std::io::Cursor::new(b"abc def\n"), store, false)),
+            usage_code(store_key(
+                false,
+                std::io::Cursor::new(b"abc def\n"),
+                store,
+                false
+            )),
             Some(exit::USAGE)
         );
         assert_eq!(stored.get(), 2, "a malformed key reached the keychain");
@@ -335,7 +341,11 @@ mod tests {
         let error = store_key(
             false,
             std::io::Cursor::new(b"abc123\n"),
-            |_| Err(ownserp_core::Error::Config("the keychain is locked".to_owned())),
+            |_| {
+                Err(ownserp_core::Error::Config(
+                    "the keychain is locked".to_owned(),
+                ))
+            },
             false,
         )
         .expect_err("locked");
@@ -357,14 +367,18 @@ mod tests {
             deletion_message(KeychainDeletion::NoStoredKey)
         );
         let error = delete_with(|| {
-            Err(ownserp_core::Error::Config("the keychain is locked".to_owned()))
+            Err(ownserp_core::Error::Config(
+                "the keychain is locked".to_owned(),
+            ))
         })
         .expect_err("locked");
         assert!(
             format!("{error:#}").contains("removing the key"),
             "{error:#}"
         );
-        let core = error.downcast_ref::<ownserp_core::Error>().expect("core error");
+        let core = error
+            .downcast_ref::<ownserp_core::Error>()
+            .expect("core error");
         assert_eq!(exit::code_for_error(core), exit::FAILURE);
     }
 
@@ -373,7 +387,10 @@ mod tests {
         let (_dir, settings) = settings_with_key();
         let (value, lines) = show_with(&settings, || KeychainLookup::Stored);
         let text = lines.join("\n");
-        assert!(text.contains("note: the OS keychain also holds a key"), "{text}");
+        assert!(
+            text.contains("note: the OS keychain also holds a key"),
+            "{text}"
+        );
         assert!(!text.contains("abcdefgh-test-key"), "{text}");
         assert_eq!(value["notes"].as_array().map(Vec::len), Some(1));
         let (value, lines) = show_with(&settings, || KeychainLookup::Empty);

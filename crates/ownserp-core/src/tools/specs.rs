@@ -52,8 +52,9 @@ impl ToolSpec {
     }
 
     pub(crate) fn request_timeout_secs(&self, profile_secs: u64) -> u64 {
-        self.endpoint
-            .map_or(profile_secs, |endpoint| endpoint.request_timeout_secs(profile_secs))
+        self.endpoint.map_or(profile_secs, |endpoint| {
+            endpoint.request_timeout_secs(profile_secs)
+        })
     }
 }
 

@@ -590,8 +590,8 @@ fn longest_call_deadline(settings: &Settings) -> Duration {
 #[cfg(test)]
 mod tests {
     use super::test_support::{
-        ALPHA, KEY_ENV, answer_to, delayed_upstream, full_app, get_with, handler_against,
-        json_of, ledger_rows, upstream_count, wait_until,
+        ALPHA, KEY_ENV, answer_to, delayed_upstream, full_app, get_with, handler_against, json_of,
+        ledger_rows, upstream_count, wait_until,
     };
     use super::*;
     use crate::server::test_support::{ScratchDir, test_settings};
@@ -933,11 +933,7 @@ mod tests {
         let scratch = ScratchDir::new("uncapped");
         assert!(!test_settings(&scratch, &[], false).spending_is_capped());
         let scratch = ScratchDir::new("budget");
-        let budget = test_settings(
-            &scratch,
-            &[("OWNSERP_SESSION_BUDGET_CREDITS", "40")],
-            false,
-        );
+        let budget = test_settings(&scratch, &[("OWNSERP_SESSION_BUDGET_CREDITS", "40")], false);
         assert!(budget.spending_is_capped());
     }
 

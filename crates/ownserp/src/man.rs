@@ -58,8 +58,7 @@ mod tests {
 
     #[test]
     fn a_closed_pipe_from_completions_reads_as_success() {
-        let error =
-            completions(ClosedPipe, clap_complete::Shell::Bash).expect_err("closed pipe");
+        let error = completions(ClosedPipe, clap_complete::Shell::Bash).expect_err("closed pipe");
         assert!(is_broken_pipe(&error), "{error:#}");
     }
 
@@ -90,8 +89,8 @@ mod tests {
 
     #[test]
     fn an_unknown_nested_manual_page_names_the_whole_path() {
-        let error = render_man(Vec::new(), &["audit".to_owned(), "nope".to_owned()])
-            .expect_err("unknown");
+        let error =
+            render_man(Vec::new(), &["audit".to_owned(), "nope".to_owned()]).expect_err("unknown");
         let exit = error.downcast_ref::<CommandExit>().expect("command exit");
         assert_eq!(exit.code, exit::USAGE);
         assert!(

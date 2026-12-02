@@ -52,9 +52,9 @@ pub use response::{
 };
 pub use secrecy::SecretString;
 pub use serde_json;
+pub use server::{Metrics, OwnserpHandler, serve_http, serve_stdio};
 #[doc(hidden)]
 pub use server::{serve_http_on, serve_io};
-pub use server::{Metrics, OwnserpHandler, serve_http, serve_stdio};
 pub use skill::{SKILL_NAME, SKILL_URI, read_skill_resource, skill_markdown, skill_resources};
 pub use text::sanitize;
 pub use tokio_util::sync::CancellationToken;

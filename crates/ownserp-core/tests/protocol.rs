@@ -161,7 +161,10 @@ async fn a_2026_07_28_session_discovers_and_lists_with_a_private_cache() {
     for (id, method) in [(2, "tools/list"), (3, "resources/list")] {
         let listed = session.request(id, method, stateless_params()).await;
         assert!(listed.get("error").is_none(), "{method}: {listed}");
-        assert_eq!(listed["result"]["ttlMs"], CACHE_TTL_MS, "{method}: {listed}");
+        assert_eq!(
+            listed["result"]["ttlMs"], CACHE_TTL_MS,
+            "{method}: {listed}"
+        );
         assert_eq!(
             listed["result"]["cacheScope"], "private",
             "{method}: {listed}"

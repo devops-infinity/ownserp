@@ -6,8 +6,8 @@ mod sections;
 pub use budget::fit_to_budget;
 pub(crate) use fields::sanitize_value;
 pub(crate) use items::{
-    adopt_resolved_links, holds_goto_link, images, lens, locations, news, organic, patents,
-    places, resolved_links, reviews, scholar, shopping, suggestions, videos,
+    adopt_resolved_links, holds_goto_link, images, lens, locations, news, organic, patents, places,
+    resolved_links, reviews, scholar, shopping, suggestions, videos,
 };
 pub(crate) use sections::scrape_content;
 pub use sections::{SearchSections, search_sections};

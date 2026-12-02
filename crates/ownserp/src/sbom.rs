@@ -434,11 +434,7 @@ fn collect_components(
             .filter(|member| member.version == version && package.get("source").is_none());
         graph.insert(
             reference.clone(),
-            dependency_references(
-                package,
-                versions,
-                member.map(|member| &member.dependencies),
-            ),
+            dependency_references(package, versions, member.map(|member| &member.dependencies)),
         );
         if reference == root_reference {
             continue;
@@ -832,7 +828,11 @@ source = "git+https://github.com/acme/lib-git?branch=main#abc123"
     fn a_workspace_without_this_crate_or_at_another_version_is_a_usage_error() {
         let lockfile = Path::new("/src/Cargo.lock");
         for (members, version, expected) in [
-            (vec![member("elsewhere", "1.0.0")], "2.0.0", "no ownserp package"),
+            (
+                vec![member("elsewhere", "1.0.0")],
+                "2.0.0",
+                "no ownserp package",
+            ),
             (members(), "9.9.9", "this binary is ownserp 9.9.9"),
         ] {
             let error = check_root(&members, version, lockfile).expect_err("refused");

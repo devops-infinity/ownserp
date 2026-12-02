@@ -488,7 +488,12 @@ fn check_version(row: &LedgerRow, path: &Path) -> Result<()> {
     Ok(())
 }
 
-pub(super) fn settle_tail(file: &File, path: &Path, cursor: &mut Cursor, repair: bool) -> Result<()> {
+pub(super) fn settle_tail(
+    file: &File,
+    path: &Path,
+    cursor: &mut Cursor,
+    repair: bool,
+) -> Result<()> {
     let file_len = file_len(file)?;
     if file_len <= cursor.offset {
         return Ok(());

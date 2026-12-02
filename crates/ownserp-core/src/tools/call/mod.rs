@@ -152,8 +152,7 @@ async fn dispatch(
             let endpoint = spec.endpoint.ok_or_else(|| {
                 Error::Config(format!("tool {} has no upstream endpoint", spec.name))
             })?;
-            search::search_from_args(ctx, endpoint, parse(arguments)?, deadline, cancellation)
-                .await
+            search::search_from_args(ctx, endpoint, parse(arguments)?, deadline, cancellation).await
         }
         ToolKind::Reviews => search::reviews(ctx, parse(arguments)?, cancellation).await,
         ToolKind::Lens => search::lens(ctx, parse(arguments)?, cancellation).await,

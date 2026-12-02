@@ -153,7 +153,7 @@ mod tests {
 
     #[test]
     fn a_key_collision_keeps_the_first_value() {
-        let value: Value = serde_json::from_str(r#"{"a":1,"a​":2}"#).expect("json");
+        let value: Value = serde_json::from_str("{\"a\":1,\"a\u{200B}\":2}").expect("json");
         let cleaned = sanitize_value(&value);
         assert_eq!(cleaned.get("a").and_then(Value::as_u64), Some(1));
     }

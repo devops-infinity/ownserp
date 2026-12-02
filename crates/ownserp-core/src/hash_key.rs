@@ -232,12 +232,10 @@ fn sync_directory(dir: &Path) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::test_support::ScratchDir;
 
-    fn fresh_dir(label: &str) -> PathBuf {
-        let dir =
-            std::env::temp_dir().join(format!("ownserp-hash-key-{label}-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).expect("ledger dir");
+    fn fresh_dir(label: &str) -> ScratchDir {
+        let dir = ScratchDir::new(&format!("hash-key-{label}"));
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
@@ -252,7 +250,7 @@ mod tests {
         let ledger_dir = fresh_dir("concurrent");
         let workers: Vec<_> = (0..8)
             .map(|_| {
-                let ledger_dir = ledger_dir.clone();
+                let ledger_dir = ledger_dir.to_path_buf();
                 std::thread::spawn(move || load_key_bytes(&ledger_dir))
             })
             .collect();
@@ -281,7 +279,6 @@ mod tests {
             })
             .count();
         assert_eq!(leftovers, 0, "no temporary key file may stay behind");
-        let _ = std::fs::remove_dir_all(&ledger_dir);
     }
 
     #[test]
@@ -307,7 +304,6 @@ mod tests {
             fresh.exists(),
             "a temporary another starter may still use is kept"
         );
-        let _ = std::fs::remove_dir_all(&ledger_dir);
     }
 
     #[cfg(unix)]
@@ -323,7 +319,6 @@ mod tests {
             };
             assert!(error.to_string().contains("chmod go-w"), "{error}");
             assert!(!args_key_path(&ledger_dir).exists(), "no key is written");
-            let _ = std::fs::remove_dir_all(&ledger_dir);
         }
     }
 
@@ -344,7 +339,6 @@ mod tests {
             };
             assert!(error.to_string().contains("who runs ownserp"), "{error}");
         }
-        let _ = std::fs::remove_dir_all(&ledger_dir);
     }
 
     #[cfg(unix)]
@@ -360,6 +354,5 @@ mod tests {
         assert!(load_hash_key(&ledger_dir).is_ok());
         std::fs::write(&path, [0u8; 5]).expect("short key");
         assert!(load_hash_key(&ledger_dir).is_err());
-        let _ = std::fs::remove_dir_all(&ledger_dir);
     }
 }

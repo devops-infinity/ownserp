@@ -88,6 +88,7 @@ dbg_macro = "deny"
 print_stdout = "deny"
 print_stderr = "deny"
 self_named_module_files = "deny"
+cognitive_complexity = "deny"
 
 [workspace.lints.cargo]
 unused_dependencies = "deny"

@@ -151,10 +151,7 @@ pub(super) fn inspect_within(path: &Path, wait: Duration) -> LedgerInspection {
     }
 }
 
-fn open_for_inspection(
-    path: &Path,
-    wait: Duration,
-) -> std::result::Result<File, LedgerInspection> {
+fn open_for_inspection(path: &Path, wait: Duration) -> std::result::Result<File, LedgerInspection> {
     let found = match std::fs::symlink_metadata(path) {
         Ok(found) => found,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {

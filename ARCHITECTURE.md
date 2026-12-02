@@ -27,9 +27,9 @@ The boundary is the central rule. Behavior lives in `ownserp-core`. The binary p
 - `tools/specs.rs` holds `SPECS`, the one list of the 18 tools: name, title, description, kind, Serper endpoint, and an optional longer timeout. `enabled_specs` drops `batch` unless `enable_batch` is on, and `free` marks the tools that cost nothing.
 - `tools/args.rs` holds one argument struct per tool kind. Each uses camelCase names and refuses unknown fields. Each builds the body Serper receives and checks every bound.
 - `tools/mod.rs` builds the MCP `Tool` list from `SPECS`: input schema, output schema, title, and annotations.
-- `tools/call.rs` runs one call: it checks the arguments, reserves the budget, reads the cache, calls Serper, resolves redirect links, shapes the result, and records the ledger row. Each ledger read and write runs on a blocking thread, off the async runtime.
+- `tools/call/` runs one call: it checks the arguments, reserves the budget, reads the cache, calls Serper, resolves redirect links, shapes the result, and records the ledger row. Each ledger read and write runs on a blocking thread, off the async runtime.
 - `tools/recovery.rs` builds the typed `nextCalls` that a failed call carries.
-- `projection.rs` shapes each Serper answer into the `minimal`, `standard`, or `full` result, caps text, and sanitizes every string.
+- `projection/` shapes each Serper answer into the `minimal`, `standard`, or `full` result, caps text, and sanitizes every string.
 - `response.rs` holds the result types, including the `cost` object.
 - `types.rs` holds the shared value types: `PackTier`, `TimeFilter`, `Preset`, `TextMode`, `MapViewport`, and `LocationQuery`.
 
@@ -41,7 +41,7 @@ The boundary is the central rule. Behavior lives in `ownserp-core`. The binary p
 
 ### Ledger, audit, and the arguments key
 
-- `ledger.rs` writes `calls.jsonl`: one JSON row per call, chained by SHA-256, under a file lock. It reserves credits against the session budget, queues a row when a write fails, heals itself once a write works again, and rotates, verifies, inspects, and removes ledger files.
+- `ledger/` writes `calls.jsonl`: one JSON row per call, chained by SHA-256, under a file lock. It reserves credits against the session budget, queues a row when a write fails, heals itself once a write works again, and rotates, verifies, inspects, and removes ledger files.
 - `hash_key.rs` creates and checks `args.key` inside the ledger directory. On Unix it refuses a key that the user running ownserp does not own, read through `rustix`. The ledger stores an HMAC of the arguments under that key, never the arguments.
 - `audit.rs` writes the `ownserp::audit` log line for every tool call: surface, caller, tool, outcome, duration, and argument names.
 - `trace.rs` reads a W3C `traceparent` header and carries its trace id into the audit line.
@@ -50,7 +50,7 @@ The boundary is the central rule. Behavior lives in `ownserp-core`. The binary p
 
 - `server/mod.rs` holds `OwnserpHandler`, the MCP handler shared by every transport. At startup it builds the handler on a blocking thread, which opens the ledger, loads the arguments key, and loads the TLS roots, and at shutdown it writes the ledger rows still queued. It lists tools, prompts, and the skill resource, gives each call its deadline, and runs each call in its own task, so a client that drops the connection cancels the call and its ledger row is still written. An unknown or disabled tool is refused before the call starts.
 - `server/stdio.rs` serves MCP over standard input and output.
-- `server/http.rs` serves Streamable HTTP: connection limits, the header timer, Host and Origin checks, bearer tokens and lockout, the in-flight gate, the health routes, `/metrics`, security headers, and graceful shutdown.
+- `server/http/` serves Streamable HTTP: connection limits, the header timer, Host and Origin checks, bearer tokens and lockout, the in-flight gate, the health routes, `/metrics`, security headers, and graceful shutdown.
 - `server/rest.rs` serves `/v1/<tool>`, `/v1/tools`, and `/v1/openapi.json`, and turns an error into an RFC 9457 problem body through `STATUS_TABLE`.
 - `server/openapi.rs` builds the OpenAPI 3.1.1 document from the enabled tools.
 - `prompts.rs` holds the three MCP prompts: `find_sources`, `local_business_lookup`, and `check_budget`.
@@ -58,7 +58,7 @@ The boundary is the central rule. Behavior lives in `ownserp-core`. The binary p
 
 ### Configuration and errors
 
-- `config.rs` resolves every setting from flags, environment variables, the profile file, the OS keychain, and defaults. `KNOBS` is the list of settings, and `Settings::describe()` reports each value and its source with secrets masked. `REMOVED_VARIABLES` maps each old variable name to its new one for the startup warning. A keychain read runs on its own thread with a 5 second deadline, and a read that misses it is abandoned so later reads fail at once.
+- `config/` resolves every setting from flags, environment variables, the profile file, the OS keychain, and defaults. `KNOBS` is the list of settings, and `Settings::describe()` reports each value and its source with secrets masked. `REMOVED_VARIABLES` maps each old variable name to its new one for the startup warning. A keychain read runs on its own thread with a 5 second deadline, and a read that misses it is abandoned so later reads fail at once.
 - `error.rs` holds the one `Error` type: its `ownserp.*` code, its remedy, whether it is retryable, and its JSON body.
 - `update.rs` asks GitHub for the latest release and names the upgrade command for this install.
 
@@ -80,7 +80,7 @@ The boundary is the central rule. Behavior lives in `ownserp-core`. The binary p
 
 - A tool is defined once, in `SPECS`. The MCP list, the REST route, the OpenAPI document, and the command are all derived from it. A surface added by hand in a second place is a defect.
 - Every failure is the one `Error` type with a stable `ownserp.*` code and a remedy. A client depends on those strings, so a change to one is breaking.
-- Result text is untrusted data. It passes the sanitizers in `projection.rs` before it reaches a client, and no code path treats it as an instruction.
+- Result text is untrusted data. It passes the sanitizers in `text.rs` before it reaches a client, and no code path treats it as an instruction.
 - The API key comes from `SERPER_API_KEY` or the OS keychain, never from a flag. The client sends it only to `google.serper.dev`, `scrape.serper.dev`, `api.serper.dev`, or loopback.
 - A paid call reserves its credits before it is sent and writes its ledger row after. The ledger keeps the HMAC of the arguments, never the arguments.
 - A setting has one source of truth in `KNOBS`. A value read anywhere else is a defect.
@@ -95,7 +95,7 @@ The boundary is the central rule. Behavior lives in `ownserp-core`. The binary p
 
 ### Configuration
 
-`config.rs` resolves one value per setting. A flag wins over an environment variable, which wins over the profile, which wins over the default. `serve`, `config show`, and the tool commands refuse a bad value with `ownserp.config_error`. `doctor` loads the settings in tolerant mode: it lists each problem and shows the default with the source `default, after a problem`.
+`config/` resolves one value per setting. A flag wins over an environment variable, which wins over the profile, which wins over the default. `serve`, `config show`, and the tool commands refuse a bad value with `ownserp.config_error`. `doctor` loads the settings in tolerant mode: it lists each problem and shows the default with the source `default, after a problem`.
 
 ### Testing
 
