@@ -22,16 +22,7 @@ your user npmrc, with owner-only permissions, and never printed.
 USAGE
 }
 
-case "${1:-}" in
--h | --help)
-	usage
-	exit 0
-	;;
-"") ;;
-*)
-	usage_error "unknown option: $1"
-	;;
-esac
+no_arguments "$@"
 
 require_tool npm "install Node.js 22 or newer"
 

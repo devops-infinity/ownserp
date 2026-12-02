@@ -15,6 +15,41 @@ usage_error() {
 	exit 2
 }
 
+no_arguments() {
+	case "${1:-}" in
+	-h | --help)
+		usage
+		exit 0
+		;;
+	"") ;;
+	*)
+		usage_error "unknown option: $1"
+		;;
+	esac
+}
+
+TEMP_FILES=()
+remove_temp_files() {
+	if ((${#TEMP_FILES[@]})); then
+		rm -f -- "${TEMP_FILES[@]}"
+	fi
+}
+
+replace_file() {
+	chmod 644 "$1"
+	mv "$1" "$2"
+}
+
+trim() {
+	local text="$1"
+	text="${text#"${text%%[![:space:]]*}"}"
+	printf '%s' "${text%"${text##*[![:space:]]}"}"
+}
+
+require_clean_tree() {
+	[[ -z "$(git status --porcelain)" ]] || die "${1:-the working tree is not clean; commit or stash first}"
+}
+
 version_at_least() {
 	local have="$1" want="$2" index left right
 	local -a have_parts=() want_parts=()
@@ -91,8 +126,7 @@ set_manifest_version() {
 		rm -f "$tmp"
 		die "could not rewrite $file"
 	}
-	chmod 644 "$tmp"
-	mv "$tmp" "$file"
+	replace_file "$tmp" "$file"
 }
 
 stamp_version() {
@@ -183,8 +217,7 @@ insert_changelog_heading() {
 		rm -f "$tmp"
 		die "could not rewrite CHANGELOG.md"
 	}
-	chmod 644 "$tmp"
-	mv "$tmp" "$changelog"
+	replace_file "$tmp" "$changelog"
 }
 
 add_changelog_link() {
@@ -211,8 +244,7 @@ add_changelog_link() {
 		rm -f "$tmp"
 		die "could not rewrite the CHANGELOG.md links"
 	}
-	chmod 644 "$tmp"
-	mv "$tmp" "$changelog"
+	replace_file "$tmp" "$changelog"
 }
 
 keep_log() {

@@ -15,7 +15,6 @@ DIST_DIR="$REPO/dist"
 STAGE=""
 OUT_DIR=""
 OLD_DIR=""
-TEMP_FILES=()
 TARGETS=()
 BUILT=()
 SKIPPED=()
@@ -33,9 +32,7 @@ cleanup() {
 			mv -- "$OLD_DIR" "$DIST_DIR"
 		fi
 	fi
-	if ((${#TEMP_FILES[@]})); then
-		rm -f -- "${TEMP_FILES[@]}"
-	fi
+	remove_temp_files
 }
 trap cleanup EXIT
 
@@ -156,10 +153,6 @@ bump_version() {
 version_gt() {
 	local left="$1" right="$2"
 	[[ "$(printf '%s\n%s\n' "$left" "$right" | sort -V | tail -n 1)" == "$left" && "$left" != "$right" ]]
-}
-
-require_clean_tree() {
-	[[ -z "$(git status --porcelain)" ]] || die "the working tree is not clean; commit or stash first"
 }
 
 changelog_has_entries() {

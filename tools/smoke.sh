@@ -78,8 +78,7 @@ if [[ -n "${OWNSERP_BEARER_TOKEN_FILE:-}" ]]; then
 	TOKEN_SOURCE="OWNSERP_BEARER_TOKEN_FILE"
 	[[ -f "$OWNSERP_BEARER_TOKEN_FILE" && -r "$OWNSERP_BEARER_TOKEN_FILE" ]] || die "$TOKEN_SOURCE is not a readable file: $OWNSERP_BEARER_TOKEN_FILE"
 	while IFS= read -r line || [[ -n "$line" ]]; do
-		line="${line#"${line%%[![:space:]]*}"}"
-		line="${line%"${line##*[![:space:]]}"}"
+		line="$(trim "$line")"
 		if [[ -n "$line" && "$line" != \#* ]]; then
 			TOKEN_ENTRY="$line"
 			break
@@ -91,9 +90,7 @@ elif [[ -n "${OWNSERP_BEARER_TOKENS:-}" ]]; then
 	TOKEN_ENTRY="$OWNSERP_BEARER_TOKENS"
 fi
 if [[ -n "$TOKEN_ENTRY" ]]; then
-	BEARER="${TOKEN_ENTRY%%,*}"
-	BEARER="${BEARER#"${BEARER%%[![:space:]]*}"}"
-	BEARER="${BEARER%"${BEARER##*[![:space:]]}"}"
+	BEARER="$(trim "${TOKEN_ENTRY%%,*}")"
 	[[ "$BEARER" == *:* ]] || die "$TOKEN_SOURCE must hold name:token entries"
 	BEARER="${BEARER#*:}"
 	[[ "$BEARER" != *[[:cntrl:]]* ]] || die "$TOKEN_SOURCE holds a control character"

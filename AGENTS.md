@@ -16,11 +16,11 @@ tools/verify.sh
 
 That script is the gate. A change is ready only when it passes. The cheap checks run first, so a mistake fails in seconds:
 
-- a bash syntax check of `tools/*.sh` and the two git hooks
+- a bash syntax check of `tools/*.sh`, `tools/tests/helpers.bash`, and the two git hooks
 - `shellcheck -x` over the same files
 - the Bats tests in `tools/tests/*.bats` (skipped when `bats` is missing)
 - `shfmt -d` over the shell files
-- `ruff check tools` (skipped when `ruff` is missing)
+- `ruff check tools` and `ruff format --check tools` (both skipped when `ruff` is missing)
 - `cargo fmt --all -- --check`
 - the version stamps in the manifests
 - `python3 tools/check-suppressions.py`, which checks the recheck dates in `deny.toml` against `.cargo/audit.toml`
@@ -89,7 +89,7 @@ Each fact lives in one place. Change it there, and the other surfaces follow.
 - Keep every error code in the `ownserp.` namespace, and keep a published code stable. Changing one breaks clients.
 - Name every tool argument in camelCase, such as `placeId` and `nextPageToken`. The argument structs use `deny_unknown_fields`, so a snake_case name is refused.
 - Name every environment variable `OWNSERP_*`. `SERPER_API_KEY` is the only name that carries the vendor name. A tool name carries no vendor prefix either.
-- Move to the new form and delete the old one. The old `OWN_SERPER_*` variables and `SERPER_USD_PER_1K` are only named in a warning, from `REMOVED_VARIABLES` in `config.rs`; nothing maps them.
+- Move to the new form and delete the old one. The old `OWN_SERPER_*` variables and `SERPER_USD_PER_1K` are only named in a warning, from `REMOVED_VARIABLES` in `crates/ownserp-core/src/config/resolve.rs`; nothing maps them.
 - Mark a new public enum in `ownserp-core` `#[non_exhaustive]`, and give every public type a `Debug` impl. The workspace warns on `missing_debug_implementations`.
 - When a command refuses its input, return `CommandExit::error(exit::USAGE, ...)` so it exits 2, not 1.
 - Keep comments rare. Write one only when the reason cannot be seen in the code, and keep it to one line.
@@ -98,7 +98,7 @@ Each fact lives in one place. Change it there, and the other surfaces follow.
 
 - Do not write `unsafe`. The workspace lints set `unsafe_code = "forbid"`.
 - Do not add a direct `libc` dependency. Unix calls, such as the effective user id and the no-follow open flag, go through `rustix`.
-- Do not use `unwrap`, `expect`, `panic!`, slice indexing, `todo!`, `unimplemented!`, `dbg!`, `print!`, or `eprint!` outside tests. Clippy denies all of them, and `unreachable_pub` and `unused_must_use` are denied too. Only the binary crate prints: `crates/ownserp/src/main.rs` allows the two print lints for that crate, and the library never prints.
+- Do not use `unwrap`, `expect`, `panic!`, slice indexing, `todo!`, `unimplemented!`, `dbg!`, `print!`, or `eprint!` outside tests. Clippy denies all of them, and `unreachable_pub` and `unused_must_use` are denied too. Only the binary crate prints, and it writes to locked stdout and stderr handles through the helpers in `crates/ownserp/src/output.rs`, such as `emit`, `print`, `write_output`, and `report`. The library never prints.
 - Do not change a version number in any file. `tools/release.sh --prepare` stamps the version when the maintainer orders a release.
 - Do not add a workflow or any other hosted pipeline. `.github/workflows/release.yml` builds a release when a tag is pushed. Every check runs on the maintainer's machine through `tools/verify.sh`.
 - Do not commit, push, tag, or publish unless the maintainer orders it.
@@ -108,8 +108,8 @@ Each fact lives in one place. Change it there, and the other surfaces follow.
 
 ## When you change X, update Y
 
-- A new tool: add a `ToolSpec` to `SPECS`, its argument struct to `tools/args.rs`, its price to `cost.rs`, its runner to `tools/call/`, its output schema to `tools/mod.rs`, and its projection to `projection.rs`. No argument may become `--args`, `--profile`, `--ledger-dir`, `--summary`, `--help`, `--version`, `--verbose`, `--quiet`, or `--log-level` in kebab case, or the CLI refuses to build its command tree. Then name it in `crates/ownserp-core/skill/SKILL.md` and `docs/tools.md`. `tests/skill.rs` and `tests/docs_match_code.rs` fail until both name it.
-- A new setting: add a `knob` to `KNOBS`, read it in `Settings::build`, show it in `display_value`, and add the profile key to the `Profile` struct. Then list it in `docs/configuration.md`. `tests/docs_match_code.rs` fails until its environment variable and profile key appear there.
+- A new tool: add a `ToolSpec` to `SPECS`, its argument struct to `tools/args.rs`, its price to `cost.rs`, its runner to `tools/call/`, its output schema to `tools/mod.rs`, and its projection to the `projection/` folder (`mod.rs`, `items.rs`, `fields.rs`, `sections.rs`, and `budget.rs`). No argument may become `--args`, `--profile`, `--ledger-dir`, `--summary`, `--help`, `--version`, `--verbose`, `--quiet`, or `--log-level` in kebab case, or the CLI refuses to build its command tree. Then name it in `crates/ownserp-core/skill/SKILL.md` and `docs/tools.md`. `tests/skill.rs` and `tests/docs_match_code.rs` fail until both name it.
+- A new setting: add a `knob` to `KNOBS`, read it in `Settings::build`, write a `show_*` function in `config/mod.rs` that renders its value and pass it as the knob's fifth argument, and add the profile key to the `Profile` struct. Then list it in `docs/configuration.md`. `tests/docs_match_code.rs` fails until its environment variable and profile key appear there.
 - A new error code: return it from `Error::code()` or an `Error::Refused`, give it a remedy, add it to `STATUS_TABLE`, and map its exit code in `exit.rs` when it is not 1. Then add it to `docs/troubleshooting.md`, and to the skill when a model can act on it. `tests/docs_match_code.rs` fails until the troubleshooting page names it.
 - A new HTTP route or header: add it in `server/http/` or `server/rest.rs`, add its label to `route_label` when it needs its own metrics row, and update `server/openapi.rs`. Then update `docs/operations.md`, `tools/smoke.sh`, and `tools/tests/smoke.bats` when the route should be probed.
 - A new command or flag: add it in `crates/ownserp/src/cli.rs` and dispatch it in `main.rs`. Then document it in `README.md` and the page under `docs/` that covers it.

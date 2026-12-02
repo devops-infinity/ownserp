@@ -98,7 +98,7 @@ skip_check() {
 
 rm -f -- "$FAILED_LOG" || die "cannot remove the old failure log $FAILED_LOG; remove it by hand, or give this user write access to target/"
 
-SHELL_FILES=(tools/*.sh .githooks/pre-commit .githooks/pre-push)
+SHELL_FILES=(tools/*.sh tools/tests/helpers.bash .githooks/pre-commit .githooks/pre-push)
 BATS_FILES=(tools/tests/*.bats)
 check_shell_syntax "${SHELL_FILES[@]}"
 log_line SUCCESS "shell syntax"

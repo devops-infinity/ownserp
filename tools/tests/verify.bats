@@ -1,20 +1,10 @@
 #!/usr/bin/env bats
 
-setup() {
-	REPO="$(cd "$BATS_TEST_DIRNAME/../.." && pwd)"
-	export HOME="$BATS_TEST_TMPDIR/home"
-	mkdir -p "$HOME" "$BATS_TEST_TMPDIR/tmp"
-	local variable_name
-	while IFS= read -r variable_name; do
-		unset "$variable_name"
-	done < <(compgen -e | grep '^OWNSERP_' || true)
-	FAKE_BIN="$BATS_TEST_TMPDIR/fake"
-	mkdir -p "$FAKE_BIN" "$BATS_TEST_TMPDIR/bare"
-}
+load helpers
 
-fake_tool() {
-	printf '#!/bin/sh\n%s\n' "$2" >"$FAKE_BIN/$1"
-	chmod +x "$FAKE_BIN/$1"
+setup() {
+	common_setup
+	mkdir -p "$BATS_TEST_TMPDIR/tmp" "$BATS_TEST_TMPDIR/bare"
 }
 
 gate_repository() {
@@ -22,6 +12,7 @@ gate_repository() {
 	mkdir -p "$repository/tools/tests" "$repository/.githooks"
 	cp "$REPO"/tools/*.sh "$repository/tools/"
 	cp "$REPO"/.githooks/* "$repository/.githooks/"
+	cp "$REPO/tools/tests/helpers.bash" "$repository/tools/tests/"
 	printf '[workspace.package]\nversion = "1.0.0"\nrust-version = "1.89"\n' >"$repository/Cargo.toml"
 	printf 'VERSION=1.0.0\n' >"$repository/README.md"
 	printf '%s\n' "$repository"
@@ -44,11 +35,7 @@ esac'
 	for tool in cargo-nextest cargo-llvm-cov cargo-audit cargo-deny cargo-machete shellcheck shfmt jq; do
 		fake_tool "$tool" 'echo "'"$tool"' $*" >>"$GATE_LOG"'
 	done
-	for tool in awk basename cat cp date dirname env grep head mkdir mktemp rm sed tail uname; do
-		if command -v "$tool" >/dev/null; then
-			ln -sf "$(command -v "$tool")" "$BATS_TEST_TMPDIR/bare/$tool"
-		fi
-	done
+	link_tools "$BATS_TEST_TMPDIR/bare" awk basename cat cp date dirname env grep head mkdir mktemp rm sed tail uname
 }
 
 gate() {

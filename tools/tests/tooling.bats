@@ -2,30 +2,15 @@
 
 bats_require_minimum_version 1.5.0
 
-setup() {
-	REPO="$(cd "$BATS_TEST_DIRNAME/../.." && pwd)"
-	export HOME="$BATS_TEST_TMPDIR/home"
-	mkdir -p "$HOME"
-	local variable_name
-	while IFS= read -r variable_name; do
-		unset "$variable_name"
-	done < <(compgen -e | grep '^OWNSERP_' || true)
-	FAKE_BIN="$BATS_TEST_TMPDIR/fake"
-	MINIMAL_BIN="$BATS_TEST_TMPDIR/minimal"
-	mkdir -p "$FAKE_BIN" "$MINIMAL_BIN"
-	export CALL_LOG="$BATS_TEST_TMPDIR/calls.log"
-}
+load helpers
 
-fake_tool() {
-	printf '#!/bin/sh\n%s\n' "$2" >"$FAKE_BIN/$1"
-	chmod +x "$FAKE_BIN/$1"
+setup() {
+	common_setup
+	MINIMAL_BIN="$BATS_TEST_TMPDIR/minimal"
 }
 
 minimal_path() {
-	local tool
-	for tool in cat date dirname; do
-		ln -sf "$(command -v "$tool")" "$MINIMAL_BIN/$tool"
-	done
+	link_tools "$MINIMAL_BIN" cat date dirname
 }
 
 @test "release help exits zero" {
@@ -205,9 +190,7 @@ hook_repository() {
 	printf '#!/bin/sh\necho "verify" >>"$HOOK_LOG"\n' >"$HOOK_ROOT/tools/verify.sh"
 	printf '#!/bin/sh\necho "prune $*" >>"$HOOK_LOG"\n' >"$HOOK_ROOT/tools/reinstall.sh"
 	chmod +x "$HOOK_ROOT/tools/verify.sh" "$HOOK_ROOT/tools/reinstall.sh" "$HOOK_ROOT/.githooks/pre-push"
-	git -C "$HOOK_ROOT" init -q -b main
-	git -C "$HOOK_ROOT" add -A
-	git -C "$HOOK_ROOT" -c user.name=t -c user.email=t@example.test -c commit.gpgsign=false commit -q -m one
+	commit_all "$HOOK_ROOT"
 }
 
 @test "the pre-push hook prunes the build cache and then runs the gate on a clean tree" {
@@ -231,7 +214,7 @@ hook_repository() {
 @test "the pre-push hook still runs the gate when the build cache prune fails" {
 	hook_repository
 	printf '#!/bin/sh\nexit 1\n' >"$HOOK_ROOT/tools/reinstall.sh"
-	git -C "$HOOK_ROOT" -c user.name=t -c user.email=t@example.test -c commit.gpgsign=false commit -q -am two
+	commit_all "$HOOK_ROOT" two
 	run "$HOOK_ROOT/.githooks/pre-push"
 	[ "$status" -eq 0 ]
 	[[ "$output" == *"the build cache prune did not finish; the gate still runs"* ]]
@@ -255,9 +238,7 @@ publish_repository() {
 	printf '[workspace.package]\nversion = "1.2.3"\nrepository = "%s"\n' "$repository" >"$PUBLISH_ROOT/Cargo.toml"
 	printf '{"name": "%s", "version": "1.2.3"}\n' "$name" >"$package_dir/package.json"
 	printf '/target\n/dist\n' >"$PUBLISH_ROOT/.gitignore"
-	git -C "$PUBLISH_ROOT" init -q -b main
-	git -C "$PUBLISH_ROOT" add -A
-	git -C "$PUBLISH_ROOT" -c user.name=t -c user.email=t@example.test -c commit.gpgsign=false commit -q -m one
+	commit_all "$PUBLISH_ROOT"
 	git -C "$PUBLISH_ROOT" rev-parse HEAD >"$PUBLISH_ROOT/dist/COMMIT"
 	fake_tool npm 'echo "npm $*" >>"$CALL_LOG"
 [ "$1" != "whoami" ] || [ -z "${FAKE_NPM_NO_AUTH:-}" ] || exit 1'
@@ -289,8 +270,7 @@ publish_repository() {
 	[ "$status" -ne 0 ]
 }
 
-@test "publish-npm publishes the packed tarball and writes its sha256 to dist" {
-	publish_repository
+publishing_npm() {
 	fake_tool npm 'echo "npm $*" >>"$CALL_LOG"
 case "$1" in
 pack)
@@ -302,18 +282,71 @@ pack)
 	printf tarball >"$dest/devops-infinity-ownserp-1.2.3.tgz"
 	printf "[{\"filename\":\"devops-infinity-ownserp-1.2.3.tgz\"}]\n"
 	;;
-view) echo 1.2.3 ;;
+publish)
+	if [ -n "${FAKE_NPM_EOTP:-}" ]; then
+		echo "npm error code EOTP"
+		exit 1
+	fi
+	;;
+view) [ -n "${FAKE_NPM_UNLISTED:-}" ] || echo 1.2.3 ;;
 esac'
 	printf tarball >"$BATS_TEST_TMPDIR/expected.tgz"
-	local expected
-	expected="$(sha256_hex "$BATS_TEST_TMPDIR/expected.tgz")  devops-infinity-ownserp-1.2.3.tgz"
-	PATH="$FAKE_BIN:$PATH" run "$PUBLISH_ROOT/tools/publish-npm.sh"
+	EXPECTED_SHA_LINE="$(sha256_hex "$BATS_TEST_TMPDIR/expected.tgz")  devops-infinity-ownserp-1.2.3.tgz"
+	PUBLISH_TMP="$BATS_TEST_TMPDIR/tmp"
+	mkdir -p "$PUBLISH_TMP"
+}
+
+@test "publish-npm publishes the packed tarball and writes its sha256 to dist" {
+	publish_repository
+	publishing_npm
+	local expected="$EXPECTED_SHA_LINE"
+	TMPDIR="$PUBLISH_TMP" PATH="$FAKE_BIN:$PATH" run "$PUBLISH_ROOT/tools/publish-npm.sh"
 	[ "$status" -eq 0 ]
 	[ "$(<"$PUBLISH_ROOT/dist/ownserp-npm.sha256")" = "$expected" ]
-	[[ "$output" == *"$expected"* ]]
+	[[ "$output" == *"$expected"*"publishing @devops-infinity/ownserp 1.2.3"* ]]
+	[ -z "$(find "$PUBLISH_TMP" -mindepth 1)" ]
 	grep -q '^npm publish .*/devops-infinity-ownserp-1.2.3.tgz --access public$' "$CALL_LOG"
 	[ "$(grep -n -m 1 '^npm pack ' "$CALL_LOG" | cut -d: -f1)" -lt "$(grep -n -m 1 '^npm publish ' "$CALL_LOG" | cut -d: -f1)" ]
 	[ -z "$(find "$PUBLISH_ROOT/dist" -name '.ownserp-npm.sha256.*')" ]
+}
+
+@test "publish-npm prints the hash before it publishes and writes no dist hash when npm asks for a one-time code" {
+	publish_repository
+	publishing_npm
+	FAKE_NPM_EOTP=1 TMPDIR="$PUBLISH_TMP" PATH="$FAKE_BIN:$PATH" run "$PUBLISH_ROOT/tools/publish-npm.sh"
+	[ "$status" -eq 1 ]
+	[[ "$output" == *"$EXPECTED_SHA_LINE"*"publishing @devops-infinity/ownserp 1.2.3"*"npm asked for a one-time code"* ]]
+	[ ! -e "$PUBLISH_ROOT/dist/ownserp-npm.sha256" ]
+	[ -z "$(find "$PUBLISH_ROOT/dist" -name '.ownserp-npm.sha256.*')" ]
+	[ -z "$(find "$PUBLISH_TMP" -mindepth 1)" ]
+	run grep -q '^npm view ' "$CALL_LOG"
+	[ "$status" -ne 0 ]
+}
+
+@test "publish-npm keeps the dist hash and the packed tarball when the registry never reports the version" {
+	publish_repository
+	publishing_npm
+	FAKE_NPM_UNLISTED=1 PUBLISH_POLL_ATTEMPTS=3 PUBLISH_POLL_DELAY=0 TMPDIR="$PUBLISH_TMP" PATH="$FAKE_BIN:$PATH" run "$PUBLISH_ROOT/tools/publish-npm.sh"
+	[ "$status" -eq 1 ]
+	[[ "$output" == *"the registry still answers nothing for 1.2.3 after 3 checks, 0 seconds apart"* ]]
+	[ "$(<"$PUBLISH_ROOT/dist/ownserp-npm.sha256")" = "$EXPECTED_SHA_LINE" ]
+	[ "$(grep -c '^npm view ' "$CALL_LOG")" -eq 3 ]
+	local kept
+	kept="$(find "$PUBLISH_TMP" -mindepth 1 -maxdepth 1 -type d -name 'ownserp-npm-pack.*')"
+	[ -f "$kept/devops-infinity-ownserp-1.2.3.tgz" ]
+	[[ "$output" == *"kept the published tarball in $kept"* ]]
+	[ -z "$(find "$PUBLISH_TMP" -name 'ownserp-npm-publish.*')" ]
+}
+
+@test "publish-npm refuses a poll setting that is not a whole number" {
+	publish_repository
+	PUBLISH_POLL_ATTEMPTS=0 PATH="$FAKE_BIN:$PATH" run --separate-stderr "$PUBLISH_ROOT/tools/publish-npm.sh" --dry-run
+	[ "$status" -eq 2 ]
+	[[ "$stderr" == *"PUBLISH_POLL_ATTEMPTS must be a whole number of 1 or more, got: 0"* ]]
+	PUBLISH_POLL_DELAY=soon PATH="$FAKE_BIN:$PATH" run --separate-stderr "$PUBLISH_ROOT/tools/publish-npm.sh" --dry-run
+	[ "$status" -eq 2 ]
+	[[ "$stderr" == *"PUBLISH_POLL_DELAY must be a whole number of seconds, got: soon"* ]]
+	[ ! -e "$CALL_LOG" ]
 }
 
 @test "publish-npm takes the package and registry names from the workspace repository" {
@@ -471,10 +504,14 @@ sha256_hex() {
 }
 
 release_step_run() {
-	local work="$BATS_TEST_TMPDIR/work" script="$BATS_TEST_TMPDIR/release-step.sh"
+	local work="$BATS_TEST_TMPDIR/work" script="$BATS_TEST_TMPDIR/release-step.sh" tag="${2:-v1.2.3}"
 	mkdir -p "$work/dist" "$BATS_TEST_TMPDIR/runner"
 	printf 'x\n' >"$work/dist/sha256.sum"
-	printf '# Changelog\n\n## [1.2.3] - 2026-01-01\n\n- Entry.\n\n## [1.2.2] - 2025-12-01\n' >"$work/CHANGELOG.md"
+	if [[ -n "${3:-}" ]]; then
+		cp "$3" "$work/CHANGELOG.md"
+	else
+		printf '# Changelog\n\n## [1.2.3] - 2026-01-01\n\n- Entry.\n\n## [1.2.2] - 2025-12-01\n' >"$work/CHANGELOG.md"
+	fi
 	workflow_step_script "Create or update the release" >"$script"
 	fake_tool gh 'echo "gh $*" >>"$CALL_LOG"
 if [ "$1 $2" = "release view" ]; then
@@ -484,7 +521,7 @@ if [ "$1 $2" = "release view" ]; then
 	esac
 fi
 exit 0'
-	FAKE_GH_RELEASE="$1" TAG=v1.2.3 RUNNER_TEMP="$BATS_TEST_TMPDIR/runner" GITHUB_REPOSITORY=example-org/example PATH="$FAKE_BIN:$PATH" \
+	FAKE_GH_RELEASE="$1" TAG="$tag" RUNNER_TEMP="$BATS_TEST_TMPDIR/runner" GITHUB_REPOSITORY=example-org/example PATH="$FAKE_BIN:$PATH" \
 		run bash -c 'cd "$1" && bash -e "$2"' _ "$work" "$script"
 }
 
@@ -514,6 +551,136 @@ exit 0'
 	[ "$status" -eq 1 ]
 }
 
+notes_changelog() {
+	NOTES_CHANGELOG="$BATS_TEST_TMPDIR/CHANGELOG.md"
+	cat >"$NOTES_CHANGELOG" <<'CHANGES'
+# Changelog
+
+## [Unreleased]
+
+## [1.3.0] - 2026-02-01
+
+### Fixed
+
+- Newest entry.
+
+## [1.2.4] - 2026-01-15
+
+## [1.2.3] - 2026-01-01
+
+- Middle entry.
+
+## [1.1.0] - 2025-11-01
+
+- Oldest first line.
+- Oldest last line.
+
+[Unreleased]: https://github.com/example-org/example/compare/v1.3.0...HEAD
+[1.3.0]: https://github.com/example-org/example/compare/v1.2.4...v1.3.0
+CHANGES
+}
+
+@test "the release notes hold the newest section and stop at the next heading" {
+	notes_changelog
+	release_step_run none v1.3.0 "$NOTES_CHANGELOG"
+	[ "$status" -eq 0 ]
+	local notes="$BATS_TEST_TMPDIR/runner/notes.md"
+	grep -qx '### Fixed' "$notes"
+	grep -qx -- '- Newest entry.' "$notes"
+	run grep -c -e '## \[' -e 'Middle entry' "$notes"
+	[ "$output" = "0" ]
+	grep -q "^gh release create v1.3.0 --draft --title OwnSERP 1.3.0 --notes-file $BATS_TEST_TMPDIR/runner/notes.md" "$CALL_LOG"
+}
+
+@test "the release notes keep the last line of the oldest section and leave out the link footer" {
+	notes_changelog
+	release_step_run none v1.1.0 "$NOTES_CHANGELOG"
+	[ "$status" -eq 0 ]
+	local notes="$BATS_TEST_TMPDIR/runner/notes.md"
+	grep -qx -- '- Oldest first line.' "$notes"
+	grep -qx -- '- Oldest last line.' "$notes"
+	run grep -c -e '^\[' "$notes"
+	[ "$output" = "0" ]
+}
+
+@test "the release step fails on a missing or empty changelog section and creates no release" {
+	notes_changelog
+	local version
+	for version in 9.9.9 1.2.4; do
+		rm -f "$CALL_LOG"
+		release_step_run none "v$version" "$NOTES_CHANGELOG"
+		[ "$status" -eq 1 ]
+		[[ "$output" == *"::error::CHANGELOG.md has no entries under ## [$version]"* ]]
+		run grep -q '^gh release' "$CALL_LOG"
+		[ "$status" -ne 0 ]
+	done
+}
+
+@test "the release workflow builds the MCPB bundle from the Linux archive and lists it before signing" {
+	[ "$(workflow_step_line "Build the SBOM")" -lt "$(workflow_step_line "Build the MCPB bundle")" ]
+	[ "$(workflow_step_line "Build the MCPB bundle")" -lt "$(workflow_step_line "Sign the checksums")" ]
+	local work="$BATS_TEST_TMPDIR/mcpb-work" script="$BATS_TEST_TMPDIR/mcpb-step.sh" stage="$BATS_TEST_TMPDIR/archive" expected
+	workflow_step_script "Build the MCPB bundle" >"$script"
+	[ -s "$script" ]
+	mkdir -p "$work/dist" "$work/mcpb" "$stage/ownserp-x86_64-unknown-linux-gnu" "$BATS_TEST_TMPDIR/runner"
+	printf '{"name": "ownserp"}\n' >"$work/mcpb/manifest.json"
+	printf '#!/bin/sh\necho ownserp\n' >"$stage/ownserp-x86_64-unknown-linux-gnu/ownserp"
+	chmod 644 "$stage/ownserp-x86_64-unknown-linux-gnu/ownserp"
+	tar -czf "$work/dist/ownserp-x86_64-unknown-linux-gnu.tar.gz" -C "$stage" ownserp-x86_64-unknown-linux-gnu
+	printf '0000  ownserp-installer.sh\n' >"$work/dist/sha256.sum"
+	fake_tool zip 'echo "zip $*" >>"$CALL_LOG"
+[ -x server/ownserp ] && echo "staged an executable server/ownserp" >>"$CALL_LOG"
+cmp -s manifest.json "$GITHUB_WORKSPACE/mcpb/manifest.json" && echo "staged the manifest" >>"$CALL_LOG"
+printf bundle >"$2"'
+	if ! command -v sha256sum >/dev/null 2>&1; then
+		fake_tool sha256sum 'exec shasum -a 256 "$@"'
+	fi
+	TAG=v1.2.3 RUNNER_TEMP="$BATS_TEST_TMPDIR/runner" GITHUB_WORKSPACE="$work" PATH="$FAKE_BIN:$PATH" run bash -c 'cd "$1" && bash -e "$2"' _ "$work" "$script"
+	[ "$status" -eq 0 ]
+	[ -f "$work/dist/ownserp-1.2.3.mcpb" ]
+	grep -qx "zip -qXr $work/dist/ownserp-1.2.3.mcpb manifest.json server" "$CALL_LOG"
+	grep -qx 'staged an executable server/ownserp' "$CALL_LOG"
+	grep -qx 'staged the manifest' "$CALL_LOG"
+	expected="$(sha256_hex "$work/dist/ownserp-1.2.3.mcpb")  ownserp-1.2.3.mcpb"
+	[ "$(<"$work/dist/ownserp-1.2.3.mcpb.sha256")" = "$expected" ]
+	[ "$(tail -n 1 "$work/dist/sha256.sum")" = "$expected" ]
+	[ "$(head -n 1 "$work/dist/sha256.sum")" = "0000  ownserp-installer.sh" ]
+}
+
+sign_step_run() {
+	SIGN_WORK="$BATS_TEST_TMPDIR/sign-work"
+	local script="$BATS_TEST_TMPDIR/sign-step.sh"
+	mkdir -p "$SIGN_WORK/dist"
+	printf '0000  ownserp-installer.sh\n' >"$SIGN_WORK/dist/sha256.sum"
+	printf 'untrusted comment: minisign public key\nRWQkey\n' >"$SIGN_WORK/minisign.pub"
+	workflow_step_script "Sign the checksums" >"$script"
+	fake_tool sudo 'echo "sudo $*" >>"$CALL_LOG"'
+	fake_tool minisign 'echo "minisign $*" >>"$CALL_LOG"
+case "$1" in
+-Sm) echo signature >"$2.minisig" ;;
+-Vm) [ -z "${FAKE_MINISIGN_VERIFY_FAILS:-}" ] || exit 1 ;;
+esac'
+	MINISIGN_KEY="secret-key-value" PATH="$FAKE_BIN:$PATH" run bash -c 'cd "$1" && bash -e "$2"' _ "$SIGN_WORK" "$script"
+}
+
+@test "the release workflow signs the checksums, verifies them, and ships the public key" {
+	sign_step_run
+	[ "$status" -eq 0 ]
+	[[ "$output" != *"secret-key-value"* ]]
+	[ "$(<"$HOME/.minisign/minisign.key")" = "secret-key-value" ]
+	[[ "$(ls -l "$HOME/.minisign/minisign.key")" == "-rw-------"* ]]
+	[ -f "$SIGN_WORK/dist/sha256.sum.minisig" ]
+	cmp "$SIGN_WORK/minisign.pub" "$SIGN_WORK/dist/minisign.pub"
+	[ "$(grep -n -m 1 '^minisign -Sm dist/sha256.sum' "$CALL_LOG" | cut -d: -f1)" -lt "$(grep -n -m 1 '^minisign -Vm dist/sha256.sum -p minisign.pub' "$CALL_LOG" | cut -d: -f1)" ]
+}
+
+@test "the release workflow signing step exits 1 and ships no public key when the signature does not verify" {
+	FAKE_MINISIGN_VERIFY_FAILS=1 sign_step_run
+	[ "$status" -eq 1 ]
+	[[ "$output" == *"::error::the signature does not verify against minisign.pub"* ]]
+	[ ! -e "$SIGN_WORK/dist/minisign.pub" ]
+}
+
 @test "the release workflow builds the SBOM from the Linux archive and lists it before signing" {
 	[ "$(workflow_step_line "Build the installers")" -lt "$(workflow_step_line "Build the SBOM")" ]
 	[ "$(workflow_step_line "Build the SBOM")" -lt "$(workflow_step_line "Sign the checksums")" ]
@@ -522,9 +689,7 @@ exit 0'
 	workflow_step_script "Build the SBOM" >"$script"
 	mkdir -p "$work/dist" "$stage/ownserp-x86_64-unknown-linux-gnu" "$BATS_TEST_TMPDIR/runner"
 	printf '# lock\n' >"$work/Cargo.lock"
-	git -C "$work" init -q -b main
-	git -C "$work" add Cargo.lock
-	GIT_COMMITTER_DATE="2026-01-02T03:04:05Z" git -C "$work" -c user.name=t -c user.email=t@example.test -c commit.gpgsign=false commit -q -m one
+	GIT_COMMITTER_DATE="2026-01-02T03:04:05Z" commit_all "$work"
 	epoch="$(git -C "$work" log -1 --format=%ct)"
 	cat >"$stage/ownserp-x86_64-unknown-linux-gnu/ownserp" <<'BINARY'
 #!/bin/sh

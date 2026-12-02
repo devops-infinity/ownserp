@@ -1,13 +1,10 @@
 #!/usr/bin/env bats
 
+load helpers
+
 setup() {
-	REPO="$(cd "$BATS_TEST_DIRNAME/../.." && pwd)"
-	export HOME="$BATS_TEST_TMPDIR/home"
-	mkdir -p "$HOME" "$BATS_TEST_TMPDIR/tmp" "$BATS_TEST_TMPDIR/fake"
-	local variable_name
-	while IFS= read -r variable_name; do
-		unset "$variable_name"
-	done < <(compgen -e | grep '^OWNSERP_' || true)
+	common_setup
+	mkdir -p "$BATS_TEST_TMPDIR/tmp"
 	command -v python3 >/dev/null || skip "python3 is not installed"
 	command -v curl >/dev/null || skip "curl is not installed"
 	SERVER_PID=""

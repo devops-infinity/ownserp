@@ -1,37 +1,16 @@
 #!/usr/bin/env bats
 
+load helpers
+
 setup() {
-	REPO="$(cd "$BATS_TEST_DIRNAME/../.." && pwd)"
-	export HOME="$BATS_TEST_TMPDIR/home"
-	mkdir -p "$HOME"
-	local variable_name
-	while IFS= read -r variable_name; do
-		unset "$variable_name"
-	done < <(compgen -e | grep '^OWNSERP_' || true)
+	common_setup
 	unset SDKROOT SOURCE_DATE_EPOCH
-	FAKE_BIN="$BATS_TEST_TMPDIR/fake"
 	BARE="$BATS_TEST_TMPDIR/bare"
-	mkdir -p "$FAKE_BIN" "$BARE"
-	export CALL_LOG="$BATS_TEST_TMPDIR/calls.log"
 	export OWNSERP_INSTALL_DIR="$BATS_TEST_TMPDIR/installed"
 }
 
-call_library() {
-	"$BASH" -c 'set -Eeuo pipefail; source "$1/tools/lib.sh"; shift; "$@"' _ "$REPO" "$@"
-}
-
-fake_tool() {
-	printf '#!/bin/sh\n%s\n' "$2" >"$FAKE_BIN/$1"
-	chmod +x "$FAKE_BIN/$1"
-}
-
 fake_release_tools() {
-	local tool
-	for tool in awk basename cat chmod cp cut date dirname env find git grep head install jq ln ls mkdir mktemp mv rm sed sha256sum shasum sort tail tar touch tr uname wc; do
-		if command -v "$tool" >/dev/null; then
-			ln -sf "$(command -v "$tool")" "$BARE/$tool"
-		fi
-	done
+	link_tools "$BARE" awk basename cat chmod cp cut date dirname env find git grep head install jq ln ls mkdir mktemp mv rm sed sha256sum shasum sort tail tar touch tr uname wc
 	export FAKE_BINARY_SRC="$BATS_TEST_TMPDIR/fake-ownserp"
 	cat >"$FAKE_BINARY_SRC" <<'BINARY'
 #!/bin/sh
@@ -115,9 +94,7 @@ package_repository() {
 	printf 'LABEL org.opencontainers.image.version="1.2.3"\n' >"$PKG_ROOT/Dockerfile"
 	printf 'pub\n' >"$PKG_ROOT/minisign.pub"
 	printf '/target\n/dist\n' >"$PKG_ROOT/.gitignore"
-	git -C "$PKG_ROOT" init -q -b main
-	git -C "$PKG_ROOT" add -A
-	git -C "$PKG_ROOT" -c user.name=t -c user.email=t@example.test -c commit.gpgsign=false commit -q -m one
+	commit_all "$PKG_ROOT"
 	fake_release_tools
 }
 
@@ -264,7 +241,7 @@ log_position() {
 	[ ! -e "$CALL_LOG" ]
 	[ ! -e "$PKG_ROOT/dist" ]
 	printf '# Changelog\n\n## [Unreleased]\n\n## [1.2.3] - 2026-01-01\n' >"$PKG_ROOT/CHANGELOG.md"
-	git -C "$PKG_ROOT" -c user.name=t -c user.email=t@example.test -c commit.gpgsign=false commit -q -am two
+	commit_all "$PKG_ROOT" two
 	run release_run --package
 	[ "$status" -eq 1 ]
 	[[ "$output" == *"CHANGELOG.md has no entries under ## [1.2.3]"* ]]
@@ -395,10 +372,8 @@ tag_fixture() {
 	printf 'bundle\n' >"$root/dist/ownserp-1.2.3.mcpb"
 	printf '/dist\n' >"$root/.gitignore"
 	git init -q --bare "$origin"
-	git -C "$root" init -q -b main
+	commit_all "$root"
 	git -C "$root" remote add origin "$origin"
-	git -C "$root" add -A
-	git -C "$root" -c user.name=t -c user.email=t@example.test -c commit.gpgsign=false commit -q -m one
 	git -C "$root" push -q origin main
 	git -C "$root" rev-parse HEAD >"$root/dist/COMMIT"
 	command -v cargo >/dev/null || skip "cargo is not installed"
@@ -439,7 +414,7 @@ tag_fixture() {
 
 @test "tag refuses a main that differs from origin/main" {
 	tag_fixture
-	git -C "$TAG_ROOT" -c user.name=t -c user.email=t@example.test -c commit.gpgsign=false commit -q --allow-empty -m two
+	commit_all "$TAG_ROOT" two
 	git -C "$TAG_ROOT" rev-parse HEAD >"$TAG_ROOT/dist/COMMIT"
 	run "$TAG_ROOT/tools/release.sh" --tag --dry-run
 	[ "$status" -eq 1 ]

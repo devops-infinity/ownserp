@@ -2,18 +2,11 @@
 
 bats_require_minimum_version 1.5.0
 
+load helpers
+
 setup() {
-	REPO="$(cd "$BATS_TEST_DIRNAME/../.." && pwd)"
-	export HOME="$BATS_TEST_TMPDIR/home"
-	mkdir -p "$HOME"
-	local variable_name
-	while IFS= read -r variable_name; do
-		unset "$variable_name"
-	done < <(compgen -e | grep '^OWNSERP_' || true)
+	common_setup
 	unset CARGO_TARGET_DIR
-	FAKE_BIN="$BATS_TEST_TMPDIR/fake"
-	mkdir -p "$FAKE_BIN"
-	export CALL_LOG="$BATS_TEST_TMPDIR/calls.log"
 	RI_ROOT="$(cd "$BATS_TEST_TMPDIR" && pwd -P)/ri"
 	export RI_ROOT
 	mkdir -p "$RI_ROOT/tools"
@@ -27,7 +20,7 @@ setup() {
 }
 
 fake_cargo() {
-	printf '#!/bin/sh\n%s\n' 'echo "cargo $*" >>"$CALL_LOG"
+	fake_tool cargo 'echo "cargo $*" >>"$CALL_LOG"
 target="${CARGO_TARGET_DIR:-$RI_ROOT/target}"
 case "$1" in
 metadata) printf "{\"target_directory\":\"%s\"}\n" "$target" ;;
@@ -40,8 +33,7 @@ build)
 	printf "#!/bin/sh\necho ownserp 9.9.9\n" >"$target/$profile/ownserp"
 	chmod "${FAKE_BINARY_MODE:-755}" "$target/$profile/ownserp"
 	;;
-esac' >"$FAKE_BIN/cargo"
-	chmod +x "$FAKE_BIN/cargo"
+esac'
 }
 
 reinstall_run() {

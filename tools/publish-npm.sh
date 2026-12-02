@@ -17,14 +17,21 @@ publishing, so the published package is not byte-identical to the
 ownserp-npm-package.tar.gz listed in the signed sha256.sum. The version and
 the files are the same.
 
-It packs the package with npm pack, publishes that exact tarball, and writes
-its SHA-256 line to dist/ownserp-npm.sha256 and to stdout. Attach that file to
-the GitHub release after the publish.
+It packs the package with npm pack and prints the tarball's SHA-256 line to
+stdout before it publishes that exact tarball. When npm publish succeeds, the
+line goes to dist/ownserp-npm.sha256 before the registry check starts. Attach
+that file to the GitHub release after the publish. When the registry never
+reports the new version, the packed tarball is kept and its folder is named.
 
 Needs Node.js 22 or newer, and a dist/ packaged from the current commit.
 
   --dry-run  pack and print the file list, publish nothing
   -h, --help show this
+
+Environment:
+  PUBLISH_POLL_ATTEMPTS  how many times to ask the registry for the new
+                         version (default 24)
+  PUBLISH_POLL_DELAY     seconds between those checks (default 10)
 USAGE
 }
 
@@ -45,15 +52,17 @@ while [[ $# -gt 0 ]]; do
 	esac
 done
 
+POLL_ATTEMPTS="${PUBLISH_POLL_ATTEMPTS:-24}"
+POLL_DELAY="${PUBLISH_POLL_DELAY:-10}"
+[[ "$POLL_ATTEMPTS" =~ ^[1-9][0-9]*$ ]] || usage_error "PUBLISH_POLL_ATTEMPTS must be a whole number of 1 or more, got: $POLL_ATTEMPTS"
+[[ "$POLL_DELAY" =~ ^[0-9]+$ ]] || usage_error "PUBLISH_POLL_DELAY must be a whole number of seconds, got: $POLL_DELAY"
+
 require_tool npm "install Node.js 22 or newer"
 require_tool jq "run: brew install jq"
 
-TEMP_FILES=()
 PACK_DIR=""
 cleanup() {
-	if ((${#TEMP_FILES[@]})); then
-		rm -f -- "${TEMP_FILES[@]}"
-	fi
+	remove_temp_files
 	if [[ -n "$PACK_DIR" ]]; then
 		rm -rf -- "$PACK_DIR"
 	fi
@@ -71,9 +80,7 @@ PACKAGE_NAME="$(jq -r .name "$PACKAGE_DIR/package.json")"
 PACKAGE_VERSION="$(jq -r .version "$PACKAGE_DIR/package.json")"
 [[ "$PACKAGE_NAME" == "@$REPOSITORY_SLUG" ]] || die "the generated package is $PACKAGE_NAME; check the dist config"
 [[ "$PACKAGE_VERSION" == "$WORKSPACE_VERSION" ]] || die "the generated package is at $PACKAGE_VERSION but the workspace is at $WORKSPACE_VERSION; rebuild with --package"
-if [[ -n "$(git status --porcelain)" ]]; then
-	die "the working tree is not clean; commit first"
-fi
+require_clean_tree
 require_dist_commit_at_head "$REPO/dist"
 npm whoami >/dev/null 2>&1 || die "npm is not authenticated; run tools/npm-auth-setup.sh first"
 
@@ -82,8 +89,7 @@ PACKAGE_TMP="$(mktemp "$PACKAGE_DIR/package.json.XXXXXX")"
 TEMP_FILES+=("$PACKAGE_TMP")
 jq --arg mcpName "$MCP_NAME" 'if .mcpName == $mcpName then . else .mcpName = $mcpName end' \
 	"$PACKAGE_DIR/package.json" >"$PACKAGE_TMP"
-chmod 644 "$PACKAGE_TMP"
-mv "$PACKAGE_TMP" "$PACKAGE_DIR/package.json"
+replace_file "$PACKAGE_TMP" "$PACKAGE_DIR/package.json"
 jq -e --arg mcpName "$MCP_NAME" '.mcpName == $mcpName' "$PACKAGE_DIR/package.json" >/dev/null ||
 	die "could not set mcpName in the generated package"
 
@@ -101,6 +107,12 @@ TARBALL_NAME="$(npm pack "$PACKAGE_DIR" --pack-destination "$PACK_DIR" --json | 
 TARBALL="$PACK_DIR/${TARBALL_NAME##*/}"
 [[ -n "$TARBALL_NAME" && -f "$TARBALL" ]] || die "npm pack did not write a tarball to $PACK_DIR"
 
+CHECKSUM_FILE="$REPO/dist/ownserp-npm.sha256"
+CHECKSUM_TMP="$(mktemp "$REPO/dist/.ownserp-npm.sha256.XXXXXX")"
+TEMP_FILES+=("$CHECKSUM_TMP")
+sha256_line_of "$TARBALL" >"$CHECKSUM_TMP"
+cat "$CHECKSUM_TMP"
+
 log_line INFO "publishing $PACKAGE_NAME $PACKAGE_VERSION from ${TARBALL##*/}"
 if ! npm publish "$TARBALL" --access public 2>&1 | tee "$LOG"; then
 	if grep -q EOTP "$LOG"; then
@@ -108,20 +120,19 @@ if ! npm publish "$TARBALL" --access public 2>&1 | tee "$LOG"; then
 	fi
 	die "npm publish failed; read the output above"
 fi
+replace_file "$CHECKSUM_TMP" "$CHECKSUM_FILE"
+log_line INFO "wrote dist/ownserp-npm.sha256"
+
 registry_version=""
-for _ in $(seq 1 24); do
+for ((attempt = 1; attempt <= POLL_ATTEMPTS; attempt++)); do
 	registry_version="$(npm view "$PACKAGE_NAME@$PACKAGE_VERSION" version 2>/dev/null || true)"
 	[[ "$registry_version" == "$PACKAGE_VERSION" ]] && break
-	sleep 10
+	((attempt == POLL_ATTEMPTS)) || sleep "$POLL_DELAY"
 done
-[[ "$registry_version" == "$PACKAGE_VERSION" ]] || die "npm accepted the publish but the registry still answers ${registry_version:-nothing} for $PACKAGE_VERSION after 240 seconds"
+if [[ "$registry_version" != "$PACKAGE_VERSION" ]]; then
+	log_line INFO "kept the published tarball in $PACK_DIR"
+	PACK_DIR=""
+	die "npm accepted the publish but the registry still answers ${registry_version:-nothing} for $PACKAGE_VERSION after $POLL_ATTEMPTS checks, $POLL_DELAY seconds apart; dist/ownserp-npm.sha256 holds the tarball hash"
+fi
 log_line SUCCESS "published $PACKAGE_NAME $PACKAGE_VERSION"
-
-CHECKSUM_FILE="$REPO/dist/ownserp-npm.sha256"
-CHECKSUM_TMP="$(mktemp "$REPO/dist/.ownserp-npm.sha256.XXXXXX")"
-TEMP_FILES+=("$CHECKSUM_TMP")
-sha256_line_of "$TARBALL" >"$CHECKSUM_TMP"
-chmod 644 "$CHECKSUM_TMP"
-mv "$CHECKSUM_TMP" "$CHECKSUM_FILE"
-cat "$CHECKSUM_FILE"
 log_line INFO "attach it with: gh release upload v$PACKAGE_VERSION dist/ownserp-npm.sha256"

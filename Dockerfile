@@ -3,7 +3,7 @@
 FROM rust:1.100.1-trixie@sha256:a3bc561ec852be20425a44271bb91b77669b42e6a46e6798b3e1d4d7f4666674 AS builder
 WORKDIR /src
 COPY .cargo/config.toml ./.cargo/config.toml
-COPY Cargo.toml Cargo.lock rust-toolchain.toml rustfmt.toml ./
+COPY Cargo.toml Cargo.lock rust-toolchain.toml ./
 COPY crates ./crates
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
     --mount=type=cache,target=/usr/local/cargo/git \

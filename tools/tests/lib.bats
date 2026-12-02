@@ -1,11 +1,9 @@
 #!/usr/bin/env bats
 
-setup() {
-	REPO="$(cd "$BATS_TEST_DIRNAME/../.." && pwd)"
-}
+load helpers
 
-call_library() {
-	"$BASH" -c 'set -Eeuo pipefail; source "$1/tools/lib.sh"; shift; "$@"' _ "$REPO" "$@"
+setup() {
+	common_setup
 }
 
 workspace_fixture() {
@@ -258,8 +256,7 @@ suppression_repository() {
 dist_repository() {
 	local root="$BATS_TEST_TMPDIR/distrepo"
 	mkdir -p "$root/dist"
-	git -C "$root" init -q -b main
-	git -C "$root" -c user.name=t -c user.email=t@example.test -c commit.gpgsign=false commit -q --allow-empty -m one
+	commit_all "$root"
 	printf '%s\n' "$root"
 }
 

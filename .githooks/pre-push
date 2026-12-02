@@ -2,12 +2,10 @@
 set -Eeuo pipefail
 
 REPO="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
+cd "$REPO"
 source "$REPO/tools/lib.sh"
 
-if [[ -n "$(git -C "$REPO" status --porcelain)" ]]; then
-	log_line FAILED "the working tree is not clean; the gate checks HEAD and the working tree, so commit or stash first"
-	exit 1
-fi
+require_clean_tree "the working tree is not clean; the gate checks HEAD and the working tree, so commit or stash first"
 
 if [[ -x "$REPO/tools/reinstall.sh" ]]; then
 	log_line INFO "pruning stale build data from target/"
