@@ -330,13 +330,10 @@ mod tests {
         let path = args_key_path(&ledger_dir);
         std::fs::write(&path, [0u8; KEY_BYTES]).expect("key file");
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).expect("mode");
-        let shared = load_hash_key(&ledger_dir)
-            .err()
-            .expect("shared")
-            .to_string();
+        let shared = load_hash_key(&ledger_dir).expect_err("shared").to_string();
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).expect("mode");
         std::fs::write(&path, [0u8; 5]).expect("short key");
-        let short = load_hash_key(&ledger_dir).err().expect("short").to_string();
+        let short = load_hash_key(&ledger_dir).expect_err("short").to_string();
         for message in [shared, short] {
             assert!(!message.contains("new ledger chain"), "{message}");
             assert!(message.contains("chain goes on"), "{message}");

@@ -143,36 +143,46 @@ async fn read_totals(ctx: &ToolContext, budget: Option<u64>) -> (Totals, BudgetV
         (totals, view)
     })
     .await;
-    let fallback = || ctx.ledger.last_known_budget_view(budget);
     match read {
-        Ok((totals, view)) => {
-            if let Err(error) = &totals {
-                tracing::warn!(
-                    %error,
-                    "the ledger totals could not be caught up; reporting the last known snapshot"
-                );
-            }
-            if let Err(error) = &view {
-                tracing::warn!(
-                    %error,
-                    "the budget could not be read with the other processes' claims; reporting this process's share only"
-                );
-            }
-            let stale = totals.is_err();
-            (
-                totals.unwrap_or_else(|_| ctx.ledger.snapshot()),
-                view.unwrap_or_else(|_| fallback()),
-                stale,
-            )
-        }
+        Ok((totals, view)) => settle_reads(ctx, budget, totals, view),
         Err(join_error) => {
             tracing::warn!(
                 %join_error,
                 "the ledger task failed; reporting the last known snapshot"
             );
-            (ctx.ledger.snapshot(), fallback(), true)
+            (
+                ctx.ledger.snapshot(),
+                ctx.ledger.last_known_budget_view(budget),
+                true,
+            )
         }
     }
+}
+
+fn settle_reads(
+    ctx: &ToolContext,
+    budget: Option<u64>,
+    totals: Result<Totals>,
+    view: Result<BudgetView>,
+) -> (Totals, BudgetView, bool) {
+    if let Err(error) = &totals {
+        tracing::warn!(
+            %error,
+            "the ledger totals could not be caught up; reporting the last known snapshot"
+        );
+    }
+    if let Err(error) = &view {
+        tracing::warn!(
+            %error,
+            "the budget could not be read with the other processes' claims; reporting this process's share only"
+        );
+    }
+    let stale = totals.is_err();
+    (
+        totals.unwrap_or_else(|_| ctx.ledger.snapshot()),
+        view.unwrap_or_else(|_| ctx.ledger.last_known_budget_view(budget)),
+        stale,
+    )
 }
 
 async fn live_balance(

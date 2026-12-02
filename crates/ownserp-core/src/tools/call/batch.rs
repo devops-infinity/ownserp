@@ -170,15 +170,15 @@ fn reconcile_batch_credits(responses: &[Value], estimates: &[u32]) -> (u32, bool
     let charged = estimates
         .iter()
         .enumerate()
-        .map(|(index, estimate)| {
-            match responses.get(index).and_then(reported_credits) {
+        .map(
+            |(index, estimate)| match responses.get(index).and_then(reported_credits) {
                 Some(credits) => {
                     reported = true;
                     credits
                 }
                 None => *estimate,
-            }
-        })
+            },
+        )
         .fold(0u32, u32::saturating_add);
     (charged, reported)
 }

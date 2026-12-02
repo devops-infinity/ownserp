@@ -362,7 +362,10 @@ impl Inner {
         }
         tracing::warn!(
             claims = expired.len(),
-            credits = expired.iter().map(|claim| claim.credits).fold(0u64, u64::saturating_add),
+            credits = expired
+                .iter()
+                .map(|claim| claim.credits)
+                .fold(0u64, u64::saturating_add),
             "recorded reservations that expired without being settled as abandoned ledger rows"
         );
         Ok(())
@@ -790,10 +793,9 @@ mod tests {
         let window = u64::try_from(SHORT.stale_after.as_millis()).expect("window");
         let claims = claims_on_disk(&path);
         assert!(
-            claims
-                .iter()
-                .any(|claim| claim.credits == 6
-                    && unix_millis().abs_diff(claim.ts_unix_ms) < window),
+            claims.iter().any(
+                |claim| claim.credits == 6 && unix_millis().abs_diff(claim.ts_unix_ms) < window
+            ),
             "the queued credits must stay claimed while the row waits: {claims:?}"
         );
         drop(ledger);
@@ -827,8 +829,12 @@ mod tests {
             });
         }
         let _ = holder.unlock();
-        ledger.append(record()).expect("append once the lock is free");
-        ledger.append(record()).expect("a second append adds no marker");
+        ledger
+            .append(record())
+            .expect("append once the lock is free");
+        ledger
+            .append(record())
+            .expect("a second append adds no marker");
         drop(ledger);
         let text = std::fs::read_to_string(&path).expect("read");
         let markers: Vec<LedgerRow> = text

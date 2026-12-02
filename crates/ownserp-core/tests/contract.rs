@@ -750,11 +750,7 @@ fn assert_settled(ctx: &ToolContext, credits: u64) {
 }
 
 fn assert_budget_refused(value: &Value) {
-    assert_eq!(
-        error_code(value),
-        Some("ownserp.budget_refused"),
-        "{value}"
-    );
+    assert_eq!(error_code(value), Some("ownserp.budget_refused"), "{value}");
     assert_eq!(
         value
             .pointer("/structuredContent/nextCalls/0/tool")
@@ -865,7 +861,10 @@ async fn a_scrape_holds_its_maximum_price_against_the_session_budget() {
         "a scrape reserves ten credits: {value}"
     );
     let requests = server.received_requests().await.expect("recording");
-    assert!(requests.is_empty(), "the scrape must not reach the upstream");
+    assert!(
+        requests.is_empty(),
+        "the scrape must not reach the upstream"
+    );
     assert_settled(&ctx, 0);
 }
 
@@ -1011,7 +1010,11 @@ async fn assert_written_after_release(ctx: &ToolContext, rows: u64) {
         tokio::time::sleep(step).await;
     }
     assert_eq!(ownserp_core::verify(&path).expect("chain verifies"), rows);
-    assert_eq!(ctx.ledger().queued(), 0, "the queue drains once the lock is free");
+    assert_eq!(
+        ctx.ledger().queued(),
+        0,
+        "the queue drains once the lock is free"
+    );
     assert_eq!(ctx.ledger().lost(), 0, "no row may be lost");
 }
 

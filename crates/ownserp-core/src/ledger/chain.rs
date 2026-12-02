@@ -699,9 +699,15 @@ mod tests {
         write_rows(&path, 2);
         let complete = std::fs::read(&path).expect("read");
         let last = serde_json::from_str::<LedgerRow>(lines_of(&path)[1].trim()).expect("row");
-        for stray in [row_with(5, &last.hash, 1), row_with(3, "not-the-last-hash", 1)] {
+        for stray in [
+            row_with(5, &last.hash, 1),
+            row_with(3, "not-the-last-hash", 1),
+        ] {
             std::fs::write(&path, &complete).expect("restore");
-            append_raw(&path, serde_json::to_string(&stray).expect("row").as_bytes());
+            append_raw(
+                &path,
+                serde_json::to_string(&stray).expect("row").as_bytes(),
+            );
             let ledger = Ledger::open(&path).expect("open past an unlinked tail");
             assert_eq!(ledger.totals().expect("totals").calls, 2);
             drop(ledger);
