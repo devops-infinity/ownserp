@@ -6,35 +6,18 @@
     reason = "a fuzz property fails loudly on any value it did not expect"
 )]
 
-#[path = "../src/ledger/scratch.rs"]
-mod scratch;
+mod common;
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
-use std::path::Path;
-use std::sync::LazyLock;
 
-use ownserp_core::{Error, Overrides, SettingSource, Settings};
+use common::{SCRATCH, overrides};
+use ownserp_core::{Error, SettingSource, Settings};
 use proptest::prelude::*;
-use scratch::ScratchDir;
 
 const CASES: u32 = 2500;
 const VARIABLE: &str = "OWNSERP_TRUSTED_PROXIES";
 const MIN_IPV4_PREFIX: u8 = 8;
 const MIN_IPV6_PREFIX: u8 = 16;
-
-static SCRATCH: LazyLock<ScratchDir> = LazyLock::new(|| {
-    let dir = ScratchDir::new("fuzz-trusted-proxies");
-    std::fs::write(dir.join("profile.toml"), "").expect("profile");
-    dir
-});
-
-fn overrides(dir: &Path) -> Overrides {
-    Overrides {
-        profile: Some(dir.join("profile.toml")),
-        ledger_dir: Some(dir.join("ledger")),
-        ..Overrides::default()
-    }
-}
 
 fn environment(raw: String) -> impl Fn(&str) -> Option<String> {
     move |name| match name {

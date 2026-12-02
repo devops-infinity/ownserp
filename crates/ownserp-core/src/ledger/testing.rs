@@ -9,7 +9,7 @@ use super::chain::{WriteFault, chain_hash};
 use super::reservations::{Claim, Timing, board_path};
 use super::{CallRecord, CallStatus, LOCK_WAIT_LIMIT, Ledger, LedgerRow, guard};
 
-pub(super) fn exclusive_holder(path: &Path) -> File {
+pub(crate) fn exclusive_holder(path: &Path) -> File {
     let holder = OpenOptions::new()
         .read(true)
         .append(true)
@@ -60,14 +60,13 @@ pub(super) fn record() -> CallRecord {
         endpoint: "/search".to_owned(),
         args_hash: "0".repeat(64),
         credits_estimated: 1,
-        credits_actual: None,
         batch_multiplier: 1,
         duration_ms: 1,
         status: CallStatus::Ok.to_string(),
         response_bytes: 10,
         tokens: 2,
         tokens_saved: 1,
-        cache_hit: false,
+        ..CallRecord::default()
     }
 }
 
@@ -127,13 +126,13 @@ pub(super) fn wait_until(limit: Duration, mut done: impl FnMut() -> bool) -> boo
 }
 
 #[derive(Debug)]
-pub(super) struct Releaser {
+pub(crate) struct Releaser {
     stop: mpsc::Sender<()>,
     thread: JoinHandle<Instant>,
 }
 
 impl Releaser {
-    pub(super) fn start(holder: File, limit: Duration) -> Self {
+    pub(crate) fn start(holder: File, limit: Duration) -> Self {
         let (stop, stopped) = mpsc::channel::<()>();
         let thread = std::thread::spawn(move || {
             let _ = stopped.recv_timeout(limit);
@@ -144,7 +143,7 @@ impl Releaser {
         Self { stop, thread }
     }
 
-    pub(super) fn finish(self) -> Instant {
+    pub(crate) fn finish(self) -> Instant {
         let _ = self.stop.send(());
         self.thread.join().expect("releaser")
     }

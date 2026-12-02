@@ -9,17 +9,15 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+mod common;
+
+use common::{ScratchDir, settings_in};
 use ownserp_core::{
     Metrics, Overrides, OwnserpHandler, SKILL_URI, Settings, ToolContext, serve_io, skill_markdown,
     tool_definitions,
 };
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-
-#[path = "../src/server/scratch_dir.rs"]
-mod scratch_dir;
-
-use scratch_dir::ScratchDir;
 
 const ANSWER_WAIT: Duration = Duration::from_secs(20);
 const STATELESS_VERSION: &str = "2026-07-28";
@@ -31,6 +29,7 @@ struct Session {
     metrics: Arc<Metrics>,
     settings: Settings,
     skipped: Vec<Value>,
+    server: tokio::task::JoinHandle<ownserp_core::Result<()>>,
     _scratch: ScratchDir,
 }
 
@@ -56,16 +55,13 @@ impl Session {
 
     fn connect(label: &str, base_url: &str) -> Self {
         let scratch = ScratchDir::new(label);
-        let settings = Settings::load_with_keychain(
-            Overrides {
-                profile: Some(scratch.profile()),
-                ledger_dir: Some(scratch.path().to_path_buf()),
-                cache_ttl_secs: Some(0),
-                enable_batch: Some(false),
-                ..Overrides::default()
-            },
+        let settings = settings_in(
+            &scratch,
             |name| (name == "SERPER_API_KEY").then(|| "test-key".to_owned()),
-            || Ok(None),
+            |overrides| Overrides {
+                enable_batch: Some(false),
+                ..overrides
+            },
         )
         .expect("settings");
         let context = ToolContext::with_base_url(settings.clone(), base_url).expect("context");
@@ -73,7 +69,7 @@ impl Session {
         let metrics = handler.metrics();
         let (client_side, server_side) = tokio::io::duplex(1 << 20);
         let (server_read, server_write) = tokio::io::split(server_side);
-        tokio::spawn(serve_io(
+        let server = tokio::spawn(serve_io(
             handler,
             server_read,
             server_write,
@@ -86,6 +82,7 @@ impl Session {
             metrics,
             settings,
             skipped: Vec::new(),
+            server,
             _scratch: scratch,
         }
     }
@@ -346,4 +343,54 @@ async fn a_cancelled_in_flight_call_ends_promptly() {
         session.skipped
     );
     assert_ne!(next["result"]["isError"], true, "{next}");
+}
+
+#[tokio::test]
+async fn closing_stdin_mid_call_records_the_row_before_the_server_returns() {
+    let upstream = wiremock::MockServer::start().await;
+    wiremock::Mock::given(wiremock::matchers::method("POST"))
+        .respond_with(
+            wiremock::ResponseTemplate::new(200)
+                .set_body_json(json!({"organic": [], "credits": 1}))
+                .set_delay(Duration::from_millis(500)),
+        )
+        .mount(&upstream)
+        .await;
+    let (mut session, _) = Session::open("stdin-closed", &upstream.uri()).await;
+    session
+        .send(json!({
+            "jsonrpc": "2.0",
+            "id": 7,
+            "method": "tools/call",
+            "params": {"name": "search", "arguments": {"q": "slow"}}
+        }))
+        .await;
+    let started = std::time::Instant::now();
+    while session.metrics.snapshot().2 == 0 {
+        assert!(started.elapsed() < ANSWER_WAIT, "the call never started");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    session.writer.shutdown().await.expect("close stdin");
+    tokio::time::timeout(ANSWER_WAIT, &mut session.server)
+        .await
+        .expect("the server returns once stdin closes")
+        .expect("the server task")
+        .expect("a clean session end");
+    let ledger = ownserp_core::ledger_file_path(session.settings.ledger_dir());
+    let text = std::fs::read_to_string(&ledger).expect("the ledger exists");
+    let rows: Vec<Value> = text
+        .lines()
+        .map(|line| serde_json::from_str(line).expect("row"))
+        .collect();
+    assert_eq!(rows.len(), 1, "{text}");
+    assert_eq!(rows[0]["tool"], "search", "{text}");
+    assert_eq!(rows[0]["credits_estimated"], 1, "{text}");
+    assert!(
+        rows[0]["credits_actual"].is_null() || rows[0]["credits_actual"] == 1,
+        "{text}"
+    );
+    assert_eq!(
+        ownserp_core::verify(&ledger).expect("the chain verifies"),
+        1
+    );
 }

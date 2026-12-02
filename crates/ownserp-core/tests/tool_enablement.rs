@@ -9,9 +9,11 @@
 use ownserp_core::{CancellationToken, OwnserpHandler, tool_catalog};
 use serde_json::{Map, Value, json};
 
+mod common;
 mod live_server;
 
-use live_server::{Reply, ScratchDir, TOKEN, exchange, request, serving_settings, start};
+use common::ScratchDir;
+use live_server::{Reply, TOKEN, exchange, request, serving_settings, start};
 
 const DISABLED: &str = "ownserp.tool_disabled";
 const UNKNOWN: &str = "ownserp.tool_not_found";

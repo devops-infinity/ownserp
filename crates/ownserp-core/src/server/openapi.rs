@@ -247,7 +247,8 @@ mod tests {
     use std::sync::Arc;
 
     use super::*;
-    use crate::server::test_support::{ScratchDir, test_settings};
+    use crate::scratch_dir::ScratchDir;
+    use crate::server::test_support::test_settings;
 
     fn collect_refs(value: &Value, found: &mut Vec<String>) {
         match value {

@@ -173,6 +173,10 @@ mod tests {
     use std::sync::Arc;
 
     use super::*;
+    use crate::config::test_support::settings_in;
+    use crate::ledger::testing::{Releaser, exclusive_holder};
+    use crate::scratch_dir::ScratchDir;
+    use crate::test_upstream::delayed_search_upstream;
 
     #[test]
     fn a_budget_refusal_body_carries_typed_next_calls() {
@@ -203,30 +207,14 @@ mod tests {
 
     #[tokio::test(flavor = "current_thread")]
     async fn a_held_ledger_lock_does_not_stall_the_async_thread() {
-        let dir = std::env::temp_dir().join(format!("ownserp-reserve-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).expect("temp dir");
-        let profile = dir.join("profile.toml");
-        std::fs::write(&profile, "session_budget_credits = 100\n").expect("profile");
-        let settings = Settings::load(crate::config::Overrides {
-            profile: Some(profile),
-            ledger_dir: Some(dir.clone()),
-            cache_ttl_secs: Some(0),
-            ..crate::config::Overrides::default()
-        })
-        .expect("settings");
+        let scratch = ScratchDir::new("reserve");
+        std::fs::write(scratch.profile(), "session_budget_credits = 100\n").expect("profile");
+        let settings = settings_in(&scratch, &[], |overrides| overrides);
         let context = ToolContext::new(settings).expect("context");
-        let path = context.ledger.path().to_owned();
-        let holder = std::fs::OpenOptions::new()
-            .read(true)
-            .append(true)
-            .open(&path)
-            .expect("holder");
-        holder.try_lock().expect("exclusive lock");
-        let releaser = std::thread::spawn(move || {
-            std::thread::sleep(std::time::Duration::from_millis(300));
-            let _ = holder.unlock();
-        });
+        let releaser = Releaser::start(
+            exclusive_holder(context.ledger.path()),
+            std::time::Duration::from_millis(300),
+        );
 
         let ticks = Arc::new(std::sync::atomic::AtomicU32::new(0));
         let counter = Arc::clone(&ticks);
@@ -247,50 +235,27 @@ mod tests {
             "the async thread stalled while the file lock was held: {observed} ticks"
         );
         ticker.abort();
-        let _ = releaser.join();
-        let _ = std::fs::remove_dir_all(&dir);
+        releaser.finish();
     }
 
     fn keyed_context(
         label: &str,
         base_url: &str,
         cache_ttl_secs: u64,
-    ) -> (ToolContext, std::path::PathBuf) {
-        let dir =
-            std::env::temp_dir().join(format!("ownserp-flight-{label}-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).expect("temp dir");
-        let profile = dir.join("profile.toml");
-        std::fs::write(&profile, "").expect("profile");
-        let settings = Settings::load_with_keychain(
+    ) -> (ToolContext, ScratchDir) {
+        let scratch = ScratchDir::new(label);
+        let settings = settings_in(&scratch, &[("SERPER_API_KEY", "test-key")], |overrides| {
             crate::config::Overrides {
-                profile: Some(profile),
-                ledger_dir: Some(dir.clone()),
                 cache_ttl_secs: Some(cache_ttl_secs),
-                ..crate::config::Overrides::default()
-            },
-            |name| (name == "SERPER_API_KEY").then(|| "test-key".to_owned()),
-            || Ok(None),
-        )
-        .expect("settings");
+                ..overrides
+            }
+        });
         let context = ToolContext::with_base_url(settings, base_url).expect("context");
-        (context, dir)
+        (context, scratch)
     }
 
     async fn slow_upstream(status: u16) -> wiremock::MockServer {
-        let server = wiremock::MockServer::start().await;
-        wiremock::Mock::given(wiremock::matchers::method("POST"))
-            .and(wiremock::matchers::path("/search"))
-            .respond_with(
-                wiremock::ResponseTemplate::new(status)
-                    .set_body_json(serde_json::json!({
-                        "organic": [{"title": "first", "link": "https://a.example/", "position": 1}]
-                    }))
-                    .set_delay(std::time::Duration::from_millis(300)),
-            )
-            .mount(&server)
-            .await;
-        server
+        delayed_search_upstream(std::time::Duration::from_millis(300), status).await
     }
 
     fn served_from_cache(result: &CallToolResult) -> bool {
@@ -324,7 +289,7 @@ mod tests {
     async fn identical_concurrent_searches_make_one_upstream_request() {
         for cache_ttl_secs in [0, 60] {
             let server = slow_upstream(200).await;
-            let (ctx, dir) = keyed_context(
+            let (ctx, _scratch) = keyed_context(
                 &format!("shared-{cache_ttl_secs}"),
                 &server.uri(),
                 cache_ttl_secs,
@@ -349,27 +314,25 @@ mod tests {
             if cache_ttl_secs == 0 {
                 assert_eq!(ctx.cache.usage().0, 0, "a disabled cache must stay empty");
             }
-            let _ = std::fs::remove_dir_all(dir);
         }
     }
 
     #[tokio::test]
     async fn a_waiter_makes_its_own_call_when_the_first_call_fails() {
         let server = slow_upstream(400).await;
-        let (ctx, dir) = keyed_context("fallback", &server.uri(), 60);
+        let (ctx, _scratch) = keyed_context("fallback", &server.uri(), 60);
         let arguments = same_words();
         let (first, second) = two_concurrent_searches(&ctx, &arguments).await;
         assert_eq!(first.is_error, Some(true));
         assert_eq!(second.is_error, Some(true));
         let requests = server.received_requests().await.expect("recording");
         assert_eq!(requests.len(), 2);
-        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[tokio::test]
     async fn a_cancelled_waiter_returns_at_once_while_the_first_call_finishes() {
         let server = slow_upstream(200).await;
-        let (ctx, dir) = keyed_context("cancelled-waiter", &server.uri(), 0);
+        let (ctx, _scratch) = keyed_context("cancelled-waiter", &server.uri(), 0);
         let arguments = same_words();
         let waiter_cancel = CancellationToken::new();
         let leader_cancel = CancellationToken::new();
@@ -400,13 +363,12 @@ mod tests {
             waited < std::time::Duration::from_millis(250),
             "the waiter took {waited:?}"
         );
-        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[tokio::test]
     async fn a_cancelled_leader_hands_over_to_one_waiter_instead_of_all_of_them() {
         let server = slow_upstream(200).await;
-        let (ctx, dir) = keyed_context("re-elect", &server.uri(), 0);
+        let (ctx, _scratch) = keyed_context("re-elect", &server.uri(), 0);
         let arguments = same_words();
         let leader_cancel = CancellationToken::new();
         let signal = leader_cancel.clone();
@@ -451,7 +413,6 @@ mod tests {
             2,
             "the cancelled leader and exactly one successor reach the upstream"
         );
-        let _ = std::fs::remove_dir_all(dir);
     }
 
     async fn redirect_upstream(resolve_status: u16, resolved_link: &str) -> wiremock::MockServer {
@@ -476,14 +437,13 @@ mod tests {
     }
 
     async fn searches_sent_for_two_calls(label: &str, server: &wiremock::MockServer) -> usize {
-        let (ctx, dir) = keyed_context(label, &server.uri(), 60);
+        let (ctx, _scratch) = keyed_context(label, &server.uri(), 60);
         let arguments = same_words();
         for _ in 0..2 {
             let result = call(&ctx, "search", Some(&arguments), &CancellationToken::new()).await;
             assert_ne!(result.is_error, Some(true), "{result:?}");
         }
         let requests = server.received_requests().await.expect("recording");
-        let _ = std::fs::remove_dir_all(dir);
         requests
             .iter()
             .filter(|request| request.url.path() == "/search")
@@ -524,7 +484,7 @@ mod tests {
                 .mount(&server)
                 .await;
         }
-        let (ctx, dir) = keyed_context("free-failure", &server.uri(), 0);
+        let (ctx, _scratch) = keyed_context("free-failure", &server.uri(), 0);
         let calls = [
             (
                 "resolve",
@@ -546,6 +506,5 @@ mod tests {
             );
         }
         assert_eq!(ledger.matches("\"status\":\"error:").count(), 3, "{ledger}");
-        let _ = std::fs::remove_dir_all(dir);
     }
 }

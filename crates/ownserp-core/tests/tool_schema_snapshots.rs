@@ -9,6 +9,7 @@
 use ownserp_core::{SPECS, tool_catalog};
 use serde_json::{Value, json};
 
+mod common;
 mod live_server;
 
 use live_server::{TOKEN, exchange, request, start};

@@ -6,34 +6,18 @@
     reason = "a fuzz property fails loudly on any value it did not expect"
 )]
 
-#[path = "../src/ledger/scratch.rs"]
-mod scratch;
+mod common;
 
 use std::path::{Path, PathBuf};
-use std::sync::LazyLock;
 
+use common::{SCRATCH, overrides};
 use ownserp_core::{Error, Overrides, Settings};
 use proptest::prelude::*;
-use scratch::ScratchDir;
 use secrecy::ExposeSecret;
 
 const CASES: u32 = 2500;
 const TOKENS: &str = "OWNSERP_BEARER_TOKENS";
 const TOKEN_FILE: &str = "OWNSERP_BEARER_TOKEN_FILE";
-
-static SCRATCH: LazyLock<ScratchDir> = LazyLock::new(|| {
-    let dir = ScratchDir::new("fuzz-bearer-tokens");
-    std::fs::write(dir.join("profile.toml"), "").expect("profile");
-    dir
-});
-
-fn overrides(dir: &Path) -> Overrides {
-    Overrides {
-        profile: Some(dir.join("profile.toml")),
-        ledger_dir: Some(dir.join("ledger")),
-        ..Overrides::default()
-    }
-}
 
 fn environment(variable: &'static str, raw: String) -> impl Fn(&str) -> Option<String> {
     move |name| {

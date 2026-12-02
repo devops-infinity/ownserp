@@ -213,7 +213,7 @@ fn lock_down_key_dir(dir: &Path) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::test_support::ScratchDir;
+    use crate::scratch_dir::ScratchDir;
 
     fn fresh_dir(label: &str) -> ScratchDir {
         let dir = ScratchDir::new(&format!("hash-key-{label}"));

@@ -473,12 +473,12 @@ mod tests {
     use crate::ledger::reservations::{
         RESERVATION_STALE_AFTER, Timing, board_path, temp_path, unix_millis,
     };
-    use crate::ledger::scratch::ScratchDir;
     use crate::ledger::testing::{
         append_raw, exclusive_holder, line_of, open_timed, plant_claim, record, row_with,
         wait_until, write_rows,
     };
     use crate::ledger::{Ledger, LedgerState, ReservationState};
+    use crate::scratch_dir::ScratchDir;
 
     const STALE_MS: u64 = 600_000;
 

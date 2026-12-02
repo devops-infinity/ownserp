@@ -497,8 +497,9 @@ mod tests {
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
     use super::*;
+    use crate::scratch_dir::ScratchDir;
     use crate::server::OwnserpHandler;
-    use crate::server::test_support::{ScratchDir, test_settings};
+    use crate::server::test_support::test_settings;
 
     const TOKEN: &str = "0123456789abcdefghijklmnopqrstuvwxyzABCD";
     const NAMED_TOKEN: &str = concat!("rest:", "0123456789abcdefghijklmnopqrstuvwxyzABCD");

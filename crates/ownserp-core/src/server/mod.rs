@@ -1,8 +1,6 @@
 mod http;
 mod openapi;
 mod rest;
-#[cfg(test)]
-mod scratch_dir;
 mod stdio;
 #[cfg(test)]
 mod test_support;
@@ -615,8 +613,9 @@ async fn finish_signal(registration: std::io::Result<()>) {
 
 #[cfg(test)]
 mod tests {
-    use super::test_support::{ScratchDir, test_settings};
+    use super::test_support::test_settings;
     use super::*;
+    use crate::scratch_dir::ScratchDir;
 
     fn cancelled_result() -> rmcp::model::CallToolResult {
         rmcp::model::CallToolResult::structured_error(crate::error::Error::Cancelled.to_json())
@@ -841,15 +840,8 @@ mod tests {
 
     #[tokio::test]
     async fn a_short_deadline_ends_a_slow_upstream_call_promptly() {
-        let server = wiremock::MockServer::start().await;
-        wiremock::Mock::given(wiremock::matchers::method("POST"))
-            .respond_with(
-                wiremock::ResponseTemplate::new(200)
-                    .set_body_json(serde_json::json!({"organic": []}))
-                    .set_delay(Duration::from_secs(30)),
-            )
-            .mount(&server)
-            .await;
+        let server =
+            crate::test_upstream::delayed_search_upstream(Duration::from_secs(30), 200).await;
         let (handler, _scratch) = handler_at("short-deadline", &server.uri());
         let handler = handler.with_deadline_cap(Duration::from_millis(100));
         let arguments = serde_json::json!({"q": "slow"})

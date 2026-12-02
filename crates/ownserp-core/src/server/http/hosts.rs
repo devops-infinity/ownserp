@@ -149,7 +149,7 @@ mod tests {
 
     use super::super::test_support::{json_of, probe, state};
     use super::*;
-    use crate::server::test_support::ScratchDir;
+    use crate::scratch_dir::ScratchDir;
     use axum::Router;
     use axum::body::Body;
     use axum::http::Request as HttpRequest;

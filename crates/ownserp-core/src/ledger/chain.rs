@@ -633,9 +633,9 @@ mod tests {
 
     use super::{GENESIS, MAX_LINE_BYTES, chain_hash};
     use crate::error::Error;
-    use crate::ledger::scratch::ScratchDir;
     use crate::ledger::testing::{append_raw, line_of, record, row_with, write_rows};
     use crate::ledger::{Ledger, LedgerRow, LedgerState, verify};
+    use crate::scratch_dir::ScratchDir;
 
     fn rewrite_in_place(path: &Path, bytes: &[u8]) {
         let mut file = OpenOptions::new()

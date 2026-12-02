@@ -617,11 +617,13 @@ fn longest_call_deadline(settings: &Settings) -> Duration {
 #[cfg(test)]
 mod tests {
     use super::test_support::{
-        ALPHA, KEY_ENV, answer_to, delayed_upstream, full_app, get_with, handler_against, json_of,
-        ledger_rows, upstream_count, wait_until,
+        ALPHA, KEY_ENV, answer_to, full_app, get_with, handler_against, json_of, ledger_rows,
+        upstream_count, wait_until,
     };
     use super::*;
-    use crate::server::test_support::{ScratchDir, test_settings};
+    use crate::scratch_dir::ScratchDir;
+    use crate::server::test_support::test_settings;
+    use crate::test_upstream::delayed_search_upstream;
     use axum::body::Body;
     use axum::http::Request as HttpRequest;
     use axum::http::header::RETRY_AFTER;
@@ -1095,7 +1097,7 @@ mod tests {
     #[tokio::test]
     async fn a_client_that_hangs_up_mid_call_still_leaves_one_ledger_row() {
         let scratch = ScratchDir::new("hangup");
-        let upstream = delayed_upstream(Duration::from_millis(300)).await;
+        let upstream = delayed_search_upstream(Duration::from_millis(300), 200).await;
         let (handler, settings) = handler_against(&scratch, &[KEY_ENV], &upstream.uri());
         let ledger = ledger_file(&settings);
         let (address, server) = start(
@@ -1128,7 +1130,7 @@ mod tests {
     #[tokio::test]
     async fn a_shutdown_lets_a_running_call_finish_before_it_cancels() {
         let scratch = ScratchDir::new("drain");
-        let upstream = delayed_upstream(Duration::from_secs(1)).await;
+        let upstream = delayed_search_upstream(Duration::from_secs(1), 200).await;
         let (handler, settings) = handler_against(&scratch, &[KEY_ENV], &upstream.uri());
         let ledger = ledger_file(&settings);
         let timing = ShutdownTiming {
@@ -1245,7 +1247,7 @@ mod tests {
     #[tokio::test]
     async fn readiness_drops_on_a_damaged_ledger_and_returns_once_it_is_repaired() {
         let scratch = ScratchDir::new("ready-heal");
-        let upstream = delayed_upstream(Duration::ZERO).await;
+        let upstream = delayed_search_upstream(Duration::ZERO, 200).await;
         let (handler, settings) =
             handler_against(&scratch, &[KEY_ENV, BUDGET_ENV], &upstream.uri());
         let ledger = ledger_file(&settings);
@@ -1302,7 +1304,7 @@ mod tests {
     #[tokio::test]
     async fn an_mcp_client_that_hangs_up_mid_call_leaves_one_row_and_no_held_slot() {
         let scratch = ScratchDir::new("mcp-hangup");
-        let upstream = delayed_upstream(Duration::from_millis(500)).await;
+        let upstream = delayed_search_upstream(Duration::from_millis(500), 200).await;
         let (handler, settings) = handler_against(&scratch, &[KEY_ENV], &upstream.uri());
         let ledger = ledger_file(&settings);
         let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();

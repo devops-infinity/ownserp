@@ -1,4 +1,4 @@
-use std::io::{Read, Write};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -264,15 +264,9 @@ fn read_text(path: &Path) -> std::result::Result<Option<String>, BoardFault> {
             }));
         }
     };
-    let mut bytes = Vec::new();
-    file.take(MAX_FILE_BYTES.saturating_add(1))
-        .read_to_end(&mut bytes)
-        .map_err(|source| BoardFault::Unreadable(io("reading the reservation file")(source)))?;
-    if bytes.len() as u64 > MAX_FILE_BYTES {
-        return Err(BoardFault::Damaged(format!(
-            "it passes the {MAX_FILE_BYTES} byte cap"
-        )));
-    }
+    let bytes = crate::fs_read::read_capped(file, MAX_FILE_BYTES)
+        .map_err(|source| BoardFault::Unreadable(io("reading the reservation file")(source)))?
+        .ok_or_else(|| BoardFault::Damaged(format!("it passes the {MAX_FILE_BYTES} byte cap")))?;
     String::from_utf8(bytes)
         .map(Some)
         .map_err(|_| BoardFault::Damaged("it is not UTF-8 text".to_owned()))
@@ -332,9 +326,9 @@ mod tests {
 
     use super::{Claim, RESERVATION_STALE_AFTER, Timing, board_path, millis, unix_millis};
     use crate::error::Error;
-    use crate::ledger::scratch::ScratchDir;
     use crate::ledger::testing::{open_pair, open_timed, record, record_cost, wait_until};
     use crate::ledger::{Ledger, LedgerRow, rotate, verify};
+    use crate::scratch_dir::ScratchDir;
 
     const SHORT: Timing = Timing {
         refresh_after: Duration::from_millis(50),

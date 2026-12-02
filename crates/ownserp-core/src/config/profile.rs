@@ -155,7 +155,8 @@ fn read_profile(path: &Path) -> Result<Profile> {
 mod tests {
     use super::*;
     use crate::config::Overrides;
-    use crate::config::test_support::{ScratchDir, base_overrides, load, load_overrides};
+    use crate::config::test_support::{base_overrides, load, load_overrides};
+    use crate::scratch_dir::ScratchDir;
 
     #[test]
     fn an_absent_variable_falls_back_to_the_profile() {

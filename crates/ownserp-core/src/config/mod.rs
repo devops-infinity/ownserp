@@ -852,8 +852,9 @@ impl std::fmt::Debug for Settings {
 
 #[cfg(test)]
 mod tests {
-    use super::test_support::{ScratchDir, base_overrides, environment, load};
+    use super::test_support::{base_overrides, environment, load};
     use super::*;
+    use crate::scratch_dir::ScratchDir;
 
     #[test]
     fn the_debug_output_never_carries_the_key() {

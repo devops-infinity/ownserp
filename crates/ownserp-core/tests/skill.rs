@@ -135,7 +135,8 @@ fn reading_any_other_uri_is_an_invalid_params_error() {
 fn the_server_declares_resources_and_points_at_the_skill() {
     use rmcp::ServerHandler;
 
-    let handler = OwnserpHandler::new(common::settings("skill")).expect("handler");
+    let scratch = common::ScratchDir::new("skill");
+    let handler = OwnserpHandler::new(common::settings(&scratch)).expect("handler");
     let info = handler.get_info();
     assert!(info.capabilities.resources.is_some());
     assert!(info.capabilities.tools.is_some());

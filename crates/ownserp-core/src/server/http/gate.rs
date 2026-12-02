@@ -225,7 +225,7 @@ mod tests {
     use super::super::MAX_CONCURRENT_REQUESTS;
     use super::super::test_support::{KEY_ENV, full_app, get_with, json_of, probe_app, state};
     use super::*;
-    use crate::server::test_support::ScratchDir;
+    use crate::scratch_dir::ScratchDir;
     use axum::http::Request as HttpRequest;
     use serde_json::json;
     use tower::ServiceExt;

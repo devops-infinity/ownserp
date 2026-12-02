@@ -6,6 +6,7 @@
     reason = "a test fails loudly on any value it did not expect"
 )]
 
+mod common;
 mod live_server;
 
 use live_server::{Reply, TOKEN, exchange, start};

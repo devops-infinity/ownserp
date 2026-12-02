@@ -116,10 +116,9 @@ pub(super) fn ledger_dir(
 mod tests {
     use std::path::{Path, PathBuf};
 
-    use crate::config::test_support::{
-        ScratchDir, base_overrides, environment, load, load_overrides,
-    };
+    use crate::config::test_support::{base_overrides, environment, load, load_overrides};
     use crate::config::{Overrides, SettingSource, Settings};
+    use crate::scratch_dir::ScratchDir;
 
     #[cfg(unix)]
     #[test]

@@ -6,15 +6,14 @@
     reason = "a fuzz property fails loudly on any value it did not expect"
 )]
 
-#[path = "../src/ledger/scratch.rs"]
-mod scratch;
+mod common;
 
 use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
 
+use common::{SCRATCH, ledger_record};
 use ownserp_core::{CallRecord, Error, Ledger, LedgerInspection, LedgerState, verify};
 use proptest::prelude::*;
-use scratch::ScratchDir;
 
 const CASES: u32 = 2000;
 const SEED_ROWS: u32 = 4;
@@ -24,26 +23,22 @@ struct Seed {
     line_ends: Vec<usize>,
 }
 
-static SCRATCH: LazyLock<ScratchDir> = LazyLock::new(|| ScratchDir::new("fuzz-ledger"));
-
 static SEED: LazyLock<Seed> = LazyLock::new(|| {
     let path = SCRATCH.join("seed.jsonl");
     let ledger = Ledger::open(&path).expect("seed ledger");
     for index in 1..=SEED_ROWS {
         ledger
             .append(CallRecord {
-                tool: format!("search-\u{e9}\u{4e00}-{index}"),
                 endpoint: "/search".to_owned(),
                 args_hash: format!("{index:064x}"),
                 credits_estimated: index,
                 credits_actual: (index % 2 == 0).then_some(index * 2),
-                batch_multiplier: 1,
                 duration_ms: u64::from(index),
-                status: "ok".to_owned(),
                 response_bytes: 10,
                 tokens: 3,
                 tokens_saved: 1,
                 cache_hit: index == 3,
+                ..ledger_record(&format!("search-\u{e9}\u{4e00}-{index}"))
             })
             .expect("seed row");
     }

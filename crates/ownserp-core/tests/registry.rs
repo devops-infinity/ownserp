@@ -11,14 +11,16 @@ use std::collections::BTreeSet;
 
 use std::time::Duration;
 
-use ownserp_core::{MAX_RESULT_BYTES, Overrides, OwnserpHandler, SPECS, Settings, tool_catalog};
+use common::{ScratchDir, no_env, settings_in};
+use ownserp_core::{MAX_RESULT_BYTES, Overrides, OwnserpHandler, SPECS, tool_catalog};
 use serde_json::{Map, Value};
 
 const MAX_INPUT_SCHEMA_BYTES: usize = 3_200;
 
 #[test]
 fn catalog_tools_have_unique_plain_names_and_complete_schemas() {
-    let handler = OwnserpHandler::new(common::settings("catalog")).expect("handler");
+    let scratch = ScratchDir::new("catalog");
+    let handler = OwnserpHandler::new(common::settings(&scratch)).expect("handler");
     let tools = handler.tools();
     assert_eq!(tools.len(), 17, "batch stays disabled by default");
     let mut names = BTreeSet::new();
@@ -102,7 +104,8 @@ fn catalog_tools_have_unique_plain_names_and_complete_schemas() {
 fn the_server_info_declares_tools_and_both_protocol_versions() {
     use rmcp::ServerHandler;
 
-    let handler = OwnserpHandler::new(common::settings("info")).expect("handler");
+    let scratch = ScratchDir::new("info");
+    let handler = OwnserpHandler::new(common::settings(&scratch)).expect("handler");
     let info = handler.get_info();
     assert!(info.capabilities.tools.is_some());
     assert!(info.instructions.is_some());
@@ -123,7 +126,8 @@ fn the_server_info_declares_tools_and_both_protocol_versions() {
 
 #[test]
 fn catalog_fits_the_measured_budget() {
-    let handler = OwnserpHandler::new(common::settings("budget")).expect("handler");
+    let scratch = ScratchDir::new("budget");
+    let handler = OwnserpHandler::new(common::settings(&scratch)).expect("handler");
     let bytes = serde_json::to_vec(handler.tools()).expect("serialize catalog");
     assert!(
         bytes.len() < 64_000,
@@ -134,23 +138,16 @@ fn catalog_fits_the_measured_budget() {
 
 #[test]
 fn the_batch_tool_appears_only_when_enabled() {
-    let base = common::settings("gate");
-    let handler = OwnserpHandler::new(base).expect("handler");
+    let base = ScratchDir::new("gate");
+    let handler = OwnserpHandler::new(common::settings(&base)).expect("handler");
     assert!(!handler.tools().iter().any(|tool| tool.name == "batch"));
 
-    let dir =
-        std::env::temp_dir().join(format!("ownserp-test-batch-enabled-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).expect("temp dir");
-    let profile = dir.join("profile.toml");
-    std::fs::write(&profile, "").expect("profile");
-    let overrides = Overrides {
+    let scratch = ScratchDir::new("batch-enabled");
+    let enabled = settings_in(&scratch, no_env, |overrides| Overrides {
         enable_batch: Some(true),
-        ledger_dir: Some(dir),
-        profile: Some(profile),
-        cache_ttl_secs: Some(0),
-        ..Overrides::default()
-    };
-    let enabled = Settings::load(overrides).expect("settings");
+        ..overrides
+    })
+    .expect("settings");
     let handler = OwnserpHandler::new(enabled).expect("handler");
     let batch = handler
         .tools()
@@ -310,7 +307,8 @@ fn every_tool_publishes_its_result_cap_and_annotation_title() {
 
 #[test]
 fn resolve_gets_a_longer_deadline_than_a_search() {
-    let settings = common::settings("deadline");
+    let scratch = ScratchDir::new("deadline");
+    let settings = common::settings(&scratch);
     let deadline = |name: &str| {
         SPECS
             .iter()

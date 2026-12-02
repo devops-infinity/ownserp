@@ -305,7 +305,7 @@ fn constant_time_eq(left: &[u8], right: &[u8]) -> bool {
 mod tests {
     use super::super::test_support::{json_of, peer, probe, probe_app, probe_with_token, state};
     use super::*;
-    use crate::server::test_support::ScratchDir;
+    use crate::scratch_dir::ScratchDir;
     use axum::body::Body;
     use axum::http::Request as HttpRequest;
     use axum::http::header::RETRY_AFTER;

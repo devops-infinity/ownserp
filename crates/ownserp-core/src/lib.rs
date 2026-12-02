@@ -20,8 +20,12 @@ mod ledger;
 mod projection;
 mod prompts;
 mod response;
+#[cfg(test)]
+mod scratch_dir;
 mod server;
 mod skill;
+#[cfg(test)]
+mod test_upstream;
 mod text;
 mod tools;
 mod trace;

@@ -348,14 +348,13 @@ mod tests {
             endpoint: "/search".to_owned(),
             args_hash: "0".repeat(64),
             credits_estimated: 1,
-            credits_actual: None,
             batch_multiplier: 1,
             duration_ms: 2,
             status: "ok".to_owned(),
             response_bytes: 10,
             tokens: 2,
             tokens_saved: 1,
-            cache_hit: false,
+            ..CallRecord::default()
         }
     }
 

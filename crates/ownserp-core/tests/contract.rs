@@ -5,12 +5,31 @@
     clippy::indexing_slicing
 )]
 
-use ownserp_core::{Overrides, Settings, ToolContext};
+mod common;
+
+use ownserp_core::ToolContext;
 
 mod contexts {
-    use super::*;
+    use std::ops::Deref;
 
-    pub(crate) fn context(label: &str, base_url: &str, cache_ttl_secs: u64) -> ToolContext {
+    use ownserp_core::{Overrides, Settings, ToolContext};
+
+    use crate::common::{ScratchDir, no_env, settings_in};
+
+    pub(crate) struct Scoped {
+        ctx: ToolContext,
+        _scratch: ScratchDir,
+    }
+
+    impl Deref for Scoped {
+        type Target = ToolContext;
+
+        fn deref(&self) -> &ToolContext {
+            &self.ctx
+        }
+    }
+
+    pub(crate) fn context(label: &str, base_url: &str, cache_ttl_secs: u64) -> Scoped {
         context_with(label, base_url, cache_ttl_secs, false)
     }
 
@@ -19,48 +38,48 @@ mod contexts {
         base_url: &str,
         cache_ttl_secs: u64,
         enable_batch: bool,
-    ) -> ToolContext {
-        let dir =
-            std::env::temp_dir().join(format!("ownserp-contract-{}-{label}", std::process::id()));
-        std::fs::create_dir_all(&dir).expect("temp dir");
-        let profile = dir.join("profile.toml");
-        std::fs::write(&profile, "").expect("profile");
-        let settings = Settings::load(Overrides {
-            profile: Some(profile),
-            ledger_dir: Some(dir),
+    ) -> Scoped {
+        let scratch = ScratchDir::new(label);
+        let settings = settings_in(&scratch, test_key, |overrides| Overrides {
             cache_ttl_secs: Some(cache_ttl_secs),
             enable_batch: Some(enable_batch),
-            ..Overrides::default()
+            ..overrides
         })
         .expect("settings load");
-        connected(settings, base_url)
+        connected(scratch, settings, Some(base_url))
     }
 
-    pub(crate) fn context_with_profile(
-        label: &str,
-        base_url: &str,
-        profile_text: &str,
-    ) -> ToolContext {
-        let dir = std::env::temp_dir().join(format!("ownserp-{label}-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).expect("temp dir");
-        let profile = dir.join("profile.toml");
-        std::fs::write(&profile, profile_text).expect("profile");
-        let settings = Settings::load(Overrides {
-            profile: Some(profile),
-            ledger_dir: Some(dir.join("ledger")),
-            cache_ttl_secs: Some(0),
-            ..Overrides::default()
-        })
-        .expect("settings");
-        connected(settings, base_url)
+    pub(crate) fn context_with_profile(label: &str, base_url: &str, profile_text: &str) -> Scoped {
+        let scratch = ScratchDir::new(label);
+        std::fs::write(scratch.profile(), profile_text).expect("profile");
+        let settings = settings_in(&scratch, test_key, |overrides| overrides).expect("settings");
+        connected(scratch, settings, Some(base_url))
     }
 
-    fn connected(settings: Settings, base_url: &str) -> ToolContext {
-        ToolContext::with_base_url(settings, base_url).expect("context")
+    pub(crate) fn keyless_context(label: &str, base_url: Option<&str>) -> Scoped {
+        let scratch = ScratchDir::new(label);
+        let settings = settings_in(&scratch, no_env, |overrides| overrides).expect("settings load");
+        connected(scratch, settings, base_url)
+    }
+
+    fn test_key(name: &str) -> Option<String> {
+        (name == "SERPER_API_KEY").then(|| "test-key".to_owned())
+    }
+
+    fn connected(scratch: ScratchDir, settings: Settings, base_url: Option<&str>) -> Scoped {
+        let ctx = match base_url {
+            Some(base_url) => ToolContext::with_base_url(settings, base_url),
+            None => ToolContext::new(settings),
+        }
+        .expect("context");
+        Scoped {
+            ctx,
+            _scratch: scratch,
+        }
     }
 }
 
-use contexts::{context, context_with, context_with_profile};
+use contexts::{context, context_with, context_with_profile, keyless_context};
 use ownserp_core::call_tool;
 use ownserp_core::{AnswerBox, KnowledgeGraph, OrganicItem, PeopleAlsoAsk};
 use serde_json::{Map, Value, json};
@@ -1154,25 +1173,6 @@ async fn a_batch_above_the_query_limit_is_refused_before_any_request() {
     assert!(requests.is_empty(), "no query may reach the upstream");
 }
 
-fn keyed_context(label: &str, base_url: &str) -> ToolContext {
-    let dir = std::env::temp_dir().join(format!("ownserp-keyed-{}-{label}", std::process::id()));
-    std::fs::create_dir_all(&dir).expect("temp dir");
-    let profile = dir.join("profile.toml");
-    std::fs::write(&profile, "").expect("profile");
-    let settings = Settings::load_with_keychain(
-        Overrides {
-            profile: Some(profile),
-            ledger_dir: Some(dir),
-            cache_ttl_secs: Some(0),
-            ..Overrides::default()
-        },
-        |name| (name == "SERPER_API_KEY").then(|| "test-key".to_owned()),
-        || Ok(None),
-    )
-    .expect("settings load");
-    ToolContext::with_base_url(settings, base_url).expect("context")
-}
-
 async fn live_usage(ctx: &ToolContext) -> Value {
     let value = call(ctx, "usage", json!({"live": true})).await;
     assert_eq!(value.get("isError"), Some(&Value::Bool(false)), "{value}");
@@ -1190,7 +1190,7 @@ async fn a_live_usage_call_reads_the_account_balance() {
         ResponseTemplate::new(200).set_body_json(json!({"credits": 1234})),
     )
     .await;
-    let body = live_usage(&keyed_context("live-balance", &server.uri())).await;
+    let body = live_usage(&context("live-balance", &server.uri(), 0)).await;
     assert_eq!(body.get("liveBalance").and_then(Value::as_u64), Some(1234));
     assert!(body.get("liveBalanceError").is_none(), "{body}");
 }
@@ -1205,17 +1205,13 @@ async fn a_live_usage_call_names_why_the_balance_was_not_read() {
     )
     .await;
     let cases = [
+        (context("live-refused", &refused.uri(), 0), "answered 401"),
         (
-            keyed_context("live-refused", &refused.uri()),
-            "answered 401",
-        ),
-        (
-            keyed_context("live-empty", &empty.uri()),
+            context("live-empty", &empty.uri(), 0),
             "carried no credit balance",
         ),
         (
-            ToolContext::with_base_url(keyless_settings("live-keyless"), &empty.uri())
-                .expect("context"),
+            keyless_context("live-keyless", Some(&empty.uri())),
             "no API key",
         ),
     ];
@@ -1499,27 +1495,9 @@ async fn reported_credits_replace_the_estimate() {
     );
 }
 
-fn keyless_settings(label: &str) -> Settings {
-    let dir = std::env::temp_dir().join(format!("ownserp-keyless-{}-{label}", std::process::id()));
-    std::fs::create_dir_all(&dir).expect("temp dir");
-    let profile = dir.join("profile.toml");
-    std::fs::write(&profile, "").expect("profile");
-    Settings::load_with_keychain(
-        Overrides {
-            profile: Some(profile),
-            ledger_dir: Some(dir),
-            cache_ttl_secs: Some(0),
-            ..Overrides::default()
-        },
-        |_| None,
-        || Ok(None),
-    )
-    .expect("settings load")
-}
-
 #[tokio::test]
 async fn a_paid_call_without_a_key_is_refused_locally_with_the_local_remedy() {
-    let ctx = ToolContext::new(keyless_settings("paid")).expect("context");
+    let ctx = keyless_context("paid", None);
     let body = call(&ctx, "search", json!({"q": "x"})).await;
     assert_eq!(
         error_code(&body),
@@ -1534,7 +1512,7 @@ async fn a_paid_call_without_a_key_is_refused_locally_with_the_local_remedy() {
 
 #[tokio::test]
 async fn a_free_tool_still_answers_when_no_key_is_set() {
-    let ctx = ToolContext::new(keyless_settings("free")).expect("context");
+    let ctx = keyless_context("free", None);
     let answered = call_tool(&ctx, "usage", None, &CancellationToken::new()).await;
     assert_eq!(
         result_json(&answered)

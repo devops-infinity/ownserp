@@ -1,8 +1,10 @@
+use std::ops::Deref;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 static SERIAL: AtomicU64 = AtomicU64::new(0);
 
+#[derive(Debug)]
 pub(crate) struct ScratchDir {
     path: PathBuf,
 }
@@ -16,7 +18,6 @@ impl ScratchDir {
             std::fs::remove_dir_all(&path).expect("wipe a stale scratch directory");
         }
         std::fs::create_dir_all(&path).expect("scratch directory");
-        std::fs::write(path.join("profile.toml"), "").expect("empty profile");
         Self { path }
     }
 
@@ -25,7 +26,25 @@ impl ScratchDir {
     }
 
     pub(crate) fn profile(&self) -> PathBuf {
-        self.path.join("profile.toml")
+        let profile = self.path.join("profile.toml");
+        if !profile.exists() {
+            std::fs::write(&profile, "").expect("empty profile");
+        }
+        profile
+    }
+}
+
+impl Deref for ScratchDir {
+    type Target = Path;
+
+    fn deref(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl AsRef<Path> for ScratchDir {
+    fn as_ref(&self) -> &Path {
+        &self.path
     }
 }
 

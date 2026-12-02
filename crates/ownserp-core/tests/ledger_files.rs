@@ -5,32 +5,10 @@
     clippy::indexing_slicing
 )]
 
-#[path = "../src/ledger/scratch.rs"]
-mod scratch;
+mod common;
 
-use std::path::Path;
-
-use ownserp_core::{CallRecord, Ledger, LedgerState, remove, rotate, verify};
-use scratch::ScratchDir;
-
-fn record() -> CallRecord {
-    CallRecord {
-        tool: "search".to_owned(),
-        endpoint: "/search".to_owned(),
-        args_hash: "0".repeat(64),
-        credits_estimated: 1,
-        batch_multiplier: 1,
-        status: "ok".to_owned(),
-        ..CallRecord::default()
-    }
-}
-
-fn write_rows(path: &Path, count: usize) {
-    let ledger = Ledger::open(path).expect("ledger");
-    for _ in 0..count {
-        ledger.append(record()).expect("append");
-    }
-}
+use common::{ScratchDir, write_rows};
+use ownserp_core::{Ledger, LedgerState, remove, rotate, verify};
 
 #[test]
 fn remove_deletes_every_ledger_file_and_nothing_else() {

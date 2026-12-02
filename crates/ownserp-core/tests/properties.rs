@@ -5,27 +5,22 @@
     clippy::indexing_slicing
 )]
 
-#[path = "../src/ledger/scratch.rs"]
-mod scratch;
+mod common;
 
+use common::{ScratchDir, ledger_record};
 use ownserp_core::{CallRecord, Ledger, sanitize, verify};
 use proptest::prelude::*;
-use scratch::ScratchDir;
 
 fn record(seq: u32, tool: &str) -> CallRecord {
     CallRecord {
-        tool: tool.to_owned(),
-        endpoint: format!("/{tool}"),
         args_hash: format!("{seq:064x}"),
         credits_estimated: seq,
-        credits_actual: None,
-        batch_multiplier: 1,
         duration_ms: u64::from(seq),
-        status: "ok".to_owned(),
         response_bytes: u64::from(seq) * 10,
         tokens: u64::from(seq) * 2,
         tokens_saved: u64::from(seq),
         cache_hit: seq.is_multiple_of(2),
+        ..ledger_record(tool)
     }
 }
 

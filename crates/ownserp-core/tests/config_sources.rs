@@ -4,17 +4,15 @@
     reason = "the helpers outside the test functions fail loudly on a value they did not expect"
 )]
 
-#[path = "../src/ledger/scratch.rs"]
-mod scratch;
+mod common;
 
-use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
+use common::{ScratchDir, environment};
 use ownserp_core::{
     ApiKeySource, Overrides, PackTier, SecretString, SettingRow, SettingSource, Settings,
     TimeFilter,
 };
-use scratch::ScratchDir;
 
 const SPEND_CAP_PROFILE: &str = "session_budget_credits = 500\n";
 
@@ -26,13 +24,6 @@ fn overrides(dir: &Path, profile_body: &str) -> Overrides {
         ledger_dir: Some(dir.join("ledger")),
         ..Overrides::default()
     }
-}
-
-fn environment(pairs: &[(&str, &str)]) -> BTreeMap<String, String> {
-    pairs
-        .iter()
-        .map(|(key, value)| ((*key).to_owned(), (*value).to_owned()))
-        .collect()
 }
 
 fn no_keychain() -> ownserp_core::Result<Option<SecretString>> {

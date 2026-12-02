@@ -1,43 +1,8 @@
 use std::collections::BTreeMap;
-use std::ops::Deref;
-use std::path::{Path, PathBuf};
 
 use super::{Overrides, Settings};
 use crate::error::Result;
-
-pub(crate) struct ScratchDir {
-    path: PathBuf,
-}
-
-impl ScratchDir {
-    pub(crate) fn new(label: &str) -> Self {
-        let path =
-            std::env::temp_dir().join(format!("ownserp-config-{}-{label}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&path);
-        std::fs::create_dir_all(&path).expect("create the scratch directory");
-        Self { path }
-    }
-}
-
-impl Deref for ScratchDir {
-    type Target = Path;
-
-    fn deref(&self) -> &Path {
-        &self.path
-    }
-}
-
-impl AsRef<Path> for ScratchDir {
-    fn as_ref(&self) -> &Path {
-        &self.path
-    }
-}
-
-impl Drop for ScratchDir {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.path);
-    }
-}
+use crate::scratch_dir::ScratchDir;
 
 pub(super) fn environment(pairs: &[(&str, &str)]) -> BTreeMap<String, String> {
     pairs
@@ -75,4 +40,21 @@ pub(super) fn base_overrides() -> Overrides {
         cache_ttl_secs: Some(0),
         ..Overrides::default()
     }
+}
+
+pub(crate) fn settings_in(
+    scratch: &ScratchDir,
+    pairs: &[(&str, &str)],
+    tweak: impl FnOnce(Overrides) -> Overrides,
+) -> Settings {
+    load_overrides(
+        tweak(Overrides {
+            profile: Some(scratch.profile()),
+            ledger_dir: Some(scratch.path().to_path_buf()),
+            cache_ttl_secs: Some(0),
+            ..Overrides::default()
+        }),
+        pairs,
+    )
+    .expect("settings load")
 }

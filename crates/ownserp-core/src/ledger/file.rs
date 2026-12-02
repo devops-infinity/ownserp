@@ -311,9 +311,9 @@ pub(super) fn lock_down_file(_path: &Path, _file: &File) -> Result<()> {
 mod tests {
     use std::time::{Duration, Instant};
 
-    use crate::ledger::scratch::ScratchDir;
     use crate::ledger::testing::{Releaser, exclusive_holder};
     use crate::ledger::{Ledger, verify};
+    use crate::scratch_dir::ScratchDir;
 
     #[test]
     fn opening_waits_for_an_exclusive_holder() {

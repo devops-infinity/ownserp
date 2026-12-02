@@ -11,7 +11,7 @@ use axum::response::Response;
 use axum::routing::get;
 use axum::{Router, middleware};
 use secrecy::SecretString;
-use serde_json::{Value, json};
+use serde_json::Value;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::sync::Semaphore;
@@ -23,7 +23,8 @@ use super::{
     HttpState, LogLimiter, MAX_CONCURRENT_REQUESTS, READINESS_LOG_SECS, Shared, build_app,
 };
 use crate::config::Settings;
-use crate::server::test_support::{ScratchDir, test_settings};
+use crate::scratch_dir::ScratchDir;
+use crate::server::test_support::test_settings;
 use crate::server::{Metrics, OwnserpHandler};
 
 pub(super) const ALPHA: &str = "alpha-token-0123456789abcdefghijklmnop";
@@ -133,19 +134,6 @@ pub(super) fn handler_against(
         OwnserpHandler::from_context(context, None).expect("handler"),
         settings,
     )
-}
-
-pub(super) async fn delayed_upstream(delay: Duration) -> wiremock::MockServer {
-    let server = wiremock::MockServer::start().await;
-    wiremock::Mock::given(wiremock::matchers::method("POST"))
-        .respond_with(
-            wiremock::ResponseTemplate::new(200)
-                .set_body_json(json!({"organic": []}))
-                .set_delay(delay),
-        )
-        .mount(&server)
-        .await;
-    server
 }
 
 pub(super) async fn upstream_count(upstream: &wiremock::MockServer) -> usize {

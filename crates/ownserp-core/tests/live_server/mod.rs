@@ -5,10 +5,7 @@ use serde_json::Value;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 
-#[path = "../../src/server/scratch_dir.rs"]
-mod scratch_dir;
-
-pub(crate) use scratch_dir::ScratchDir;
+use crate::common::{ScratchDir, settings_in};
 
 pub(crate) const TOKEN: &str = "0123456789abcdefghijklmnopqrstuvwxyzABCD";
 
@@ -49,19 +46,12 @@ pub(crate) fn serving_settings<F>(
 where
     F: Fn(&str) -> Option<String>,
 {
-    Settings::load_with_keychain(
-        Overrides {
-            http: Some(true),
-            bind: Some(format!("127.0.0.1:{port}")),
-            profile: Some(scratch.profile()),
-            ledger_dir: Some(scratch.path().to_path_buf()),
-            cache_ttl_secs: Some(0),
-            enable_batch: Some(enable_batch),
-            ..Overrides::default()
-        },
-        env,
-        || Ok(None),
-    )
+    settings_in(scratch, env, |overrides| Overrides {
+        http: Some(true),
+        bind: Some(format!("127.0.0.1:{port}")),
+        enable_batch: Some(enable_batch),
+        ..overrides
+    })
 }
 
 pub(crate) async fn start<F>(label: &str, enable_batch: bool, env: F) -> LiveServer

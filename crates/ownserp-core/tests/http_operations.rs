@@ -11,9 +11,11 @@ use std::time::Duration;
 use ownserp_core::{Overrides, Settings, serve_http, serve_http_on};
 use tokio::net::TcpListener;
 
+mod common;
 mod live_server;
 
-use live_server::{Reply, ScratchDir, TOKEN, exchange, request, serving_settings, start};
+use common::{ScratchDir, settings_in};
+use live_server::{Reply, TOKEN, exchange, request, serving_settings, start};
 
 const OTHER_TOKEN: &str = "ZYXWVUTSRQPONMLKJIHGFEDCBA9876543210zyxw";
 const UNBOUND_PORT: u16 = 0;
@@ -128,18 +130,11 @@ fn open_bind_settings(
     port: u16,
     env: &[(&str, String)],
 ) -> ownserp_core::Result<Settings> {
-    Settings::load_with_keychain(
-        Overrides {
-            http: Some(true),
-            bind: Some(format!("0.0.0.0:{port}")),
-            profile: Some(scratch.profile()),
-            ledger_dir: Some(scratch.path().to_path_buf()),
-            cache_ttl_secs: Some(0),
-            ..Overrides::default()
-        },
-        env_lookup(env),
-        || Ok(None),
-    )
+    settings_in(scratch, env_lookup(env), |overrides| Overrides {
+        http: Some(true),
+        bind: Some(format!("0.0.0.0:{port}")),
+        ..overrides
+    })
 }
 
 async fn healthz_answers(port: u16) -> bool {

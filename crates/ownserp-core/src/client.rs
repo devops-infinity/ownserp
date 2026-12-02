@@ -504,24 +504,12 @@ mod tests {
     use super::*;
 
     fn settings() -> Settings {
-        let dir = std::env::temp_dir().join(format!("ownserp-client-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).expect("temp dir");
-        let profile = dir.join("profile.toml");
-        std::fs::write(&profile, "").expect("profile");
-        let map = std::collections::BTreeMap::from([(
-            "SERPER_API_KEY".to_owned(),
-            "test-key".to_owned(),
-        )]);
-        Settings::load_with(
-            crate::config::Overrides {
-                profile: Some(profile),
-                ledger_dir: Some(dir.join("ledger")),
-                cache_ttl_secs: Some(0),
-                ..crate::config::Overrides::default()
-            },
-            |name| map.get(name).cloned(),
+        let scratch = crate::scratch_dir::ScratchDir::new("client");
+        crate::config::test_support::settings_in(
+            &scratch,
+            &[("SERPER_API_KEY", "test-key")],
+            |overrides| overrides,
         )
-        .expect("settings")
     }
 
     #[test]

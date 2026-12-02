@@ -751,11 +751,11 @@ mod tests {
     use crate::error::Error;
     use crate::ledger::chain::{MAX_LINE_BYTES, WriteFault};
     use crate::ledger::reservations::{Claim, Timing, board_path, unix_millis};
-    use crate::ledger::scratch::ScratchDir;
     use crate::ledger::testing::{
         append_raw, busy_ledger, inject, open_timed, record, record_cost, wait_until,
     };
     use crate::ledger::{Ledger, LedgerRow, unix_seconds, verify};
+    use crate::scratch_dir::ScratchDir;
 
     const SHORT: Timing = Timing {
         refresh_after: Duration::from_millis(50),

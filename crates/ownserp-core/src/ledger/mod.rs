@@ -4,9 +4,7 @@ mod inner;
 mod maintenance;
 mod reservations;
 #[cfg(test)]
-mod scratch;
-#[cfg(test)]
-mod testing;
+pub(crate) mod testing;
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -713,12 +711,12 @@ fn unix_seconds() -> u64 {
 #[cfg(test)]
 mod tests {
     use super::chain::WriteFault;
-    use super::scratch::ScratchDir;
     use super::testing::{
         Releaser, append_raw, busy_ledger, exclusive_holder, inject, open_pair, plant_claim,
         record, record_cost, run_behind_blocked_writer,
     };
     use super::*;
+    use crate::scratch_dir::ScratchDir;
 
     fn refusal(outcome: Result<Reservation>) -> (String, &'static str) {
         match outcome {

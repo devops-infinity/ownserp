@@ -2,7 +2,7 @@ use std::net::{IpAddr, SocketAddr};
 
 use super::SettingSource;
 use super::profile::ProxyList;
-use super::resolve::{Resolver, non_empty_env};
+use super::resolve::{Resolver, setting_env};
 use crate::error::{Error, Result};
 
 const MIN_TRUSTED_IPV4_PREFIX: u8 = 8;
@@ -131,10 +131,10 @@ pub(super) fn trusted_proxies(
     env: &impl Fn(&str) -> Option<String>,
     profile: Option<ProxyList>,
 ) -> Result<Vec<IpNetwork>> {
-    let parsed = match non_empty_env(env, "OWNSERP_TRUSTED_PROXIES") {
-        Some(raw) => {
+    let parsed = match setting_env(env, "trusted_proxies") {
+        Some((var, raw)) => {
             resolver.record("trusted_proxies", SettingSource::Environment);
-            parse_networks("OWNSERP_TRUSTED_PROXIES", raw.split(','))
+            parse_networks(var, raw.split(','))
         }
         None => match &profile {
             Some(ProxyList::Joined(raw)) => {
