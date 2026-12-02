@@ -1,166 +1,727 @@
-use anyhow::{Context, bail};
-use ownserp_core::{ApiKeySource, SerperClient, Settings, TimeFilter};
+use std::path::Path;
+
+use anyhow::Context;
+use ownserp_core::serde_json::{Value, json};
+use ownserp_core::{ApiKeySource, Overrides, SerperClient, SettingRow, Settings};
 
 use crate::cli::DoctorArgs;
-use crate::output::emit;
+use crate::exit::{self, CommandExit};
+use crate::output::{
+    emit, emit_lines, finish_after_print, removed_variables_warning, setting_lines,
+};
+use crate::runtime;
 
-pub(crate) fn run(args: DoctorArgs) -> anyhow::Result<()> {
-    let settings = match Settings::load(args.into_overrides()) {
-        Ok(settings) => settings,
-        Err(error) => {
-            emit(&format!("OwnSERP {}", env!("CARGO_PKG_VERSION")))?;
-            emit(&format!("settings could not be resolved: {error}"))?;
-            emit(&format!("fix: {}", error.remedy()))?;
-            bail!("settings could not be resolved; fix the setting named above");
-        }
-    };
-    emit(&format!("OwnSERP {}", env!("CARGO_PKG_VERSION")))?;
-    emit(&format!(
-        "api key source: {}",
-        settings.api_key_source().label()
-    ))?;
-    if let Some(error) = settings.api_key_error() {
-        emit(&format!("keychain error: {error}"))?;
-    }
-    emit(&format!("api key: {}", settings.masked_key()))?;
-    emit(&format!("pack tier: {:?}", settings.pack()))?;
-    emit(&format!(
-        "usd per 1000 credits: {}",
-        format_usd_rate(&settings)
-    ))?;
-    emit(&format!("cache ttl seconds: {}", settings.cache_ttl_secs()))?;
-    emit(&format!("cache byte cap: {}", settings.cache_max_bytes()))?;
-    emit(&format!(
-        "ledger directory: {}",
-        settings.ledger_dir().display()
-    ))?;
-    emit(&format!("batch tool enabled: {}", settings.enable_batch()))?;
-    emit(&format!(
-        "per-call credit ceiling: {}",
-        settings
-            .per_call_credit_ceiling()
-            .map_or_else(|| "unset".to_owned(), |value| value.to_string())
-    ))?;
-    emit(&format!(
-        "session budget credits: {}",
-        settings
-            .session_budget_credits()
-            .map_or_else(|| "unset".to_owned(), |value| value.to_string())
-    ))?;
-    emit(&format!(
-        "request timeout seconds: {}",
-        settings.request_timeout_secs()
-    ))?;
-    emit(&format!(
-        "default search freshness: {}",
-        settings
-            .default_freshness()
-            .map_or("all years", TimeFilter::name)
-    ))?;
-    emit(&format!(
-        "resolve redirect links before answering: {}",
-        settings.auto_resolve_links()
-    ))?;
-    emit(&format!(
-        "bearer tokens configured: {}",
-        settings.bearer_tokens().len()
-    ))?;
-    emit(&format!(
-        "transport: {}",
-        if settings.http() {
-            "streamable http"
-        } else {
-            "stdio"
-        }
-    ))?;
-    emit(&format!("bind: {}", settings.bind()))?;
-    let hosts = settings.allowed_hosts().map_or_else(
-        || "from the bind address".to_owned(),
-        |hosts| hosts.join(", "),
-    );
-    emit(&format!("allowed hosts: {hosts}"))?;
-    if let Some(path) = settings.profile_path() {
-        emit(&format!(
-            "profile: {} (exists: {})",
-            path.display(),
-            path.exists()
-        ))?;
-    }
-    if settings.api_key_source() == ApiKeySource::Missing {
-        emit("result: no API key; search tools will refuse until one is set")?;
-        bail!("no API key; set SERPER_API_KEY or run ownserp config set-api-key");
-    }
-    let client = SerperClient::new(&settings).context("building the client")?;
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .context("building the runtime")?;
-    let (health, balance) =
-        runtime.block_on(async { (client.health().await, client.account_probe().await) });
-    let reachable = health.is_some();
-    match health {
-        Some(body) => emit(&format!("serper api health: {body}"))?,
-        None => emit("serper api health: no answer from api.serper.dev/health")?,
-    }
-    match balance {
-        Some((status, _)) if status == 401 || status == 403 => {
-            emit(&format!(
-                "account balance: the key was rejected (HTTP {status})"
-            ))?;
-            bail!("the API key was rejected; set a valid one");
-        }
-        Some((_, Some(credits))) => emit(&format!("account balance: {credits} credits"))?,
-        _ => emit("account balance: not reported; GET /account did not answer with a balance")?,
-    }
-    if !reachable {
-        bail!("api.serper.dev/health did not answer");
-    }
-    Ok(())
+const LARGE_LEDGER_BYTES: u64 = 64 * 1024 * 1024;
+const UNCAPPED_SPEND_WARNING: &str =
+    "spending is not capped; set session_budget_credits and per_call_credit_ceiling";
+const ARGS_KEY_BYTES: u64 = 32;
+
+#[derive(Debug)]
+enum Upstream {
+    Skipped(&'static str),
+    Probed {
+        health: Option<Value>,
+        balance: Option<(u16, Option<u64>)>,
+    },
 }
 
-fn format_usd_rate(settings: &Settings) -> String {
-    match settings
-        .usd_per_1k()
-        .or_else(|| settings.pack().usd_per_1k())
-    {
-        Some(rate) => format!("${rate:.2}"),
-        None => "set SERPER_USD_PER_1K".to_owned(),
+#[derive(Debug)]
+struct Report {
+    rows: Vec<SettingRow>,
+    keychain_error: Option<String>,
+    problems: Vec<String>,
+    warnings: Vec<String>,
+    key_missing: bool,
+    upstream: Upstream,
+}
+
+pub(crate) fn run(args: DoctorArgs) -> anyhow::Result<()> {
+    let json = args.json;
+    let report = match resolve(args.into_overrides(), Settings::load_tolerant) {
+        Resolved::Ready(settings, report) => Report {
+            upstream: probe(&settings)?,
+            ..report
+        },
+        Resolved::Done(report) => report,
+    };
+    let outcome = report.outcome();
+    let printed = if json {
+        emit(&report.to_json().to_string())
+    } else {
+        emit_lines(&report.text_lines())
+    };
+    finish_after_print(outcome, printed)
+}
+
+enum Resolved {
+    Ready(Box<Settings>, Report),
+    Done(Report),
+}
+
+fn resolve(
+    overrides: Overrides,
+    load: impl FnOnce(Overrides) -> ownserp_core::Result<(Settings, Vec<String>)>,
+) -> Resolved {
+    let (settings, mut problems) = match load(overrides) {
+        Ok(pair) => pair,
+        Err(error) => {
+            return Resolved::Done(Report {
+                rows: Vec::new(),
+                keychain_error: None,
+                problems: vec![error.to_string()],
+                warnings: Vec::new(),
+                key_missing: false,
+                upstream: Upstream::Skipped("the settings could not be resolved"),
+            });
+        }
+    };
+    problems.extend(settings.serve_refusals().iter().map(ToString::to_string));
+    problems.extend(bind_problem(&settings));
+    let mut warnings: Vec<String> = removed_variables_warning(&settings.removed_variables())
+        .into_iter()
+        .collect();
+    if !settings.spending_is_capped() {
+        warnings.push(UNCAPPED_SPEND_WARNING.to_owned());
     }
+    let ledger_dir = settings.ledger_dir();
+    if !ledger_dir.as_os_str().is_empty() {
+        let (ledger_problems, ledger_warnings) = ledger_checks(ledger_dir);
+        problems.extend(ledger_problems);
+        warnings.extend(ledger_warnings);
+    }
+    let key_missing = settings.api_key_source() == ApiKeySource::Missing;
+    let report = Report {
+        rows: settings.describe(),
+        keychain_error: settings.api_key_error().map(str::to_owned),
+        key_missing,
+        upstream: Upstream::Skipped("the settings have problems; fix them first"),
+        problems,
+        warnings,
+    };
+    if !report.problems.is_empty() {
+        return Resolved::Done(report);
+    }
+    if key_missing {
+        return Resolved::Done(Report {
+            upstream: Upstream::Skipped("no API key is configured"),
+            ..report
+        });
+    }
+    Resolved::Ready(Box::new(settings), report)
+}
+
+fn bind_problem(settings: &Settings) -> Option<String> {
+    if !settings.http() {
+        return None;
+    }
+    let bind = settings.bind();
+    match std::net::ToSocketAddrs::to_socket_addrs(bind).map(|mut addresses| addresses.next()) {
+        Ok(Some(_)) => None,
+        Ok(None) => Some(format!(
+            "bind {bind} names no address to listen on; use host:port, such as 127.0.0.1:8777"
+        )),
+        Err(error) => Some(format!(
+            "bind {bind} is not an address the server can listen on ({error}); use host:port, such as 127.0.0.1:8777"
+        )),
+    }
+}
+
+fn ledger_checks(ledger_dir: &Path) -> (Vec<String>, Vec<String>) {
+    let mut problems = Vec::new();
+    let mut warnings = Vec::new();
+    problems.extend(writable_problem(ledger_dir));
+    let ledger = ledger_dir.join("calls.jsonl");
+    let inspection = ownserp_core::Ledger::inspect(&ledger);
+    if !matches!(
+        inspection.state,
+        ownserp_core::LedgerState::Absent | ownserp_core::LedgerState::Healthy
+    ) {
+        problems.push(format!(
+            "ledger {}: {}; {}",
+            ledger.display(),
+            inspection.detail,
+            inspection.next_step
+        ));
+    }
+    if let Ok(metadata) = std::fs::metadata(&ledger)
+        && metadata.len() > LARGE_LEDGER_BYTES
+    {
+        warnings.push(format!(
+            "ledger {} is {} MiB; run ownserp audit rotate to archive it and start a fresh chain, which also resets the session budget",
+            ledger.display(),
+            metadata.len() / (1024 * 1024)
+        ));
+    }
+    problems.extend(args_key_problem(&ownserp_core::args_key_path(ledger_dir)));
+    (problems, warnings)
+}
+
+fn writable_problem(ledger_dir: &Path) -> Option<String> {
+    let existing = ledger_dir.ancestors().find(|folder| folder.exists())?;
+    if !existing.is_dir() {
+        return Some(format!(
+            "ledger directory {}: {} is not a folder; point the ledger directory elsewhere",
+            ledger_dir.display(),
+            existing.display()
+        ));
+    }
+    let probe = existing.join(format!(".ownserp-doctor-{}.tmp", std::process::id()));
+    match std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&probe)
+    {
+        Ok(file) => {
+            drop(file);
+            let _ = std::fs::remove_file(&probe);
+            None
+        }
+        Err(error) => Some(format!(
+            "ledger directory {} cannot be written ({} in {}); fix its permissions or set OWNSERP_LEDGER_DIR to a folder you own",
+            ledger_dir.display(),
+            error.kind(),
+            existing.display()
+        )),
+    }
+}
+
+fn args_key_problem(path: &Path) -> Option<String> {
+    let metadata = match std::fs::symlink_metadata(path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return None,
+        Err(error) => {
+            return Some(format!(
+                "arguments key {} cannot be read ({}); fix its permissions",
+                path.display(),
+                error.kind()
+            ));
+        }
+    };
+    if !metadata.is_file() {
+        return Some(format!(
+            "arguments key {} is not a regular file; remove it so serve writes a fresh key",
+            path.display()
+        ));
+    }
+    if shared_with_others(&metadata) {
+        return Some(format!(
+            "arguments key {} is open to the group or other users; run chmod 600 on it",
+            path.display()
+        ));
+    }
+    if metadata.len() != ARGS_KEY_BYTES {
+        return Some(format!(
+            "arguments key {} is {} bytes, not {ARGS_KEY_BYTES}; remove it so serve writes a fresh key, and older argument hashes stop matching",
+            path.display(),
+            metadata.len()
+        ));
+    }
+    None
+}
+
+#[cfg(unix)]
+fn shared_with_others(metadata: &std::fs::Metadata) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    metadata.permissions().mode() & 0o077 != 0
+}
+
+#[cfg(not(unix))]
+fn shared_with_others(_metadata: &std::fs::Metadata) -> bool {
+    false
+}
+
+fn probe(settings: &Settings) -> anyhow::Result<Upstream> {
+    let client = SerperClient::new(settings).context("building the client")?;
+    let (health, balance) = runtime::block_on_and_stop(runtime::current_thread()?, async {
+        (client.health().await, client.account_probe().await)
+    });
+    Ok(Upstream::Probed { health, balance })
+}
+
+impl Report {
+    fn text_lines(&self) -> Vec<String> {
+        let mut lines = vec![format!("OwnSERP {}", env!("CARGO_PKG_VERSION"))];
+        if !self.rows.is_empty() {
+            lines.push("settings:".to_owned());
+            lines.extend(self.rows.iter().flat_map(setting_lines));
+        }
+        if let Some(error) = &self.keychain_error {
+            lines.push(format!("keychain error: {error}"));
+        }
+        if self.problems.is_empty() {
+            lines.push("problems: none".to_owned());
+        } else {
+            lines.push(format!("problems: {}", self.problems.len()));
+            lines.extend(self.problems.iter().map(|problem| format!("  - {problem}")));
+        }
+        if !self.warnings.is_empty() {
+            lines.push(format!("warnings: {}", self.warnings.len()));
+            lines.extend(self.warnings.iter().map(|warning| format!("  - {warning}")));
+        }
+        match &self.upstream {
+            Upstream::Skipped(reason) => lines.push(format!("upstream probe: skipped, {reason}")),
+            Upstream::Probed { health, balance } => {
+                lines.push(match health {
+                    Some(body) => format!("upstream status: {body}"),
+                    None => "upstream status: no answer from api.serper.dev/health".to_owned(),
+                });
+                lines.push(match balance {
+                    Some((status, _)) if is_rejected(*status) => {
+                        format!("account balance: the key was rejected (HTTP {status})")
+                    }
+                    Some((_, Some(credits))) => format!("account balance: {credits} credits"),
+                    _ => {
+                        "account balance: not reported; GET /account did not answer with a balance"
+                            .to_owned()
+                    }
+                });
+            }
+        }
+        if self.problems.is_empty() && self.key_missing {
+            lines.push(format!("result: {}", self.missing_key_message()));
+        }
+        lines
+    }
+
+    fn missing_key_message(&self) -> String {
+        match &self.keychain_error {
+            Some(_) => "no API key, because the OS keychain could not be read; set SERPER_API_KEY in the environment".to_owned(),
+            None => "no API key; set SERPER_API_KEY or run ownserp config set-api-key".to_owned(),
+        }
+    }
+
+    fn to_json(&self) -> Value {
+        let upstream = match &self.upstream {
+            Upstream::Skipped(reason) => json!({"probed": false, "skipped": reason}),
+            Upstream::Probed { health, balance } => json!({
+                "probed": true,
+                "reachable": health.is_some(),
+                "status": health,
+                "keyRejected": balance.is_some_and(|(status, _)| is_rejected(status)),
+                "balanceCredits": balance.and_then(|(status, credits)| {
+                    credits.filter(|_| !is_rejected(status))
+                }),
+            }),
+        };
+        json!({
+            "version": env!("CARGO_PKG_VERSION"),
+            "ok": self.outcome_code().is_none(),
+            "settings": self.rows,
+            "keychainError": self.keychain_error,
+            "problems": self.problems,
+            "warnings": self.warnings,
+            "upstream": upstream,
+        })
+    }
+
+    fn outcome_code(&self) -> Option<(u8, String)> {
+        if !self.problems.is_empty() {
+            return Some((
+                exit::FAILURE,
+                format!(
+                    "{} setting problem(s); fix each one named above",
+                    self.problems.len()
+                ),
+            ));
+        }
+        if self.key_missing {
+            return Some((exit::AUTH, self.missing_key_message()));
+        }
+        match &self.upstream {
+            Upstream::Probed {
+                balance: Some((status, _)),
+                ..
+            } if is_rejected(*status) => Some((
+                exit::AUTH,
+                "the API key was rejected; set a valid one".to_owned(),
+            )),
+            Upstream::Probed { health: None, .. } => Some((
+                exit::UPSTREAM,
+                "api.serper.dev/health did not answer".to_owned(),
+            )),
+            Upstream::Probed { .. } | Upstream::Skipped(_) => None,
+        }
+    }
+
+    fn outcome(&self) -> anyhow::Result<()> {
+        match self.outcome_code() {
+            Some((code, message)) => Err(CommandExit::error(code, message)),
+            None => Ok(()),
+        }
+    }
+}
+
+const fn is_rejected(status: u16) -> bool {
+    status == 401 || status == 403
 }
 
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeMap;
 
-    use ownserp_core::Overrides;
+    use ownserp_core::SecretString;
 
     use super::*;
+    use crate::scratch::scratch_folder;
 
-    fn settings(pairs: &[(&str, &str)]) -> Settings {
+    fn report(label: &str, pairs: &[(&str, &str)], overrides: Overrides) -> Resolved {
         let map: BTreeMap<String, String> = pairs
             .iter()
             .map(|(key, value)| ((*key).to_owned(), (*value).to_owned()))
             .collect();
-        let profile = std::env::temp_dir().join("ownserp-doctor-test.toml");
+        let dir = scratch_folder("doctor", label);
+        let profile = dir.join("profile.toml");
         std::fs::write(&profile, "").expect("profile");
-        Settings::load_with(
-            Overrides {
-                profile: Some(profile),
-                ledger_dir: Some(std::env::temp_dir().join("ownserp-doctor-test")),
-                cache_ttl_secs: Some(0),
-                ..Overrides::default()
-            },
-            |name| map.get(name).cloned(),
-        )
-        .expect("settings")
+        let overrides = Overrides {
+            profile: Some(profile),
+            ledger_dir: Some(dir.join("ledger")),
+            ..overrides
+        };
+        resolve(overrides, |overrides| {
+            Settings::load_tolerant_with_keychain(
+                overrides,
+                |name| map.get(name).cloned(),
+                || Ok(None::<SecretString>),
+            )
+        })
+    }
+
+    fn finished(resolved: Resolved) -> Report {
+        match resolved {
+            Resolved::Done(report) => report,
+            Resolved::Ready(_, report) => report,
+        }
     }
 
     #[test]
-    fn the_rate_comes_from_the_pack_or_the_override() {
-        assert_eq!(format_usd_rate(&settings(&[])), "$1.00");
-        assert_eq!(
-            format_usd_rate(&settings(&[("SERPER_USD_PER_1K", "0.42")])),
-            "$0.42"
+    fn every_bad_setting_is_listed_and_the_rest_still_print() {
+        let report = finished(report(
+            "many",
+            &[
+                ("SERPER_API_KEY", "abcdefgh-test-key"),
+                ("OWNSERP_REQUEST_TIMEOUT_SECS", "0"),
+                ("OWNSERP_ENABLE_BATCH", "maybe"),
+                ("OWNSERP_BIND", "127.0.0.1:2222"),
+            ],
+            Overrides::default(),
+        ));
+        assert_eq!(report.problems.len(), 2, "{:?}", report.problems);
+        let text = report.text_lines().join("\n");
+        assert!(text.contains("OWNSERP_REQUEST_TIMEOUT_SECS is 0"), "{text}");
+        assert!(text.contains("OWNSERP_ENABLE_BATCH"), "{text}");
+        assert!(
+            text.contains("bind: 127.0.0.1:2222 (environment, OWNSERP_BIND)"),
+            "{text}"
         );
+        assert!(text.contains("request_timeout_secs: 30 (default, after a problem)"));
+        assert!(!text.contains("abcdefgh-test-key"));
+        assert!(text.contains("upstream probe: skipped"));
+        assert_eq!(report.outcome_code().map(|(code, _)| code), Some(1));
+    }
+
+    #[test]
+    fn the_http_preview_lists_the_refusals_serve_would_raise() {
+        let report = finished(report(
+            "preview",
+            &[
+                ("SERPER_API_KEY", "abcdefgh-test-key"),
+                ("OWNSERP_BEARER_TOKENS", "ci:short-secret-value"),
+                ("OWNSERP_TRUSTED_PROXIES", "proxy.example"),
+            ],
+            Overrides {
+                http: Some(true),
+                bind: Some("0.0.0.0:8777".to_owned()),
+                ..Overrides::default()
+            },
+        ));
+        let joined = report.problems.join("\n");
+        assert!(joined.contains("bearer token ci is shorter"), "{joined}");
+        assert!(joined.contains("OWNSERP_TRUSTED_PROXIES"), "{joined}");
+        assert!(!joined.contains("short-secret-value"), "{joined}");
+        let text = report.text_lines().join("\n");
+        assert!(text.contains("bearer_tokens: ci (environment"), "{text}");
+        assert!(!text.contains("short-secret-value"), "{text}");
+    }
+
+    #[test]
+    fn a_non_loopback_bind_without_a_token_is_previewed() {
+        let report = finished(report(
+            "open",
+            &[("SERPER_API_KEY", "abcdefgh-test-key")],
+            Overrides {
+                http: Some(true),
+                bind: Some("0.0.0.0:8777".to_owned()),
+                ..Overrides::default()
+            },
+        ));
+        assert!(
+            report
+                .problems
+                .iter()
+                .any(|problem| problem.contains("reaches beyond")),
+            "{:?}",
+            report.problems
+        );
+    }
+
+    #[test]
+    fn a_missing_key_exits_with_the_auth_code() {
+        let report = finished(report("nokey", &[], Overrides::default()));
+        assert!(report.problems.is_empty(), "{:?}", report.problems);
+        assert_eq!(report.outcome_code().map(|(code, _)| code), Some(3));
+        let text = report.text_lines().join("\n");
+        assert!(text.contains("result: no API key"));
+    }
+
+    #[test]
+    fn a_clean_configuration_is_ready_to_probe() {
+        let resolved = report(
+            "clean",
+            &[("SERPER_API_KEY", "abcdefgh-test-key")],
+            Overrides::default(),
+        );
+        assert!(matches!(resolved, Resolved::Ready(..)));
+    }
+
+    #[test]
+    fn the_json_document_carries_rows_problems_and_the_probe() {
+        let report = finished(report(
+            "json",
+            &[
+                ("SERPER_API_KEY", "abcdefgh-test-key"),
+                ("OWNSERP_PACK", "gold"),
+            ],
+            Overrides::default(),
+        ));
+        let value = report.to_json();
+        assert_eq!(value["ok"], false);
+        assert_eq!(value["upstream"]["probed"], false);
+        let problems = value["problems"].as_array().expect("problems");
+        assert_eq!(problems.len(), 1);
+        let rows = value["settings"].as_array().expect("rows");
+        let pack = rows
+            .iter()
+            .find(|row| row["name"] == "pack")
+            .expect("pack row");
+        assert_eq!(pack["source"], "fallback");
+        assert_eq!(pack["envVar"], "OWNSERP_PACK");
+        assert_eq!(pack["profileKey"], "pack");
+        let key = rows
+            .iter()
+            .find(|row| row["name"] == "api_key")
+            .expect("key row");
+        assert_eq!(key["value"], "****-key");
+        assert_eq!(key["setBy"], "SERPER_API_KEY");
+    }
+
+    #[test]
+    fn a_probe_result_decides_the_exit_code() {
+        let base = || Report {
+            rows: Vec::new(),
+            keychain_error: None,
+            problems: Vec::new(),
+            warnings: Vec::new(),
+            key_missing: false,
+            upstream: Upstream::Skipped("test"),
+        };
+        let rejected = Report {
+            upstream: Upstream::Probed {
+                health: Some(json!({"status": "ok"})),
+                balance: Some((401, None)),
+            },
+            ..base()
+        };
+        assert_eq!(rejected.outcome_code().map(|(code, _)| code), Some(3));
+        assert_eq!(rejected.to_json()["upstream"]["keyRejected"], true);
+        let silent = Report {
+            upstream: Upstream::Probed {
+                health: None,
+                balance: Some((200, Some(10))),
+            },
+            ..base()
+        };
+        assert_eq!(silent.outcome_code().map(|(code, _)| code), Some(5));
+        let healthy = Report {
+            upstream: Upstream::Probed {
+                health: Some(json!({"status": "ok"})),
+                balance: Some((200, Some(10))),
+            },
+            ..base()
+        };
+        assert!(healthy.outcome_code().is_none());
+        assert_eq!(healthy.to_json()["upstream"]["balanceCredits"], 10);
+        assert!(healthy.text_lines().join("\n").contains("10 credits"));
+    }
+
+    fn report_with_keychain(
+        label: &str,
+        keychain: fn() -> ownserp_core::Result<Option<SecretString>>,
+    ) -> Report {
+        let dir = scratch_folder("doctor", label);
+        let profile = dir.join("profile.toml");
+        std::fs::write(&profile, "").expect("profile");
+        finished(resolve(
+            Overrides {
+                profile: Some(profile),
+                ledger_dir: Some(dir.join("ledger")),
+                ..Overrides::default()
+            },
+            |overrides| Settings::load_tolerant_with_keychain(overrides, |_| None, keychain),
+        ))
+    }
+
+    #[test]
+    fn a_keychain_failure_does_not_offer_the_keychain_again() {
+        let report = report_with_keychain("keychain-error", || {
+            Err(ownserp_core::Error::Config(
+                "the keychain is locked".to_owned(),
+            ))
+        });
+        let (code, message) = report.outcome_code().expect("missing key");
+        assert_eq!(code, 3);
+        assert!(message.contains("SERPER_API_KEY"), "{message}");
+        assert!(!message.contains("set-api-key"), "{message}");
+        let text = report.text_lines().join("\n");
+        assert!(text.contains("keychain error:"), "{text}");
+        assert!(!text.contains("set-api-key"), "{text}");
+        let empty = report_with_keychain("keychain-empty", || Ok(None));
+        let (_, message) = empty.outcome_code().expect("missing key");
+        assert!(message.contains("set-api-key"), "{message}");
+    }
+
+    #[test]
+    fn renamed_variables_are_one_warning_and_leave_the_exit_code_alone() {
+        let report = finished(report(
+            "renamed",
+            &[
+                ("SERPER_API_KEY", "abcdefgh-test-key"),
+                ("OWN_SERPER_BIND", "0.0.0.0:1"),
+                ("OWN_SERPER_SESSION_BUDGET_CREDITS", "5"),
+                ("OWNSERP_PER_CALL_CREDIT_CEILING", "5"),
+            ],
+            Overrides::default(),
+        ));
+        assert!(report.problems.is_empty(), "{:?}", report.problems);
+        assert_eq!(report.warnings.len(), 1, "{:?}", report.warnings);
+        let warning = &report.warnings[0];
+        assert!(
+            warning.contains("OWN_SERPER_BIND is now OWNSERP_BIND"),
+            "{warning}"
+        );
+        assert!(
+            warning.contains(
+                "OWN_SERPER_SESSION_BUDGET_CREDITS is now OWNSERP_SESSION_BUDGET_CREDITS"
+            ),
+            "{warning}"
+        );
+        assert!(!warning.contains("0.0.0.0"), "{warning}");
+        assert!(report.outcome_code().is_none());
+        assert_eq!(
+            report.to_json()["warnings"].as_array().map(Vec::len),
+            Some(1)
+        );
+    }
+
+    #[test]
+    fn uncapped_spending_is_one_warning_and_leaves_the_exit_code_alone() {
+        let open = finished(report(
+            "uncapped",
+            &[("SERPER_API_KEY", "abcdefgh-test-key")],
+            Overrides::default(),
+        ));
+        assert!(open.problems.is_empty(), "{:?}", open.problems);
+        assert_eq!(open.warnings, vec![UNCAPPED_SPEND_WARNING.to_owned()]);
+        assert!(open.outcome_code().is_none());
+        let text = open.text_lines().join("\n");
+        assert!(text.contains("warnings: 1"), "{text}");
+        assert!(text.contains(UNCAPPED_SPEND_WARNING), "{text}");
+        assert_eq!(open.to_json()["warnings"][0], UNCAPPED_SPEND_WARNING);
+        for (label, name) in [
+            ("capped-budget", "OWNSERP_SESSION_BUDGET_CREDITS"),
+            ("capped-ceiling", "OWNSERP_PER_CALL_CREDIT_CEILING"),
+        ] {
+            let capped = finished(report(
+                label,
+                &[("SERPER_API_KEY", "abcdefgh-test-key"), (name, "10")],
+                Overrides::default(),
+            ));
+            assert!(capped.warnings.is_empty(), "{name}: {:?}", capped.warnings);
+        }
+    }
+
+    #[test]
+    fn a_large_ledger_is_a_warning_with_the_rotate_hint() {
+        let dir = scratch_folder("doctor", "large-ledger");
+        let ledger_dir = dir.join("ledger");
+        std::fs::create_dir_all(&ledger_dir).expect("ledger dir");
+        let file = std::fs::File::create(ledger_dir.join("calls.jsonl")).expect("ledger");
+        file.set_len(LARGE_LEDGER_BYTES + 1).expect("grow");
+        let (_, warnings) = ledger_checks(&ledger_dir);
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(warnings[0].contains("ownserp audit rotate"), "{warnings:?}");
+        std::fs::remove_dir_all(&dir).expect("cleanup");
+    }
+
+    #[test]
+    fn a_damaged_ledger_is_previewed_with_its_next_step() {
+        let dir = scratch_folder("doctor", "damaged-ledger");
+        let ledger_dir = dir.join("ledger");
+        std::fs::create_dir_all(&ledger_dir).expect("ledger dir");
+        std::fs::write(ledger_dir.join("calls.jsonl"), "{not a ledger row}\n").expect("ledger");
+        let (problems, _) = ledger_checks(&ledger_dir);
+        assert!(
+            problems
+                .iter()
+                .any(|problem| problem.contains("calls.jsonl")),
+            "{problems:?}"
+        );
+        std::fs::remove_dir_all(&dir).expect("cleanup");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_bad_arguments_key_is_a_problem() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = scratch_folder("doctor", "args-key");
+        let key = dir.join("args.key");
+        assert!(args_key_problem(&key).is_none());
+        std::fs::write(&key, [7_u8; 32]).expect("key");
+        std::fs::set_permissions(&key, std::fs::Permissions::from_mode(0o600)).expect("chmod");
+        assert!(args_key_problem(&key).is_none());
+        std::fs::set_permissions(&key, std::fs::Permissions::from_mode(0o644)).expect("chmod");
+        assert!(args_key_problem(&key).is_some_and(|problem| problem.contains("chmod 600")));
+        std::fs::write(&key, [7_u8; 31]).expect("short key");
+        std::fs::set_permissions(&key, std::fs::Permissions::from_mode(0o600)).expect("chmod");
+        assert!(args_key_problem(&key).is_some_and(|problem| problem.contains("31 bytes")));
+        std::fs::remove_dir_all(&dir).expect("cleanup");
+    }
+
+    #[test]
+    fn an_unparseable_bind_is_a_problem_only_for_http() {
+        let bad = finished(report(
+            "bad-bind",
+            &[("SERPER_API_KEY", "abcdefgh-test-key")],
+            Overrides {
+                http: Some(true),
+                bind: Some("127.0.0.1:notaport".to_owned()),
+                ..Overrides::default()
+            },
+        ));
+        assert!(
+            bad.problems
+                .iter()
+                .any(|problem| problem.contains("127.0.0.1:notaport")),
+            "{:?}",
+            bad.problems
+        );
+        let stdio = finished(report(
+            "bad-bind-stdio",
+            &[
+                ("SERPER_API_KEY", "abcdefgh-test-key"),
+                ("OWNSERP_BIND", "nowhere"),
+            ],
+            Overrides::default(),
+        ));
+        assert!(stdio.problems.is_empty(), "{:?}", stdio.problems);
     }
 }

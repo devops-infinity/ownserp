@@ -1,3 +1,10 @@
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::indexing_slicing
+)]
+
 use std::process::Command;
 
 fn ownserp() -> Command {
@@ -63,6 +70,86 @@ fn a_missing_subcommand_is_a_usage_error() {
     assert_eq!(output.status.code(), Some(2));
 }
 
+fn scratch_dir(name: &str) -> std::path::PathBuf {
+    let dir = std::env::temp_dir().join(format!("ownserp-cli-{}-{name}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("scratch dir");
+    dir
+}
+
+#[test]
+fn help_lists_every_registry_tool_as_a_command() {
+    let output = ownserp().arg("--help").output().expect("run");
+    assert!(output.status.success());
+    let text = String::from_utf8(output.stdout).expect("utf8");
+    for spec in ownserp_core::SPECS {
+        assert!(
+            text.contains(spec.name),
+            "{} is missing from help",
+            spec.name
+        );
+    }
+}
+
+#[test]
+fn a_tool_help_lists_its_schema_flags() {
+    let output = ownserp().args(["search", "--help"]).output().expect("run");
+    assert!(output.status.success());
+    let text = String::from_utf8(output.stdout).expect("utf8");
+    for flag in [
+        "--num",
+        "--gl",
+        "--json",
+        "--summary",
+        "--profile",
+        "--ledger-dir",
+    ] {
+        assert!(text.contains(flag), "{flag} is missing from search help");
+    }
+}
+
+#[test]
+fn a_search_without_a_query_is_a_usage_error() {
+    let output = ownserp().arg("search").output().expect("run");
+    assert_eq!(output.status.code(), Some(2));
+    assert!(output.stdout.is_empty());
+}
+
+#[test]
+fn the_completions_list_the_tool_commands() {
+    let output = ownserp()
+        .args(["completions", "bash"])
+        .output()
+        .expect("run");
+    assert!(output.status.success());
+    let text = String::from_utf8(output.stdout).expect("utf8");
+    assert!(text.contains("autocomplete"));
+}
+
+#[test]
+fn a_disabled_batch_tool_exits_with_the_tool_disabled_code() {
+    let (dir, profile) = scratch_with_profile("batch");
+    let output = isolated(&dir)
+        .args(["batch", "x"])
+        .args(profile_flags(&dir, &profile))
+        .output()
+        .expect("run");
+    let _ = std::fs::remove_dir_all(&dir);
+    assert_eq!(output.status.code(), Some(2));
+    assert!(output.stdout.is_empty());
+    let text = String::from_utf8(output.stderr).expect("utf8");
+    assert!(text.contains("ownserp.tool_disabled"), "got: {text}");
+}
+
+#[test]
+fn json_arguments_conflict_with_the_flags() {
+    let output = ownserp()
+        .args(["search", "rust", "--json", r#"{"q":"rust"}"#])
+        .output()
+        .expect("run");
+    assert_eq!(output.status.code(), Some(2));
+}
+
 #[test]
 fn conflicting_transport_flags_are_refused() {
     let output = ownserp()
@@ -70,4 +157,642 @@ fn conflicting_transport_flags_are_refused() {
         .output()
         .expect("run");
     assert_eq!(output.status.code(), Some(2));
+}
+
+fn isolated(dir: &std::path::Path) -> Command {
+    let mut command = ownserp();
+    command
+        .env_clear()
+        .env("HOME", dir)
+        .env("RUST_LOG", "off")
+        .env("SERPER_API_KEY", "abcdefgh-test-key");
+    command
+}
+
+fn profile_flags(dir: &std::path::Path, profile: &std::path::Path) -> [std::ffi::OsString; 4] {
+    [
+        "--profile".into(),
+        profile.into(),
+        "--ledger-dir".into(),
+        dir.join("ledger").into(),
+    ]
+}
+
+fn scratch_with_profile(name: &str) -> (std::path::PathBuf, std::path::PathBuf) {
+    let dir = scratch_dir(name);
+    let profile = dir.join("profile.toml");
+    std::fs::write(&profile, "").expect("profile");
+    (dir, profile)
+}
+
+fn parse_json(bytes: &[u8]) -> ownserp_core::serde_json::Value {
+    let text = String::from_utf8(bytes.to_vec()).expect("utf8");
+    assert_eq!(text.trim().lines().count(), 1, "one document: {text}");
+    ownserp_core::serde_json::from_str(&text).expect("json")
+}
+
+#[test]
+fn doctor_lists_every_row_and_every_problem_then_exits_one() {
+    let (dir, profile) = scratch_with_profile("doctor-problems");
+    let output = isolated(&dir)
+        .args(["doctor"])
+        .args(profile_flags(&dir, &profile))
+        .env("OWNSERP_REQUEST_TIMEOUT_SECS", "0")
+        .env("OWNSERP_PACK", "gold")
+        .env("OWNSERP_BIND", "127.0.0.1:2222")
+        .output()
+        .expect("run");
+    let _ = std::fs::remove_dir_all(&dir);
+    assert_eq!(output.status.code(), Some(1));
+    let text = String::from_utf8(output.stdout).expect("utf8");
+    assert!(
+        text.contains("bind: 127.0.0.1:2222 (environment, OWNSERP_BIND)"),
+        "{text}"
+    );
+    assert!(text.contains("OWNSERP_REQUEST_TIMEOUT_SECS is 0"), "{text}");
+    assert!(text.contains("OWNSERP_PACK"), "{text}");
+    assert!(text.contains("problems: 2"), "{text}");
+    assert!(
+        text.contains("api_key: ****-key (environment, SERPER_API_KEY)"),
+        "{text}"
+    );
+    assert!(!text.contains("abcdefgh-test-key"), "{text}");
+}
+
+#[test]
+fn doctor_json_is_one_document_with_rows_problems_and_the_probe() {
+    let (dir, profile) = scratch_with_profile("doctor-json");
+    let output = isolated(&dir)
+        .args(["doctor", "--json"])
+        .args(profile_flags(&dir, &profile))
+        .env("OWNSERP_ENABLE_BATCH", "maybe")
+        .output()
+        .expect("run");
+    let _ = std::fs::remove_dir_all(&dir);
+    assert_eq!(output.status.code(), Some(1));
+    let value = parse_json(&output.stdout);
+    assert_eq!(value["ok"], false);
+    assert_eq!(value["problems"].as_array().map(Vec::len), Some(1));
+    assert_eq!(value["upstream"]["probed"], false);
+    let rows = value["settings"].as_array().expect("rows");
+    assert!(
+        rows.iter()
+            .any(|row| row["name"] == "enable_batch" && row["source"] == "fallback")
+    );
+}
+
+#[test]
+fn doctor_previews_the_http_refusals() {
+    let (dir, profile) = scratch_with_profile("doctor-http");
+    let output = isolated(&dir)
+        .args(["doctor", "--bind", "0.0.0.0:8777"])
+        .args(profile_flags(&dir, &profile))
+        .output()
+        .expect("run");
+    let _ = std::fs::remove_dir_all(&dir);
+    assert_eq!(output.status.code(), Some(1));
+    let text = String::from_utf8(output.stdout).expect("utf8");
+    assert!(text.contains("reaches beyond this machine"), "{text}");
+    assert!(
+        text.contains("http: true (flag, --http/--no-http)"),
+        "{text}"
+    );
+}
+
+#[test]
+fn serve_refuses_to_start_without_a_required_token() {
+    let (dir, profile) = scratch_with_profile("serve-require");
+    let output = isolated(&dir)
+        .args(["serve", "--http", "--require-token"])
+        .args(profile_flags(&dir, &profile))
+        .output()
+        .expect("run");
+    let _ = std::fs::remove_dir_all(&dir);
+    assert_eq!(output.status.code(), Some(1));
+    let text = String::from_utf8(output.stderr).expect("utf8");
+    assert!(text.contains("--require-token"), "{text}");
+}
+
+#[cfg(unix)]
+#[test]
+fn serve_refuses_a_token_file_others_can_read() {
+    use std::os::unix::fs::PermissionsExt;
+    let (dir, profile) = scratch_with_profile("serve-token-file");
+    let tokens = dir.join("tokens");
+    std::fs::write(&tokens, "ci:cccccccccccccccccccccccccccccccccccc\n").expect("tokens");
+    std::fs::set_permissions(&tokens, std::fs::Permissions::from_mode(0o644)).expect("chmod");
+    let output = isolated(&dir)
+        .args(["serve", "--http", "--bearer-token-file"])
+        .arg(&tokens)
+        .args(profile_flags(&dir, &profile))
+        .output()
+        .expect("run");
+    let _ = std::fs::remove_dir_all(&dir);
+    assert_eq!(output.status.code(), Some(1));
+    let text = String::from_utf8(output.stderr).expect("utf8");
+    assert!(text.contains("chmod 600"), "{text}");
+    assert!(!text.contains("cccccccc"), "{text}");
+}
+
+#[test]
+fn audit_verify_json_reports_a_missing_named_ledger() {
+    let dir = scratch_dir("audit-json");
+    let output = isolated(&dir)
+        .args(["audit", "verify", "--json", "--file"])
+        .arg(dir.join("calls.jsonl"))
+        .output()
+        .expect("run");
+    let _ = std::fs::remove_dir_all(&dir);
+    assert_eq!(output.status.code(), Some(1));
+    let value = parse_json(&output.stdout);
+    assert_eq!(value["verified"], false);
+    assert_eq!(value["exists"], false);
+}
+
+#[test]
+fn a_bad_setting_on_a_tool_command_exits_one() {
+    let (dir, profile) = scratch_with_profile("tool-config");
+    let output = isolated(&dir)
+        .args(["search", "rust"])
+        .args(profile_flags(&dir, &profile))
+        .env("OWNSERP_REQUEST_TIMEOUT_SECS", "0")
+        .output()
+        .expect("run");
+    let _ = std::fs::remove_dir_all(&dir);
+    assert_eq!(output.status.code(), Some(1));
+    assert!(output.stdout.is_empty());
+    let text = String::from_utf8(output.stderr).expect("utf8");
+    assert!(text.contains("OWNSERP_REQUEST_TIMEOUT_SECS"), "{text}");
+    assert!(text.contains("ownserp doctor"), "{text}");
+}
+
+#[test]
+fn a_subcommand_has_its_own_manual_page() {
+    let output = ownserp().args(["man", "serve"]).output().expect("run");
+    assert!(output.status.success());
+    let text = String::from_utf8(output.stdout).expect("utf8");
+    assert!(text.contains(".TH ownserp-serve "), "{text}");
+    assert!(text.contains("require\\-token"), "{text}");
+    let unknown = ownserp().args(["man", "nope"]).output().expect("run");
+    assert_eq!(unknown.status.code(), Some(2));
+}
+
+#[test]
+fn the_completions_help_says_where_each_shell_reads() {
+    let output = ownserp()
+        .args(["completions", "--help"])
+        .output()
+        .expect("run");
+    assert!(output.status.success());
+    let text = String::from_utf8(output.stdout).expect("utf8");
+    for shell in ["bash", "zsh", "fish", "powershell", "elvish"] {
+        assert!(
+            text.contains(&format!("ownserp completions {shell}")),
+            "{shell}"
+        );
+    }
+}
+
+#[test]
+fn the_log_flags_are_global_and_exclusive() {
+    let quiet = ownserp().args(["-q", "man"]).output().expect("run");
+    assert!(quiet.status.success());
+    let level = ownserp()
+        .args(["man", "--log-level", "trace"])
+        .output()
+        .expect("run");
+    assert!(level.status.success());
+    let both = ownserp().args(["-v", "-q", "man"]).output().expect("run");
+    assert_eq!(both.status.code(), Some(2));
+    let bad = ownserp()
+        .args(["--log-level", "loud", "man"])
+        .output()
+        .expect("run");
+    assert_eq!(bad.status.code(), Some(2));
+}
+
+fn ledger_record(tool: &str) -> ownserp_core::CallRecord {
+    ownserp_core::CallRecord {
+        tool: tool.to_owned(),
+        endpoint: "/search".to_owned(),
+        args_hash: "0".repeat(64),
+        credits_estimated: 1,
+        credits_actual: None,
+        batch_multiplier: 1,
+        duration_ms: 2,
+        status: "ok".to_owned(),
+        response_bytes: 10,
+        tokens: 2,
+        tokens_saved: 1,
+        cache_hit: false,
+    }
+}
+
+fn seed_ledger(ledger_dir: &std::path::Path, rows: usize) -> std::path::PathBuf {
+    std::fs::create_dir_all(ledger_dir).expect("ledger dir");
+    let path = ledger_dir.join("calls.jsonl");
+    let ledger = ownserp_core::Ledger::open(&path).expect("ledger");
+    for _ in 0..rows {
+        ledger.append(ledger_record("search")).expect("append");
+    }
+    drop(ledger);
+    path
+}
+
+fn run_in(
+    dir: &std::path::Path,
+    profile: &std::path::Path,
+    words: &[&str],
+) -> std::process::Output {
+    isolated(dir)
+        .args(words)
+        .args(profile_flags(dir, profile))
+        .output()
+        .expect("run")
+}
+
+fn text_of(output: &std::process::Output) -> String {
+    format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    )
+}
+
+#[test]
+fn a_damaged_ledger_is_found_archived_and_replaced_by_a_fresh_chain() {
+    let (dir, profile) = scratch_with_profile("journey-damaged");
+    let path = seed_ledger(&dir.join("ledger"), 2);
+    let original = std::fs::read_to_string(&path).expect("ledger text");
+    let mut lines: Vec<String> = original.lines().map(str::to_owned).collect();
+    lines[1] = lines[1].replacen("\"search\"", "\"scrape\"", 1);
+    assert_ne!(lines[1], original.lines().nth(1).expect("second row"));
+    std::fs::write(&path, format!("{}\n", lines.join("\n"))).expect("damage");
+
+    let verify = run_in(&dir, &profile, &["audit", "verify"]);
+    assert_eq!(verify.status.code(), Some(1), "{}", text_of(&verify));
+    assert!(
+        text_of(&verify).contains("audit rotate --archive-damaged"),
+        "{}",
+        text_of(&verify)
+    );
+
+    let rotate = run_in(&dir, &profile, &["audit", "rotate", "--archive-damaged"]);
+    assert_eq!(rotate.status.code(), Some(0), "{}", text_of(&rotate));
+    assert!(
+        text_of(&rotate).contains("archived to"),
+        "{}",
+        text_of(&rotate)
+    );
+    assert!(!path.exists());
+
+    let again = run_in(&dir, &profile, &["audit", "verify"]);
+    assert_eq!(again.status.code(), Some(0), "{}", text_of(&again));
+    assert!(
+        text_of(&again).contains("no ledger yet"),
+        "{}",
+        text_of(&again)
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn audit_remove_lists_first_and_deletes_only_with_yes() {
+    let (dir, profile) = scratch_with_profile("journey-remove");
+    let path = seed_ledger(&dir.join("ledger"), 1);
+
+    let dry = run_in(&dir, &profile, &["audit", "remove"]);
+    assert_eq!(dry.status.code(), Some(2), "{}", text_of(&dry));
+    let listing = String::from_utf8_lossy(&dry.stdout).to_string();
+    assert!(
+        listing.contains(&format!("would remove {}", path.display())),
+        "{listing}"
+    );
+    assert!(path.exists(), "a dry run removed the ledger");
+
+    let first = run_in(&dir, &profile, &["audit", "remove", "--yes"]);
+    assert_eq!(first.status.code(), Some(0), "{}", text_of(&first));
+    assert!(
+        String::from_utf8_lossy(&first.stdout).contains(&format!("removed {}", path.display())),
+        "{}",
+        text_of(&first)
+    );
+    assert!(!path.exists());
+
+    let second = run_in(&dir, &profile, &["audit", "remove", "--yes"]);
+    assert_eq!(second.status.code(), Some(0), "{}", text_of(&second));
+    assert!(
+        text_of(&second).contains("nothing to remove"),
+        "{}",
+        text_of(&second)
+    );
+    let empty = run_in(&dir, &profile, &["audit", "remove"]);
+    assert_eq!(empty.status.code(), Some(0), "{}", text_of(&empty));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn audit_commands_never_read_tokens_proxies_or_the_key() {
+    let (dir, profile) = scratch_with_profile("journey-ledger-only");
+    let output = isolated(&dir)
+        .env_remove("SERPER_API_KEY")
+        .env("OWNSERP_BEARER_TOKEN_FILE", dir.join("absent-tokens"))
+        .env("OWNSERP_TRUSTED_PROXIES", "proxy.example")
+        .args(["audit", "verify"])
+        .args(profile_flags(&dir, &profile))
+        .output()
+        .expect("run");
+    let _ = std::fs::remove_dir_all(&dir);
+    assert_eq!(output.status.code(), Some(0), "{}", text_of(&output));
+    assert!(
+        text_of(&output).contains("no ledger yet"),
+        "{}",
+        text_of(&output)
+    );
+}
+
+#[test]
+fn rotating_twice_reports_that_nothing_is_left_to_rotate() {
+    let (dir, profile) = scratch_with_profile("journey-rotate");
+    seed_ledger(&dir.join("ledger"), 1);
+    let first = run_in(&dir, &profile, &["audit", "rotate"]);
+    assert_eq!(first.status.code(), Some(0), "{}", text_of(&first));
+    let text = text_of(&first);
+    assert!(text.contains("next write"), "{text}");
+    assert!(text.contains("Windows"), "{text}");
+    assert!(text.contains("budget"), "{text}");
+    let second = run_in(&dir, &profile, &["audit", "rotate"]);
+    let _ = std::fs::remove_dir_all(&dir);
+    assert_eq!(second.status.code(), Some(1), "{}", text_of(&second));
+}
+
+#[test]
+fn installing_the_skill_twice_leaves_one_current_file() {
+    let dir = scratch_dir("journey-skill");
+    let folder = dir.join("skills").join("ownserp");
+    let install = || {
+        isolated(&dir)
+            .args(["skill", "install", "--dir"])
+            .arg(&folder)
+            .output()
+            .expect("run")
+    };
+    let first = install();
+    assert_eq!(first.status.code(), Some(0), "{}", text_of(&first));
+    assert!(text_of(&first).contains("installed"), "{}", text_of(&first));
+    let second = install();
+    assert_eq!(second.status.code(), Some(0), "{}", text_of(&second));
+    assert!(
+        text_of(&second).contains("already current"),
+        "{}",
+        text_of(&second)
+    );
+    let files: Vec<_> = std::fs::read_dir(&folder)
+        .expect("folder")
+        .filter_map(Result::ok)
+        .map(|entry| entry.file_name())
+        .collect();
+    let _ = std::fs::remove_dir_all(&dir);
+    assert_eq!(files, ["SKILL.md"]);
+}
+
+#[test]
+fn each_failure_class_exits_with_its_documented_code() {
+    let (dir, profile) = scratch_with_profile("journey-exit-codes");
+    let usage = run_in(&dir, &profile, &["search", "rust", "--num", "many"]);
+    assert_eq!(usage.status.code(), Some(2), "{}", text_of(&usage));
+
+    let config = isolated(&dir)
+        .env("OWNSERP_PACK", "gold")
+        .args(["search", "rust"])
+        .args(profile_flags(&dir, &profile))
+        .output()
+        .expect("run");
+    assert_eq!(config.status.code(), Some(1), "{}", text_of(&config));
+
+    let refused = isolated(&dir)
+        .env("OWNSERP_PER_CALL_CREDIT_CEILING", "0")
+        .args(["search", "rust"])
+        .args(profile_flags(&dir, &profile))
+        .output()
+        .expect("run");
+    assert_eq!(refused.status.code(), Some(4), "{}", text_of(&refused));
+    assert!(refused.stdout.is_empty());
+    assert!(
+        String::from_utf8_lossy(&refused.stderr).contains("ownserp.budget_refused"),
+        "{}",
+        text_of(&refused)
+    );
+
+    let plain = ownserp()
+        .args([
+            "mcp-config",
+            "--tool",
+            "cursor",
+            "--http",
+            "http://search.example.com/mcp",
+        ])
+        .output()
+        .expect("run");
+    assert_eq!(plain.status.code(), Some(2), "{}", text_of(&plain));
+    assert!(plain.stdout.is_empty());
+
+    let missing = run_in(
+        &dir,
+        &profile,
+        &["audit", "verify", "--file", "/nowhere/calls.jsonl"],
+    );
+    assert_eq!(missing.status.code(), Some(1), "{}", text_of(&missing));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn renamed_variables_draw_one_warning_line_and_change_nothing() {
+    let (dir, profile) = scratch_with_profile("journey-renamed");
+    let tool = isolated(&dir)
+        .env("OWN_SERPER_LEDGER_DIR", "/elsewhere")
+        .env("OWN_SERPER_BIND", "0.0.0.0:1")
+        .env("OWNSERP_PER_CALL_CREDIT_CEILING", "0")
+        .args(["search", "rust"])
+        .args(profile_flags(&dir, &profile))
+        .output()
+        .expect("run");
+    assert_eq!(tool.status.code(), Some(4), "{}", text_of(&tool));
+    let stderr = String::from_utf8_lossy(&tool.stderr).to_string();
+    let warnings: Vec<&str> = stderr
+        .lines()
+        .filter(|line| line.contains("ignored renamed variables"))
+        .collect();
+    assert_eq!(warnings.len(), 1, "{stderr}");
+    assert!(
+        warnings[0].contains("OWN_SERPER_BIND is now OWNSERP_BIND"),
+        "{stderr}"
+    );
+    assert!(
+        warnings[0].contains("OWN_SERPER_LEDGER_DIR is now OWNSERP_LEDGER_DIR"),
+        "{stderr}"
+    );
+    assert!(!warnings[0].contains("/elsewhere"), "{stderr}");
+
+    let serve = isolated(&dir)
+        .env("OWN_SERPER_PROFILE", "/elsewhere/profile.toml")
+        .args(["serve", "--http", "--require-token"])
+        .args(profile_flags(&dir, &profile))
+        .output()
+        .expect("run");
+    assert_eq!(serve.status.code(), Some(1), "{}", text_of(&serve));
+    assert!(
+        String::from_utf8_lossy(&serve.stderr)
+            .contains("OWN_SERPER_PROFILE is now OWNSERP_PROFILE"),
+        "{}",
+        text_of(&serve)
+    );
+
+    let doctor = isolated(&dir)
+        .env("OWN_SERPER_BIND", "0.0.0.0:1")
+        .env("OWNSERP_PER_CALL_CREDIT_CEILING", "5")
+        .args(["doctor", "--json"])
+        .args(profile_flags(&dir, &profile))
+        .env("OWNSERP_PACK", "gold")
+        .output()
+        .expect("run");
+    let _ = std::fs::remove_dir_all(&dir);
+    let value = parse_json(&doctor.stdout);
+    assert_eq!(value["problems"].as_array().map(Vec::len), Some(1));
+    assert_eq!(value["warnings"].as_array().map(Vec::len), Some(1));
+}
+
+#[test]
+fn an_existing_bill_of_materials_is_kept_without_force() {
+    let dir = scratch_dir("journey-sbom");
+    let output = dir.join("ownserp.cdx.json");
+    std::fs::write(&output, "keep\n").expect("seed");
+    let lockfile = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../Cargo.lock");
+    let refused = ownserp()
+        .args(["sbom", "--lockfile"])
+        .arg(&lockfile)
+        .arg("--output")
+        .arg(&output)
+        .output()
+        .expect("run");
+    assert_eq!(refused.status.code(), Some(2), "{}", text_of(&refused));
+    assert_eq!(std::fs::read(&output).expect("read"), b"keep\n");
+    let forced = ownserp()
+        .args(["sbom", "--force", "--lockfile"])
+        .arg(&lockfile)
+        .arg("--output")
+        .arg(&output)
+        .output()
+        .expect("run");
+    let written = std::fs::read_to_string(&output).expect("read");
+    let _ = std::fs::remove_dir_all(&dir);
+    assert_eq!(forced.status.code(), Some(0), "{}", text_of(&forced));
+    assert!(written.contains("CycloneDX"));
+}
+
+fn run_with_stdin(command: &mut Command, input: &[u8]) -> std::process::Output {
+    use std::io::Write;
+    let mut child = command
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .expect("spawn");
+    child
+        .stdin
+        .take()
+        .expect("stdin")
+        .write_all(input)
+        .expect("write stdin");
+    child.wait_with_output().expect("wait")
+}
+
+#[test]
+fn the_usage_tool_prints_one_compact_json_line() {
+    let (dir, profile) = scratch_with_profile("usage-json");
+    seed_ledger(&dir.join("ledger"), 2);
+    let output = run_in(&dir, &profile, &["usage"]);
+    let _ = std::fs::remove_dir_all(&dir);
+    assert_eq!(output.status.code(), Some(0), "{}", text_of(&output));
+    let text = String::from_utf8_lossy(&output.stdout).to_string();
+    assert!(text.ends_with('\n'), "{text}");
+    assert!(!text.contains("\n  "), "{text}");
+    let value = parse_json(&output.stdout);
+    assert!(
+        value["calls"].as_u64().is_some_and(|calls| calls >= 2),
+        "{value}"
+    );
+}
+
+#[test]
+fn the_usage_summary_is_one_line() {
+    let (dir, profile) = scratch_with_profile("usage-summary");
+    seed_ledger(&dir.join("ledger"), 1);
+    let output = run_in(&dir, &profile, &["usage", "--summary"]);
+    let _ = std::fs::remove_dir_all(&dir);
+    assert_eq!(output.status.code(), Some(0), "{}", text_of(&output));
+    let text = String::from_utf8_lossy(&output.stdout).to_string();
+    assert_eq!(text.lines().count(), 1, "{text}");
+    assert!(text.contains(" calls; "), "{text}");
+    assert!(!text.trim_start().starts_with('{'), "{text}");
+}
+
+#[test]
+fn the_usage_tool_reads_its_json_arguments_from_stdin() {
+    let (dir, profile) = scratch_with_profile("usage-stdin");
+    let output = run_with_stdin(
+        isolated(&dir)
+            .args(["usage", "--json", "-"])
+            .args(profile_flags(&dir, &profile)),
+        b"{}",
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+    assert_eq!(output.status.code(), Some(0), "{}", text_of(&output));
+    let value = parse_json(&output.stdout);
+    assert!(value["calls"].is_u64(), "{value}");
+}
+
+#[test]
+fn a_caller_fixable_invocation_exits_with_the_usage_code() {
+    let dir = scratch_dir("usage-codes");
+    let empty_key = run_with_stdin(isolated(&dir).args(["config", "set-api-key"]), b"  \n");
+    assert_eq!(empty_key.status.code(), Some(2), "{}", text_of(&empty_key));
+    assert!(
+        text_of(&empty_key).contains("no key on stdin"),
+        "{}",
+        text_of(&empty_key)
+    );
+
+    let spaced_key = run_with_stdin(isolated(&dir).args(["config", "set-api-key"]), b"abc def\n");
+    assert_eq!(
+        spaced_key.status.code(),
+        Some(2),
+        "{}",
+        text_of(&spaced_key)
+    );
+
+    let relative_home = isolated(&dir)
+        .env("HOME", "relative/home")
+        .args(["skill", "install"])
+        .output()
+        .expect("run");
+    assert_eq!(
+        relative_home.status.code(),
+        Some(2),
+        "{}",
+        text_of(&relative_home)
+    );
+
+    let folder = dir.join("skill");
+    std::fs::create_dir_all(&folder).expect("folder");
+    std::fs::write(folder.join("SKILL.md"), "# edited by hand\n").expect("seed");
+    let differs = isolated(&dir)
+        .args(["skill", "install", "--dir"])
+        .arg(&folder)
+        .output()
+        .expect("run");
+    let kept = std::fs::read_to_string(folder.join("SKILL.md")).expect("read");
+    let _ = std::fs::remove_dir_all(&dir);
+    assert_eq!(differs.status.code(), Some(2), "{}", text_of(&differs));
+    assert_eq!(kept, "# edited by hand\n");
 }

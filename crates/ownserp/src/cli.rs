@@ -1,6 +1,7 @@
 use std::path::PathBuf;
 
-use clap::{Args, Parser, Subcommand};
+use clap::builder::{PossibleValuesParser, TypedValueParser};
+use clap::{ArgMatches, Args, CommandFactory, FromArgMatches, Parser, Subcommand};
 use ownserp_core::{Overrides, PackTier};
 
 #[derive(Debug, Parser)]
@@ -9,19 +10,134 @@ use ownserp_core::{Overrides, PackTier};
     display_name = "OwnSERP",
     version,
     propagate_version = true,
-    about = "OwnSERP, an MCP server for the Serper.dev search API",
-    long_about = "OwnSERP exposes the Serper.dev search endpoints as MCP tools over stdio or Streamable HTTP, with per-call credit accounting."
+    about = "OwnSERP, an MCP server and REST API for the Serper.dev search API",
+    long_about = "OwnSERP exposes the Serper.dev search endpoints as MCP tools over stdio or Streamable HTTP, and as a REST API on the same HTTP server, with per-call credit accounting. Every MCP tool also runs as a command, listed first below, for example ownserp search \"rust async\"; run ownserp <tool> --help for its flags."
 )]
 pub(crate) struct Cli {
+    #[command(flatten, next_help_heading = "Global options")]
+    pub(crate) global_args: GlobalArgs,
     #[command(subcommand)]
     pub(crate) command: Command,
+}
+
+pub(crate) enum Invocation {
+    Builtin(Cli),
+    Tool {
+        global_args: GlobalArgs,
+        name: String,
+        matches: ArgMatches,
+    },
+}
+
+impl Invocation {
+    pub(crate) const fn global_args(&self) -> &GlobalArgs {
+        match self {
+            Self::Builtin(parsed) => &parsed.global_args,
+            Self::Tool { global_args, .. } => global_args,
+        }
+    }
+}
+
+pub(crate) fn command() -> anyhow::Result<clap::Command> {
+    let mut command = Cli::command();
+    let builtin_names: Vec<String> = command
+        .get_subcommands()
+        .map(|subcommand| subcommand.get_name().to_owned())
+        .collect();
+    for (position, name) in builtin_names.iter().enumerate() {
+        command =
+            command.mut_subcommand(name, |subcommand| subcommand.display_order(100 + position));
+    }
+    for (position, entry) in crate::tool::catalog()?.iter().enumerate() {
+        command = command.subcommand(crate::tool::tool_command(entry).display_order(position));
+    }
+    Ok(command)
+}
+
+pub(crate) fn parse() -> anyhow::Result<Invocation> {
+    let matches = command()?.get_matches();
+    if let Some((name, subcommand)) = matches.subcommand()
+        && crate::tool::is_tool(name)
+    {
+        return Ok(Invocation::Tool {
+            global_args: GlobalArgs::from_arg_matches(&matches)
+                .unwrap_or_else(|error| error.exit()),
+            name: name.to_owned(),
+            matches: subcommand.clone(),
+        });
+    }
+    Ok(Invocation::Builtin(
+        Cli::from_arg_matches(&matches).unwrap_or_else(|error| error.exit()),
+    ))
+}
+
+#[derive(Debug, Clone, Args)]
+pub(crate) struct GlobalArgs {
+    #[arg(
+        short = 'v',
+        long = "verbose",
+        global = true,
+        conflicts_with = "quiet",
+        help = "Log at debug level on standard error; RUST_LOG still wins"
+    )]
+    pub(crate) verbose: bool,
+    #[arg(
+        short = 'q',
+        long = "quiet",
+        global = true,
+        help = "Log only errors on standard error; RUST_LOG still wins"
+    )]
+    pub(crate) quiet: bool,
+    #[arg(
+        long = "log-level",
+        global = true,
+        value_enum,
+        value_name = "LEVEL",
+        conflicts_with_all = ["verbose", "quiet"],
+        help = "Log at this level and above on standard error; RUST_LOG still wins"
+    )]
+    pub(crate) log_level: Option<LogLevel>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+pub(crate) enum LogLevel {
+    Error,
+    Warn,
+    Info,
+    Debug,
+    Trace,
+}
+
+impl LogLevel {
+    pub(crate) const fn directive(self) -> &'static str {
+        match self {
+            Self::Error => "error",
+            Self::Warn => "warn",
+            Self::Info => "info",
+            Self::Debug => "debug",
+            Self::Trace => "trace",
+        }
+    }
+}
+
+impl GlobalArgs {
+    pub(crate) const fn default_filter(&self) -> &'static str {
+        match (self.log_level, self.verbose, self.quiet) {
+            (Some(level), _, _) => level.directive(),
+            (None, true, _) => "debug",
+            (None, false, true) => "error",
+            (None, false, false) => "info",
+        }
+    }
 }
 
 #[derive(Debug, Subcommand)]
 pub(crate) enum Command {
     #[command(about = "Serve the MCP tools over stdio, or over Streamable HTTP with --http")]
     Serve(ServeArgs),
-    #[command(about = "Print the resolved settings and probe the Serper API")]
+    #[command(
+        about = "Print every resolved setting with its source, list every problem, and probe the Serper API"
+    )]
     Doctor(DoctorArgs),
     #[command(about = "Store, show, or remove the Serper API key")]
     Config(ConfigArgs),
@@ -32,13 +148,35 @@ pub(crate) enum Command {
         #[arg(long, help = "Print the answer as JSON")]
         json: bool,
     },
-    #[command(about = "Print shell completions for a supported shell")]
+    #[command(
+        about = "Print shell completions for a supported shell",
+        after_help = "Where each shell reads the output:
+  bash        ownserp completions bash > ~/.local/share/bash-completion/completions/ownserp
+  zsh         ownserp completions zsh > ~/.zfunc/_ownserp (the folder must be on fpath before compinit runs)
+  fish        ownserp completions fish > ~/.config/fish/completions/ownserp.fish
+  powershell  ownserp completions powershell >> $PROFILE
+  elvish      ownserp completions elvish >> ~/.config/elvish/rc.elv"
+    )]
     Completions {
         #[arg(value_enum, help = "Shell to generate completions for")]
         shell: clap_complete::Shell,
     },
-    #[command(about = "Print the manual page")]
-    Man,
+    #[command(
+        about = "Print the manual page, or the page of one command, such as ownserp man audit verify"
+    )]
+    Man {
+        #[arg(
+            value_name = "COMMAND",
+            help = "Command whose page to print; give a nested command as separate words"
+        )]
+        command: Vec<String>,
+    },
+    #[command(about = "Print or install the built-in agent skill file")]
+    Skill(crate::skill::SkillArgs),
+    #[command(about = "Write a CycloneDX bill of materials for this workspace from Cargo.lock")]
+    Sbom(crate::sbom::SbomArgs),
+    #[command(about = "Print the MCP server entry for a client, in that client's config format")]
+    McpConfig(crate::mcp_config::McpConfigArgs),
 }
 
 #[derive(Debug, Args)]
@@ -60,10 +198,16 @@ pub(crate) struct ServeArgs {
     pub(crate) profile: Option<PathBuf>,
     #[arg(long, help = "Directory that holds the call ledger")]
     pub(crate) ledger_dir: Option<PathBuf>,
-    #[arg(long, value_parser = parse_pack, help = "Credit pack tier for dollar figures")]
+    #[arg(
+        long,
+        ignore_case = true,
+        value_parser = PossibleValuesParser::new(PACK_NAMES).try_map(|name: String| parse_pack(&name)),
+        help = "Credit pack tier for dollar figures"
+    )]
     pub(crate) pack: Option<PackTier>,
     #[arg(
         long = "cache-ttl",
+        value_name = "SECONDS",
         help = "Enable the response cache for this many seconds"
     )]
     pub(crate) cache_ttl_secs: Option<u64>,
@@ -78,32 +222,41 @@ pub(crate) struct ServeArgs {
         help = "Disable the batch search tool even when the profile enables it"
     )]
     pub(crate) no_batch: bool,
+    #[arg(
+        long = "bearer-token-file",
+        value_name = "PATH",
+        help = "Owner-only file of name:token bearer tokens, one per line or comma separated; it ranks above OWNSERP_BEARER_TOKENS"
+    )]
+    pub(crate) bearer_token_file: Option<PathBuf>,
+    #[arg(
+        long = "require-token",
+        help = "Refuse to serve HTTP without a bearer token, even on a loopback bind; OWNSERP_REQUIRE_TOKEN and the require_token profile key set the same"
+    )]
+    pub(crate) require_token: bool,
+}
+
+const fn flag_pair_choice(enabled: bool, disabled: bool) -> Option<bool> {
+    if enabled {
+        Some(true)
+    } else if disabled {
+        Some(false)
+    } else {
+        None
+    }
 }
 
 impl ServeArgs {
     pub(crate) fn into_overrides(self) -> Overrides {
-        let http = if self.http {
-            Some(true)
-        } else if self.no_http {
-            Some(false)
-        } else {
-            None
-        };
-        let enable_batch = if self.enable_batch {
-            Some(true)
-        } else if self.no_batch {
-            Some(false)
-        } else {
-            None
-        };
         Overrides {
-            http,
+            http: flag_pair_choice(self.http, self.no_http),
             bind: self.bind,
             profile: self.profile,
             ledger_dir: self.ledger_dir,
             pack: self.pack,
             cache_ttl_secs: self.cache_ttl_secs,
-            enable_batch,
+            enable_batch: flag_pair_choice(self.enable_batch, self.no_batch),
+            bearer_token_file: self.bearer_token_file,
+            require_token: self.require_token.then_some(true),
         }
     }
 }
@@ -114,13 +267,34 @@ pub(crate) struct DoctorArgs {
     pub(crate) profile: Option<PathBuf>,
     #[arg(long, help = "Directory that holds the call ledger")]
     pub(crate) ledger_dir: Option<PathBuf>,
+    #[arg(long, help = "Print one JSON document instead of text")]
+    pub(crate) json: bool,
+    #[arg(
+        long,
+        help = "Check the settings as serve --http would, and list the refusals it would raise"
+    )]
+    pub(crate) http: bool,
+    #[arg(long, help = "Bind address to check, as serve --bind; implies --http")]
+    pub(crate) bind: Option<String>,
+    #[arg(
+        long = "bearer-token-file",
+        value_name = "PATH",
+        help = "Bearer token file to check, as serve --bearer-token-file"
+    )]
+    pub(crate) bearer_token_file: Option<PathBuf>,
+    #[arg(long = "require-token", help = "Check as serve --require-token would")]
+    pub(crate) require_token: bool,
 }
 
 impl DoctorArgs {
     pub(crate) fn into_overrides(self) -> Overrides {
         Overrides {
+            http: (self.http || self.bind.is_some()).then_some(true),
+            bind: self.bind,
             profile: self.profile,
             ledger_dir: self.ledger_dir,
+            bearer_token_file: self.bearer_token_file,
+            require_token: self.require_token.then_some(true),
             ..Overrides::default()
         }
     }
@@ -137,7 +311,7 @@ pub(crate) enum ConfigAction {
     #[command(about = "Read the API key from stdin and store it in the OS keychain")]
     SetApiKey,
     #[command(
-        about = "Print a short settings summary with the key masked; doctor prints every value"
+        about = "Print every resolved setting with its source, the key masked; doctor also lists problems and probes the API"
     )]
     Show(ConfigShowArgs),
     #[command(about = "Remove the stored API key from the OS keychain")]
@@ -150,6 +324,8 @@ pub(crate) struct ConfigShowArgs {
     pub(crate) profile: Option<PathBuf>,
     #[arg(long, help = "Directory that holds the call ledger")]
     pub(crate) ledger_dir: Option<PathBuf>,
+    #[arg(long, help = "Print one JSON document instead of text")]
+    pub(crate) json: bool,
 }
 
 impl ConfigShowArgs {
@@ -181,9 +357,12 @@ pub(crate) enum AuditAction {
         profile: Option<PathBuf>,
         #[arg(long, help = "Directory that holds the call ledger")]
         ledger_dir: Option<PathBuf>,
+        #[arg(long, help = "Print one JSON document instead of text")]
+        json: bool,
     },
     #[command(
-        about = "Verify the chain, archive the ledger, and start a fresh chain on the next write"
+        about = "Verify the chain, archive the ledger, and start a fresh chain on the next write",
+        long_about = "Verify the chain, archive the ledger, and start a fresh chain on the next write. A running server on Linux or macOS picks up the fresh chain on its next write; on Windows, restart it. The session budget counts per ledger chain, so a fresh chain starts the budget again at zero."
     )]
     Rotate {
         #[arg(
@@ -201,7 +380,9 @@ pub(crate) enum AuditAction {
         )]
         archive_damaged: bool,
     },
-    #[command(about = "Delete the local ledger, its archives, and the arguments key")]
+    #[command(
+        about = "Delete the local ledger, its archives, and the arguments key; without --yes it lists what it would delete"
+    )]
     Remove {
         #[arg(long, help = "Path to a TOML profile file")]
         profile: Option<PathBuf>,
@@ -215,24 +396,54 @@ pub(crate) enum AuditAction {
     },
 }
 
+const PACK_NAMES: [&str; 5] = ["starter", "standard", "scale", "ultimate", "custom"];
+
 fn parse_pack(raw: &str) -> Result<PackTier, String> {
-    match raw.to_ascii_lowercase().as_str() {
-        "starter" => Ok(PackTier::Starter),
-        "standard" => Ok(PackTier::Standard),
-        "scale" => Ok(PackTier::Scale),
-        "ultimate" => Ok(PackTier::Ultimate),
-        "custom" => Ok(PackTier::Custom),
-        other => Err(format!(
-            "unknown pack {other}; use starter, standard, scale, ultimate, or custom"
-        )),
-    }
+    ownserp_core::parse_pack_name(raw).ok_or_else(|| {
+        format!(
+            "unknown pack {}; use starter, standard, scale, ultimate, or custom",
+            raw.to_ascii_lowercase()
+        )
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    use clap::CommandFactory;
+    fn serve_args() -> ServeArgs {
+        ServeArgs {
+            http: false,
+            no_http: false,
+            bind: None,
+            profile: None,
+            ledger_dir: None,
+            pack: None,
+            cache_ttl_secs: None,
+            enable_batch: false,
+            no_batch: false,
+            bearer_token_file: None,
+            require_token: false,
+        }
+    }
+
+    fn doctor_args() -> DoctorArgs {
+        DoctorArgs {
+            profile: None,
+            ledger_dir: None,
+            json: false,
+            http: false,
+            bind: None,
+            bearer_token_file: None,
+            require_token: false,
+        }
+    }
+
+    fn global(arguments: &[&str]) -> GlobalArgs {
+        Cli::try_parse_from(arguments.iter().copied())
+            .expect("parses")
+            .global_args
+    }
 
     #[test]
     fn pack_names_parse_and_unknown_names_fail() {
@@ -245,10 +456,43 @@ mod tests {
     }
 
     #[test]
+    fn the_pack_flag_lists_its_choices_and_folds_case() {
+        let mut command = Cli::command();
+        let help = command
+            .find_subcommand_mut("serve")
+            .expect("serve")
+            .render_long_help()
+            .to_string();
+        for name in PACK_NAMES {
+            assert!(help.contains(name), "{name} is missing: {help}");
+        }
+        assert!(help.contains("--cache-ttl <SECONDS>"), "{help}");
+        let parsed =
+            Cli::try_parse_from(["ownserp", "serve", "--pack", "ULTIMATE"]).expect("parse");
+        match parsed.command {
+            Command::Serve(args) => assert_eq!(args.pack, Some(PackTier::Ultimate)),
+            _ => panic!("parsed the wrong command"),
+        }
+        assert!(Cli::try_parse_from(["ownserp", "serve", "--pack", "gold"]).is_err());
+    }
+
+    #[test]
+    fn the_root_help_names_every_transport() {
+        let mut command = Cli::command();
+        let short = command.render_help().to_string();
+        assert!(short.contains("REST API"), "{short}");
+        let long = command.render_long_help().to_string();
+        for transport in ["stdio", "Streamable HTTP", "REST API"] {
+            assert!(long.contains(transport), "{transport}: {long}");
+        }
+    }
+
+    #[test]
     fn doctor_flags_become_overrides() {
         let args = DoctorArgs {
             profile: Some(PathBuf::from("/tmp/profile.toml")),
             ledger_dir: Some(PathBuf::from("/tmp/ledger")),
+            ..doctor_args()
         };
         let overrides = args.into_overrides();
         assert_eq!(overrides.profile, Some(PathBuf::from("/tmp/profile.toml")));
@@ -257,37 +501,56 @@ mod tests {
     }
 
     #[test]
+    fn a_doctor_bind_previews_the_http_transport() {
+        let overrides = DoctorArgs {
+            bind: Some("0.0.0.0:8777".to_owned()),
+            ..doctor_args()
+        }
+        .into_overrides();
+        assert_eq!(overrides.http, Some(true));
+        assert_eq!(overrides.bind.as_deref(), Some("0.0.0.0:8777"));
+        let overrides = DoctorArgs {
+            http: true,
+            require_token: true,
+            ..doctor_args()
+        }
+        .into_overrides();
+        assert_eq!(overrides.http, Some(true));
+        assert_eq!(overrides.require_token, Some(true));
+    }
+
+    #[test]
     fn serve_flags_become_overrides_only_when_set() {
-        let args = ServeArgs {
-            http: false,
-            no_http: false,
-            bind: None,
-            profile: None,
-            ledger_dir: None,
-            pack: None,
-            cache_ttl_secs: None,
-            enable_batch: false,
-            no_batch: false,
-        };
-        let overrides = args.into_overrides();
+        let overrides = serve_args().into_overrides();
         assert_eq!(overrides.http, None);
         assert_eq!(overrides.enable_batch, None);
+        assert_eq!(overrides.require_token, None);
+        assert_eq!(overrides.bearer_token_file, None);
+    }
+
+    #[test]
+    fn the_token_flags_become_overrides() {
+        let overrides = ServeArgs {
+            bearer_token_file: Some(PathBuf::from("/tmp/tokens")),
+            require_token: true,
+            ..serve_args()
+        }
+        .into_overrides();
+        assert_eq!(
+            overrides.bearer_token_file,
+            Some(PathBuf::from("/tmp/tokens"))
+        );
+        assert_eq!(overrides.require_token, Some(true));
     }
 
     #[test]
     fn the_negative_flags_turn_a_profile_setting_off() {
-        let args = ServeArgs {
-            http: false,
+        let overrides = ServeArgs {
             no_http: true,
-            bind: None,
-            profile: None,
-            ledger_dir: None,
-            pack: None,
-            cache_ttl_secs: None,
-            enable_batch: false,
             no_batch: true,
-        };
-        let overrides = args.into_overrides();
+            ..serve_args()
+        }
+        .into_overrides();
         assert_eq!(overrides.http, Some(false));
         assert_eq!(overrides.enable_batch, Some(false));
     }
@@ -297,10 +560,63 @@ mod tests {
         let args = ConfigShowArgs {
             profile: Some(PathBuf::from("/tmp/profile.toml")),
             ledger_dir: Some(PathBuf::from("/tmp/ledger")),
+            json: false,
         };
         let overrides = args.into_overrides();
         assert_eq!(overrides.profile, Some(PathBuf::from("/tmp/profile.toml")));
         assert_eq!(overrides.ledger_dir, Some(PathBuf::from("/tmp/ledger")));
+    }
+
+    #[test]
+    fn the_log_flags_choose_the_default_filter() {
+        assert_eq!(global(&["ownserp", "doctor"]).default_filter(), "info");
+        assert_eq!(
+            global(&["ownserp", "-v", "doctor"]).default_filter(),
+            "debug"
+        );
+        assert_eq!(
+            global(&["ownserp", "doctor", "--verbose"]).default_filter(),
+            "debug"
+        );
+        assert_eq!(
+            global(&["ownserp", "doctor", "-q"]).default_filter(),
+            "error"
+        );
+        assert_eq!(
+            global(&["ownserp", "--log-level", "trace", "doctor"]).default_filter(),
+            "trace"
+        );
+        assert_eq!(
+            global(&["ownserp", "serve", "--log-level", "warn"]).default_filter(),
+            "warn"
+        );
+    }
+
+    #[test]
+    fn the_log_flags_conflict_with_each_other() {
+        for arguments in [
+            ["ownserp", "-v", "-q", "doctor"],
+            ["ownserp", "-v", "--log-level=info", "doctor"],
+            ["ownserp", "-q", "--log-level=info", "doctor"],
+        ] {
+            assert!(Cli::try_parse_from(arguments).is_err(), "{arguments:?}");
+        }
+    }
+
+    #[test]
+    fn the_completions_help_names_where_each_shell_reads() {
+        let mut command = Cli::command();
+        let help = command
+            .find_subcommand_mut("completions")
+            .expect("completions")
+            .render_long_help()
+            .to_string();
+        for shell in ["bash", "zsh", "fish", "powershell", "elvish"] {
+            assert!(
+                help.contains(&format!("ownserp completions {shell}")),
+                "{shell}"
+            );
+        }
     }
 
     #[test]
@@ -321,5 +637,22 @@ mod tests {
     #[test]
     fn the_command_tree_is_internally_consistent() {
         Cli::command().debug_assert();
+    }
+
+    #[test]
+    fn the_tree_with_tool_commands_is_internally_consistent() {
+        command().expect("command").debug_assert();
+    }
+
+    #[test]
+    fn tool_commands_come_before_the_setup_commands() {
+        let mut command = command().expect("command");
+        let help = command.render_long_help().to_string();
+        let search = help.find("  search").expect("search");
+        let serve = help.find("  serve").expect("serve");
+        assert!(search < serve);
+        for spec in ownserp_core::SPECS {
+            assert!(help.contains(spec.name), "{} is missing", spec.name);
+        }
     }
 }

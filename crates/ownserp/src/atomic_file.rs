@@ -1,0 +1,183 @@
+use std::fs::OpenOptions;
+use std::io::Write;
+use std::path::Path;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use anyhow::Context;
+
+pub(crate) const OWNER_ONLY: u32 = 0o600;
+pub(crate) const WORLD_READABLE: u32 = 0o644;
+
+const STALE_AFTER: Duration = Duration::from_secs(60);
+
+pub(crate) fn write_atomically(file: &Path, bytes: &[u8], mode: u32) -> anyhow::Result<()> {
+    let folder = match file.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent,
+        _ => Path::new("."),
+    };
+    let base = file
+        .file_name()
+        .with_context(|| format!("{} does not name a file", file.display()))?
+        .to_string_lossy();
+    remove_stale_temporaries(folder, &base, SystemTime::now());
+    let stamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |elapsed| elapsed.as_nanos());
+    let temporary = folder.join(format!(".{base}.{}.{stamp}.tmp", std::process::id()));
+    let mut options = OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, mode);
+    #[cfg(not(unix))]
+    let _ = mode;
+    let written = options
+        .open(&temporary)
+        .and_then(|mut handle| {
+            handle.write_all(bytes)?;
+            handle.sync_all()
+        })
+        .and_then(|()| std::fs::rename(&temporary, file));
+    if let Err(error) = written {
+        let _ = std::fs::remove_file(&temporary);
+        return Err(anyhow::Error::from(error).context(format!("writing {}", file.display())));
+    }
+    sync_folder(folder).with_context(|| format!("syncing {} after the write", folder.display()))
+}
+
+#[cfg(unix)]
+fn sync_folder(folder: &Path) -> std::io::Result<()> {
+    match std::fs::File::open(folder).and_then(|handle| handle.sync_all()) {
+        Err(error)
+            if matches!(
+                error.kind(),
+                std::io::ErrorKind::InvalidInput | std::io::ErrorKind::Unsupported
+            ) =>
+        {
+            Ok(())
+        }
+        other => other,
+    }
+}
+
+#[cfg(not(unix))]
+fn sync_folder(_folder: &Path) -> std::io::Result<()> {
+    Ok(())
+}
+
+fn remove_stale_temporaries(folder: &Path, base: &str, now: SystemTime) {
+    let Ok(entries) = std::fs::read_dir(folder) else {
+        return;
+    };
+    let prefix = format!(".{base}.");
+    for entry in entries.filter_map(Result::ok) {
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else {
+            continue;
+        };
+        if !(name.starts_with(&prefix) && name.ends_with(".tmp")) {
+            continue;
+        }
+        let stale = entry
+            .metadata()
+            .ok()
+            .filter(std::fs::Metadata::is_file)
+            .and_then(|metadata| metadata.modified().ok())
+            .and_then(|modified| now.duration_since(modified).ok())
+            .is_some_and(|age| age > STALE_AFTER);
+        if stale {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod fixtures {
+    use std::path::Path;
+
+    pub(crate) fn leftover_temporaries(folder: &Path) -> usize {
+        std::fs::read_dir(folder)
+            .expect("folder")
+            .filter(|entry| {
+                entry
+                    .as_ref()
+                    .expect("entry")
+                    .file_name()
+                    .to_string_lossy()
+                    .ends_with(".tmp")
+            })
+            .count()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::fixtures::leftover_temporaries;
+    use super::*;
+    use crate::scratch::scratch_folder;
+
+    #[test]
+    fn the_output_file_is_written_whole() {
+        let base = scratch_folder("atomic", "write");
+        let file = base.join("ownserp.cdx.json");
+        write_atomically(&file, b"{}\n", WORLD_READABLE).expect("write");
+        assert_eq!(std::fs::read(&file).expect("read"), b"{}\n");
+        assert_eq!(leftover_temporaries(&base), 0);
+        std::fs::remove_dir_all(&base).expect("cleanup");
+    }
+
+    #[test]
+    fn an_existing_file_is_replaced_whole() {
+        let base = scratch_folder("atomic", "replace");
+        let file = base.join("SKILL.md");
+        std::fs::write(&file, "old content that is longer\n").expect("seed");
+        write_atomically(&file, b"new\n", OWNER_ONLY).expect("write");
+        assert_eq!(std::fs::read(&file).expect("read"), b"new\n");
+        assert_eq!(leftover_temporaries(&base), 0);
+        std::fs::remove_dir_all(&base).expect("cleanup");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_owner_only_file_is_closed_to_others() {
+        use std::os::unix::fs::PermissionsExt;
+        let base = scratch_folder("atomic", "mode");
+        let file = base.join("SKILL.md");
+        write_atomically(&file, b"text\n", OWNER_ONLY).expect("write");
+        let mode = std::fs::metadata(&file).expect("meta").permissions().mode();
+        assert_eq!(mode & 0o077, 0, "the new file is open to others");
+        std::fs::remove_dir_all(&base).expect("cleanup");
+    }
+
+    #[test]
+    fn stale_temporaries_of_the_same_file_are_swept_and_fresh_ones_kept() {
+        let base = scratch_folder("atomic", "sweep");
+        let file = base.join("SKILL.md");
+        let stale = base.join(".SKILL.md.1.1.tmp");
+        let other = base.join(".OTHER.md.1.1.tmp");
+        std::fs::write(&stale, "old").expect("stale");
+        std::fs::write(&other, "old").expect("other");
+        let later = SystemTime::now() + Duration::from_secs(120);
+        remove_stale_temporaries(&base, "SKILL.md", SystemTime::now());
+        assert!(
+            stale.exists(),
+            "a fresh temporary may belong to a running write"
+        );
+        remove_stale_temporaries(&base, "SKILL.md", later);
+        assert!(!stale.exists());
+        assert!(other.exists(), "another file's temporary is left alone");
+        write_atomically(&file, b"text\n", OWNER_ONLY).expect("write");
+        assert_eq!(std::fs::read(&file).expect("read"), b"text\n");
+        std::fs::remove_dir_all(&base).expect("cleanup");
+    }
+
+    #[test]
+    fn a_failed_replace_removes_the_temporary_file() {
+        let base = scratch_folder("atomic", "failed");
+        let target = base.join("occupied");
+        std::fs::create_dir_all(target.join("inner")).expect("occupied folder");
+        let error = write_atomically(&target, b"text\n", OWNER_ONLY).expect_err("refused");
+        assert!(error.to_string().contains("writing"), "{error}");
+        assert_eq!(leftover_temporaries(&base), 0);
+        std::fs::remove_dir_all(&base).expect("cleanup");
+    }
+}

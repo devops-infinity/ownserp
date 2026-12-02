@@ -2,14 +2,10 @@ use anyhow::Context;
 use ownserp_core::check_for_update;
 
 use crate::output::emit;
+use crate::runtime;
 
 pub(crate) fn run(json: bool) -> anyhow::Result<()> {
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .context("building the runtime")?;
-    let status = runtime
-        .block_on(check_for_update())
+    let status = runtime::block_on_and_stop(runtime::current_thread()?, check_for_update())
         .context("checking for a newer release")?;
     if json {
         emit(&status.to_json().to_string())?;
