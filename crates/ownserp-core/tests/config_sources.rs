@@ -831,7 +831,7 @@ enum TokenSet {
 #[cfg(unix)]
 #[test]
 fn every_token_set_meets_every_bind() {
-    const TOKEN: &str = "ci:hhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhh";
+    const TOKEN: &str = "ci:hhhhhhhh-0123456789ABCDEFGHIJKLMNOP";
     for set in [
         TokenSet::None,
         TokenSet::Variable,
@@ -856,7 +856,7 @@ fn every_token_set_meets_every_bind() {
                 if matches!(set, TokenSet::Variable | TokenSet::FileAndVariable) {
                     env.push((
                         "OWNSERP_BEARER_TOKENS",
-                        "env:iiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiii",
+                        "env:iiiiiiii-0123456789ABCDEFGHIJKLMNOP",
                     ));
                 }
                 let uses_file = !matches!(set, TokenSet::None | TokenSet::Variable);
@@ -932,7 +932,7 @@ fn open_bind(dir: &Path, profile_body: &str) -> Overrides {
 
 const SPEND_CAP_TOKEN: (&str, &str) = (
     "OWNSERP_BEARER_TOKENS",
-    "ci:jjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjj",
+    "ci:jjjjjjjj-0123456789ABCDEFGHIJKLMNOP",
 );
 
 #[test]
@@ -1044,4 +1044,128 @@ fn spend_cap_a_loopback_bind_and_stdio_may_run_uncapped() {
     .expect("settings");
     assert!(stdio.serve_refusals().is_empty());
     assert!(stdio.per_call_ceiling_warning().is_none());
+}
+
+fn refusal_texts(settings: &Settings) -> Vec<String> {
+    settings
+        .serve_refusals()
+        .iter()
+        .map(ToString::to_string)
+        .collect()
+}
+
+#[test]
+fn review_a_loopback_bind_behind_a_proxy_or_an_outside_host_needs_a_token_and_a_budget() {
+    let dir = ScratchDir::new("review-reach");
+    let loopback = || Overrides {
+        http: Some(true),
+        bind: Some("127.0.0.1:8777".to_owned()),
+        ..overrides(&dir, "")
+    };
+    for (pairs, named) in [
+        (
+            [("OWNSERP_TRUSTED_PROXIES", "10.0.0.0/8")],
+            "OWNSERP_TRUSTED_PROXIES names the trusted proxy 10.0.0.0/8",
+        ),
+        (
+            [("OWNSERP_ALLOWED_HOSTS", "localhost,search.example.com")],
+            "OWNSERP_ALLOWED_HOSTS names the host search.example.com",
+        ),
+    ] {
+        let settings = strict(loopback(), &pairs).expect("settings");
+        let refusals = refusal_texts(&settings);
+        assert_eq!(refusals.len(), 2, "{refusals:?}");
+        assert!(
+            refusals[0].contains(&format!("{named}, so callers beyond this machine")),
+            "{refusals:?}"
+        );
+        assert!(
+            refusals[0].contains("the server needs a bearer token"),
+            "{refusals:?}"
+        );
+        assert!(refusals[1].contains(named), "{refusals:?}");
+        assert!(
+            refusals[1].contains("the server needs a spending cap"),
+            "{refusals:?}"
+        );
+        let mut ready = pairs.to_vec();
+        ready.push(SPEND_CAP_TOKEN);
+        ready.push(("OWNSERP_SESSION_BUDGET_CREDITS", "500"));
+        let settings = strict(loopback(), &ready).expect("settings");
+        assert!(refusal_texts(&settings).is_empty(), "{named}");
+        assert!(settings.per_call_ceiling_warning().is_some(), "{named}");
+    }
+    let from_profile = strict(
+        Overrides {
+            http: Some(true),
+            ..overrides(&dir, "trusted_proxies = [\"192.0.2.0/24\"]\n")
+        },
+        &[],
+    )
+    .expect("settings");
+    let refusals = refusal_texts(&from_profile);
+    assert!(
+        refusals
+            .iter()
+            .all(|refusal| refusal.contains("trusted_proxies names the trusted proxy")),
+        "{refusals:?}"
+    );
+    let local_hosts = strict(
+        loopback(),
+        &[("OWNSERP_ALLOWED_HOSTS", "localhost:8777,127.0.0.1,[::1]")],
+    )
+    .expect("settings");
+    assert!(refusal_texts(&local_hosts).is_empty());
+}
+
+#[test]
+fn review_a_bearer_token_with_few_distinct_characters_is_refused() {
+    let dir = ScratchDir::new("review-weak-token");
+    let nine = "abcdefghi".repeat(7);
+    let ten = "abcdefghij".repeat(6);
+    let weak = format!("ci:{nine}");
+    let strong = format!("ci:{ten}");
+    let http = || Overrides {
+        http: Some(true),
+        ..overrides(&dir, "")
+    };
+    let refusals = refusal_texts(
+        &strict(http(), &[("OWNSERP_BEARER_TOKENS", weak.as_str())]).expect("settings"),
+    );
+    assert_eq!(refusals.len(), 1, "{refusals:?}");
+    let text = &refusals[0];
+    assert!(
+        text.contains("bearer token ci has fewer than 10 distinct characters"),
+        "{text}"
+    );
+    assert!(text.contains("openssl rand -base64 48"), "{text}");
+    assert!(!text.contains(&nine), "{text}");
+    let accepted = strict(http(), &[("OWNSERP_BEARER_TOKENS", strong.as_str())]).expect("settings");
+    assert!(refusal_texts(&accepted).is_empty());
+}
+
+#[test]
+fn review_a_per_call_ceiling_alone_leaves_spending_uncapped() {
+    let dir = ScratchDir::new("review-ceiling-only");
+    let ceiling_only = strict(
+        overrides(&dir, ""),
+        &[("OWNSERP_PER_CALL_CREDIT_CEILING", "10")],
+    )
+    .expect("settings");
+    assert!(!ceiling_only.spending_is_capped());
+    assert!(Settings::UNCAPPED_SPEND_WARNING.contains("session_budget_credits"));
+    let budget = strict(overrides(&dir, SPEND_CAP_PROFILE), &[]).expect("settings");
+    assert!(budget.spending_is_capped());
+}
+
+#[test]
+fn review_a_trusted_proxy_range_wider_than_the_minimum_is_refused() {
+    let dir = ScratchDir::new("review-wide-proxy");
+    for (raw, minimum) in [("0.0.0.0/0", "/8"), ("::/0", "/16")] {
+        let error = strict(overrides(&dir, ""), &[("OWNSERP_TRUSTED_PROXIES", raw)])
+            .expect_err("a wide range is refused");
+        let text = error.to_string();
+        assert!(text.contains(&format!("entry \"{raw}\"")), "{text}");
+        assert!(text.contains(&format!("at least {minimum}")), "{text}");
+    }
 }

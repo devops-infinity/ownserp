@@ -201,6 +201,30 @@ async fn spend_cap_an_open_bind_with_a_budget_starts() {
 }
 
 #[tokio::test]
+async fn review_a_loopback_listener_behind_a_trusted_proxy_is_refused_without_a_budget() {
+    let scratch = ScratchDir::new("review-proxied-loopback");
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let settings = load(
+        &scratch,
+        &[
+            named_tokens(),
+            ("OWNSERP_TRUSTED_PROXIES", "10.0.0.0/8".to_owned()),
+        ],
+    )
+    .expect("settings load");
+    let text = serve_http_on(listener, settings)
+        .await
+        .expect_err("must fail")
+        .to_string();
+    assert!(
+        text.contains("OWNSERP_TRUSTED_PROXIES names the trusted proxy 10.0.0.0/8"),
+        "{text}"
+    );
+    assert!(text.contains("needs a spending cap"), "{text}");
+    assert!(!text.contains(TOKEN), "{text}");
+}
+
+#[tokio::test]
 async fn spend_cap_a_loopback_bind_without_a_budget_starts() {
     let scratch = ScratchDir::new("spend-cap-loopback");
     let settings = load(&scratch, &[named_tokens()]).expect("settings load");

@@ -1,3 +1,4 @@
+use std::ffi::OsString;
 use std::path::PathBuf;
 
 use super::resolve::{Resolver, non_empty_env};
@@ -21,6 +22,26 @@ fn data_dir_from(env: &impl Fn(&str) -> Option<String>) -> Option<PathBuf> {
 
 pub(crate) fn process_env(name: &str) -> Option<String> {
     std::env::var(name).ok()
+}
+
+pub(super) fn checked_process_env() -> Result<()> {
+    refuse_non_utf8(std::env::vars_os())
+}
+
+fn refuse_non_utf8(variables: impl Iterator<Item = (OsString, OsString)>) -> Result<()> {
+    let mut named: Vec<String> = variables
+        .filter(|(_, value)| value.to_str().is_none())
+        .filter_map(|(name, _)| name.into_string().ok())
+        .filter(|name| name.starts_with("OWNSERP_") || name == "SERPER_API_KEY")
+        .collect();
+    if named.is_empty() {
+        return Ok(());
+    }
+    named.sort_unstable();
+    Err(Error::Config(format!(
+        "{} holds bytes that are not UTF-8, so ownserp cannot read it; set it again as UTF-8 text or unset it",
+        named.join(", ")
+    )))
 }
 
 fn base_dir(
@@ -103,6 +124,45 @@ mod tests {
         ScratchDir, base_overrides, environment, load, load_overrides,
     };
     use crate::config::{Overrides, SettingSource, Settings};
+
+    #[cfg(unix)]
+    #[test]
+    fn a_non_utf8_ownserp_variable_is_refused_by_name_without_its_value() {
+        use std::ffi::OsString;
+        use std::os::unix::ffi::OsStringExt;
+        let bad = || OsString::from_vec(vec![b'/', b't', 0xff, b'x']);
+        let error = super::refuse_non_utf8(
+            [
+                (OsString::from("OWNSERP_LEDGER_DIR"), bad()),
+                (OsString::from("SERPER_API_KEY"), bad()),
+                (
+                    OsString::from("OWNSERP_BIND"),
+                    OsString::from("127.0.0.1:8777"),
+                ),
+                (OsString::from("LANG"), bad()),
+            ]
+            .into_iter(),
+        )
+        .expect_err("must fail");
+        let text = error.to_string();
+        assert!(
+            text.contains("OWNSERP_LEDGER_DIR, SERPER_API_KEY"),
+            "{text}"
+        );
+        assert!(!text.contains("OWNSERP_BIND"), "{text}");
+        assert!(!text.contains("LANG"), "{text}");
+        assert!(!text.contains("/t"), "{text}");
+        assert!(
+            super::refuse_non_utf8(
+                [
+                    (OsString::from("LANG"), bad()),
+                    (OsString::from("OWNSERP_PACK"), OsString::from("scale"))
+                ]
+                .into_iter()
+            )
+            .is_ok()
+        );
+    }
 
     #[test]
     fn an_unresolvable_data_directory_is_refused_by_name() {

@@ -12,8 +12,7 @@ use crate::output::{finish_after_print, print, removed_variables_warning, settin
 use crate::runtime;
 
 const LARGE_LEDGER_BYTES: u64 = 64 * 1024 * 1024;
-const UNCAPPED_SPEND_WARNING: &str =
-    "spending is not capped; set session_budget_credits and per_call_credit_ceiling";
+const UNCAPPED_SPEND_WARNING: &str = Settings::UNCAPPED_SPEND_WARNING;
 const ARGS_KEY_BYTES: u64 = 32;
 
 #[derive(Debug, Clone, Copy)]
@@ -602,7 +601,7 @@ mod tests {
                 ("SERPER_API_KEY", "abcdefgh-test-key"),
                 ("OWN_SERPER_BIND", "0.0.0.0:1"),
                 ("OWN_SERPER_SESSION_BUDGET_CREDITS", "5"),
-                ("OWNSERP_PER_CALL_CREDIT_CEILING", "5"),
+                ("OWNSERP_SESSION_BUDGET_CREDITS", "5"),
             ],
             Overrides::default(),
         ));
@@ -641,17 +640,27 @@ mod tests {
         assert!(text.contains("warnings: 1"), "{text}");
         assert!(text.contains(UNCAPPED_SPEND_WARNING), "{text}");
         assert_eq!(open.to_json()["warnings"][0], UNCAPPED_SPEND_WARNING);
-        for (label, name) in [
-            ("capped-budget", "OWNSERP_SESSION_BUDGET_CREDITS"),
-            ("capped-ceiling", "OWNSERP_PER_CALL_CREDIT_CEILING"),
-        ] {
-            let capped = finished(report(
-                label,
-                &[("SERPER_API_KEY", "abcdefgh-test-key"), (name, "10")],
-                Overrides::default(),
-            ));
-            assert!(capped.warnings.is_empty(), "{name}: {:?}", capped.warnings);
-        }
+        let capped = finished(report(
+            "capped-budget",
+            &[
+                ("SERPER_API_KEY", "abcdefgh-test-key"),
+                ("OWNSERP_SESSION_BUDGET_CREDITS", "10"),
+            ],
+            Overrides::default(),
+        ));
+        assert!(capped.warnings.is_empty(), "{:?}", capped.warnings);
+        let ceiling_only = finished(report(
+            "capped-ceiling",
+            &[
+                ("SERPER_API_KEY", "abcdefgh-test-key"),
+                ("OWNSERP_PER_CALL_CREDIT_CEILING", "10"),
+            ],
+            Overrides::default(),
+        ));
+        assert_eq!(
+            ceiling_only.warnings,
+            vec![UNCAPPED_SPEND_WARNING.to_owned()]
+        );
     }
 
     #[test]
@@ -663,7 +672,7 @@ mod tests {
         };
         let token = (
             "OWNSERP_BEARER_TOKENS",
-            "ci:cccccccccccccccccccccccccccccccccccc",
+            "ci:cccccccc-0123456789ABCDEFGHIJKLMNOP",
         );
         let uncapped = finished(report(
             "spend-cap-uncapped",
@@ -807,7 +816,7 @@ mod tests {
         use std::os::unix::fs::PermissionsExt;
         let folder = scratch_folder("doctor", "token-file");
         let tokens = folder.join("tokens");
-        let secret = "c".repeat(36);
+        let secret = format!("{}-0123456789ABCDEFGHIJKLMNOP", "c".repeat(8));
         std::fs::write(&tokens, format!("ci:{secret}\n")).expect("tokens");
         let with_file = || Overrides {
             http: Some(true),

@@ -36,7 +36,7 @@ pub use config::{
     keychain_delete, keychain_get, keychain_lookup, keychain_set, mask, parse_pack_name,
 };
 pub use cost::{BATCH_MULTIPLIER, Endpoint, Host, usd_for_call, usd_for_credits};
-pub use error::{Error, Result};
+pub use error::{ERROR_CODES, Error, Result};
 pub use ledger::{
     CallRecord, CallStatus, Ledger, LedgerInspection, LedgerRow, LedgerState, Reservation,
     ToolTotals, Totals, args_key_path, removable_files, remove, rotate, rotate_damaged, verify,

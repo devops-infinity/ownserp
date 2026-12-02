@@ -5,6 +5,9 @@ use super::profile::ProxyList;
 use super::resolve::{Resolver, non_empty_env};
 use crate::error::{Error, Result};
 
+const MIN_TRUSTED_IPV4_PREFIX: u8 = 8;
+const MIN_TRUSTED_IPV6_PREFIX: u8 = 16;
+
 pub(crate) fn bind_host(bind: &str) -> &str {
     let bind = bind.trim();
     if let Some(rest) = bind.strip_prefix('[') {
@@ -64,6 +67,13 @@ impl IpNetwork {
         }
     }
 
+    const fn minimum_trusted_prefix(&self) -> u8 {
+        match self.network {
+            IpAddr::V4(_) => MIN_TRUSTED_IPV4_PREFIX,
+            IpAddr::V6(_) => MIN_TRUSTED_IPV6_PREFIX,
+        }
+    }
+
     pub(crate) fn contains(&self, address: IpAddr) -> bool {
         match (self.network, address.to_canonical()) {
             (IpAddr::V4(network), IpAddr::V4(address)) => {
@@ -96,14 +106,24 @@ fn parse_networks<'a>(
     entries
         .map(str::trim)
         .filter(|entry| !entry.is_empty())
-        .map(|entry| {
-            IpNetwork::parse(entry).ok_or_else(|| {
-                Error::Config(format!(
-                    "{source} entry {entry:?} is not an IP address or a CIDR range such as 10.0.0.0/8 or fd00::/8"
-                ))
-            })
-        })
+        .map(|entry| trusted_network(source, entry))
         .collect()
+}
+
+fn trusted_network(source: &str, entry: &str) -> Result<IpNetwork> {
+    let network = IpNetwork::parse(entry).ok_or_else(|| {
+        Error::Config(format!(
+            "{source} entry {entry:?} is not an IP address or a CIDR range such as 10.0.0.0/8 or fd00::/16"
+        ))
+    })?;
+    let minimum = network.minimum_trusted_prefix();
+    if network.prefix < minimum {
+        return Err(Error::Config(format!(
+            "{source} entry {entry:?} trusts /{} of the address space; a trusted proxy range needs a prefix of at least /{minimum}, because a wider range lets any caller choose its own X-Forwarded-For address",
+            network.prefix
+        )));
+    }
+    Ok(network)
 }
 
 pub(super) fn trusted_proxies(
@@ -148,7 +168,7 @@ mod tests {
             "trusted_proxies = [\"192.0.2.0/24\"]\n",
             &[(
                 "OWNSERP_TRUSTED_PROXIES",
-                " 10.0.0.0/8 , fd00::/8 ,127.0.0.1",
+                " 10.0.0.0/8 , fd12::/16 ,127.0.0.1",
             )],
             base_overrides(),
         )
@@ -201,6 +221,39 @@ mod tests {
             let text = error.to_string();
             assert!(text.contains("OWNSERP_TRUSTED_PROXIES"), "{text}");
             assert!(text.contains("CIDR"), "{text}");
+        }
+    }
+
+    #[test]
+    fn a_trusted_proxy_range_wider_than_the_minimum_is_refused_by_name() {
+        for (raw, minimum) in [
+            ("0.0.0.0/0", "/8"),
+            ("10.0.0.0/7", "/8"),
+            ("::/0", "/16"),
+            ("2001::/15", "/16"),
+            ("::ffff:0.0.0.0/96", "/8"),
+        ] {
+            let error = load(
+                "proxies-wide",
+                "",
+                &[("OWNSERP_TRUSTED_PROXIES", raw)],
+                base_overrides(),
+            )
+            .expect_err("must fail");
+            let text = error.to_string();
+            assert!(text.contains("OWNSERP_TRUSTED_PROXIES"), "{text}");
+            assert!(text.contains(raw), "{text}");
+            assert!(text.contains(&format!("at least {minimum}")), "{text}");
+        }
+        for raw in ["10.0.0.0/8", "fd00::/16", "::ffff:10.0.0.0/104"] {
+            let settings = load(
+                "proxies-narrow",
+                "",
+                &[("OWNSERP_TRUSTED_PROXIES", raw)],
+                base_overrides(),
+            )
+            .expect("settings");
+            assert_eq!(settings.trusted_proxies().len(), 1, "{raw}");
         }
     }
 

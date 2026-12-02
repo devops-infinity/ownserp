@@ -355,18 +355,19 @@ fn joined_refusal(refusals: Vec<Error>) -> Option<Error> {
 }
 
 fn resolved_refusal(settings: &Settings, listener_loopback: bool) -> Option<Error> {
-    if listener_loopback {
-        return None;
-    }
+    let reason = if listener_loopback {
+        settings.reach_beyond_this_machine()?
+    } else {
+        format!("{} resolved to a non-loopback address", settings.bind())
+    };
     let mut problems = Vec::new();
     if settings.bearer_tokens().is_empty() {
         problems.push(format!(
-            "{} resolved to a non-loopback address; set OWNSERP_BEARER_TOKENS, OWNSERP_BEARER_TOKEN_FILE, or serve --bearer-token-file before serving beyond this machine",
-            settings.bind()
+            "{reason}; set OWNSERP_BEARER_TOKENS, OWNSERP_BEARER_TOKEN_FILE, or serve --bearer-token-file before serving beyond this machine"
         ));
     }
     if settings.session_budget_credits().is_none() {
-        problems.push(spend_cap_problem(settings.bind()));
+        problems.push(spend_cap_problem(&reason, settings.bind()));
     }
     (!problems.is_empty()).then(|| Error::Config(problems.join("; ")))
 }
@@ -386,10 +387,7 @@ fn announce_startup(settings: &Settings) {
         );
     }
     if !settings.spending_is_capped() {
-        tracing::warn!(
-            bind = %bind,
-            "spending is not capped; set session_budget_credits and per_call_credit_ceiling"
-        );
+        tracing::warn!(bind = %bind, "{}", Settings::UNCAPPED_SPEND_WARNING);
     }
     let trusted_proxies = settings.trusted_proxies();
     if !trusted_proxies.is_empty() {
@@ -992,6 +990,40 @@ mod tests {
             .to_string();
         assert!(!refusal.contains("OWNSERP_BEARER_TOKENS"), "{refusal}");
         assert!(refusal.contains("per_call_credit_ceiling"), "{refusal}");
+    }
+
+    #[test]
+    fn a_loopback_listener_behind_a_proxy_or_an_outside_host_needs_a_token_and_a_budget() {
+        for (label, setting, value) in [
+            ("reach-proxy", "OWNSERP_TRUSTED_PROXIES", "10.0.0.0/8"),
+            ("reach-host", "OWNSERP_ALLOWED_HOSTS", "search.example.com"),
+        ] {
+            let scratch = ScratchDir::new(label);
+            let open = test_settings(&scratch, &[(setting, value)], false);
+            let refusal = resolved_refusal(&open, true)
+                .expect("a reachable loopback listener is refused")
+                .to_string();
+            assert!(refusal.contains(setting), "{refusal}");
+            assert!(refusal.contains("OWNSERP_BEARER_TOKENS"), "{refusal}");
+            assert!(
+                refusal.contains("OWNSERP_SESSION_BUDGET_CREDITS"),
+                "{refusal}"
+            );
+            let scratch = ScratchDir::new(&format!("{label}-ready"));
+            let ready = test_settings(
+                &scratch,
+                &[(setting, value), SPEND_CAP_TOKENS, BUDGET_ENV],
+                false,
+            );
+            assert!(resolved_refusal(&ready, true).is_none(), "{label}");
+        }
+        let scratch = ScratchDir::new("reach-local-host");
+        let local = test_settings(
+            &scratch,
+            &[("OWNSERP_ALLOWED_HOSTS", "localhost:8777,[::1]")],
+            false,
+        );
+        assert!(resolved_refusal(&local, true).is_none());
     }
 
     #[test]

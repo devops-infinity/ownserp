@@ -72,6 +72,30 @@ fn quoted_path_with_spaces() -> impl Strategy<Value = String> {
         })
 }
 
+fn spaced_directories() -> impl Strategy<Value = Vec<String>> {
+    prop::collection::vec(
+        (component(), prop::option::of(component())).prop_map(|(name, second)| {
+            second.map_or_else(|| name.clone(), |second| format!("{name} {second}"))
+        }),
+        1..4,
+    )
+}
+
+fn unquoted_path_with_spaces() -> impl Strategy<Value = String> {
+    (spaced_directories(), file_name(), "[A-Za-z]", 0u8..3).prop_map(
+        |(dirs, file, letter, form)| match form {
+            0 => format!("/{}/{file}", dirs.join("/")),
+            1 => format!("{letter}:\\{}\\{file}", dirs.join("\\")),
+            _ => format!("\\\\{DIRECTORY_MARK}host\\{}\\{file}", dirs.join("\\")),
+        },
+    )
+}
+
+fn comma_joined_paths() -> impl Strategy<Value = String> {
+    (unquoted_path_with_spaces(), unquoted_path_with_spaces())
+        .prop_map(|(first, second)| format!("{first}, {second}"))
+}
+
 fn bare_path() -> impl Strategy<Value = String> {
     prop_oneof![unix_path(), home_path(), drive_path(), unc_path()]
 }
@@ -130,6 +154,8 @@ fn piece() -> impl Strategy<Value = String> {
         3 => filler_word(),
         2 => framed_path(),
         1 => quoted_path_with_spaces(),
+        1 => unquoted_path_with_spaces(),
+        1 => comma_joined_paths(),
         2 => url_with_query(),
     ]
 }
@@ -234,6 +260,13 @@ proptest! {
     fn a_client_body_never_carries_a_directory_or_a_query(text in message()) {
         for error in every_shape(&text) {
             check_body(&error, &text)?;
+        }
+    }
+
+    #[test]
+    fn an_unquoted_path_with_spaces_keeps_only_its_file_name(path in comma_joined_paths()) {
+        for error in every_shape(&path) {
+            check_body(&error, &path)?;
         }
     }
 

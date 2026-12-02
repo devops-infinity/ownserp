@@ -19,6 +19,8 @@ use scratch::ScratchDir;
 
 const CASES: u32 = 2500;
 const VARIABLE: &str = "OWNSERP_TRUSTED_PROXIES";
+const MIN_IPV4_PREFIX: u8 = 8;
+const MIN_IPV6_PREFIX: u8 = 16;
 
 static SCRATCH: LazyLock<ScratchDir> = LazyLock::new(|| {
     let dir = ScratchDir::new("fuzz-trusted-proxies");
@@ -63,7 +65,7 @@ fn v4_entry() -> impl Strategy<Value = Entry> {
         let text = prefix.map_or_else(|| address.to_string(), |p| format!("{address}/{p}"));
         let shown = match prefix {
             None => Some(format!("{address}/32")),
-            Some(p) if p <= 32 => Some(format!("{address}/{p}")),
+            Some(p) if (MIN_IPV4_PREFIX..=32).contains(&p) => Some(format!("{address}/{p}")),
             Some(_) => None,
         };
         Entry { text, shown }
@@ -86,8 +88,11 @@ fn v6_entry() -> impl Strategy<Value = Entry> {
                 None
             } else {
                 match address.to_ipv4_mapped() {
-                    Some(v4) => full.checked_sub(96).map(|p| format!("{v4}/{p}")),
-                    None => Some(format!("{address}/{full}")),
+                    Some(v4) => full
+                        .checked_sub(96)
+                        .filter(|p| *p >= MIN_IPV4_PREFIX)
+                        .map(|p| format!("{v4}/{p}")),
+                    None => (full >= MIN_IPV6_PREFIX).then(|| format!("{address}/{full}")),
                 }
             };
             Entry { text, shown }
@@ -103,6 +108,10 @@ fn junk_entry() -> impl Strategy<Value = Entry> {
         Just("/8".to_owned()),
         Just("::ffff:10.0.0.1/95".to_owned()),
         Just("[::1]".to_owned()),
+        Just("0.0.0.0/0".to_owned()),
+        Just("::/0".to_owned()),
+        Just("10.0.0.0/7".to_owned()),
+        Just("2001:db8::/15".to_owned()),
         Just("10.0.0.1:80".to_owned()),
     ]
     .prop_filter("a blank entry is skipped, not judged", |text| {
@@ -127,10 +136,13 @@ fn expected_display(text: &str) -> Option<String> {
     };
     match parsed {
         IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
-            Some(v4) => prefix.checked_sub(96).map(|p| format!("{v4}/{p}")),
-            None => Some(format!("{v6}/{prefix}")),
+            Some(v4) => prefix
+                .checked_sub(96)
+                .filter(|p| *p >= MIN_IPV4_PREFIX)
+                .map(|p| format!("{v4}/{p}")),
+            None => (prefix >= MIN_IPV6_PREFIX).then(|| format!("{v6}/{prefix}")),
         },
-        IpAddr::V4(v4) => Some(format!("{v4}/{prefix}")),
+        IpAddr::V4(v4) => (prefix >= MIN_IPV4_PREFIX).then(|| format!("{v4}/{prefix}")),
     }
 }
 

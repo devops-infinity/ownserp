@@ -39,15 +39,27 @@ impl std::fmt::Display for CommandExit {
 
 impl std::error::Error for CommandExit {}
 
+const MAPPED: &[(&str, u8)] = &[
+    ("ownserp.bad_request", USAGE),
+    ("ownserp.tool_not_found", USAGE),
+    ("ownserp.tool_disabled", USAGE),
+    ("ownserp.auth_missing", AUTH),
+    ("ownserp.auth_failed", AUTH),
+    ("ownserp.budget_refused", REFUSED),
+    ("ownserp.credits_exhausted", REFUSED),
+    ("ownserp.rate_limited", REFUSED),
+    ("ownserp.auth_rate_limited", REFUSED),
+    ("ownserp.update_rate_limited", REFUSED),
+    ("ownserp.upstream_failed", UPSTREAM),
+    ("ownserp.deadline_exceeded", UPSTREAM),
+    ("ownserp.cancelled", CANCELLED),
+];
+
 pub(crate) fn code_for(code: &str) -> u8 {
-    match code {
-        "ownserp.bad_request" | "ownserp.tool_not_found" | "ownserp.tool_disabled" => USAGE,
-        "ownserp.auth_missing" | "ownserp.auth_failed" => AUTH,
-        "ownserp.budget_refused" | "ownserp.credits_exhausted" | "ownserp.rate_limited" => REFUSED,
-        "ownserp.upstream_failed" | "ownserp.deadline_exceeded" => UPSTREAM,
-        "ownserp.cancelled" => CANCELLED,
-        _ => FAILURE,
-    }
+    MAPPED
+        .iter()
+        .find(|(known, _)| *known == code)
+        .map_or(FAILURE, |(_, exit)| *exit)
 }
 
 pub(crate) fn code_for_error(error: &ownserp_core::Error) -> u8 {
@@ -57,48 +69,9 @@ pub(crate) fn code_for_error(error: &ownserp_core::Error) -> u8 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ownserp_core::ERROR_CODES;
 
-    const CORE_CODES: &[&str] = &[
-        "ownserp.auth_missing",
-        "ownserp.auth_failed",
-        "ownserp.auth_rate_limited",
-        "ownserp.bad_request",
-        "ownserp.budget_refused",
-        "ownserp.busy",
-        "ownserp.cancelled",
-        "ownserp.config_error",
-        "ownserp.credits_exhausted",
-        "ownserp.deadline_exceeded",
-        "ownserp.host_refused",
-        "ownserp.internal_error",
-        "ownserp.keychain_error",
-        "ownserp.ledger_fault",
-        "ownserp.origin_refused",
-        "ownserp.rate_limited",
-        "ownserp.shutting_down",
-        "ownserp.tool_disabled",
-        "ownserp.tool_not_found",
-        "ownserp.unauthorized",
-        "ownserp.update_rate_limited",
-        "ownserp.upstream_failed",
-    ];
-
-    const MAPPED: &[(&str, u8)] = &[
-        ("ownserp.bad_request", USAGE),
-        ("ownserp.tool_not_found", USAGE),
-        ("ownserp.tool_disabled", USAGE),
-        ("ownserp.auth_missing", AUTH),
-        ("ownserp.auth_failed", AUTH),
-        ("ownserp.budget_refused", REFUSED),
-        ("ownserp.credits_exhausted", REFUSED),
-        ("ownserp.rate_limited", REFUSED),
-        ("ownserp.upstream_failed", UPSTREAM),
-        ("ownserp.deadline_exceeded", UPSTREAM),
-        ("ownserp.cancelled", CANCELLED),
-    ];
-
-    const PLAIN_FAILURES: &[&str] = &[
-        "ownserp.auth_rate_limited",
+    const PLAIN_FAILURE: &[&str] = &[
         "ownserp.busy",
         "ownserp.config_error",
         "ownserp.host_refused",
@@ -108,7 +81,6 @@ mod tests {
         "ownserp.origin_refused",
         "ownserp.shutting_down",
         "ownserp.unauthorized",
-        "ownserp.update_rate_limited",
     ];
 
     #[test]
@@ -117,19 +89,28 @@ mod tests {
             assert_eq!(code_for(code), *expected, "{code}");
             assert_ne!(*expected, FAILURE, "{code}");
         }
-        for code in PLAIN_FAILURES {
+        for code in PLAIN_FAILURE {
             assert_eq!(code_for(code), FAILURE, "{code}");
         }
+        let rate_limited = code_for("ownserp.rate_limited");
+        assert_eq!(code_for("ownserp.auth_rate_limited"), rate_limited);
+        assert_eq!(code_for("ownserp.update_rate_limited"), rate_limited);
     }
 
     #[test]
-    fn every_core_code_is_mapped_or_a_plain_failure() {
-        for code in CORE_CODES {
+    fn every_registry_code_is_decided_once() {
+        for code in ERROR_CODES {
             let mapped = MAPPED.iter().any(|(name, _)| name == code);
-            let plain = PLAIN_FAILURES.contains(code);
+            let plain = PLAIN_FAILURE.contains(code);
             assert!(mapped != plain, "{code} must sit in exactly one list");
         }
-        assert_eq!(MAPPED.len() + PLAIN_FAILURES.len(), CORE_CODES.len());
+        for (code, _) in MAPPED {
+            assert!(ERROR_CODES.contains(code), "{code} is not in the registry");
+        }
+        for code in PLAIN_FAILURE {
+            assert!(ERROR_CODES.contains(code), "{code} is not in the registry");
+        }
+        assert_eq!(MAPPED.len() + PLAIN_FAILURE.len(), ERROR_CODES.len());
     }
 
     #[test]

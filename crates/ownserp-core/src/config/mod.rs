@@ -25,6 +25,7 @@ pub use network::bind_is_loopback;
 pub(crate) use network::{IpNetwork, bind_host};
 
 const MIN_BEARER_TOKEN_CHARS: usize = 32;
+const MIN_BEARER_TOKEN_DISTINCT_CHARS: usize = 10;
 const BEARER_TOKENS_ENV: &str = "OWNSERP_BEARER_TOKENS";
 const BEARER_TOKEN_FILE_ENV: &str = "OWNSERP_BEARER_TOKEN_FILE";
 const REQUIRE_TOKEN_ENV: &str = "OWNSERP_REQUIRE_TOKEN";
@@ -523,21 +524,49 @@ impl Settings {
         self.costs.session_budget_credits
     }
 
+    pub const UNCAPPED_SPEND_WARNING: &'static str = "spending is not capped; set session_budget_credits to cap what all callers spend together, because per_call_credit_ceiling alone caps only one call";
+
     pub fn spending_is_capped(&self) -> bool {
-        self.costs.session_budget_credits.is_some() || self.costs.per_call_credit_ceiling.is_some()
+        self.costs.session_budget_credits.is_some()
     }
 
     pub fn per_call_ceiling_warning(&self) -> Option<String> {
-        let uncapped_call = self.access.http
-            && !bind_is_loopback(&self.access.bind)
-            && self.costs.session_budget_credits.is_some()
-            && self.costs.per_call_credit_ceiling.is_none();
-        uncapped_call.then(|| {
+        if !self.access.http
+            || self.costs.session_budget_credits.is_none()
+            || self.costs.per_call_credit_ceiling.is_some()
+        {
+            return None;
+        }
+        self.reach_beyond_this_machine().map(|reason| {
             format!(
-                "bind {} reaches beyond this machine and per_call_credit_ceiling is not set, so one call may spend the whole session budget; set per_call_credit_ceiling ({PER_CALL_CEILING_ENV}, or the per_call_credit_ceiling profile key)",
-                self.access.bind
+                "{reason} and per_call_credit_ceiling is not set, so one call may spend the whole session budget; set per_call_credit_ceiling ({PER_CALL_CEILING_ENV}, or the per_call_credit_ceiling profile key)"
             )
         })
+    }
+
+    pub(crate) fn reach_beyond_this_machine(&self) -> Option<String> {
+        if !bind_is_loopback(&self.access.bind) {
+            return Some(format!(
+                "bind {} reaches beyond this machine",
+                self.access.bind
+            ));
+        }
+        if let Some(proxy) = self.access.trusted_proxies.first() {
+            return Some(format!(
+                "{} names the trusted proxy {proxy}, so callers beyond this machine reach the server through it",
+                self.set_by("trusted_proxies")
+            ));
+        }
+        let outside_host = self
+            .access
+            .allowed_hosts
+            .iter()
+            .flatten()
+            .find(|host| !bind_is_loopback(host))?;
+        Some(format!(
+            "{} names the host {outside_host}, so callers beyond this machine reach the server by that name",
+            self.set_by("allowed_hosts")
+        ))
     }
 
     pub fn enable_batch(&self) -> bool {
@@ -625,21 +654,13 @@ impl Settings {
     }
 
     pub(crate) fn http_refusals(&self) -> Vec<Error> {
+        let reach = self.reach_beyond_this_machine();
         let mut refusals = Vec::new();
         if self.access.bearer_tokens.is_empty() {
-            let remedy = match &self.access.bearer_token_file {
-                Some(path) => format!(
-                    "the bearer token file {} gave no token; fix the problem reported for it, or add a name:token line to it",
-                    path.display()
-                ),
-                None => format!(
-                    "set {BEARER_TOKENS_ENV}, {BEARER_TOKEN_FILE_ENV}, or serve --bearer-token-file"
-                ),
-            };
-            if !bind_is_loopback(&self.access.bind) {
+            let remedy = self.missing_token_remedy();
+            if let Some(reason) = &reach {
                 refusals.push(Error::Config(format!(
-                    "bind {} reaches beyond this machine, so the server needs a bearer token; {remedy}",
-                    self.access.bind
+                    "{reason}, so the server needs a bearer token; {remedy}"
                 )));
             } else if self.access.require_token {
                 refusals.push(Error::Config(format!(
@@ -648,31 +669,58 @@ impl Settings {
                 )));
             }
         }
-        if self.costs.session_budget_credits.is_none() && !bind_is_loopback(&self.access.bind) {
-            refusals.push(Error::Config(spend_cap_problem(&self.access.bind)));
+        if let (None, Some(reason)) = (self.costs.session_budget_credits, &reach) {
+            refusals.push(Error::Config(spend_cap_problem(reason, &self.access.bind)));
         }
-        for (name, token) in &self.access.bearer_tokens {
-            let token = token.expose_secret();
-            if token.chars().count() < MIN_BEARER_TOKEN_CHARS {
-                refusals.push(Error::Config(format!(
-                    "bearer token {name} is shorter than {MIN_BEARER_TOKEN_CHARS} characters; use a random value from a password manager"
-                )));
-            } else if !token
-                .chars()
-                .all(|character| ('\u{21}'..='\u{7e}').contains(&character))
-            {
-                refusals.push(Error::Config(format!(
-                    "bearer token {name} has a character outside the printable ASCII range 0x21 to 0x7E; a header value cannot carry it"
-                )));
-            }
-        }
+        refusals.extend(
+            self.access
+                .bearer_tokens
+                .iter()
+                .filter_map(|(name, token)| token_problem(name, token.expose_secret()))
+                .map(Error::Config),
+        );
         refusals
+    }
+
+    fn missing_token_remedy(&self) -> String {
+        match &self.access.bearer_token_file {
+            Some(path) => format!(
+                "the bearer token file {} gave no token; fix the problem reported for it, or add a name:token line to it",
+                path.display()
+            ),
+            None => format!(
+                "set {BEARER_TOKENS_ENV}, {BEARER_TOKEN_FILE_ENV}, or serve --bearer-token-file"
+            ),
+        }
     }
 }
 
-pub(crate) fn spend_cap_problem(bind: &str) -> String {
+fn token_problem(name: &str, token: &str) -> Option<String> {
+    let remedy = "generate one with openssl rand -base64 48";
+    if token.chars().count() < MIN_BEARER_TOKEN_CHARS {
+        return Some(format!(
+            "bearer token {name} is shorter than {MIN_BEARER_TOKEN_CHARS} characters; {remedy}"
+        ));
+    }
+    if !token
+        .chars()
+        .all(|character| ('\u{21}'..='\u{7e}').contains(&character))
+    {
+        return Some(format!(
+            "bearer token {name} has a character outside the printable ASCII range 0x21 to 0x7E; a header value cannot carry it"
+        ));
+    }
+    let distinct: std::collections::BTreeSet<char> = token.chars().collect();
+    (distinct.len() < MIN_BEARER_TOKEN_DISTINCT_CHARS).then(|| {
+        format!(
+            "bearer token {name} has fewer than {MIN_BEARER_TOKEN_DISTINCT_CHARS} distinct characters, so it is easy to guess; {remedy}"
+        )
+    })
+}
+
+pub(crate) fn spend_cap_problem(reason: &str, bind: &str) -> String {
     format!(
-        "bind {bind} reaches beyond this machine, so the server needs a spending cap; set session_budget_credits ({SESSION_BUDGET_ENV}, or the session_budget_credits profile key) to the most credits all callers may spend together, and per_call_credit_ceiling ({PER_CALL_CEILING_ENV}, or the per_call_credit_ceiling profile key) to cap one call, then check the result with ownserp doctor --http --bind {bind}; a loopback bind such as 127.0.0.1:8777 may run uncapped with a warning"
+        "{reason}, so the server needs a spending cap; set session_budget_credits ({SESSION_BUDGET_ENV}, or the session_budget_credits profile key) to the most credits all callers may spend together, and per_call_credit_ceiling ({PER_CALL_CEILING_ENV}, or the per_call_credit_ceiling profile key) to cap one call, then check the result with ownserp doctor --http --bind {bind}; a loopback bind such as 127.0.0.1:8777 may run uncapped with a warning when no trusted proxy and no outside allowed host is set"
     )
 }
 
@@ -843,7 +891,7 @@ mod tests {
     }
 
     #[test]
-    fn spending_is_capped_by_a_budget_or_a_per_call_ceiling() {
+    fn spending_is_capped_only_by_a_session_budget() {
         let pairs = [("SERPER_API_KEY", "test-key")];
         let open = load("cap-none", "", &pairs, base_overrides()).expect("settings");
         assert!(!open.spending_is_capped());
@@ -862,7 +910,54 @@ mod tests {
             base_overrides(),
         )
         .expect("settings");
-        assert!(ceiling.spending_is_capped());
+        assert!(!ceiling.spending_is_capped());
+    }
+
+    #[test]
+    fn a_proxied_loopback_bind_without_a_budget_lists_every_missing_setting_at_once() {
+        let settings = load(
+            "proxied-missing",
+            "trusted_proxies = [\"10.0.0.0/8\"]\n",
+            &[],
+            Overrides {
+                http: Some(true),
+                ..base_overrides()
+            },
+        )
+        .expect("settings");
+        assert!(bind_is_loopback(settings.bind()));
+        let refusals: Vec<String> = settings
+            .serve_refusals()
+            .iter()
+            .map(ToString::to_string)
+            .collect();
+        assert_eq!(refusals.len(), 2, "{refusals:?}");
+        for refusal in &refusals {
+            assert!(
+                refusal.contains("trusted_proxies names the trusted proxy 10.0.0.0/8"),
+                "{refusal}"
+            );
+        }
+        assert!(
+            refusals[0].contains("needs a bearer token; set OWNSERP_BEARER_TOKENS"),
+            "{refusals:?}"
+        );
+        assert!(
+            refusals[1].contains("needs a spending cap; set session_budget_credits"),
+            "{refusals:?}"
+        );
+        let unproxied = load(
+            "proxied-none",
+            "",
+            &[],
+            Overrides {
+                http: Some(true),
+                ..base_overrides()
+            },
+        )
+        .expect("settings");
+        assert!(unproxied.serve_refusals().is_empty());
+        assert!(unproxied.reach_beyond_this_machine().is_none());
     }
 
     #[test]

@@ -159,9 +159,7 @@ mod tests {
                 message: String::new(),
             },
             Error::network("calling Serper", std::io::Error::other("reset")),
-            Error::ConnectFailed {
-                message: String::new(),
-            },
+            Error::connect_failed(std::io::Error::other("refused")),
         ];
         for error in failures {
             assert_eq!(

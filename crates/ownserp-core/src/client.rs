@@ -268,9 +268,7 @@ impl SerperClient {
                         continue;
                     }
                     if error.is_connect() {
-                        return Err(Error::ConnectFailed {
-                            message: "the connection was never established".to_owned(),
-                        });
+                        return Err(Error::connect_failed(error));
                     }
                     return Err(Error::network("calling Serper", error));
                 }
@@ -702,6 +700,28 @@ mod tests {
         let text = error.to_string();
         assert!(!text.contains("test-key"), "{text}");
         assert!(text.contains("[redacted]"), "{text}");
+    }
+
+    #[tokio::test]
+    async fn a_refused_connection_keeps_the_transport_cause() {
+        let closed = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let port = closed.local_addr().expect("address").port();
+        drop(closed);
+        let client = SerperClient::with_base_url(&settings(), &format!("http://127.0.0.1:{port}"))
+            .expect("client");
+        let outcome = client
+            .post(
+                Endpoint::Search,
+                &json!({"q": "x"}),
+                &CancellationToken::new(),
+            )
+            .await;
+        let error = match outcome {
+            Err(error @ Error::ConnectFailed { .. }) => error,
+            other => panic!("a refused connection must be a connect failure: {other:?}"),
+        };
+        assert_eq!(error.to_string(), "could not reach Serper");
+        assert!(!error.causes().is_empty(), "{error:?}");
     }
 
     #[tokio::test]

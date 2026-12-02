@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use secrecy::SecretString;
 
-use super::dirs::{ledger_dir, process_env};
+use super::dirs::{checked_process_env, ledger_dir, process_env};
 use super::keychain::{KEYCHAIN_DEADLINE, keychain_get, keychain_within};
 use super::network::trusted_proxies;
 use super::profile::{Profile, resolve_profile};
@@ -152,6 +152,7 @@ impl<'a> Resolver<'a> {
 
 impl Settings {
     pub fn load(overrides: Overrides) -> Result<Self> {
+        checked_process_env()?;
         Self::load_with(overrides, process_env)
     }
 
@@ -171,6 +172,7 @@ impl Settings {
     }
 
     pub fn ledger_dir_only(overrides: Overrides) -> Result<PathBuf> {
+        checked_process_env()?;
         Self::ledger_dir_only_with(overrides, process_env)
     }
 
@@ -187,6 +189,7 @@ impl Settings {
     }
 
     pub fn load_tolerant(overrides: Overrides) -> Result<(Self, Vec<String>)> {
+        checked_process_env()?;
         Self::load_tolerant_with(overrides, process_env)
     }
 

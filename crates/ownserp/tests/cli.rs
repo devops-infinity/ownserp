@@ -718,7 +718,7 @@ fn renamed_variables_draw_one_warning_line_and_change_nothing() {
 
     let doctor = isolated(&dir)
         .env("OWN_SERPER_BIND", "0.0.0.0:1")
-        .env("OWNSERP_PER_CALL_CREDIT_CEILING", "5")
+        .env("OWNSERP_SESSION_BUDGET_CREDITS", "5")
         .args(["doctor", "--json"])
         .args(profile_flags(&dir, &profile))
         .env("OWNSERP_PACK", "gold")

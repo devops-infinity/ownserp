@@ -552,9 +552,7 @@ mod tests {
             },
             Error::Cancelled,
             Error::DeadlineExceeded,
-            Error::ConnectFailed {
-                message: String::new(),
-            },
+            Error::connect_failed(std::io::Error::other("refused")),
         ]
     }
 
@@ -610,14 +608,30 @@ mod tests {
             ("ownserp.bad_request", 400),
             ("ownserp.unauthorized", 401),
             ("ownserp.tool_disabled", 403),
+            ("ownserp.origin_refused", 403),
+            ("ownserp.host_refused", 403),
             ("ownserp.tool_not_found", 404),
+            ("ownserp.budget_refused", 429),
             ("ownserp.rate_limited", 429),
+            ("ownserp.auth_rate_limited", 429),
+            ("ownserp.update_rate_limited", 429),
             ("ownserp.busy", 503),
+            ("ownserp.shutting_down", 503),
+            ("ownserp.auth_missing", 503),
+            ("ownserp.ledger_fault", 503),
+            ("ownserp.cancelled", 503),
             ("ownserp.auth_failed", 502),
+            ("ownserp.credits_exhausted", 502),
+            ("ownserp.upstream_failed", 502),
             ("ownserp.deadline_exceeded", 504),
+            ("ownserp.config_error", 500),
+            ("ownserp.keychain_error", 500),
             ("ownserp.internal_error", 500),
         ];
+        assert_eq!(expect.len(), crate::error::ERROR_CODES.len());
+        assert_eq!(STATUS_TABLE.len(), expect.len());
         for (code, status) in expect {
+            assert!(crate::error::ERROR_CODES.contains(&code), "{code}");
             assert_eq!(
                 status_for(code).map(|(found, _)| found.as_u16()),
                 Some(status),

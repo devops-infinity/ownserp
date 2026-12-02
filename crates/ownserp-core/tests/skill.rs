@@ -6,7 +6,7 @@
 mod common;
 
 use ownserp_core::{
-    OwnserpHandler, SKILL_NAME, SKILL_URI, SPECS, read_skill_resource, skill_markdown,
+    ERROR_CODES, OwnserpHandler, SKILL_NAME, SKILL_URI, SPECS, read_skill_resource, skill_markdown,
     skill_resources,
 };
 
@@ -58,39 +58,28 @@ fn the_skill_uses_no_old_tool_names_and_no_em_dash() {
     assert!(!text.contains('\u{2014}'), "the skill holds an em dash");
 }
 
+const CODES_A_MODEL_CANNOT_ACT_ON: &[&str] =
+    &["ownserp.shutting_down", "ownserp.update_rate_limited"];
+
 #[test]
 fn the_skill_names_only_error_codes_the_server_can_return() {
-    let known = [
-        "ownserp.auth_missing",
-        "ownserp.bad_request",
-        "ownserp.auth_failed",
-        "ownserp.rate_limited",
-        "ownserp.upstream_failed",
-        "ownserp.credits_exhausted",
-        "ownserp.budget_refused",
-        "ownserp.config_error",
-        "ownserp.keychain_error",
-        "ownserp.ledger_fault",
-        "ownserp.internal_error",
-        "ownserp.tool_not_found",
-        "ownserp.tool_disabled",
-        "ownserp.cancelled",
-        "ownserp.deadline_exceeded",
-        "ownserp.unauthorized",
-        "ownserp.auth_rate_limited",
-        "ownserp.host_refused",
-        "ownserp.origin_refused",
-        "ownserp.busy",
-    ];
     let text = skill_markdown();
-    for code in known {
-        assert!(text.contains(&format!("`{code}`")), "{code} is not taught");
+    for code in CODES_A_MODEL_CANNOT_ACT_ON {
+        assert!(ERROR_CODES.contains(code), "{code} is not in the registry");
+    }
+    for code in ERROR_CODES {
+        let taught = text.contains(&format!("`{code}`"));
+        let skipped = CODES_A_MODEL_CANNOT_ACT_ON.contains(code);
+        assert!(
+            taught != skipped,
+            "{code}: taught {taught}, skipped {skipped}"
+        );
     }
     for (index, _) in text.match_indices("`ownserp.") {
         let rest = &text[index + 1..];
         let code = &rest[..rest.find('`').expect("closing backtick")];
         assert!(
-            known.contains(&code),
+            ERROR_CODES.contains(&code),
             "{code} is not a code the server returns"
         );
     }

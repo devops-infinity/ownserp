@@ -32,7 +32,6 @@ pub(crate) mod code {
     pub(crate) const UPDATE_RATE_LIMITED: &str = "ownserp.update_rate_limited";
     pub(crate) const UPSTREAM_FAILED: &str = "ownserp.upstream_failed";
 
-    #[cfg(test)]
     pub(crate) const ALL: &[&str] = &[
         AUTH_MISSING,
         AUTH_FAILED,
@@ -58,6 +57,8 @@ pub(crate) mod code {
         UPSTREAM_FAILED,
     ];
 }
+
+pub const ERROR_CODES: &[&str] = code::ALL;
 
 pub(crate) fn io(context: &'static str) -> impl FnOnce(std::io::Error) -> Error {
     move |source| Error::Io { context, source }
@@ -123,7 +124,10 @@ pub enum Error {
     #[error("the call passed the server's deadline")]
     DeadlineExceeded,
     #[error("could not reach Serper")]
-    ConnectFailed { message: String },
+    ConnectFailed {
+        #[source]
+        source: Box<dyn StdError + Send + Sync + 'static>,
+    },
     #[error("{message}")]
     Refused {
         code: &'static str,
@@ -136,6 +140,12 @@ impl Error {
     pub fn network(context: &'static str, source: impl StdError + Send + Sync + 'static) -> Self {
         Self::Network {
             context,
+            source: Box::new(source),
+        }
+    }
+
+    pub fn connect_failed(source: impl StdError + Send + Sync + 'static) -> Self {
+        Self::ConnectFailed {
             source: Box::new(source),
         }
     }
@@ -299,7 +309,9 @@ impl Error {
         }
         if matches!(
             self,
-            Self::Network { .. } | Self::MissingApiKey { cause: Some(_) }
+            Self::Network { .. }
+                | Self::ConnectFailed { .. }
+                | Self::MissingApiKey { cause: Some(_) }
         ) {
             let causes: Vec<String> = self
                 .causes()
@@ -335,6 +347,10 @@ fn io_remedy(context: &str) -> &'static str {
         "The MCP client closed or broke the stdio session. Reconnect the client to ownserp; nothing on disk needs fixing."
     } else if context.contains("HTTP") {
         "The HTTP server stopped unexpectedly. Check the server log for the cause, then start the server again."
+    } else if context.contains("reservation file") {
+        "The reservation file calls.reservations.jsonl, which shares held credits between ownserp processes, could not be read or written. Check the ledger directory's permissions and free space. If the file is damaged, stop the other ownserp processes on that ledger, then delete calls.reservations.jsonl or run `ownserp audit rotate`."
+    } else if context.contains("arguments key") {
+        "The ledger's arguments key args.key could not be created or read. Check the ledger directory's permissions and free space, and keep args.key owner-only. Remove it only on purpose, because a new key starts a new ledger chain."
     } else if context.contains("locking the ledger") {
         "The file system under the ledger directory refused a file lock. Put the ledger on a local disk that supports locks with --ledger-dir or OWNSERP_LEDGER_DIR, then start ownserp again."
     } else if context.contains("ledger") {
@@ -349,76 +365,78 @@ fn client_text(raw: &str, max_chars: usize) -> String {
     text::clean(&redact_paths(&visible), max_chars)
 }
 
-const PATH_OPENERS: [char; 5] = ['(', '[', '"', '\'', '<'];
-const PATH_CLOSERS: [char; 7] = ['"', '\'', ')', ']', '>', ',', ';'];
+const PATH_OPENERS: [char; 6] = ['(', '[', '"', '\'', '<', '='];
 
 fn redact_paths(text: &str) -> String {
-    let unquoted = text
-        .split('"')
-        .enumerate()
-        .map(|(index, part)| {
-            if index % 2 == 1 && looks_like_path(part) {
-                last_component(part).unwrap_or(part).to_owned()
-            } else {
-                part.to_owned()
-            }
-        })
-        .collect::<Vec<_>>()
-        .join("\"");
-    unquoted
-        .split(' ')
-        .map(redact_token)
-        .collect::<Vec<_>>()
-        .join(" ")
+    let mut redacted = String::with_capacity(text.len());
+    let mut rest = text;
+    let mut previous: Option<char> = None;
+    while let Some(character) = rest.chars().next() {
+        let at_boundary =
+            previous.is_none_or(|before| before.is_whitespace() || PATH_OPENERS.contains(&before));
+        let end = if at_boundary && looks_like_path(rest) {
+            path_end(rest)
+        } else {
+            0
+        };
+        if let (true, Some(path), Some(tail)) = (end > 0, rest.get(..end), rest.get(end..)) {
+            redacted.push_str(&shortened(path));
+            previous = path.chars().next_back();
+            rest = tail;
+            continue;
+        }
+        redacted.push(character);
+        previous = Some(character);
+        rest = rest.get(character.len_utf8()..).unwrap_or_default();
+    }
+    redacted.push_str(rest);
+    redacted
 }
 
-fn redact_token(token: &str) -> String {
-    let Some(start) = path_start(token) else {
-        return token.to_owned();
-    };
-    let (Some(head), Some(rest)) = (token.get(..start), token.get(start..)) else {
-        return token.to_owned();
-    };
-    let end = rest.find(PATH_CLOSERS).unwrap_or(rest.len());
-    let (Some(path), Some(tail)) = (rest.get(..end), rest.get(end..)) else {
-        return token.to_owned();
-    };
-    let trimmed = path.trim_end_matches([':', '.']);
+fn path_end(path: &str) -> usize {
+    let mut depth = 0usize;
+    let mut characters = path.char_indices().peekable();
+    while let Some((index, character)) = characters.next() {
+        match character {
+            '"' | '\'' => return index,
+            '(' | '[' | '<' => depth = depth.saturating_add(1),
+            ')' | ']' | '>' if depth == 0 => return index,
+            ')' | ']' | '>' => depth = depth.saturating_sub(1),
+            ',' | ';' | ':'
+                if characters
+                    .peek()
+                    .is_none_or(|(_, next)| next.is_whitespace()) =>
+            {
+                return index;
+            }
+            _ => {}
+        }
+    }
+    path.len()
+}
+
+fn shortened(path: &str) -> String {
+    let trimmed = path.trim_end_matches(|character: char| {
+        matches!(character, ':' | '.') || character.is_whitespace()
+    });
     let trailing = path.get(trimmed.len()..).unwrap_or_default();
     match last_component(trimmed) {
-        Some(name) => format!("{head}{name}{trailing}{tail}"),
-        None => token.to_owned(),
+        Some(name) => format!("{name}{trailing}"),
+        None => path.to_owned(),
     }
-}
-
-fn path_start(token: &str) -> Option<usize> {
-    let after_openers = token
-        .len()
-        .saturating_sub(token.trim_start_matches(PATH_OPENERS).len());
-    let mut candidates = vec![after_openers];
-    candidates.extend(token.match_indices('=').map(|(index, _)| {
-        let rest = token.get(index.saturating_add(1)..).unwrap_or_default();
-        index.saturating_add(1).saturating_add(
-            rest.len()
-                .saturating_sub(rest.trim_start_matches(PATH_OPENERS).len()),
-        )
-    }));
-    candidates
-        .into_iter()
-        .find(|&index| token.get(index..).is_some_and(looks_like_path))
 }
 
 fn looks_like_path(text: &str) -> bool {
     let mut characters = text.chars();
+    let (first, second, third) = (characters.next(), characters.next(), characters.next());
     let drive = matches!(
-        (characters.next(), characters.next(), characters.next()),
+        (first, second, third),
         (Some(letter), Some(':'), Some('/' | '\\')) if letter.is_ascii_alphabetic()
     );
-    drive
-        || text.starts_with('/')
-        || text.starts_with("~/")
-        || text.starts_with('\\')
-        || (text.contains('\\') && !text.contains(' '))
+    let rooted =
+        matches!(first, Some('/' | '\\')) && second.is_some_and(|next| !next.is_whitespace());
+    let word = text.split(char::is_whitespace).next().unwrap_or_default();
+    drive || rooted || text.starts_with("~/") || word.contains('\\')
 }
 
 fn last_component(path: &str) -> Option<&str> {
@@ -585,9 +603,7 @@ mod tests {
             (Error::Cancelled, false),
             (Error::DeadlineExceeded, false),
             (
-                Error::ConnectFailed {
-                    message: String::new(),
-                },
+                Error::connect_failed(std::io::Error::other("refused")),
                 true,
             ),
             (refused("ownserp.busy"), true),
@@ -873,5 +889,100 @@ mod tests {
             .expect("message");
         assert!(!message.contains("someone"), "{message}");
         assert!(message.contains("calls.jsonl"), "{message}");
+    }
+
+    #[test]
+    fn an_unquoted_path_with_spaces_is_cut_to_its_file_name() {
+        let cases = [
+            (
+                "cannot open /Users/Jane Doe/.local/ledger/calls.jsonl: denied",
+                "cannot open calls.jsonl: denied",
+            ),
+            (
+                r"cannot open C:\Users\Jane Doe\AppData\ownserp\calls.jsonl",
+                "cannot open calls.jsonl",
+            ),
+            (
+                r"share \\server\Jane Doe\ledger\calls.jsonl failed",
+                "share calls.jsonl failed",
+            ),
+            (
+                "cannot rename /Users/Jane Doe/a.jsonl, /Users/Jane Doe/b.jsonl",
+                "cannot rename a.jsonl, b.jsonl",
+            ),
+            (
+                r"cannot open C:\Program Files (x86)\ownserp\calls.jsonl; retry",
+                "cannot open calls.jsonl; retry",
+            ),
+            ("status 5xx / retry", "status 5xx / retry"),
+        ];
+        for (input, expected) in cases {
+            let redacted = redact_paths(input);
+            assert_eq!(redacted, expected, "{input}");
+            assert!(!redacted.contains("Jane"), "{redacted}");
+            assert!(!redacted.contains("Doe"), "{redacted}");
+        }
+    }
+
+    #[test]
+    fn a_connect_failure_keeps_its_cause_off_the_display_line() {
+        let error = Error::connect_failed(std::io::Error::other(
+            "dns error: failed to lookup address for /home/someone/hosts",
+        ));
+        assert_eq!(error.to_string(), "could not reach Serper");
+        assert_eq!(error.code(), "ownserp.upstream_failed");
+        assert!(error.is_retryable());
+        assert_eq!(error.causes().len(), 1);
+        let body = error.to_json();
+        let causes = body
+            .get("causes")
+            .and_then(Value::as_array)
+            .expect("causes");
+        let cause = causes[0].as_str().expect("cause");
+        assert!(cause.contains("dns error"), "{cause}");
+        assert!(!cause.contains("someone"), "{cause}");
+    }
+
+    fn io_contexts(source: &str) -> Vec<&str> {
+        source
+            .match_indices("io(\"")
+            .filter_map(|(index, opener)| {
+                let rest = source.get(index + opener.len()..)?;
+                rest.get(..rest.find('"')?)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn every_ledger_file_io_context_gets_a_specific_remedy() {
+        let generic = io_remedy("file access");
+        let sources = [
+            include_str!("ledger/reservations.rs"),
+            include_str!("ledger/file.rs"),
+            include_str!("hash_key.rs"),
+        ];
+        let mut contexts: Vec<&str> = sources.into_iter().flat_map(io_contexts).collect();
+        contexts.sort_unstable();
+        contexts.dedup();
+        assert!(contexts.len() >= 8, "{contexts:?}");
+        for context in contexts {
+            let remedy = io_remedy(context);
+            assert_ne!(remedy, generic, "{context}");
+            if context.contains("reservation file") {
+                assert!(remedy.contains("calls.reservations.jsonl"), "{context}");
+            } else if context.contains("arguments key") {
+                assert!(remedy.contains("args.key"), "{context}");
+            } else {
+                assert!(remedy.contains("ledger"), "{context}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_public_code_registry_holds_every_code_once() {
+        assert_eq!(ERROR_CODES.len(), 22);
+        let unique: std::collections::BTreeSet<&str> = ERROR_CODES.iter().copied().collect();
+        assert_eq!(unique.len(), ERROR_CODES.len());
+        assert!(ERROR_CODES.iter().all(|code| code.starts_with("ownserp.")));
     }
 }
