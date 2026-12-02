@@ -19,7 +19,6 @@ const TEMP_SUFFIX: &str = ".tmp";
 #[serde(deny_unknown_fields)]
 pub(super) struct Claim {
     pub(super) owner: String,
-    pub(super) pid: u32,
     pub(super) credits: u64,
     pub(super) ts_unix_ms: u64,
 }
@@ -63,19 +62,37 @@ impl Board {
             .fold(0u64, u64::saturating_add)
     }
 
+    pub(super) fn expired(&self, owner: &str) -> Vec<Claim> {
+        self.claims
+            .iter()
+            .filter(|claim| claim.owner != owner && claim.credits > 0 && !self.is_live(claim))
+            .cloned()
+            .collect()
+    }
+
     pub(super) fn publish(&self, path: &Path, owner: &str, credits: u64) -> Result<()> {
         if !self.needs_write(owner, credits) {
             return Ok(());
         }
-        self.rewrite(path, owner, credits)
+        self.write_with(path, owner, credits, self.others_live(owner))
     }
 
-    pub(super) fn rewrite(&self, path: &Path, owner: &str, credits: u64) -> Result<()> {
-        let mut next: Vec<Claim> = self.others_live(owner).cloned().collect();
+    pub(super) fn refresh(&self, path: &Path, owner: &str, credits: u64) -> Result<()> {
+        let others = self.claims.iter().filter(|claim| claim.owner != owner);
+        self.write_with(path, owner, credits, others)
+    }
+
+    fn write_with<'a>(
+        &self,
+        path: &Path,
+        owner: &str,
+        credits: u64,
+        others: impl Iterator<Item = &'a Claim>,
+    ) -> Result<()> {
+        let mut next: Vec<Claim> = others.cloned().collect();
         if credits > 0 {
             next.push(Claim {
                 owner: owner.to_owned(),
-                pid: std::process::id(),
                 credits,
                 ts_unix_ms: self.now_ms,
             });
@@ -119,22 +136,6 @@ pub(super) fn temp_path(board: &Path) -> PathBuf {
     let mut name = board.as_os_str().to_owned();
     name.push(TEMP_SUFFIX);
     PathBuf::from(name)
-}
-
-pub(super) fn discard(board: &Path) -> Result<()> {
-    for path in [temp_path(board), board.to_path_buf()] {
-        match std::fs::remove_file(&path) {
-            Ok(()) => {}
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(source) => {
-                return Err(Error::Io {
-                    context: "removing the reservation file",
-                    source,
-                });
-            }
-        }
-    }
-    Ok(())
 }
 
 pub(super) fn new_owner() -> String {
@@ -257,7 +258,7 @@ fn write(path: &Path, claims: &[Claim]) -> Result<()> {
 
 fn damaged(path: &Path, detail: &str) -> Error {
     Error::Ledger(format!(
-        "{} is damaged ({detail}), so credits reserved by other processes cannot be counted against the session budget; remove the file or run `ownserp audit rotate`",
+        "{} is damaged ({detail}), so credits reserved by other processes cannot be counted against the session budget; stop the other ownserp processes on this ledger, then remove the file",
         file_label(path)
     ))
 }
@@ -273,7 +274,7 @@ mod tests {
     use crate::error::Error;
     use crate::ledger::scratch::ScratchDir;
     use crate::ledger::testing::{open_pair, open_timed, record, record_cost, wait_until};
-    use crate::ledger::{Ledger, rotate, verify};
+    use crate::ledger::{Ledger, LedgerRow, rotate, verify};
 
     const SHORT: Timing = Timing {
         refresh_after: Duration::from_millis(50),
@@ -294,7 +295,6 @@ mod tests {
     fn plant(ledger: &Path, owner: &str, credits: u64, ts_unix_ms: u64) {
         let claim = Claim {
             owner: owner.to_owned(),
-            pid: 1,
             credits,
             ts_unix_ms,
         };
@@ -449,10 +449,6 @@ mod tests {
         let claims = claims_on_disk(&path);
         assert_eq!(claims.len(), 1, "{claims:?}");
         assert_eq!(claims.first().map(|claim| claim.credits), Some(3));
-        assert_eq!(
-            claims.first().map(|claim| claim.pid),
-            Some(std::process::id())
-        );
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
@@ -473,44 +469,65 @@ mod tests {
     }
 
     #[test]
-    fn a_fresh_record_from_another_process_counts_and_a_stale_one_is_dropped() {
-        let scratch = ScratchDir::new("ledger-board-stale");
+    fn a_fresh_record_from_another_process_counts() {
+        let scratch = ScratchDir::new("ledger-board-fresh");
         let path = scratch.join("calls.jsonl");
         let ledger = Ledger::open(&path).expect("ledger");
-        let window = millis(RESERVATION_STALE_AFTER);
         plant(&path, "elsewhere", 9, unix_millis());
         assert!(
             matches!(ledger.reserve(6, 10), Err(Error::BudgetRefused(_))),
             "a live record from another process must count"
         );
+        assert_eq!(claims_on_disk(&path).len(), 1, "a live record stays");
+        drop(ledger);
+    }
+
+    fn last_row(path: &Path) -> LedgerRow {
+        let text = std::fs::read_to_string(path).expect("read the ledger");
+        serde_json::from_str(text.lines().last().expect("a row")).expect("row")
+    }
+
+    #[test]
+    fn an_expired_claim_becomes_an_abandoned_row_and_still_counts() {
+        let scratch = ScratchDir::new("ledger-board-abandoned");
+        let path = scratch.join("calls.jsonl");
+        let first = Ledger::open(&path).expect("first handle");
+        first.append(record()).expect("row");
+        let window = millis(RESERVATION_STALE_AFTER);
         plant(
             &path,
             "killed",
-            9,
+            6,
             unix_millis().saturating_sub(window.saturating_add(1_000)),
         );
-        let held = ledger
-            .reserve(6, 10)
-            .expect("a record past the stale window is ignored");
-        let claims = claims_on_disk(&path);
-        assert_eq!(claims.len(), 1, "the stale record is compacted: {claims:?}");
-        assert_ne!(
-            claims.first().map(|claim| claim.owner.as_str()),
-            Some("killed")
+        let second = Ledger::open(&path).expect("second handle");
+        assert!(
+            matches!(second.reserve(5, 10), Err(Error::BudgetRefused(_))),
+            "1 spent and 6 abandoned leave no room for 5 in 10"
         );
+        assert!(board_is_empty(&path), "the expired record is dropped");
+        assert_eq!(verify(&path).expect("the new row verifies"), 2);
+        let abandoned = last_row(&path);
+        assert_eq!(abandoned.status, "error:ownserp.abandoned");
+        assert_eq!(abandoned.tool, "abandoned");
+        assert_eq!(abandoned.credits_actual, Some(6));
+        assert_eq!(first.totals().expect("totals").credits, 7);
+        let held = second.reserve(3, 10).expect("3 still fits");
+        assert_eq!(verify(&path).expect("no second abandoned row"), 2);
         drop(held);
         assert!(wait_until(Duration::from_secs(5), || board_is_empty(&path)));
         plant(
             &path,
             "future",
-            9,
+            3,
             unix_millis().saturating_add(window.saturating_add(1_000)),
         );
         assert!(
-            ledger.reserve(6, 10).is_ok(),
-            "a record stamped past the window ahead of the clock is ignored"
+            matches!(first.reserve(1, 10), Err(Error::BudgetRefused(_))),
+            "a record stamped past the window ahead of the clock is counted as abandoned too"
         );
-        drop(ledger);
+        assert_eq!(verify(&path).expect("chain verifies"), 3);
+        drop((first, second));
     }
 
     #[test]
@@ -574,7 +591,7 @@ mod tests {
     }
 
     #[test]
-    fn rotate_starts_a_fresh_reservation_file_and_live_holds_return() {
+    fn rotate_keeps_every_record_and_live_holds_stay() {
         let scratch = ScratchDir::new("ledger-board-rotate");
         let path = scratch.join("calls.jsonl");
         let ledger = Ledger::open(&path).expect("ledger");
@@ -583,20 +600,16 @@ mod tests {
         let held = ledger.reserve(2, 100).expect("reservation");
         assert_eq!(claims_on_disk(&path).len(), 2);
         rotate(&path).expect("rotate");
-        assert!(board_is_empty(&path), "rotate drops every record");
+        assert_eq!(claims_on_disk(&path).len(), 2, "rotate keeps every record");
         ledger.append(record()).expect("row in the new chain");
-        let claims = claims_on_disk(&path);
-        assert_eq!(
-            claims.iter().map(|claim| claim.credits).collect::<Vec<_>>(),
-            vec![2],
-            "a hold that is still live is written again: {claims:?}"
-        );
+        let mut credits: Vec<u64> = claims_on_disk(&path)
+            .iter()
+            .map(|claim| claim.credits)
+            .collect();
+        credits.sort_unstable();
+        assert_eq!(credits, vec![2, 4], "live holds stay counted");
         drop(held);
         drop(ledger);
-        assert!(
-            wait_until(Duration::from_secs(5), || board_is_empty(&path)),
-            "the last handle voids its record"
-        );
         assert_eq!(verify(&path).expect("chain verifies"), 1);
     }
 

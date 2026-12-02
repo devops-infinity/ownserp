@@ -176,7 +176,7 @@ impl LedgerState {
                 "Upgrade ownserp to the release that wrote this ledger. Leave the file in place: this binary cannot read it and refuses to rotate it."
             }
             Self::Foreign => {
-                "Move the file away, or set --ledger-dir to an empty directory: this file is not an ownserp ledger, and ownserp never overwrites it."
+                "If this is a ledger whose first row was cut short by an interrupted write, run `ownserp audit rotate --archive-damaged` to move it aside and start a new chain. Otherwise move the file away, or set --ledger-dir to an empty directory: ownserp never overwrites a file that is not its ledger."
             }
             Self::NotRegular => {
                 "Make the ledger path a regular file this user can read and write: remove the link or directory there, fix its permissions, or set --ledger-dir to another directory."
@@ -340,19 +340,18 @@ impl Ledger {
         let lost = self.lost();
         if lost > 0 {
             return Err(Error::Ledger(format!(
-                "{lost} earlier calls ({} credits) could not be recorded, so the budget can no longer be checked; restart ownserp to count the budget again from the ledger",
+                "{lost} earlier calls ({} credits) could not be recorded, so the budget can no longer be checked; the ledger marks the loss with an `error:ownserp.rows_lost` row. Restart ownserp to count the budget again from the ledger, which leaves out the credits of the lost calls",
                 self.lost_credits()
             )));
         }
         let outcome = self
             .inner
-            .with_chain(true, self.inner.deadline(), |chain, _| {
-                let committed = self.inner.committed_from(chain.cursor.totals.credits);
-                let board = self.inner.read_board()?;
+            .with_chain(true, self.inner.deadline(), |chain, file| {
+                let board = self.inner.reconcile_board(chain, file)?;
                 let elsewhere = board.held_by_others(&self.inner.owner);
-                let reservation = self.claim(credits, budget, committed, elsewhere)?;
+                let reservation = self.claim(credits, budget, chain.cursor.totals.credits, elsewhere);
                 self.inner.publish_board(&board)?;
-                Ok(reservation)
+                reservation
             });
         match &outcome {
             Ok(_) => self.inner.start_heartbeat(),
@@ -362,38 +361,31 @@ impl Ledger {
         outcome
     }
 
-    fn claim(
-        &self,
-        credits: u32,
-        budget: u64,
-        committed: u64,
-        elsewhere: u64,
-    ) -> Result<Reservation> {
+    fn claim(&self, credits: u32, budget: u64, chained: u64, elsewhere: u64) -> Result<Reservation> {
         let wanted = u64::from(credits);
-        let mut held = self.inner.pending.load(Ordering::Acquire);
         loop {
+            let held = self.inner.pending.load(Ordering::Acquire);
+            let committed = self.inner.committed_from(chained);
             let already = committed.saturating_add(held).saturating_add(elsewhere);
             if already.saturating_add(wanted) > budget {
                 return Err(Error::BudgetRefused(format!(
                     "the ledger's budget of {budget} credits would be passed: {credits} more on top of {already} already spent or reserved in this ledger chain"
                 )));
             }
-            match self.inner.pending.compare_exchange_weak(
+            let swapped = self.inner.pending.compare_exchange_weak(
                 held,
                 held.saturating_add(wanted),
                 Ordering::AcqRel,
                 Ordering::Acquire,
-            ) {
-                Ok(_) => {
-                    return Ok(Reservation {
-                        hold: Arc::new(Hold {
-                            inner: Arc::clone(&self.inner),
-                            credits,
-                            settled: AtomicBool::new(false),
-                        }),
-                    });
-                }
-                Err(current) => held = current,
+            );
+            if swapped.is_ok() {
+                return Ok(Reservation {
+                    hold: Arc::new(Hold {
+                        inner: Arc::clone(&self.inner),
+                        credits,
+                        settled: AtomicBool::new(false),
+                    }),
+                });
             }
         }
     }
@@ -432,11 +424,7 @@ impl Ledger {
     }
 
     pub fn queued_oldest_secs(&self) -> Option<u64> {
-        let oldest = guard(&self.inner.queue)
-            .iter()
-            .map(|queued| queued.observed_unix)
-            .min()?;
-        Some(unix_seconds().saturating_sub(oldest))
+        self.inner.queued_oldest_secs()
     }
 
     pub fn totals(&self) -> Result<Totals> {
@@ -480,8 +468,8 @@ impl Ledger {
         &self.inner.path
     }
 
-    pub(crate) fn flush(&self) -> Result<()> {
-        if self.inner.queued_len() == 0 {
+    pub fn flush(&self) -> Result<()> {
+        if !self.inner.has_work() {
             return Ok(());
         }
         match self.inner.write_queued(None, None, self.inner.deadline()) {
@@ -909,6 +897,44 @@ mod tests {
         );
         drop(held);
         assert!(ledger.reserve(6, 10).is_ok(), "the budget frees on drop");
+        drop(ledger);
+    }
+
+    #[test]
+    fn flush_voids_a_dropped_reservation_when_the_queue_is_empty() {
+        let scratch = ScratchDir::new("ledger-flush-board");
+        let path = scratch.join("calls.jsonl");
+        let ledger = Ledger::open(&path).expect("ledger");
+        let held = ledger.reserve(3, 100).expect("reservation");
+        let board = reservations::board_path(&path);
+        ledger.inner.flusher.store(true, Ordering::Release);
+        drop(held);
+        assert!(board.exists(), "no background thread voided the claim");
+        ledger.flush().expect("flush");
+        assert!(!board.exists(), "flush must void a settled claim");
+        ledger.inner.flusher.store(false, Ordering::Release);
+        drop(ledger);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_file_system_failure_is_a_ledger_fault() {
+        use std::os::unix::fs::PermissionsExt;
+        let scratch = ScratchDir::new("ledger-io-fault");
+        let dir = scratch.join("ledger");
+        let path = dir.join("calls.jsonl");
+        let ledger = Ledger::open(&path).expect("ledger");
+        std::fs::remove_file(&path).expect("remove the ledger");
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o500)).expect("chmod");
+        let outcome = ledger.totals();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).expect("chmod");
+        match outcome {
+            Err(Error::Ledger(message)) => {
+                assert!(message.contains("permission denied"), "{message}");
+                assert_eq!(Error::Ledger(message).code(), "ownserp.ledger_fault");
+            }
+            other => panic!("a refused open must be a ledger fault: {other:?}"),
+        }
         drop(ledger);
     }
 

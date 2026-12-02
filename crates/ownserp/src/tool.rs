@@ -1,12 +1,15 @@
 use std::io::{IsTerminal, Read};
 use std::path::PathBuf;
 use std::sync::OnceLock;
+use std::time::Duration;
 
 use anyhow::Context;
 use clap::builder::PossibleValuesParser;
 use clap::{Arg, ArgAction, ArgMatches, Command, value_parser};
 use ownserp_core::serde_json::{self, Map, Number, Value};
-use ownserp_core::{CallIdentity, CancellationToken, Overrides, OwnserpHandler, Settings};
+use ownserp_core::{
+    CallIdentity, CancellationToken, Ledger, Overrides, OwnserpHandler, Settings, ToolContext,
+};
 
 use crate::cli::{LEDGER_DIR_HELP, PROFILE_HELP};
 use crate::exit::{self, CommandExit};
@@ -20,6 +23,7 @@ const SUMMARY_FLAG: &str = "summary";
 const COMMON_FLAGS: [&str; 4] = [ARGS_FLAG, PROFILE_FLAG, LEDGER_DIR_FLAG, SUMMARY_FLAG];
 const ROOT_FLAGS: [&str; 5] = ["help", "version", "verbose", "quiet", "log-level"];
 const COMMON_HEADING: &str = "Common options";
+const INTERRUPT_GRACE: Duration = Duration::from_secs(2);
 
 fn is_reserved(flag: &str) -> bool {
     COMMON_FLAGS.contains(&flag) || ROOT_FLAGS.contains(&flag)
@@ -453,20 +457,43 @@ fn overrides_from(matches: &ArgMatches) -> Overrides {
     }
 }
 
+fn exit_after_grace() {
+    let spawned = std::thread::Builder::new()
+        .name("ownserp-interrupt".to_owned())
+        .spawn(|| {
+            std::thread::sleep(INTERRUPT_GRACE);
+            std::process::exit(i32::from(exit::CANCELLED));
+        });
+    if spawned.is_err() {
+        std::process::exit(i32::from(exit::CANCELLED));
+    }
+}
+
+fn flush_before_exit(ledger: &Ledger) {
+    if let Err(error) = ledger.flush() {
+        tracing::warn!(
+            %error,
+            "queued ledger rows or the reservation record could not be written before exit"
+        );
+    }
+}
+
 fn execute(
     handler: &OwnserpHandler,
+    ledger: &Ledger,
     entry: &ToolEntry,
     arguments: &Map<String, Value>,
     cancellation: &CancellationToken,
 ) -> anyhow::Result<Outcome> {
     let runtime = runtime::current_thread()?;
-    Ok(runtime::block_on_and_stop(runtime, async {
+    let outcome = runtime::block_on_and_stop(runtime, async {
         let watcher = cancellation.clone();
         let interrupt = tokio::spawn(async move {
             if tokio::signal::ctrl_c().await.is_ok() {
                 watcher.cancel();
                 if tokio::signal::ctrl_c().await.is_ok() {
-                    std::process::exit(i32::from(exit::CANCELLED));
+                    watcher.cancel();
+                    exit_after_grace();
                 }
             }
         });
@@ -488,7 +515,9 @@ fn execute(
             structured: result.structured_content,
             failed: result.is_error == Some(true),
         }
-    }))
+    });
+    flush_before_exit(ledger);
+    Ok(outcome)
 }
 
 fn render(
@@ -529,9 +558,18 @@ pub(crate) fn run(name: &str, matches: &ArgMatches) -> anyhow::Result<()> {
     };
     let settings = Settings::load(overrides_from(matches))?;
     crate::output::warn_removed_variables(&settings);
-    let handler = OwnserpHandler::new(settings)?;
-    let outcome = execute(&handler, entry, &arguments, &CancellationToken::new())?;
+    let context = ToolContext::new(settings)?;
+    let ledger = context.ledger().clone();
+    let handler = OwnserpHandler::from_context(context, None)?;
+    let outcome = execute(
+        &handler,
+        &ledger,
+        entry,
+        &arguments,
+        &CancellationToken::new(),
+    )?;
     drop(handler);
+    drop(ledger);
     let (bytes, failure) = render(
         outcome,
         matches.get_flag(SUMMARY_FLAG),

@@ -12,12 +12,13 @@ use super::file::{
     ensure_regular_file, ensure_same_file, file_label, file_matches, open_for_rotate,
     open_read_only, sync_dir, sync_parent_dir, wait_for_lock,
 };
-use super::reservations::{board_path, discard, temp_path};
+use super::reservations::{board_path, temp_path};
 use super::{
     ARGS_KEY_FILE, LOCK_WAIT_LIMIT, LedgerInspection, LedgerRow, LedgerState, unix_seconds,
 };
 
 const LEDGER_FILE: &str = "calls.jsonl";
+const REMOVE_LOCK_WAIT: Duration = Duration::from_secs(1);
 
 type Verdict = (LedgerState, u64, String);
 
@@ -57,7 +58,6 @@ fn archive_ledger(
     let archived = ensure_same_file(path, &file)
         .and_then(|()| count_rows(&file, path))
         .and_then(|rows| {
-            discard(&board_path(path))?;
             let archive = archive_path(path);
             std::fs::rename(path, &archive).map_err(io("archiving the ledger"))?;
             sync_parent_dir(path);
@@ -89,6 +89,10 @@ pub fn remove(ledger_dir: &Path) -> (Vec<PathBuf>, Option<Error>) {
         Ok(candidates) => candidates,
         Err(error) => return (removed, Some(error)),
     };
+    let held = match hold_for_removal(&ledger_dir.join(LEDGER_FILE)) {
+        Ok(held) => held,
+        Err(error) => return (removed, Some(error)),
+    };
     let mut first_error = None;
     for path in candidates {
         match std::fs::remove_file(&path) {
@@ -107,7 +111,24 @@ pub fn remove(ledger_dir: &Path) -> (Vec<PathBuf>, Option<Error>) {
     if !removed.is_empty() {
         sync_dir(ledger_dir);
     }
+    if let Some(file) = held {
+        let _ = file.unlock();
+    }
     (removed, first_error)
+}
+
+fn hold_for_removal(path: &Path) -> Result<Option<File>> {
+    let Ok(file) = open_for_rotate(path) else {
+        return Ok(None);
+    };
+    match wait_for_lock(&file, path, Instant::now() + REMOVE_LOCK_WAIT, true) {
+        Ok(()) => Ok(Some(file)),
+        Err(Error::LedgerBusy(_)) => Err(Error::LedgerBusy(format!(
+            "{} is in use by a running ownserp process, so nothing was removed; stop the servers and commands that use this ledger, then run this again",
+            file_label(path)
+        ))),
+        Err(_) => Ok(None),
+    }
 }
 
 pub fn removable_files(ledger_dir: &Path) -> Result<Vec<PathBuf>> {
@@ -453,6 +474,48 @@ mod tests {
     }
 
     #[test]
+    fn a_torn_first_row_is_foreign_and_names_the_archive_command() {
+        let scratch = ScratchDir::new("ledger-torn-first-row");
+        let path = scratch.join("calls.jsonl");
+        std::fs::write(&path, b"{\"seq\":1,\"ts_unix\":").expect("torn first row");
+        let inspection = inspect_within(&path, Duration::from_millis(60));
+        assert_eq!(inspection.state, LedgerState::Foreign, "{inspection:?}");
+        assert!(
+            inspection
+                .next_step
+                .contains("ownserp audit rotate --archive-damaged"),
+            "{}",
+            inspection.next_step
+        );
+        let (rows, archive) = rotate_damaged(&path).expect("the named command works");
+        assert_eq!(rows, 0);
+        assert!(archive.exists() && !path.exists());
+    }
+
+    #[test]
+    fn rotate_keeps_the_reservation_file_for_calls_still_in_flight() {
+        let scratch = ScratchDir::new("ledger-rotate-keeps-board");
+        let path = scratch.join("calls.jsonl");
+        let ledger = Ledger::open(&path).expect("ledger");
+        ledger.append(record()).expect("row");
+        let held = ledger.reserve(4, 10).expect("reservation");
+        let board = crate::ledger::reservations::board_path(&path);
+        let before = std::fs::read(&board).expect("the claim is on disk");
+        rotate(&path).expect("rotate");
+        assert_eq!(
+            std::fs::read(&board).expect("the claim survives the rotate"),
+            before
+        );
+        let other = Ledger::open(&path).expect("a handle on the new chain");
+        assert!(
+            other.reserve(7, 10).is_err(),
+            "a claim held across the rotate still counts in the new chain"
+        );
+        drop(held);
+        drop((ledger, other));
+    }
+
+    #[test]
     fn verify_reports_a_missing_ledger() {
         let scratch = ScratchDir::new("ledger-verify-missing");
         let path = scratch.join("calls.jsonl");
@@ -526,7 +589,7 @@ mod tests {
             let offers_archive = inspection.next_step.contains("--archive-damaged");
             assert_eq!(
                 offers_archive,
-                state == LedgerState::DamagedChain,
+                matches!(state, LedgerState::DamagedChain | LedgerState::Foreign),
                 "{state}: {}",
                 inspection.next_step
             );

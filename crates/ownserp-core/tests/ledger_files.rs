@@ -128,7 +128,7 @@ fn inspect_names_the_state_and_a_next_step() {
 }
 
 #[test]
-fn ledger_rotate_drops_the_reservation_file_and_inspect_ignores_it() {
+fn ledger_rotate_keeps_the_reservation_file_and_inspect_ignores_it() {
     let dir = ScratchDir::new("ledger-files-rotate-reservations");
     let path = dir.join("calls.jsonl");
     write_rows(&path, 2);
@@ -144,7 +144,41 @@ fn ledger_rotate_drops_the_reservation_file_and_inspect_ignores_it() {
     let (rows, archive) = rotate(&path).expect("rotate");
     assert_eq!(rows, 2);
     assert!(archive.exists());
-    assert!(!board.exists(), "rotate starts a fresh reservation file");
+    assert!(
+        board.exists(),
+        "rotate keeps the reservation file for calls still in flight"
+    );
     let ledger = Ledger::open(&path).expect("reopen");
+    assert!(
+        ledger.reserve(3, 10).is_err(),
+        "a damaged reservation file still fails closed after a rotate"
+    );
+    std::fs::remove_file(&board).expect("remove the damaged file");
+    assert!(ledger.recover_if_unhealthy(), "a removed file heals");
     assert!(ledger.reserve(3, 10).is_ok(), "the new chain reserves");
+}
+
+#[test]
+fn remove_refuses_while_another_process_holds_the_ledger_lock() {
+    let dir = ScratchDir::new("ledger-files-remove-busy");
+    let path = dir.join("calls.jsonl");
+    write_rows(&path, 1);
+    std::fs::write(dir.join("args.key"), b"x").expect("key");
+    let holder = std::fs::OpenOptions::new()
+        .read(true)
+        .append(true)
+        .open(&path)
+        .expect("holder");
+    holder.try_lock().expect("exclusive lock");
+    let (removed, failed) = remove(&dir);
+    assert!(removed.is_empty(), "nothing is deleted under a live writer");
+    assert!(
+        matches!(failed, Some(ownserp_core::Error::LedgerBusy(_))),
+        "{failed:?}"
+    );
+    assert!(path.exists() && dir.join("args.key").exists());
+    holder.unlock().expect("unlock");
+    let (removed, failed) = remove(&dir);
+    assert!(failed.is_none(), "{failed:?}");
+    assert_eq!(removed, vec![dir.join("args.key"), path]);
 }

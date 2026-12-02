@@ -99,23 +99,37 @@ impl ChainState {
     pub(super) fn sync_with(&mut self, file: &File, path: &Path, repair: bool) -> Result<()> {
         let identity = file_identity(file)?;
         if identity != self.identity {
-            let mut cursor = load_chain(file, path)?;
-            settle_tail(file, path, &mut cursor, repair)?;
-            lock_down_file(path, file)?;
-            self.cursor = cursor;
-            self.identity = identity;
-            return Ok(());
+            return self.reload(file, path, repair, identity);
         }
         self.catch_up(file, path, repair)
+    }
+
+    fn reload(
+        &mut self,
+        file: &File,
+        path: &Path,
+        repair: bool,
+        identity: Option<FileId>,
+    ) -> Result<()> {
+        let mut cursor = load_chain(file, path)?;
+        settle_tail(file, path, &mut cursor, repair)?;
+        lock_down_file(path, file)?;
+        self.cursor = cursor;
+        self.identity = identity;
+        Ok(())
     }
 
     fn catch_up(&mut self, file: &File, path: &Path, repair: bool) -> Result<()> {
         let file_len = file_len(file)?;
         if file_len < self.cursor.offset {
-            return Err(Error::Ledger(format!(
-                "the ledger at {} is shorter than the part this process already read; restore it or start a fresh one",
-                path.display()
-            )));
+            tracing::warn!(
+                path = %path.display(),
+                length = file_len,
+                read = self.cursor.offset,
+                "the ledger is shorter than the part this process already read; reading its chain again from the start"
+            );
+            let identity = self.identity;
+            return self.reload(file, path, repair, identity);
         }
         if file_len == self.cursor.offset {
             return Ok(());
@@ -615,10 +629,104 @@ mod tests {
     use std::fs::OpenOptions;
     use std::io::Write;
 
+    use std::path::Path;
+
     use super::{GENESIS, MAX_LINE_BYTES, chain_hash};
+    use crate::error::Error;
     use crate::ledger::scratch::ScratchDir;
     use crate::ledger::testing::{append_raw, line_of, record, row_with, write_rows};
     use crate::ledger::{Ledger, LedgerRow, LedgerState, verify};
+
+    fn rewrite_in_place(path: &Path, bytes: &[u8]) {
+        let mut file = OpenOptions::new()
+            .write(true)
+            .truncate(true)
+            .open(path)
+            .expect("open in place");
+        file.write_all(bytes).expect("rewrite in place");
+    }
+
+    fn lines_of(path: &Path) -> Vec<String> {
+        std::fs::read_to_string(path)
+            .expect("read")
+            .lines()
+            .map(|line| format!("{line}\n"))
+            .collect()
+    }
+
+    #[test]
+    fn a_ledger_shortened_in_place_is_read_again_from_the_start() {
+        let scratch = ScratchDir::new("ledger-shrunk-valid");
+        let path = scratch.join("calls.jsonl");
+        let ledger = Ledger::open(&path).expect("ledger");
+        for _ in 0..3 {
+            ledger.append(record()).expect("append");
+        }
+        let lines = lines_of(&path);
+        rewrite_in_place(&path, lines[..2].concat().as_bytes());
+        assert_eq!(ledger.totals().expect("totals").calls, 2);
+        assert!(ledger.reserve(1, 100).is_ok(), "the shorter chain reserves");
+        assert_eq!(ledger.append(record()).expect("append").seq, 3);
+        assert!(ledger.healthy());
+        drop(ledger);
+        assert_eq!(verify(&path).expect("chain verifies"), 3);
+    }
+
+    #[test]
+    fn a_ledger_shortened_in_place_to_a_damaged_chain_is_refused_by_name() {
+        let scratch = ScratchDir::new("ledger-shrunk-damaged");
+        let path = scratch.join("calls.jsonl");
+        let ledger = Ledger::open(&path).expect("ledger");
+        for _ in 0..3 {
+            ledger.append(record()).expect("append");
+        }
+        let lines = lines_of(&path);
+        rewrite_in_place(&path, format!("{}{}", lines[0], lines[2]).as_bytes());
+        match ledger.reserve(1, 100) {
+            Err(Error::Ledger(message)) => {
+                assert!(message.contains("calls.jsonl"), "{message}");
+                assert!(message.contains("hash chain broken"), "{message}");
+            }
+            other => panic!("a damaged shorter chain must be refused: {other:?}"),
+        }
+        drop(ledger);
+    }
+
+    #[test]
+    fn an_unterminated_complete_row_that_does_not_link_is_trimmed_on_open() {
+        let scratch = ScratchDir::new("ledger-unlinked-tail");
+        let path = scratch.join("calls.jsonl");
+        write_rows(&path, 2);
+        let complete = std::fs::read(&path).expect("read");
+        let last = serde_json::from_str::<LedgerRow>(lines_of(&path)[1].trim()).expect("row");
+        for stray in [row_with(5, &last.hash, 1), row_with(3, "not-the-last-hash", 1)] {
+            std::fs::write(&path, &complete).expect("restore");
+            append_raw(&path, serde_json::to_string(&stray).expect("row").as_bytes());
+            let ledger = Ledger::open(&path).expect("open past an unlinked tail");
+            assert_eq!(ledger.totals().expect("totals").calls, 2);
+            drop(ledger);
+            assert_eq!(std::fs::read(&path).expect("read"), complete);
+            assert_eq!(verify(&path).expect("chain verifies"), 2);
+        }
+    }
+
+    #[test]
+    fn a_swap_to_unterminated_foreign_bytes_under_a_live_handle_is_not_a_ledger() {
+        let scratch = ScratchDir::new("ledger-swap-foreign");
+        let path = scratch.join("calls.jsonl");
+        let ledger = Ledger::open(&path).expect("ledger");
+        ledger.append(record()).expect("row");
+        let foreign = scratch.join("foreign");
+        std::fs::write(&foreign, b"hello").expect("foreign bytes");
+        std::fs::rename(&foreign, &path).expect("swap the file");
+        let message = ledger
+            .totals()
+            .expect_err("foreign bytes must be refused")
+            .to_string();
+        assert!(message.contains("not a ledger"), "{message}");
+        assert_eq!(std::fs::read(&path).expect("read"), b"hello");
+        drop(ledger);
+    }
 
     #[test]
     fn a_ledger_row_hashes_to_its_golden_value_with_and_without_a_version() {
