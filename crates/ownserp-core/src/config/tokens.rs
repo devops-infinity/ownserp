@@ -8,6 +8,7 @@ use super::{
     owner_problem, same_file,
 };
 use crate::error::{Error, Result};
+use crate::fs_read::read_capped_text;
 
 const MAX_BEARER_FILE_BYTES: u64 = 64 * 1024;
 const MAX_TOKEN_NAME_CHARS: usize = 32;
@@ -52,11 +53,9 @@ pub(super) fn bearer_tokens(
 }
 
 fn read_token_file(path: &Path, label: &str) -> Result<String> {
-    use std::io::Read as _;
-
     let refused = |reason: String| Error::Config(format!("{label} {reason}"));
-    let link = std::fs::symlink_metadata(path)
-        .map_err(|error| refused(format!("cannot be read: {}", error.kind())))?;
+    let unreadable = |error: std::io::Error| refused(format!("cannot be read: {}", error.kind()));
+    let link = std::fs::symlink_metadata(path).map_err(unreadable)?;
     if link.file_type().is_symlink() {
         return Err(refused(
             "is a symbolic link; point the setting at the real file".to_owned(),
@@ -65,11 +64,8 @@ fn read_token_file(path: &Path, label: &str) -> Result<String> {
     if !link.is_file() {
         return Err(refused("is not a regular file".to_owned()));
     }
-    let file = std::fs::File::open(path)
-        .map_err(|error| refused(format!("cannot be read: {}", error.kind())))?;
-    let metadata = file
-        .metadata()
-        .map_err(|error| refused(format!("cannot be read: {}", error.kind())))?;
+    let file = std::fs::File::open(path).map_err(unreadable)?;
+    let metadata = file.metadata().map_err(unreadable)?;
     if !same_file(&link, &metadata) {
         return Err(refused(
             "changed while it was opened; check who else writes to it".to_owned(),
@@ -88,15 +84,11 @@ fn read_token_file(path: &Path, label: &str) -> Result<String> {
             "is larger than {MAX_BEARER_FILE_BYTES} bytes"
         )));
     }
-    let mut raw = String::new();
-    file.take(MAX_BEARER_FILE_BYTES.saturating_add(1))
-        .read_to_string(&mut raw)
-        .map_err(|error| refused(format!("cannot be read: {}", error.kind())))?;
-    if raw.len() as u64 > MAX_BEARER_FILE_BYTES {
+    let Some(raw) = read_capped_text(file, MAX_BEARER_FILE_BYTES).map_err(unreadable)? else {
         return Err(refused(format!(
             "grew past {MAX_BEARER_FILE_BYTES} bytes while it was read"
         )));
-    }
+    };
     Ok(raw
         .lines()
         .map(str::trim)

@@ -3,8 +3,9 @@ use std::path::{Path, PathBuf};
 use serde::Deserialize;
 
 use super::dirs::config_dir_from;
-use super::resolve::{Resolver, non_empty_env};
+use super::resolve::{Resolver, setting_env};
 use crate::error::{Error, Result};
+use crate::fs_read::read_capped_text;
 use crate::types::{PackTier, TimeFilter};
 
 const MAX_PROFILE_BYTES: u64 = 64 * 1024;
@@ -64,7 +65,7 @@ pub(super) fn resolve_profile(
     flag: Option<PathBuf>,
     env: &impl Fn(&str) -> Option<String>,
 ) -> Result<(Option<PathBuf>, Profile)> {
-    let profile_env = non_empty_env(env, "OWNSERP_PROFILE").map(PathBuf::from);
+    let profile_env = setting_env(env, "profile").map(|(_, path)| PathBuf::from(path));
     let requested = resolver.choose("profile", flag, profile_env, None);
     let requested_given = requested.is_some();
     let path = match requested {
@@ -104,8 +105,6 @@ fn load_profile(path: Option<&Path>, requested: bool) -> Result<Profile> {
 }
 
 fn read_profile(path: &Path) -> Result<Profile> {
-    use std::io::Read as _;
-
     let metadata = std::fs::metadata(path).map_err(|error| {
         Error::Config(format!(
             "cannot inspect profile {}: {error}; fix its permissions or remove it",
@@ -125,27 +124,19 @@ fn read_profile(path: &Path) -> Result<Profile> {
             metadata.len()
         )));
     }
-    let file = std::fs::File::open(path).map_err(|error| {
+    let unreadable = |error: std::io::Error| {
         Error::Config(format!(
             "cannot read profile {}: {error}; fix its permissions or remove it",
             path.display()
         ))
-    })?;
-    let mut raw = String::new();
-    file.take(MAX_PROFILE_BYTES.saturating_add(1))
-        .read_to_string(&mut raw)
-        .map_err(|error| {
-            Error::Config(format!(
-                "cannot read profile {}: {error}; fix its permissions or remove it",
-                path.display()
-            ))
-        })?;
-    if raw.len() as u64 > MAX_PROFILE_BYTES {
+    };
+    let file = std::fs::File::open(path).map_err(unreadable)?;
+    let Some(raw) = read_capped_text(file, MAX_PROFILE_BYTES).map_err(unreadable)? else {
         return Err(Error::Config(format!(
             "profile {} grew past the {MAX_PROFILE_BYTES} byte cap while it was read; shorten it",
             path.display()
         )));
-    }
+    };
     let table: toml::Table = toml::from_str(&raw)
         .map_err(|error| Error::Config(format!("profile {}: {error}", path.display())))?;
     if let Some(toml::Value::Integer(version)) = table.get("version")

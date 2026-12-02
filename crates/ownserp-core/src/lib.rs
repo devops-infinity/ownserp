@@ -14,6 +14,7 @@ mod client;
 mod config;
 mod cost;
 mod error;
+mod fs_read;
 mod hash_key;
 mod ledger;
 mod projection;

@@ -12,8 +12,8 @@ use super::network::trusted_proxies;
 use super::profile::{Profile, resolve_profile};
 use super::tokens::bearer_tokens;
 use super::{
-    Access, BEARER_TOKENS_ENV, Costs, KNOBS, Overrides, REQUIRE_TOKEN_ENV, SettingSource, Settings,
-    ToolDefaults, in_container_from, parse_pack_name,
+    Access, BEARER_TOKENS_ENV, Costs, KNOBS, Overrides, SettingSource, Settings, ToolDefaults,
+    env_var_named, in_container_from, knob_named, parse_pack_name,
 };
 use crate::error::{Error, Result};
 use crate::types::{ApiKeySource, PackTier, TimeFilter};
@@ -114,12 +114,29 @@ impl<'a> Resolver<'a> {
         &mut self,
         env: &impl Fn(&str) -> Option<String>,
         name: &'static str,
-        env_var: &str,
         flag: Option<T>,
         profile: Option<T>,
     ) -> Result<Option<T>> {
-        let from_env = self.tolerate(name, env_parse::<T>(env, env_var))?.flatten();
+        let from_env = self.tolerate(name, env_parse::<T>(env, name))?.flatten();
         Ok(self.choose(name, flag, from_env, profile))
+    }
+
+    fn pick_bounded<T: FromStr + PartialOrd + Display + Copy>(
+        &mut self,
+        env: &impl Fn(&str) -> Option<String>,
+        name: &'static str,
+        profile: Option<T>,
+        default: T,
+        valid: RangeInclusive<T>,
+        rule: &str,
+    ) -> Result<T> {
+        let value = self.pick(env, name, None, profile)?.unwrap_or(default);
+        if valid.contains(&value) {
+            return Ok(value);
+        }
+        let origin = self.origin(name);
+        self.refuse(name, Error::Config(format!("{origin} is {value}; {rule}")))?;
+        Ok(default)
     }
 
     fn mark_profile_defaults_as_fallback(&mut self) {
@@ -141,7 +158,7 @@ impl<'a> Resolver<'a> {
     }
 
     fn origin(&self, name: &'static str) -> &'static str {
-        let knob = KNOBS.iter().find(|knob| knob.name == name);
+        let knob = knob_named(name);
         let env_var = knob.and_then(|knob| knob.env_var);
         match self.sources.iter().rev().find(|(known, _)| *known == name) {
             Some((_, SettingSource::Environment)) => env_var.unwrap_or(name),
@@ -263,8 +280,8 @@ fn resolve_api_key<K>(
 where
     K: FnOnce() -> Result<Option<SecretString>> + Send + 'static,
 {
-    let (key, source, error) = match non_empty_env(env, "SERPER_API_KEY") {
-        Some(value) => match resolver.tolerate("api_key", checked_key(value))? {
+    let (key, source, error) = match setting_env(env, "api_key") {
+        Some((_, value)) => match resolver.tolerate("api_key", checked_key(value))? {
             Some(key) => (Some(key), ApiKeySource::Environment, None),
             None => (None, ApiKeySource::Missing, None),
         },
@@ -292,14 +309,13 @@ fn resolve_access(
     profile: &mut Profile,
 ) -> Result<Access> {
     let http = resolver.choose("http", overrides.http, None, profile.http);
-    let bind_env = non_empty_env(env, "OWNSERP_BIND");
+    let bind_env = setting_env(env, "bind").map(|(_, bind)| bind);
     let bind = resolver.choose("bind", overrides.bind.take(), bind_env, profile.bind.take());
     let (bearer_token_file, bearer_tokens) =
         bearer_tokens(resolver, overrides.bearer_token_file.take(), env)?;
     let require_token = resolver.pick(
         env,
         "require_token",
-        REQUIRE_TOKEN_ENV,
         overrides.require_token,
         profile.require_token,
     )?;
@@ -328,24 +344,16 @@ fn resolve_costs(
     let cache_ttl_secs = resolver.pick(
         env,
         "cache_ttl_secs",
-        "OWNSERP_CACHE_TTL_SECS",
         overrides.cache_ttl_secs,
         profile.cache_ttl_secs,
     )?;
-    let cache_max_bytes = resolver.pick(
+    let cache_max_bytes = resolver.pick_bounded(
         env,
         "cache_max_bytes",
-        "OWNSERP_CACHE_MAX_BYTES",
-        None,
         profile.cache_max_bytes,
-    )?;
-    let cache_max_bytes = check_bound(
-        resolver,
-        "cache_max_bytes",
-        cache_max_bytes.unwrap_or(DEFAULT_CACHE_MAX_BYTES),
+        DEFAULT_CACHE_MAX_BYTES,
         0..=MAX_CACHE_BYTES,
         &format!("the cap is {MAX_CACHE_BYTES} bytes (1 GiB)"),
-        DEFAULT_CACHE_MAX_BYTES,
     )?;
     let ledger_dir = ledger_dir(
         resolver,
@@ -362,14 +370,12 @@ fn resolve_costs(
         per_call_credit_ceiling: resolver.pick(
             env,
             "per_call_credit_ceiling",
-            "OWNSERP_PER_CALL_CREDIT_CEILING",
             None,
             profile.per_call_credit_ceiling,
         )?,
         session_budget_credits: resolver.pick(
             env,
             "session_budget_credits",
-            "OWNSERP_SESSION_BUDGET_CREDITS",
             None,
             profile.session_budget_credits,
         )?,
@@ -385,33 +391,20 @@ fn resolve_tool_defaults(
     let enable_batch = resolver.pick(
         env,
         "enable_batch",
-        "OWNSERP_ENABLE_BATCH",
         overrides.enable_batch,
         profile.enable_batch,
     )?;
-    let request_timeout_secs = resolver.pick(
+    let request_timeout_secs = resolver.pick_bounded(
         env,
         "request_timeout_secs",
-        "OWNSERP_REQUEST_TIMEOUT_SECS",
-        None,
         profile.request_timeout_secs,
-    )?;
-    let request_timeout_secs = check_bound(
-        resolver,
-        "request_timeout_secs",
-        request_timeout_secs.unwrap_or(DEFAULT_REQUEST_TIMEOUT_SECS),
+        DEFAULT_REQUEST_TIMEOUT_SECS,
         1..=MAX_REQUEST_TIMEOUT_SECS,
         &format!("use 1 to {MAX_REQUEST_TIMEOUT_SECS}"),
-        DEFAULT_REQUEST_TIMEOUT_SECS,
     )?;
     let default_freshness = resolve_freshness(resolver, env, profile.default_freshness)?;
-    let auto_resolve_links = resolver.pick(
-        env,
-        "auto_resolve_links",
-        "OWNSERP_AUTO_RESOLVE_LINKS",
-        None,
-        profile.auto_resolve_links,
-    )?;
+    let auto_resolve_links =
+        resolver.pick(env, "auto_resolve_links", None, profile.auto_resolve_links)?;
     Ok(ToolDefaults {
         enable_batch: enable_batch.unwrap_or(false),
         request_timeout_secs,
@@ -425,8 +418,8 @@ fn resolve_allowed_hosts(
     env: &impl Fn(&str) -> Option<String>,
     profile_hosts: Option<Vec<String>>,
 ) -> Result<Option<Vec<String>>> {
-    let env_hosts = env("OWNSERP_ALLOWED_HOSTS")
-        .map(|raw| parse_host_list(&raw))
+    let env_hosts = setting_env(env, "allowed_hosts")
+        .map(|(_, raw)| normalized_hosts(raw.split(',')))
         .filter(|hosts| !hosts.is_empty());
     let profile_hosts = match (&env_hosts, profile_hosts) {
         (None, Some(hosts)) => resolver.tolerate("allowed_hosts", clean_profile_hosts(hosts))?,
@@ -440,7 +433,7 @@ fn resolve_usd_rate(
     env: &impl Fn(&str) -> Option<String>,
     profile: Option<f64>,
 ) -> Result<Option<f64>> {
-    let rate = resolver.pick(env, "usd_per_1k", "OWNSERP_USD_PER_1K", None, profile)?;
+    let rate = resolver.pick(env, "usd_per_1k", None, profile)?;
     match rate {
         Some(rate) if !rate.is_finite() || rate < 0.0 => {
             resolver.refuse(
@@ -460,12 +453,12 @@ fn resolve_freshness(
     env: &impl Fn(&str) -> Option<String>,
     profile: Option<TimeFilter>,
 ) -> Result<Option<TimeFilter>> {
-    let from_env = match non_empty_env(env, "OWNSERP_DEFAULT_FRESHNESS") {
-        Some(raw) => resolver.tolerate(
+    let from_env = match setting_env(env, "default_freshness") {
+        Some((var, raw)) => resolver.tolerate(
             "default_freshness",
             TimeFilter::from_name(&raw).ok_or_else(|| {
                 Error::Config(format!(
-                    "OWNSERP_DEFAULT_FRESHNESS is {raw}; use hour, day, week, month, year, or all"
+                    "{var} is {raw}; use hour, day, week, month, year, or all"
                 ))
             }),
         )?,
@@ -480,29 +473,13 @@ fn resolve_freshness(
     )
 }
 
-fn check_bound<T: PartialOrd + Display>(
-    resolver: &mut Resolver<'_>,
-    name: &'static str,
-    value: T,
-    valid: RangeInclusive<T>,
-    rule: &str,
-    default: T,
-) -> Result<T> {
-    if valid.contains(&value) {
-        return Ok(value);
-    }
-    let origin = resolver.origin(name);
-    resolver.refuse(name, Error::Config(format!("{origin} is {value}; {rule}")))?;
-    Ok(default)
-}
-
 fn env_pack(env: &impl Fn(&str) -> Option<String>) -> Result<Option<PackTier>> {
-    let Some(raw) = non_empty_env(env, "OWNSERP_PACK") else {
+    let Some((var, raw)) = setting_env(env, "pack") else {
         return Ok(None);
     };
     parse_pack_name(&raw).map(Some).ok_or_else(|| {
         Error::Config(format!(
-            "OWNSERP_PACK is {raw:?}; use starter, standard, scale, ultimate, or custom"
+            "{var} is {raw:?}; use starter, standard, scale, ultimate, or custom"
         ))
     })
 }
@@ -533,16 +510,12 @@ fn key_shape_error(key: &str) -> Option<String> {
 }
 
 fn env_parse<T: FromStr>(env: &impl Fn(&str) -> Option<String>, name: &str) -> Result<Option<T>> {
-    let Some(raw) = env(name) else {
+    let Some((var, raw)) = setting_env(env, name) else {
         return Ok(None);
     };
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return Ok(None);
-    }
-    trimmed.parse::<T>().map(Some).map_err(|_| {
+    raw.parse::<T>().map(Some).map_err(|_| {
         Error::Config(format!(
-            "{name} is set to {trimmed:?}, which is not a valid {}",
+            "{var} is set to {raw:?}, which is not a valid {}",
             std::any::type_name::<T>()
         ))
     })
@@ -554,8 +527,16 @@ pub(super) fn non_empty_env(env: &impl Fn(&str) -> Option<String>, name: &str) -
         .filter(|value| !value.is_empty())
 }
 
-fn parse_host_list(raw: &str) -> Vec<String> {
-    raw.split(',')
+pub(super) fn setting_env(
+    env: &impl Fn(&str) -> Option<String>,
+    name: &str,
+) -> Option<(&'static str, String)> {
+    let var = env_var_named(name)?;
+    non_empty_env(env, var).map(|value| (var, value))
+}
+
+fn normalized_hosts<'a>(hosts: impl Iterator<Item = &'a str>) -> Vec<String> {
+    hosts
         .map(str::trim)
         .filter(|host| !host.is_empty())
         .map(str::to_ascii_lowercase)
@@ -563,12 +544,7 @@ fn parse_host_list(raw: &str) -> Vec<String> {
 }
 
 fn clean_profile_hosts(hosts: Vec<String>) -> Result<Vec<String>> {
-    let cleaned: Vec<String> = hosts
-        .iter()
-        .map(|host| host.trim())
-        .filter(|host| !host.is_empty())
-        .map(str::to_ascii_lowercase)
-        .collect();
+    let cleaned = normalized_hosts(hosts.iter().map(String::as_str));
     if cleaned.is_empty() {
         return Err(Error::Config(
             "allowed_hosts holds no host after trimming; name at least one host or remove the key"
@@ -582,6 +558,83 @@ fn clean_profile_hosts(hosts: Vec<String>) -> Result<Vec<String>> {
 mod tests {
     use super::*;
     use crate::config::test_support::{base_overrides, load};
+
+    #[test]
+    fn a_setting_reads_its_variable_name_from_the_knob_table() {
+        let env = |name: &str| (name == "OWNSERP_PACK").then(|| " scale ".to_owned());
+        assert_eq!(
+            setting_env(&env, "pack"),
+            Some(("OWNSERP_PACK", "scale".to_owned()))
+        );
+        assert_eq!(setting_env(&env, "bind"), None);
+        assert_eq!(setting_env(&env, "http"), None);
+        assert_eq!(setting_env(&env, "no_such_setting"), None);
+    }
+
+    #[test]
+    fn every_setting_read_by_name_has_a_variable() {
+        for name in [
+            "profile",
+            "api_key",
+            "bind",
+            "require_token",
+            "allowed_hosts",
+            "pack",
+            "usd_per_1k",
+            "cache_ttl_secs",
+            "cache_max_bytes",
+            "ledger_dir",
+            "per_call_credit_ceiling",
+            "session_budget_credits",
+            "enable_batch",
+            "request_timeout_secs",
+            "default_freshness",
+            "auto_resolve_links",
+        ] {
+            assert!(env_var_named(name).is_some(), "{name}");
+        }
+    }
+
+    #[test]
+    fn hosts_are_trimmed_and_lowercased_and_blank_ones_dropped() {
+        assert_eq!(
+            normalized_hosts([" A.Example ", "", "  ", "b.example"].into_iter()),
+            vec!["a.example".to_owned(), "b.example".to_owned()]
+        );
+    }
+
+    #[test]
+    fn a_bounded_pick_keeps_a_value_in_range_and_falls_back_on_one_outside() {
+        let env = |name: &str| (name == "OWNSERP_REQUEST_TIMEOUT_SECS").then(|| "700".to_owned());
+        let mut problems = Vec::new();
+        let mut resolver = Resolver::new(Some(&mut problems));
+        let kept = resolver
+            .pick_bounded(
+                &|_: &str| None,
+                "request_timeout_secs",
+                Some(5_u64),
+                30,
+                1..=600,
+                "use 1 to 600",
+            )
+            .expect("kept");
+        assert_eq!(kept, 5);
+        let fallback = resolver
+            .pick_bounded(
+                &env,
+                "request_timeout_secs",
+                None,
+                30,
+                1..=600,
+                "use 1 to 600",
+            )
+            .expect("tolerated");
+        assert_eq!(fallback, 30);
+        assert_eq!(
+            problems.iter().map(ToString::to_string).collect::<Vec<_>>(),
+            vec!["configuration: OWNSERP_REQUEST_TIMEOUT_SECS is 700; use 1 to 600".to_owned()]
+        );
+    }
 
     #[test]
     fn a_search_keeps_a_year_of_freshness_unless_told_otherwise() {

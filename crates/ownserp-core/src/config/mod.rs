@@ -28,7 +28,6 @@ const MIN_BEARER_TOKEN_CHARS: usize = 32;
 const MIN_BEARER_TOKEN_DISTINCT_CHARS: usize = 10;
 const BEARER_TOKENS_ENV: &str = "OWNSERP_BEARER_TOKENS";
 const BEARER_TOKEN_FILE_ENV: &str = "OWNSERP_BEARER_TOKEN_FILE";
-const REQUIRE_TOKEN_ENV: &str = "OWNSERP_REQUIRE_TOKEN";
 const IN_CONTAINER_ENV: &str = "OWNSERP_IN_CONTAINER";
 const SESSION_BUDGET_ENV: &str = "OWNSERP_SESSION_BUDGET_CREDITS";
 const PER_CALL_CEILING_ENV: &str = "OWNSERP_PER_CALL_CREDIT_CEILING";
@@ -156,7 +155,7 @@ const KNOBS: &[Knob] = &[
     ),
     knob(
         "require_token",
-        Some(REQUIRE_TOKEN_ENV),
+        Some("OWNSERP_REQUIRE_TOKEN"),
         Some("require_token"),
         Some("--require-token"),
         show_require_token,
@@ -256,6 +255,10 @@ const KNOBS: &[Knob] = &[
 
 fn knob_named(name: &str) -> Option<&'static Knob> {
     KNOBS.iter().find(|knob| knob.name == name)
+}
+
+fn env_var_named(name: &str) -> Option<&'static str> {
+    knob_named(name).and_then(|knob| knob.env_var)
 }
 
 const fn set_by_for(knob: &Knob, source: SettingSource) -> Option<&'static str> {

@@ -1,7 +1,7 @@
 use std::ffi::OsString;
 use std::path::PathBuf;
 
-use super::resolve::{Resolver, non_empty_env};
+use super::resolve::{Resolver, setting_env};
 use crate::error::{Error, Result};
 
 pub fn default_config_dir() -> PathBuf {
@@ -50,23 +50,19 @@ fn base_dir(
     fallback: &str,
     windows_variable: &str,
 ) -> Option<PathBuf> {
-    if let Some(path) = env(variable)
-        .map(PathBuf::from)
-        .filter(|path| path.is_absolute())
-    {
+    let absolute = |name: &str| {
+        env(name)
+            .map(PathBuf::from)
+            .filter(|path| path.is_absolute())
+    };
+    if let Some(path) = absolute(variable) {
         return Some(path);
     }
-    if let Some(home) = env("HOME")
-        .map(PathBuf::from)
-        .filter(|path| path.is_absolute())
-    {
+    if let Some(home) = absolute("HOME") {
         return Some(home.join(fallback));
     }
     #[cfg(windows)]
-    if let Some(path) = env(windows_variable)
-        .map(PathBuf::from)
-        .filter(|path| path.is_absolute())
-    {
+    if let Some(path) = absolute(windows_variable) {
         return Some(path);
     }
     #[cfg(not(windows))]
@@ -84,7 +80,7 @@ pub(super) fn ledger_dir(
     let chosen = resolver.choose(
         "ledger_dir",
         flag,
-        non_empty_env(env, "OWNSERP_LEDGER_DIR").map(PathBuf::from),
+        setting_env(env, "ledger_dir").map(|(_, dir)| PathBuf::from(dir)),
         profile,
     );
     let dir = match chosen {
