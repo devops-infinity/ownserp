@@ -6,7 +6,8 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use super::chain::{WriteFault, chain_hash};
-use super::{CallRecord, CallStatus, Ledger, LedgerRow, guard};
+use super::reservations::Timing;
+use super::{CallRecord, CallStatus, LOCK_WAIT_LIMIT, Ledger, LedgerRow, guard};
 
 pub(super) fn exclusive_holder(path: &Path) -> File {
     let holder = OpenOptions::new()
@@ -21,6 +22,10 @@ pub(super) fn exclusive_holder(path: &Path) -> File {
 pub(super) fn busy_ledger(path: &Path) -> (Ledger, File) {
     let ledger = Ledger::open_within(path, Duration::from_millis(60)).expect("ledger");
     (ledger, exclusive_holder(path))
+}
+
+pub(super) fn open_timed(path: &Path, timing: Timing) -> Ledger {
+    Ledger::open_timed(path, LOCK_WAIT_LIMIT, timing).expect("ledger")
 }
 
 pub(super) fn open_pair(path: &Path) -> (Ledger, Ledger) {

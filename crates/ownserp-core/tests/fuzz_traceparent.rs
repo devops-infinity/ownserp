@@ -89,7 +89,10 @@ fn check_accepted(value: &str, context: &TraceContext) -> Result<(), TestCaseErr
     let expected_flags = if context.is_sampled() { "01" } else { "00" };
     prop_assert_eq!(
         child,
-        format!("00-{}-00f067aa0ba902b7-{expected_flags}", context.trace_id())
+        format!(
+            "00-{}-00f067aa0ba902b7-{expected_flags}",
+            context.trace_id()
+        )
     );
     Ok(())
 }

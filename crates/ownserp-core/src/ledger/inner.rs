@@ -9,7 +9,7 @@ use crate::error::{Error, Result};
 
 use super::chain::{ChainState, Cursor, WriteFault, Written};
 use super::file::{FileId, Gate};
-use super::reservations::{Board, board_path, new_owner, unix_millis};
+use super::reservations::{Board, Timing, board_path, new_owner, unix_millis};
 use super::{CallRecord, LedgerRow, Reservation, Totals, guard, record_credits};
 
 const QUEUE_CAPACITY: usize = 256;
@@ -31,6 +31,7 @@ pub(super) struct Inner {
     board_path: PathBuf,
     board_dirty: AtomicBool,
     pub(super) board_fault: Mutex<Option<String>>,
+    timing: Timing,
     lock_wait: Duration,
     chain: Mutex<ChainState>,
     pub(super) snapshot: Mutex<Totals>,
@@ -42,6 +43,7 @@ pub(super) struct Inner {
     pub(super) last_fault: Mutex<Option<String>>,
     pub(super) last_recovery: Mutex<Option<Instant>>,
     flusher: Arc<AtomicBool>,
+    pub(super) heartbeat: Arc<AtomicBool>,
     #[cfg(test)]
     pub(super) faults: Mutex<VecDeque<WriteFault>>,
 }
@@ -72,6 +74,7 @@ impl Inner {
     pub(super) fn new(
         path: PathBuf,
         lock_wait: Duration,
+        timing: Timing,
         cursor: Cursor,
         identity: Option<FileId>,
     ) -> Arc<Self> {
@@ -82,6 +85,7 @@ impl Inner {
             board_path: board_path(&path),
             board_dirty: AtomicBool::new(false),
             board_fault: Mutex::new(None),
+            timing,
             path,
             lock_wait,
             chain: Mutex::new(ChainState { cursor, identity }),
@@ -94,6 +98,7 @@ impl Inner {
             last_fault: Mutex::new(None),
             last_recovery: Mutex::new(None),
             flusher: Arc::new(AtomicBool::new(false)),
+            heartbeat: Arc::new(AtomicBool::new(false)),
             #[cfg(test)]
             faults: Mutex::new(VecDeque::new()),
         })
@@ -183,7 +188,7 @@ impl Inner {
     }
 
     pub(super) fn read_board(&self) -> Result<Board> {
-        let board = Board::read(&self.board_path, unix_millis());
+        let board = Board::read(&self.board_path, unix_millis(), self.timing);
         if let Err(error) = &board {
             *guard(&self.board_fault) = Some(error.to_string());
         }
@@ -191,8 +196,23 @@ impl Inner {
     }
 
     pub(super) fn publish_board(&self, board: &Board) -> Result<()> {
+        self.store_board(board, false)
+    }
+
+    fn refresh_board(&self) -> Result<()> {
+        let _gate = Gate::open(&self.path, true, Instant::now() + FLUSH_LOCK_WAIT)?;
+        let board = self.read_board()?;
+        self.store_board(&board, true)
+    }
+
+    fn store_board(&self, board: &Board, rewrite: bool) -> Result<()> {
         self.board_dirty.store(false, Ordering::Release);
-        let published = board.publish(&self.board_path, &self.owner, self.own_credits());
+        let credits = self.own_credits();
+        let published = if rewrite {
+            board.rewrite(&self.board_path, &self.owner, credits)
+        } else {
+            board.publish(&self.board_path, &self.owner, credits)
+        };
         match &published {
             Ok(()) => *guard(&self.board_fault) = None,
             Err(error) => {
@@ -217,6 +237,10 @@ impl Inner {
         self.pending
             .load(Ordering::Acquire)
             .saturating_add(self.queued_credits())
+    }
+
+    fn holds_reservation(&self) -> bool {
+        self.pending.load(Ordering::Acquire) > 0
     }
 
     fn has_work(&self) -> bool {
@@ -332,8 +356,9 @@ impl Inner {
             return;
         }
         let weak_self = self.weak_self.clone();
-        let exit = FlusherExit {
-            flusher: Arc::clone(&self.flusher),
+        let exit = WorkerExit {
+            running: Arc::clone(&self.flusher),
+            panic_note: "the ledger retry thread panicked; queued rows wait for the next write, which starts a new one",
         };
         let spawned = std::thread::Builder::new()
             .name("ownserp-ledger-flush".to_owned())
@@ -346,19 +371,66 @@ impl Inner {
             tracing::warn!(%error, "could not start the ledger retry thread; queued rows wait for the next write");
         }
     }
+
+    pub(super) fn start_heartbeat(&self) {
+        if self.weak_self.strong_count() == 0 || self.heartbeat.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let weak_self = self.weak_self.clone();
+        let running = Arc::clone(&self.heartbeat);
+        let exit = WorkerExit {
+            running: Arc::clone(&self.heartbeat),
+            panic_note: "the ledger heartbeat thread panicked; the next reservation starts a new one",
+        };
+        let every = self.timing.refresh_after;
+        let spawned = std::thread::Builder::new()
+            .name("ownserp-ledger-heartbeat".to_owned())
+            .spawn(move || {
+                let _exit = exit;
+                beat_while_held(&weak_self, &running, every);
+            });
+        if let Err(error) = spawned {
+            self.heartbeat.store(false, Ordering::Release);
+            tracing::warn!(%error, "could not start the ledger heartbeat thread; the reservation record is refreshed only by the next write");
+        }
+    }
 }
 
-struct FlusherExit {
-    flusher: Arc<AtomicBool>,
+struct WorkerExit {
+    running: Arc<AtomicBool>,
+    panic_note: &'static str,
 }
 
-impl Drop for FlusherExit {
+impl Drop for WorkerExit {
     fn drop(&mut self) {
         if std::thread::panicking() {
-            self.flusher.store(false, Ordering::Release);
-            tracing::error!(
-                "the ledger retry thread panicked; queued rows wait for the next write, which starts a new one"
+            self.running.store(false, Ordering::Release);
+            tracing::error!("{}", self.panic_note);
+        }
+    }
+}
+
+fn beat_while_held(weak_self: &Weak<Inner>, running: &AtomicBool, every: Duration) {
+    loop {
+        std::thread::sleep(every);
+        let Some(inner) = weak_self.upgrade() else {
+            running.store(false, Ordering::Release);
+            return;
+        };
+        if inner.holds_reservation()
+            && let Err(error) = inner.refresh_board()
+        {
+            tracing::warn!(
+                %error,
+                retry_secs = every.as_secs(),
+                "the ledger's reservation record could not be refreshed; the heartbeat tries again"
             );
+        }
+        if !inner.holds_reservation() {
+            running.store(false, Ordering::Release);
+            if !inner.holds_reservation() || running.swap(true, Ordering::AcqRel) {
+                return;
+            }
         }
     }
 }

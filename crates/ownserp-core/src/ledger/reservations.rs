@@ -24,19 +24,37 @@ pub(super) struct Claim {
     pub(super) ts_unix_ms: u64,
 }
 
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Timing {
+    pub(super) refresh_after: Duration,
+    pub(super) stale_after: Duration,
+}
+
+impl Timing {
+    pub(super) const STANDARD: Self = Self {
+        refresh_after: REFRESH_AFTER,
+        stale_after: RESERVATION_STALE_AFTER,
+    };
+}
+
 #[derive(Debug)]
 pub(super) struct Board {
     claims: Vec<Claim>,
     now_ms: u64,
+    timing: Timing,
 }
 
 impl Board {
-    pub(super) fn read(path: &Path, now_ms: u64) -> Result<Self> {
+    pub(super) fn read(path: &Path, now_ms: u64, timing: Timing) -> Result<Self> {
         let claims = match read_text(path)? {
             Some(text) => parse(&text, path)?,
             None => Vec::new(),
         };
-        Ok(Self { claims, now_ms })
+        Ok(Self {
+            claims,
+            now_ms,
+            timing,
+        })
     }
 
     pub(super) fn held_by_others(&self, owner: &str) -> u64 {
@@ -49,6 +67,10 @@ impl Board {
         if !self.needs_write(owner, credits) {
             return Ok(());
         }
+        self.rewrite(path, owner, credits)
+    }
+
+    pub(super) fn rewrite(&self, path: &Path, owner: &str, credits: u64) -> Result<()> {
         let mut next: Vec<Claim> = self.others_live(owner).cloned().collect();
         if credits > 0 {
             next.push(Claim {
@@ -75,13 +97,13 @@ impl Board {
             None => credits > 0,
             Some(own) => {
                 own.credits != credits
-                    || self.now_ms.abs_diff(own.ts_unix_ms) >= millis(REFRESH_AFTER)
+                    || self.now_ms.abs_diff(own.ts_unix_ms) >= millis(self.timing.refresh_after)
             }
         }
     }
 
     fn is_live(&self, claim: &Claim) -> bool {
-        self.now_ms.abs_diff(claim.ts_unix_ms) < millis(RESERVATION_STALE_AFTER)
+        self.now_ms.abs_diff(claim.ts_unix_ms) < millis(self.timing.stale_after)
     }
 }
 
@@ -247,11 +269,16 @@ mod tests {
     use std::sync::atomic::{AtomicU64, Ordering};
     use std::time::Duration;
 
-    use super::{Claim, RESERVATION_STALE_AFTER, board_path, millis, unix_millis};
+    use super::{Claim, RESERVATION_STALE_AFTER, Timing, board_path, millis, unix_millis};
     use crate::error::Error;
     use crate::ledger::scratch::ScratchDir;
-    use crate::ledger::testing::{open_pair, record, record_cost, wait_until};
+    use crate::ledger::testing::{open_pair, open_timed, record, record_cost, wait_until};
     use crate::ledger::{Ledger, rotate, verify};
+
+    const SHORT: Timing = Timing {
+        refresh_after: Duration::from_millis(50),
+        stale_after: Duration::from_millis(500),
+    };
 
     fn claims_on_disk(ledger: &Path) -> Vec<Claim> {
         match std::fs::read_to_string(board_path(ledger)) {
@@ -279,6 +306,106 @@ mod tests {
         !board_path(ledger).exists()
     }
 
+    fn stamp_of(ledger: &Path, credits: u64) -> Option<u64> {
+        claims_on_disk(ledger)
+            .iter()
+            .find(|claim| claim.credits == credits)
+            .map(|claim| claim.ts_unix_ms)
+    }
+
+    #[test]
+    fn a_held_reservation_stays_counted_past_the_stale_window_without_a_write() {
+        let scratch = ScratchDir::new("ledger-board-heartbeat");
+        let path = scratch.join("calls.jsonl");
+        let first = open_timed(&path, SHORT);
+        let second = open_timed(&path, SHORT);
+        let held = first.reserve(6, 10).expect("first reservation");
+        let stamped = stamp_of(&path, 6).expect("the record is written");
+        std::thread::sleep(SHORT.stale_after.saturating_add(Duration::from_millis(300)));
+        let refreshed = stamp_of(&path, 6).expect("the record is still there");
+        assert!(
+            refreshed > stamped,
+            "the heartbeat must move the stamp forward: {stamped} then {refreshed}"
+        );
+        let refused = second.reserve(6, 10);
+        assert!(
+            matches!(refused, Err(Error::BudgetRefused(_))),
+            "a call held past the stale window must still count: {refused:?}"
+        );
+        held.disarm();
+        assert!(wait_until(Duration::from_secs(1), || board_is_empty(&path)));
+        drop((first, second));
+    }
+
+    #[test]
+    fn the_heartbeat_stops_once_no_reservation_is_held_and_starts_again() {
+        let scratch = ScratchDir::new("ledger-board-heartbeat-stop");
+        let path = scratch.join("calls.jsonl");
+        let ledger = open_timed(&path, SHORT);
+        let running = || ledger.inner.heartbeat.load(Ordering::Acquire);
+        assert!(!running(), "no thread before the first reservation");
+        let held = ledger.reserve(2, 10).expect("reservation");
+        assert!(running());
+        drop(held);
+        assert!(
+            wait_until(Duration::from_secs(1), || !running()),
+            "the heartbeat must exit once the reservation settles"
+        );
+        let again = ledger.reserve(2, 10).expect("second reservation");
+        assert!(running(), "a new reservation starts the heartbeat again");
+        drop(again);
+        assert!(wait_until(Duration::from_secs(1), || !running()));
+        drop(ledger);
+    }
+
+    #[test]
+    fn dropping_the_last_handle_stops_the_heartbeat() {
+        let scratch = ScratchDir::new("ledger-board-heartbeat-drop");
+        let path = scratch.join("calls.jsonl");
+        let ledger = open_timed(&path, SHORT);
+        let held = ledger.reserve(3, 10).expect("reservation");
+        let running = Arc::clone(&ledger.inner.heartbeat);
+        let inner = Arc::downgrade(&ledger.inner);
+        drop(ledger);
+        assert!(running.load(Ordering::Acquire));
+        drop(held);
+        assert!(
+            wait_until(Duration::from_secs(1), || inner.upgrade().is_none()),
+            "the heartbeat must not keep the ledger alive"
+        );
+        assert!(
+            wait_until(Duration::from_secs(1), || !running.load(Ordering::Acquire)),
+            "the heartbeat must exit once the ledger is gone"
+        );
+        assert!(
+            wait_until(Duration::from_secs(1), || board_is_empty(&path)),
+            "the last handle voids its record"
+        );
+    }
+
+    #[test]
+    fn the_heartbeat_reports_a_damaged_file_and_heals_once_it_is_removed() {
+        let scratch = ScratchDir::new("ledger-board-heartbeat-damaged");
+        let path = scratch.join("calls.jsonl");
+        let ledger = open_timed(&path, SHORT);
+        let held = ledger.reserve(4, 10).expect("reservation");
+        let damaged = scratch.join("damaged");
+        std::fs::write(&damaged, b"{not a record}\n").expect("damage");
+        std::fs::rename(&damaged, board_path(&path)).expect("swap in the damage");
+        assert!(
+            wait_until(Duration::from_secs(1), || !ledger.healthy()),
+            "a damaged file seen by the heartbeat must show in readiness"
+        );
+        std::fs::remove_file(board_path(&path)).expect("remove");
+        assert!(
+            wait_until(Duration::from_secs(1), || ledger.healthy()
+                && stamp_of(&path, 4).is_some()),
+            "the next beat writes the record again and clears the fault"
+        );
+        drop(held);
+        drop(ledger);
+    }
+
     #[test]
     fn a_reservation_held_in_one_process_refuses_another_until_it_settles() {
         let scratch = ScratchDir::new("ledger-board-shared");
@@ -295,12 +422,20 @@ mod tests {
             wait_until(Duration::from_secs(5), || board_is_empty(&path)),
             "a settled reservation must leave the file"
         );
-        let second_held = second.reserve(6, 10).expect("the budget frees once settled");
+        let second_held = second
+            .reserve(6, 10)
+            .expect("the budget frees once settled");
         second
             .append_reserved(record_cost(6), Some(second_held))
             .expect("append");
-        assert!(board_is_empty(&path), "the write and the void share one lock");
-        assert!(first.reserve(5, 10).is_err(), "6 spent and 5 more passes 10");
+        assert!(
+            board_is_empty(&path),
+            "the write and the void share one lock"
+        );
+        assert!(
+            first.reserve(5, 10).is_err(),
+            "6 spent and 5 more passes 10"
+        );
         assert!(first.reserve(4, 10).is_ok(), "6 spent and 4 more fits 10");
         drop((first, second));
     }
@@ -359,7 +494,10 @@ mod tests {
             .expect("a record past the stale window is ignored");
         let claims = claims_on_disk(&path);
         assert_eq!(claims.len(), 1, "the stale record is compacted: {claims:?}");
-        assert_ne!(claims.first().map(|claim| claim.owner.as_str()), Some("killed"));
+        assert_ne!(
+            claims.first().map(|claim| claim.owner.as_str()),
+            Some("killed")
+        );
         drop(held);
         assert!(wait_until(Duration::from_secs(5), || board_is_empty(&path)));
         plant(
@@ -511,7 +649,10 @@ mod tests {
             .expect("totals")
             .credits;
         assert_eq!(spent, admitted.load(Ordering::SeqCst));
-        assert!(spent <= budget, "{spent} credits passed the budget of {budget}");
+        assert!(
+            spent <= budget,
+            "{spent} credits passed the budget of {budget}"
+        );
         assert!(spent > 0, "some calls must be admitted");
         drop(handles);
         assert!(

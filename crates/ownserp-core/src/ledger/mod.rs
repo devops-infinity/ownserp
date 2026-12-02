@@ -23,6 +23,7 @@ use chain::{load_chain, settle_tail};
 use file::{Gate, file_identity, lock_down_file, prepare_dir, sync_parent_dir};
 use inner::{Inner, Queued};
 pub use maintenance::{removable_files, remove, rotate, rotate_damaged, verify};
+use reservations::Timing;
 
 const LOCK_WAIT_LIMIT: Duration = Duration::from_secs(5);
 const RECOVERY_INTERVAL: Duration = Duration::from_secs(2);
@@ -274,6 +275,10 @@ impl Ledger {
     }
 
     fn open_within(path: impl Into<PathBuf>, lock_wait: Duration) -> Result<Self> {
+        Self::open_timed(path, lock_wait, Timing::STANDARD)
+    }
+
+    fn open_timed(path: impl Into<PathBuf>, lock_wait: Duration, timing: Timing) -> Result<Self> {
         let path = path.into();
         prepare_dir(&path)?;
         let gate = Gate::open(&path, true, Instant::now() + lock_wait)?;
@@ -284,7 +289,7 @@ impl Ledger {
         let identity = file_identity(&gate.file)?;
         drop(gate);
         Ok(Self {
-            inner: Inner::new(path, lock_wait, cursor, identity),
+            inner: Inner::new(path, lock_wait, timing, cursor, identity),
         })
     }
 
@@ -349,10 +354,10 @@ impl Ledger {
                 self.inner.publish_board(&board)?;
                 Ok(reservation)
             });
-        if let Err(error) = &outcome
-            && !matches!(error, Error::LedgerBusy(_) | Error::BudgetRefused(_))
-        {
-            self.inner.mark_fault(error);
+        match &outcome {
+            Ok(_) => self.inner.start_heartbeat(),
+            Err(Error::LedgerBusy(_) | Error::BudgetRefused(_)) => {}
+            Err(error) => self.inner.mark_fault(error),
         }
         outcome
     }

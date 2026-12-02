@@ -159,14 +159,20 @@ async fn spend_cap_an_open_bind_without_a_budget_is_refused_before_the_server_bi
     let scratch = ScratchDir::new("spend-cap-open");
     let settings =
         open_bind_settings(&scratch, UNBOUND_PORT, &[named_tokens()]).expect("settings load");
-    let text = serve_http(settings).await.expect_err("must fail").to_string();
+    let text = serve_http(settings)
+        .await
+        .expect_err("must fail")
+        .to_string();
     assert!(text.contains("needs a spending cap"), "{text}");
     assert!(text.contains("OWNSERP_SESSION_BUDGET_CREDITS"), "{text}");
     assert!(text.contains("OWNSERP_PER_CALL_CREDIT_CEILING"), "{text}");
     assert!(!text.contains(TOKEN), "{text}");
 
     let settings = open_bind_settings(&scratch, UNBOUND_PORT, &[]).expect("settings load");
-    let text = serve_http(settings).await.expect_err("must fail").to_string();
+    let text = serve_http(settings)
+        .await
+        .expect_err("must fail")
+        .to_string();
     assert!(text.contains("needs a bearer token"), "{text}");
     assert!(text.contains("needs a spending cap"), "{text}");
 }
@@ -187,7 +193,10 @@ async fn spend_cap_an_open_bind_with_a_budget_starts() {
     .expect("settings load");
     assert!(settings.serve_refusals().is_empty());
     let server = tokio::spawn(serve_http_on(listener, settings));
-    assert!(healthz_answers(port).await, "the capped server did not start");
+    assert!(
+        healthz_answers(port).await,
+        "the capped server did not start"
+    );
     server.abort();
 }
 
@@ -197,6 +206,11 @@ async fn spend_cap_a_loopback_bind_without_a_budget_starts() {
     let settings = load(&scratch, &[named_tokens()]).expect("settings load");
     assert!(!settings.spending_is_capped());
     assert!(settings.serve_refusals().is_empty());
-    let server = start("spend-cap-loopback-live", false, env_lookup(&[named_tokens()])).await;
+    let server = start(
+        "spend-cap-loopback-live",
+        false,
+        env_lookup(&[named_tokens()]),
+    )
+    .await;
     assert_eq!(get(server.port, "/healthz", &[]).await.status, 200);
 }

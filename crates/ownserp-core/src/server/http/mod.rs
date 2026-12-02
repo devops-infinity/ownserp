@@ -978,13 +978,12 @@ mod tests {
             .expect("an open listener is refused")
             .to_string();
         assert!(refusal.contains("OWNSERP_BEARER_TOKENS"), "{refusal}");
-        assert!(refusal.contains("OWNSERP_SESSION_BUDGET_CREDITS"), "{refusal}");
-        let scratch = ScratchDir::new("spend-cap-budget");
-        let capped = test_settings(
-            &scratch,
-            &[SPEND_CAP_TOKENS, BUDGET_ENV],
-            false,
+        assert!(
+            refusal.contains("OWNSERP_SESSION_BUDGET_CREDITS"),
+            "{refusal}"
         );
+        let scratch = ScratchDir::new("spend-cap-budget");
+        let capped = test_settings(&scratch, &[SPEND_CAP_TOKENS, BUDGET_ENV], false);
         assert!(resolved_refusal(&capped, false).is_none());
         let scratch = ScratchDir::new("spend-cap-token");
         let uncapped = test_settings(&scratch, &[SPEND_CAP_TOKENS], false);

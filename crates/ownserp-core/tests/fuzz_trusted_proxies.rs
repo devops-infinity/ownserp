@@ -139,19 +139,27 @@ fn entry() -> impl Strategy<Value = Entry> {
 }
 
 fn padded_list() -> impl Strategy<Value = (Vec<Entry>, String)> {
-    prop::collection::vec((entry(), "[ \t]{0,2}", "[ \t]{0,2}", prop::bool::weighted(0.1)), 1..6)
-        .prop_map(|items| {
-            let mut parts = Vec::new();
-            let mut entries = Vec::new();
-            for (entry, before, after, blank_after) in items {
-                parts.push(format!("{before}{}{after}", entry.text));
-                if blank_after {
-                    parts.push(" ".to_owned());
-                }
-                entries.push(entry);
+    prop::collection::vec(
+        (
+            entry(),
+            "[ \t]{0,2}",
+            "[ \t]{0,2}",
+            prop::bool::weighted(0.1),
+        ),
+        1..6,
+    )
+    .prop_map(|items| {
+        let mut parts = Vec::new();
+        let mut entries = Vec::new();
+        for (entry, before, after, blank_after) in items {
+            parts.push(format!("{before}{}{after}", entry.text));
+            if blank_after {
+                parts.push(" ".to_owned());
             }
-            (entries, parts.join(","))
-        })
+            entries.push(entry);
+        }
+        (entries, parts.join(","))
+    })
 }
 
 proptest! {

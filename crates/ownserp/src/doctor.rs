@@ -691,7 +691,11 @@ mod tests {
             ],
             open_bind(),
         ));
-        assert!(budget_only.problems.is_empty(), "{:?}", budget_only.problems);
+        assert!(
+            budget_only.problems.is_empty(),
+            "{:?}",
+            budget_only.problems
+        );
         assert_eq!(budget_only.warnings.len(), 1, "{:?}", budget_only.warnings);
         assert!(
             budget_only.warnings[0].contains("OWNSERP_PER_CALL_CREDIT_CEILING"),

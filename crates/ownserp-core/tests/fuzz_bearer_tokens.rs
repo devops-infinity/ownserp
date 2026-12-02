@@ -101,7 +101,12 @@ fn entry() -> impl Strategy<Value = Entry> {
 
 fn mixed_list() -> impl Strategy<Value = (Vec<String>, String)> {
     (
-        (secret_token(0), secret_token(1), secret_token(2), secret_token(3)),
+        (
+            secret_token(0),
+            secret_token(1),
+            secret_token(2),
+            secret_token(3),
+        ),
         prop::collection::vec((entry(), "[ \t]{0,2}"), 1..8),
     )
         .prop_map(|((first, second, third, fourth), entries)| {
@@ -109,7 +114,9 @@ fn mixed_list() -> impl Strategy<Value = (Vec<String>, String)> {
             let parts: Vec<String> = entries
                 .into_iter()
                 .map(|(entry, pad)| match entry {
-                    Entry::Named(name, token) => format!("{pad}{name}{pad}:{pad}{}{pad}", pool[token]),
+                    Entry::Named(name, token) => {
+                        format!("{pad}{name}{pad}:{pad}{}{pad}", pool[token])
+                    }
                     Entry::Bare(token) => format!("{pad}{}", pool[token]),
                     Entry::EmptyToken(name) => format!("{name}:{pad}"),
                     Entry::Blank => pad,
@@ -133,7 +140,11 @@ fn unique_list() -> impl Strategy<Value = Vec<(String, String)>> {
     )
 }
 
-fn texts_shown(settings: &Settings, problems: &[String], strict: &Result<Settings, Error>) -> Vec<String> {
+fn texts_shown(
+    settings: &Settings,
+    problems: &[String],
+    strict: &Result<Settings, Error>,
+) -> Vec<String> {
     let mut shown: Vec<String> = problems.to_vec();
     for row in settings.describe() {
         shown.push(row.value);

@@ -124,7 +124,8 @@ fn mutated_seed() -> impl Strategy<Value = Vec<u8>> {
     let length = SEED.bytes.len();
     prop_oneof![
         prop::collection::vec(any::<u8>(), 0..600),
-        ("[\n\r \t]{1,3}", "[^\n]{1,40}").prop_map(|(blank, rest)| format!("{blank}{rest}").into_bytes()),
+        ("[\n\r \t]{1,3}", "[^\n]{1,40}")
+            .prop_map(|(blank, rest)| format!("{blank}{rest}").into_bytes()),
         (0..length, any::<u8>()).prop_map(|(at, byte)| {
             let mut bytes = SEED.bytes.clone();
             bytes[at] = byte;
