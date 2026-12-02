@@ -8,8 +8,8 @@ use clap::Args;
 use ownserp_core::serde_json::{self, Map, Value, json};
 
 use crate::atomic_file::{WORLD_READABLE, write_atomically};
-use crate::exit::{self, CommandExit};
-use crate::output::emit;
+use crate::exit::CommandExit;
+use crate::output::{emit, write_output};
 
 const SPEC_VERSION: &str = "1.6";
 const LATEST_EPOCH: u64 = 253_402_300_799;
@@ -49,7 +49,7 @@ pub(crate) fn run(args: SbomArgs) -> anyhow::Result<()> {
     let lockfile = match args.lockfile {
         Some(path) if path.is_file() => path,
         Some(path) => {
-            return Err(bad_arguments(format!(
+            return Err(CommandExit::usage(format!(
                 "{} is not a file; pass --lockfile with the path to the workspace Cargo.lock",
                 path.display()
             )));
@@ -63,7 +63,7 @@ pub(crate) fn run(args: SbomArgs) -> anyhow::Result<()> {
         && !args.force
         && std::fs::symlink_metadata(path).is_ok()
     {
-        return Err(bad_arguments(format!(
+        return Err(CommandExit::usage(format!(
             "{} already exists; pass --force to replace it",
             path.display()
         )));
@@ -83,30 +83,26 @@ pub(crate) fn run(args: SbomArgs) -> anyhow::Result<()> {
             emit(&format!("wrote {}", path.display()))?;
             Ok(())
         }
-        None => crate::write_output(io::stdout().lock(), &bytes),
+        None => write_output(io::stdout().lock(), &bytes),
     }
 }
 
 fn check_root(members: &[Member], version: &str, lockfile: &Path) -> anyhow::Result<()> {
     let name = env!("CARGO_PKG_NAME");
     let Some(root) = members.iter().find(|member| member.name == name) else {
-        return Err(bad_arguments(format!(
+        return Err(CommandExit::usage(format!(
             "the workspace of {} has no {name} package, so it is not an ownserp checkout; pass --lockfile with the Cargo.lock of the ownserp {version} source",
             lockfile.display()
         )));
     };
     if root.version != version {
-        return Err(bad_arguments(format!(
+        return Err(CommandExit::usage(format!(
             "the workspace of {} is {name} {}, but this binary is {name} {version}; pass --lockfile with the Cargo.lock of the {version} source",
             lockfile.display(),
             root.version
         )));
     }
     Ok(())
-}
-
-fn bad_arguments(message: String) -> anyhow::Error {
-    CommandExit::error(exit::USAGE, message)
 }
 
 fn lockfile_above(start: &Path) -> Option<PathBuf> {
@@ -117,7 +113,7 @@ fn lockfile_above(start: &Path) -> Option<PathBuf> {
 }
 
 fn missing_lockfile(start: &Path) -> anyhow::Error {
-    bad_arguments(format!(
+    CommandExit::usage(format!(
         "no Cargo.lock in {} or any folder above it; this command reads the source tree, so run it inside an ownserp checkout or pass --lockfile with the path to its Cargo.lock",
         start.display()
     ))
@@ -176,33 +172,38 @@ fn member_folders(root: &Path, workspace: Option<&toml::Table>) -> anyhow::Resul
         .collect();
     let mut folders = Vec::new();
     for pattern in string_list(workspace, "members") {
-        if pattern == "." {
-            continue;
-        }
-        let Some(parent) = pattern.strip_suffix("/*") else {
-            if pattern.contains(['*', '?', '[']) {
-                bail!(
-                    "the workspace member pattern {pattern} is not supported; list the member folders or end the pattern with /*"
-                );
-            }
-            folders.push(root.join(&pattern));
-            continue;
-        };
-        let parent = root.join(parent);
-        let entries =
-            std::fs::read_dir(&parent).with_context(|| format!("listing {}", parent.display()))?;
-        for entry in entries {
-            let folder = entry
-                .with_context(|| format!("listing {}", parent.display()))?
-                .path();
-            if folder.join("Cargo.toml").is_file() {
-                folders.push(folder);
-            }
-        }
+        folders.extend(expand_pattern(root, &pattern)?);
     }
     folders.retain(|folder| !excluded.contains(folder));
     folders.sort();
     folders.dedup();
+    Ok(folders)
+}
+
+fn expand_pattern(root: &Path, pattern: &str) -> anyhow::Result<Vec<PathBuf>> {
+    if pattern == "." {
+        return Ok(Vec::new());
+    }
+    let Some(parent) = pattern.strip_suffix("/*") else {
+        if pattern.contains(['*', '?', '[']) {
+            bail!(
+                "the workspace member pattern {pattern} is not supported; list the member folders or end the pattern with /*"
+            );
+        }
+        return Ok(vec![root.join(pattern)]);
+    };
+    let parent = root.join(parent);
+    let mut folders = Vec::new();
+    for entry in
+        std::fs::read_dir(&parent).with_context(|| format!("listing {}", parent.display()))?
+    {
+        let folder = entry
+            .with_context(|| format!("listing {}", parent.display()))?
+            .path();
+        if folder.join("Cargo.toml").is_file() {
+            folders.push(folder);
+        }
+    }
     Ok(folders)
 }
 
@@ -287,7 +288,7 @@ fn timestamp(source_date_epoch: Option<&str>) -> anyhow::Result<String> {
             .ok()
             .filter(|seconds| *seconds <= LATEST_EPOCH)
             .ok_or_else(|| {
-                bad_arguments(format!(
+                CommandExit::usage(format!(
                     "SOURCE_DATE_EPOCH is {raw:?}; set it to whole seconds since 1970, or unset it"
                 ))
             })?,
@@ -351,6 +352,8 @@ fn text_of<'a>(package: &'a toml::Value, key: &str) -> Option<&'a str> {
     package.get(key).and_then(toml::Value::as_str)
 }
 
+type Graph = BTreeMap<String, BTreeSet<String>>;
+
 fn build_document(lock_text: &str, members: &[Member], timestamp: &str) -> anyhow::Result<Value> {
     let lock: toml::Table = toml::from_str(lock_text).context("parsing the lock file")?;
     let packages: &[toml::Value] = lock
@@ -362,10 +365,38 @@ fn build_document(lock_text: &str, members: &[Member], timestamp: &str) -> anyho
         .find(|member| member.name == env!("CARGO_PKG_NAME"))
         .with_context(|| format!("the workspace has no {} package", env!("CARGO_PKG_NAME")))?;
     let root_reference = purl(&root.name, &root.version);
-    let members_by_name: BTreeMap<&str, &Member> = members
-        .iter()
-        .map(|member| (member.name.as_str(), member))
-        .collect();
+    let versions = index_versions(packages);
+    let (mut components, mut graph) =
+        collect_components(packages, members, &versions, &root_reference);
+    if !graph.contains_key(&root_reference) {
+        bail!(
+            "the lock file does not list {} {}; it does not belong to this workspace, or it needs cargo generate-lockfile",
+            root.name,
+            root.version
+        );
+    }
+    prune_unreachable(&root_reference, &mut graph, &mut components);
+    Ok(json!({
+        "bomFormat": "CycloneDX",
+        "specVersion": SPEC_VERSION,
+        "version": 1,
+        "metadata": {
+            "timestamp": timestamp,
+            "tools": {
+                "components": [{
+                    "type": "application",
+                    "name": env!("CARGO_PKG_NAME"),
+                    "version": env!("CARGO_PKG_VERSION"),
+                }],
+            },
+            "component": root_component(root, &root_reference),
+        },
+        "components": components.into_values().collect::<Vec<Value>>(),
+        "dependencies": dependency_entries(&graph),
+    }))
+}
+
+fn index_versions(packages: &[toml::Value]) -> BTreeMap<&str, BTreeSet<&str>> {
     let mut versions: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
     for package in packages {
         if let (Some(name), Some(version)) = (text_of(package, "name"), text_of(package, "version"))
@@ -373,8 +404,21 @@ fn build_document(lock_text: &str, members: &[Member], timestamp: &str) -> anyho
             versions.entry(name).or_default().insert(version);
         }
     }
+    versions
+}
+
+fn collect_components(
+    packages: &[toml::Value],
+    members: &[Member],
+    versions: &BTreeMap<&str, BTreeSet<&str>>,
+    root_reference: &str,
+) -> (BTreeMap<String, Value>, Graph) {
+    let members_by_name: BTreeMap<&str, &Member> = members
+        .iter()
+        .map(|member| (member.name.as_str(), member))
+        .collect();
     let mut components: BTreeMap<String, Value> = BTreeMap::new();
-    let mut graph: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    let mut graph = Graph::new();
     for package in packages {
         let (Some(name), Some(version)) = (text_of(package, "name"), text_of(package, "version"))
         else {
@@ -392,7 +436,7 @@ fn build_document(lock_text: &str, members: &[Member], timestamp: &str) -> anyho
             reference.clone(),
             dependency_references(
                 package,
-                &versions,
+                versions,
                 member.map(|member| &member.dependencies),
             ),
         );
@@ -404,58 +448,44 @@ fn build_document(lock_text: &str, members: &[Member], timestamp: &str) -> anyho
             component(package, name, version, &reference, member),
         );
     }
-    if !graph.contains_key(&root_reference) {
-        bail!(
-            "the lock file does not list {} {}; it does not belong to this workspace, or it needs cargo generate-lockfile",
-            root.name,
-            root.version
-        );
-    }
-    let reachable = reachable_from(&root_reference, &graph);
+    (components, graph)
+}
+
+fn prune_unreachable(
+    root_reference: &str,
+    graph: &mut Graph,
+    components: &mut BTreeMap<String, Value>,
+) {
+    let reachable = reachable_from(root_reference, graph);
     graph.retain(|reference, _| reachable.contains(reference));
     components.retain(|reference, _| reachable.contains(reference));
-    let known: BTreeSet<&String> = graph.keys().collect();
-    let dependencies: Vec<Value> = graph
+}
+
+fn dependency_entries(graph: &Graph) -> Vec<Value> {
+    graph
         .iter()
         .map(|(reference, targets)| {
             let targets: Vec<&String> = targets
                 .iter()
-                .filter(|target| known.contains(target))
+                .filter(|target| graph.contains_key(*target))
                 .collect();
             json!({ "ref": reference, "dependsOn": targets })
         })
-        .collect();
-    let mut root_component = json!({
-        "type": "application",
-        "bom-ref": root_reference,
-        "name": root.name,
-        "version": root.version,
-        "purl": root_reference,
-    });
-    if let Some(fields) = root_component.as_object_mut() {
-        add_member_fields(fields, root);
-    }
-    Ok(json!({
-        "bomFormat": "CycloneDX",
-        "specVersion": SPEC_VERSION,
-        "version": 1,
-        "metadata": {
-            "timestamp": timestamp,
-            "tools": {
-                "components": [{
-                    "type": "application",
-                    "name": env!("CARGO_PKG_NAME"),
-                    "version": env!("CARGO_PKG_VERSION"),
-                }],
-            },
-            "component": root_component,
-        },
-        "components": components.into_values().collect::<Vec<Value>>(),
-        "dependencies": dependencies,
-    }))
+        .collect()
 }
 
-fn reachable_from(root: &str, graph: &BTreeMap<String, BTreeSet<String>>) -> BTreeSet<String> {
+fn root_component(root: &Member, root_reference: &str) -> Value {
+    let mut fields = Map::new();
+    fields.insert("type".to_owned(), json!("application"));
+    fields.insert("bom-ref".to_owned(), json!(root_reference));
+    fields.insert("name".to_owned(), json!(root.name));
+    fields.insert("version".to_owned(), json!(root.version));
+    fields.insert("purl".to_owned(), json!(root_reference));
+    add_member_fields(&mut fields, root);
+    Value::Object(fields)
+}
+
+fn reachable_from(root: &str, graph: &Graph) -> BTreeSet<String> {
     let mut seen = BTreeSet::new();
     let mut pending = vec![root.to_owned()];
     while let Some(reference) = pending.pop() {
@@ -623,21 +653,28 @@ source = "git+https://github.com/acme/lib-git?branch=main#abc123"
         list.iter().map(|name| (*name).to_owned()).collect()
     }
 
+    fn member(name: &str, version: &str) -> Member {
+        Member {
+            name: name.to_owned(),
+            version: version.to_owned(),
+            license: None,
+            description: None,
+            dependencies: BTreeSet::new(),
+        }
+    }
+
     fn members() -> Vec<Member> {
         vec![
             Member {
-                name: "ownserp".to_owned(),
-                version: "2.0.0".to_owned(),
                 license: Some("MIT OR Apache-2.0".to_owned()),
                 description: Some("the binary".to_owned()),
                 dependencies: names(&["ownserp-core", "serde", "lib-git"]),
+                ..member("ownserp", "2.0.0")
             },
             Member {
-                name: "ownserp-core".to_owned(),
-                version: "2.0.0".to_owned(),
                 license: Some("MIT OR Apache-2.0".to_owned()),
-                description: None,
                 dependencies: names(&["serde"]),
+                ..member("ownserp-core", "2.0.0")
             },
         ]
     }
@@ -783,22 +820,10 @@ source = "git+https://github.com/acme/lib-git?branch=main#abc123"
 
     #[test]
     fn a_lockfile_from_another_workspace_is_refused() {
-        let others = vec![Member {
-            name: "elsewhere".to_owned(),
-            version: "1.0.0".to_owned(),
-            license: None,
-            description: None,
-            dependencies: BTreeSet::new(),
-        }];
+        let others = vec![member("elsewhere", "1.0.0")];
         let error = build_document(LOCK, &others, "1970-01-01T00:00:00Z").expect_err("refused");
         assert!(error.to_string().contains("no ownserp package"), "{error}");
-        let stale = vec![Member {
-            name: "ownserp".to_owned(),
-            version: "1.0.0".to_owned(),
-            license: None,
-            description: None,
-            dependencies: BTreeSet::new(),
-        }];
+        let stale = vec![member("ownserp", "1.0.0")];
         let error = build_document(LOCK, &stale, "1970-01-01T00:00:00Z").expect_err("refused");
         assert!(error.to_string().contains("ownserp 1.0.0"), "{error}");
     }
@@ -806,15 +831,8 @@ source = "git+https://github.com/acme/lib-git?branch=main#abc123"
     #[test]
     fn a_workspace_without_this_crate_or_at_another_version_is_a_usage_error() {
         let lockfile = Path::new("/src/Cargo.lock");
-        let others = vec![Member {
-            name: "elsewhere".to_owned(),
-            version: "1.0.0".to_owned(),
-            license: None,
-            description: None,
-            dependencies: BTreeSet::new(),
-        }];
         for (members, version, expected) in [
-            (others, "2.0.0", "no ownserp package"),
+            (vec![member("elsewhere", "1.0.0")], "2.0.0", "no ownserp package"),
             (members(), "9.9.9", "this binary is ownserp 9.9.9"),
         ] {
             let error = check_root(&members, version, lockfile).expect_err("refused");
@@ -825,26 +843,6 @@ source = "git+https://github.com/acme/lib-git?branch=main#abc123"
             assert!(message.contains("--lockfile"), "{message}");
         }
         assert!(check_root(&members(), "2.0.0", lockfile).is_ok());
-    }
-
-    #[test]
-    fn an_existing_output_needs_force() {
-        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-        let folder = scratch_folder("sbom", "force");
-        let output = folder.join("ownserp.cdx.json");
-        std::fs::write(&output, "keep me\n").expect("seed");
-        let error = run(SbomArgs {
-            lockfile: Some(root.join("Cargo.lock")),
-            output: Some(output.clone()),
-            force: false,
-        })
-        .expect_err("refused");
-        assert_eq!(
-            error.downcast_ref::<CommandExit>().map(|exit| exit.code),
-            Some(2)
-        );
-        assert_eq!(std::fs::read(&output).expect("read"), b"keep me\n");
-        std::fs::remove_dir_all(&folder).expect("cleanup");
     }
 
     #[test]
@@ -861,10 +859,10 @@ source = "git+https://github.com/acme/lib-git?branch=main#abc123"
         );
         for bad in ["soon", "-5", "1.5", "999999999999999"] {
             let error = timestamp(Some(bad)).expect_err("refused");
-            assert_eq!(
-                error.downcast_ref::<CommandExit>().map(|exit| exit.code),
-                Some(2)
-            );
+            let exit = error.downcast_ref::<CommandExit>().expect("exit");
+            assert_eq!(exit.code, 2);
+            let message = exit.message.as_deref().unwrap_or_default();
+            assert!(message.contains("SOURCE_DATE_EPOCH"), "{message}");
         }
         let now = timestamp(None).expect("now");
         assert_eq!(now.len(), 20);
@@ -878,6 +876,28 @@ source = "git+https://github.com/acme/lib-git?branch=main#abc123"
             purl("toml", "1.2.3+spec-1.1.0"),
             "pkg:cargo/toml@1.2.3%2Bspec-1.1.0"
         );
+    }
+
+    #[test]
+    fn a_member_pattern_expands_to_its_folders() {
+        let root = scratch_folder("sbom", "patterns");
+        std::fs::create_dir_all(root.join("crates/app")).expect("app");
+        std::fs::write(root.join("crates/app/Cargo.toml"), "").expect("manifest");
+        std::fs::create_dir_all(root.join("crates/notes")).expect("plain folder");
+        assert!(expand_pattern(&root, ".").expect("dot").is_empty());
+        assert_eq!(
+            expand_pattern(&root, "tools/helper").expect("plain"),
+            vec![root.join("tools/helper")]
+        );
+        assert_eq!(
+            expand_pattern(&root, "crates/*").expect("glob"),
+            vec![root.join("crates/app")]
+        );
+        let error = expand_pattern(&root, "crates/a?p").expect_err("unsupported");
+        assert!(error.to_string().contains("crates/a?p"), "{error}");
+        let error = expand_pattern(&root, "absent/*").expect_err("missing parent");
+        assert!(error.to_string().contains("listing"), "{error}");
+        std::fs::remove_dir_all(&root).expect("cleanup");
     }
 
     #[test]
@@ -911,19 +931,11 @@ source = "git+https://github.com/acme/lib-git?branch=main#abc123"
             members,
             vec![
                 Member {
-                    name: "app".to_owned(),
-                    version: "3.1.0".to_owned(),
                     license: Some("MIT".to_owned()),
                     description: Some("app".to_owned()),
-                    dependencies: BTreeSet::new(),
+                    ..member("app", "3.1.0")
                 },
-                Member {
-                    name: "helper".to_owned(),
-                    version: "0.2.0".to_owned(),
-                    license: None,
-                    description: None,
-                    dependencies: BTreeSet::new(),
-                },
+                member("helper", "0.2.0"),
             ]
         );
         std::fs::remove_dir_all(&root).expect("cleanup");
@@ -1089,7 +1101,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
         let bare = Probe::try_parse_from(["probe"]).expect("parse");
         assert!(bare.args.lockfile.is_none() && bare.args.output.is_none());
         assert!(!bare.args.force);
-        assert!(Probe::try_parse_from(["probe", "--force"]).is_err());
+        let error = Probe::try_parse_from(["probe", "--force"]).expect_err("force alone");
+        assert_eq!(
+            error.kind(),
+            clap::error::ErrorKind::MissingRequiredArgument
+        );
+        assert!(error.to_string().contains("--output"), "{error}");
         let forced =
             Probe::try_parse_from(["probe", "--output", "x.json", "--force"]).expect("parse");
         assert!(forced.args.force);

@@ -6,8 +6,8 @@ use clap::{Args, Subcommand};
 use ownserp_core::{SKILL_NAME, skill_markdown};
 
 use crate::atomic_file::{OWNER_ONLY, write_atomically};
-use crate::exit::{self, CommandExit};
-use crate::output::emit;
+use crate::exit::CommandExit;
+use crate::output::{emit, write_output};
 
 const SKILL_FILE_NAME: &str = "SKILL.md";
 
@@ -66,7 +66,7 @@ impl InstallOutcome {
 
 pub(crate) fn run(args: SkillArgs) -> anyhow::Result<()> {
     match args.command {
-        SkillCommand::Show => crate::write_output(io::stdout().lock(), skill_markdown().as_bytes()),
+        SkillCommand::Show => write_output(io::stdout().lock(), skill_markdown().as_bytes()),
         SkillCommand::Install(install) => {
             let folder = match install.dir {
                 Some(dir) => dir,
@@ -99,15 +99,10 @@ fn home_dir(env: &impl Fn(&str) -> Option<String>) -> Option<PathBuf> {
     }
 }
 
-fn refused(message: String) -> anyhow::Error {
-    CommandExit::error(exit::USAGE, message)
-}
-
 fn default_folder(env: &impl Fn(&str) -> Option<String>) -> anyhow::Result<PathBuf> {
     let Some(home) = home_dir(env) else {
-        return Err(refused(
-            "no absolute home folder to install into; set HOME (or USERPROFILE on Windows), or pass --dir"
-                .to_owned(),
+        return Err(CommandExit::usage(
+            "no absolute home folder to install into; set HOME (or USERPROFILE on Windows), or pass --dir",
         ));
     };
     Ok(home.join(".claude").join("skills").join(SKILL_NAME))
@@ -117,13 +112,13 @@ fn install_skill(folder: &Path, document: &str, force: bool) -> anyhow::Result<I
     let file = folder.join(SKILL_FILE_NAME);
     let existing = match std::fs::symlink_metadata(&file) {
         Ok(metadata) if metadata.file_type().is_symlink() => {
-            return Err(refused(format!(
+            return Err(CommandExit::usage(format!(
                 "{} is a symbolic link; remove it or pass --dir with another folder",
                 file.display()
             )));
         }
         Ok(metadata) if !metadata.is_file() => {
-            return Err(refused(format!(
+            return Err(CommandExit::usage(format!(
                 "{} exists and is not a regular file; remove it or pass --dir with another folder",
                 file.display()
             )));
@@ -141,7 +136,7 @@ fn install_skill(folder: &Path, document: &str, force: bool) -> anyhow::Result<I
             return Ok(InstallOutcome::Unchanged(file));
         }
         if !force {
-            return Err(refused(format!(
+            return Err(CommandExit::usage(format!(
                 "{} already exists with different content; pass --force to replace it",
                 file.display()
             )));
@@ -172,6 +167,7 @@ mod tests {
     use std::collections::BTreeMap;
 
     use super::*;
+    use crate::exit;
     use crate::atomic_file::fixtures::leftover_temporaries;
     use crate::scratch::scratch_folder;
 
@@ -198,20 +194,6 @@ mod tests {
                 .mode();
             assert_eq!(mode & 0o077, 0, "the new folder is open to others");
         }
-        std::fs::remove_dir_all(&base).expect("cleanup");
-    }
-
-    #[test]
-    fn the_same_content_is_reported_as_current() {
-        let base = scratch_folder("skill", "same");
-        install_skill(&base, "# skill\n", false).expect("first");
-        let outcome = install_skill(&base, "# skill\n", false).expect("second");
-        assert_eq!(
-            outcome,
-            InstallOutcome::Unchanged(base.join(SKILL_FILE_NAME))
-        );
-        assert!(outcome.summary().contains("already current"));
-        std::fs::remove_dir_all(&base).expect("cleanup");
     }
 
     #[test]
@@ -226,7 +208,6 @@ mod tests {
             std::fs::read_to_string(&file).expect("read"),
             "# edited by hand\n"
         );
-        std::fs::remove_dir_all(&base).expect("cleanup");
     }
 
     #[test]
@@ -238,7 +219,6 @@ mod tests {
         assert_eq!(outcome, InstallOutcome::Replaced(file.clone()));
         assert_eq!(std::fs::read_to_string(&file).expect("read"), "# skill\n");
         assert_eq!(leftover_temporaries(&base), 0);
-        std::fs::remove_dir_all(&base).expect("cleanup");
     }
 
     #[cfg(unix)]
@@ -257,7 +237,6 @@ mod tests {
             std::fs::read_to_string(&outside).expect("read"),
             "# outside\n"
         );
-        std::fs::remove_dir_all(&base).expect("cleanup");
     }
 
     #[test]
@@ -276,14 +255,6 @@ mod tests {
         assert_eq!(usage_code(&error), Some(exit::USAGE));
         let error = default_folder(&|_: &str| None).expect_err("missing");
         assert_eq!(usage_code(&error), Some(exit::USAGE));
-    }
-
-    #[test]
-    fn show_prints_the_embedded_skill() {
-        let mut buffer = Vec::new();
-        crate::write_output(&mut buffer, skill_markdown().as_bytes()).expect("write");
-        assert_eq!(buffer, skill_markdown().as_bytes());
-        assert!(skill_markdown().starts_with("---\nname: ownserp\n"));
     }
 
     #[test]

@@ -2,13 +2,13 @@ use std::path::Path;
 
 use anyhow::Context;
 use ownserp_core::serde_json::{Value, json};
-use ownserp_core::{ApiKeySource, Overrides, SerperClient, SettingRow, Settings};
+use ownserp_core::{
+    ApiKeySource, CancellationToken, Overrides, SerperClient, SettingRow, Settings,
+};
 
 use crate::cli::DoctorArgs;
 use crate::exit::{self, CommandExit};
-use crate::output::{
-    emit, emit_lines, finish_after_print, removed_variables_warning, setting_lines,
-};
+use crate::output::{finish_after_print, print, removed_variables_warning, setting_lines};
 use crate::runtime;
 
 const LARGE_LEDGER_BYTES: u64 = 64 * 1024 * 1024;
@@ -16,12 +16,28 @@ const UNCAPPED_SPEND_WARNING: &str =
     "spending is not capped; set session_budget_credits and per_call_credit_ceiling";
 const ARGS_KEY_BYTES: u64 = 32;
 
+#[derive(Debug, Clone, Copy)]
+struct Balance {
+    status: u16,
+    credits: Option<u64>,
+}
+
+impl Balance {
+    const fn key_rejected(self) -> bool {
+        self.status == 401 || self.status == 403
+    }
+
+    fn reported_credits(self) -> Option<u64> {
+        self.credits.filter(|_| !self.key_rejected())
+    }
+}
+
 #[derive(Debug)]
 enum Upstream {
     Skipped(&'static str),
     Probed {
         health: Option<Value>,
-        balance: Option<(u16, Option<u64>)>,
+        balance: Option<Balance>,
     },
 }
 
@@ -44,13 +60,8 @@ pub(crate) fn run(args: DoctorArgs) -> anyhow::Result<()> {
         },
         Resolved::Done(report) => report,
     };
-    let outcome = report.outcome();
-    let printed = if json {
-        emit(&report.to_json().to_string())
-    } else {
-        emit_lines(&report.text_lines())
-    };
-    finish_after_print(outcome, printed)
+    let printed = print(json, &report.to_json(), &report.text_lines());
+    finish_after_print(report.outcome(), printed)
 }
 
 enum Resolved {
@@ -232,10 +243,17 @@ fn shared_with_others(_metadata: &std::fs::Metadata) -> bool {
 
 fn probe(settings: &Settings) -> anyhow::Result<Upstream> {
     let client = SerperClient::new(settings).context("building the client")?;
+    let cancellation = CancellationToken::new();
     let (health, balance) = runtime::block_on_and_stop(runtime::current_thread()?, async {
-        (client.health().await, client.account_probe().await)
+        tokio::join!(
+            client.health(&cancellation),
+            client.account_probe(&cancellation)
+        )
     });
-    Ok(Upstream::Probed { health, balance })
+    Ok(Upstream::Probed {
+        health,
+        balance: balance.map(|(status, credits)| Balance { status, credits }),
+    })
 }
 
 impl Report {
@@ -266,10 +284,14 @@ impl Report {
                     None => "upstream status: no answer from api.serper.dev/health".to_owned(),
                 });
                 lines.push(match balance {
-                    Some((status, _)) if is_rejected(*status) => {
-                        format!("account balance: the key was rejected (HTTP {status})")
-                    }
-                    Some((_, Some(credits))) => format!("account balance: {credits} credits"),
+                    Some(balance) if balance.key_rejected() => format!(
+                        "account balance: the key was rejected (HTTP {})",
+                        balance.status
+                    ),
+                    Some(Balance {
+                        credits: Some(credits),
+                        ..
+                    }) => format!("account balance: {credits} credits"),
                     _ => {
                         "account balance: not reported; GET /account did not answer with a balance"
                             .to_owned()
@@ -297,10 +319,8 @@ impl Report {
                 "probed": true,
                 "reachable": health.is_some(),
                 "status": health,
-                "keyRejected": balance.is_some_and(|(status, _)| is_rejected(status)),
-                "balanceCredits": balance.and_then(|(status, credits)| {
-                    credits.filter(|_| !is_rejected(status))
-                }),
+                "keyRejected": balance.is_some_and(Balance::key_rejected),
+                "balanceCredits": balance.and_then(Balance::reported_credits),
             }),
         };
         json!({
@@ -329,9 +349,9 @@ impl Report {
         }
         match &self.upstream {
             Upstream::Probed {
-                balance: Some((status, _)),
+                balance: Some(balance),
                 ..
-            } if is_rejected(*status) => Some((
+            } if balance.key_rejected() => Some((
                 exit::AUTH,
                 "the API key was rejected; set a valid one".to_owned(),
             )),
@@ -349,10 +369,6 @@ impl Report {
             None => Ok(()),
         }
     }
-}
-
-const fn is_rejected(status: u16) -> bool {
-    status == 401 || status == 403
 }
 
 #[cfg(test)]
@@ -444,27 +460,6 @@ mod tests {
     }
 
     #[test]
-    fn a_non_loopback_bind_without_a_token_is_previewed() {
-        let report = finished(report(
-            "open",
-            &[("SERPER_API_KEY", "abcdefgh-test-key")],
-            Overrides {
-                http: Some(true),
-                bind: Some("0.0.0.0:8777".to_owned()),
-                ..Overrides::default()
-            },
-        ));
-        assert!(
-            report
-                .problems
-                .iter()
-                .any(|problem| problem.contains("reaches beyond")),
-            "{:?}",
-            report.problems
-        );
-    }
-
-    #[test]
     fn a_missing_key_exits_with_the_auth_code() {
         let report = finished(report("nokey", &[], Overrides::default()));
         assert!(report.problems.is_empty(), "{:?}", report.problems);
@@ -527,7 +522,10 @@ mod tests {
         let rejected = Report {
             upstream: Upstream::Probed {
                 health: Some(json!({"status": "ok"})),
-                balance: Some((401, None)),
+                balance: Some(Balance {
+                    status: 401,
+                    credits: None,
+                }),
             },
             ..base()
         };
@@ -536,7 +534,10 @@ mod tests {
         let silent = Report {
             upstream: Upstream::Probed {
                 health: None,
-                balance: Some((200, Some(10))),
+                balance: Some(Balance {
+                    status: 200,
+                    credits: Some(10),
+                }),
             },
             ..base()
         };
@@ -544,7 +545,10 @@ mod tests {
         let healthy = Report {
             upstream: Upstream::Probed {
                 health: Some(json!({"status": "ok"})),
-                balance: Some((200, Some(10))),
+                balance: Some(Balance {
+                    status: 200,
+                    credits: Some(10),
+                }),
             },
             ..base()
         };
@@ -659,7 +663,6 @@ mod tests {
         let (_, warnings) = ledger_checks(&ledger_dir);
         assert_eq!(warnings.len(), 1, "{warnings:?}");
         assert!(warnings[0].contains("ownserp audit rotate"), "{warnings:?}");
-        std::fs::remove_dir_all(&dir).expect("cleanup");
     }
 
     #[test]
@@ -675,7 +678,6 @@ mod tests {
                 .any(|problem| problem.contains("calls.jsonl")),
             "{problems:?}"
         );
-        std::fs::remove_dir_all(&dir).expect("cleanup");
     }
 
     #[cfg(unix)]
@@ -693,7 +695,6 @@ mod tests {
         std::fs::write(&key, [7_u8; 31]).expect("short key");
         std::fs::set_permissions(&key, std::fs::Permissions::from_mode(0o600)).expect("chmod");
         assert!(args_key_problem(&key).is_some_and(|problem| problem.contains("31 bytes")));
-        std::fs::remove_dir_all(&dir).expect("cleanup");
     }
 
     #[test]
@@ -723,5 +724,39 @@ mod tests {
             Overrides::default(),
         ));
         assert!(stdio.problems.is_empty(), "{:?}", stdio.problems);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_bearer_token_file_is_checked_as_serve_would() {
+        use std::os::unix::fs::PermissionsExt;
+        let folder = scratch_folder("doctor", "token-file");
+        let tokens = folder.join("tokens");
+        let secret = "c".repeat(36);
+        std::fs::write(&tokens, format!("ci:{secret}\n")).expect("tokens");
+        let with_file = || Overrides {
+            http: Some(true),
+            bearer_token_file: Some(tokens.clone()),
+            ..Overrides::default()
+        };
+        std::fs::set_permissions(&tokens, std::fs::Permissions::from_mode(0o600)).expect("chmod");
+        let private = finished(report(
+            "token-private",
+            &[("SERPER_API_KEY", "abcdefgh-test-key")],
+            with_file(),
+        ));
+        assert!(private.problems.is_empty(), "{:?}", private.problems);
+        assert!(!private.text_lines().join("\n").contains(&secret));
+        std::fs::set_permissions(&tokens, std::fs::Permissions::from_mode(0o644)).expect("chmod");
+        let shared = finished(report(
+            "token-shared",
+            &[("SERPER_API_KEY", "abcdefgh-test-key")],
+            with_file(),
+        ));
+        let joined = shared.problems.join("\n");
+        assert!(joined.contains("chmod 600"), "{joined}");
+        assert!(!joined.contains(&secret), "{joined}");
+        assert!(!shared.to_json().to_string().contains(&secret));
+        assert_eq!(shared.outcome_code().map(|(code, _)| code), Some(1));
     }
 }

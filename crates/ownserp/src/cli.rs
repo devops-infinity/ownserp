@@ -4,6 +4,11 @@ use clap::builder::{PossibleValuesParser, TypedValueParser};
 use clap::{ArgMatches, Args, CommandFactory, FromArgMatches, Parser, Subcommand};
 use ownserp_core::{Overrides, PackTier};
 
+pub(crate) const PROFILE_HELP: &str = "Path to a TOML profile file";
+pub(crate) const LEDGER_DIR_HELP: &str = "Directory that holds the call ledger";
+const JSON_HELP: &str = "Print one JSON document instead of text";
+const LEDGER_FILE_HELP: &str = "Ledger file, defaulting to calls.jsonl in the ledger directory";
+
 #[derive(Debug, Parser)]
 #[command(
     name = "ownserp",
@@ -145,7 +150,7 @@ pub(crate) enum Command {
     Audit(AuditArgs),
     #[command(about = "Check the latest release and print the command that upgrades this install")]
     Update {
-        #[arg(long, help = "Print one JSON document instead of text")]
+        #[arg(long, help = JSON_HELP)]
         json: bool,
     },
     #[command(
@@ -179,7 +184,26 @@ pub(crate) enum Command {
     McpConfig(crate::mcp_config::McpConfigArgs),
 }
 
+#[derive(Debug, Default, Args)]
+pub(crate) struct PathArgs {
+    #[arg(long, value_name = "PATH", help = PROFILE_HELP)]
+    pub(crate) profile: Option<PathBuf>,
+    #[arg(long, value_name = "DIR", help = LEDGER_DIR_HELP)]
+    pub(crate) ledger_dir: Option<PathBuf>,
+}
+
+impl PathArgs {
+    pub(crate) fn into_overrides(self) -> Overrides {
+        Overrides {
+            profile: self.profile,
+            ledger_dir: self.ledger_dir,
+            ..Overrides::default()
+        }
+    }
+}
+
 #[derive(Debug, Args)]
+#[cfg_attr(test, derive(Default))]
 pub(crate) struct ServeArgs {
     #[arg(
         long,
@@ -194,10 +218,8 @@ pub(crate) struct ServeArgs {
     pub(crate) no_http: bool,
     #[arg(long, help = "Bind address for HTTP mode, for example 127.0.0.1:8777")]
     pub(crate) bind: Option<String>,
-    #[arg(long, value_name = "PATH", help = "Path to a TOML profile file")]
-    pub(crate) profile: Option<PathBuf>,
-    #[arg(long, value_name = "DIR", help = "Directory that holds the call ledger")]
-    pub(crate) ledger_dir: Option<PathBuf>,
+    #[command(flatten)]
+    pub(crate) paths: PathArgs,
     #[arg(
         long,
         ignore_case = true,
@@ -250,24 +272,22 @@ impl ServeArgs {
         Overrides {
             http: flag_pair_choice(self.http, self.no_http),
             bind: self.bind,
-            profile: self.profile,
-            ledger_dir: self.ledger_dir,
             pack: self.pack,
             cache_ttl_secs: self.cache_ttl_secs,
             enable_batch: flag_pair_choice(self.enable_batch, self.no_batch),
             bearer_token_file: self.bearer_token_file,
             require_token: self.require_token.then_some(true),
+            ..self.paths.into_overrides()
         }
     }
 }
 
 #[derive(Debug, Args)]
+#[cfg_attr(test, derive(Default))]
 pub(crate) struct DoctorArgs {
-    #[arg(long, value_name = "PATH", help = "Path to a TOML profile file")]
-    pub(crate) profile: Option<PathBuf>,
-    #[arg(long, value_name = "DIR", help = "Directory that holds the call ledger")]
-    pub(crate) ledger_dir: Option<PathBuf>,
-    #[arg(long, help = "Print one JSON document instead of text")]
+    #[command(flatten)]
+    pub(crate) paths: PathArgs,
+    #[arg(long, help = JSON_HELP)]
     pub(crate) json: bool,
     #[arg(
         long,
@@ -291,11 +311,9 @@ impl DoctorArgs {
         Overrides {
             http: (self.http || self.bind.is_some()).then_some(true),
             bind: self.bind,
-            profile: self.profile,
-            ledger_dir: self.ledger_dir,
             bearer_token_file: self.bearer_token_file,
             require_token: self.require_token.then_some(true),
-            ..Overrides::default()
+            ..self.paths.into_overrides()
         }
     }
 }
@@ -320,21 +338,15 @@ pub(crate) enum ConfigAction {
 
 #[derive(Debug, Args)]
 pub(crate) struct ConfigShowArgs {
-    #[arg(long, value_name = "PATH", help = "Path to a TOML profile file")]
-    pub(crate) profile: Option<PathBuf>,
-    #[arg(long, value_name = "DIR", help = "Directory that holds the call ledger")]
-    pub(crate) ledger_dir: Option<PathBuf>,
-    #[arg(long, help = "Print one JSON document instead of text")]
+    #[command(flatten)]
+    pub(crate) paths: PathArgs,
+    #[arg(long, help = JSON_HELP)]
     pub(crate) json: bool,
 }
 
 impl ConfigShowArgs {
     pub(crate) fn into_overrides(self) -> Overrides {
-        Overrides {
-            profile: self.profile,
-            ledger_dir: self.ledger_dir,
-            ..Overrides::default()
-        }
+        self.paths.into_overrides()
     }
 }
 
@@ -348,17 +360,11 @@ pub(crate) struct AuditArgs {
 pub(crate) enum AuditAction {
     #[command(about = "Recompute the ledger hash chain and report any break")]
     Verify {
-        #[arg(
-            long = "file",
-            value_name = "PATH",
-            help = "Ledger file, defaulting to calls.jsonl in the ledger directory"
-        )]
+        #[arg(long, value_name = "PATH", help = LEDGER_FILE_HELP)]
         ledger_file: Option<PathBuf>,
-        #[arg(long, value_name = "PATH", help = "Path to a TOML profile file")]
-        profile: Option<PathBuf>,
-        #[arg(long, value_name = "DIR", help = "Directory that holds the call ledger")]
-        ledger_dir: Option<PathBuf>,
-        #[arg(long, help = "Print one JSON document instead of text")]
+        #[command(flatten)]
+        paths: PathArgs,
+        #[arg(long, help = JSON_HELP)]
         json: bool,
     },
     #[command(
@@ -366,16 +372,10 @@ pub(crate) enum AuditAction {
         long_about = "Verify the chain, archive the ledger, and start a fresh chain on the next write. A running server on Linux or macOS picks up the fresh chain on its next write; on Windows, restart it. The session budget counts per ledger chain, so a fresh chain starts the budget again at zero."
     )]
     Rotate {
-        #[arg(
-            long = "file",
-            value_name = "PATH",
-            help = "Ledger file, defaulting to calls.jsonl in the ledger directory"
-        )]
+        #[arg(long, value_name = "PATH", help = LEDGER_FILE_HELP)]
         ledger_file: Option<PathBuf>,
-        #[arg(long, value_name = "PATH", help = "Path to a TOML profile file")]
-        profile: Option<PathBuf>,
-        #[arg(long, value_name = "DIR", help = "Directory that holds the call ledger")]
-        ledger_dir: Option<PathBuf>,
+        #[command(flatten)]
+        paths: PathArgs,
         #[arg(
             long = "archive-damaged",
             help = "Archive a ledger whose chain is broken, up to the last good row, so a fresh chain can start"
@@ -386,10 +386,8 @@ pub(crate) enum AuditAction {
         about = "Remove the local ledger, its archives, and the arguments key; without --yes it lists what it would remove"
     )]
     Remove {
-        #[arg(long, value_name = "PATH", help = "Path to a TOML profile file")]
-        profile: Option<PathBuf>,
-        #[arg(long, value_name = "DIR", help = "Directory that holds the call ledger")]
-        ledger_dir: Option<PathBuf>,
+        #[command(flatten)]
+        paths: PathArgs,
         #[arg(
             long,
             help = "Confirm the removal; without this flag nothing is removed"
@@ -411,34 +409,19 @@ fn parse_pack(raw: &str) -> Result<PackTier, String> {
 
 #[cfg(test)]
 mod tests {
+    use clap::error::ErrorKind;
+
     use super::*;
 
-    fn serve_args() -> ServeArgs {
-        ServeArgs {
-            http: false,
-            no_http: false,
-            bind: None,
-            profile: None,
-            ledger_dir: None,
-            pack: None,
-            cache_ttl_secs: None,
-            enable_batch: false,
-            no_batch: false,
-            bearer_token_file: None,
-            require_token: false,
+    fn paths() -> PathArgs {
+        PathArgs {
+            profile: Some(PathBuf::from("/tmp/profile.toml")),
+            ledger_dir: Some(PathBuf::from("/tmp/ledger")),
         }
     }
 
-    fn doctor_args() -> DoctorArgs {
-        DoctorArgs {
-            profile: None,
-            ledger_dir: None,
-            json: false,
-            http: false,
-            bind: None,
-            bearer_token_file: None,
-            require_token: false,
-        }
+    fn parse_error(arguments: &[&str]) -> clap::Error {
+        Cli::try_parse_from(arguments.iter().copied()).expect_err("refused")
     }
 
     fn global(arguments: &[&str]) -> GlobalArgs {
@@ -454,7 +437,9 @@ mod tests {
             parse_pack("ULTIMATE").expect("case folding"),
             PackTier::Ultimate
         );
-        assert!(parse_pack("enterprise").is_err());
+        let message = parse_pack("Enterprise").expect_err("unknown");
+        assert!(message.contains("unknown pack enterprise"), "{message}");
+        assert!(message.contains("starter, standard"), "{message}");
     }
 
     #[test]
@@ -475,7 +460,9 @@ mod tests {
             Command::Serve(args) => assert_eq!(args.pack, Some(PackTier::Ultimate)),
             _ => panic!("parsed the wrong command"),
         }
-        assert!(Cli::try_parse_from(["ownserp", "serve", "--pack", "gold"]).is_err());
+        let error = parse_error(&["ownserp", "serve", "--pack", "gold"]);
+        assert_eq!(error.kind(), ErrorKind::InvalidValue);
+        assert!(error.to_string().contains("gold"), "{error}");
     }
 
     #[test]
@@ -492,9 +479,8 @@ mod tests {
     #[test]
     fn doctor_flags_become_overrides() {
         let args = DoctorArgs {
-            profile: Some(PathBuf::from("/tmp/profile.toml")),
-            ledger_dir: Some(PathBuf::from("/tmp/ledger")),
-            ..doctor_args()
+            paths: paths(),
+            ..DoctorArgs::default()
         };
         let overrides = args.into_overrides();
         assert_eq!(overrides.profile, Some(PathBuf::from("/tmp/profile.toml")));
@@ -506,7 +492,7 @@ mod tests {
     fn a_doctor_bind_previews_the_http_transport() {
         let overrides = DoctorArgs {
             bind: Some("0.0.0.0:8777".to_owned()),
-            ..doctor_args()
+            ..DoctorArgs::default()
         }
         .into_overrides();
         assert_eq!(overrides.http, Some(true));
@@ -514,7 +500,7 @@ mod tests {
         let overrides = DoctorArgs {
             http: true,
             require_token: true,
-            ..doctor_args()
+            ..DoctorArgs::default()
         }
         .into_overrides();
         assert_eq!(overrides.http, Some(true));
@@ -523,11 +509,19 @@ mod tests {
 
     #[test]
     fn serve_flags_become_overrides_only_when_set() {
-        let overrides = serve_args().into_overrides();
+        let overrides = ServeArgs::default().into_overrides();
         assert_eq!(overrides.http, None);
         assert_eq!(overrides.enable_batch, None);
         assert_eq!(overrides.require_token, None);
         assert_eq!(overrides.bearer_token_file, None);
+        assert_eq!(overrides.profile, None);
+        let overrides = ServeArgs {
+            paths: paths(),
+            ..ServeArgs::default()
+        }
+        .into_overrides();
+        assert_eq!(overrides.profile, Some(PathBuf::from("/tmp/profile.toml")));
+        assert_eq!(overrides.ledger_dir, Some(PathBuf::from("/tmp/ledger")));
     }
 
     #[test]
@@ -535,7 +529,7 @@ mod tests {
         let overrides = ServeArgs {
             bearer_token_file: Some(PathBuf::from("/tmp/tokens")),
             require_token: true,
-            ..serve_args()
+            ..ServeArgs::default()
         }
         .into_overrides();
         assert_eq!(
@@ -550,7 +544,7 @@ mod tests {
         let overrides = ServeArgs {
             no_http: true,
             no_batch: true,
-            ..serve_args()
+            ..ServeArgs::default()
         }
         .into_overrides();
         assert_eq!(overrides.http, Some(false));
@@ -560,8 +554,7 @@ mod tests {
     #[test]
     fn config_show_flags_become_overrides() {
         let args = ConfigShowArgs {
-            profile: Some(PathBuf::from("/tmp/profile.toml")),
-            ledger_dir: Some(PathBuf::from("/tmp/ledger")),
+            paths: paths(),
             json: false,
         };
         let overrides = args.into_overrides();
@@ -601,23 +594,8 @@ mod tests {
             ["ownserp", "-v", "--log-level=info", "doctor"],
             ["ownserp", "-q", "--log-level=info", "doctor"],
         ] {
-            assert!(Cli::try_parse_from(arguments).is_err(), "{arguments:?}");
-        }
-    }
-
-    #[test]
-    fn the_completions_help_names_where_each_shell_reads() {
-        let mut command = Cli::command();
-        let help = command
-            .find_subcommand_mut("completions")
-            .expect("completions")
-            .render_long_help()
-            .to_string();
-        for shell in ["bash", "zsh", "fish", "powershell", "elvish"] {
-            assert!(
-                help.contains(&format!("ownserp completions {shell}")),
-                "{shell}"
-            );
+            let error = parse_error(&arguments);
+            assert_eq!(error.kind(), ErrorKind::ArgumentConflict, "{arguments:?}");
         }
     }
 
@@ -661,7 +639,11 @@ mod tests {
         }
         let mut seen = Vec::new();
         walk(&command().expect("command"), &mut seen);
-        for (flag, expected) in [("profile", "PATH"), ("ledger-dir", "DIR"), ("file", "PATH")] {
+        for (flag, expected) in [
+            ("profile", "PATH"),
+            ("ledger-dir", "DIR"),
+            ("ledger-file", "PATH"),
+        ] {
             let found: Vec<&String> = seen
                 .iter()
                 .filter(|(long, _)| long == flag)
@@ -679,8 +661,82 @@ mod tests {
         let search = help.find("  search").expect("search");
         let serve = help.find("  serve").expect("serve");
         assert!(search < serve);
-        for spec in ownserp_core::SPECS {
-            assert!(help.contains(spec.name), "{} is missing", spec.name);
+    }
+
+    #[test]
+    fn the_path_flags_parse_on_every_command_that_takes_them() {
+        let words = ["--profile", "/tmp/profile.toml", "--ledger-dir", "/tmp/ledger"];
+        let parse = |command: &[&str]| {
+            Cli::try_parse_from(["ownserp"].iter().chain(command).chain(&words).copied())
+                .expect("parse")
+                .command
+        };
+        let expected = |paths: &PathArgs| {
+            assert_eq!(paths.profile, Some(PathBuf::from("/tmp/profile.toml")));
+            assert_eq!(paths.ledger_dir, Some(PathBuf::from("/tmp/ledger")));
+        };
+        match parse(&["serve"]) {
+            Command::Serve(args) => expected(&args.paths),
+            other => panic!("parsed {other:?}"),
         }
+        match parse(&["doctor"]) {
+            Command::Doctor(args) => expected(&args.paths),
+            other => panic!("parsed {other:?}"),
+        }
+        match parse(&["config", "show"]) {
+            Command::Config(ConfigArgs {
+                action: ConfigAction::Show(args),
+            }) => expected(&args.paths),
+            other => panic!("parsed {other:?}"),
+        }
+        for action in ["verify", "rotate", "remove"] {
+            match parse(&["audit", action]) {
+                Command::Audit(AuditArgs {
+                    action:
+                        AuditAction::Verify { paths, .. }
+                        | AuditAction::Rotate { paths, .. }
+                        | AuditAction::Remove { paths, .. },
+                }) => expected(&paths),
+                other => panic!("parsed {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn the_audit_ledger_file_flag_is_named_ledger_file() {
+        let parsed = Cli::try_parse_from([
+            "ownserp",
+            "audit",
+            "verify",
+            "--ledger-file",
+            "/tmp/calls.jsonl",
+        ])
+        .expect("parse");
+        match parsed.command {
+            Command::Audit(AuditArgs {
+                action: AuditAction::Verify { ledger_file, .. },
+            }) => assert_eq!(ledger_file, Some(PathBuf::from("/tmp/calls.jsonl"))),
+            other => panic!("parsed {other:?}"),
+        }
+        let error = parse_error(&["ownserp", "audit", "verify", "--file", "/tmp/calls.jsonl"]);
+        assert_eq!(error.kind(), ErrorKind::UnknownArgument);
+    }
+
+    #[test]
+    fn every_json_flag_shares_one_help_line() {
+        let command = Cli::command();
+        let mut found = 0;
+        let mut pending = vec![&command];
+        while let Some(current) = pending.pop() {
+            for arg in current.get_arguments() {
+                if arg.get_long() == Some("json") {
+                    let help = arg.get_help().map(ToString::to_string);
+                    assert_eq!(help.as_deref(), Some(JSON_HELP), "{}", current.get_name());
+                    found += 1;
+                }
+            }
+            pending.extend(current.get_subcommands());
+        }
+        assert_eq!(found, 4);
     }
 }

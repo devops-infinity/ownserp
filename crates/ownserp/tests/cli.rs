@@ -1,3 +1,4 @@
+// A failed setup step or expectation should panic and fail the test.
 #![allow(
     clippy::unwrap_used,
     clippy::expect_used,
@@ -299,7 +300,7 @@ fn serve_refuses_a_token_file_others_can_read() {
 fn audit_verify_json_reports_a_missing_named_ledger() {
     let dir = scratch_dir("audit-json");
     let output = isolated(&dir)
-        .args(["audit", "verify", "--json", "--file"])
+        .args(["audit", "verify", "--json", "--ledger-file"])
         .arg(dir.join("calls.jsonl"))
         .output()
         .expect("run");
@@ -601,7 +602,7 @@ fn each_failure_class_exits_with_its_documented_code() {
     let missing = run_in(
         &dir,
         &profile,
-        &["audit", "verify", "--file", "/nowhere/calls.jsonl"],
+        &["audit", "verify", "--ledger-file", "/nowhere/calls.jsonl"],
     );
     assert_eq!(missing.status.code(), Some(1), "{}", text_of(&missing));
     let _ = std::fs::remove_dir_all(&dir);
@@ -796,4 +797,129 @@ fn a_caller_fixable_invocation_exits_with_the_usage_code() {
     let _ = std::fs::remove_dir_all(&dir);
     assert_eq!(differs.status.code(), Some(2), "{}", text_of(&differs));
     assert_eq!(kept, "# edited by hand\n");
+}
+
+#[test]
+fn skill_show_prints_the_built_in_skill_file() {
+    let dir = scratch_dir("skill-show");
+    let output = isolated(&dir).args(["skill", "show"]).output().expect("run");
+    let _ = std::fs::remove_dir_all(&dir);
+    assert_eq!(output.status.code(), Some(0), "{}", text_of(&output));
+    assert_eq!(output.stdout, ownserp_core::skill_markdown().as_bytes());
+}
+
+fn sbom_fixture(name: &str) -> std::path::PathBuf {
+    let dir = scratch_dir(name);
+    let version = env!("CARGO_PKG_VERSION");
+    std::fs::write(
+        dir.join("Cargo.toml"),
+        format!(
+            "[package]\nname = \"ownserp\"\nversion = \"{version}\"\nlicense = \"MIT\"\n\n[dependencies]\nserde = \"1\"\n"
+        ),
+    )
+    .expect("manifest");
+    std::fs::write(
+        dir.join("Cargo.lock"),
+        format!(
+            "version = 4\n\n[[package]]\nname = \"ownserp\"\nversion = \"{version}\"\ndependencies = [\"serde\"]\n\n[[package]]\nname = \"serde\"\nversion = \"1.0.200\"\nsource = \"registry+https://github.com/rust-lang/crates.io-index\"\n"
+        ),
+    )
+    .expect("lockfile");
+    dir
+}
+
+#[test]
+fn sbom_prints_a_cyclonedx_document_to_stdout() {
+    let dir = sbom_fixture("sbom-stdout");
+    let output = isolated(&dir)
+        .env("SOURCE_DATE_EPOCH", "0")
+        .args(["sbom", "--lockfile"])
+        .arg(dir.join("Cargo.lock"))
+        .output()
+        .expect("run");
+    let _ = std::fs::remove_dir_all(&dir);
+    assert_eq!(output.status.code(), Some(0), "{}", text_of(&output));
+    let value: ownserp_core::serde_json::Value =
+        ownserp_core::serde_json::from_slice(&output.stdout).expect("json");
+    assert_eq!(value["bomFormat"], "CycloneDX");
+    assert_eq!(value["metadata"]["timestamp"], "1970-01-01T00:00:00Z");
+    assert_eq!(
+        value["metadata"]["component"]["purl"],
+        format!("pkg:cargo/ownserp@{}", env!("CARGO_PKG_VERSION"))
+    );
+    assert_eq!(value["components"][0]["purl"], "pkg:cargo/serde@1.0.200");
+}
+
+#[test]
+fn sbom_with_a_missing_lockfile_is_a_usage_error_that_names_the_flag() {
+    let dir = scratch_dir("sbom-missing");
+    let output = isolated(&dir)
+        .args(["sbom", "--lockfile"])
+        .arg(dir.join("absent").join("Cargo.lock"))
+        .output()
+        .expect("run");
+    let _ = std::fs::remove_dir_all(&dir);
+    assert_eq!(output.status.code(), Some(2), "{}", text_of(&output));
+    assert!(output.stdout.is_empty());
+    let text = String::from_utf8_lossy(&output.stderr).to_string();
+    assert!(text.contains("--lockfile"), "{text}");
+    assert!(text.contains("is not a file"), "{text}");
+}
+
+#[test]
+fn mcp_config_for_cursor_prints_json_and_a_note() {
+    let dir = scratch_dir("mcp-config-cursor");
+    let output = isolated(&dir)
+        .args(["mcp-config", "--client", "cursor"])
+        .output()
+        .expect("run");
+    let _ = std::fs::remove_dir_all(&dir);
+    assert_eq!(output.status.code(), Some(0), "{}", text_of(&output));
+    let value: ownserp_core::serde_json::Value =
+        ownserp_core::serde_json::from_slice(&output.stdout).expect("json");
+    assert_eq!(value["mcpServers"]["ownserp"]["command"], "ownserp");
+    assert_eq!(value["mcpServers"]["ownserp"]["args"][0], "serve");
+    let note = String::from_utf8_lossy(&output.stderr).to_string();
+    assert!(
+        note.starts_with("ownserp: merge it into ~/.cursor/mcp.json"),
+        "{note}"
+    );
+}
+
+#[test]
+fn audit_verify_with_a_relative_ledger_dir_fails_with_a_message() {
+    let (dir, profile) = scratch_with_profile("audit-relative-ledger");
+    let output = isolated(&dir)
+        .env("OWNSERP_LEDGER_DIR", "relative/ledger")
+        .args(["audit", "verify", "--profile"])
+        .arg(&profile)
+        .output()
+        .expect("run");
+    let _ = std::fs::remove_dir_all(&dir);
+    assert_eq!(output.status.code(), Some(1), "{}", text_of(&output));
+    let text = text_of(&output);
+    assert!(text.contains("relative/ledger"), "{text}");
+    assert!(text.contains("must be an absolute path"), "{text}");
+}
+
+#[cfg(unix)]
+#[test]
+fn doctor_lists_a_token_file_others_can_read_as_a_problem() {
+    use std::os::unix::fs::PermissionsExt;
+    let (dir, profile) = scratch_with_profile("doctor-token-file");
+    let tokens = dir.join("tokens");
+    std::fs::write(&tokens, "ci:dddddddddddddddddddddddddddddddddddd\n").expect("tokens");
+    std::fs::set_permissions(&tokens, std::fs::Permissions::from_mode(0o644)).expect("chmod");
+    let output = isolated(&dir)
+        .args(["doctor", "--bearer-token-file"])
+        .arg(&tokens)
+        .args(profile_flags(&dir, &profile))
+        .output()
+        .expect("run");
+    let _ = std::fs::remove_dir_all(&dir);
+    assert_eq!(output.status.code(), Some(1), "{}", text_of(&output));
+    let text = String::from_utf8_lossy(&output.stdout).to_string();
+    assert!(text.contains("chmod 600"), "{text}");
+    assert!(text.contains("problems: "), "{text}");
+    assert!(!text_of(&output).contains("dddddddd"), "{text}");
 }

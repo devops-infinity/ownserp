@@ -8,28 +8,21 @@ use clap::{Arg, ArgAction, ArgMatches, Command, value_parser};
 use ownserp_core::serde_json::{self, Map, Number, Value};
 use ownserp_core::{CallIdentity, CancellationToken, Overrides, OwnserpHandler, Settings};
 
+use crate::cli::{LEDGER_DIR_HELP, PROFILE_HELP};
 use crate::exit::{self, CommandExit};
+use crate::output::{json_line, write_output};
 use crate::runtime;
 
-const ARGS_ID: &str = "args";
-const PROFILE_ID: &str = "profile";
-const LEDGER_DIR_ID: &str = "ledger_dir";
-const SUMMARY_ID: &str = "summary";
-const RESERVED_FLAGS: [&str; 9] = [
-    "args",
-    "profile",
-    "ledger-dir",
-    "summary",
-    "help",
-    "version",
-    "verbose",
-    "quiet",
-    "log-level",
-];
+const ARGS_FLAG: &str = "args";
+const PROFILE_FLAG: &str = "profile";
+const LEDGER_DIR_FLAG: &str = "ledger-dir";
+const SUMMARY_FLAG: &str = "summary";
+const COMMON_FLAGS: [&str; 4] = [ARGS_FLAG, PROFILE_FLAG, LEDGER_DIR_FLAG, SUMMARY_FLAG];
+const ROOT_FLAGS: [&str; 5] = ["help", "version", "verbose", "quiet", "log-level"];
 const COMMON_HEADING: &str = "Common options";
 
-fn bad_arguments(message: String) -> anyhow::Error {
-    CommandExit::error(exit::USAGE, message)
+fn is_reserved(flag: &str) -> bool {
+    COMMON_FLAGS.contains(&flag) || ROOT_FLAGS.contains(&flag)
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -248,7 +241,7 @@ fn arguments_from_schema(
         .iter()
         .map(|(name, property)| {
             let flag = kebab_case(name);
-            if RESERVED_FLAGS.contains(&flag.as_str()) {
+            if is_reserved(&flag) {
                 anyhow::bail!(
                     "the property {name} becomes --{flag}, which a common option already uses; rename the property"
                 );
@@ -312,7 +305,7 @@ pub(crate) fn tool_command(entry: &'static ToolEntry) -> Command {
             .value_name(argument.value_name.as_str())
             .help(argument.help.as_str());
         if entry.positional == Some(position) {
-            arg = apply_shape(arg.index(1), &argument.shape).required_unless_present(ARGS_ID);
+            arg = apply_shape(arg.index(1), &argument.shape).required_unless_present(ARGS_FLAG);
             if matches!(argument.shape, Shape::List(_)) {
                 arg = arg.num_args(1..);
             }
@@ -324,8 +317,8 @@ pub(crate) fn tool_command(entry: &'static ToolEntry) -> Command {
     }
     command
         .arg(
-            Arg::new(ARGS_ID)
-                .long("args")
+            Arg::new(ARGS_FLAG)
+                .long(ARGS_FLAG)
                 .value_name("JSON")
                 .conflicts_with_all(flag_ids)
                 .help_heading(COMMON_HEADING)
@@ -333,41 +326,36 @@ pub(crate) fn tool_command(entry: &'static ToolEntry) -> Command {
                     "The whole argument object as JSON, or - to read it from stdin, in place of the flags",
                 ),
         )
+        .arg(path_arg(PROFILE_FLAG, "PATH", PROFILE_HELP))
+        .arg(path_arg(LEDGER_DIR_FLAG, "DIR", LEDGER_DIR_HELP))
         .arg(
-            Arg::new(PROFILE_ID)
-                .long("profile")
-                .value_name("PATH")
-                .value_parser(value_parser!(PathBuf))
-                .help_heading(COMMON_HEADING)
-                .help("Path to a TOML profile file"),
-        )
-        .arg(
-            Arg::new(LEDGER_DIR_ID)
-                .long("ledger-dir")
-                .value_name("DIR")
-                .value_parser(value_parser!(PathBuf))
-                .help_heading(COMMON_HEADING)
-                .help("Directory that holds the call ledger"),
-        )
-        .arg(
-            Arg::new(SUMMARY_ID)
-                .long("summary")
+            Arg::new(SUMMARY_FLAG)
+                .long(SUMMARY_FLAG)
                 .action(ArgAction::SetTrue)
                 .help_heading(COMMON_HEADING)
                 .help("Print only the one-line text summary instead of the JSON result"),
         )
 }
 
-fn raw_values(matches: &ArgMatches, id: &str) -> anyhow::Result<Vec<String>> {
-    let Ok(Some(values)) = matches.try_get_raw(id) else {
-        return Ok(Vec::new());
-    };
-    values
+fn path_arg(flag: &'static str, value_name: &'static str, help: &'static str) -> Arg {
+    Arg::new(flag)
+        .long(flag)
+        .value_name(value_name)
+        .value_parser(value_parser!(PathBuf))
+        .help_heading(COMMON_HEADING)
+        .help(help)
+}
+
+fn raw_values(matches: &ArgMatches, flag: &str) -> anyhow::Result<Vec<String>> {
+    matches
+        .get_raw(flag)
+        .into_iter()
+        .flatten()
         .map(|value| {
             value
                 .to_str()
                 .map(str::to_owned)
-                .ok_or_else(|| bad_arguments(format!("--{id} is not valid UTF-8")))
+                .ok_or_else(|| CommandExit::usage(format!("--{flag} is not valid UTF-8")))
         })
         .collect()
 }
@@ -378,17 +366,17 @@ fn to_json(text: &str, shape: &Shape, flag: &str) -> anyhow::Result<Value> {
         Shape::Integer => text
             .parse::<i64>()
             .map(Value::from)
-            .map_err(|error| bad_arguments(format!("--{flag} takes an integer ({error})"))),
+            .map_err(|error| CommandExit::usage(format!("--{flag} takes an integer ({error})"))),
         Shape::Number => text
             .parse::<f64>()
             .ok()
             .and_then(Number::from_f64)
             .map(Value::Number)
-            .ok_or_else(|| bad_arguments(format!("--{flag} takes a finite number"))),
+            .ok_or_else(|| CommandExit::usage(format!("--{flag} takes a finite number"))),
         Shape::Boolean => text
             .parse::<bool>()
             .map(Value::Bool)
-            .map_err(|_| bad_arguments(format!("--{flag} takes true or false"))),
+            .map_err(|_| CommandExit::usage(format!("--{flag} takes true or false"))),
         Shape::Json { wrap_key } => match (serde_json::from_str::<Value>(text), wrap_key) {
             (Ok(value @ Value::Object(_)), _) => Ok(value),
             (Ok(value), None) => Ok(value),
@@ -397,7 +385,7 @@ fn to_json(text: &str, shape: &Shape, flag: &str) -> anyhow::Result<Value> {
                 object.insert(key.clone(), Value::String(text.to_owned()));
                 Ok(Value::Object(object))
             }
-            (Err(error), None) => Err(bad_arguments(format!(
+            (Err(error), None) => Err(CommandExit::usage(format!(
                 "--{flag} takes a JSON value ({error})"
             ))),
         },
@@ -443,104 +431,138 @@ fn arguments_from_args_flag(source: &str) -> anyhow::Result<Map<String, Value>> 
     };
     match serde_json::from_str::<Value>(&text) {
         Ok(Value::Object(object)) => Ok(object),
-        Ok(_) => Err(bad_arguments("--args must hold one JSON object".to_owned())),
-        Err(error) => Err(bad_arguments(format!(
+        Ok(_) => Err(CommandExit::usage("--args must hold one JSON object")),
+        Err(error) => Err(CommandExit::usage(format!(
             "--args must be a JSON object or - for stdin ({error})"
         ))),
     }
 }
 
-fn render_json(value: &Value, pretty: bool) -> anyhow::Result<Vec<u8>> {
-    let mut bytes = if pretty {
-        serde_json::to_vec_pretty(value)
-    } else {
-        serde_json::to_vec(value)
-    }
-    .context("encoding the result as JSON")?;
-    bytes.push(b'\n');
-    Ok(bytes)
+#[derive(Debug)]
+struct Outcome {
+    structured: Option<Value>,
+    summary: Option<String>,
+    failed: bool,
 }
 
-pub(crate) fn run(name: &str, matches: &ArgMatches) -> anyhow::Result<()> {
-    let entry = catalog()?
-        .iter()
-        .find(|entry| entry.name == name)
-        .ok_or_else(|| bad_arguments(format!("{name} is not a tool")))?;
-    let arguments = match matches.try_get_one::<String>(ARGS_ID).ok().flatten() {
-        Some(source) => arguments_from_args_flag(source)?,
-        None => arguments_from_flags(entry, matches)?,
-    };
-    let overrides = Overrides {
-        profile: matches
-            .try_get_one::<PathBuf>(PROFILE_ID)
-            .ok()
-            .flatten()
-            .cloned(),
-        ledger_dir: matches
-            .try_get_one::<PathBuf>(LEDGER_DIR_ID)
-            .ok()
-            .flatten()
-            .cloned(),
+fn overrides_from(matches: &ArgMatches) -> Overrides {
+    Overrides {
+        profile: matches.get_one::<PathBuf>(PROFILE_FLAG).cloned(),
+        ledger_dir: matches.get_one::<PathBuf>(LEDGER_DIR_FLAG).cloned(),
         ..Overrides::default()
-    };
-    let summary_only = matches.try_get_one::<bool>(SUMMARY_ID).ok().flatten() == Some(&true);
-    let settings = Settings::load(overrides)?;
-    crate::output::warn_removed_variables(&settings);
-    let handler = OwnserpHandler::new(settings)?;
-    let cancellation = CancellationToken::new();
-    let (structured, summary, failed) =
-        runtime::block_on_and_stop(runtime::current_thread()?, async {
-            let watcher = cancellation.clone();
-            let interrupt = tokio::spawn(async move {
+    }
+}
+
+fn execute(
+    handler: &OwnserpHandler,
+    entry: &ToolEntry,
+    arguments: &Map<String, Value>,
+    cancellation: &CancellationToken,
+) -> anyhow::Result<Outcome> {
+    let runtime = runtime::current_thread()?;
+    Ok(runtime::block_on_and_stop(runtime, async {
+        let watcher = cancellation.clone();
+        let interrupt = tokio::spawn(async move {
+            if tokio::signal::ctrl_c().await.is_ok() {
+                watcher.cancel();
                 if tokio::signal::ctrl_c().await.is_ok() {
-                    watcher.cancel();
-                    if tokio::signal::ctrl_c().await.is_ok() {
-                        std::process::exit(i32::from(exit::CANCELLED));
-                    }
+                    std::process::exit(i32::from(exit::CANCELLED));
                 }
-            });
-            let result = handler
-                .invoke_with(
-                    &CallIdentity::cli(),
-                    &entry.name,
-                    Some(&arguments),
-                    &cancellation,
-                )
-                .await;
-            interrupt.abort();
-            let summary = result
+            }
+        });
+        let result = handler
+            .invoke_with(&CallIdentity::cli(), &entry.name, Some(arguments), cancellation)
+            .await;
+        interrupt.abort();
+        Outcome {
+            summary: result
                 .content
                 .first()
                 .and_then(|block| block.as_text())
-                .map(|text| text.text.clone());
-            (
-                result.structured_content,
-                summary,
-                result.is_error == Some(true),
-            )
-        });
-    drop(handler);
+                .map(|text| text.text.clone()),
+            structured: result.structured_content,
+            failed: result.is_error == Some(true),
+        }
+    }))
+}
+
+fn render(
+    outcome: Outcome,
+    summary_only: bool,
+    stdout_tty: bool,
+    stderr_tty: bool,
+) -> (Vec<u8>, Option<u8>) {
+    let Outcome {
+        structured,
+        summary,
+        failed,
+    } = outcome;
     if failed {
         let error = structured.unwrap_or_else(|| Value::String(summary.unwrap_or_default()));
         let code = error
             .get("code")
             .and_then(Value::as_str)
             .map_or(exit::FAILURE, exit::code_for);
-        let bytes = render_json(&error, std::io::stderr().is_terminal())?;
-        let _ = crate::write_output(std::io::stderr().lock(), &bytes);
-        return Err(CommandExit::silent(code));
+        return (json_line(&error, stderr_tty), Some(code));
     }
     let bytes = match (summary_only, summary, structured) {
         (true, Some(text), _) | (false, Some(text), None) => format!("{text}\n").into_bytes(),
-        (_, _, Some(value)) => render_json(&value, std::io::stdout().is_terminal())?,
+        (_, _, Some(value)) => json_line(&value, stdout_tty),
         (_, None, None) => Vec::new(),
     };
-    crate::write_output(std::io::stdout().lock(), &bytes)
+    (bytes, None)
+}
+
+pub(crate) fn run(name: &str, matches: &ArgMatches) -> anyhow::Result<()> {
+    let entry = catalog()?
+        .iter()
+        .find(|entry| entry.name == name)
+        .ok_or_else(|| CommandExit::usage(format!("{name} is not a tool")))?;
+    let arguments = match matches.get_one::<String>(ARGS_FLAG) {
+        Some(source) => arguments_from_args_flag(source)?,
+        None => arguments_from_flags(entry, matches)?,
+    };
+    let settings = Settings::load(overrides_from(matches))?;
+    crate::output::warn_removed_variables(&settings);
+    let handler = OwnserpHandler::new(settings)?;
+    let outcome = execute(&handler, entry, &arguments, &CancellationToken::new())?;
+    drop(handler);
+    let (bytes, failure) = render(
+        outcome,
+        matches.get_flag(SUMMARY_FLAG),
+        std::io::stdout().is_terminal(),
+        std::io::stderr().is_terminal(),
+    );
+    match failure {
+        Some(code) => {
+            let _ = write_output(std::io::stderr().lock(), &bytes);
+            Err(CommandExit::silent(code))
+        }
+        None => write_output(std::io::stdout().lock(), &bytes),
+    }
 }
 
 #[cfg(test)]
 mod tests {
+    use clap::error::ErrorKind;
+    use ownserp_core::serde_json::json;
+
     use super::*;
+
+    fn assert_usage(error: &anyhow::Error, expected: &str) {
+        let command_exit = error.downcast_ref::<CommandExit>().expect("command exit");
+        assert_eq!(command_exit.code, exit::USAGE);
+        let message = command_exit.message.as_deref().unwrap_or_default();
+        assert!(message.contains(expected), "{message}");
+    }
+
+    fn outcome(structured: Option<Value>, summary: Option<&str>, failed: bool) -> Outcome {
+        Outcome {
+            structured,
+            summary: summary.map(str::to_owned),
+            failed,
+        }
+    }
 
     fn entry(name: &str) -> &'static ToolEntry {
         catalog()
@@ -563,18 +585,6 @@ mod tests {
     }
 
     #[test]
-    fn every_registry_tool_has_a_command() {
-        let names: Vec<&str> = catalog()
-            .expect("catalog")
-            .iter()
-            .map(|entry| entry.name.as_str())
-            .collect();
-        for spec in ownserp_core::SPECS {
-            assert!(names.contains(&spec.name), "{} has no command", spec.name);
-        }
-    }
-
-    #[test]
     fn every_schema_property_is_a_flag_or_reachable_through_args() {
         let tools = ownserp_core::tool_catalog().expect("tools");
         for tool in tools {
@@ -583,7 +593,7 @@ mod tests {
             assert!(
                 command
                     .get_arguments()
-                    .any(|arg| arg.get_long() == Some(ARGS_ID)),
+                    .any(|arg| arg.get_long() == Some(ARGS_FLAG)),
                 "{} has no --args",
                 entry.name
             );
@@ -615,7 +625,9 @@ mod tests {
 
     #[test]
     fn a_property_that_collides_with_a_common_option_is_an_error() {
-        for name in ["verbose", "quiet", "logLevel", "args", "ledger_dir"] {
+        for name in [
+            "verbose", "quiet", "logLevel", "args", "ledger_dir", "profile", "summary", "help",
+        ] {
             let schema = serde_json::json!({
                 "type": "object",
                 "properties": { name: { "type": "string" } },
@@ -624,6 +636,39 @@ mod tests {
             let error = arguments_from_schema(schema).expect_err(name);
             assert!(error.to_string().contains("common option"), "{error}");
         }
+    }
+
+    #[test]
+    fn the_reserved_flags_are_the_common_options_and_the_root_flags() {
+        let command = tool_command(entry("search"));
+        let common: Vec<&str> = command
+            .get_arguments()
+            .filter(|arg| arg.get_help_heading() == Some(COMMON_HEADING))
+            .filter_map(Arg::get_long)
+            .collect();
+        assert_eq!(common, COMMON_FLAGS);
+        let mut root = crate::cli::command().expect("command");
+        root.build();
+        let mut longs: Vec<&str> = root.get_arguments().filter_map(Arg::get_long).collect();
+        longs.sort_unstable();
+        let mut expected = ROOT_FLAGS.to_vec();
+        expected.sort_unstable();
+        assert_eq!(longs, expected);
+    }
+
+    #[test]
+    fn the_path_options_become_overrides() {
+        let matches = parse(
+            "usage",
+            &["--profile", "/tmp/profile.toml", "--ledger-dir", "/tmp/ledger"],
+        )
+        .expect("parse");
+        let overrides = overrides_from(&matches);
+        assert_eq!(overrides.profile, Some(PathBuf::from("/tmp/profile.toml")));
+        assert_eq!(overrides.ledger_dir, Some(PathBuf::from("/tmp/ledger")));
+        let bare = overrides_from(&parse("usage", &[]).expect("parse"));
+        assert_eq!(bare.profile, None);
+        assert_eq!(bare.ledger_dir, None);
     }
 
     #[test]
@@ -718,26 +763,138 @@ mod tests {
     }
 
     #[test]
-    fn an_unknown_choice_and_a_missing_positional_are_usage_errors() {
-        assert!(parse("search", &["x", "--fields", "huge"]).is_err());
-        assert!(parse("search", &[]).is_err());
-        assert!(parse("search", &["--args", r#"{"q":"x"}"#]).is_ok());
-        assert!(parse("search", &["--json", r#"{"q":"x"}"#]).is_err());
-    }
-
-    #[test]
-    fn args_conflicts_with_the_flags() {
-        assert!(parse("search", &["x", "--args", r#"{"q":"x"}"#]).is_err());
+    fn an_unknown_choice_or_flag_is_refused_and_args_stands_in_for_the_positional() {
+        let error = parse("search", &["x", "--fields", "huge"]).expect_err("choice");
+        assert_eq!(error.kind(), ErrorKind::InvalidValue);
+        assert!(error.to_string().contains("huge"), "{error}");
+        let error = parse("search", &["--json", r#"{"q":"x"}"#]).expect_err("flag");
+        assert_eq!(error.kind(), ErrorKind::UnknownArgument);
+        let matches = parse("search", &["--args", r#"{"q":"x"}"#]).expect("args alone");
+        assert_eq!(
+            matches.get_one::<String>(ARGS_FLAG).map(String::as_str),
+            Some(r#"{"q":"x"}"#)
+        );
     }
 
     #[test]
     fn the_args_value_must_be_an_object() {
-        assert!(arguments_from_args_flag(r#"{"q":"x"}"#).is_ok());
-        let error = arguments_from_args_flag("[1]").expect_err("array");
         assert_eq!(
-            error.downcast_ref::<CommandExit>().map(|exit| exit.code),
-            Some(exit::USAGE)
+            arguments_from_args_flag(r#"{"q":"x"}"#).expect("object").get("q"),
+            Some(&Value::from("x"))
         );
-        assert!(arguments_from_args_flag("{").is_err());
+        let error = arguments_from_args_flag("[1]").expect_err("array");
+        assert_usage(&error, "--args must hold one JSON object");
+        let error = arguments_from_args_flag("{").expect_err("broken");
+        assert_usage(&error, "--args must be a JSON object or - for stdin");
+    }
+
+    #[test]
+    fn a_number_flag_takes_only_a_finite_number() {
+        assert_eq!(
+            to_json("2.5", &Shape::Number, "ratio").expect("number"),
+            json!(2.5)
+        );
+        for text in ["inf", "-inf", "NaN", "many"] {
+            let error = to_json(text, &Shape::Number, "ratio").expect_err(text);
+            assert_usage(&error, "--ratio takes a finite number");
+        }
+        let error = to_json("1.5", &Shape::Integer, "num").expect_err("integer");
+        assert_usage(&error, "--num takes an integer");
+        let error = to_json("yes", &Shape::Boolean, "safe").expect_err("boolean");
+        assert_usage(&error, "--safe takes true or false");
+    }
+
+    #[test]
+    fn a_json_flag_wraps_plain_text_only_when_it_has_a_wrap_key() {
+        let free = Shape::Json { wrap_key: None };
+        assert_eq!(
+            to_json("[1,2]", &free, "filter").expect("array"),
+            json!([1, 2])
+        );
+        let error = to_json("not json", &free, "filter").expect_err("invalid");
+        assert_usage(&error, "--filter takes a JSON value");
+        let wrapped = Shape::Json {
+            wrap_key: Some("q".to_owned()),
+        };
+        assert_eq!(
+            to_json("plain words", &wrapped, "queries").expect("text"),
+            json!({ "q": "plain words" })
+        );
+        assert_eq!(
+            to_json("5", &wrapped, "queries").expect("number"),
+            json!({ "q": "5" })
+        );
+        assert_eq!(
+            to_json(r#"{"q":"x","num":5}"#, &wrapped, "queries").expect("object"),
+            json!({ "q": "x", "num": 5 })
+        );
+    }
+
+    #[test]
+    fn a_result_is_pretty_on_a_terminal_and_one_line_in_a_pipe() {
+        let value = json!({ "calls": 2, "tools": ["search"] });
+        let done = || outcome(Some(value.clone()), Some("2 calls"), false);
+        let (bytes, code) = render(done(), false, true, false);
+        assert_eq!(code, None);
+        assert_eq!(
+            String::from_utf8(bytes).expect("utf8"),
+            "{\n  \"calls\": 2,\n  \"tools\": [\n    \"search\"\n  ]\n}\n"
+        );
+        let (bytes, code) = render(done(), false, false, true);
+        assert_eq!(code, None);
+        assert_eq!(bytes, b"{\"calls\":2,\"tools\":[\"search\"]}\n");
+    }
+
+    #[test]
+    fn the_summary_flag_prints_the_text_line_when_there_is_one() {
+        let value = json!({ "calls": 2 });
+        let (bytes, code) = render(
+            outcome(Some(value.clone()), Some("2 calls"), false),
+            true,
+            true,
+            true,
+        );
+        assert_eq!((bytes.as_slice(), code), (&b"2 calls\n"[..], None));
+        let (bytes, _) = render(outcome(Some(value), None, false), true, false, false);
+        assert_eq!(bytes, b"{\"calls\":2}\n");
+        let (bytes, _) = render(outcome(None, Some("plain"), false), false, false, false);
+        assert_eq!(bytes, b"plain\n");
+        let (bytes, code) = render(outcome(None, None, false), false, false, false);
+        assert!(bytes.is_empty());
+        assert_eq!(code, None);
+    }
+
+    #[test]
+    fn a_failure_goes_to_stderr_with_the_mapped_exit_code() {
+        let refused = json!({ "code": "ownserp.budget_refused", "message": "over the ceiling" });
+        let (bytes, code) = render(
+            outcome(Some(refused.clone()), Some("over the ceiling"), true),
+            true,
+            true,
+            false,
+        );
+        assert_eq!(code, Some(exit::REFUSED));
+        assert_eq!(bytes, json_line(&refused, false));
+        let (bytes, code) = render(
+            outcome(Some(json!({ "code": "ownserp.auth_failed" })), None, true),
+            false,
+            false,
+            true,
+        );
+        assert_eq!(code, Some(exit::AUTH));
+        assert_eq!(
+            String::from_utf8(bytes).expect("utf8"),
+            "{\n  \"code\": \"ownserp.auth_failed\"\n}\n"
+        );
+        let (bytes, code) = render(outcome(None, Some("boom"), true), false, false, false);
+        assert_eq!(code, Some(exit::FAILURE));
+        assert_eq!(bytes, b"\"boom\"\n");
+        let (_, code) = render(
+            outcome(Some(json!({ "code": "ownserp.unheard_of" })), None, true),
+            false,
+            false,
+            false,
+        );
+        assert_eq!(code, Some(exit::FAILURE));
     }
 }

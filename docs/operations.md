@@ -162,7 +162,7 @@ The ledger is `calls.jsonl` in the ledger folder. Each line is one call: the too
 
 The commands:
 
-- `ownserp audit verify` reads the chain and names its state: `absent`, `healthy`, `repairable_tail`, `damaged_chain`, `newer_format`, `foreign`, `not_regular`, or `busy`, each with the next step. It exits 0 for `absent`, `healthy`, and `repairable_tail`, and 1 otherwise. `--json` prints `verified`, `state`, `path`, `exists`, `rows`, and `error`. `--file` checks another file, such as an archive.
+- `ownserp audit verify` reads the chain and names its state: `absent`, `healthy`, `repairable_tail`, `damaged_chain`, `newer_format`, `foreign`, `not_regular`, or `busy`, each with the next step. It exits 0 for `absent`, `healthy`, and `repairable_tail`, and 1 otherwise. `--json` prints `verified`, `state`, `path`, `exists`, `rows`, and `error`. `--ledger-file` checks another file, such as an archive.
 - A `repairable_tail` needs nothing by hand. The next `serve` or recorded call trims the partial last line and keeps every complete row.
 - `ownserp audit rotate` verifies the chain and renames the file to `calls-<unix seconds>.jsonl`. The next write starts a fresh chain, and the session budget starts again at 0. A running server on Linux or macOS picks up the fresh chain on its next write. On Windows, restart it.
 - `ownserp audit rotate --archive-damaged` archives a `damaged_chain` ledger and counts the good rows before the break. The archive keeps every row for review. It refuses a `newer_format` ledger and leaves the file in place.

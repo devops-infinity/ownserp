@@ -8,19 +8,29 @@ use ownserp_core::{
 };
 
 use crate::cli::{ConfigAction, ConfigArgs, ConfigShowArgs};
-use crate::exit::{self, CommandExit};
-use crate::output::{emit, emit_lines, report, setting_lines};
+use crate::exit::CommandExit;
+use crate::output::{emit, emit_lines, print, report, setting_lines};
+
+const TERMINAL_REFUSAL: &str = "stdin is a terminal and a typed key would be echoed; pipe the key instead, for example: printf '%s\\n' \"$SERPER_API_KEY\" | ownserp config set-api-key";
+const STORED: &str = "stored the key in the OS keychain";
+const ENVIRONMENT_WINS: &str = "SERPER_API_KEY is also set and takes precedence over the keychain, so this stored key will not be used until that variable is unset";
 
 pub(crate) fn run(args: ConfigArgs) -> anyhow::Result<()> {
     match args.action {
         ConfigAction::SetApiKey => set_key(),
         ConfigAction::Show(args) => show(args),
         ConfigAction::DeleteApiKey => {
-            let deletion = keychain_delete().context("removing the key")?;
-            emit(deletion_message(deletion))?;
+            emit(delete_with(keychain_delete)?)?;
             Ok(())
         }
     }
+}
+
+fn delete_with(
+    delete: impl FnOnce() -> ownserp_core::Result<KeychainDeletion>,
+) -> anyhow::Result<&'static str> {
+    let deletion = delete().context("removing the key")?;
+    Ok(deletion_message(deletion))
 }
 
 const fn deletion_message(deletion: KeychainDeletion) -> &'static str {
@@ -34,23 +44,31 @@ const fn deletion_message(deletion: KeychainDeletion) -> &'static str {
 }
 
 fn set_key() -> anyhow::Result<()> {
-    if std::io::stdin().is_terminal() {
-        return Err(CommandExit::error(
-            exit::USAGE,
-            "stdin is a terminal and a typed key would be echoed; pipe the key instead, for example: printf '%s\\n' \"$SERPER_API_KEY\" | ownserp config set-api-key",
-        ));
+    let stdin = std::io::stdin();
+    let environment_key =
+        std::env::var_os("SERPER_API_KEY").is_some_and(|value| !value.is_empty());
+    let lines = store_key(stdin.is_terminal(), stdin.lock(), keychain_set, environment_key)?;
+    emit_lines(&lines)?;
+    Ok(())
+}
+
+fn store_key(
+    stdin_is_terminal: bool,
+    reader: impl Read,
+    store: impl FnOnce(&SecretString) -> ownserp_core::Result<()>,
+    environment_key: bool,
+) -> anyhow::Result<Vec<String>> {
+    if stdin_is_terminal {
+        return Err(CommandExit::usage(TERMINAL_REFUSAL));
     }
     report("reading the API key from stdin");
-    let trimmed = read_key(std::io::stdin().lock())?;
-    let secret = SecretString::from(trimmed);
-    keychain_set(&secret).context("storing the key in the OS keychain")?;
-    emit("stored the key in the OS keychain")?;
-    if std::env::var_os("SERPER_API_KEY").is_some_and(|value| !value.is_empty()) {
-        emit(
-            "SERPER_API_KEY is also set and takes precedence over the keychain, so this stored key will not be used until that variable is unset",
-        )?;
+    let secret = SecretString::from(read_key(reader)?);
+    store(&secret).context("storing the key in the OS keychain")?;
+    let mut lines = vec![STORED.to_owned()];
+    if environment_key {
+        lines.push(ENVIRONMENT_WINS.to_owned());
     }
-    Ok(())
+    Ok(lines)
 }
 
 fn read_key(reader: impl Read) -> anyhow::Result<String> {
@@ -61,30 +79,26 @@ fn read_key(reader: impl Read) -> anyhow::Result<String> {
         .context("reading stdin")?;
     let cleaned = match std::str::from_utf8(&buffer) {
         Ok(raw) => clean_key(raw),
-        Err(_) => Err(bad_key("the key on stdin is not valid UTF-8")),
+        Err(_) => Err(CommandExit::usage("the key on stdin is not valid UTF-8")),
     };
     buffer.fill(0);
     let _ = std::hint::black_box(&buffer);
     cleaned
 }
 
-fn bad_key(message: &str) -> anyhow::Error {
-    CommandExit::error(exit::USAGE, message)
-}
-
 fn clean_key(raw: &str) -> anyhow::Result<String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
-        return Err(bad_key("no key on stdin"));
+        return Err(CommandExit::usage("no key on stdin"));
     }
     if trimmed.chars().count() > 512 {
-        return Err(bad_key("the key is longer than 512 characters"));
+        return Err(CommandExit::usage("the key is longer than 512 characters"));
     }
     if trimmed.chars().any(char::is_control) {
-        return Err(bad_key("the key contains a control character"));
+        return Err(CommandExit::usage("the key contains a control character"));
     }
     if trimmed.chars().any(char::is_whitespace) {
-        return Err(bad_key("the key contains whitespace"));
+        return Err(CommandExit::usage("the key contains whitespace"));
     }
     Ok(trimmed.to_owned())
 }
@@ -92,13 +106,18 @@ fn clean_key(raw: &str) -> anyhow::Result<String> {
 fn show(args: ConfigShowArgs) -> anyhow::Result<()> {
     let json = args.json;
     let settings = Settings::load(args.into_overrides()).context("resolving settings")?;
-    let shadow = (settings.api_key_source() == ApiKeySource::Environment).then(keychain_lookup);
-    let notes = notes(&settings, shadow.as_ref());
-    if json {
-        return emit(&summary_json(&settings, &notes).to_string()).map_err(anyhow::Error::from);
-    }
-    emit_lines(&summary(&settings, &notes))?;
+    let (value, lines) = show_with(&settings, keychain_lookup);
+    print(json, &value, &lines)?;
     Ok(())
+}
+
+fn show_with(
+    settings: &Settings,
+    lookup: impl FnOnce() -> KeychainLookup,
+) -> (Value, Vec<String>) {
+    let shadow = (settings.api_key_source() == ApiKeySource::Environment).then(lookup);
+    let notes = notes(settings, shadow.as_ref());
+    (summary_json(settings, &notes), summary(settings, &notes))
 }
 
 fn notes(settings: &Settings, shadow: Option<&KeychainLookup>) -> Vec<String> {
@@ -134,26 +153,50 @@ fn summary(settings: &Settings, notes: &[String]) -> Vec<String> {
 
 #[cfg(test)]
 mod tests {
+    use std::cell::Cell;
     use std::collections::BTreeMap;
 
     use ownserp_core::Overrides;
 
     use super::*;
+    use crate::exit;
+    use crate::scratch::{ScratchFolder, scratch_folder};
 
-    fn settings_with_key() -> Settings {
-        let map = BTreeMap::from([("SERPER_API_KEY".to_owned(), "abcdefgh-test-key".to_owned())]);
-        let profile = std::env::temp_dir().join("ownserp-config-summary.toml");
+    fn settings_with(
+        label: &str,
+        env_key: Option<&str>,
+        keychain_key: Option<&'static str>,
+    ) -> (ScratchFolder, Settings) {
+        let dir = scratch_folder("config", label);
+        let profile = dir.join("profile.toml");
         std::fs::write(&profile, "").expect("profile");
-        Settings::load_with(
+        let map: BTreeMap<String, String> = env_key
+            .map(|key| ("SERPER_API_KEY".to_owned(), key.to_owned()))
+            .into_iter()
+            .collect();
+        let settings = Settings::load_with_keychain(
             Overrides {
                 profile: Some(profile),
-                ledger_dir: Some(std::env::temp_dir().join("ownserp-config-summary-ledger")),
+                ledger_dir: Some(dir.join("ledger")),
                 cache_ttl_secs: Some(0),
                 ..Overrides::default()
             },
             |name| map.get(name).cloned(),
+            move || Ok(keychain_key.map(|key| SecretString::from(key.to_owned()))),
         )
-        .expect("settings")
+        .expect("settings");
+        (dir, settings)
+    }
+
+    fn settings_with_key() -> (ScratchFolder, Settings) {
+        settings_with("summary", Some("abcdefgh-test-key"), None)
+    }
+
+    fn usage_code(result: anyhow::Result<impl std::fmt::Debug>) -> Option<u8> {
+        result
+            .expect_err("refused")
+            .downcast_ref::<CommandExit>()
+            .map(|exit| exit.code)
     }
 
     #[test]
@@ -172,17 +215,11 @@ mod tests {
 
     #[test]
     fn a_malformed_key_is_a_usage_error() {
-        let code = |result: anyhow::Result<String>| {
-            result
-                .expect_err("refused")
-                .downcast_ref::<CommandExit>()
-                .map(|exit| exit.code)
-        };
-        assert_eq!(code(clean_key("  ")), Some(exit::USAGE));
-        assert_eq!(code(clean_key("abc def")), Some(exit::USAGE));
-        assert_eq!(code(clean_key(&"a".repeat(513))), Some(exit::USAGE));
+        assert_eq!(usage_code(clean_key("  ")), Some(exit::USAGE));
+        assert_eq!(usage_code(clean_key("abc def")), Some(exit::USAGE));
+        assert_eq!(usage_code(clean_key(&"a".repeat(513))), Some(exit::USAGE));
         assert_eq!(
-            code(read_key(std::io::Cursor::new(b"\xff\xfe"))),
+            usage_code(read_key(std::io::Cursor::new(b"\xff\xfe"))),
             Some(exit::USAGE)
         );
     }
@@ -197,7 +234,7 @@ mod tests {
 
     #[test]
     fn the_summary_lists_every_setting_with_the_key_masked() {
-        let settings = settings_with_key();
+        let (_dir, settings) = settings_with_key();
         let lines = summary(&settings, &[]);
         assert_eq!(lines.first().map(String::as_str), Some("settings:"));
         let joined = lines.join("\n");
@@ -219,7 +256,7 @@ mod tests {
 
     #[test]
     fn the_json_rows_are_the_rows_doctor_prints() {
-        let settings = settings_with_key();
+        let (_dir, settings) = settings_with_key();
         let value = summary_json(&settings, &[]);
         let expected = ownserp_core::serde_json::to_value(settings.describe()).expect("rows");
         assert_eq!(value["settings"], expected);
@@ -229,7 +266,7 @@ mod tests {
 
     #[test]
     fn a_shadowed_keychain_key_is_noted() {
-        let settings = settings_with_key();
+        let (_dir, settings) = settings_with_key();
         let shadowed = notes(&settings, Some(&KeychainLookup::Stored));
         assert_eq!(shadowed.len(), 1);
         assert!(shadowed[0].contains("shadows it"), "{shadowed:?}");
@@ -246,5 +283,109 @@ mod tests {
     fn the_deletion_message_says_whether_a_key_was_there() {
         assert!(deletion_message(KeychainDeletion::Removed).starts_with("removed"));
         assert!(deletion_message(KeychainDeletion::NoStoredKey).starts_with("no stored key"));
+    }
+
+    #[test]
+    fn a_terminal_stdin_is_refused_before_anything_is_read_or_stored() {
+        let stored = Cell::new(0);
+        let outcome = store_key(
+            true,
+            std::io::Cursor::new(b"abcdefgh-test-key\n"),
+            |_| {
+                stored.set(stored.get() + 1);
+                Ok(())
+            },
+            false,
+        );
+        let error = outcome.expect_err("terminal");
+        let exit = error.downcast_ref::<CommandExit>().expect("command exit");
+        assert_eq!(exit.code, exit::USAGE);
+        assert!(
+            exit.message
+                .as_deref()
+                .is_some_and(|message| message.contains("pipe the key instead")),
+            "{error:#}"
+        );
+        assert_eq!(stored.get(), 0);
+    }
+
+    #[test]
+    fn a_piped_key_is_stored_once_and_the_environment_key_is_named() {
+        let stored = Cell::new(0);
+        let store = |_: &SecretString| {
+            stored.set(stored.get() + 1);
+            Ok(())
+        };
+        let lines = store_key(false, std::io::Cursor::new(b"  abc123\n"), store, false)
+            .expect("stored");
+        assert_eq!(lines, vec![STORED.to_owned()]);
+        let lines = store_key(false, std::io::Cursor::new(b"abc123\n"), store, true)
+            .expect("stored");
+        assert_eq!(lines, vec![STORED.to_owned(), ENVIRONMENT_WINS.to_owned()]);
+        assert_eq!(stored.get(), 2);
+        assert_eq!(
+            usage_code(store_key(false, std::io::Cursor::new(b"abc def\n"), store, false)),
+            Some(exit::USAGE)
+        );
+        assert_eq!(stored.get(), 2, "a malformed key reached the keychain");
+    }
+
+    #[test]
+    fn a_keychain_store_failure_keeps_the_core_error() {
+        let error = store_key(
+            false,
+            std::io::Cursor::new(b"abc123\n"),
+            |_| Err(ownserp_core::Error::Config("the keychain is locked".to_owned())),
+            false,
+        )
+        .expect_err("locked");
+        assert!(
+            format!("{error:#}").contains("storing the key in the OS keychain"),
+            "{error:#}"
+        );
+        assert!(error.downcast_ref::<ownserp_core::Error>().is_some());
+    }
+
+    #[test]
+    fn delete_api_key_names_what_happened() {
+        assert_eq!(
+            delete_with(|| Ok(KeychainDeletion::Removed)).expect("removed"),
+            deletion_message(KeychainDeletion::Removed)
+        );
+        assert_eq!(
+            delete_with(|| Ok(KeychainDeletion::NoStoredKey)).expect("empty"),
+            deletion_message(KeychainDeletion::NoStoredKey)
+        );
+        let error = delete_with(|| {
+            Err(ownserp_core::Error::Config("the keychain is locked".to_owned()))
+        })
+        .expect_err("locked");
+        assert!(
+            format!("{error:#}").contains("removing the key"),
+            "{error:#}"
+        );
+        let core = error.downcast_ref::<ownserp_core::Error>().expect("core error");
+        assert_eq!(exit::code_for_error(core), exit::FAILURE);
+    }
+
+    #[test]
+    fn show_notes_a_shadowed_keychain_key_in_text_and_json() {
+        let (_dir, settings) = settings_with_key();
+        let (value, lines) = show_with(&settings, || KeychainLookup::Stored);
+        let text = lines.join("\n");
+        assert!(text.contains("note: the OS keychain also holds a key"), "{text}");
+        assert!(!text.contains("abcdefgh-test-key"), "{text}");
+        assert_eq!(value["notes"].as_array().map(Vec::len), Some(1));
+        let (value, lines) = show_with(&settings, || KeychainLookup::Empty);
+        assert!(lines.iter().all(|line| !line.starts_with("note:")));
+        assert_eq!(value["notes"].as_array().map(Vec::len), Some(0));
+    }
+
+    #[test]
+    fn show_skips_the_keychain_lookup_when_the_key_is_not_from_the_environment() {
+        let (_dir, settings) = settings_with("keychain-source", None, Some("abcdefgh-chain-key"));
+        assert_eq!(settings.api_key_source(), ApiKeySource::Keychain);
+        let (_, lines) = show_with(&settings, || panic!("the keychain was read again"));
+        assert!(!lines.join("\n").contains("abcdefgh-chain-key"));
     }
 }

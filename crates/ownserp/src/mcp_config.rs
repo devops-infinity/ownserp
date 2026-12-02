@@ -1,11 +1,12 @@
-use std::io::{self, Write};
+use std::io;
 use std::path::{Path, PathBuf};
 
 use anyhow::Context;
 use clap::{Args, ValueEnum};
 use ownserp_core::serde_json::{self, Map, Value, json};
 
-use crate::exit::{self, CommandExit};
+use crate::exit::CommandExit;
+use crate::output::{report, write_output};
 
 const DEFAULT_NAME: &str = "ownserp";
 const DEFAULT_COMMAND: &str = "ownserp";
@@ -68,6 +69,7 @@ enum Transport {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Secrets {
     Inherited,
+    Forwarded,
     EnvReference,
     Placeholder,
 }
@@ -79,62 +81,89 @@ struct JsonShape {
     http_marker: Option<&'static str>,
 }
 
+#[derive(Debug, Clone, Copy)]
+struct Profile {
+    label: &'static str,
+    destination: &'static str,
+    secrets: Secrets,
+    shape: JsonShape,
+}
+
 #[derive(Debug, PartialEq, Eq)]
 struct Entry {
     body: String,
     note: String,
 }
 
+const fn shape(
+    servers_key: &'static str,
+    stdio_type: bool,
+    http_marker: Option<&'static str>,
+) -> JsonShape {
+    JsonShape {
+        servers_key,
+        stdio_type,
+        http_marker,
+    }
+}
+
 impl Client {
-    const fn label(self) -> &'static str {
-        match self {
-            Self::ClaudeCode => "Claude Code",
-            Self::ClaudeDesktop => "Claude Desktop",
-            Self::Codex => "Codex",
-            Self::Cursor => "Cursor",
-            Self::Vscode => "VS Code",
-            Self::Windsurf => "Windsurf",
-            Self::Zed => "Zed",
-            Self::CommandCode => "Command Code",
-        }
-    }
-
-    const fn destination(self) -> &'static str {
-        match self {
-            Self::ClaudeCode => "merge it into .mcp.json at the project root",
-            Self::ClaudeDesktop => "merge it into claude_desktop_config.json",
-            Self::Codex => "add it to ~/.codex/config.toml or a project .codex/config.toml",
-            Self::Cursor => "merge it into ~/.cursor/mcp.json or a project .cursor/mcp.json",
-            Self::Vscode => "merge it into .vscode/mcp.json in the workspace",
-            Self::Windsurf => {
-                "merge it into ~/.config/devin/mcp_config.json, or %APPDATA%\\devin\\mcp_config.json on Windows"
-            }
-            Self::Zed => "merge it into the Zed settings.json",
-            Self::CommandCode => "run it in the project folder",
-        }
-    }
-
-    const fn secrets(self) -> Secrets {
-        match self {
-            Self::ClaudeCode | Self::Codex | Self::CommandCode => Secrets::Inherited,
-            Self::Cursor | Self::Vscode | Self::Windsurf => Secrets::EnvReference,
-            Self::ClaudeDesktop | Self::Zed => Secrets::Placeholder,
-        }
-    }
-
-    const fn shape(self) -> JsonShape {
-        let (servers_key, stdio_type, http_marker) = match self {
-            Self::ClaudeCode | Self::ClaudeDesktop => ("mcpServers", false, Some("type")),
-            Self::Cursor | Self::Codex => ("mcpServers", false, None),
-            Self::Windsurf => ("mcpServers", false, Some("transport")),
-            Self::Vscode => ("servers", true, Some("type")),
-            Self::Zed => ("context_servers", false, None),
-            Self::CommandCode => ("mcpServers", true, Some("type")),
+    const fn profile(self) -> Profile {
+        let (label, destination, secrets, shape) = match self {
+            Self::ClaudeCode => (
+                "Claude Code",
+                "merge it into .mcp.json at the project root",
+                Secrets::Inherited,
+                shape("mcpServers", false, Some("type")),
+            ),
+            Self::ClaudeDesktop => (
+                "Claude Desktop",
+                "merge it into claude_desktop_config.json",
+                Secrets::Placeholder,
+                shape("mcpServers", false, Some("type")),
+            ),
+            Self::Codex => (
+                "Codex",
+                "add it to ~/.codex/config.toml or a project .codex/config.toml",
+                Secrets::Forwarded,
+                shape("mcpServers", false, None),
+            ),
+            Self::Cursor => (
+                "Cursor",
+                "merge it into ~/.cursor/mcp.json or a project .cursor/mcp.json",
+                Secrets::EnvReference,
+                shape("mcpServers", false, None),
+            ),
+            Self::Vscode => (
+                "VS Code",
+                "merge it into .vscode/mcp.json in the workspace",
+                Secrets::EnvReference,
+                shape("servers", true, Some("type")),
+            ),
+            Self::Windsurf => (
+                "Windsurf",
+                "merge it into ~/.config/devin/mcp_config.json, or %APPDATA%\\devin\\mcp_config.json on Windows",
+                Secrets::EnvReference,
+                shape("mcpServers", false, Some("transport")),
+            ),
+            Self::Zed => (
+                "Zed",
+                "merge it into the Zed settings.json",
+                Secrets::Placeholder,
+                shape("context_servers", false, None),
+            ),
+            Self::CommandCode => (
+                "Command Code",
+                "run it in the project folder",
+                Secrets::Inherited,
+                shape("mcpServers", true, Some("type")),
+            ),
         };
-        JsonShape {
-            servers_key,
-            stdio_type,
-            http_marker,
+        Profile {
+            label,
+            destination,
+            secrets,
+            shape,
         }
     }
 }
@@ -142,7 +171,7 @@ impl Client {
 impl Secrets {
     fn api_key(self) -> Option<String> {
         match self {
-            Self::Inherited => None,
+            Self::Inherited | Self::Forwarded => None,
             Self::EnvReference => Some(format!("${{env:{API_KEY_VAR}}}")),
             Self::Placeholder => Some(KEY_PLACEHOLDER.to_owned()),
         }
@@ -150,9 +179,37 @@ impl Secrets {
 
     fn authorization(self) -> String {
         match self {
-            Self::Inherited => format!("Bearer ${{{BEARER_TOKEN_VAR}}}"),
+            Self::Inherited | Self::Forwarded => format!("Bearer ${{{BEARER_TOKEN_VAR}}}"),
             Self::EnvReference => format!("Bearer ${{env:{BEARER_TOKEN_VAR}}}"),
             Self::Placeholder => format!("Bearer {TOKEN_PLACEHOLDER}"),
+        }
+    }
+
+    fn key_note(self, label: &str) -> String {
+        match self {
+            Self::Forwarded => format!(
+                "env_vars passes {API_KEY_VAR} from the environment {label} starts with; when it is unset, the server uses the key stored with ownserp config set-api-key"
+            ),
+            Self::Inherited => format!(
+                "{label} passes its own environment to the server, so set {API_KEY_VAR} where {label} starts, or store the key once with ownserp config set-api-key"
+            ),
+            Self::EnvReference => format!(
+                "the entry reads {API_KEY_VAR} from the environment {label} starts with; when that is empty, the server uses the key stored with ownserp config set-api-key"
+            ),
+            Self::Placeholder => format!(
+                "replace \"{KEY_PLACEHOLDER}\" with your Serper API key before saving, or delete the env block and store the key once with ownserp config set-api-key"
+            ),
+        }
+    }
+
+    fn token_note(self, label: &str) -> String {
+        match self {
+            Self::Placeholder => format!(
+                "replace \"{TOKEN_PLACEHOLDER}\" with one of the tokens in the server's OWNSERP_BEARER_TOKENS before saving"
+            ),
+            Self::Inherited | Self::Forwarded | Self::EnvReference => format!(
+                "set {BEARER_TOKEN_VAR} where {label} starts to one of the tokens in the server's OWNSERP_BEARER_TOKENS"
+            ),
         }
     }
 }
@@ -160,13 +217,9 @@ impl Secrets {
 pub(crate) fn run(args: McpConfigArgs) -> anyhow::Result<()> {
     let transport = transport_of(args.client, args.command, args.url, std::env::current_exe)?;
     let entry = render(args.client, &args.name, &transport)?;
-    crate::write_output(io::stdout().lock(), entry.body.as_bytes())?;
-    let _ = writeln!(io::stderr(), "ownserp: {}", entry.note);
+    write_output(io::stdout().lock(), entry.body.as_bytes())?;
+    report(&entry.note);
     Ok(())
-}
-
-fn bad_arguments(message: String) -> anyhow::Error {
-    CommandExit::error(exit::USAGE, message)
 }
 
 fn transport_of(
@@ -181,31 +234,40 @@ fn transport_of(
     }
     let command = match command {
         Some(command) => command,
-        None if client == Client::ClaudeDesktop => {
-            let binary = current_exe().context("finding the path of this binary")?;
-            binary
-                .to_str()
-                .map(str::to_owned)
-                .ok_or_else(|| {
-                    bad_arguments(format!(
-                        "the path of this binary, {}, is not valid UTF-8; pass --command with an absolute path",
-                        binary.display()
-                    ))
-                })?
-        }
-        None => DEFAULT_COMMAND.to_owned(),
+        None => default_command(client, current_exe)?,
     };
+    validate_command(client, &command)?;
+    Ok(Transport::Stdio { command })
+}
+
+fn default_command(
+    client: Client,
+    current_exe: impl FnOnce() -> io::Result<PathBuf>,
+) -> anyhow::Result<String> {
+    if client != Client::ClaudeDesktop {
+        return Ok(DEFAULT_COMMAND.to_owned());
+    }
+    let binary = current_exe().context("finding the path of this binary")?;
+    binary.to_str().map(str::to_owned).ok_or_else(|| {
+        CommandExit::usage(format!(
+            "the path of this binary, {}, is not valid UTF-8; pass --command with an absolute path",
+            binary.display()
+        ))
+    })
+}
+
+fn validate_command(client: Client, command: &str) -> anyhow::Result<()> {
     if command.is_empty() || command.chars().any(char::is_control) {
-        return Err(bad_arguments(
-            "--command needs a path without control characters".to_owned(),
+        return Err(CommandExit::usage(
+            "--command needs a path without control characters",
         ));
     }
-    if client == Client::ClaudeDesktop && !Path::new(&command).is_absolute() {
-        return Err(bad_arguments(format!(
+    if client == Client::ClaudeDesktop && !Path::new(command).is_absolute() {
+        return Err(CommandExit::usage(format!(
             "Claude Desktop does not inherit the shell PATH, so {command} would not start; pass --command with the absolute path that command -v ownserp prints"
         )));
     }
-    Ok(Transport::Stdio { command })
+    Ok(())
 }
 
 fn validate_url(url: &str) -> anyhow::Result<()> {
@@ -217,14 +279,14 @@ fn validate_url(url: &str) -> anyhow::Result<()> {
             .chars()
             .any(|character| character.is_whitespace() || character.is_control());
     if !is_clean {
-        return Err(bad_arguments(format!(
+        return Err(CommandExit::usage(format!(
             "--url needs an http:// or https:// URL without spaces, for example http://127.0.0.1:8777/mcp; got {url:?}"
         )));
     }
     if let Some(rest) = plain
         && !is_loopback_authority(rest)
     {
-        return Err(bad_arguments(format!(
+        return Err(CommandExit::usage(format!(
             "--url sends the bearer token in plain text to {url}; use https:// for a host beyond this machine, or http:// only with 127.0.0.1, localhost, or [::1]"
         )));
     }
@@ -261,7 +323,7 @@ fn validate_name(name: &str) -> anyhow::Result<()> {
     if is_valid {
         Ok(())
     } else {
-        Err(bad_arguments(format!(
+        Err(CommandExit::usage(format!(
             "--name takes 1 to {MAX_NAME_LENGTH} letters, digits, - and _; got {name:?}"
         )))
     }
@@ -270,8 +332,8 @@ fn validate_name(name: &str) -> anyhow::Result<()> {
 fn render(client: Client, name: &str, transport: &Transport) -> anyhow::Result<Entry> {
     validate_name(name)?;
     if client == Client::ClaudeDesktop && matches!(transport, Transport::Http { .. }) {
-        return Err(bad_arguments(
-            "claude_desktop_config.json holds stdio servers only; drop --url to print the stdio entry".to_owned(),
+        return Err(CommandExit::usage(
+            "claude_desktop_config.json holds stdio servers only; drop --url to print the stdio entry",
         ));
     }
     let body = match client {
@@ -288,7 +350,7 @@ fn render(client: Client, name: &str, transport: &Transport) -> anyhow::Result<E
             servers.insert(name.to_owned(), server_entry(client, transport));
             let mut document = Map::new();
             document.insert(
-                client.shape().servers_key.to_owned(),
+                client.profile().shape.servers_key.to_owned(),
                 Value::Object(servers),
             );
             let mut text = serde_json::to_string_pretty(&Value::Object(document))?;
@@ -303,8 +365,7 @@ fn render(client: Client, name: &str, transport: &Transport) -> anyhow::Result<E
 }
 
 fn server_entry(client: Client, transport: &Transport) -> Value {
-    let shape = client.shape();
-    let secrets = client.secrets();
+    let Profile { secrets, shape, .. } = client.profile();
     let mut entry = Map::new();
     match transport {
         Transport::Stdio { command } => {
@@ -359,33 +420,23 @@ fn shell_quote(text: &str) -> String {
 }
 
 fn note(client: Client, transport: &Transport) -> String {
-    let label = client.label();
-    let secret = match (transport, client.secrets()) {
-        (Transport::Stdio { .. }, _) if client == Client::Codex => format!(
-            "env_vars passes {API_KEY_VAR} from the environment Codex starts with; when it is unset, the server uses the key stored with ownserp config set-api-key"
-        ),
-        (Transport::Stdio { .. }, Secrets::Inherited) => format!(
-            "{label} passes its own environment to the server, so set {API_KEY_VAR} where {label} starts, or store the key once with ownserp config set-api-key"
-        ),
-        (Transport::Stdio { .. }, Secrets::EnvReference) => format!(
-            "the entry reads {API_KEY_VAR} from the environment {label} starts with; when that is empty, the server uses the key stored with ownserp config set-api-key"
-        ),
-        (Transport::Stdio { .. }, Secrets::Placeholder) => format!(
-            "replace \"{KEY_PLACEHOLDER}\" with your Serper API key before saving, or delete the env block and store the key once with ownserp config set-api-key"
-        ),
-        (Transport::Http { .. }, Secrets::Placeholder) => format!(
-            "replace \"{TOKEN_PLACEHOLDER}\" with one of the tokens in the server's OWNSERP_BEARER_TOKENS before saving"
-        ),
-        (Transport::Http { .. }, _) => format!(
-            "set {BEARER_TOKEN_VAR} where {label} starts to one of the tokens in the server's OWNSERP_BEARER_TOKENS"
-        ),
+    let Profile {
+        label,
+        destination,
+        secrets,
+        ..
+    } = client.profile();
+    let secret = match transport {
+        Transport::Stdio { .. } => secrets.key_note(label),
+        Transport::Http { .. } => secrets.token_note(label),
     };
-    format!("{}; {secret}", client.destination())
+    format!("{destination}; {secret}")
 }
 
 #[cfg(test)]
 mod tests {
     use clap::Parser;
+    use clap::error::ErrorKind;
 
     use super::*;
 
@@ -646,7 +697,7 @@ mod tests {
                     body.contains("SERPER_API_KEY") || body.contains("OWNSERP_BEARER_TOKEN");
                 let placeholder =
                     body.contains(KEY_PLACEHOLDER) || body.contains(TOKEN_PLACEHOLDER);
-                let inherited = client.secrets() == Secrets::Inherited
+                let inherited = client.profile().secrets == Secrets::Inherited
                     && matches!(transport, Transport::Stdio { .. });
                 assert!(keyed || placeholder || inherited, "{client:?}: {body}");
             }
@@ -742,20 +793,78 @@ mod tests {
         assert_eq!(parsed.args.command.as_deref(), Some("/bin/ownserp"));
         let defaults = Probe::try_parse_from(["probe", "--client", "zed"]).expect("parse");
         assert_eq!(defaults.args.name, "ownserp");
-        assert!(
-            Probe::try_parse_from([
-                "probe",
-                "--client",
-                "cursor",
-                "--url",
-                URL,
-                "--command",
-                "/bin/x"
-            ])
-            .is_err()
+        let refused = |words: &[&str]| {
+            Probe::try_parse_from(std::iter::once("probe").chain(words.iter().copied()))
+                .expect_err("refused")
+                .kind()
+        };
+        assert_eq!(
+            refused(&["--client", "cursor", "--url", URL, "--command", "/bin/x"]),
+            ErrorKind::ArgumentConflict
         );
-        assert!(Probe::try_parse_from(["probe", "--client", "emacs"]).is_err());
-        assert!(Probe::try_parse_from(["probe", "--tool", "zed"]).is_err());
-        assert!(Probe::try_parse_from(["probe", "--client", "zed", "--http", URL]).is_err());
+        assert_eq!(refused(&["--client", "emacs"]), ErrorKind::InvalidValue);
+        assert_eq!(refused(&["--tool", "zed"]), ErrorKind::UnknownArgument);
+        assert_eq!(
+            refused(&["--client", "zed", "--http", URL]),
+            ErrorKind::UnknownArgument
+        );
+    }
+
+    #[test]
+    fn the_command_defaults_per_client_and_is_checked_per_client() {
+        assert_eq!(
+            default_command(Client::Cursor, || Err(io::Error::other("unused"))).expect("default"),
+            "ownserp"
+        );
+        assert_eq!(
+            default_command(Client::ClaudeDesktop, || Ok(PathBuf::from("/opt/ownserp")))
+                .expect("binary"),
+            "/opt/ownserp"
+        );
+        let error = default_command(Client::ClaudeDesktop, || Err(io::Error::other("gone")))
+            .expect_err("no binary");
+        assert!(
+            error.to_string().contains("finding the path of this binary"),
+            "{error}"
+        );
+        let error = validate_command(Client::Zed, "own\nserp").expect_err("control");
+        assert_eq!(exit_code(&error), Some(2));
+        assert!(error.to_string().contains("--command"), "{error}");
+        let error = validate_command(Client::ClaudeDesktop, "ownserp").expect_err("relative");
+        assert!(error.to_string().contains("absolute path"), "{error}");
+        assert!(validate_command(Client::ClaudeDesktop, "/opt/ownserp").is_ok());
+        assert!(validate_command(Client::Zed, "ownserp").is_ok());
+    }
+
+    #[test]
+    fn each_note_names_the_destination_and_the_secret_step() {
+        let codex = note(Client::Codex, &stdio("ownserp"));
+        assert!(codex.starts_with("add it to ~/.codex/config.toml"), "{codex}");
+        assert!(
+            codex.contains("env_vars passes SERPER_API_KEY from the environment Codex starts with"),
+            "{codex}"
+        );
+        let codex = note(Client::Codex, &http());
+        assert!(
+            codex.contains("set OWNSERP_BEARER_TOKEN where Codex starts"),
+            "{codex}"
+        );
+        let claude = note(Client::ClaudeCode, &stdio("ownserp"));
+        assert!(
+            claude.contains("Claude Code passes its own environment to the server"),
+            "{claude}"
+        );
+        let cursor = note(Client::Cursor, &stdio("ownserp"));
+        assert!(
+            cursor.contains("reads SERPER_API_KEY from the environment Cursor starts with"),
+            "{cursor}"
+        );
+        for client in Client::value_variants() {
+            let profile = client.profile();
+            for transport in [stdio("ownserp"), http()] {
+                let text = note(*client, &transport);
+                assert!(text.starts_with(profile.destination), "{client:?}: {text}");
+            }
+        }
     }
 }

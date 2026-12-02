@@ -6,7 +6,7 @@ use ownserp_core::{Error, Ledger, LedgerInspection, LedgerState, Overrides, Sett
 
 use crate::cli::{AuditAction, AuditArgs};
 use crate::exit::{self, CommandExit};
-use crate::output::{emit, emit_lines, finish_after_print};
+use crate::output::{emit, emit_lines, finish_after_print, print};
 
 const LEDGER_FILE: &str = "calls.jsonl";
 
@@ -14,26 +14,19 @@ pub(crate) fn run(args: AuditArgs) -> anyhow::Result<()> {
     match args.action {
         AuditAction::Verify {
             ledger_file,
-            profile,
-            ledger_dir,
+            paths,
             json,
         } => {
-            let outcome = verification(ledger_file, overrides(profile, ledger_dir));
-            let result = outcome.result();
-            let printed = if json {
-                emit(&outcome.to_json().to_string())
-            } else {
-                emit_lines(&outcome.text_lines())
-            };
-            finish_after_print(result, printed)
+            let outcome = verification(ledger_file, paths.into_overrides());
+            let printed = print(json, &outcome.to_json(), &outcome.text_lines());
+            finish_after_print(outcome.result(), printed)
         }
         AuditAction::Rotate {
             ledger_file,
-            profile,
-            ledger_dir,
+            paths,
             archive_damaged,
         } => {
-            let path = resolve(ledger_file, overrides(profile, ledger_dir))?;
+            let path = resolve(ledger_file, paths.into_overrides())?;
             let (rows, archive) = if archive_damaged {
                 ownserp_core::rotate_damaged(&path).context("archiving the damaged ledger")?
             } else {
@@ -51,12 +44,8 @@ pub(crate) fn run(args: AuditArgs) -> anyhow::Result<()> {
             ])?;
             Ok(())
         }
-        AuditAction::Remove {
-            profile,
-            ledger_dir,
-            yes,
-        } => remove(
-            &Settings::ledger_dir_only(overrides(profile, ledger_dir))
+        AuditAction::Remove { paths, yes } => remove(
+            &Settings::ledger_dir_only(paths.into_overrides())
                 .context("resolving the ledger directory")?,
             yes,
         ),
@@ -75,8 +64,7 @@ fn remove(dir: &Path, yes: bool) -> anyhow::Result<()> {
             .map(|path| format!("would remove {}", path.display()))
             .collect();
         emit_lines(&lines)?;
-        return Err(CommandExit::error(
-            exit::USAGE,
+        return Err(CommandExit::usage(
             "nothing was removed; pass --yes to remove the files listed above",
         ));
     }
@@ -221,14 +209,6 @@ impl Verification {
     }
 }
 
-fn overrides(profile: Option<PathBuf>, ledger_dir: Option<PathBuf>) -> Overrides {
-    Overrides {
-        profile,
-        ledger_dir,
-        ..Overrides::default()
-    }
-}
-
 fn resolve(ledger_file: Option<PathBuf>, overrides: Overrides) -> anyhow::Result<PathBuf> {
     match ledger_file {
         Some(path) => Ok(path),
@@ -248,7 +228,7 @@ fn next_write_message(path: &Path) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::cli::{AuditAction, AuditArgs};
+    use crate::cli::{AuditAction, AuditArgs, PathArgs};
     use crate::scratch::scratch_folder;
     use ownserp_core::{CallRecord, Ledger};
 
@@ -256,8 +236,7 @@ mod tests {
         AuditArgs {
             action: AuditAction::Verify {
                 ledger_file: Some(ledger_file),
-                profile: None,
-                ledger_dir: None,
+                paths: PathArgs::default(),
                 json: false,
             },
         }
@@ -267,8 +246,7 @@ mod tests {
         AuditArgs {
             action: AuditAction::Rotate {
                 ledger_file: Some(ledger_file),
-                profile: None,
-                ledger_dir: None,
+                paths: PathArgs::default(),
                 archive_damaged: false,
             },
         }
@@ -295,7 +273,6 @@ mod tests {
     fn verify_then_rotate_moves_the_file_and_leaves_the_chain_valid() {
         let dir = scratch_folder("audit", "rotate");
         let path = dir.join("calls.jsonl");
-        let _ = std::fs::remove_file(&path);
         {
             let ledger = Ledger::open(&path).expect("ledger");
             ledger.append(record()).expect("append");
@@ -308,7 +285,6 @@ mod tests {
             .filter_map(Result::ok)
             .any(|entry| entry.file_name() != "calls.jsonl");
         assert!(archived, "an archive must exist");
-        std::fs::remove_dir_all(&dir).expect("cleanup");
     }
 
     #[test]
@@ -342,7 +318,7 @@ mod tests {
             Some(exit::USAGE)
         );
         assert!(ledger.exists() && archive.exists());
-        std::fs::remove_dir_all(&dir).expect("cleanup");
+        std::fs::remove_dir_all(&dir).expect("remove the folder");
         assert!(planned_removals(&dir).expect("missing folder").is_empty());
         assert!(remove(&dir, false).is_ok());
     }
@@ -358,7 +334,6 @@ mod tests {
         let outcome = planned_removals(&dir);
         let refused = remove(&dir, false);
         std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).expect("chmod");
-        std::fs::remove_dir_all(&dir).expect("cleanup");
         if readable_anyway {
             return;
         }
@@ -372,26 +347,9 @@ mod tests {
     }
 
     #[test]
-    fn verifying_a_missing_named_ledger_in_a_missing_folder_is_an_error() {
-        let path = scratch_folder("audit", "missing-folder")
-            .join("ledger")
-            .join("ownserp-missing.jsonl");
-        let outcome = run(verify_args(path));
-        assert!(outcome.is_err());
-    }
-
-    #[test]
-    fn verifying_a_missing_named_ledger_is_an_error() {
-        let path = scratch_folder("audit", "missing-verify").join("calls.jsonl");
-        let outcome = run(verify_args(path));
-        assert!(outcome.is_err());
-    }
-
-    #[test]
     fn a_verified_ledger_reads_as_one_json_document() {
         let dir = scratch_folder("audit", "json");
         let path = dir.join("calls.jsonl");
-        let _ = std::fs::remove_file(&path);
         {
             let ledger = Ledger::open(&path).expect("ledger");
             ledger.append(record()).expect("append");
@@ -403,7 +361,6 @@ mod tests {
         assert_eq!(value["exists"], true);
         assert!(value["error"].is_null());
         assert!(outcome.result().is_ok());
-        std::fs::remove_dir_all(&dir).expect("cleanup");
     }
 
     #[test]
@@ -418,24 +375,76 @@ mod tests {
         let error = outcome.result().expect_err("broken");
         let code = error.downcast_ref::<CommandExit>().map(|exit| exit.code);
         assert_eq!(code, Some(exit::FAILURE));
-        std::fs::remove_dir_all(&dir).expect("cleanup");
+    }
+
+    fn exit_code_of(error: &anyhow::Error) -> Option<u8> {
+        error.downcast_ref::<CommandExit>().map(|exit| exit.code)
     }
 
     #[test]
-    fn a_missing_named_ledger_reads_as_unverified_json() {
-        let path = scratch_folder("audit", "missing-json").join("calls.jsonl");
-        let outcome = verification(Some(path), Overrides::default());
+    fn a_missing_named_ledger_fails_and_names_its_path() {
+        let dir = scratch_folder("audit", "missing");
+        for path in [
+            dir.join("calls.jsonl"),
+            dir.join("ledger").join("ownserp-missing.jsonl"),
+        ] {
+            let outcome = verification(Some(path.clone()), Overrides::default());
+            let text = outcome.text_lines().join("\n");
+            assert!(text.contains(&path.display().to_string()), "{text}");
+            let value = outcome.to_json();
+            assert_eq!(value["verified"], false);
+            assert_eq!(value["exists"], false);
+            assert_eq!(value["path"], path.display().to_string());
+            assert_eq!(value["error"]["code"], "ownserp.ledger_fault");
+            let error = run(verify_args(path)).expect_err("missing");
+            assert_eq!(exit_code_of(&error), Some(exit::FAILURE));
+        }
+    }
+
+    #[test]
+    fn rotating_a_missing_ledger_fails_and_names_its_path() {
+        let dir = scratch_folder("audit", "rotate-missing");
+        let path = dir.join("calls.jsonl");
+        let error = run(rotate_args(path.clone())).expect_err("missing");
+        let message = format!("{error:#}");
+        assert!(message.contains("rotating the ledger"), "{message}");
+        assert!(message.contains(&path.display().to_string()), "{message}");
+        let core = error.downcast_ref::<Error>().expect("core error");
+        assert_eq!(exit::code_for_error(core), exit::FAILURE);
+    }
+
+    #[test]
+    fn an_unresolved_ledger_directory_fails_with_the_mapped_code() {
+        let dir = scratch_folder("audit", "unresolved");
+        let paths = PathArgs {
+            profile: Some(dir.join("absent.toml")),
+            ledger_dir: None,
+        };
+        let outcome = verification(None, paths.into_overrides());
+        assert!(matches!(outcome, Verification::Unresolved(_)), "{outcome:?}");
+        let text = outcome.text_lines().join("\n");
+        assert!(text.contains("could not be resolved"), "{text}");
+        assert!(text.contains("next step: "), "{text}");
         let value = outcome.to_json();
         assert_eq!(value["verified"], false);
-        assert_eq!(value["exists"], false);
-        assert_eq!(value["error"]["code"], "ownserp.ledger_fault");
-        assert!(outcome.result().is_err());
+        assert!(value["path"].is_null(), "{value}");
+        assert!(value["state"].is_null(), "{value}");
+        assert_eq!(value["error"]["code"], "ownserp.config_error");
+        let error = outcome.result().expect_err("unresolved");
+        assert_eq!(exit_code_of(&error), Some(exit::FAILURE));
     }
 
     #[test]
-    fn rotating_a_missing_ledger_reports_an_error() {
-        let path = scratch_folder("audit", "missing").join("calls.jsonl");
-        let outcome = run(rotate_args(path));
-        assert!(outcome.is_err());
+    fn a_partial_remove_names_what_is_gone_and_fails() {
+        let dir = scratch_folder("audit", "partial-remove");
+        let key = dir.join("args.key");
+        std::fs::write(&key, [7_u8; 32]).expect("seed key");
+        std::fs::create_dir_all(dir.join("calls.jsonl").join("inner")).expect("blocking folder");
+        let error = remove(&dir, true).expect_err("partial");
+        let message = format!("{error:#}");
+        assert!(message.contains("stopped after 1 of them"), "{message}");
+        assert!(message.contains("calls.jsonl"), "{message}");
+        assert!(error.downcast_ref::<CommandExit>().is_none(), "{message}");
+        assert!(!key.exists(), "the removable file stayed");
     }
 }
