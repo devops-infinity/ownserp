@@ -17,6 +17,10 @@ publishing, so the published package is not byte-identical to the
 ownserp-npm-package.tar.gz listed in the signed sha256.sum. The version and
 the files are the same.
 
+It packs the package with npm pack, publishes that exact tarball, and writes
+its SHA-256 line to dist/ownserp-npm.sha256 and to stdout. Attach that file to
+the GitHub release after the publish.
+
 Needs Node.js 22 or newer, and a dist/ packaged from the current commit.
 
   --dry-run  pack and print the file list, publish nothing
@@ -45,9 +49,13 @@ require_tool npm "install Node.js 22 or newer"
 require_tool jq "run: brew install jq"
 
 TEMP_FILES=()
+PACK_DIR=""
 cleanup() {
 	if ((${#TEMP_FILES[@]})); then
 		rm -f -- "${TEMP_FILES[@]}"
+	fi
+	if [[ -n "$PACK_DIR" ]]; then
+		rm -rf -- "$PACK_DIR"
 	fi
 }
 trap cleanup EXIT
@@ -87,8 +95,14 @@ fi
 LOG="$(mktemp "${TMPDIR:-/tmp}/ownserp-npm-publish.XXXXXX")"
 TEMP_FILES+=("$LOG")
 
-log_line INFO "publishing $PACKAGE_NAME $PACKAGE_VERSION"
-if ! npm publish "$PACKAGE_DIR" --access public 2>&1 | tee "$LOG"; then
+PACK_DIR="$(mktemp -d "${TMPDIR:-/tmp}/ownserp-npm-pack.XXXXXX")"
+TARBALL_NAME="$(npm pack "$PACKAGE_DIR" --pack-destination "$PACK_DIR" --json | jq -r '.[0].filename // empty')" ||
+	die "npm pack failed; read the output above"
+TARBALL="$PACK_DIR/${TARBALL_NAME##*/}"
+[[ -n "$TARBALL_NAME" && -f "$TARBALL" ]] || die "npm pack did not write a tarball to $PACK_DIR"
+
+log_line INFO "publishing $PACKAGE_NAME $PACKAGE_VERSION from ${TARBALL##*/}"
+if ! npm publish "$TARBALL" --access public 2>&1 | tee "$LOG"; then
 	if grep -q EOTP "$LOG"; then
 		die "npm asked for a one-time code; run tools/npm-auth-setup.sh once with a granular token that bypasses two-factor authentication"
 	fi
@@ -102,3 +116,12 @@ for _ in $(seq 1 24); do
 done
 [[ "$registry_version" == "$PACKAGE_VERSION" ]] || die "npm accepted the publish but the registry still answers ${registry_version:-nothing} for $PACKAGE_VERSION after 240 seconds"
 log_line SUCCESS "published $PACKAGE_NAME $PACKAGE_VERSION"
+
+CHECKSUM_FILE="$REPO/dist/ownserp-npm.sha256"
+CHECKSUM_TMP="$(mktemp "$REPO/dist/.ownserp-npm.sha256.XXXXXX")"
+TEMP_FILES+=("$CHECKSUM_TMP")
+sha256_line_of "$TARBALL" >"$CHECKSUM_TMP"
+chmod 644 "$CHECKSUM_TMP"
+mv "$CHECKSUM_TMP" "$CHECKSUM_FILE"
+cat "$CHECKSUM_FILE"
+log_line INFO "attach it with: gh release upload v$PACKAGE_VERSION dist/ownserp-npm.sha256"

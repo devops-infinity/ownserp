@@ -59,6 +59,7 @@ BINARY
 	fake_tool cargo 'echo "cargo $*" >>"$CALL_LOG"
 [ "$1" != "${FAKE_CARGO_FAILS_ON:-none}" ] || exit 1'
 	fake_tool rustc 'echo "host: x86_64-unknown-linux-gnu"'
+	fake_tool cargo-auditable 'exit 0'
 	fake_tool cargo-zigbuild 'exit 0'
 	fake_tool zig 'exit 0'
 	fake_tool zip 'echo "zip $*" >>"$CALL_LOG"
@@ -147,7 +148,7 @@ log_position() {
 
 @test "package stops on a missing tool before the gate runs" {
 	local tool
-	for tool in dist cargo-zigbuild zig zip; do
+	for tool in dist cargo-auditable cargo-zigbuild zig zip; do
 		package_repository
 		rm -f "$FAKE_BIN/$tool"
 		run release_run --package

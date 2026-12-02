@@ -289,6 +289,33 @@ publish_repository() {
 	[ "$status" -ne 0 ]
 }
 
+@test "publish-npm publishes the packed tarball and writes its sha256 to dist" {
+	publish_repository
+	fake_tool npm 'echo "npm $*" >>"$CALL_LOG"
+case "$1" in
+pack)
+	dest=""
+	while [ $# -gt 0 ]; do
+		[ "$1" = "--pack-destination" ] && dest="$2"
+		shift
+	done
+	printf tarball >"$dest/devops-infinity-ownserp-1.2.3.tgz"
+	printf "[{\"filename\":\"devops-infinity-ownserp-1.2.3.tgz\"}]\n"
+	;;
+view) echo 1.2.3 ;;
+esac'
+	printf tarball >"$BATS_TEST_TMPDIR/expected.tgz"
+	local expected
+	expected="$(sha256_hex "$BATS_TEST_TMPDIR/expected.tgz")  devops-infinity-ownserp-1.2.3.tgz"
+	PATH="$FAKE_BIN:$PATH" run "$PUBLISH_ROOT/tools/publish-npm.sh"
+	[ "$status" -eq 0 ]
+	[ "$(<"$PUBLISH_ROOT/dist/ownserp-npm.sha256")" = "$expected" ]
+	[[ "$output" == *"$expected"* ]]
+	grep -q '^npm publish .*/devops-infinity-ownserp-1.2.3.tgz --access public$' "$CALL_LOG"
+	[ "$(grep -n -m 1 '^npm pack ' "$CALL_LOG" | cut -d: -f1)" -lt "$(grep -n -m 1 '^npm publish ' "$CALL_LOG" | cut -d: -f1)" ]
+	[ -z "$(find "$PUBLISH_ROOT/dist" -name '.ownserp-npm.sha256.*')" ]
+}
+
 @test "publish-npm takes the package and registry names from the workspace repository" {
 	publish_repository "@example-org/example" "https://github.com/example-org/example"
 	PATH="$FAKE_BIN:$PATH" run "$PUBLISH_ROOT/tools/publish-npm.sh" --dry-run
@@ -386,14 +413,159 @@ fi'
 	[ -z "$(find "$HOME" -maxdepth 1 -name '.npmrc.*')" ]
 }
 
+WORKFLOW_FILE=".github/workflows/release.yml"
+
+workflow_step_script() {
+	awk -v step="- name: $1" '
+		index($0, step) == 7 { in_step = 1; next }
+		in_step && /^      - name: / { exit }
+		in_step && /^        run: [|]$/ { in_run = 1; next }
+		in_run && /^          / { print substr($0, 11); next }
+		in_run && /^$/ { print ""; next }
+		in_run { exit }
+	' "$REPO/$WORKFLOW_FILE"
+}
+
+workflow_step_line() {
+	grep -n -m 1 -F -- "- name: $1" "$REPO/$WORKFLOW_FILE" | cut -d: -f1
+}
+
+sha256_hex() {
+	if command -v sha256sum >/dev/null 2>&1; then
+		sha256sum "$1" | awk '{print $1}'
+	else
+		shasum -a 256 "$1" | awk '{print $1}'
+	fi
+}
+
 @test "the release workflow validates the tag and publishes from a draft" {
-	grep -q 'cancel-in-progress: false' "$REPO/.github/workflows/release.yml"
-	grep -q 'persist-credentials: false' "$REPO/.github/workflows/release.yml"
-	grep -qF "gh release create \"\$TAG\" --draft" "$REPO/.github/workflows/release.yml"
-	grep -qF "gh release edit \"\$TAG\" --draft=false" "$REPO/.github/workflows/release.yml"
-	grep -qF "[[ \"\$TAG\" =~ ^v[0-9]+\.[0-9]+\.[0-9]+\$ ]]" "$REPO/.github/workflows/release.yml"
-	grep -q '::warning::MINISIGN_KEY is not set' "$REPO/.github/workflows/release.yml"
-	grep -q '>> "dist/sha256.sum"' "$REPO/.github/workflows/release.yml"
+	grep -q 'cancel-in-progress: false' "$REPO/$WORKFLOW_FILE"
+	grep -q 'persist-credentials: false' "$REPO/$WORKFLOW_FILE"
+	grep -qF "gh release create \"\$TAG\" --draft" "$REPO/$WORKFLOW_FILE"
+	grep -qF "gh release edit \"\$TAG\" --draft=false" "$REPO/$WORKFLOW_FILE"
+	grep -qF "[[ \"\$TAG\" =~ ^v[0-9]+\.[0-9]+\.[0-9]+\$ ]]" "$REPO/$WORKFLOW_FILE"
+	grep -q '>> "dist/sha256.sum"' "$REPO/$WORKFLOW_FILE"
+	run grep -n -e '--clobber' "$REPO/$WORKFLOW_FILE"
+	[ "$status" -eq 1 ]
+}
+
+@test "the release workflow pins every action by commit SHA" {
+	run awk '/^[[:space:]]*(- )?uses: / && $0 !~ /@[0-9a-f]{40}( |$)/' "$REPO/$WORKFLOW_FILE"
+	[ "$status" -eq 0 ]
+	[ -z "$output" ]
+}
+
+@test "the release workflow signing step fails without MINISIGN_KEY" {
+	local script="$BATS_TEST_TMPDIR/sign.sh"
+	workflow_step_script "Sign the checksums" >"$script"
+	[ -s "$script" ]
+	fake_tool sudo 'echo "sudo $*" >>"$CALL_LOG"'
+	fake_tool minisign 'echo "minisign $*" >>"$CALL_LOG"'
+	MINISIGN_KEY="" PATH="$FAKE_BIN:$PATH" run bash -e "$script"
+	[ "$status" -eq 1 ]
+	[[ "$output" == *"::error::MINISIGN_KEY is not set"* ]]
+	[ ! -e "$CALL_LOG" ]
+	grep -qF 'minisign -Vm dist/sha256.sum -p minisign.pub' "$script"
+	run grep -n '::warning::' "$script"
+	[ "$status" -eq 1 ]
+}
+
+release_step_run() {
+	local work="$BATS_TEST_TMPDIR/work" script="$BATS_TEST_TMPDIR/release-step.sh"
+	mkdir -p "$work/dist" "$BATS_TEST_TMPDIR/runner"
+	printf 'x\n' >"$work/dist/sha256.sum"
+	printf '# Changelog\n\n## [1.2.3] - 2026-01-01\n\n- Entry.\n\n## [1.2.2] - 2025-12-01\n' >"$work/CHANGELOG.md"
+	workflow_step_script "Create or update the release" >"$script"
+	fake_tool gh 'echo "gh $*" >>"$CALL_LOG"
+if [ "$1 $2" = "release view" ]; then
+	[ "$FAKE_GH_RELEASE" != none ] || exit 1
+	case "$*" in
+	*isDraft*) if [ "$FAKE_GH_RELEASE" = draft ]; then echo true; else echo false; fi ;;
+	esac
+fi
+exit 0'
+	FAKE_GH_RELEASE="$1" TAG=v1.2.3 RUNNER_TEMP="$BATS_TEST_TMPDIR/runner" GITHUB_REPOSITORY=example-org/example PATH="$FAKE_BIN:$PATH" \
+		run bash -c 'cd "$1" && bash -e "$2"' _ "$work" "$script"
+}
+
+@test "the release workflow refuses to upload to a published release" {
+	release_step_run published
+	[ "$status" -eq 1 ]
+	[[ "$output" == *"::error::release v1.2.3 is already published"* ]]
+	run grep -E '^gh release (upload|create|delete|edit)' "$CALL_LOG"
+	[ "$status" -eq 1 ]
+}
+
+@test "the release workflow replaces a leftover draft, then uploads and publishes" {
+	release_step_run draft
+	[ "$status" -eq 0 ]
+	[ "$(grep -n -m 1 '^gh release delete v1.2.3 --yes' "$CALL_LOG" | cut -d: -f1)" -lt "$(grep -n -m 1 '^gh release create v1.2.3 --draft' "$CALL_LOG" | cut -d: -f1)" ]
+	[ "$(grep -n -m 1 '^gh release create' "$CALL_LOG" | cut -d: -f1)" -lt "$(grep -n -m 1 '^gh release upload v1.2.3 dist/sha256.sum' "$CALL_LOG" | cut -d: -f1)" ]
+	[ "$(grep -n -m 1 '^gh release upload' "$CALL_LOG" | cut -d: -f1)" -lt "$(grep -n -m 1 '^gh release edit v1.2.3 --draft=false' "$CALL_LOG" | cut -d: -f1)" ]
+}
+
+@test "the release workflow creates a new draft when no release exists" {
+	release_step_run none
+	[ "$status" -eq 0 ]
+	grep -q '^gh release create v1.2.3 --draft' "$CALL_LOG"
+	grep -q '^gh release upload v1.2.3 dist/sha256.sum' "$CALL_LOG"
+	grep -q '^gh release edit v1.2.3 --draft=false' "$CALL_LOG"
+	run grep -q '^gh release delete' "$CALL_LOG"
+	[ "$status" -eq 1 ]
+}
+
+@test "the release workflow builds the SBOM from the Linux archive and lists it before signing" {
+	[ "$(workflow_step_line "Build the installers")" -lt "$(workflow_step_line "Build the SBOM")" ]
+	[ "$(workflow_step_line "Build the SBOM")" -lt "$(workflow_step_line "Sign the checksums")" ]
+	[ "$(workflow_step_line "Sign the checksums")" -lt "$(workflow_step_line "Create or update the release")" ]
+	local work="$BATS_TEST_TMPDIR/sbom-work" script="$BATS_TEST_TMPDIR/sbom-step.sh" stage="$BATS_TEST_TMPDIR/archive" epoch
+	workflow_step_script "Build the SBOM" >"$script"
+	mkdir -p "$work/dist" "$stage/ownserp-x86_64-unknown-linux-gnu" "$BATS_TEST_TMPDIR/runner"
+	printf '# lock\n' >"$work/Cargo.lock"
+	git -C "$work" init -q -b main
+	git -C "$work" add Cargo.lock
+	GIT_COMMITTER_DATE="2026-01-02T03:04:05Z" git -C "$work" -c user.name=t -c user.email=t@example.test -c commit.gpgsign=false commit -q -m one
+	epoch="$(git -C "$work" log -1 --format=%ct)"
+	cat >"$stage/ownserp-x86_64-unknown-linux-gnu/ownserp" <<'BINARY'
+#!/bin/sh
+echo "ownserp $* epoch=$SOURCE_DATE_EPOCH" >>"$CALL_LOG"
+out=""
+while [ $# -gt 0 ]; do
+	[ "$1" = "--output" ] && out="$2"
+	shift
+done
+printf '{"bomFormat":"CycloneDX","components":[{"name":"a"}]}\n' >"$out"
+BINARY
+	chmod +x "$stage/ownserp-x86_64-unknown-linux-gnu/ownserp"
+	tar -czf "$work/dist/ownserp-x86_64-unknown-linux-gnu.tar.gz" -C "$stage" ownserp-x86_64-unknown-linux-gnu
+	printf '0000  ownserp-installer.sh\n' >"$work/dist/sha256.sum"
+	if ! command -v sha256sum >/dev/null 2>&1; then
+		fake_tool sha256sum 'exec shasum -a 256 "$@"'
+	fi
+	TAG=v1.2.3 RUNNER_TEMP="$BATS_TEST_TMPDIR/runner" PATH="$FAKE_BIN:$PATH" run bash -c 'cd "$1" && bash -e "$2"' _ "$work" "$script"
+	[ "$status" -eq 0 ]
+	grep -qx "ownserp sbom --lockfile Cargo.lock --output dist/ownserp-1.2.3.cdx.json epoch=$epoch" "$CALL_LOG"
+	[ "$(tail -n 1 "$work/dist/sha256.sum")" = "$(sha256_hex "$work/dist/ownserp-1.2.3.cdx.json")  ownserp-1.2.3.cdx.json" ]
+	[ "$(head -n 1 "$work/dist/sha256.sum")" = "0000  ownserp-installer.sh" ]
+}
+
+@test "every cargo-dist pin names 0.34.0" {
+	[ "$(grep -c 'tool: cargo-dist@' "$REPO/$WORKFLOW_FILE")" -eq 2 ]
+	grep -qx 'cargo-dist-version = "0.34.0"' "$REPO/Cargo.toml"
+	grep -qF 'cargo install --locked cargo-dist --version 0.34.0' "$REPO/tools/release.sh"
+	grep -qF 'cargo install --locked cargo-dist --version 0.34.0' "$REPO/RELEASING.md"
+	run bash -c 'grep -ohE "cargo-dist(@| --version |-version = \"| )[0-9]+\.[0-9]+\.[0-9]+" "$@" | grep -oE "[0-9]+\.[0-9]+\.[0-9]+$" | sort -u' _ \
+		"$REPO/$WORKFLOW_FILE" "$REPO/Cargo.toml" "$REPO/tools/release.sh" "$REPO/RELEASING.md" "$REPO/README.md"
+	[ "$status" -eq 0 ]
+	[ "$output" = "0.34.0" ]
+}
+
+@test "dist builds every binary with cargo-auditable, locally and in the workflow" {
+	awk '/^\[/ { in_dist = ($0 == "[workspace.metadata.dist]") } in_dist' "$REPO/Cargo.toml" | grep -qx 'cargo-auditable = true'
+	[ "$(workflow_step_line "Install dist")" -lt "$(workflow_step_line "Install cargo-auditable")" ]
+	[ "$(workflow_step_line "Install cargo-auditable")" -lt "$(workflow_step_line "Build the target")" ]
+	grep -qE '^          tool: cargo-auditable@[0-9]+\.[0-9]+\.[0-9]+$' "$REPO/$WORKFLOW_FILE"
+	grep -qF 'require_tool cargo-auditable' "$REPO/tools/release.sh"
 }
 
 @test "the dist config does not promise a homebrew publish job" {

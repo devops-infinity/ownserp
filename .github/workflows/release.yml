@@ -72,7 +72,12 @@ jobs:
       - name: Install dist
         uses: taiki-e/install-action@1e29709c0ec63babbe8f266397a465f29a825f91 # v2
         with:
-          tool: cargo-dist@0.32.0
+          tool: cargo-dist@0.34.0
+
+      - name: Install cargo-auditable
+        uses: taiki-e/install-action@1e29709c0ec63babbe8f266397a465f29a825f91 # v2
+        with:
+          tool: cargo-auditable@0.7.8
 
       - name: Build the target
         shell: bash
@@ -110,7 +115,7 @@ jobs:
       - name: Install dist
         uses: taiki-e/install-action@1e29709c0ec63babbe8f266397a465f29a825f91 # v2
         with:
-          tool: cargo-dist@0.32.0
+          tool: cargo-dist@0.34.0
 
       - name: Download the target artifacts
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
@@ -127,6 +132,21 @@ jobs:
           dist build --tag="$TAG" --artifacts=global --no-local-paths
           mkdir -p dist
           find target/distrib -maxdepth 1 -type f -exec cp -p {} dist/ \;
+
+      - name: Build the SBOM
+        env:
+          TAG: ${{ inputs.tag || github.ref_name }}
+        run: |
+          VERSION="${TAG#v}"
+          TMP="$RUNNER_TEMP/sbom"
+          SBOM="dist/ownserp-$VERSION.cdx.json"
+          rm -rf "$TMP"
+          mkdir -p "$TMP"
+          tar -xzf "dist/ownserp-x86_64-unknown-linux-gnu.tar.gz" -C "$TMP"
+          SOURCE_DATE_EPOCH="$(git log -1 --format=%ct)" "$TMP/ownserp-x86_64-unknown-linux-gnu/ownserp" sbom --lockfile Cargo.lock --output "$SBOM" >/dev/null
+          jq -e '.bomFormat == "CycloneDX" and (.components | length > 0)' "$SBOM" >/dev/null || { echo "::error::$SBOM is not a CycloneDX document with components"; exit 1; }
+          HASH="$(sha256sum "$SBOM" | awk '{print $1}')"
+          printf '%s  %s\n' "$HASH" "ownserp-$VERSION.cdx.json" >> "dist/sha256.sum"
 
       - name: Build the MCPB bundle
         env:
@@ -150,8 +170,8 @@ jobs:
           MINISIGN_KEY: ${{ secrets.MINISIGN_KEY }}
         run: |
           if [ -z "$MINISIGN_KEY" ]; then
-            echo "::warning::MINISIGN_KEY is not set; sha256.sum stays unsigned"
-            exit 0
+            echo "::error::MINISIGN_KEY is not set; add the minisign secret key as the MINISIGN_KEY repository secret, because a release never ships unsigned checksums"
+            exit 1
           fi
           sudo apt-get update
           sudo apt-get install -y minisign
@@ -159,6 +179,7 @@ jobs:
           printf '%s\n' "$MINISIGN_KEY" > "$HOME/.minisign/minisign.key"
           chmod 600 "$HOME/.minisign/minisign.key"
           minisign -Sm dist/sha256.sum -s "$HOME/.minisign/minisign.key"
+          minisign -Vm dist/sha256.sum -p minisign.pub || { echo "::error::the signature does not verify against minisign.pub; MINISIGN_KEY must match the committed public key"; exit 1; }
           cp minisign.pub dist/minisign.pub
 
       - name: Create or update the release
@@ -170,9 +191,12 @@ jobs:
           NOTES="$RUNNER_TEMP/notes.md"
           sed -n "/^## \[$VERSION\]/,/^## \[/p" CHANGELOG.md | sed '$d' > "$NOTES"
           if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
-            gh release upload "$TAG" dist/* --clobber --repo "$GITHUB_REPOSITORY"
-          else
-            gh release create "$TAG" --draft --title "OwnSERP $VERSION" --notes-file "$NOTES" --repo "$GITHUB_REPOSITORY"
-            gh release upload "$TAG" dist/* --repo "$GITHUB_REPOSITORY"
+            if [ "$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json isDraft --jq .isDraft)" != "true" ]; then
+              echo "::error::release $TAG is already published; its assets are never replaced, so cut a new version instead"
+              exit 1
+            fi
+            gh release delete "$TAG" --yes --repo "$GITHUB_REPOSITORY"
           fi
+          gh release create "$TAG" --draft --title "OwnSERP $VERSION" --notes-file "$NOTES" --repo "$GITHUB_REPOSITORY"
+          gh release upload "$TAG" dist/* --repo "$GITHUB_REPOSITORY"
           gh release edit "$TAG" --draft=false --repo "$GITHUB_REPOSITORY"

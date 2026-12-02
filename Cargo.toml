@@ -112,7 +112,8 @@ debug-assertions = true
 overflow-checks = true
 
 [workspace.metadata.dist]
-cargo-dist-version = "0.32.0"
+cargo-dist-version = "0.34.0"
+cargo-auditable = true
 ci = ["github"]
 allow-dirty = ["ci"]
 installers = ["shell", "powershell", "homebrew", "npm"]

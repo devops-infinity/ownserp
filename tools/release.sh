@@ -66,7 +66,9 @@ Everything runs on this machine. Nothing is committed, pushed, or published.
                    on Windows for the Windows target; a target that needs
                    another host is skipped. A set that skips a target is
                    refused unless OWNSERP_ALLOW_PARTIAL=1 is set.
-                   Needs cargo-dist, cargo-zigbuild, zig, zip, jq, and tar.
+                   Needs cargo-dist, cargo-auditable, cargo-zigbuild, zig,
+                   zip, jq, and tar; dist builds every binary with
+                   cargo auditable, as the release workflow does.
   --tag            require a clean tree on main equal to origin/main and a
                    dist/ packaged for the current version at HEAD, run the
                    strict gate, then create vX.Y.Z at HEAD
@@ -224,7 +226,8 @@ write_sbom() {
 }
 
 require_package_tools() {
-	require_tool dist "run: cargo install --locked cargo-dist --version 0.32.0"
+	require_tool dist "run: cargo install --locked cargo-dist --version 0.34.0"
+	require_tool cargo-auditable "run: cargo install --locked cargo-auditable; Cargo.toml sets cargo-auditable = true, so dist builds with cargo auditable"
 	require_tool cargo-zigbuild "run: cargo install --locked cargo-zigbuild"
 	require_tool zig "run: brew install zig"
 	require_tool zip "run: brew install zip"

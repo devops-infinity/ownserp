@@ -100,14 +100,14 @@ Set `TARGET` to `aarch64-apple-darwin` or `x86_64-apple-darwin` on macOS, `aarch
 
 The binary prints its shell completions and manual page on demand with `ownserp completions <shell>` and `ownserp man`. Install them where your shell and manual reader look, under `~/.local/share/bash-completion/completions/`, a directory on `fpath`, `~/.config/fish/completions/`, and `~/.local/share/man/man1/`.
 
-Signing is optional by design. When the `MINISIGN_KEY` repository secret is configured, the release signs `sha256.sum` with minisign; without it the release still ships, with unsigned checksums and a warning in the run. To check a signed download, verify the signature against the public key in this repository, then check the archive against the file:
+Every release signs `sha256.sum` with minisign and attaches the signature as `sha256.sum.minisig`; the release workflow fails rather than publish unsigned checksums. `sha256.sum` lists every archive, the installers, the CycloneDX SBOM, and the MCPB bundle. To check a download, verify the signature against the public key in this repository, then check the archive against the file:
 
 ```sh
 minisign -Vm sha256.sum -P RWSPyQWAsXwP5vjgAFI/PAAtbFAd5tA4BlhyFrT+MCPNmE2J+jgT26kC
 grep "ownserp-x86_64-unknown-linux-gnu.tar.gz" sha256.sum | sha256sum --check
 ```
 
-The npm package is published from a maintainer machine and is not one of the files `sha256.sum` lists. Its installer checks the archive it downloads against the release checksum.
+The npm package is published from a maintainer machine after the release is signed, so it is not one of the files `sha256.sum` lists. The release carries its SHA-256 line in `ownserp-npm.sha256` instead, which matches the tarball that `npm pack @devops-infinity/ownserp@<version>` downloads. Its installer checks the archive it downloads against the release checksum.
 
 ### Container
 
@@ -646,7 +646,7 @@ The local lifecycle:
 - npm: `@devops-infinity/ownserp`.
 - Homebrew tap: `devops-infinity/tap`.
 - MCP Registry: `io.github.devops-infinity/ownserp`.
-- GitHub releases: archives for macOS ARM64 and x86_64, Linux x86_64 and ARM64 with glibc, Linux x86_64 and ARM64 with static musl, and Windows x86_64, each with a checksum, plus a shell installer, a PowerShell installer, a Linux MCPB bundle, and the CycloneDX SBOM `ownserp-<version>.cdx.json`. The release workflow has no SBOM step; `tools/release.sh --package` writes the SBOM on the release machine and it is attached by hand.
+- GitHub releases: archives for macOS ARM64 and x86_64, Linux x86_64 and ARM64 with glibc, Linux x86_64 and ARM64 with static musl, and Windows x86_64, each with a checksum, plus a shell installer, a PowerShell installer, a Linux MCPB bundle, the CycloneDX SBOM `ownserp-<version>.cdx.json`, `sha256.sum` with its minisign signature `sha256.sum.minisig`, and `ownserp-npm.sha256` for the npm tarball. Every binary is built with `cargo auditable`, so `cargo audit bin` reads its dependency list.
 - Container image: `ghcr.io/devops-infinity/ownserp`, public.
 - Manifests in this repository: `server.json`, `mcpb/manifest.json`, and `Dockerfile`.
 

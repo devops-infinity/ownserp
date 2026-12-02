@@ -6,8 +6,10 @@ Everything is prepared on this machine, and the release build runs on GitHub's n
 
 - Rust 1.100.1 or newer, which `rust-toolchain.toml` pins, plus the toolchain named by `rust-version` in `Cargo.toml` for the MSRV check: `rustup toolchain install 1.89`.
 - The gate tools: `cargo install --locked cargo-audit cargo-deny cargo-machete cargo-nextest cargo-llvm-cov`, plus `shellcheck`, `shfmt`, `gitleaks`, `jq`, `bats-core`, `ruff`, and `python` (for `python3`) from Homebrew. The release runs the gate in strict mode, so a missing `bats`, `ruff`, `cargo-llvm-cov`, or MSRV toolchain fails it instead of being skipped.
-- cargo-dist 0.32.0, which builds the archives and installers: `cargo install --locked cargo-dist --version 0.32.0`.
-- minisign with the secret key at `~/.minisign/minisign.key`. The matching public key is `minisign.pub` at the repository root. Signing is optional by design: without the key the local package and the release workflow both ship unsigned checksums with a warning, and the release still goes out.
+- cargo-dist 0.34.0, which builds the archives and installers: `cargo install --locked cargo-dist --version 0.34.0`.
+- cargo-auditable, because `Cargo.toml` sets `cargo-auditable = true` and dist builds every binary with `cargo auditable`, locally and in the release workflow: `cargo install --locked cargo-auditable`. `tools/release.sh --package` stops when it is missing.
+- minisign with the secret key at `~/.minisign/minisign.key`. The matching public key is `minisign.pub` at the repository root. The release workflow requires the `MINISIGN_KEY` repository secret, which holds the same secret key: without it the signing step fails and nothing is published, and a key that does not match `minisign.pub` fails the run too. The local package signs `sha256.sum` when the key is present and warns otherwise, because it is only a check.
+- A fork needs its own key pair. Create one without a password, because the workflow signs with no prompt: `minisign -G -W -p minisign.pub -s ~/.minisign/minisign.key`. Commit the new `minisign.pub`, store the content of the secret key file as the fork's `MINISIGN_KEY` secret, and publish the new public key wherever the README names it.
 - The cross targets: `rustup target add aarch64-apple-darwin x86_64-apple-darwin aarch64-unknown-linux-gnu aarch64-unknown-linux-musl x86_64-unknown-linux-musl x86_64-pc-windows-msvc`.
 - The cross linkers for the local package: `cargo install --locked cargo-zigbuild`, plus `zig` and `zip` from Homebrew.
 - `gh auth login` with push access to `devops-infinity/ownserp`, or `GITHUB_TOKEN` in the environment.
@@ -53,7 +55,7 @@ git switch main && git pull
 OWNSERP_ALLOW_PARTIAL=1 tools/release.sh --package
 ```
 
-A macOS host builds the Apple and Linux targets and skips the Windows one, which needs a Windows host, and a set that skips a target is refused unless `OWNSERP_ALLOW_PARTIAL=1` is set. The release workflow builds every target on its own runner, so the local package serves as the check before the tag and as the source of the SBOM.
+A macOS host builds the Apple and Linux targets and skips the Windows one, which needs a Windows host, and a set that skips a target is refused unless `OWNSERP_ALLOW_PARTIAL=1` is set. The release workflow builds every target and its own SBOM on its own runners, so the local package serves as the check before the tag.
 
 4. Create the tag with the script, then push it. `--tag` only runs after `--package`: it requires a clean tree on `main` equal to `origin/main`, changelog entries for the version, a `dist/` packaged for this version, and `dist/COMMIT` equal to `HEAD`. It runs the strict gate again and creates `vX.Y.Z`, signed when `user.signingkey` is set. It never pushes.
 
@@ -62,29 +64,24 @@ tools/release.sh --tag
 git push origin vX.Y.Z
 ```
 
-The run is at https://github.com/devops-infinity/ownserp/actions/workflows/release.yml. It attaches one archive and checksum per target, the shell and PowerShell installers, `ownserp.rb`, `ownserp-npm-package.tar.gz`, `sha256.sum`, `source.tar.gz`, and the MCPB bundle. Each target builds on its own native runner (`macos-26`, `ubuntu-24.04`, `ubuntu-24.04-arm`, `windows-2025`), so no cross linker is involved. When the `MINISIGN_KEY` repository secret is set, the workflow signs `sha256.sum` and attaches `minisign.pub`; without it the checksums ship unsigned with a warning.
+The run is at https://github.com/devops-infinity/ownserp/actions/workflows/release.yml. It attaches one archive and checksum per target, the shell and PowerShell installers, `ownserp.rb`, `ownserp-npm-package.tar.gz`, `source.tar.gz`, the CycloneDX SBOM `ownserp-X.Y.Z.cdx.json`, the MCPB bundle, `sha256.sum`, its signature `sha256.sum.minisig`, and `minisign.pub`. Each target builds on its own native runner (`macos-26`, `ubuntu-24.04`, `ubuntu-24.04-arm`, `windows-2025`) with `cargo auditable`, so no cross linker is involved and every binary carries its dependency list for `cargo audit bin`. The workflow builds the SBOM with the Linux x86_64 binary from `Cargo.lock`, with `SOURCE_DATE_EPOCH` set to the tagged commit time, and adds its checksum to `sha256.sum` before it signs, so the signed list covers the SBOM and the MCPB bundle. The signing step fails when the `MINISIGN_KEY` secret is missing, so a release never ships unsigned checksums.
 
-5. Attach the SBOM. The release workflow has no SBOM step yet, so the SBOM comes from the local package:
+The workflow uploads into a draft and publishes the draft only after every file is attached. A re-run deletes a draft left by a failed run and starts a new one. It refuses a release that is already published and replaces none of its files: to fix a published release, cut a new version.
 
-```bash
-gh release upload vX.Y.Z dist/ownserp-X.Y.Z.cdx.json
-```
-
-Its checksum line is in the local `dist/sha256.sum`, not in the `sha256.sum` the workflow signs. Do not upload the local `sha256.sum` over the workflow's file.
-
-6. Publish the other channels after the release exists, on your order.
+5. Publish the other channels after the release exists, on your order.
 
 ```bash
 gh release download vX.Y.Z --pattern 'ownserp-npm-package.tar.gz' --pattern 'ownserp.rb' --dir dist
 mkdir -p target/distrib/ownserp-npm-package
 tar -xzf dist/ownserp-npm-package.tar.gz -C target/distrib/ownserp-npm-package --strip-components=1
 tools/publish-npm.sh
+gh release upload vX.Y.Z dist/ownserp-npm.sha256
 cargo publish -p ownserp-core --locked
 cargo publish -p ownserp --locked
 mcp-publisher publish
 ```
 
-- npm: `tools/publish-npm.sh` publishes from this machine, not from the workflow, so the npm package is outside the signed checksum list. Its installer checks the archive it downloads against the release checksum.
+- npm: `tools/publish-npm.sh` publishes from this machine, after the workflow has signed `sha256.sum`, so the npm tarball cannot be in the signed list. The script packs the package with `npm pack`, publishes that exact tarball, writes its SHA-256 line to `dist/ownserp-npm.sha256`, and prints it. Attach that file to the release with `gh release upload vX.Y.Z dist/ownserp-npm.sha256` and add the printed line to the release notes with `gh release edit vX.Y.Z --notes-file`, so a user can check the tarball from `npm pack @devops-infinity/ownserp@X.Y.Z`. The npm installer checks the archive it downloads against the release checksum.
 - Homebrew: copy `dist/ownserp.rb` into `devops-infinity/homebrew-tap` under `Formula/ownserp.rb`, run `brew audit --strict devops-infinity/tap/ownserp`, then commit and push the tap. The generated formula needs two fixes first: drop the `version` line, because the URL already carries the version, and give `test` a real assertion, because the generated one is empty. `brew audit --strict` fails on both.
 - crates.io: `cargo publish -p ownserp-core --locked`, then `cargo publish -p ownserp --locked`. The core crate goes first, because the binary crate depends on it.
 - MCP Registry: publish npm first, then `mcp-publisher publish`, which reads `server.json`. The listing names the npm package, so the registry checks `mcpName` inside the published package; `tools/publish-npm.sh` injects `mcpName` before packing. A published npm version cannot be changed afterward, so a version published without `mcpName` cannot be listed. To list the MCPB bundle instead, point `server.json` at the release URL and copy `fileSha256` from `ownserp-X.Y.Z.mcpb.sha256`, because each build of the bundle differs; the workflow pins timestamps and drops extra zip attributes, so the hash for a version holds still once built.
@@ -148,6 +145,5 @@ The README states that the Rust API of `ownserp-core` is not covered by the sema
 
 - It does not run the release workflow. Pushing the tag does that.
 - It does not commit, push, push a tag, or publish a release. Those are separate commands you run.
-- It does not attach the SBOM to the GitHub release. Upload it with `gh release upload`.
 - It does not push the Homebrew formula. Copy `dist/ownserp.rb` into the tap and push it.
 - It does not publish to crates.io, npm, the MCP Registry, or the container registry. Each stays a deliberate command after `tools/registry-auth.sh`, so a publish is never an accident.
