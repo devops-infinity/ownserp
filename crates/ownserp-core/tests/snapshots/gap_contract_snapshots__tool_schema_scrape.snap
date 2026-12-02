@@ -1,0 +1,212 @@
+---
+source: crates/ownserp-core/tests/gap_contract_snapshots.rs
+expression: contract
+---
+{
+  "inputSchema": {
+    "required": [
+      "url"
+    ],
+    "$defs": {
+      "Preset": {
+        "type": "string",
+        "enum": [
+          "minimal",
+          "standard",
+          "full"
+        ]
+      },
+      "TextMode": {
+        "type": "string",
+        "enum": [
+          "summary",
+          "full"
+        ]
+      }
+    },
+    "type": "object",
+    "properties": {
+      "url": {
+        "description": "Public http or https URL of the page, up to 2048 characters.",
+        "type": "string",
+        "minLength": 1,
+        "maxLength": 2048
+      },
+      "includeMarkdown": {
+        "description": "Return the page as Markdown; defaults to true.",
+        "type": [
+          "boolean",
+          "null"
+        ],
+        "default": null
+      },
+      "includeImages": {
+        "description": "Also return the images on the page; defaults to false.",
+        "type": [
+          "boolean",
+          "null"
+        ],
+        "default": null
+      },
+      "includeLinks": {
+        "description": "Also return the links on the page; defaults to false.",
+        "type": [
+          "boolean",
+          "null"
+        ],
+        "default": null
+      },
+      "includeVideos": {
+        "description": "Also return the videos on the page; defaults to false.",
+        "type": [
+          "boolean",
+          "null"
+        ],
+        "default": null
+      },
+      "fields": {
+        "description": "How much of each result to return: minimal, standard (the default), or full.",
+        "anyOf": [
+          {
+            "$ref": "#/$defs/Preset"
+          },
+          {
+            "type": "null"
+          }
+        ],
+        "default": null
+      },
+      "resultText": {
+        "description": "Text part of the answer: summary, a one-line default, or full, the whole JSON.",
+        "anyOf": [
+          {
+            "$ref": "#/$defs/TextMode"
+          },
+          {
+            "type": "null"
+          }
+        ],
+        "default": null
+      }
+    },
+    "additionalProperties": false
+  },
+  "outputSchema": {
+    "required": [
+      "truncated",
+      "cost"
+    ],
+    "$defs": {
+      "CostInfo": {
+        "type": "object",
+        "properties": {
+          "credits": {
+            "type": "integer",
+            "format": "uint32",
+            "minimum": 0
+          },
+          "usd": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "format": "double"
+          },
+          "sessionCredits": {
+            "type": "integer",
+            "format": "uint64",
+            "minimum": 0
+          },
+          "sessionUsd": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "format": "double"
+          },
+          "cacheHit": {
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "cachedAgeSecs": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "uint64",
+            "minimum": 0
+          }
+        },
+        "required": [
+          "credits",
+          "sessionCredits"
+        ]
+      }
+    },
+    "type": "object",
+    "properties": {
+      "markdown": {
+        "type": [
+          "string",
+          "null"
+        ]
+      },
+      "text": {
+        "type": [
+          "string",
+          "null"
+        ]
+      },
+      "title": {
+        "type": [
+          "string",
+          "null"
+        ]
+      },
+      "credits": {
+        "type": [
+          "integer",
+          "null"
+        ],
+        "format": "uint32",
+        "minimum": 0
+      },
+      "images": {
+        "type": [
+          "array",
+          "null"
+        ],
+        "items": {
+          "type": "string"
+        }
+      },
+      "links": {
+        "type": [
+          "array",
+          "null"
+        ],
+        "items": {
+          "type": "string"
+        }
+      },
+      "videos": {
+        "type": [
+          "array",
+          "null"
+        ],
+        "items": {
+          "type": "string"
+        }
+      },
+      "truncated": {
+        "type": "boolean",
+        "default": false
+      },
+      "cost": {
+        "$ref": "#/$defs/CostInfo"
+      }
+    }
+  }
+}

@@ -1,0 +1,5898 @@
+---
+source: crates/ownserp-core/tests/gap_contract_snapshots.rs
+expression: document
+---
+{
+  "openapi": "3.1.1",
+  "info": {
+    "title": "OwnSERP",
+    "version": "[version]",
+    "description": "REST access to the same tools the MCP endpoint serves. Every POST takes the tool arguments as a JSON object and answers with the tool's structured result; every failure is an RFC 9457 problem document."
+  },
+  "security": [
+    {
+      "bearerAuth": []
+    }
+  ],
+  "paths": {
+    "/v1/search": {
+      "post": {
+        "operationId": "search",
+        "summary": "Google web search",
+        "description": "Google web results with knowledge graph, answer box, and related searches, over the last year and with redirect links resolved to their destinations. Use it for general research; use the news tool for dated stories and the scholar tool for papers. Costs 1 credit.",
+        "tags": [
+          "tools"
+        ],
+        "requestBody": {
+          "required": false,
+          "description": "The tool arguments. An empty body counts as an empty object.",
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/search.input"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "The tool's structured result.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/search.output"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "401": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "403": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "404": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "405": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "413": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "429": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "500": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "502": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "503": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "504": {
+            "$ref": "#/components/responses/Problem"
+          }
+        }
+      }
+    },
+    "/v1/images": {
+      "post": {
+        "operationId": "images",
+        "summary": "Google image search",
+        "description": "Google image results with dimensions, source, and thumbnail links. Use it when the answer needs a picture, not prose. Costs 1 credit, doubling to 2 when num exceeds 10.",
+        "tags": [
+          "tools"
+        ],
+        "requestBody": {
+          "required": false,
+          "description": "The tool arguments. An empty body counts as an empty object.",
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/images.input"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "The tool's structured result.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/images.output"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "401": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "403": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "404": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "405": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "413": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "429": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "500": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "502": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "503": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "504": {
+            "$ref": "#/components/responses/Problem"
+          }
+        }
+      }
+    },
+    "/v1/news": {
+      "post": {
+        "operationId": "news",
+        "summary": "Google news search",
+        "description": "Google news results with source and publication date, verbatim including relative dates. Use it for current events; the search tool covers evergreen pages. Costs 1 credit.",
+        "tags": [
+          "tools"
+        ],
+        "requestBody": {
+          "required": false,
+          "description": "The tool arguments. An empty body counts as an empty object.",
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/news.input"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "The tool's structured result.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/news.output"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "401": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "403": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "404": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "405": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "413": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "429": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "500": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "502": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "503": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "504": {
+            "$ref": "#/components/responses/Problem"
+          }
+        }
+      }
+    },
+    "/v1/places": {
+      "post": {
+        "operationId": "places",
+        "summary": "Google places search",
+        "description": "Local business results with address, rating, phone, and website, filtered by a location name from the locations tool. Use the maps tool when a map viewport matters. Costs 1 credit.",
+        "tags": [
+          "tools"
+        ],
+        "requestBody": {
+          "required": false,
+          "description": "The tool arguments. An empty body counts as an empty object.",
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/places.input"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "The tool's structured result.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/places.output"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "401": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "403": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "404": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "405": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "413": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "429": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "500": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "502": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "503": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "504": {
+            "$ref": "#/components/responses/Problem"
+          }
+        }
+      }
+    },
+    "/v1/maps": {
+      "post": {
+        "operationId": "maps",
+        "summary": "Google maps search",
+        "description": "Map-anchored place results using an ll viewport in @lat,lng,zoomz form. Use it when results must sit near a coordinate; the places tool takes a named location instead. Costs 3 credits.",
+        "tags": [
+          "tools"
+        ],
+        "requestBody": {
+          "required": false,
+          "description": "The tool arguments. An empty body counts as an empty object.",
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/maps.input"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "The tool's structured result.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/maps.output"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "401": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "403": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "404": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "405": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "413": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "429": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "500": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "502": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "503": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "504": {
+            "$ref": "#/components/responses/Problem"
+          }
+        }
+      }
+    },
+    "/v1/videos": {
+      "post": {
+        "operationId": "videos",
+        "summary": "Google video search",
+        "description": "Google video results with duration, channel, and publish date. Use it to find talks or tutorials rather than written pages. Costs 1 credit.",
+        "tags": [
+          "tools"
+        ],
+        "requestBody": {
+          "required": false,
+          "description": "The tool arguments. An empty body counts as an empty object.",
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/videos.input"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "The tool's structured result.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/videos.output"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "401": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "403": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "404": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "405": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "413": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "429": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "500": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "502": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "503": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "504": {
+            "$ref": "#/components/responses/Problem"
+          }
+        }
+      }
+    },
+    "/v1/shopping": {
+      "post": {
+        "operationId": "shopping",
+        "summary": "Google shopping search",
+        "description": "Product listings with price, seller, and delivery text. Use it for prices and availability; the search tool returns editorial pages. Costs 2 credits.",
+        "tags": [
+          "tools"
+        ],
+        "requestBody": {
+          "required": false,
+          "description": "The tool arguments. An empty body counts as an empty object.",
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/shopping.input"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "The tool's structured result.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/shopping.output"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "401": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "403": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "404": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "405": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "413": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "429": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "500": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "502": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "503": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "504": {
+            "$ref": "#/components/responses/Problem"
+          }
+        }
+      }
+    },
+    "/v1/scholar": {
+      "post": {
+        "operationId": "scholar",
+        "summary": "Google scholar search",
+        "description": "Academic papers with publication info, year, and citation counts. Use it for research literature; the search tool returns pages about the topic. Costs 1 credit.",
+        "tags": [
+          "tools"
+        ],
+        "requestBody": {
+          "required": false,
+          "description": "The tool arguments. An empty body counts as an empty object.",
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/scholar.input"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "The tool's structured result.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/scholar.output"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "401": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "403": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "404": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "405": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "413": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "429": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "500": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "502": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "503": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "504": {
+            "$ref": "#/components/responses/Problem"
+          }
+        }
+      }
+    },
+    "/v1/patents": {
+      "post": {
+        "operationId": "patents",
+        "summary": "Google patents search",
+        "description": "Patent records with assignee, publication number, and filing dates. Use it for prior-art checks. Costs 1 credit.",
+        "tags": [
+          "tools"
+        ],
+        "requestBody": {
+          "required": false,
+          "description": "The tool arguments. An empty body counts as an empty object.",
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/patents.input"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "The tool's structured result.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/patents.output"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "401": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "403": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "404": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "405": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "413": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "429": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "500": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "502": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "503": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "504": {
+            "$ref": "#/components/responses/Problem"
+          }
+        }
+      }
+    },
+    "/v1/autocomplete": {
+      "post": {
+        "operationId": "autocomplete",
+        "summary": "Google autocomplete",
+        "description": "Query suggestions for a partial phrase, taking only q, gl, and hl. Use it to widen or correct a query before a paid search. Batch is not supported. Costs 1 credit.",
+        "tags": [
+          "tools"
+        ],
+        "requestBody": {
+          "required": false,
+          "description": "The tool arguments. An empty body counts as an empty object.",
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/autocomplete.input"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "The tool's structured result.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/autocomplete.output"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "401": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "403": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "404": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "405": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "413": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "429": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "500": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "502": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "503": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "504": {
+            "$ref": "#/components/responses/Problem"
+          }
+        }
+      }
+    },
+    "/v1/reviews": {
+      "post": {
+        "operationId": "reviews",
+        "summary": "Place reviews",
+        "description": "Reviews for one place, selected by cid, fid, or placeId, with cursor pagination through nextPageToken. Use it after the places tool returns a place identifier. Batch is not supported. Costs 1 credit.",
+        "tags": [
+          "tools"
+        ],
+        "requestBody": {
+          "required": false,
+          "description": "The tool arguments. An empty body counts as an empty object.",
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/reviews.input"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "The tool's structured result.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/reviews.output"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "401": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "403": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "404": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "405": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "413": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "429": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "500": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "502": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "503": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "504": {
+            "$ref": "#/components/responses/Problem"
+          }
+        }
+      }
+    },
+    "/v1/lens": {
+      "post": {
+        "operationId": "lens",
+        "summary": "Reverse image search",
+        "description": "Reverse image search for a public image URL, returning visual matches. Use it when a picture itself is the query. Batch is not supported. Costs 3 credits.",
+        "tags": [
+          "tools"
+        ],
+        "requestBody": {
+          "required": false,
+          "description": "The tool arguments. An empty body counts as an empty object.",
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/lens.input"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "The tool's structured result.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/lens.output"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "401": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "403": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "404": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "405": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "413": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "429": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "500": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "502": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "503": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "504": {
+            "$ref": "#/components/responses/Problem"
+          }
+        }
+      }
+    },
+    "/v1/scrape": {
+      "post": {
+        "operationId": "scrape",
+        "summary": "Extract page content",
+        "description": "Extract readable content from one public page as Markdown, plus text when it differs from the Markdown, optionally with images, links, and videos. Use it after a search returns a URL worth reading. Costs 2, 6, or 10 credits by page difficulty, while the response reports the actual figure. The session budget reserves 10 credits before the call.",
+        "tags": [
+          "tools"
+        ],
+        "requestBody": {
+          "required": false,
+          "description": "The tool arguments. An empty body counts as an empty object.",
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/scrape.input"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "The tool's structured result.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/scrape.output"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "401": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "403": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "404": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "405": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "413": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "429": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "500": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "502": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "503": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "504": {
+            "$ref": "#/components/responses/Problem"
+          }
+        }
+      }
+    },
+    "/v1/locations": {
+      "post": {
+        "operationId": "locations",
+        "summary": "Look up a location name",
+        "description": "Canonical location names for a place term, to pass as the location argument elsewhere. Call it before a location-filtered search. Free.",
+        "tags": [
+          "tools"
+        ],
+        "requestBody": {
+          "required": false,
+          "description": "The tool arguments. An empty body counts as an empty object.",
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/locations.input"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "The tool's structured result.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/locations.output"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "401": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "403": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "404": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "405": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "413": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "429": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "500": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "502": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "503": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "504": {
+            "$ref": "#/components/responses/Problem"
+          }
+        }
+      }
+    },
+    "/v1/resolve": {
+      "post": {
+        "operationId": "resolve",
+        "summary": "Resolve Google redirect links",
+        "description": "Real destination URLs for the https://www.google.com/goto links a search returns; any other link is refused. Send the links from a recent search. It waits for Google, so it answers in about 30 seconds right after a search; when links are not ready, the response carries retryAfter and the same links are sent again after that many seconds. Free.",
+        "tags": [
+          "tools"
+        ],
+        "requestBody": {
+          "required": false,
+          "description": "The tool arguments. An empty body counts as an empty object.",
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/resolve.input"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "The tool's structured result.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/resolve.output"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "401": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "403": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "404": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "405": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "413": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "429": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "500": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "502": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "503": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "504": {
+            "$ref": "#/components/responses/Problem"
+          }
+        }
+      }
+    },
+    "/v1/status": {
+      "post": {
+        "operationId": "status",
+        "summary": "Upstream service status",
+        "description": "Health of the upstream search API from api.serper.dev, unauthenticated and free. Call it before a long run, or when another tool reports an upstream failure. Free.",
+        "tags": [
+          "tools"
+        ],
+        "requestBody": {
+          "required": false,
+          "description": "The tool arguments. An empty body counts as an empty object.",
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/status.input"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "The tool's structured result.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/status.output"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "401": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "403": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "404": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "405": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "413": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "429": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "500": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "502": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "503": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "504": {
+            "$ref": "#/components/responses/Problem"
+          }
+        }
+      },
+      "get": {
+        "operationId": "statusRead",
+        "summary": "Upstream service status",
+        "description": "Health of the upstream search API from api.serper.dev, unauthenticated and free. Call it before a long run, or when another tool reports an upstream failure. Free.",
+        "tags": [
+          "tools"
+        ],
+        "responses": {
+          "200": {
+            "description": "The tool's structured result.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/status.output"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "401": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "403": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "404": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "405": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "429": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "500": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "502": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "503": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "504": {
+            "$ref": "#/components/responses/Problem"
+          }
+        }
+      }
+    },
+    "/v1/usage": {
+      "post": {
+        "operationId": "usage",
+        "summary": "Session usage and spend",
+        "description": "Call count, credits, dollars, tokens served and saved, cache hits, and the budget left for this ledger, read locally with no network call. Set live to also probe the account balance. Free.",
+        "tags": [
+          "tools"
+        ],
+        "requestBody": {
+          "required": false,
+          "description": "The tool arguments. An empty body counts as an empty object.",
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/usage.input"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "The tool's structured result.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/usage.output"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "401": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "403": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "404": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "405": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "413": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "429": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "500": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "502": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "503": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "504": {
+            "$ref": "#/components/responses/Problem"
+          }
+        }
+      },
+      "get": {
+        "operationId": "usageRead",
+        "summary": "Session usage and spend",
+        "description": "Call count, credits, dollars, tokens served and saved, cache hits, and the budget left for this ledger, read locally with no network call. Set live to also probe the account balance. Free.",
+        "tags": [
+          "tools"
+        ],
+        "responses": {
+          "200": {
+            "description": "The tool's structured result.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/usage.output"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "401": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "403": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "404": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "405": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "429": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "500": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "502": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "503": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "504": {
+            "$ref": "#/components/responses/Problem"
+          }
+        }
+      }
+    },
+    "/v1/tools": {
+      "get": {
+        "operationId": "listTools",
+        "summary": "List the enabled tools with their schemas and REST paths.",
+        "tags": [
+          "meta"
+        ],
+        "responses": {
+          "200": {
+            "description": "List the enabled tools with their schemas and REST paths.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "401": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "403": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "404": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "405": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "429": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "500": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "502": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "503": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "504": {
+            "$ref": "#/components/responses/Problem"
+          }
+        }
+      }
+    },
+    "/v1/openapi.json": {
+      "get": {
+        "operationId": "openapi",
+        "summary": "This OpenAPI document, built from the enabled tools.",
+        "tags": [
+          "meta"
+        ],
+        "responses": {
+          "200": {
+            "description": "This OpenAPI document, built from the enabled tools.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "401": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "403": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "404": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "405": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "429": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "500": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "502": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "503": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "504": {
+            "$ref": "#/components/responses/Problem"
+          }
+        }
+      }
+    }
+  },
+  "components": {
+    "schemas": {
+      "Problem": {
+        "type": "object",
+        "required": [
+          "type",
+          "title",
+          "status",
+          "detail",
+          "code",
+          "message",
+          "remedy"
+        ],
+        "properties": {
+          "type": {
+            "type": "string",
+            "description": "A tag URI naming the error code."
+          },
+          "title": {
+            "type": "string"
+          },
+          "status": {
+            "type": "integer"
+          },
+          "detail": {
+            "type": "string"
+          },
+          "instance": {
+            "type": "string",
+            "description": "The request id, echoed in the x-request-id header."
+          },
+          "code": {
+            "type": "string",
+            "description": "The stable ownserp error code."
+          },
+          "message": {
+            "type": "string"
+          },
+          "remedy": {
+            "type": "string"
+          },
+          "causes": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          }
+        }
+      },
+      "search.input": {
+        "required": [
+          "q"
+        ],
+        "additionalProperties": false,
+        "type": "object",
+        "properties": {
+          "q": {
+            "description": "Search query, 1 to 2048 characters.",
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 2048
+          },
+          "gl": {
+            "description": "Two-letter country code the results come from, such as us.",
+            "type": [
+              "string",
+              "null"
+            ],
+            "minLength": 2,
+            "maxLength": 2,
+            "default": null
+          },
+          "hl": {
+            "description": "Language code for the results, such as en, fil, or pt-br.",
+            "type": [
+              "string",
+              "null"
+            ],
+            "minLength": 2,
+            "maxLength": 7,
+            "default": null
+          },
+          "num": {
+            "description": "Number of results to ask for, 1 to 100; web search defaults to 10.",
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "uint8",
+            "minimum": 1,
+            "maximum": 100,
+            "default": null
+          },
+          "page": {
+            "description": "Result page to return, starting at 1.",
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "uint32",
+            "minimum": 1,
+            "default": null
+          },
+          "tbs": {
+            "description": "Time window for the results; all lifts the server's default window.",
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/search.input.TimeFilter"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null
+          },
+          "autocorrect": {
+            "description": "Set false to stop Google from correcting the query's spelling.",
+            "type": [
+              "boolean",
+              "null"
+            ],
+            "default": null
+          },
+          "resolveLinks": {
+            "description": "Set false to keep Google redirect links as sent; the server setting decides by default.",
+            "type": [
+              "boolean",
+              "null"
+            ],
+            "default": null
+          },
+          "location": {
+            "description": "Location name from the locations tool, such as Dhaka, Bangladesh; up to 256 characters.",
+            "type": [
+              "string",
+              "null"
+            ],
+            "minLength": 1,
+            "maxLength": 256,
+            "default": null
+          },
+          "ll": {
+            "description": "Map viewport as @latitude,longitude,zoomz with zoom 1 to 21, such as @40.75,-73.98,14z.",
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/search.input.MapViewport"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null
+          },
+          "fields": {
+            "description": "How much of each result to return: minimal, standard (the default), or full.",
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/search.input.Preset"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null
+          },
+          "resultText": {
+            "description": "Text part of the answer: summary, a one-line default, or full, the whole JSON.",
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/search.input.TextMode"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null
+          }
+        }
+      },
+      "search.input.TimeFilter": {
+        "type": "string",
+        "enum": [
+          "qdr:h",
+          "qdr:d",
+          "qdr:w",
+          "qdr:m",
+          "qdr:y",
+          "all"
+        ]
+      },
+      "search.input.MapViewport": {
+        "type": "string"
+      },
+      "search.input.Preset": {
+        "type": "string",
+        "enum": [
+          "minimal",
+          "standard",
+          "full"
+        ]
+      },
+      "search.input.TextMode": {
+        "type": "string",
+        "enum": [
+          "summary",
+          "full"
+        ]
+      },
+      "search.output": {
+        "required": [
+          "results",
+          "cost",
+          "truncated"
+        ],
+        "properties": {
+          "results": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/search.output.OrganicItem"
+            }
+          },
+          "knowledgeGraph": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/search.output.KnowledgeGraph"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "answerBox": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/search.output.AnswerBox"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "peopleAlsoAsk": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "$ref": "#/components/schemas/search.output.PeopleAlsoAsk"
+            }
+          },
+          "relatedSearches": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "type": "string"
+            }
+          },
+          "searchParameters": true,
+          "nextPageToken": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "cost": {
+            "$ref": "#/components/schemas/search.output.CostInfo"
+          },
+          "truncated": {
+            "type": "boolean",
+            "default": false
+          }
+        },
+        "type": "object"
+      },
+      "search.output.OrganicItem": {
+        "type": "object",
+        "properties": {
+          "title": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "link": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "displayedLink": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "snippet": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "position": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "uint32",
+            "minimum": 0
+          },
+          "date": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "sitelinks": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": true
+          },
+          "attributes": true,
+          "truncated": {
+            "type": [
+              "boolean",
+              "null"
+            ]
+          }
+        }
+      },
+      "search.output.KnowledgeGraph": {
+        "type": "object",
+        "properties": {
+          "title": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "type": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "website": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "imageUrl": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "description": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "descriptionSource": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "descriptionLink": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "attributes": true,
+          "truncated": {
+            "type": [
+              "boolean",
+              "null"
+            ]
+          }
+        }
+      },
+      "search.output.AnswerBox": {
+        "type": "object",
+        "properties": {
+          "title": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "answer": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "snippet": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "link": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "list": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "type": "string"
+            }
+          },
+          "truncated": {
+            "type": [
+              "boolean",
+              "null"
+            ]
+          }
+        }
+      },
+      "search.output.PeopleAlsoAsk": {
+        "type": "object",
+        "properties": {
+          "question": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "snippet": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "title": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "link": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "truncated": {
+            "type": [
+              "boolean",
+              "null"
+            ]
+          }
+        }
+      },
+      "search.output.CostInfo": {
+        "type": "object",
+        "properties": {
+          "credits": {
+            "type": "integer",
+            "format": "uint32",
+            "minimum": 0
+          },
+          "usd": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "format": "double"
+          },
+          "sessionCredits": {
+            "type": "integer",
+            "format": "uint64",
+            "minimum": 0
+          },
+          "sessionUsd": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "format": "double"
+          },
+          "cacheHit": {
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "cachedAgeSecs": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "uint64",
+            "minimum": 0
+          }
+        },
+        "required": [
+          "credits",
+          "sessionCredits"
+        ]
+      },
+      "images.input": {
+        "required": [
+          "q"
+        ],
+        "additionalProperties": false,
+        "type": "object",
+        "properties": {
+          "q": {
+            "description": "Search query, 1 to 2048 characters.",
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 2048
+          },
+          "gl": {
+            "description": "Two-letter country code the results come from, such as us.",
+            "type": [
+              "string",
+              "null"
+            ],
+            "minLength": 2,
+            "maxLength": 2,
+            "default": null
+          },
+          "hl": {
+            "description": "Language code for the results, such as en, fil, or pt-br.",
+            "type": [
+              "string",
+              "null"
+            ],
+            "minLength": 2,
+            "maxLength": 7,
+            "default": null
+          },
+          "num": {
+            "description": "Number of results to ask for, 1 to 100; web search defaults to 10.",
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "uint8",
+            "minimum": 1,
+            "maximum": 100,
+            "default": null
+          },
+          "page": {
+            "description": "Result page to return, starting at 1.",
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "uint32",
+            "minimum": 1,
+            "default": null
+          },
+          "tbs": {
+            "description": "Time window for the results; all lifts the server's default window.",
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/images.input.TimeFilter"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null
+          },
+          "autocorrect": {
+            "description": "Set false to stop Google from correcting the query's spelling.",
+            "type": [
+              "boolean",
+              "null"
+            ],
+            "default": null
+          },
+          "resolveLinks": {
+            "description": "Set false to keep Google redirect links as sent; the server setting decides by default.",
+            "type": [
+              "boolean",
+              "null"
+            ],
+            "default": null
+          },
+          "location": {
+            "description": "Location name from the locations tool, such as Dhaka, Bangladesh; up to 256 characters.",
+            "type": [
+              "string",
+              "null"
+            ],
+            "minLength": 1,
+            "maxLength": 256,
+            "default": null
+          },
+          "ll": {
+            "description": "Map viewport as @latitude,longitude,zoomz with zoom 1 to 21, such as @40.75,-73.98,14z.",
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/images.input.MapViewport"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null
+          },
+          "fields": {
+            "description": "How much of each result to return: minimal, standard (the default), or full.",
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/images.input.Preset"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null
+          },
+          "resultText": {
+            "description": "Text part of the answer: summary, a one-line default, or full, the whole JSON.",
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/images.input.TextMode"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null
+          }
+        }
+      },
+      "images.input.TimeFilter": {
+        "type": "string",
+        "enum": [
+          "qdr:h",
+          "qdr:d",
+          "qdr:w",
+          "qdr:m",
+          "qdr:y",
+          "all"
+        ]
+      },
+      "images.input.MapViewport": {
+        "type": "string"
+      },
+      "images.input.Preset": {
+        "type": "string",
+        "enum": [
+          "minimal",
+          "standard",
+          "full"
+        ]
+      },
+      "images.input.TextMode": {
+        "type": "string",
+        "enum": [
+          "summary",
+          "full"
+        ]
+      },
+      "images.output": {
+        "required": [
+          "results",
+          "cost",
+          "truncated"
+        ],
+        "properties": {
+          "results": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/images.output.ImageItem"
+            }
+          },
+          "nextPageToken": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "cost": {
+            "$ref": "#/components/schemas/images.output.CostInfo"
+          },
+          "truncated": {
+            "type": "boolean",
+            "default": false
+          }
+        },
+        "type": "object"
+      },
+      "images.output.ImageItem": {
+        "type": "object",
+        "properties": {
+          "title": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "imageUrl": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "thumbnailUrl": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "imageWidth": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "uint32",
+            "minimum": 0
+          },
+          "imageHeight": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "uint32",
+            "minimum": 0
+          },
+          "thumbnailWidth": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "uint32",
+            "minimum": 0
+          },
+          "thumbnailHeight": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "uint32",
+            "minimum": 0
+          },
+          "source": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "domain": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "googleUrl": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "link": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "position": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "uint32",
+            "minimum": 0
+          },
+          "truncated": {
+            "type": [
+              "boolean",
+              "null"
+            ]
+          }
+        }
+      },
+      "images.output.CostInfo": {
+        "type": "object",
+        "properties": {
+          "credits": {
+            "type": "integer",
+            "format": "uint32",
+            "minimum": 0
+          },
+          "usd": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "format": "double"
+          },
+          "sessionCredits": {
+            "type": "integer",
+            "format": "uint64",
+            "minimum": 0
+          },
+          "sessionUsd": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "format": "double"
+          },
+          "cacheHit": {
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "cachedAgeSecs": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "uint64",
+            "minimum": 0
+          }
+        },
+        "required": [
+          "credits",
+          "sessionCredits"
+        ]
+      },
+      "news.input": {
+        "required": [
+          "q"
+        ],
+        "additionalProperties": false,
+        "type": "object",
+        "properties": {
+          "q": {
+            "description": "Search query, 1 to 2048 characters.",
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 2048
+          },
+          "gl": {
+            "description": "Two-letter country code the results come from, such as us.",
+            "type": [
+              "string",
+              "null"
+            ],
+            "minLength": 2,
+            "maxLength": 2,
+            "default": null
+          },
+          "hl": {
+            "description": "Language code for the results, such as en, fil, or pt-br.",
+            "type": [
+              "string",
+              "null"
+            ],
+            "minLength": 2,
+            "maxLength": 7,
+            "default": null
+          },
+          "num": {
+            "description": "Number of results to ask for, 1 to 100; web search defaults to 10.",
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "uint8",
+            "minimum": 1,
+            "maximum": 100,
+            "default": null
+          },
+          "page": {
+            "description": "Result page to return, starting at 1.",
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "uint32",
+            "minimum": 1,
+            "default": null
+          },
+          "tbs": {
+            "description": "Time window for the results; all lifts the server's default window.",
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/news.input.TimeFilter"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null
+          },
+          "autocorrect": {
+            "description": "Set false to stop Google from correcting the query's spelling.",
+            "type": [
+              "boolean",
+              "null"
+            ],
+            "default": null
+          },
+          "resolveLinks": {
+            "description": "Set false to keep Google redirect links as sent; the server setting decides by default.",
+            "type": [
+              "boolean",
+              "null"
+            ],
+            "default": null
+          },
+          "location": {
+            "description": "Location name from the locations tool, such as Dhaka, Bangladesh; up to 256 characters.",
+            "type": [
+              "string",
+              "null"
+            ],
+            "minLength": 1,
+            "maxLength": 256,
+            "default": null
+          },
+          "ll": {
+            "description": "Map viewport as @latitude,longitude,zoomz with zoom 1 to 21, such as @40.75,-73.98,14z.",
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/news.input.MapViewport"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null
+          },
+          "fields": {
+            "description": "How much of each result to return: minimal, standard (the default), or full.",
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/news.input.Preset"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null
+          },
+          "resultText": {
+            "description": "Text part of the answer: summary, a one-line default, or full, the whole JSON.",
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/news.input.TextMode"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null
+          }
+        }
+      },
+      "news.input.TimeFilter": {
+        "type": "string",
+        "enum": [
+          "qdr:h",
+          "qdr:d",
+          "qdr:w",
+          "qdr:m",
+          "qdr:y",
+          "all"
+        ]
+      },
+      "news.input.MapViewport": {
+        "type": "string"
+      },
+      "news.input.Preset": {
+        "type": "string",
+        "enum": [
+          "minimal",
+          "standard",
+          "full"
+        ]
+      },
+      "news.input.TextMode": {
+        "type": "string",
+        "enum": [
+          "summary",
+          "full"
+        ]
+      },
+      "news.output": {
+        "required": [
+          "results",
+          "cost",
+          "truncated"
+        ],
+        "properties": {
+          "results": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/news.output.NewsItem"
+            }
+          },
+          "nextPageToken": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "cost": {
+            "$ref": "#/components/schemas/news.output.CostInfo"
+          },
+          "truncated": {
+            "type": "boolean",
+            "default": false
+          }
+        },
+        "type": "object"
+      },
+      "news.output.NewsItem": {
+        "type": "object",
+        "properties": {
+          "title": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "link": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "snippet": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "date": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "source": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "imageUrl": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "position": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "uint32",
+            "minimum": 0
+          },
+          "truncated": {
+            "type": [
+              "boolean",
+              "null"
+            ]
+          }
+        }
+      },
+      "news.output.CostInfo": {
+        "type": "object",
+        "properties": {
+          "credits": {
+            "type": "integer",
+            "format": "uint32",
+            "minimum": 0
+          },
+          "usd": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "format": "double"
+          },
+          "sessionCredits": {
+            "type": "integer",
+            "format": "uint64",
+            "minimum": 0
+          },
+          "sessionUsd": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "format": "double"
+          },
+          "cacheHit": {
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "cachedAgeSecs": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "uint64",
+            "minimum": 0
+          }
+        },
+        "required": [
+          "credits",
+          "sessionCredits"
+        ]
+      },
+      "places.input": {
+        "required": [
+          "q"
+        ],
+        "additionalProperties": false,
+        "type": "object",
+        "properties": {
+          "q": {
+            "description": "Search query, 1 to 2048 characters.",
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 2048
+          },
+          "gl": {
+            "description": "Two-letter country code the results come from, such as us.",
+            "type": [
+              "string",
+              "null"
+            ],
+            "minLength": 2,
+            "maxLength": 2,
+            "default": null
+          },
+          "hl": {
+            "description": "Language code for the results, such as en, fil, or pt-br.",
+            "type": [
+              "string",
+              "null"
+            ],
+            "minLength": 2,
+            "maxLength": 7,
+            "default": null
+          },
+          "num": {
+            "description": "Number of results to ask for, 1 to 100; web search defaults to 10.",
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "uint8",
+            "minimum": 1,
+            "maximum": 100,
+            "default": null
+          },
+          "page": {
+            "description": "Result page to return, starting at 1.",
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "uint32",
+            "minimum": 1,
+            "default": null
+          },
+          "tbs": {
+            "description": "Time window for the results; all lifts the server's default window.",
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/places.input.TimeFilter"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null
+          },
+          "autocorrect": {
+            "description": "Set false to stop Google from correcting the query's spelling.",
+            "type": [
+              "boolean",
+              "null"
+            ],
+            "default": null
+          },
+          "resolveLinks": {
+            "description": "Set false to keep Google redirect links as sent; the server setting decides by default.",
+            "type": [
+              "boolean",
+              "null"
+            ],
+            "default": null
+          },
+          "location": {
+            "description": "Location name from the locations tool, such as Dhaka, Bangladesh; up to 256 characters.",
+            "type": [
+              "string",
+              "null"
+            ],
+            "minLength": 1,
+            "maxLength": 256,
+            "default": null
+          },
+          "ll": {
+            "description": "Map viewport as @latitude,longitude,zoomz with zoom 1 to 21, such as @40.75,-73.98,14z.",
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/places.input.MapViewport"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null
+          },
+          "fields": {
+            "description": "How much of each result to return: minimal, standard (the default), or full.",
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/places.input.Preset"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null
+          },
+          "resultText": {
+            "description": "Text part of the answer: summary, a one-line default, or full, the whole JSON.",
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/places.input.TextMode"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null
+          }
+        }
+      },
+      "places.input.TimeFilter": {
+        "type": "string",
+        "enum": [
+          "qdr:h",
+          "qdr:d",
+          "qdr:w",
+          "qdr:m",
+          "qdr:y",
+          "all"
+        ]
+      },
+      "places.input.MapViewport": {
+        "type": "string"
+      },
+      "places.input.Preset": {
+        "type": "string",
+        "enum": [
+          "minimal",
+          "standard",
+          "full"
+        ]
+      },
+      "places.input.TextMode": {
+        "type": "string",
+        "enum": [
+          "summary",
+          "full"
+        ]
+      },
+      "places.output": {
+        "required": [
+          "results",
+          "cost",
+          "truncated"
+        ],
+        "properties": {
+          "results": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/places.output.PlaceItem"
+            }
+          },
+          "nextPageToken": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "cost": {
+            "$ref": "#/components/schemas/places.output.CostInfo"
+          },
+          "truncated": {
+            "type": "boolean",
+            "default": false
+          }
+        },
+        "type": "object"
+      },
+      "places.output.PlaceItem": {
+        "type": "object",
+        "properties": {
+          "title": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "address": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "latitude": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "format": "double"
+          },
+          "longitude": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "format": "double"
+          },
+          "rating": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "format": "double"
+          },
+          "ratingCount": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "uint64",
+            "minimum": 0
+          },
+          "type": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "phone": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "priceLevel": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "placeId": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "fid": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "openingHours": true,
+          "thumbnailUrl": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "website": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "cid": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "category": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "description": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "types": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "type": "string"
+            }
+          },
+          "position": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "uint32",
+            "minimum": 0
+          },
+          "truncated": {
+            "type": [
+              "boolean",
+              "null"
+            ]
+          }
+        }
+      },
+      "places.output.CostInfo": {
+        "type": "object",
+        "properties": {
+          "credits": {
+            "type": "integer",
+            "format": "uint32",
+            "minimum": 0
+          },
+          "usd": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "format": "double"
+          },
+          "sessionCredits": {
+            "type": "integer",
+            "format": "uint64",
+            "minimum": 0
+          },
+          "sessionUsd": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "format": "double"
+          },
+          "cacheHit": {
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "cachedAgeSecs": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "uint64",
+            "minimum": 0
+          }
+        },
+        "required": [
+          "credits",
+          "sessionCredits"
+        ]
+      },
+      "maps.input": {
+        "required": [
+          "q"
+        ],
+        "additionalProperties": false,
+        "type": "object",
+        "properties": {
+          "q": {
+            "description": "Search query, 1 to 2048 characters.",
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 2048
+          },
+          "gl": {
+            "description": "Two-letter country code the results come from, such as us.",
+            "type": [
+              "string",
+              "null"
+            ],
+            "minLength": 2,
+            "maxLength": 2,
+            "default": null
+          },
+          "hl": {
+            "description": "Language code for the results, such as en, fil, or pt-br.",
+            "type": [
+              "string",
+              "null"
+            ],
+            "minLength": 2,
+            "maxLength": 7,
+            "default": null
+          },
+          "num": {
+            "description": "Number of results to ask for, 1 to 100; web search defaults to 10.",
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "uint8",
+            "minimum": 1,
+            "maximum": 100,
+            "default": null
+          },
+          "page": {
+            "description": "Result page to return, starting at 1.",
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "uint32",
+            "minimum": 1,
+            "default": null
+          },
+          "tbs": {
+            "description": "Time window for the results; all lifts the server's default window.",
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/maps.input.TimeFilter"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null
+          },
+          "autocorrect": {
+            "description": "Set false to stop Google from correcting the query's spelling.",
+            "type": [
+              "boolean",
+              "null"
+            ],
+            "default": null
+          },
+          "resolveLinks": {
+            "description": "Set false to keep Google redirect links as sent; the server setting decides by default.",
+            "type": [
+              "boolean",
+              "null"
+            ],
+            "default": null
+          },
+          "location": {
+            "description": "Location name from the locations tool, such as Dhaka, Bangladesh; up to 256 characters.",
+            "type": [
+              "string",
+              "null"
+            ],
+            "minLength": 1,
+            "maxLength": 256,
+            "default": null
+          },
+          "ll": {
+            "description": "Map viewport as @latitude,longitude,zoomz with zoom 1 to 21, such as @40.75,-73.98,14z.",
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/maps.input.MapViewport"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null
+          },
+          "fields": {
+            "description": "How much of each result to return: minimal, standard (the default), or full.",
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/maps.input.Preset"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null
+          },
+          "resultText": {
+            "description": "Text part of the answer: summary, a one-line default, or full, the whole JSON.",
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/maps.input.TextMode"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null
+          }
+        }
+      },
+      "maps.input.TimeFilter": {
+        "type": "string",
+        "enum": [
+          "qdr:h",
+          "qdr:d",
+          "qdr:w",
+          "qdr:m",
+          "qdr:y",
+          "all"
+        ]
+      },
+      "maps.input.MapViewport": {
+        "type": "string"
+      },
+      "maps.input.Preset": {
+        "type": "string",
+        "enum": [
+          "minimal",
+          "standard",
+          "full"
+        ]
+      },
+      "maps.input.TextMode": {
+        "type": "string",
+        "enum": [
+          "summary",
+          "full"
+        ]
+      },
+      "maps.output": {
+        "required": [
+          "results",
+          "cost",
+          "truncated"
+        ],
+        "properties": {
+          "results": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/maps.output.PlaceItem"
+            }
+          },
+          "nextPageToken": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "cost": {
+            "$ref": "#/components/schemas/maps.output.CostInfo"
+          },
+          "truncated": {
+            "type": "boolean",
+            "default": false
+          }
+        },
+        "type": "object"
+      },
+      "maps.output.PlaceItem": {
+        "type": "object",
+        "properties": {
+          "title": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "address": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "latitude": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "format": "double"
+          },
+          "longitude": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "format": "double"
+          },
+          "rating": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "format": "double"
+          },
+          "ratingCount": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "uint64",
+            "minimum": 0
+          },
+          "type": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "phone": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "priceLevel": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "placeId": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "fid": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "openingHours": true,
+          "thumbnailUrl": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "website": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "cid": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "category": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "description": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "types": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "type": "string"
+            }
+          },
+          "position": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "uint32",
+            "minimum": 0
+          },
+          "truncated": {
+            "type": [
+              "boolean",
+              "null"
+            ]
+          }
+        }
+      },
+      "maps.output.CostInfo": {
+        "type": "object",
+        "properties": {
+          "credits": {
+            "type": "integer",
+            "format": "uint32",
+            "minimum": 0
+          },
+          "usd": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "format": "double"
+          },
+          "sessionCredits": {
+            "type": "integer",
+            "format": "uint64",
+            "minimum": 0
+          },
+          "sessionUsd": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "format": "double"
+          },
+          "cacheHit": {
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "cachedAgeSecs": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "uint64",
+            "minimum": 0
+          }
+        },
+        "required": [
+          "credits",
+          "sessionCredits"
+        ]
+      },
+      "videos.input": {
+        "required": [
+          "q"
+        ],
+        "additionalProperties": false,
+        "type": "object",
+        "properties": {
+          "q": {
+            "description": "Search query, 1 to 2048 characters.",
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 2048
+          },
+          "gl": {
+            "description": "Two-letter country code the results come from, such as us.",
+            "type": [
+              "string",
+              "null"
+            ],
+            "minLength": 2,
+            "maxLength": 2,
+            "default": null
+          },
+          "hl": {
+            "description": "Language code for the results, such as en, fil, or pt-br.",
+            "type": [
+              "string",
+              "null"
+            ],
+            "minLength": 2,
+            "maxLength": 7,
+            "default": null
+          },
+          "num": {
+            "description": "Number of results to ask for, 1 to 100; web search defaults to 10.",
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "uint8",
+            "minimum": 1,
+            "maximum": 100,
+            "default": null
+          },
+          "page": {
+            "description": "Result page to return, starting at 1.",
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "uint32",
+            "minimum": 1,
+            "default": null
+          },
+          "tbs": {
+            "description": "Time window for the results; all lifts the server's default window.",
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/videos.input.TimeFilter"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null
+          },
+          "autocorrect": {
+            "description": "Set false to stop Google from correcting the query's spelling.",
+            "type": [
+              "boolean",
+              "null"
+            ],
+            "default": null
+          },
+          "resolveLinks": {
+            "description": "Set false to keep Google redirect links as sent; the server setting decides by default.",
+            "type": [
+              "boolean",
+              "null"
+            ],
+            "default": null
+          },
+          "location": {
+            "description": "Location name from the locations tool, such as Dhaka, Bangladesh; up to 256 characters.",
+            "type": [
+              "string",
+              "null"
+            ],
+            "minLength": 1,
+            "maxLength": 256,
+            "default": null
+          },
+          "ll": {
+            "description": "Map viewport as @latitude,longitude,zoomz with zoom 1 to 21, such as @40.75,-73.98,14z.",
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/videos.input.MapViewport"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null
+          },
+          "fields": {
+            "description": "How much of each result to return: minimal, standard (the default), or full.",
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/videos.input.Preset"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null
+          },
+          "resultText": {
+            "description": "Text part of the answer: summary, a one-line default, or full, the whole JSON.",
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/videos.input.TextMode"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null
+          }
+        }
+      },
+      "videos.input.TimeFilter": {
+        "type": "string",
+        "enum": [
+          "qdr:h",
+          "qdr:d",
+          "qdr:w",
+          "qdr:m",
+          "qdr:y",
+          "all"
+        ]
+      },
+      "videos.input.MapViewport": {
+        "type": "string"
+      },
+      "videos.input.Preset": {
+        "type": "string",
+        "enum": [
+          "minimal",
+          "standard",
+          "full"
+        ]
+      },
+      "videos.input.TextMode": {
+        "type": "string",
+        "enum": [
+          "summary",
+          "full"
+        ]
+      },
+      "videos.output": {
+        "required": [
+          "results",
+          "cost",
+          "truncated"
+        ],
+        "properties": {
+          "results": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/videos.output.VideoItem"
+            }
+          },
+          "nextPageToken": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "cost": {
+            "$ref": "#/components/schemas/videos.output.CostInfo"
+          },
+          "truncated": {
+            "type": "boolean",
+            "default": false
+          }
+        },
+        "type": "object"
+      },
+      "videos.output.VideoItem": {
+        "type": "object",
+        "properties": {
+          "title": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "link": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "snippet": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "duration": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "channel": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "channelLink": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "source": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "date": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "imageUrl": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "position": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "uint32",
+            "minimum": 0
+          },
+          "truncated": {
+            "type": [
+              "boolean",
+              "null"
+            ]
+          }
+        }
+      },
+      "videos.output.CostInfo": {
+        "type": "object",
+        "properties": {
+          "credits": {
+            "type": "integer",
+            "format": "uint32",
+            "minimum": 0
+          },
+          "usd": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "format": "double"
+          },
+          "sessionCredits": {
+            "type": "integer",
+            "format": "uint64",
+            "minimum": 0
+          },
+          "sessionUsd": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "format": "double"
+          },
+          "cacheHit": {
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "cachedAgeSecs": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "uint64",
+            "minimum": 0
+          }
+        },
+        "required": [
+          "credits",
+          "sessionCredits"
+        ]
+      },
+      "shopping.input": {
+        "required": [
+          "q"
+        ],
+        "additionalProperties": false,
+        "type": "object",
+        "properties": {
+          "q": {
+            "description": "Search query, 1 to 2048 characters.",
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 2048
+          },
+          "gl": {
+            "description": "Two-letter country code the results come from, such as us.",
+            "type": [
+              "string",
+              "null"
+            ],
+            "minLength": 2,
+            "maxLength": 2,
+            "default": null
+          },
+          "hl": {
+            "description": "Language code for the results, such as en, fil, or pt-br.",
+            "type": [
+              "string",
+              "null"
+            ],
+            "minLength": 2,
+            "maxLength": 7,
+            "default": null
+          },
+          "num": {
+            "description": "Number of results to ask for, 1 to 100; web search defaults to 10.",
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "uint8",
+            "minimum": 1,
+            "maximum": 100,
+            "default": null
+          },
+          "page": {
+            "description": "Result page to return, starting at 1.",
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "uint32",
+            "minimum": 1,
+            "default": null
+          },
+          "tbs": {
+            "description": "Time window for the results; all lifts the server's default window.",
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/shopping.input.TimeFilter"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null
+          },
+          "autocorrect": {
+            "description": "Set false to stop Google from correcting the query's spelling.",
+            "type": [
+              "boolean",
+              "null"
+            ],
+            "default": null
+          },
+          "resolveLinks": {
+            "description": "Set false to keep Google redirect links as sent; the server setting decides by default.",
+            "type": [
+              "boolean",
+              "null"
+            ],
+            "default": null
+          },
+          "location": {
+            "description": "Location name from the locations tool, such as Dhaka, Bangladesh; up to 256 characters.",
+            "type": [
+              "string",
+              "null"
+            ],
+            "minLength": 1,
+            "maxLength": 256,
+            "default": null
+          },
+          "ll": {
+            "description": "Map viewport as @latitude,longitude,zoomz with zoom 1 to 21, such as @40.75,-73.98,14z.",
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/shopping.input.MapViewport"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null
+          },
+          "fields": {
+            "description": "How much of each result to return: minimal, standard (the default), or full.",
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/shopping.input.Preset"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null
+          },
+          "resultText": {
+            "description": "Text part of the answer: summary, a one-line default, or full, the whole JSON.",
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/shopping.input.TextMode"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null
+          }
+        }
+      },
+      "shopping.input.TimeFilter": {
+        "type": "string",
+        "enum": [
+          "qdr:h",
+          "qdr:d",
+          "qdr:w",
+          "qdr:m",
+          "qdr:y",
+          "all"
+        ]
+      },
+      "shopping.input.MapViewport": {
+        "type": "string"
+      },
+      "shopping.input.Preset": {
+        "type": "string",
+        "enum": [
+          "minimal",
+          "standard",
+          "full"
+        ]
+      },
+      "shopping.input.TextMode": {
+        "type": "string",
+        "enum": [
+          "summary",
+          "full"
+        ]
+      },
+      "shopping.output": {
+        "required": [
+          "results",
+          "cost",
+          "truncated"
+        ],
+        "properties": {
+          "results": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/shopping.output.ShoppingItem"
+            }
+          },
+          "nextPageToken": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "cost": {
+            "$ref": "#/components/schemas/shopping.output.CostInfo"
+          },
+          "truncated": {
+            "type": "boolean",
+            "default": false
+          }
+        },
+        "type": "object"
+      },
+      "shopping.output.ShoppingItem": {
+        "type": "object",
+        "properties": {
+          "title": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "price": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "link": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "source": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "delivery": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "imageUrl": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "rating": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "format": "double"
+          },
+          "ratingCount": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "uint64",
+            "minimum": 0
+          },
+          "productId": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "position": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "uint32",
+            "minimum": 0
+          },
+          "truncated": {
+            "type": [
+              "boolean",
+              "null"
+            ]
+          }
+        }
+      },
+      "shopping.output.CostInfo": {
+        "type": "object",
+        "properties": {
+          "credits": {
+            "type": "integer",
+            "format": "uint32",
+            "minimum": 0
+          },
+          "usd": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "format": "double"
+          },
+          "sessionCredits": {
+            "type": "integer",
+            "format": "uint64",
+            "minimum": 0
+          },
+          "sessionUsd": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "format": "double"
+          },
+          "cacheHit": {
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "cachedAgeSecs": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "uint64",
+            "minimum": 0
+          }
+        },
+        "required": [
+          "credits",
+          "sessionCredits"
+        ]
+      },
+      "scholar.input": {
+        "required": [
+          "q"
+        ],
+        "additionalProperties": false,
+        "type": "object",
+        "properties": {
+          "q": {
+            "description": "Search query, 1 to 2048 characters.",
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 2048
+          },
+          "gl": {
+            "description": "Two-letter country code the results come from, such as us.",
+            "type": [
+              "string",
+              "null"
+            ],
+            "minLength": 2,
+            "maxLength": 2,
+            "default": null
+          },
+          "hl": {
+            "description": "Language code for the results, such as en, fil, or pt-br.",
+            "type": [
+              "string",
+              "null"
+            ],
+            "minLength": 2,
+            "maxLength": 7,
+            "default": null
+          },
+          "num": {
+            "description": "Number of results to ask for, 1 to 100; web search defaults to 10.",
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "uint8",
+            "minimum": 1,
+            "maximum": 100,
+            "default": null
+          },
+          "page": {
+            "description": "Result page to return, starting at 1.",
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "uint32",
+            "minimum": 1,
+            "default": null
+          },
+          "tbs": {
+            "description": "Time window for the results; all lifts the server's default window.",
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/scholar.input.TimeFilter"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null
+          },
+          "autocorrect": {
+            "description": "Set false to stop Google from correcting the query's spelling.",
+            "type": [
+              "boolean",
+              "null"
+            ],
+            "default": null
+          },
+          "resolveLinks": {
+            "description": "Set false to keep Google redirect links as sent; the server setting decides by default.",
+            "type": [
+              "boolean",
+              "null"
+            ],
+            "default": null
+          },
+          "location": {
+            "description": "Location name from the locations tool, such as Dhaka, Bangladesh; up to 256 characters.",
+            "type": [
+              "string",
+              "null"
+            ],
+            "minLength": 1,
+            "maxLength": 256,
+            "default": null
+          },
+          "ll": {
+            "description": "Map viewport as @latitude,longitude,zoomz with zoom 1 to 21, such as @40.75,-73.98,14z.",
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/scholar.input.MapViewport"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null
+          },
+          "fields": {
+            "description": "How much of each result to return: minimal, standard (the default), or full.",
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/scholar.input.Preset"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null
+          },
+          "resultText": {
+            "description": "Text part of the answer: summary, a one-line default, or full, the whole JSON.",
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/scholar.input.TextMode"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null
+          }
+        }
+      },
+      "scholar.input.TimeFilter": {
+        "type": "string",
+        "enum": [
+          "qdr:h",
+          "qdr:d",
+          "qdr:w",
+          "qdr:m",
+          "qdr:y",
+          "all"
+        ]
+      },
+      "scholar.input.MapViewport": {
+        "type": "string"
+      },
+      "scholar.input.Preset": {
+        "type": "string",
+        "enum": [
+          "minimal",
+          "standard",
+          "full"
+        ]
+      },
+      "scholar.input.TextMode": {
+        "type": "string",
+        "enum": [
+          "summary",
+          "full"
+        ]
+      },
+      "scholar.output": {
+        "required": [
+          "results",
+          "cost",
+          "truncated"
+        ],
+        "properties": {
+          "results": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/scholar.output.ScholarItem"
+            }
+          },
+          "nextPageToken": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "cost": {
+            "$ref": "#/components/schemas/scholar.output.CostInfo"
+          },
+          "truncated": {
+            "type": "boolean",
+            "default": false
+          }
+        },
+        "type": "object"
+      },
+      "scholar.output.ScholarItem": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "title": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "link": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "snippet": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "publicationInfo": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "year": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "citedBy": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "uint64",
+            "minimum": 0
+          },
+          "pdfUrl": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "clusterId": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "versions": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": true
+          },
+          "position": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "uint32",
+            "minimum": 0
+          },
+          "truncated": {
+            "type": [
+              "boolean",
+              "null"
+            ]
+          }
+        }
+      },
+      "scholar.output.CostInfo": {
+        "type": "object",
+        "properties": {
+          "credits": {
+            "type": "integer",
+            "format": "uint32",
+            "minimum": 0
+          },
+          "usd": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "format": "double"
+          },
+          "sessionCredits": {
+            "type": "integer",
+            "format": "uint64",
+            "minimum": 0
+          },
+          "sessionUsd": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "format": "double"
+          },
+          "cacheHit": {
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "cachedAgeSecs": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "uint64",
+            "minimum": 0
+          }
+        },
+        "required": [
+          "credits",
+          "sessionCredits"
+        ]
+      },
+      "patents.input": {
+        "required": [
+          "q"
+        ],
+        "additionalProperties": false,
+        "type": "object",
+        "properties": {
+          "q": {
+            "description": "Search query, 1 to 2048 characters.",
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 2048
+          },
+          "gl": {
+            "description": "Two-letter country code the results come from, such as us.",
+            "type": [
+              "string",
+              "null"
+            ],
+            "minLength": 2,
+            "maxLength": 2,
+            "default": null
+          },
+          "hl": {
+            "description": "Language code for the results, such as en, fil, or pt-br.",
+            "type": [
+              "string",
+              "null"
+            ],
+            "minLength": 2,
+            "maxLength": 7,
+            "default": null
+          },
+          "num": {
+            "description": "Number of results to ask for, 1 to 100; web search defaults to 10.",
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "uint8",
+            "minimum": 1,
+            "maximum": 100,
+            "default": null
+          },
+          "page": {
+            "description": "Result page to return, starting at 1.",
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "uint32",
+            "minimum": 1,
+            "default": null
+          },
+          "tbs": {
+            "description": "Time window for the results; all lifts the server's default window.",
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/patents.input.TimeFilter"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null
+          },
+          "autocorrect": {
+            "description": "Set false to stop Google from correcting the query's spelling.",
+            "type": [
+              "boolean",
+              "null"
+            ],
+            "default": null
+          },
+          "resolveLinks": {
+            "description": "Set false to keep Google redirect links as sent; the server setting decides by default.",
+            "type": [
+              "boolean",
+              "null"
+            ],
+            "default": null
+          },
+          "location": {
+            "description": "Location name from the locations tool, such as Dhaka, Bangladesh; up to 256 characters.",
+            "type": [
+              "string",
+              "null"
+            ],
+            "minLength": 1,
+            "maxLength": 256,
+            "default": null
+          },
+          "ll": {
+            "description": "Map viewport as @latitude,longitude,zoomz with zoom 1 to 21, such as @40.75,-73.98,14z.",
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/patents.input.MapViewport"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null
+          },
+          "fields": {
+            "description": "How much of each result to return: minimal, standard (the default), or full.",
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/patents.input.Preset"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null
+          },
+          "resultText": {
+            "description": "Text part of the answer: summary, a one-line default, or full, the whole JSON.",
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/patents.input.TextMode"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null
+          }
+        }
+      },
+      "patents.input.TimeFilter": {
+        "type": "string",
+        "enum": [
+          "qdr:h",
+          "qdr:d",
+          "qdr:w",
+          "qdr:m",
+          "qdr:y",
+          "all"
+        ]
+      },
+      "patents.input.MapViewport": {
+        "type": "string"
+      },
+      "patents.input.Preset": {
+        "type": "string",
+        "enum": [
+          "minimal",
+          "standard",
+          "full"
+        ]
+      },
+      "patents.input.TextMode": {
+        "type": "string",
+        "enum": [
+          "summary",
+          "full"
+        ]
+      },
+      "patents.output": {
+        "required": [
+          "results",
+          "cost",
+          "truncated"
+        ],
+        "properties": {
+          "results": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/patents.output.PatentItem"
+            }
+          },
+          "nextPageToken": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "cost": {
+            "$ref": "#/components/schemas/patents.output.CostInfo"
+          },
+          "truncated": {
+            "type": "boolean",
+            "default": false
+          }
+        },
+        "type": "object"
+      },
+      "patents.output.PatentItem": {
+        "type": "object",
+        "properties": {
+          "title": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "link": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "snippet": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "assignee": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "inventor": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "language": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "publicationDate": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "publicationNumber": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "filingDate": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "grantDate": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "priorityDate": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "figures": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": true
+          },
+          "position": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "uint32",
+            "minimum": 0
+          },
+          "truncated": {
+            "type": [
+              "boolean",
+              "null"
+            ]
+          }
+        }
+      },
+      "patents.output.CostInfo": {
+        "type": "object",
+        "properties": {
+          "credits": {
+            "type": "integer",
+            "format": "uint32",
+            "minimum": 0
+          },
+          "usd": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "format": "double"
+          },
+          "sessionCredits": {
+            "type": "integer",
+            "format": "uint64",
+            "minimum": 0
+          },
+          "sessionUsd": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "format": "double"
+          },
+          "cacheHit": {
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "cachedAgeSecs": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "uint64",
+            "minimum": 0
+          }
+        },
+        "required": [
+          "credits",
+          "sessionCredits"
+        ]
+      },
+      "autocomplete.input": {
+        "required": [
+          "q"
+        ],
+        "additionalProperties": false,
+        "type": "object",
+        "properties": {
+          "q": {
+            "description": "Search query, 1 to 2048 characters.",
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 2048
+          },
+          "gl": {
+            "description": "Two-letter country code the results come from, such as us.",
+            "type": [
+              "string",
+              "null"
+            ],
+            "minLength": 2,
+            "maxLength": 2,
+            "default": null
+          },
+          "hl": {
+            "description": "Language code for the results, such as en, fil, or pt-br.",
+            "type": [
+              "string",
+              "null"
+            ],
+            "minLength": 2,
+            "maxLength": 7,
+            "default": null
+          },
+          "num": {
+            "description": "Number of results to ask for, 1 to 100; web search defaults to 10.",
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "uint8",
+            "minimum": 1,
+            "maximum": 100,
+            "default": null
+          },
+          "page": {
+            "description": "Result page to return, starting at 1.",
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "uint32",
+            "minimum": 1,
+            "default": null
+          },
+          "tbs": {
+            "description": "Time window for the results; all lifts the server's default window.",
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/autocomplete.input.TimeFilter"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null
+          },
+          "autocorrect": {
+            "description": "Set false to stop Google from correcting the query's spelling.",
+            "type": [
+              "boolean",
+              "null"
+            ],
+            "default": null
+          },
+          "resolveLinks": {
+            "description": "Set false to keep Google redirect links as sent; the server setting decides by default.",
+            "type": [
+              "boolean",
+              "null"
+            ],
+            "default": null
+          },
+          "location": {
+            "description": "Location name from the locations tool, such as Dhaka, Bangladesh; up to 256 characters.",
+            "type": [
+              "string",
+              "null"
+            ],
+            "minLength": 1,
+            "maxLength": 256,
+            "default": null
+          },
+          "ll": {
+            "description": "Map viewport as @latitude,longitude,zoomz with zoom 1 to 21, such as @40.75,-73.98,14z.",
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/autocomplete.input.MapViewport"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null
+          },
+          "fields": {
+            "description": "How much of each result to return: minimal, standard (the default), or full.",
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/autocomplete.input.Preset"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null
+          },
+          "resultText": {
+            "description": "Text part of the answer: summary, a one-line default, or full, the whole JSON.",
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/autocomplete.input.TextMode"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null
+          }
+        }
+      },
+      "autocomplete.input.TimeFilter": {
+        "type": "string",
+        "enum": [
+          "qdr:h",
+          "qdr:d",
+          "qdr:w",
+          "qdr:m",
+          "qdr:y",
+          "all"
+        ]
+      },
+      "autocomplete.input.MapViewport": {
+        "type": "string"
+      },
+      "autocomplete.input.Preset": {
+        "type": "string",
+        "enum": [
+          "minimal",
+          "standard",
+          "full"
+        ]
+      },
+      "autocomplete.input.TextMode": {
+        "type": "string",
+        "enum": [
+          "summary",
+          "full"
+        ]
+      },
+      "autocomplete.output": {
+        "required": [
+          "results",
+          "cost",
+          "truncated"
+        ],
+        "properties": {
+          "results": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/autocomplete.output.Suggestion"
+            }
+          },
+          "nextPageToken": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "cost": {
+            "$ref": "#/components/schemas/autocomplete.output.CostInfo"
+          },
+          "truncated": {
+            "type": "boolean",
+            "default": false
+          }
+        },
+        "type": "object"
+      },
+      "autocomplete.output.Suggestion": {
+        "type": "object",
+        "properties": {
+          "value": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "value"
+        ]
+      },
+      "autocomplete.output.CostInfo": {
+        "type": "object",
+        "properties": {
+          "credits": {
+            "type": "integer",
+            "format": "uint32",
+            "minimum": 0
+          },
+          "usd": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "format": "double"
+          },
+          "sessionCredits": {
+            "type": "integer",
+            "format": "uint64",
+            "minimum": 0
+          },
+          "sessionUsd": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "format": "double"
+          },
+          "cacheHit": {
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "cachedAgeSecs": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "uint64",
+            "minimum": 0
+          }
+        },
+        "required": [
+          "credits",
+          "sessionCredits"
+        ]
+      },
+      "reviews.input": {
+        "additionalProperties": false,
+        "properties": {
+          "cid": {
+            "description": "Google cid of the place; pass exactly one of cid, fid, or placeId.",
+            "type": [
+              "string",
+              "null"
+            ],
+            "minLength": 1,
+            "maxLength": 512,
+            "default": null
+          },
+          "fid": {
+            "description": "Google fid of the place; pass exactly one of cid, fid, or placeId.",
+            "type": [
+              "string",
+              "null"
+            ],
+            "minLength": 1,
+            "maxLength": 512,
+            "default": null
+          },
+          "placeId": {
+            "description": "Place ID from the places or maps tool; pass exactly one of cid, fid, or placeId.",
+            "type": [
+              "string",
+              "null"
+            ],
+            "minLength": 1,
+            "maxLength": 512,
+            "default": null
+          },
+          "gl": {
+            "description": "Two-letter country code the results come from, such as us.",
+            "type": [
+              "string",
+              "null"
+            ],
+            "minLength": 2,
+            "maxLength": 2,
+            "default": null
+          },
+          "hl": {
+            "description": "Language code for the results, such as en, fil, or pt-br.",
+            "type": [
+              "string",
+              "null"
+            ],
+            "minLength": 2,
+            "maxLength": 7,
+            "default": null
+          },
+          "nextPageToken": {
+            "description": "Cursor from the nextPageToken of the previous page.",
+            "type": [
+              "string",
+              "null"
+            ],
+            "minLength": 1,
+            "maxLength": 512,
+            "default": null
+          },
+          "sortBy": {
+            "description": "Review order, passed to Serper unchanged, such as newest.",
+            "type": [
+              "string",
+              "null"
+            ],
+            "minLength": 1,
+            "maxLength": 512,
+            "default": null
+          },
+          "topicId": {
+            "description": "Review topic ID, passed to Serper unchanged, to narrow the reviews to one topic.",
+            "type": [
+              "string",
+              "null"
+            ],
+            "minLength": 1,
+            "maxLength": 512,
+            "default": null
+          },
+          "num": {
+            "description": "Number of reviews to ask for, 1 to 100.",
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "uint8",
+            "minimum": 1,
+            "maximum": 100,
+            "default": null
+          },
+          "fields": {
+            "description": "How much of each result to return: minimal, standard (the default), or full.",
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/reviews.input.Preset"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null
+          },
+          "resultText": {
+            "description": "Text part of the answer: summary, a one-line default, or full, the whole JSON.",
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/reviews.input.TextMode"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null
+          }
+        },
+        "type": "object"
+      },
+      "reviews.input.Preset": {
+        "type": "string",
+        "enum": [
+          "minimal",
+          "standard",
+          "full"
+        ]
+      },
+      "reviews.input.TextMode": {
+        "type": "string",
+        "enum": [
+          "summary",
+          "full"
+        ]
+      },
+      "reviews.output": {
+        "required": [
+          "results",
+          "cost",
+          "truncated"
+        ],
+        "properties": {
+          "results": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/reviews.output.ReviewItem"
+            }
+          },
+          "nextPageToken": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "cost": {
+            "$ref": "#/components/schemas/reviews.output.CostInfo"
+          },
+          "truncated": {
+            "type": "boolean",
+            "default": false
+          }
+        },
+        "type": "object"
+      },
+      "reviews.output.ReviewItem": {
+        "type": "object",
+        "properties": {
+          "rating": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "format": "double"
+          },
+          "date": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "snippet": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "author": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "title": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "position": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "uint32",
+            "minimum": 0
+          },
+          "truncated": {
+            "type": [
+              "boolean",
+              "null"
+            ]
+          }
+        }
+      },
+      "reviews.output.CostInfo": {
+        "type": "object",
+        "properties": {
+          "credits": {
+            "type": "integer",
+            "format": "uint32",
+            "minimum": 0
+          },
+          "usd": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "format": "double"
+          },
+          "sessionCredits": {
+            "type": "integer",
+            "format": "uint64",
+            "minimum": 0
+          },
+          "sessionUsd": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "format": "double"
+          },
+          "cacheHit": {
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "cachedAgeSecs": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "uint64",
+            "minimum": 0
+          }
+        },
+        "required": [
+          "credits",
+          "sessionCredits"
+        ]
+      },
+      "lens.input": {
+        "required": [
+          "url"
+        ],
+        "additionalProperties": false,
+        "type": "object",
+        "properties": {
+          "url": {
+            "description": "Public http or https URL of the image, up to 2048 characters.",
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 2048
+          },
+          "gl": {
+            "description": "Two-letter country code the results come from, such as us.",
+            "type": [
+              "string",
+              "null"
+            ],
+            "minLength": 2,
+            "maxLength": 2,
+            "default": null
+          },
+          "hl": {
+            "description": "Language code for the results, such as en, fil, or pt-br.",
+            "type": [
+              "string",
+              "null"
+            ],
+            "minLength": 2,
+            "maxLength": 7,
+            "default": null
+          },
+          "fields": {
+            "description": "How much of each result to return: minimal, standard (the default), or full.",
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/lens.input.Preset"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null
+          },
+          "resultText": {
+            "description": "Text part of the answer: summary, a one-line default, or full, the whole JSON.",
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/lens.input.TextMode"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null
+          }
+        }
+      },
+      "lens.input.Preset": {
+        "type": "string",
+        "enum": [
+          "minimal",
+          "standard",
+          "full"
+        ]
+      },
+      "lens.input.TextMode": {
+        "type": "string",
+        "enum": [
+          "summary",
+          "full"
+        ]
+      },
+      "lens.output": {
+        "required": [
+          "results",
+          "cost",
+          "truncated"
+        ],
+        "properties": {
+          "results": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/lens.output.LensItem"
+            }
+          },
+          "nextPageToken": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "cost": {
+            "$ref": "#/components/schemas/lens.output.CostInfo"
+          },
+          "truncated": {
+            "type": "boolean",
+            "default": false
+          }
+        },
+        "type": "object"
+      },
+      "lens.output.LensItem": {
+        "type": "object",
+        "properties": {
+          "title": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "imageUrl": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "link": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "source": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "thumbnailUrl": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "position": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "uint32",
+            "minimum": 0
+          },
+          "truncated": {
+            "type": [
+              "boolean",
+              "null"
+            ]
+          }
+        }
+      },
+      "lens.output.CostInfo": {
+        "type": "object",
+        "properties": {
+          "credits": {
+            "type": "integer",
+            "format": "uint32",
+            "minimum": 0
+          },
+          "usd": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "format": "double"
+          },
+          "sessionCredits": {
+            "type": "integer",
+            "format": "uint64",
+            "minimum": 0
+          },
+          "sessionUsd": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "format": "double"
+          },
+          "cacheHit": {
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "cachedAgeSecs": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "uint64",
+            "minimum": 0
+          }
+        },
+        "required": [
+          "credits",
+          "sessionCredits"
+        ]
+      },
+      "scrape.input": {
+        "required": [
+          "url"
+        ],
+        "additionalProperties": false,
+        "type": "object",
+        "properties": {
+          "url": {
+            "description": "Public http or https URL of the page, up to 2048 characters.",
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 2048
+          },
+          "includeMarkdown": {
+            "description": "Return the page as Markdown; defaults to true.",
+            "type": [
+              "boolean",
+              "null"
+            ],
+            "default": null
+          },
+          "includeImages": {
+            "description": "Also return the images on the page; defaults to false.",
+            "type": [
+              "boolean",
+              "null"
+            ],
+            "default": null
+          },
+          "includeLinks": {
+            "description": "Also return the links on the page; defaults to false.",
+            "type": [
+              "boolean",
+              "null"
+            ],
+            "default": null
+          },
+          "includeVideos": {
+            "description": "Also return the videos on the page; defaults to false.",
+            "type": [
+              "boolean",
+              "null"
+            ],
+            "default": null
+          },
+          "fields": {
+            "description": "How much of each result to return: minimal, standard (the default), or full.",
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/scrape.input.Preset"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null
+          },
+          "resultText": {
+            "description": "Text part of the answer: summary, a one-line default, or full, the whole JSON.",
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/scrape.input.TextMode"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null
+          }
+        }
+      },
+      "scrape.input.Preset": {
+        "type": "string",
+        "enum": [
+          "minimal",
+          "standard",
+          "full"
+        ]
+      },
+      "scrape.input.TextMode": {
+        "type": "string",
+        "enum": [
+          "summary",
+          "full"
+        ]
+      },
+      "scrape.output": {
+        "required": [
+          "truncated",
+          "cost"
+        ],
+        "properties": {
+          "markdown": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "text": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "title": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "credits": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "uint32",
+            "minimum": 0
+          },
+          "images": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "type": "string"
+            }
+          },
+          "links": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "type": "string"
+            }
+          },
+          "videos": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "type": "string"
+            }
+          },
+          "truncated": {
+            "type": "boolean",
+            "default": false
+          },
+          "cost": {
+            "$ref": "#/components/schemas/scrape.output.CostInfo"
+          }
+        },
+        "type": "object"
+      },
+      "scrape.output.CostInfo": {
+        "type": "object",
+        "properties": {
+          "credits": {
+            "type": "integer",
+            "format": "uint32",
+            "minimum": 0
+          },
+          "usd": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "format": "double"
+          },
+          "sessionCredits": {
+            "type": "integer",
+            "format": "uint64",
+            "minimum": 0
+          },
+          "sessionUsd": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "format": "double"
+          },
+          "cacheHit": {
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "cachedAgeSecs": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "uint64",
+            "minimum": 0
+          }
+        },
+        "required": [
+          "credits",
+          "sessionCredits"
+        ]
+      },
+      "locations.input": {
+        "additionalProperties": false,
+        "required": [
+          "q"
+        ],
+        "type": "object",
+        "properties": {
+          "q": {
+            "description": "Place term to look up, such as dhaka; 1 to 2048 characters.",
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 2048
+          },
+          "limit": {
+            "description": "Most location names to return, 1 to 100.",
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "uint8",
+            "minimum": 1,
+            "maximum": 100,
+            "default": null
+          }
+        }
+      },
+      "locations.output": {
+        "required": [
+          "results",
+          "cost",
+          "truncated"
+        ],
+        "properties": {
+          "results": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/locations.output.LocationItem"
+            }
+          },
+          "nextPageToken": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "cost": {
+            "$ref": "#/components/schemas/locations.output.CostInfo"
+          },
+          "truncated": {
+            "type": "boolean",
+            "default": false
+          }
+        },
+        "type": "object"
+      },
+      "locations.output.LocationItem": {
+        "type": "object",
+        "properties": {
+          "name": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "canonicalName": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "googleId": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "countryCode": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "targetType": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        }
+      },
+      "locations.output.CostInfo": {
+        "type": "object",
+        "properties": {
+          "credits": {
+            "type": "integer",
+            "format": "uint32",
+            "minimum": 0
+          },
+          "usd": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "format": "double"
+          },
+          "sessionCredits": {
+            "type": "integer",
+            "format": "uint64",
+            "minimum": 0
+          },
+          "sessionUsd": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "format": "double"
+          },
+          "cacheHit": {
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "cachedAgeSecs": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "uint64",
+            "minimum": 0
+          }
+        },
+        "required": [
+          "credits",
+          "sessionCredits"
+        ]
+      },
+      "resolve.input": {
+        "additionalProperties": false,
+        "required": [
+          "links"
+        ],
+        "type": "object",
+        "properties": {
+          "links": {
+            "description": "Google redirect links from a recent search, 1 to 100 links of the form https://www.google.com/goto?...",
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "minItems": 1,
+            "maxItems": 100
+          }
+        }
+      },
+      "resolve.output": {
+        "required": [
+          "results",
+          "cost",
+          "truncated"
+        ],
+        "properties": {
+          "results": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/resolve.output.ResolvedLink"
+            }
+          },
+          "retryAfter": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "uint64",
+            "minimum": 0
+          },
+          "cost": {
+            "$ref": "#/components/schemas/resolve.output.CostInfo"
+          },
+          "truncated": {
+            "type": "boolean",
+            "default": false
+          }
+        },
+        "type": "object"
+      },
+      "resolve.output.ResolvedLink": {
+        "type": "object",
+        "properties": {
+          "link": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "resolved": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        }
+      },
+      "resolve.output.CostInfo": {
+        "type": "object",
+        "properties": {
+          "credits": {
+            "type": "integer",
+            "format": "uint32",
+            "minimum": 0
+          },
+          "usd": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "format": "double"
+          },
+          "sessionCredits": {
+            "type": "integer",
+            "format": "uint64",
+            "minimum": 0
+          },
+          "sessionUsd": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "format": "double"
+          },
+          "cacheHit": {
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "cachedAgeSecs": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "uint64",
+            "minimum": 0
+          }
+        },
+        "required": [
+          "credits",
+          "sessionCredits"
+        ]
+      },
+      "status.input": {
+        "type": "object",
+        "additionalProperties": false
+      },
+      "status.output": {
+        "required": [
+          "cost"
+        ],
+        "properties": {
+          "status": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "info": true,
+          "cost": {
+            "$ref": "#/components/schemas/status.output.CostInfo"
+          }
+        },
+        "type": "object"
+      },
+      "status.output.CostInfo": {
+        "type": "object",
+        "properties": {
+          "credits": {
+            "type": "integer",
+            "format": "uint32",
+            "minimum": 0
+          },
+          "usd": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "format": "double"
+          },
+          "sessionCredits": {
+            "type": "integer",
+            "format": "uint64",
+            "minimum": 0
+          },
+          "sessionUsd": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "format": "double"
+          },
+          "cacheHit": {
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "cachedAgeSecs": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "uint64",
+            "minimum": 0
+          }
+        },
+        "required": [
+          "credits",
+          "sessionCredits"
+        ]
+      },
+      "usage.input": {
+        "properties": {
+          "live": {
+            "description": "Set true to also ask Serper for the account balance, a network call.",
+            "type": [
+              "boolean",
+              "null"
+            ],
+            "default": null
+          }
+        },
+        "additionalProperties": false,
+        "type": "object"
+      },
+      "usage.output": {
+        "required": [
+          "calls",
+          "credits",
+          "tokens",
+          "tokensSaved",
+          "cacheHits",
+          "perTool"
+        ],
+        "properties": {
+          "calls": {
+            "type": "integer",
+            "format": "uint64",
+            "minimum": 0
+          },
+          "credits": {
+            "type": "integer",
+            "format": "uint64",
+            "minimum": 0
+          },
+          "usd": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "format": "double"
+          },
+          "tokens": {
+            "type": "integer",
+            "format": "uint64",
+            "minimum": 0
+          },
+          "tokensSaved": {
+            "type": "integer",
+            "format": "uint64",
+            "minimum": 0
+          },
+          "cacheHits": {
+            "type": "integer",
+            "format": "uint64",
+            "minimum": 0
+          },
+          "perTool": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/usage.output.ToolUsage"
+            }
+          },
+          "budgetCredits": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "uint64",
+            "minimum": 0
+          },
+          "budgetRemaining": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "uint64",
+            "minimum": 0
+          },
+          "liveBalance": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "uint64",
+            "minimum": 0
+          },
+          "liveBalanceError": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "ledger": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/usage.output.LedgerHealth"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "type": "object"
+      },
+      "usage.output.ToolUsage": {
+        "type": "object",
+        "properties": {
+          "tool": {
+            "type": "string"
+          },
+          "calls": {
+            "type": "integer",
+            "format": "uint64",
+            "minimum": 0
+          },
+          "credits": {
+            "type": "integer",
+            "format": "uint64",
+            "minimum": 0
+          },
+          "tokens": {
+            "type": "integer",
+            "format": "uint64",
+            "minimum": 0
+          },
+          "cacheHits": {
+            "type": "integer",
+            "format": "uint64",
+            "minimum": 0
+          }
+        },
+        "required": [
+          "tool",
+          "calls",
+          "credits",
+          "tokens",
+          "cacheHits"
+        ]
+      },
+      "usage.output.LedgerHealth": {
+        "type": "object",
+        "properties": {
+          "healthy": {
+            "type": "boolean"
+          },
+          "queued": {
+            "type": "integer",
+            "format": "uint64",
+            "minimum": 0
+          },
+          "queuedOldestSecs": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "uint64",
+            "minimum": 0
+          },
+          "lost": {
+            "type": "integer",
+            "format": "uint64",
+            "minimum": 0
+          },
+          "lostCredits": {
+            "type": "integer",
+            "format": "uint64",
+            "minimum": 0,
+            "default": 0
+          },
+          "creditsStale": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "healthy",
+          "queued",
+          "lost",
+          "lostCredits",
+          "creditsStale"
+        ]
+      }
+    },
+    "responses": {
+      "Problem": {
+        "description": "The call failed. The body is an RFC 9457 problem document with the ownserp error code, message, and remedy.",
+        "content": {
+          "application/problem+json": {
+            "schema": {
+              "$ref": "#/components/schemas/Problem"
+            }
+          }
+        }
+      }
+    },
+    "securitySchemes": {
+      "bearerAuth": {
+        "type": "http",
+        "scheme": "bearer",
+        "description": "The token part of a name:token entry in OWNSERP_BEARER_TOKENS. Required only when the server has tokens configured."
+      }
+    }
+  }
+}

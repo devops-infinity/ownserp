@@ -3175,3 +3175,380 @@ pub(super) mod tests {
         assert_eq!(metrics.to_json()["refusedConnections"]["perIpCap"], 0);
     }
 }
+
+#[cfg(test)]
+mod gap_tests {
+    use super::tests::test_settings;
+    use super::*;
+    use axum::http::Request as HttpRequest;
+    use tower::ServiceExt;
+
+    const CORRUPT_ROW: &[u8] = b"{not a row}\n";
+    const MINIMAL_PROBLEM_KEYS: [&str; 5] = ["code", "detail", "status", "title", "type"];
+    const KEY_ENV: (&str, &str) = ("SERPER_API_KEY", "test-key");
+    const BUDGET_ENV: (&str, &str) = ("OWNSERP_SESSION_BUDGET_CREDITS", "1000");
+    const QUICK_STOP: ShutdownTiming = ShutdownTiming {
+        drain: Duration::ZERO,
+        grace: Duration::from_secs(10),
+        close: Duration::from_secs(3),
+    };
+
+    struct Answer {
+        status: u16,
+        content_type: Option<String>,
+        body: String,
+    }
+
+    impl Answer {
+        fn json(&self) -> Value {
+            serde_json::from_str(&self.body).expect("json body")
+        }
+    }
+
+    fn ledger_file(settings: &Settings) -> std::path::PathBuf {
+        settings.ledger_dir().join("calls.jsonl")
+    }
+
+    fn corrupt_tail(path: &std::path::Path) -> u64 {
+        let length = std::fs::metadata(path).expect("ledger metadata").len();
+        let mut file = std::fs::OpenOptions::new()
+            .append(true)
+            .open(path)
+            .expect("open the ledger");
+        std::io::Write::write_all(&mut file, CORRUPT_ROW).expect("corrupt the ledger");
+        length
+    }
+
+    fn repair_tail(path: &std::path::Path, length: u64) {
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(path)
+            .expect("open the ledger")
+            .set_len(length)
+            .expect("repair the ledger");
+    }
+
+    fn ledger_rows(path: &std::path::Path) -> Vec<Value> {
+        std::fs::read_to_string(path)
+            .unwrap_or_default()
+            .lines()
+            .filter_map(|line| serde_json::from_str(line).ok())
+            .collect()
+    }
+
+    fn assert_minimal_problem(answer: &Answer, code: &str, hidden: &[&str]) {
+        assert_eq!(answer.status, 503, "{}", answer.body);
+        assert_eq!(
+            answer.content_type.as_deref(),
+            Some(rest::PROBLEM_CONTENT_TYPE)
+        );
+        let body = answer.json();
+        assert_eq!(body["code"], code, "{body}");
+        assert_eq!(body["status"], 503);
+        assert_eq!(
+            body["detail"], body["title"],
+            "the detail is only the title"
+        );
+        let mut keys: Vec<&str> = body
+            .as_object()
+            .expect("object")
+            .keys()
+            .map(String::as_str)
+            .collect();
+        keys.sort_unstable();
+        assert_eq!(keys, MINIMAL_PROBLEM_KEYS, "{body}");
+        let lowered = answer.body.to_lowercase();
+        for text in hidden
+            .iter()
+            .chain(&["keychain", "hash chain", "unreadable"])
+        {
+            assert!(
+                !lowered.contains(&text.to_lowercase()),
+                "{text} leaked: {}",
+                answer.body
+            );
+        }
+    }
+
+    async fn ask(router: &Router, path: &str) -> Answer {
+        let request = HttpRequest::builder()
+            .uri(path)
+            .header(axum::http::header::HOST, "localhost")
+            .body(Body::empty())
+            .expect("request");
+        let response = router.clone().oneshot(request).await.expect("response");
+        let status = response.status().as_u16();
+        let content_type = response
+            .headers()
+            .get(axum::http::header::CONTENT_TYPE)
+            .and_then(|value| value.to_str().ok())
+            .map(str::to_owned);
+        let bytes = axum::body::to_bytes(response.into_body(), MAX_BODY_BYTES)
+            .await
+            .expect("body");
+        Answer {
+            status,
+            content_type,
+            body: String::from_utf8_lossy(&bytes).into_owned(),
+        }
+    }
+
+    async fn exchange(address: SocketAddr, method: &str, path: &str, body: &str) -> Answer {
+        let mut stream = TcpStream::connect(address).await.expect("connect");
+        let raw = format!(
+            "{method} {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nContent-Type: application/json\r\nAccept: application/json, text/event-stream\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        );
+        stream.write_all(raw.as_bytes()).await.expect("write");
+        let mut received = Vec::new();
+        tokio::time::timeout(Duration::from_secs(30), stream.read_to_end(&mut received))
+            .await
+            .expect("the answer took too long")
+            .expect("read");
+        let text = String::from_utf8_lossy(&received).into_owned();
+        let (head, body) = text.split_once("\r\n\r\n").expect("header terminator");
+        let status = head
+            .split(' ')
+            .nth(1)
+            .and_then(|code| code.parse().ok())
+            .expect("status line");
+        let content_type = head.lines().find_map(|line| {
+            line.split_once(':')
+                .filter(|(name, _)| name.eq_ignore_ascii_case("content-type"))
+                .map(|(_, value)| value.trim().to_owned())
+        });
+        Answer {
+            status,
+            content_type,
+            body: body.to_owned(),
+        }
+    }
+
+    fn handler_against(
+        label: &str,
+        env: &[(&'static str, &'static str)],
+        upstream: &str,
+    ) -> (OwnserpHandler, Settings) {
+        let settings = test_settings(label, env, false);
+        let mut context = crate::tools::ToolContext::new(settings.clone()).expect("context");
+        context.client =
+            crate::client::SerperClient::with_base_url(&settings, upstream).expect("client");
+        (
+            OwnserpHandler::from_context(context, None).expect("handler"),
+            settings,
+        )
+    }
+
+    async fn upstream(delay: Duration) -> wiremock::MockServer {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("POST"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200)
+                    .set_body_json(json!({"organic": []}))
+                    .set_delay(delay),
+            )
+            .mount(&server)
+            .await;
+        server
+    }
+
+    async fn upstream_count(upstream: &wiremock::MockServer) -> usize {
+        upstream
+            .received_requests()
+            .await
+            .map_or(0, |seen| seen.len())
+    }
+
+    async fn start(
+        handler: OwnserpHandler,
+        settings: Settings,
+        shutdown: tokio::sync::oneshot::Receiver<()>,
+        timing: ShutdownTiming,
+    ) -> (SocketAddr, tokio::task::JoinHandle<Result<()>>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let address = listener.local_addr().expect("address");
+        let server = tokio::spawn(async move {
+            serve_listener(listener, handler, &settings, timing, async move {
+                let _ = shutdown.await;
+            })
+            .await
+        });
+        (address, server)
+    }
+
+    fn expected_readiness(draining: bool, key: bool, healthy: bool) -> Option<&'static str> {
+        if draining {
+            Some(code::SHUTTING_DOWN)
+        } else if !key {
+            Some(code::AUTH_MISSING)
+        } else if !healthy {
+            Some(code::LEDGER_FAULT)
+        } else {
+            None
+        }
+    }
+
+    #[tokio::test]
+    async fn every_readiness_class_answers_its_own_status_and_body() {
+        for draining in [false, true] {
+            for key in [false, true] {
+                for healthy in [false, true] {
+                    let class = format!("draining={draining} key={key} healthy={healthy}");
+                    let env: &[(&'static str, &'static str)] = if key { &[KEY_ENV] } else { &[] };
+                    let settings = test_settings("ready-class", env, false);
+                    let handler = OwnserpHandler::new(settings.clone()).expect("handler");
+                    let shared = Shared::new(MAX_CONCURRENT_REQUESTS);
+                    let router = build_app(handler.clone(), &settings, shared.clone());
+                    let ledger = ledger_file(&settings);
+                    if !healthy {
+                        corrupt_tail(&ledger);
+                        assert!(handler.context.ledger.reserve(1, 100).is_err(), "{class}");
+                        assert!(!handler.context.ledger.healthy(), "{class}");
+                    }
+                    shared.draining.store(draining, Ordering::SeqCst);
+                    let ready = ask(&router, "/readyz").await;
+                    let metrics = ask(&router, "/metrics").await.json();
+                    match expected_readiness(draining, key, healthy) {
+                        None => {
+                            assert_eq!(ready.status, 200, "{class}: {}", ready.body);
+                            assert_eq!(ready.body, "ready", "{class}");
+                            assert_eq!(metrics["readiness"]["ready"], true, "{class}");
+                            assert!(metrics["readiness"]["problem"].is_null(), "{class}");
+                        }
+                        Some(expected) => {
+                            let ledger_path = ledger.display().to_string();
+                            assert_minimal_problem(
+                                &ready,
+                                expected,
+                                &[ledger_path.as_str(), "calls.jsonl", "SERPER_API_KEY"],
+                            );
+                            assert_eq!(metrics["readiness"]["ready"], false, "{class}");
+                            assert_eq!(
+                                metrics["readiness"]["problem"]["code"], expected,
+                                "{class}"
+                            );
+                            assert!(
+                                metrics["readiness"]["problem"]["remedy"].is_string(),
+                                "{class}"
+                            );
+                        }
+                    }
+                    assert_eq!(metrics["ledger"]["healthy"], healthy, "{class}: {metrics}");
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn readiness_drops_on_a_damaged_ledger_and_returns_once_it_is_repaired() {
+        let upstream = upstream(Duration::ZERO).await;
+        let (handler, settings) =
+            handler_against("ready-heal", &[KEY_ENV, BUDGET_ENV], &upstream.uri());
+        let ledger = ledger_file(&settings);
+        let (stop_tx, stop_rx) = tokio::sync::oneshot::channel();
+        let (address, server) = start(handler, settings, stop_rx, QUICK_STOP).await;
+        let search = r#"{"q": "apple"}"#;
+
+        assert_eq!(exchange(address, "GET", "/readyz", "").await.status, 200);
+        let first = exchange(address, "POST", "/v1/search", search).await;
+        assert_eq!(first.status, 200, "{}", first.body);
+        assert_eq!(ledger_rows(&ledger).len(), 1);
+
+        let length = corrupt_tail(&ledger);
+        let refused = exchange(address, "POST", "/v1/search", search).await;
+        assert_eq!(refused.status, 503, "{}", refused.body);
+        assert_eq!(refused.json()["code"], code::LEDGER_FAULT);
+        assert_eq!(upstream_count(&upstream).await, 1, "no upstream call");
+
+        let ledger_path = ledger.display().to_string();
+        let unready = exchange(address, "GET", "/readyz", "").await;
+        assert_minimal_problem(
+            &unready,
+            code::LEDGER_FAULT,
+            &[ledger_path.as_str(), "calls.jsonl", "SERPER_API_KEY"],
+        );
+
+        repair_tail(&ledger, length);
+        let repaired = Instant::now();
+        let mut last = exchange(address, "GET", "/readyz", "").await;
+        while last.status != 200 && repaired.elapsed() < Duration::from_secs(8) {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            last = exchange(address, "GET", "/readyz", "").await;
+        }
+        assert_eq!(last.status, 200, "no heal without a restart: {}", last.body);
+        assert_eq!(last.body, "ready");
+
+        let again = exchange(address, "POST", "/v1/search", search).await;
+        assert_eq!(again.status, 200, "{}", again.body);
+        assert_eq!(upstream_count(&upstream).await, 2);
+        assert!(crate::ledger::verify(&ledger).expect("the chain verifies") >= 2);
+        let _ = stop_tx.send(());
+        let _ = tokio::time::timeout(Duration::from_secs(10), server).await;
+    }
+
+    #[tokio::test]
+    async fn an_mcp_client_that_hangs_up_mid_call_leaves_one_row_and_no_held_slot() {
+        let upstream = upstream(Duration::from_millis(500)).await;
+        let (handler, settings) = handler_against("mcp-hangup", &[KEY_ENV], &upstream.uri());
+        let ledger = ledger_file(&settings);
+        let (stop_tx, stop_rx) = tokio::sync::oneshot::channel();
+        let (address, server) = start(handler, settings, stop_rx, QUICK_STOP).await;
+        let body = json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": { "name": "search", "arguments": { "q": "apple" } },
+        })
+        .to_string();
+        let mut stream = TcpStream::connect(address).await.expect("connect");
+        let raw = format!(
+            "POST /mcp HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nContent-Type: application/json\r\nAccept: application/json, text/event-stream\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        );
+        stream.write_all(raw.as_bytes()).await.expect("write");
+        let sent = Instant::now();
+        while upstream_count(&upstream).await == 0 && sent.elapsed() < Duration::from_secs(5) {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert_eq!(
+            upstream_count(&upstream).await,
+            1,
+            "the call reached upstream"
+        );
+        drop(stream);
+
+        let closed = Instant::now();
+        let mut inflight = Value::Null;
+        while closed.elapsed() < Duration::from_secs(5) {
+            inflight = exchange(address, "GET", "/metrics", "").await.json()["inflight"].clone();
+            if inflight == 0 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert_eq!(inflight, 0, "the call slot was not released");
+        tokio::time::sleep(Duration::from_millis(700)).await;
+        assert_eq!(
+            upstream_count(&upstream).await,
+            1,
+            "exactly one upstream call"
+        );
+        let rows = ledger_rows(&ledger);
+        assert_eq!(rows.len(), 1, "{rows:?}");
+        assert_eq!(rows[0]["tool"], "search", "{rows:?}");
+
+        let stopping = Instant::now();
+        let _ = stop_tx.send(());
+        let stopped = tokio::time::timeout(Duration::from_secs(20), server)
+            .await
+            .expect("the server must stop")
+            .expect("server task");
+        assert!(stopped.is_ok(), "{stopped:?}");
+        assert!(
+            stopping.elapsed() < Duration::from_secs(5),
+            "a held request permit kept the server busy for {:?}",
+            stopping.elapsed()
+        );
+        assert_eq!(ledger_rows(&ledger).len(), 1);
+    }
+}
