@@ -724,6 +724,103 @@ async fn a_one_credit_call_fits_a_one_credit_budget() {
     );
 }
 
+fn assert_settled(ctx: &ToolContext, credits: u64) {
+    let totals = ctx.ledger().totals().expect("totals");
+    assert_eq!(totals.credits, credits);
+    assert_eq!(ctx.ledger().pending(), 0, "no reservation may stay held");
+}
+
+fn assert_budget_refused(value: &Value) {
+    assert_eq!(
+        error_code(value),
+        Some("ownserp.budget_refused"),
+        "{value}"
+    );
+    assert_eq!(
+        value
+            .pointer("/structuredContent/nextCalls/0/tool")
+            .and_then(Value::as_str),
+        Some("usage"),
+        "{value}"
+    );
+}
+
+async fn expect_no_post() -> MockServer {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({})))
+        .expect(0)
+        .mount(&server)
+        .await;
+    server
+}
+
+#[tokio::test]
+async fn a_spent_session_budget_refuses_the_next_call_before_any_request() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/reviews"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"reviews": []})))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let ctx = context_with_profile(
+        "budget-spent",
+        &server.uri(),
+        "session_budget_credits = 1\n",
+    );
+    let first = call(&ctx, "reviews", json!({"cid": "123"})).await;
+    assert_eq!(error_code(&first), None, "{first}");
+    assert_settled(&ctx, 1);
+
+    let second = call(&ctx, "reviews", json!({"cid": "456"})).await;
+    assert_budget_refused(&second);
+    assert_settled(&ctx, 1);
+}
+
+#[tokio::test]
+async fn a_batch_above_the_session_budget_is_refused_before_any_request() {
+    let server = expect_no_post().await;
+    let ctx = context_with_profile(
+        "budget-batch",
+        &server.uri(),
+        "enable_batch = true\nsession_budget_credits = 5\n",
+    );
+    let value = call(
+        &ctx,
+        "batch",
+        json!({"kind": "search", "queries": [{"q": "a"}, {"q": "b"}]}),
+    )
+    .await;
+    assert_budget_refused(&value);
+    assert!(
+        error_message(&value).contains("6 more"),
+        "two queries hold six credits: {value}"
+    );
+    let requests = server.received_requests().await.expect("recording");
+    assert!(requests.is_empty(), "no query may reach the upstream");
+    assert_settled(&ctx, 0);
+}
+
+#[tokio::test]
+async fn a_scrape_holds_its_maximum_price_against_the_session_budget() {
+    let server = expect_no_post().await;
+    let ctx = context_with_profile(
+        "budget-scrape",
+        &server.uri(),
+        "session_budget_credits = 5\n",
+    );
+    let value = call(&ctx, "scrape", json!({"url": "https://example.org/page"})).await;
+    assert_budget_refused(&value);
+    assert!(
+        error_message(&value).contains("10 more"),
+        "a scrape reserves ten credits: {value}"
+    );
+    let requests = server.received_requests().await.expect("recording");
+    assert!(requests.is_empty(), "the scrape must not reach the upstream");
+    assert_settled(&ctx, 0);
+}
+
 #[tokio::test]
 async fn a_server_error_charges_nothing() {
     let server = serve(
@@ -822,17 +919,7 @@ async fn a_recorded_call_survives_a_ledger_lock() {
     )
     .await;
     let ctx = context("locked-ledger", &server.uri(), 0);
-    let path = ctx.ledger().path().to_owned();
-    let holder = std::fs::OpenOptions::new()
-        .read(true)
-        .append(true)
-        .open(&path)
-        .expect("holder");
-    holder.try_lock().expect("exclusive lock");
-    let releaser = std::thread::spawn(move || {
-        std::thread::sleep(std::time::Duration::from_secs(6));
-        let _ = holder.unlock();
-    });
+    let releaser = hold_ledger_for(&ctx, 6);
 
     let value = call(&ctx, "search", json!({"q": "x"})).await;
     assert_eq!(
@@ -846,7 +933,38 @@ async fn a_recorded_call_survives_a_ledger_lock() {
             .and_then(Value::as_u64),
         Some(1)
     );
-    let _ = releaser.join();
+    assert_eq!(ctx.ledger().queued(), 1, "the row waits in the queue");
+    assert_eq!(ctx.ledger().queued_credits(), 1);
+    releaser.join().expect("releaser");
+    assert_written_after_release(&ctx, 1).await;
+    assert_eq!(ctx.ledger().totals().expect("totals").credits, 1);
+}
+
+fn hold_ledger_for(ctx: &ToolContext, secs: u64) -> std::thread::JoinHandle<()> {
+    let holder = std::fs::OpenOptions::new()
+        .read(true)
+        .append(true)
+        .open(ctx.ledger().path())
+        .expect("holder");
+    holder.try_lock().expect("exclusive lock");
+    std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_secs(secs));
+        let _ = holder.unlock();
+    })
+}
+
+async fn assert_written_after_release(ctx: &ToolContext, rows: u64) {
+    let path = ctx.ledger().path().to_owned();
+    let step = std::time::Duration::from_millis(250);
+    for _ in 0..40 {
+        if ctx.ledger().queued() == 0 && ownserp_core::verify(&path).ok() == Some(rows) {
+            break;
+        }
+        tokio::time::sleep(step).await;
+    }
+    assert_eq!(ownserp_core::verify(&path).expect("chain verifies"), rows);
+    assert_eq!(ctx.ledger().queued(), 0, "the queue drains once the lock is free");
+    assert_eq!(ctx.ledger().lost(), 0, "no row may be lost");
 }
 
 #[tokio::test]
@@ -1087,16 +1205,7 @@ async fn a_live_usage_call_names_why_the_balance_was_not_read() {
 async fn a_held_ledger_lock_reports_the_last_known_usage_snapshot() {
     let server = MockServer::start().await;
     let ctx = context("usage-locked", &server.uri(), 0);
-    let holder = std::fs::OpenOptions::new()
-        .read(true)
-        .append(true)
-        .open(ctx.ledger().path())
-        .expect("holder");
-    holder.try_lock().expect("exclusive lock");
-    let releaser = std::thread::spawn(move || {
-        std::thread::sleep(std::time::Duration::from_secs(7));
-        let _ = holder.unlock();
-    });
+    let releaser = hold_ledger_for(&ctx, 7);
     let value = call(&ctx, "usage", json!({})).await;
     assert_eq!(value.get("isError"), Some(&Value::Bool(false)), "{value}");
     assert_eq!(
@@ -1111,7 +1220,16 @@ async fn a_held_ledger_lock_reports_the_last_known_usage_snapshot() {
         .and_then(Value::as_str)
         .expect("summary text");
     assert!(text.contains("last known snapshot"), "{text}");
-    let _ = releaser.join();
+    releaser.join().expect("releaser");
+    assert_written_after_release(&ctx, 0).await;
+    let fresh = call(&ctx, "usage", json!({})).await;
+    assert_eq!(
+        fresh
+            .pointer("/structuredContent/ledger/creditsStale")
+            .and_then(Value::as_bool),
+        Some(false),
+        "{fresh}"
+    );
 }
 
 #[tokio::test]
@@ -1453,9 +1571,7 @@ fn every_error_variant_carries_a_code_a_message_and_a_remedy() {
         },
         ownserp_core::Error::Cancelled,
         ownserp_core::Error::DeadlineExceeded,
-        ownserp_core::Error::ConnectFailed {
-            message: "unreachable".to_owned(),
-        },
+        ownserp_core::Error::connect_failed(std::io::Error::other("unreachable")),
         ownserp_core::Error::Refused {
             code: "ownserp.busy",
             message: "busy".to_owned(),

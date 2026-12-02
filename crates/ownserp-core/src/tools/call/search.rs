@@ -9,11 +9,11 @@ use tokio_util::sync::CancellationToken;
 use super::ToolContext;
 use super::record::{
     Attempt, Payload, append_call_or_log, args_hash, cost_info, deliver, measure, placeholder_cost,
-    recorded, reserve_budget,
+    recorded, reported_credits, reserve_budget, shaped,
 };
 use crate::cache::{CachedBody, Joined};
 use crate::cost::Endpoint;
-use crate::error::{Error, Result, json};
+use crate::error::{Error, Result};
 use crate::ledger::{CallRecord, CallStatus, Reservation};
 use crate::projection::{self, SearchSections};
 use crate::response::{Envelope, ListOutput};
@@ -149,11 +149,7 @@ struct Booking<'a> {
 
 impl<'a> Booking<'a> {
     fn new(attempt: Attempt<'a>, fetched: &Fetched) -> Self {
-        let reported = fetched
-            .raw
-            .get("credits")
-            .and_then(Value::as_u64)
-            .and_then(|value| u32::try_from(value).ok());
+        let reported = reported_credits(&fetched.raw);
         if fetched.cache_age.is_some() {
             return Self {
                 attempt: Attempt {
@@ -210,15 +206,13 @@ async fn search_and_record(
     plan: SearchPlan,
     cancellation: &CancellationToken,
 ) -> Result<CallToolResult> {
-    let started = Instant::now();
     let hashed = args_hash(ctx, &plan.body)?;
-    let attempt = Attempt {
-        tool: plan.endpoint.tool_name(),
-        endpoint: plan.endpoint.path(),
-        args_hash: &hashed,
-        credits: plan.credits,
-        started,
-    };
+    let attempt = Attempt::new(
+        plan.endpoint.tool_name(),
+        plan.endpoint.path(),
+        &hashed,
+        plan.credits,
+    );
     let mut fetched = fetch_or_join(ctx, &plan, &attempt, cancellation).await?;
     let booking = Booking::new(attempt, &fetched);
     let projection = project_or_record_failure(ctx, &plan, &booking, &mut fetched).await?;
@@ -483,8 +477,7 @@ fn list_shape<T: Serialize>(
     top_of: impl Fn(&T) -> Option<String>,
 ) -> Result<Shaped> {
     let top_title = items.first().and_then(top_of);
-    let envelope = serde_json::to_value(ListOutput::new(items, placeholder_cost()))
-        .map_err(json("shaping a result"))?;
+    let envelope = shaped(&ListOutput::new(items, placeholder_cost()))?;
     Ok(Shaped {
         result_count: result_count(&envelope),
         envelope,
@@ -501,7 +494,7 @@ fn with_sections<T: Serialize>(envelope: Envelope<T>, sections: SearchSections) 
     envelope.related_searches = sections.related_searches;
     envelope.search_parameters = sections.search_parameters;
     envelope.truncated |= sections.truncated;
-    serde_json::to_value(envelope).map_err(json("shaping a result"))
+    shaped(&envelope)
 }
 
 pub(super) fn result_count(envelope: &Value) -> usize {

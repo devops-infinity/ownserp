@@ -45,6 +45,18 @@ struct Culprit {
     allowed: Option<Vec<String>>,
 }
 
+impl Culprit {
+    fn unknown(path: String, allowed: Vec<String>) -> Self {
+        Self {
+            path,
+            value: None,
+            schema: Value::Null,
+            error: String::new(),
+            allowed: Some(allowed),
+        }
+    }
+}
+
 fn describe_argument_error<T: DeserializeOwned + JsonSchema + 'static>(
     arguments: &Value,
     error: &serde_json::Error,
@@ -74,13 +86,7 @@ fn locate<T: DeserializeOwned>(arguments: &Value, root: &Value) -> Option<Culpri
                 .is_some_and(|text| text.starts_with("unknown field")),
         };
         if unknown {
-            return Some(Culprit {
-                path: shown_name(key),
-                value: None,
-                schema: Value::Null,
-                error: String::new(),
-                allowed: Some(property_names(root)),
-            });
+            return Some(Culprit::unknown(shown_name(key), property_names(root)));
         }
         let Some(error) = error else {
             continue;
@@ -154,13 +160,7 @@ fn field_culprit<T: DeserializeOwned>(
         let path = format!("{item_path}.{}", shown_name(field));
         let property = item_properties.and_then(|known| known.get(field));
         if item_properties.is_some() && property.is_none() {
-            return Some(Culprit {
-                path,
-                value: None,
-                schema: Value::Null,
-                error: String::new(),
-                allowed: Some(property_names(item_schema)),
-            });
+            return Some(Culprit::unknown(path, property_names(item_schema)));
         }
         let mut lone_field = Map::new();
         lone_field.insert(field.clone(), field_value.clone());

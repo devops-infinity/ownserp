@@ -1,5 +1,3 @@
-use std::time::Instant;
-
 use rmcp::model::CallToolResult;
 use serde_json::{Map, Value};
 use tokio_util::sync::CancellationToken;
@@ -7,11 +5,11 @@ use tokio_util::sync::CancellationToken;
 use super::ToolContext;
 use super::record::{
     Attempt, Payload, append_call_or_log, append_failure, args_hash, cost_info, deliver,
-    placeholder_cost, recorded, reserve_budget, usd_text,
+    placeholder_cost, recorded, reported_credits, reserve_budget, shaped, usd_text,
 };
 use super::search::project;
 use crate::cost::{BATCH_MULTIPLIER, Endpoint};
-use crate::error::{Error, Result, json};
+use crate::error::{Error, Result};
 use crate::ledger::CallRecord;
 use crate::response::{BatchEntry, BatchOutput, CostInfo};
 use crate::text::{self, LABEL_CHARS, MESSAGE_CHARS};
@@ -46,13 +44,7 @@ pub(super) async fn batch(
     let mut reservation = reserve_budget(ctx, total).await?;
     let body = Value::Array(bodies);
     let hashed = args_hash(ctx, &body)?;
-    let attempt = Attempt {
-        tool: BATCH_TOOL,
-        endpoint: endpoint.path(),
-        args_hash: &hashed,
-        credits: total,
-        started: Instant::now(),
-    };
+    let attempt = Attempt::new(BATCH_TOOL, endpoint.path(), &hashed, total);
     let outcome = ctx.client.post(endpoint, &body, cancellation).await;
     let raw = recorded(ctx, &attempt, outcome).await?;
     let Some(responses) = raw.as_array() else {
@@ -71,8 +63,7 @@ pub(super) async fn batch(
         cost: placeholder_cost(),
         truncated: false,
     };
-    let payload =
-        Payload::fitted(serde_json::to_value(&output).map_err(json("shaping a result"))?)?;
+    let payload = Payload::fitted(shaped(&output)?)?;
     append_call_or_log(
         ctx,
         CallRecord {
@@ -174,12 +165,7 @@ fn reconcile_batch_credits(responses: &[Value], estimates: &[u32]) -> (u32, bool
         .iter()
         .enumerate()
         .map(|(index, estimate)| {
-            match responses
-                .get(index)
-                .and_then(|entry| entry.get("credits"))
-                .and_then(Value::as_u64)
-                .and_then(|credits| u32::try_from(credits).ok())
-            {
+            match responses.get(index).and_then(reported_credits) {
                 Some(credits) => {
                     reported = true;
                     credits

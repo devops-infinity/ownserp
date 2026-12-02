@@ -32,7 +32,7 @@ const FIELDS: &str = "How much of each result to return: minimal, standard (the 
 const RESULT_TEXT: &str =
     "Text part of the answer: summary, a one-line default, or full, the whole JSON.";
 
-pub trait PresentedArgs {
+pub(crate) trait PresentedArgs {
     fn fields(&self) -> Option<Preset>;
     fn result_text(&self) -> Option<TextMode>;
 
@@ -565,6 +565,7 @@ impl ResolveArgs {
 
 #[derive(Debug, Clone, Copy, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
+#[non_exhaustive]
 pub enum BatchKind {
     Search,
     Images,

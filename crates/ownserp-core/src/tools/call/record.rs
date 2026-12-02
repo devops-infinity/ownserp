@@ -3,6 +3,7 @@ use std::time::Instant;
 use hmac::{Hmac, KeyInit, Mac};
 use rmcp::model::{CallToolResult, ContentBlock};
 use secrecy::ExposeSecret;
+use serde::Serialize;
 use serde_json::Value;
 use sha2::Sha256;
 
@@ -23,7 +24,17 @@ pub(super) struct Attempt<'a> {
     pub(super) started: Instant,
 }
 
-impl Attempt<'_> {
+impl<'a> Attempt<'a> {
+    pub(super) fn new(tool: &'a str, endpoint: &'a str, args_hash: &'a str, credits: u32) -> Self {
+        Self {
+            tool,
+            endpoint,
+            args_hash,
+            credits,
+            started: Instant::now(),
+        }
+    }
+
     pub(super) fn success(&self, credits_actual: Option<u32>, response_bytes: u64) -> CallRecord {
         CallRecord {
             tool: self.tool.to_owned(),
@@ -65,6 +76,17 @@ impl Payload {
     }
 }
 
+pub(super) fn shaped<T: Serialize + ?Sized>(value: &T) -> Result<Value> {
+    serde_json::to_value(value).map_err(json("shaping a result"))
+}
+
+pub(super) fn reported_credits(response: &Value) -> Option<u32> {
+    response
+        .get("credits")
+        .and_then(Value::as_u64)
+        .and_then(|credits| u32::try_from(credits).ok())
+}
+
 pub(super) fn measure(value: &Value) -> Result<usize> {
     Ok(serde_json::to_vec(value)
         .map_err(json("measuring a result"))?
@@ -78,7 +100,7 @@ pub(super) fn deliver(
     summary: impl FnOnce(&Value) -> String,
 ) -> Result<CallToolResult> {
     let Payload { mut value, bytes } = payload;
-    let cost_value = serde_json::to_value(cost).map_err(json("shaping a result"))?;
+    let cost_value = shaped(cost)?;
     let cost_bytes = measure(&cost_value)?;
     value
         .as_object_mut()
@@ -94,6 +116,18 @@ pub(super) fn deliver(
         TextMode::Summary => summary(&value),
     };
     Ok(tool_result(value, text))
+}
+
+pub(super) async fn finish_free(
+    ctx: &ToolContext,
+    attempt: &Attempt<'_>,
+    response_bytes: u64,
+    payload: Payload,
+    summary: impl FnOnce(&Value) -> String,
+) -> Result<CallToolResult> {
+    append_call_or_log(ctx, attempt.success(Some(0), response_bytes), None).await;
+    let cost = cost_info(ctx, 0, None);
+    deliver(payload, &cost, TextMode::Summary, summary)
 }
 
 pub(super) fn tool_result(structured: Value, text: String) -> CallToolResult {

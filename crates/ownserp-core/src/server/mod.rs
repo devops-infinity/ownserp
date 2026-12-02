@@ -73,11 +73,11 @@ impl Metrics {
         }
     }
 
-    pub fn count_error(&self) {
+    pub(crate) fn count_error(&self) {
         self.errors.fetch_add(1, Ordering::Relaxed);
     }
 
-    pub fn count_tool_call(&self, tool: &str) {
+    pub(crate) fn count_tool_call(&self, tool: &str) {
         let mut counts = lock(&self.per_tool);
         let count = counts.entry(tool.to_owned()).or_insert(0);
         *count = count.saturating_add(1);
@@ -199,11 +199,11 @@ impl OwnserpHandler {
         Some(
             match tools::specs::find(name).and_then(tools::specs::switch) {
                 Some(switch) => Error::ToolDisabled {
-                    name: sanitize_tool_name(name),
+                    name: crate::text::tool_label(name),
                     switch,
                 },
                 None => Error::UnknownTool {
-                    name: sanitize_tool_name(name),
+                    name: crate::text::tool_label(name),
                 },
             },
         )
@@ -452,7 +452,7 @@ fn record_call(
     let span_id = identity.trace().map(|_| crate::trace::new_span_id());
     audit::record(&AuditEntry {
         identity,
-        tool: &sanitize_tool_name(name),
+        tool: &crate::text::tool_label(name),
         arguments,
         outcome,
         duration_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
@@ -510,13 +510,6 @@ fn valid_request_id(value: &str) -> bool {
         && value
             .bytes()
             .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.'))
-}
-
-pub(crate) fn sanitize_tool_name(name: &str) -> String {
-    name.chars()
-        .filter(|character| !character.is_control())
-        .take(64)
-        .collect::<String>()
 }
 
 async fn run_call<F>(

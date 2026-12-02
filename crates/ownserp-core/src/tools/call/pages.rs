@@ -1,22 +1,19 @@
-use std::time::Instant;
-
 use rmcp::model::CallToolResult;
 use serde_json::Value;
 use tokio_util::sync::CancellationToken;
 
 use super::ToolContext;
 use super::record::{
-    Attempt, Payload, append_call_or_log, args_hash, cost_info, deliver, placeholder_cost,
-    recorded, reserve_budget, usd_text,
+    Attempt, Payload, append_call_or_log, args_hash, cost_info, deliver, finish_free,
+    placeholder_cost, recorded, reserve_budget, shaped, usd_text,
 };
 use super::search::result_count;
 use crate::cost::{Endpoint, SCRAPE_RESERVATION_CREDITS};
-use crate::error::{Result, json};
+use crate::error::Result;
 use crate::ledger::CallRecord;
 use crate::projection;
 use crate::response::{Envelope, ResolveOutput, ScrapeOutput};
 use crate::tools::args::{LocationsArgs, PresentedArgs, ResolveArgs, ScrapeArgs};
-use crate::types::TextMode;
 
 pub(super) async fn scrape(
     ctx: &ToolContext,
@@ -28,13 +25,7 @@ pub(super) async fn scrape(
     let hashed = args_hash(ctx, &body)?;
     let reserved = SCRAPE_RESERVATION_CREDITS;
     let mut reservation = reserve_budget(ctx, reserved).await?;
-    let attempt = Attempt {
-        tool: endpoint.tool_name(),
-        endpoint: endpoint.path(),
-        args_hash: &hashed,
-        credits: reserved,
-        started: Instant::now(),
-    };
+    let attempt = Attempt::new(endpoint.tool_name(), endpoint.path(), &hashed, reserved);
     let outcome = ctx.client.post(endpoint, &body, cancellation).await;
     let raw = recorded(ctx, &attempt, outcome).await?;
     let content = projection::scrape_content(&raw, args.preset());
@@ -54,8 +45,7 @@ pub(super) async fn scrape(
         .markdown
         .as_ref()
         .map_or(0, |text| text.chars().count());
-    let payload =
-        Payload::fitted(serde_json::to_value(&output).map_err(json("shaping a result"))?)?;
+    let payload = Payload::fitted(shaped(&output)?)?;
     append_call_or_log(
         ctx,
         CallRecord {
@@ -83,7 +73,6 @@ pub(super) async fn locations(
 ) -> Result<CallToolResult> {
     let endpoint = Endpoint::Locations;
     let query = args.query()?;
-    let started = Instant::now();
     let pairs = Value::Array(
         query
             .iter()
@@ -91,26 +80,17 @@ pub(super) async fn locations(
             .collect(),
     );
     let hashed = args_hash(ctx, &pairs)?;
-    let attempt = Attempt {
-        tool: endpoint.tool_name(),
-        endpoint: endpoint.path(),
-        args_hash: &hashed,
-        credits: 0,
-        started,
-    };
+    let attempt = Attempt::new(endpoint.tool_name(), endpoint.path(), &hashed, 0);
     let outcome = ctx.client.get(endpoint, &query, cancellation).await;
     let raw = recorded(ctx, &attempt, outcome).await?;
     let items = projection::locations(&raw);
     let top = items.first().and_then(|item| item.canonical_name.clone());
-    let payload = Payload::measured(
-        serde_json::to_value(Envelope::new(items, placeholder_cost()))
-            .map_err(json("shaping a result"))?,
-    )?;
-    append_call_or_log(ctx, attempt.success(Some(0), payload.bytes as u64), None).await;
-    let cost = cost_info(ctx, 0, None);
-    deliver(payload, &cost, TextMode::Summary, |delivered| {
+    let payload = Payload::measured(shaped(&Envelope::new(items, placeholder_cost()))?)?;
+    let bytes = payload.bytes as u64;
+    finish_free(ctx, &attempt, bytes, payload, |delivered| {
         projection::summary_text(result_count(delivered), top.as_deref(), 0, Some(0.0))
     })
+    .await
 }
 
 pub(super) async fn resolve(
@@ -121,13 +101,7 @@ pub(super) async fn resolve(
     let endpoint = Endpoint::Resolve;
     let body = args.body()?;
     let hashed = args_hash(ctx, &body)?;
-    let attempt = Attempt {
-        tool: endpoint.tool_name(),
-        endpoint: endpoint.path(),
-        args_hash: &hashed,
-        credits: 0,
-        started: Instant::now(),
-    };
+    let attempt = Attempt::new(endpoint.tool_name(), endpoint.path(), &hashed, 0);
     let outcome = ctx.client.post(endpoint, &body, cancellation).await;
     let raw = recorded(ctx, &attempt, outcome).await?;
     let (items, retry_after) = projection::resolved_links(&raw, &args.links);
@@ -139,15 +113,14 @@ pub(super) async fn resolve(
         cost: placeholder_cost(),
         truncated: false,
     };
-    let payload =
-        Payload::measured(serde_json::to_value(output).map_err(json("shaping a result"))?)?;
-    append_call_or_log(ctx, attempt.success(Some(0), payload.bytes as u64), None).await;
-    let cost = cost_info(ctx, 0, None);
-    deliver(payload, &cost, TextMode::Summary, |_| {
+    let payload = Payload::measured(shaped(&output)?)?;
+    let bytes = payload.bytes as u64;
+    finish_free(ctx, &attempt, bytes, payload, |_| {
         let mut text = projection::summary_text(count, top.as_deref(), 0, Some(0.0));
         if let Some(seconds) = retry_after {
             text.push_str(&format!("; retry after {seconds}s"));
         }
         text
     })
+    .await
 }

@@ -1,24 +1,21 @@
-use std::time::Instant;
-
 use rmcp::model::CallToolResult;
 use serde_json::{Map, Value};
 use tokio_util::sync::CancellationToken;
 
 use super::ToolContext;
 use super::record::{
-    Attempt, Payload, append_call_or_log, args_hash, cost_info, deliver, measure, placeholder_cost,
-    recorded, tool_result, usd_text,
+    Attempt, Payload, args_hash, finish_free, measure, placeholder_cost, recorded, shaped,
+    tool_result, usd_text,
 };
 use crate::client::HEALTH_PATH;
 use crate::cost::usd_for_credits;
-use crate::error::{Error, Result, json};
+use crate::error::{Error, Result};
 use crate::ledger::Totals;
 use crate::projection;
 use crate::response::{LedgerHealth, StatusOutput, ToolUsage, UsageOutput};
 use crate::text::{self, LABEL_CHARS};
 use crate::tools::args::{StatusArgs, UsageArgs};
 use crate::tools::specs::STATUS_TOOL;
-use crate::types::TextMode;
 
 pub(super) async fn status(
     ctx: &ToolContext,
@@ -26,13 +23,7 @@ pub(super) async fn status(
     cancellation: &CancellationToken,
 ) -> Result<CallToolResult> {
     let hashed = args_hash(ctx, &Value::Object(Map::new()))?;
-    let attempt = Attempt {
-        tool: STATUS_TOOL,
-        endpoint: HEALTH_PATH,
-        args_hash: &hashed,
-        credits: 0,
-        started: Instant::now(),
-    };
+    let attempt = Attempt::new(STATUS_TOOL, HEALTH_PATH, &hashed, 0);
     let outcome = match ctx.client.health(cancellation).await {
         Some(answer) => Ok(answer),
         None if cancellation.is_cancelled() => Err(Error::Cancelled),
@@ -48,21 +39,19 @@ pub(super) async fn status(
         .map(|raw| text::clean(raw, LABEL_CHARS));
     let info = health.get("info").map(projection::sanitize_value);
     let response_bytes = measure(&health)?;
-    append_call_or_log(ctx, attempt.success(Some(0), response_bytes as u64), None).await;
     let output = StatusOutput {
         status: service_status.clone(),
         info,
         cost: placeholder_cost(),
     };
-    let payload =
-        Payload::measured(serde_json::to_value(&output).map_err(json("shaping a result"))?)?;
-    let cost = cost_info(ctx, 0, None);
-    deliver(payload, &cost, TextMode::Summary, |_| {
+    let payload = Payload::measured(shaped(&output)?)?;
+    finish_free(ctx, &attempt, response_bytes as u64, payload, |_| {
         format!(
             "service status: {}",
             service_status.as_deref().unwrap_or("unknown")
         )
     })
+    .await
 }
 
 pub(super) async fn usage(
@@ -102,7 +91,7 @@ pub(super) async fn usage(
         live_balance_error,
         ledger: Some(ledger),
     };
-    let payload = serde_json::to_value(&output).map_err(json("shaping a result"))?;
+    let payload = shaped(&output)?;
     Ok(tool_result(payload, usage_text(&output, stale, lost)))
 }
 
