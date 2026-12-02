@@ -33,10 +33,10 @@ In scope: the code in this repository. That covers:
 - Tool argument validation, over MCP, the REST API under `/v1`, and the tool commands.
 - The HTTP bearer gate: named `name:token` tokens, the bearer token file and its permission and owner checks, and the lockout after repeated wrong tokens.
 - The Host check, the Origin refusal, the connection, request, and body limits, and the timeouts.
-- The trusted proxy list and how the server reads `X-Forwarded-For`.
+- The trusted proxy list, its prefix limits, and how the server reads `X-Forwarded-For`.
 - Credential handling for the Serper API key.
 - The ledger, the arguments key, and the audit log.
-- The files the commands write: `ownserp skill install`, `ownserp sbom --output`, and `ownserp audit rotate` and `audit remove`.
+- The files the commands write or delete: `ownserp skill install`, `ownserp sbom --output`, and `ownserp audit rotate`, `audit remove`, and `audit clear-reservations`.
 - The response shaping that treats upstream text as untrusted data.
 - The release scripts.
 

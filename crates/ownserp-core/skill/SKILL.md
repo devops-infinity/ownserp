@@ -74,8 +74,8 @@ Size the work to the question:
 
 - Every result carries a `cost` object: `credits` for this call, `usd` when the pack rate is known, and `sessionCredits` and `sessionUsd` for the running total.
 - Call `usage` before a long run and between its rounds. It reads the local ledger with no network call and reports `budgetRemaining` when a session budget is set. Set `live: true` to also ask Serper for the account balance.
-- The operator can set a per-call credit ceiling and a session budget. A call whose estimate is above the ceiling, or that would pass the budget, is refused with `ownserp.budget_refused` before anything is sent.
-- `scrape` reserves 10 credits against the budget before the call, whatever the page then costs.
+- The operator can set a per-call credit ceiling and a session budget. A call whose reservation is above the ceiling, or that would pass the budget, is refused with `ownserp.budget_refused` before anything is sent.
+- `scrape` reserves 10 credits against the budget and the ceiling before the call, whatever the page then costs.
 - `batch` costs three times the single price for each query, so 50 `search` queries cost 150 credits. Single calls cost a third as much; use `batch` only when the queries are known up front and one call matters more than the price.
 - `locations`, `resolve`, `status`, and `usage` are free.
 - A call that Serper answers with an error status, rate limits, refuses for spent credits, or that never connects is recorded at zero credits. A timeout, a cancel, or another network failure is recorded at the estimate, because Serper may have billed it.
@@ -92,7 +92,7 @@ The server already retries a connection that fails to open, so add no fast retry
 Fix the call, then send it:
 
 - `ownserp.bad_request`: fix the argument the message names. Common causes are an empty `q`, `num` outside 1 to 100, `page` 0, a `gl` that is not two letters, more or fewer than one of `cid`, `fid`, and `placeId`, an argument the tool does not take (such as `num` on `autocomplete`), and a URL that is not `http` or `https` or that carries a username or password.
-- `ownserp.budget_refused`: the call would pass the per-call ceiling or the session budget. Lower `num`, split a batch, or pick a cheaper tool. Only the operator can raise the limits, so tell the user when nothing cheaper fits.
+- `ownserp.budget_refused`: the call would pass the per-call ceiling or the session budget. Lower `num`, split a batch, or pick a cheaper tool. Only the operator can raise the limits, so tell the user when nothing cheaper fits. When the message reads `budget refused: held by this process:`, wait for your calls in flight to finish; when it reads `budget refused: held by other processes:`, wait the seconds it names; then send the call again once.
 - `ownserp.tool_not_found`: use a name from the tool list.
 - `ownserp.tool_disabled`: the tool exists, but a setting keeps it off, such as `enable_batch` for `batch`. Use single calls, or ask the user to turn it on.
 
@@ -108,7 +108,7 @@ Stop and tell the user the code, the message, and the remedy:
 - `ownserp.credits_exhausted`: the Serper account is out of credits. The user tops up at https://serper.dev/dashboard.
 - `ownserp.auth_missing`: no API key is configured. The user sets `SERPER_API_KEY` or runs `ownserp config set-api-key`, then restarts the server.
 - `ownserp.auth_failed`: Serper rejected the key. The user checks it at https://serper.dev/api-keys.
-- `ownserp.ledger_fault`: the local call ledger could not be read or written. When the message says the ledger is busy, wait and try once more; otherwise stop.
+- `ownserp.ledger_fault`: the local call ledger could not be read or written. When the message says the ledger is busy, wait and try once more; otherwise stop. A damaged reservation file needs the operator to run `ownserp audit clear-reservations --yes`.
 - `ownserp.config_error`, `ownserp.keychain_error`, and `ownserp.internal_error`: a local fault you cannot fix. `ownserp doctor` shows each resolved setting and where it came from.
 - Over HTTP the transport can refuse a request with `ownserp.unauthorized`, `ownserp.auth_rate_limited`, `ownserp.host_refused`, `ownserp.origin_refused`, or `ownserp.busy`. Retry `ownserp.busy` after one second; the others need the operator.
 

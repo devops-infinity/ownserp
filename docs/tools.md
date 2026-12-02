@@ -35,7 +35,7 @@ Every tool is also a command, such as `ownserp search "rust async"`.
 - `--profile` and `--ledger-dir` pick the profile and the ledger, as they do for `serve`.
 - The result is printed as JSON on standard output, indented on a terminal. `--summary` prints only the one-line summary.
 - A failure prints the error body on standard error and exits with the code `docs/troubleshooting.md` lists.
-- The first Ctrl-C cancels the call, which exits 130 with `ownserp.cancelled`. A second Ctrl-C exits 130 at once.
+- The first Ctrl-C cancels the call, which exits 130 with `ownserp.cancelled`. A second Ctrl-C writes the queued ledger rows and exits 130 within 2 seconds. Every tool command writes its queued ledger rows and its reservation record before it returns.
 - `ownserp <tool> --help` shows every flag, and `ownserp man <tool>` prints its manual page.
 
 ## The catalog
@@ -131,13 +131,15 @@ Every string from Serper is untrusted data. The server strips control and format
 
 ## Budget rules
 
-- `per_call_credit_ceiling` refuses a call whose estimate is above it, with `ownserp.budget_refused`, before anything is sent.
+- Each paid call reserves its worst price before it is sent. `scrape` reserves 10 credits, although it usually costs 2. `batch` reserves the total of its queries.
+- `per_call_credit_ceiling` refuses a call whose reservation is above it, with `ownserp.budget_refused`, before anything is sent. A `scrape` is checked at 10 credits, so a ceiling below 10 refuses every `scrape`.
 - `session_budget_credits` counts every credit recorded in the current ledger chain: across restarts, and across every server and command that shares the ledger. A call that would pass it is refused with `ownserp.budget_refused`.
-- Each paid call reserves its estimate before it is sent. `scrape` reserves 10 credits. `batch` reserves the total of its queries.
-- Reservations in flight count across processes. Each process writes the credits it holds to `calls.reservations.jsonl` in the ledger folder, under the ledger lock, and a new reservation counts the chain total plus every live record of the other processes. Two servers on one ledger cannot both pass the check. A refusal names the credits `already spent or reserved in this ledger chain`.
-- A process rewrites its record when its held credits change, and, while it holds any reservation, renews the timestamp every 60 seconds, so a long call stays in the count. A record older than 600 seconds, or dated that far ahead of the clock, is ignored and dropped on the next write, so the credits of a killed process stay held for at most 10 minutes.
-- `ownserp audit rotate` archives the chain, so the budget starts again at 0.
-- A call that Serper answers with an error status, rate limits, refuses for spent credits, or that never connects is recorded at 0 credits. A timeout, a cancel, or another network failure is recorded at the estimate, because Serper may already have billed it.
+- Reservations in flight count across processes. Each process writes the credits it holds to `calls.reservations.jsonl` in the ledger folder, under the ledger lock, and a new reservation counts the chain total plus every live claim of the other processes. Two servers on one ledger cannot both pass the check.
+- A refusal names its cause right after `budget refused: `: `per-call ceiling: `, `ledger chain spent: `, `held by this process: `, or `held by other processes: `. It then gives the credits `already spent or reserved in this ledger chain`, split into recorded credits, credits held by calls in flight in this process, and credits held by other processes. For credits held by other processes it adds the seconds until the soonest of their claims expires, and waiting that long may free them. The remedy says whether the caller can act or only the operator can. `docs/troubleshooting.md` lists each cause.
+- A process rewrites its claim when its held credits change, and, while it holds any credits, renews the timestamp every 60 seconds, so a long call stays in the count. A claim not renewed for 600 seconds, or dated that far ahead of the clock, has expired. The next reservation or ledger write of a running process records its credits as one `abandoned` row with status `error:ownserp.abandoned`, so a killed process cannot lower the count.
+- `usage` reports `budgetRemaining` after the recorded credits, the credits this process holds, and the live and expired claims of other processes. Its summary line adds the credits left in the budget, and the credits other processes hold when there are any.
+- `ownserp audit rotate` archives the chain, so the budget starts again at 0. It leaves the reservation file in place, so calls still in flight count against the fresh chain.
+- A call that Serper answers with an error status, rate limits, refuses for spent credits, or that never connects is recorded at 0 credits. A timeout, a cancel, or another network failure is recorded at the estimate, because Serper may already have billed it. A paid answer that could not be shaped is still recorded at its cost, with the error code as its status, before the error returns.
 - With a budget set, a paid call is refused with `ownserp.ledger_fault` while the ledger cannot write, and paid calls resume once a write succeeds. When rows were lost, the budget can no longer be checked, and paid calls stay refused until a restart.
 - A refused call carries `nextCalls`, such as a free `usage` call and the same call with a smaller `num`.
 

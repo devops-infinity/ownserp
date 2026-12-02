@@ -44,7 +44,14 @@ No tool has that name in this configuration, or no REST route matches the path. 
 
 ### `ownserp.budget_refused`
 
-The call would pass `per_call_credit_ceiling` or `session_budget_credits`, so nothing was sent. The budget counts every credit in the current ledger chain, across restarts and across every server that shares the ledger, plus the credits other running processes have reserved but not yet recorded. The message ends with the credits `already spent or reserved in this ledger chain`. Lower `num`, split a batch, or pick a cheaper tool. The operator can raise either limit and restart, or run `ownserp audit rotate` to start a fresh chain. The body carries `nextCalls` with a free `usage` call. REST status 429. Not retryable. Exit code 4.
+The call would pass `per_call_credit_ceiling` or `session_budget_credits`, so nothing was sent. The budget counts every credit in the current ledger chain, across restarts and across every server that shares the ledger, plus the credits other running processes have reserved but not yet recorded. The message names its cause right after `budget refused: `, and the remedy follows it:
+
+- `budget refused: per-call ceiling: <n> credits is above the per-call ceiling of <ceiling>`: the call's reservation is above `per_call_credit_ceiling`. The ceiling is checked against the worst price, so a `scrape` is checked at its 10 credit reservation although it usually costs 2, and the message then adds `the call is checked at its worst price of 10 credits, and it usually costs 2`. Lower `num`, split a batch, or pick a cheaper tool. Only the operator can raise the ceiling and restart.
+- `budget refused: ledger chain spent: ...`: the credits recorded in the current chain use up the budget, and waiting does not free them. Tell the operator. The operator raises `session_budget_credits` and restarts, or runs `ownserp audit rotate`, which archives the chain and also starts the count again at 0, so it is meant for when a fresh budget is intended.
+- `budget refused: held by this process: ...`: calls still in flight in this process hold the rest of the budget. Wait for them to finish, then call again.
+- `budget refused: held by other processes: ...`: another ownserp process on the same ledger holds the rest for its calls in flight. Wait the seconds the message names, then call again: the credits come back when those calls end, or when the claim expires if that process died. Only the operator can stop the other process or give each server its own `OWNSERP_LEDGER_DIR`.
+
+After the cause, the message reads `the ledger's budget of <budget> credits would be passed: <n> more on top of <counted> already spent or reserved in this ledger chain (<recorded> recorded, <here> held by calls in flight in this process, <elsewhere> held by other processes)`. For the last cause it adds `the soonest of their claims expires in <seconds> seconds unless its process renews it`. The body carries `nextCalls` with a free `usage` call. REST status 429. Not retryable. Exit code 4.
 
 ### `ownserp.rate_limited`
 
@@ -52,11 +59,11 @@ Serper answered 429. The server does not retry it, and Serper sends no retry-aft
 
 ### `ownserp.auth_rate_limited`
 
-This client address sent five wrong tokens within 60 seconds and is locked for 30 seconds. Wait the seconds in `Retry-After`, then send a correct token. See Lockout, below. REST status 429. Retryable.
+This client address sent five wrong tokens within 60 seconds and is locked for 30 seconds. Wait the seconds in `Retry-After`, then send a correct token. See Lockout, below. REST status 429. Retryable. Exit code 4.
 
 ### `ownserp.update_rate_limited`
 
-`ownserp update` asked GitHub for the latest release, and GitHub declined, usually for a rate limit. Wait a few minutes and run it again. Retryable. Exit code 1.
+`ownserp update` asked GitHub for the latest release, and GitHub declined, usually for a rate limit. Wait a few minutes and run it again. Retryable. Exit code 4.
 
 ### `ownserp.busy`
 
@@ -72,7 +79,7 @@ No Serper API key was found. Set `SERPER_API_KEY` in the server's environment, o
 
 ### `ownserp.ledger_fault`
 
-The call ledger could not be read or written, or it is held by another process past the wait. Run `ownserp audit verify`: it names the ledger state and the next step. Common causes are folder permissions, a full disk, a damaged chain, and a damaged reservation file. When the message starts with `ledger busy`, another process held the lock for the whole wait; wait and retry. That case is retryable, and every other case is not. REST status 503. Exit code 1. See The ledger is unhealthy, below.
+The call ledger or its reservation file could not be read or written, or it is held by another process past the wait. A file system failure on either file during a call, such as a full disk or a refused permission, uses this code and names the step, such as `input or output failure while writing the reservation file (permission denied)`. Run `ownserp audit verify`: it names the state of the ledger and of the reservation file, and the next step for each. Common causes are folder permissions, a full disk, a damaged chain, and a damaged reservation file, which `ownserp audit clear-reservations --yes` removes. When the message starts with `ledger busy`, another process held the lock for the whole wait; wait and retry. That case is retryable, and every other case is not. REST status 503. Exit code 1. See The ledger is unhealthy, below.
 
 ### `ownserp.cancelled`
 
@@ -96,7 +103,7 @@ The call passed its deadline: `request_timeout_secs` times 3 attempts plus 1.25 
 
 ### `ownserp.config_error`
 
-A setting is wrong, and the message names it and the fix. Common causes: a value that does not parse (a boolean variable takes only `true` or `false`), a value out of bounds, a profile key the profile does not know, a relative `ledger_dir`, a bad token list or token file, a short bearer token, a bind beyond loopback with no token or no `session_budget_credits`, and a bad `args.key`. When several checks fail at startup, the message names each one, separated by semicolons. Run `ownserp doctor`: it shows each resolved value and where it came from. REST status 500. Not retryable. Exit code 1.
+A setting is wrong, and the message names it and the fix. Common causes: a value that does not parse (a boolean variable takes only `true` or `false`), a value out of bounds, a profile key the profile does not know, a relative `ledger_dir`, a bad token list or token file, a short or easily guessed bearer token, a trusted proxy range wider than `/8` or `/16`, an `OWNSERP_*` or `SERPER_API_KEY` value that is not UTF-8, a server that callers beyond this machine reach (a bind beyond loopback, a trusted proxy, or an outside allowed host) with no token or no `session_budget_credits`, and a bad `args.key`. When several checks fail at startup, the message names each one, separated by semicolons. Run `ownserp doctor`: it shows each resolved value and where it came from. REST status 500. Not retryable. Exit code 1.
 
 ### `ownserp.keychain_error`
 
@@ -104,31 +111,32 @@ The OS keychain refused a read, a write, or a delete. Use `SERPER_API_KEY` inste
 
 ### `ownserp.internal_error`
 
-A local fault: a file or stream that could not be read or written, an answer that could not be read as JSON, or a result that could not be shaped. The remedy depends on the cause. When the listen address could not be opened, another program may hold the port, the address may not belong to this host, or a port below 1024 may need privileges; choose another `--bind`. When the stdio session broke, reconnect the client. When a ledger file failed, run `ownserp audit verify`. REST status 500. Not retryable. Exit code 1.
+A local fault: a file or stream that could not be read or written, an answer that could not be read as JSON, or a result that could not be shaped. The remedy depends on the cause. When the listen address could not be opened, another program may hold the port, the address may not belong to this host, or a port below 1024 may need privileges; choose another `--bind`. When the stdio session broke, reconnect the client. When the arguments key `args.key` could not be created or read, check the ledger folder's permissions and free space. When an `audit` command could not read or rename a ledger file, check the same, then run `ownserp audit verify`. A ledger or reservation file failure during a call reports `ownserp.ledger_fault` instead. REST status 500. Not retryable. Exit code 1.
 
 ## Exit codes
 
 - 0: success. A closed output pipe, such as `ownserp search q | head -1`, also exits 0.
 - 1: a failure with no code of its own.
-  - `ownserp.config_error`, `ownserp.keychain_error`, `ownserp.ledger_fault`, `ownserp.internal_error`, and `ownserp.update_rate_limited`.
-  - `ownserp doctor` found a setting problem.
-  - `ownserp audit verify` found a ledger that is not usable.
+  - `ownserp.config_error`, `ownserp.keychain_error`, `ownserp.ledger_fault`, `ownserp.internal_error`, and every other code not listed below.
+  - `ownserp doctor` found a problem, such as a damaged ledger or a damaged reservation file.
+  - `ownserp audit verify` found a ledger that is not usable, or a damaged reservation file.
   - `ownserp audit remove` without `--yes` could not list the files it would delete. The message names the folder.
+  - `ownserp audit remove --yes` or `ownserp audit clear-reservations --yes` found the ledger lock held by a running process for the whole wait, and removed nothing.
 - 2: a usage error.
   - `ownserp.bad_request`, `ownserp.tool_not_found`, and `ownserp.tool_disabled`.
   - A flag or a command that does not parse, an unknown `ownserp man` page, a `--args` value that is not one JSON object, and an `ownserp sbom` refusal.
   - `ownserp config set-api-key` when standard input is a terminal, or when the key is empty, longer than 512 characters, holds whitespace or a control character, or is not UTF-8.
   - `ownserp skill install` when `HOME` (or `USERPROFILE` on Windows) is missing or relative and no `--dir` is given, when the target is a symbolic link or not a regular file, or when it holds other content and `--force` is not given.
-  - `ownserp audit remove` without `--yes` when there are files to delete. It lists them first and deletes nothing.
+  - `ownserp audit remove` or `ownserp audit clear-reservations` without `--yes` when there are files to delete. It lists them first and deletes nothing.
 - 3: an authentication problem.
   - `ownserp.auth_missing` and `ownserp.auth_failed`.
   - `ownserp doctor` found no key, or Serper rejected the key.
 - 4: a refusal that spends nothing.
-  - `ownserp.budget_refused`, `ownserp.credits_exhausted`, and `ownserp.rate_limited`.
+  - `ownserp.budget_refused`, `ownserp.credits_exhausted`, `ownserp.rate_limited`, `ownserp.auth_rate_limited`, and `ownserp.update_rate_limited`. The three rate limits share one code, so a script retries them the same way.
 - 5: an upstream failure.
   - `ownserp.upstream_failed` and `ownserp.deadline_exceeded`.
   - `ownserp doctor` got no answer from `api.serper.dev/health`.
-- 130: `ownserp.cancelled`, such as Ctrl-C during a tool command. The first Ctrl-C cancels the call. A second Ctrl-C exits 130 at once.
+- 130: `ownserp.cancelled`, such as Ctrl-C during a tool command. The first Ctrl-C cancels the call. A second Ctrl-C writes the queued ledger rows and exits 130 within 2 seconds.
 
 `tools/verify.sh` and `tools/smoke.sh` use their own codes: 0 for a pass, 1 for a failed check, and 2 for a bad command line.
 
@@ -137,10 +145,15 @@ A local fault: a file or stream that could not be read or written, an answer tha
 ### The server refuses to start
 
 - `bind ... reaches beyond this machine, so the server needs a bearer token`: set `OWNSERP_BEARER_TOKENS`, `OWNSERP_BEARER_TOKEN_FILE`, or `--bearer-token-file`, or bind to loopback.
-- `bind ... reaches beyond this machine, so the server needs a spending cap`: set `session_budget_credits` (`OWNSERP_SESSION_BUDGET_CREDITS`, or the `session_budget_credits` profile key) to the most credits all callers may spend together. Set `per_call_credit_ceiling` (`OWNSERP_PER_CALL_CREDIT_CEILING`) too, to cap one call. Then run `ownserp doctor --http --bind <your bind>` to confirm. The container image binds `0.0.0.0:8777`, so it needs `-e OWNSERP_SESSION_BUDGET_CREDITS=<credits>`. A loopback bind such as `127.0.0.1:8777` may run uncapped with a warning.
+- `bind ... reaches beyond this machine, so the server needs a spending cap`: set `session_budget_credits` (`OWNSERP_SESSION_BUDGET_CREDITS`, or the `session_budget_credits` profile key) to the most credits all callers may spend together. Set `per_call_credit_ceiling` (`OWNSERP_PER_CALL_CREDIT_CEILING`) too, to cap one call. Then run `ownserp doctor --http --bind <your bind>` to confirm. The container image binds `0.0.0.0:8777`, so it needs `-e OWNSERP_SESSION_BUDGET_CREDITS=<credits>`. A loopback bind such as `127.0.0.1:8777` may run uncapped with a warning when no trusted proxy and no outside allowed host is set.
+- `OWNSERP_TRUSTED_PROXIES names the trusted proxy <range>, so callers beyond this machine reach the server through it`, followed by `so the server needs a bearer token` or `so the server needs a spending cap`: a loopback bind behind a proxy is reachable from beyond this machine. Set a bearer token and `session_budget_credits`, as for a bind beyond loopback. The message names the profile key `trusted_proxies` instead when the profile set it.
+- `OWNSERP_ALLOWED_HOSTS names the host <host>, so callers beyond this machine reach the server by that name`: an allowed host that is not `localhost`, an address in `127.0.0.0/8`, or `[::1]` means outside callers use the server. Set a bearer token and `session_budget_credits`, or list only loopback names.
 - `... resolved to a non-loopback address`: the bind name resolved to an address beyond this machine. It needs the same bearer token and session budget, or a loopback bind.
 - `... is set and no bearer token is configured`, where the start names `--require-token`, `OWNSERP_REQUIRE_TOKEN`, or `require_token`: add a token, or turn that setting off.
-- `bearer token <name> is shorter than 32 characters`: use a longer random value.
+- `bearer token <name> is shorter than 32 characters; generate one with openssl rand -base64 48`: use a longer random value.
+- `bearer token <name> has fewer than 10 distinct characters, so it is easy to guess; generate one with openssl rand -base64 48`: a token such as 32 copies of one letter is refused. Replace it with a random value.
+- `OWNSERP_TRUSTED_PROXIES entry "<entry>" trusts /<n> of the address space; a trusted proxy range needs a prefix of at least /8` (or `/16` for IPv6): list the proxy's own address or a narrower range, such as `10.0.0.0/8` or `fd00::/16`.
+- `<name> holds bytes that are not UTF-8, so ownserp cannot read it; set it again as UTF-8 text or unset it`: an `OWNSERP_*` variable or `SERPER_API_KEY` holds bytes that are not UTF-8. The message names the variable, never its value. Set it again or unset it. Every command that reads settings refuses this, `ownserp doctor` included.
 - `entry <n> has no name`: write every entry as `name:token`.
 - An unknown profile key or a newer profile `version`: fix the profile, or upgrade ownserp.
 - `ownserp doctor --http` shows each of these without starting a server.
@@ -189,11 +202,20 @@ When a ledger write fails, the call still answers, its row waits in memory, and 
 
 - Readiness answers `503`, and `/metrics` shows `ledger.healthy: false`, `ledger.queued`, and `ledger.queuedOldestSecs`.
 - With a budget set, paid calls are refused with `ownserp.ledger_fault` until a write succeeds. Free calls keep working.
-- The server retries the waiting rows on its own, from every 500 milliseconds up to every 30 seconds, and each readiness check tries again at most every 2 seconds. Once a write succeeds, the ledger is healthy again with no restart.
+- The server retries the waiting rows on its own, from every 500 milliseconds up to every 30 seconds, and each readiness check tries again at most every 2 seconds. Once a write succeeds, the ledger is healthy again with no restart. When the oldest waiting row has waited 60 seconds, the log shows `queued ledger rows have waited too long to be written; the retry goes on`, at most once a minute.
 - Fix the cause: free disk space, fix the folder permissions, or move the ledger with `OWNSERP_LEDGER_DIR`. `ownserp doctor` names the path.
-- When the message says earlier calls could not be recorded, `ledger.lost` is above 0 and the budget can no longer be checked. Restart ownserp, which counts the budget again from the ledger.
-- When the message says `calls.reservations.jsonl is damaged (<reason>), so credits reserved by other processes cannot be counted against the session budget`, the file that shares reservations between processes is a link or not a regular file, passes 1 MiB, is not UTF-8, ends with a partial line, holds a line that is not a record, or repeats an owner. Stop the other ownserp processes on that ledger, then delete `calls.reservations.jsonl` or run `ownserp audit rotate`. The next reservation writes a fresh file, and the ledger is healthy again. `ownserp audit verify` does not read this file, so it can still say `healthy`.
-- When `ownserp audit verify` says `damaged_chain`, run `ownserp audit rotate --archive-damaged`. When it says `newer_format`, upgrade ownserp; the file stays in place. When it says `repairable_tail`, do nothing: the next start trims the partial last line.
+- When the message says `earlier calls (<n> credits) could not be recorded, so the budget can no longer be checked`, `ledger.lost` is above 0. Restart ownserp, which counts the budget again from the ledger, leaving out the credits of the lost calls.
+- When the message says `calls.reservations.jsonl is damaged (<reason>), so credits reserved by other processes cannot be counted against the session budget`, the file that shares reservations between processes is a link or not a regular file, passes 1 MiB, is not UTF-8, ends with a partial line, holds a line that is not a record (a record from a build that wrote a `pid` field included), or repeats an owner. Run `ownserp audit clear-reservations --yes`: it deletes the file and its `.tmp` file under the ledger lock, and each running process writes its claim again within 60 seconds. Or stop the ownserp processes on that ledger and delete the file by hand. `ownserp audit verify` and `ownserp doctor` both report a damaged reservation file, with the same next step, and `/metrics` shows it under `ledger.reservations`. `ownserp audit rotate` leaves the file in place, so it does not clear it.
+- When `ownserp audit verify` says `damaged_chain`, run `ownserp audit rotate --archive-damaged`. When it says `foreign` for a ledger whose first row was cut short, run the same command. When it says `newer_format`, upgrade ownserp; the file stays in place. When it says `repairable_tail`, do nothing: the next start trims the partial last line, and `ownserp doctor` lists it as a warning, not a problem.
+
+### The ledger holds rows you did not call
+
+Two kinds of row record a fault rather than a call:
+
+- Tool `abandoned`, status `error:ownserp.abandoned`: a process held credits in `calls.reservations.jsonl` and did not renew its claim for 600 seconds, most likely because it was killed during a call, or its claim was dated more than 600 seconds ahead of the clock. The next reservation or ledger write of a running process recorded the claim's credits as this row, so the budget still counts them. A clock that jumps by 10 minutes can also turn a live claim into such a row; the call's own row then counts too, which overcounts on the safe side. Nothing needs fixing. `ownserp audit rotate` starts the count again when a fresh budget is intended.
+- Tool `ledger`, 0 credits, status `error:ownserp.rows_lost`: one or more rows could not be written, because the queue of 256 waiting rows was full or a row could not be encoded. The marker is written with the next row that succeeds, so the chain shows where rows are missing. Paid calls stay refused until a restart; see the entry above.
+
+`ownserp audit verify` and `ownserp doctor` report claims that wait to be recorded: `<n> expired claims wait to be recorded as abandoned rows`. `/metrics` shows them as `ledger.reservations.expiredClaims`.
 
 ### The keychain does not answer
 

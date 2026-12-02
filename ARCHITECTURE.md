@@ -41,7 +41,7 @@ The boundary is the central rule. Behavior lives in `ownserp-core`. The binary p
 
 ### Ledger, audit, and the arguments key
 
-- `ledger/` writes `calls.jsonl`: one JSON row per call, chained by SHA-256, under a file lock. It reserves credits against the session budget and shares each process's held credits through `calls.reservations.jsonl` under the same lock (`ledger/reservations.rs`), queues a row when a write fails, heals itself once a write works again, and rotates, verifies, inspects, and removes ledger files.
+- `ledger/` writes `calls.jsonl`: one JSON row per call, chained by SHA-256, under a file lock. It reserves credits against the session budget and shares each process's held credits through `calls.reservations.jsonl` under the same lock (`ledger/reservations.rs`). `BudgetView` is the one count that the reservation check, the `usage` tool, and `/metrics` share, and it names the cause of a refusal. `ledger/inner.rs` queues a row when a write fails, writes an expired claim of another process as an `abandoned` row and lost rows as one `rows_lost` marker, and heals itself once a write works again. `ledger/chain.rs` reads the chain again from the start when the file was shortened in place. `ledger/maintenance.rs` rotates, verifies, inspects, and removes ledger files, inspects the reservation file, and clears it under the lock.
 - `hash_key.rs` creates and checks `args.key` inside the ledger directory. On Unix it refuses a key that the user running ownserp does not own, read through `rustix`. The ledger stores an HMAC of the arguments under that key, never the arguments.
 - `audit.rs` writes the `ownserp::audit` log line for every tool call: surface, caller, tool, outcome, duration, and argument names.
 - `trace.rs` reads a W3C `traceparent` header and carries its trace id into the audit line.
@@ -58,22 +58,23 @@ The boundary is the central rule. Behavior lives in `ownserp-core`. The binary p
 
 ### Configuration and errors
 
-- `config/` resolves every setting from flags, environment variables, the profile file, the OS keychain, and defaults. `KNOBS` is the list of settings, and `Settings::describe()` reports each value and its source with secrets masked. `REMOVED_VARIABLES` maps each old variable name to its new one for the startup warning. A keychain read runs on its own thread with a 5 second deadline, and a read that misses it is abandoned so later reads fail at once.
-- `error.rs` holds the one `Error` type: its `ownserp.*` code, its remedy, whether it is retryable, and its JSON body.
+- `config/` resolves every setting from flags, environment variables, the profile file, the OS keychain, and defaults. `KNOBS` in `config/mod.rs` is the list of settings, and `Settings::describe()` reports each value and its source with secrets masked. `config/resolve.rs` reads each setting's environment variable name from its knob, refuses an `OWNSERP_*` or `SERPER_API_KEY` value that is not UTF-8, and holds `REMOVED_VARIABLES`, the old variable names that the startup warning names with their new ones. `config/network.rs` checks binds, allowed hosts, and trusted proxy ranges, and `Settings::reach_beyond_this_machine` decides when a loopback server still needs a token and a budget. A keychain read runs on its own thread with a 5 second deadline, and a read that misses it is abandoned so later reads fail at once.
+- `fs_read.rs` reads a file up to a size cap, for the profile, the bearer token file, and the reservation file.
+- `error.rs` holds the one `Error` type: its `ownserp.*` code, its remedy, whether it is retryable, and its JSON body. `ERROR_CODES` lists every code, and the tests of `STATUS_TABLE` and `exit.rs` check that each one has a REST status and an exit code.
 - `update.rs` asks GitHub for the latest release and names the upgrade command for this install.
 
 ### The binary
 
-- `tool.rs` builds one command per tool from the registry, turns flags or `--args` into arguments, and prints the result or the error body.
-- `doctor.rs` prints every setting, lists every problem `serve` would raise, checks the ledger and `args.key`, and probes the Serper API.
+- `tool.rs` builds one command per tool from the registry, turns flags or `--args` into arguments, prints the result or the error body, and flushes the ledger before it returns or after a second Ctrl-C.
+- `doctor.rs` prints every setting, lists every problem `serve` would raise, checks the ledger, the reservation file, and `args.key`, and probes the Serper API.
 - `config.rs` stores, shows, and removes the API key in the OS keychain.
-- `audit.rs` runs `audit verify`, `audit rotate`, and `audit remove`.
+- `audit.rs` runs `audit verify`, `audit rotate`, `audit remove`, and `audit clear-reservations`.
 - `skill.rs` prints the skill or installs it into a skill folder.
 - `sbom.rs` writes a CycloneDX bill of materials from `Cargo.lock`.
 - `mcp_config.rs` prints the client entry for eight MCP clients.
 - `update.rs` prints the answer of the update check.
 - `output.rs` prints lines and JSON, and treats a closed pipe as success.
-- `exit.rs` maps each error code to an exit code. A refused setup command, such as `config set-api-key` with a terminal on standard input, exits with the usage code 2.
+- `exit.rs` maps each error code to an exit code through one table, and its test checks every code in `ERROR_CODES`. A refused setup command, such as `config set-api-key` with a terminal on standard input, exits with the usage code 2.
 - `atomic_file.rs` writes a file through a temporary file and a rename.
 
 ## Boundaries a change must respect

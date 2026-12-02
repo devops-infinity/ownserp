@@ -51,9 +51,9 @@ Fix: rewrite every allow or deny entry in the client's settings, for example in 
 
 Before: every error code started with `serper.`, such as `serper.budget_refused`.
 
-After: every code starts with `ownserp.`, such as `ownserp.budget_refused`, and the part after the dot is unchanged. New codes: `ownserp.unauthorized`, `ownserp.auth_rate_limited`, `ownserp.host_refused`, `ownserp.origin_refused`, `ownserp.busy`, `ownserp.shutting_down`, and `ownserp.update_rate_limited`.
+After: every code starts with `ownserp.`, such as `ownserp.budget_refused`, and the part after the dot is unchanged. New codes: `ownserp.unauthorized`, `ownserp.auth_rate_limited`, `ownserp.host_refused`, `ownserp.origin_refused`, `ownserp.busy`, `ownserp.shutting_down`, and `ownserp.update_rate_limited`. A file system failure on the ledger or the reservation file during a call, such as a full disk or a refused permission, now reports `ownserp.ledger_fault` (REST status 503) where it reported `serper.internal_error`, and the message names the step that failed.
 
-Fix: change every script, retry rule, and parser that matches a code.
+Fix: change every script, retry rule, and parser that matches a code. An alert that watched `internal_error` for a full disk under the ledger watches `ownserp.ledger_fault` instead.
 
 ## Environment variables
 
@@ -84,6 +84,8 @@ After: the old names are ignored. A spending cap set through `OWN_SERPER_PER_CAL
 
 `SERPER_API_KEY` keeps its name.
 
+An `OWNSERP_*` variable or `SERPER_API_KEY` that holds bytes that are not UTF-8 was read as unset before. Now every command that reads settings, `doctor` and the `audit` commands included, refuses to run with `ownserp.config_error`: `<name> holds bytes that are not UTF-8, so ownserp cannot read it; set it again as UTF-8 text or unset it`. The message names the variable and never prints its value.
+
 Fix: rename every variable in shell profiles, client env blocks, service units, Compose files, and CI settings, then run `ownserp doctor` and confirm the warnings section names no old variable and the spending caps show the `environment` source.
 
 ## Arguments
@@ -103,21 +105,31 @@ Fix: change every stored request body, prompt example, and script that sends an 
 
 Before: `OWN_SERPER_BEARER_TOKENS` held bare tokens.
 
-After: every token is a named `name:token` entry, such as `ci:` followed by the output of `openssl rand -hex 32`. The name is 1 to 32 characters of `a-z`, `0-9`, `_`, and `-`, and it labels the caller in the audit log and in `/metrics`. A bare token, a repeated name, or one token under two names is refused at start. The client still sends only the token part, as `Authorization: Bearer <token>`. Tokens can also come from an owner-only file named by `--bearer-token-file` or `OWNSERP_BEARER_TOKEN_FILE`, which replaces the variable.
+After: every token is a named `name:token` entry, such as `ci:` followed by the output of `openssl rand -base64 48`. The name is 1 to 32 characters of `a-z`, `0-9`, `_`, and `-`, and it labels the caller in the audit log and in `/metrics`. The token is at least 32 printable ASCII characters with at least 10 distinct characters. A bare token, a token shorter than 32 characters, a token with fewer than 10 distinct characters, a repeated name, or one token under two names is refused at start, and the message names the entry: `bearer token <name> has fewer than 10 distinct characters, so it is easy to guess; generate one with openssl rand -base64 48`. The client still sends only the token part, as `Authorization: Bearer <token>`. Tokens can also come from an owner-only file named by `--bearer-token-file` or `OWNSERP_BEARER_TOKEN_FILE`, which replaces the variable.
 
-Fix: prefix each existing token with a name, for example `OWNSERP_BEARER_TOKENS="ci:<old token>"`, and leave the clients as they are. Run `ownserp doctor --http --bind <your bind>` to confirm the server would start.
+Fix: prefix each existing token with a name, for example `OWNSERP_BEARER_TOKENS="ci:<old token>"`, and leave the clients as they are when the old token passes both rules. Replace a token that is shorter than 32 characters or has fewer than 10 distinct characters with `ci:$(openssl rand -base64 48)`, and give its clients the new token part. Run `ownserp doctor --http --bind <your bind>` to confirm the server would start.
 
-## Spending cap beyond loopback
+## Spending cap and token for a reachable server
 
-Before: `serve --http` on a bind beyond loopback, such as `0.0.0.0:8777`, started without a spending cap and only logged the warning `spending is not capped`.
+Before: `serve --http` on a bind beyond loopback, such as `0.0.0.0:8777`, started without a spending cap and only logged the warning `spending is not capped`. A loopback bind behind a reverse proxy, with a public name in the allowed hosts, started without a token and without a cap.
 
-After: `serve --http` on a bind beyond loopback refuses to start with `ownserp.config_error` unless `session_budget_credits` is set. The message reads `bind <address> reaches beyond this machine, so the server needs a spending cap` and names both limits. The container image binds `0.0.0.0:8777`, so an image started without `OWNSERP_SESSION_BUDGET_CREDITS` exits at once. `per_call_credit_ceiling` stays optional, and `ownserp doctor --http` warns when it is missing on such a bind. When several startup checks fail, the error now names every one, separated by semicolons, instead of the first one only. A loopback bind still runs uncapped with the warning.
+After: `serve --http` refuses to start with `ownserp.config_error` unless it has a bearer token and `session_budget_credits` whenever callers beyond this machine can reach it:
 
-Fix: set the most credits all callers may spend together, and a per-call ceiling too:
+- a bind beyond loopback, where the message reads `bind <address> reaches beyond this machine, so the server needs a spending cap`;
+- a loopback bind with `trusted_proxies` set, where it reads `OWNSERP_TRUSTED_PROXIES names the trusted proxy <range>, so callers beyond this machine reach the server through it`;
+- a loopback bind with an `allowed_hosts` entry that is not `localhost`, an address in `127.0.0.0/8`, or `[::1]`, where it reads `OWNSERP_ALLOWED_HOSTS names the host <host>, so callers beyond this machine reach the server by that name`.
+
+The message names the profile key instead when the profile set it, and it names both limits. The container image binds `0.0.0.0:8777`, so an image started without `OWNSERP_SESSION_BUDGET_CREDITS` exits at once. `per_call_credit_ceiling` stays optional, and `ownserp doctor --http` warns when it is missing on such a server. When several startup checks fail, the error now names every one, separated by semicolons, instead of the first one only. A plain loopback bind still runs uncapped with the warning.
+
+The warning itself changed. It now reads `spending is not capped; set session_budget_credits to cap what all callers spend together, because per_call_credit_ceiling alone caps only one call`, and a `per_call_credit_ceiling` alone no longer silences it.
+
+Fix: set a bearer token, the most credits all callers may spend together, and a per-call ceiling too:
 
 - Environment: `OWNSERP_SESSION_BUDGET_CREDITS=5000` and `OWNSERP_PER_CALL_CREDIT_CEILING=100`.
 - Profile: `session_budget_credits = 5000` and `per_call_credit_ceiling = 100`.
 - Container: add `-e OWNSERP_SESSION_BUDGET_CREDITS=5000` to `docker run`, or the same variable to the Compose `environment` block.
+- Behind a reverse proxy on loopback: add the same budget and a bearer token, even when the server ran without them before.
+- A monitor or script that matched the old warning text matches the new one.
 
 Then run `ownserp doctor --http --bind <your bind>` and confirm it prints `problems: none`.
 
@@ -135,7 +147,7 @@ Before: failed authentication was limited to 5 attempts per second.
 
 After: 5 wrong tokens within 60 seconds lock that client address for 30 seconds, answered with `ownserp.auth_rate_limited` and `Retry-After`. IPv6 clients are counted per /64. A request with a correct token is still admitted while its address is locked. Behind a proxy every client shares the proxy's address unless the proxy is listed in `OWNSERP_TRUSTED_PROXIES`.
 
-Fix: list your reverse proxy in `OWNSERP_TRUSTED_PROXIES`, so one client's mistakes do not lock every client.
+Fix: list your reverse proxy in `OWNSERP_TRUSTED_PROXIES`, so one client's mistakes do not lock every client. List the proxy's own address or a narrow range: an IPv4 range wider than `/8` or an IPv6 range wider than `/16`, such as `0.0.0.0/0` or `fd00::/8`, is refused at start. A trusted proxy also makes the server need a bearer token and a session budget; see Spending cap and token for a reachable server.
 
 ## Exit codes
 
@@ -149,11 +161,11 @@ After: the code follows the error class.
   - `ownserp config set-api-key` when standard input is a terminal, or when the key is empty, longer than 512 characters, holds whitespace or a control character, or is not UTF-8.
   - `ownserp audit remove` without `--yes` when there are files to delete. It lists them first and deletes nothing.
 - `3`: `ownserp.auth_missing` or `ownserp.auth_failed`. `ownserp doctor` exits 3 with no key or a rejected key.
-- `4`: `ownserp.budget_refused`, `ownserp.credits_exhausted`, or `ownserp.rate_limited`.
+- `4`: `ownserp.budget_refused`, `ownserp.credits_exhausted`, `ownserp.rate_limited`, `ownserp.auth_rate_limited`, or `ownserp.update_rate_limited`. The three rate limits share this code, so `ownserp update` exits 4 when GitHub declines the lookup.
 - `5`: `ownserp.upstream_failed` or `ownserp.deadline_exceeded`. `ownserp doctor` exits 5 when api.serper.dev/health does not answer.
 - `130`: `ownserp.cancelled`.
 
-Fix: a script that treats any non-zero code as one failure keeps working. A script that checks for exactly `1` after `ownserp doctor` checks for `1`, `3`, or `5`. A script that checks for `1` after `config set-api-key` or a dry `audit remove` checks for `2`.
+Fix: a script that treats any non-zero code as one failure keeps working. A script that checks for exactly `1` after `ownserp doctor` checks for `1`, `3`, or `5`. A script that checks for `1` after `config set-api-key` or a dry `audit remove` checks for `2`. A script that retries `ownserp update` on `1` retries on `4`.
 
 ## The arguments key file
 
@@ -181,9 +193,15 @@ Optional: run `ownserp audit rotate` before the first start of the new version t
 
 Before: each process counted only its own reserved credits, so several processes on one ledger could each pass the budget check at the same moment and spend past `session_budget_credits`.
 
-After: each process writes the credits it holds to `calls.reservations.jsonl` in the ledger folder, under the ledger lock, and a reservation counts the chain total plus every live record of the other processes. The budget is stricter: a call that passed before can now be refused with `ownserp.budget_refused` while other processes hold credits. The refusal ends with `already spent or reserved in this ledger chain`. A record older than 600 seconds is ignored, so a killed process holds its credits for at most 10 minutes. A damaged reservation file refuses paid calls with `ownserp.ledger_fault`. `ownserp audit rotate` and `ownserp audit remove --yes` delete the file.
+After: each process writes the credits it holds to `calls.reservations.jsonl` in the ledger folder, under the ledger lock, and a reservation counts the chain total plus every live claim of the other processes. The budget is stricter: a call that passed before can now be refused with `ownserp.budget_refused` while other processes hold credits.
 
-Fix: none for a single process. When several servers or commands share one ledger, size `session_budget_credits` for all of them together, or give each its own `OWNSERP_LEDGER_DIR`. Run every process that shares a ledger at this version, because an older process neither writes nor reads the file. A script that lists or backs up the ledger folder sees `calls.reservations.jsonl`, and `calls.reservations.jsonl.tmp` while it is rewritten; neither needs a backup.
+- The refusal message names its cause right after `budget refused: `: `per-call ceiling: `, `ledger chain spent: `, `held by this process: `, or `held by other processes: `. It then splits the credits `already spent or reserved in this ledger chain` into recorded credits, credits held in this process, and credits held by other processes, and for the last cause it names the seconds until the soonest claim of another process expires. The remedy says whether the caller can act or only the operator can. The per-call ceiling is checked against the reservation, so a `scrape` is checked at 10 credits although it usually costs 2.
+- A claim not renewed for 600 seconds, or dated that far ahead of the clock, is written into the ledger chain as one row with tool `abandoned` and status `error:ownserp.abandoned` for its credits. The credits of a killed process stay counted until `ownserp audit rotate`; they no longer come back after 10 minutes.
+- A row that could not be written leaves one marker row with tool `ledger`, 0 credits, and status `error:ownserp.rows_lost`.
+- `usage` and the `budgetRemaining` field of `/metrics` subtract the claims of other processes, and `/metrics` adds `ledger.reservations`, `ledger.budgetHeldHere`, and `ledger.budgetHeldElsewhere`.
+- A damaged reservation file refuses paid calls with `ownserp.ledger_fault`. `ownserp audit verify` and `ownserp doctor` report it, and `ownserp audit verify` exits 1 for it. The new `ownserp audit clear-reservations --yes` deletes it under the ledger lock. `ownserp audit rotate` leaves the file in place, and `ownserp audit remove --yes` deletes it.
+
+Fix: none for a single process. When several servers or commands share one ledger, size `session_budget_credits` for all of them together, or give each its own `OWNSERP_LEDGER_DIR`. Run every process that shares a ledger at this version, because an older process neither writes nor reads the file. A script that lists or backs up the ledger folder sees `calls.reservations.jsonl`, and `calls.reservations.jsonl.tmp` while it is rewritten; neither needs a backup. A script that sums the credits of `calls.jsonl` counts `abandoned` rows as spent, and a script that reads the tool of each row expects the tools `abandoned` and `ledger`. A script that parsed the budget refusal for the text at its end reads the cause after `budget refused: ` instead.
 
 ## The resolve tool
 
@@ -205,17 +223,17 @@ Fix: mount a named volume, such as `-v ownserp-data:/var/lib/ownserp`, so spend 
 
 This section matters only to code that depends on the `ownserp-core` crate. The command line, the tools, and the ledger do not change with it.
 
-Before: the public enums could be matched without a wildcard arm, several ledger and cache methods returned a `Result`, and `Error` converted from `std::io::Error`, `serde_json::Error`, and `url::ParseError`.
+Before: the public enums could be matched without a wildcard arm, several ledger and cache methods returned a `Result`, `Error` converted from `std::io::Error`, `serde_json::Error`, and `url::ParseError`, `Error::ConnectFailed` held a `message: String`, and `Metrics::count_error` and `Metrics::count_tool_call` were public.
 
-After: the public enums are `#[non_exhaustive]`, `Ledger::pending`, `Ledger::path`, and `ResponseCache::get` return plain values, `ScrapeContent` and `Metrics::begin_call` are no longer public, and the three `From` impls on `Error` are gone. `CHANGELOG.md` lists each item.
+After: the public enums are `#[non_exhaustive]`, `args::BatchKind` included, `Ledger::pending`, `Ledger::path`, and `ResponseCache::get` return plain values, `ScrapeContent`, `Metrics::begin_call`, `Metrics::count_error`, and `Metrics::count_tool_call` are no longer public, and the three `From` impls on `Error` are gone. `Error::ConnectFailed` holds `source`, the transport error, and `Error::connect_failed(error)` builds it. `CHANGELOG.md` lists each item.
 
-Fix: add a `_` arm to every `match` on an `ownserp-core` enum, drop the `?` or `.unwrap()` after the three methods, and build an `Error` variant by hand where `?` used to convert one of the three error types.
+Fix: add a `_` arm to every `match` on an `ownserp-core` enum, drop the `?` or `.unwrap()` after the three methods, and build an `Error` variant by hand where `?` used to convert one of the three error types. Replace `Error::ConnectFailed { message }` with `Error::connect_failed(source)`, and match it as `Error::ConnectFailed { .. }`. `OwnserpHandler` counts calls and errors itself, so drop direct calls to the two `Metrics` methods.
 
 ## Verify the upgrade
 
 1. Run `ownserp --version` and confirm the version you installed.
-2. Run `ownserp doctor` and confirm it prints `problems: none` and names no old variable under warnings. The `spending is not capped` warning stays until you set `session_budget_credits` or `per_call_credit_ceiling`. For an HTTP server beyond loopback, run `ownserp doctor --http --bind <your bind>`: a missing `session_budget_credits` shows as a problem there, not a warning.
-3. Run `ownserp audit verify` and confirm the chain verifies.
+2. Run `ownserp doctor` and confirm it prints `problems: none` and names no old variable under warnings. The `spending is not capped` warning stays until you set `session_budget_credits`; a `per_call_credit_ceiling` alone does not clear it. For an HTTP server that callers beyond this machine reach, through its bind, a trusted proxy, or a public allowed host, run `ownserp doctor --http --bind <your bind>`: a missing token or `session_budget_credits` shows as a problem there, not a warning.
+3. Run `ownserp audit verify` and confirm the chain verifies and no reservation file check failed.
 4. Run one call: `ownserp search "rust async" --summary`.
 5. For an HTTP deployment, run `tools/smoke.sh <base url>` with `OWNSERP_BEARER_TOKENS` or `OWNSERP_BEARER_TOKEN_FILE` set to the same tokens the server uses.
 
