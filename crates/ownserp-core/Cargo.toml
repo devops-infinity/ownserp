@@ -1,6 +1,6 @@
 [package]
 name = "ownserp-core"
-description = "Engine for the OwnSERP MCP server: Serper client, tools, shaping, cost ledger"
+description = "Engine for the OwnSERP server: Serper client, tools, REST and MCP serving, result shaping, cost ledger"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -8,7 +8,6 @@ license.workspace = true
 readme.workspace = true
 authors.workspace = true
 repository.workspace = true
-homepage.workspace = true
 keywords.workspace = true
 categories.workspace = true
 
@@ -25,7 +24,6 @@ tokio-util.workspace = true
 reqwest.workspace = true
 axum.workspace = true
 tower-http.workspace = true
-governor.workspace = true
 secrecy.workspace = true
 keyring.workspace = true
 thiserror.workspace = true
@@ -39,6 +37,9 @@ rustls-native-certs.workspace = true
 webpki-roots.workspace = true
 hmac.workspace = true
 getrandom.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+rustix.workspace = true
 
 [dev-dependencies]
 insta.workspace = true

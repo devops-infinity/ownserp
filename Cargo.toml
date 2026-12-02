@@ -10,12 +10,11 @@ license = "MIT OR Apache-2.0"
 readme = "README.md"
 authors = ["Md. Sazzad Hossain Sharkar <sazzad@devops.bd>"]
 repository = "https://github.com/devops-infinity/ownserp"
-homepage = "https://github.com/devops-infinity/ownserp"
 keywords = ["mcp", "serper", "search", "search-api"]
 categories = ["command-line-utilities", "web-programming"]
 
 [workspace.dependencies]
-rmcp = { version = "3.8.0", default-features = false, features = [
+rmcp = { version = "3.9.0", default-features = false, features = [
     "server",
     "transport-io",
     "transport-streamable-http-server",
@@ -30,7 +29,6 @@ tokio = { version = "1.54.1", features = [
     "rt-multi-thread",
     "macros",
     "time",
-    "fs",
     "signal",
     "sync",
     "io-util",
@@ -38,14 +36,12 @@ tokio = { version = "1.54.1", features = [
 ] }
 tokio-util = { version = "0.7.20", features = ["rt"] }
 reqwest = { version = "0.13.5", default-features = false, features = [
-    "json",
     "rustls-no-provider",
     "gzip",
     "brotli",
     "system-proxy",
 ] }
 axum = "0.8.9"
-governor = "0.10.4"
 secrecy = "0.10.3"
 keyring = { version = "4.2.0", default-features = false, features = [
     "v1",
@@ -61,7 +57,7 @@ tower-http = { version = "0.7.1", features = ["timeout"] }
 anyhow = "1.0.104"
 sha2 = "0.11.1"
 hex = "0.4.3"
-url = "2.5.8"
+url = "2.5.9"
 toml = "1.1.8"
 rustls = { version = "0.23.46", default-features = false, features = ["ring", "std", "tls12"] }
 rustls-native-certs = "0.8.5"
@@ -72,11 +68,13 @@ proptest = "1.12.0"
 tower = "0.5.3"
 hmac = "0.13.0"
 getrandom = "0.4.3"
+rustix = { version = "1.1.6", features = ["fs", "process"] }
 
 [workspace.lints.rust]
 unsafe_code = "forbid"
 unreachable_pub = "deny"
 unused_must_use = "deny"
+missing_debug_implementations = "warn"
 
 [workspace.lints.clippy]
 all = { level = "deny", priority = -1 }
@@ -89,6 +87,7 @@ unimplemented = "deny"
 dbg_macro = "deny"
 print_stdout = "deny"
 print_stderr = "deny"
+self_named_module_files = "deny"
 
 [profile.release]
 lto = "thin"
