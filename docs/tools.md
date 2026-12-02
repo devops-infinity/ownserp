@@ -1,0 +1,153 @@
+# Tools
+
+OwnSERP has 18 tools. Each one is defined once, in `SPECS` in `crates/ownserp-core/src/tools/specs.rs`, so MCP, REST, OpenAPI, and the command line list the same tools with the same arguments and the same bounds.
+
+## One surface, three ways
+
+### MCP
+
+- `tools/list` returns every enabled tool with its title, description, input schema, output schema, and annotations.
+- The description of each tool ends with its price, such as `Costs 1 credit.` or `Free.`.
+- The annotations mark every tool `destructiveHint: false` and `openWorldHint: true`. The free tools (`locations`, `resolve`, `status`, and `usage`) are also `readOnlyHint: true` and `idempotentHint: true`. A paid tool is neither, because each call spends credits.
+- `tools/call` returns the result as `structuredContent` and a one-line summary as text. A failed call returns `isError: true` with the error body in `structuredContent`.
+- A call to a tool that does not exist, or to `batch` while it is off, is refused before it starts. The answer is a JSON-RPC invalid params error whose `data` holds the error body, with `ownserp.tool_not_found` or `ownserp.tool_disabled`.
+- An MCP client may show the names with a prefix, such as `mcp__ownserp__search`.
+
+### REST
+
+- `POST /v1/<tool>` runs a tool. The body is one JSON object of arguments, up to 1 MiB. An empty body counts as `{}`.
+- `status` and `usage` also answer `GET` and `HEAD`, with no arguments.
+- `GET /v1/tools` lists each tool with its `restPath`, `restMethods`, schemas, and annotations.
+- `GET /v1/openapi.json` returns an OpenAPI 3.1.1 document built from the enabled tools.
+- A success answers `200` with the same object MCP puts in `structuredContent`.
+- A failure answers an RFC 9457 `application/problem+json` body. `docs/troubleshooting.md` lists the status of each code.
+- A wrong method answers `405` with an `Allow` header. An unknown route answers `404` with `ownserp.tool_not_found`.
+
+### Command line
+
+Every tool is also a command, such as `ownserp search "rust async"`.
+
+- Each argument becomes a flag in kebab case: `placeId` becomes `--place-id`, and `resultText` becomes `--result-text`. The help names each value after its flag, such as `--place-id <PLACE_ID>`.
+- A tool argument whose flag would be `--json`, `--profile`, `--ledger-dir`, `--summary`, `--help`, `--version`, `--verbose`, `--quiet`, or `--log-level` stops the CLI from building its command tree, with an error that names the property. Rename the property in the tool's schema.
+- `q`, `url`, `links`, and `queries` can be given without a flag. `links` and `queries` repeat once per value.
+- A boolean flag alone means `true`; `--resolve-links=false` sets `false`.
+- `--json '<object>'` passes the whole argument object instead of flags. `--json -` reads it from standard input.
+- `--profile` and `--ledger-dir` pick the profile and the ledger, as they do for `serve`.
+- The result is printed as JSON on standard output, indented on a terminal. `--summary` prints only the one-line summary.
+- A failure prints the error body on standard error and exits with the code `docs/troubleshooting.md` lists.
+- The first Ctrl-C cancels the call, which exits 130 with `ownserp.cancelled`. A second Ctrl-C exits 130 at once.
+- `ownserp <tool> --help` shows every flag, and `ownserp man <tool>` prints its manual page.
+
+## The catalog
+
+The price is in Serper credits for one call. `cost.rs` holds the table.
+
+- `search`: Google web results with the knowledge graph, answer box, people also ask, and related searches.
+  - Price: 1 credit.
+  - Arguments: `q` (required, 1 to 2048 characters), `gl`, `hl`, `num` (1 to 100, default 10), `page` (from 1), `tbs`, `autocorrect`, `resolveLinks`, `location`, `ll`, `fields`, and `resultText`.
+  - Batch: yes.
+- `images`: image results with size, source, and thumbnail.
+  - Price: 1 credit, or 2 when `num` is above 10.
+  - Arguments: the same as `search`. `num` is sent only when you set it.
+  - Batch: yes.
+- `news`: news stories with source and date.
+  - Price: 1 credit. Arguments: the same as `search`. Batch: yes.
+- `places`: local businesses with address, rating, phone, and website.
+  - Price: 1 credit. Arguments: the same as `search`; pass a `location` name from `locations`. Batch: yes.
+- `maps`: places near a coordinate.
+  - Price: 3 credits. Arguments: the same as `search`; pass `ll` as `@latitude,longitude,zoomz` with zoom 1 to 21, such as `@23.8103,90.4125,14z`. Batch: no.
+- `videos`: video results with duration, channel, and date.
+  - Price: 1 credit. Arguments: the same as `search`. Batch: yes.
+- `shopping`: product listings with price, seller, and delivery text.
+  - Price: 2 credits. Arguments: the same as `search`. Batch: yes.
+- `scholar`: papers with publication info, year, and citation count.
+  - Price: 1 credit. Arguments: the same as `search`. Batch: yes.
+- `patents`: patent records with assignee, number, and dates.
+  - Price: 1 credit. Arguments: the same as `search`. Batch: yes.
+- `autocomplete`: query suggestions for a partial phrase.
+  - Price: 1 credit. Arguments: `q`, `gl`, and `hl` only; any other argument is refused. Batch: no.
+- `reviews`: reviews for one place.
+  - Price: 1 credit.
+  - Arguments: exactly one of `cid`, `fid`, or `placeId`, plus `gl`, `hl`, `nextPageToken`, `sortBy`, `topicId`, `num` (1 to 100), `fields`, and `resultText`.
+  - Batch: no.
+- `lens`: reverse image search for a public image.
+  - Price: 3 credits. Arguments: `url` (a public `http` or `https` URL), `gl`, `hl`, `fields`, and `resultText`. Batch: no.
+- `scrape`: the readable content of one public page as Markdown, and as text when it differs.
+  - Price: 2, 6, or 10 credits by page difficulty. The answer reports the actual figure. The budget reserves 10 credits before the call.
+  - Arguments: `url`, `includeMarkdown` (default `true`), `includeImages`, `includeLinks`, `includeVideos` (each default `false`), `fields`, and `resultText`.
+  - The page text is capped at 200,000 characters. Batch: no.
+- `locations`: canonical location names to pass as `location`.
+  - Price: free. Arguments: `q` (required) and `limit` (1 to 100). It needs no API key. Batch: no.
+- `resolve`: the real destination of `https://www.google.com/goto` links.
+  - Price: free. Arguments: `links`, 1 to 100 links. Any link that is not an `https` Google `/goto` link with a query is refused.
+  - Each attempt waits at least 90 seconds, because Google can take about 30 seconds right after a search. When links are not ready, the answer carries `retryAfter`; send the same links again after that many seconds.
+  - Batch: no.
+- `batch`: up to 100 queries to one search family in one call.
+  - Price: three times the single price of each query, so 50 `search` queries cost 150 credits.
+  - Arguments: `kind` (`search`, `images`, `news`, `places`, `videos`, `shopping`, `scholar`, or `patents`), `queries` (1 to 100 objects, each with `q`, `gl`, `hl`, `num`, `page`, `tbs`, `autocorrect`, `location`, and `ll`), `fields`, and `resultText`.
+  - It is off until `enable_batch` is set. The ceiling and the budget check the total of all queries.
+- `status`: the health of the Serper API, from `api.serper.dev`.
+  - Price: free. Arguments: none.
+- `usage`: calls, credits, dollars, tokens served and saved, cache hits, and the budget left, read from the local ledger with no network call.
+  - Price: free. Arguments: `live`, which also asks Serper for the account balance.
+
+The common arguments:
+
+- `gl` is a two-letter country code, such as `us`.
+- `hl` is a language code with an optional region, such as `en`, `fil`, or `pt-br`.
+- `tbs` is `qdr:h`, `qdr:d`, `qdr:w`, `qdr:m`, `qdr:y`, or `all`.
+- `location` is up to 256 characters.
+- Every argument name is camelCase. An unknown name, or a snake_case name such as `place_id`, is refused with `ownserp.bad_request`.
+
+## Result shape and `fields`
+
+Every result is a JSON object with:
+
+- `results`: the list of items.
+- `cost`: `credits` for this call, `usd` when the rate is known, `sessionCredits` and `sessionUsd` for the ledger chain so far, and `cacheHit` and `cachedAgeSecs` on a cache hit.
+- `truncated`: `true` when the answer was clipped.
+- `nextPageToken`: the cursor for the next page, when Serper sends one.
+
+`search` adds `knowledgeGraph`, `answerBox`, `peopleAlsoAsk`, `relatedSearches`, and `searchParameters` when Serper sends them. `scrape` returns `markdown`, `text`, `title`, `credits`, and the lists it was asked for. `batch` returns `entries`, each with its `query`, `results`, and `error`. `resolve` returns `results` with `link` and `resolved`, plus `retryAfter`. `usage` returns `calls`, `credits`, `usd`, `tokens`, `tokensSaved`, `cacheHits`, `perTool`, `budgetCredits`, `budgetRemaining`, `liveBalance`, and a `ledger` object with `healthy`, `queued`, `queuedOldestSecs`, `lost`, `lostCredits`, and `creditsStale`.
+
+`fields` sets how much each item carries:
+
+- `minimal` keeps the title, the link, the rank, and the one field that matters most for the kind, such as the price or the date.
+- `standard`, the default, adds the snippet capped at 300 characters, the date, and the search sections.
+- `full` adds every other field Serper sends.
+
+`resultText` sets the text part of an MCP answer: `summary`, the default one line, or `full`, the whole JSON. The data is always in `structuredContent`.
+
+An answer is capped at 256 KiB. A larger one is clipped and carries `truncated: true`. Lower `num`, narrow the query, or use `fields: minimal`.
+
+Every string from Serper is untrusted data. The server strips control and format characters from it before a client sees it.
+
+## Time window and link resolving
+
+- `search`, `images`, and `videos` ask Google for the last year when a call sets no `tbs`. The operator changes that window with `default_freshness`. A call sets `tbs` for another window, or `all` for no window.
+- When `auto_resolve_links` is on, the default, a search answer that holds `https://www.google.com/goto` links is resolved before it returns, so `link` holds the destination. The resolve step uses what is left of the call deadline. A call sends `resolveLinks: false` to skip it.
+- With the cache on (`cache_ttl_secs` above 0), a repeat of the same search-family call answers from the cache, costs 0 credits, and carries `cacheHit: true`. A call that sets `tbs` skips the cache. `reviews`, `lens`, `scrape`, and `batch` never use it.
+- Identical `search`-family, `reviews`, and `lens` calls that run at the same time in one process share one upstream call.
+
+## Budget rules
+
+- `per_call_credit_ceiling` refuses a call whose estimate is above it, with `ownserp.budget_refused`, before anything is sent.
+- `session_budget_credits` counts every credit recorded in the current ledger chain: across restarts, and across every server and command that shares the ledger. A call that would pass it is refused with `ownserp.budget_refused`.
+- Each paid call reserves its estimate before it is sent. `scrape` reserves 10 credits. `batch` reserves the total of its queries.
+- Reservations in flight are counted per process. Two servers on one ledger can both pass the check at the same moment, so the budget can be passed by the calls the other process has in flight.
+- `ownserp audit rotate` archives the chain, so the budget starts again at 0.
+- A call that Serper answers with an error status, rate limits, refuses for spent credits, or that never connects is recorded at 0 credits. A timeout, a cancel, or another network failure is recorded at the estimate, because Serper may already have billed it.
+- With a budget set, a paid call is refused with `ownserp.ledger_fault` while the ledger cannot write, and paid calls resume once a write succeeds. When rows were lost, the budget can no longer be checked, and paid calls stay refused until a restart.
+- A refused call carries `nextCalls`, such as a free `usage` call and the same call with a smaller `num`.
+
+`docs/operations.md` covers the ledger file and its commands.
+
+## Prompts and the skill
+
+The server offers three MCP prompts:
+
+- `find_sources`, with the argument `topic`: search, then read the best result with `scrape`.
+- `local_business_lookup`, with the arguments `what` and `where`: look up the location name, then search with `places`.
+- `check_budget`, with no argument: report the spend and the budget left with `usage`.
+
+The server also offers one MCP resource: `skill://ownserp/SKILL.md`, the agent skill. The server instructions tell a client to read it before the first call. It lists each tool's price, the budget rules, and the fix for each error code. `ownserp skill show` prints it, and `ownserp skill install` writes it into `~/.claude/skills/ownserp`.

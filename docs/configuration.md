@@ -1,0 +1,203 @@
+# Configuration
+
+OwnSERP reads its settings from four places: command line flags, environment variables, a TOML profile file, and built-in defaults. The API key can also come from the OS keychain. `ownserp doctor` and `ownserp config show` print every resolved value and where it came from, with the key masked.
+
+## Precedence
+
+- A flag wins over an environment variable.
+- An environment variable wins over the profile.
+- The profile wins over the default.
+- The API key has its own order: `SERPER_API_KEY` wins over the OS keychain. No flag takes the key.
+- The bearer tokens have their own order: a token file (from `--bearer-token-file`, then `OWNSERP_BEARER_TOKEN_FILE`) wins over `OWNSERP_BEARER_TOKENS`. When both are set, the variable is ignored and `config show` adds a note that says so.
+- An environment variable that is set but empty counts as unset.
+
+`serve`, `config show`, and every tool command refuse a bad value with `ownserp.config_error`, and the message names the setting. `ownserp doctor` reads the same values in tolerant mode: it lists each problem and shows the default in its place, with the source `default, after a problem`.
+
+## Settings
+
+Each entry lists the environment variable, the profile key, the flag, the default, and the bounds. A dash means that source does not exist for the setting.
+
+- profile: the path of the TOML profile file.
+  - Environment variable: `OWNSERP_PROFILE`. Profile key: none. Flag: `--profile`.
+  - Default: `profile.toml` in the config folder (see Files and directories). A missing default profile is fine. A missing profile named by the flag or the variable is refused.
+- api_key: the Serper API key.
+  - Environment variable: `SERPER_API_KEY`. Profile key: none. Flag: none.
+  - Default: the key stored in the OS keychain by `ownserp config set-api-key`, under the service `ownserp` and the user `serper-api-key`.
+  - Bounds: at most 512 characters, with no whitespace and no control character.
+- http: serve Streamable HTTP instead of stdio.
+  - Environment variable: none. Profile key: `http`. Flag: `--http`, or `--no-http` to serve stdio when the profile says `http = true`.
+  - Default: `false`.
+- bind: the listen address in HTTP mode.
+  - Environment variable: `OWNSERP_BIND`. Profile key: `bind`. Flag: `--bind`.
+  - Default: `127.0.0.1:8777`.
+  - Bounds: a host and a port. A bind that is not loopback needs a bearer token. In stdio mode `--bind` is ignored with a warning.
+- bearer_token_file: a file that holds the bearer tokens.
+  - Environment variable: `OWNSERP_BEARER_TOKEN_FILE`. Profile key: none. Flag: `--bearer-token-file`.
+  - Default: none.
+- bearer_tokens: the bearer tokens as a list.
+  - Environment variable: `OWNSERP_BEARER_TOKENS`. Profile key: none. Flag: none.
+  - Default: none. See Bearer tokens below.
+- require_token: refuse to serve HTTP without a bearer token, even on a loopback bind.
+  - Environment variable: `OWNSERP_REQUIRE_TOKEN`. Profile key: `require_token`. Flag: `--require-token`.
+  - Default: `false`. The variable takes `true` or `false`.
+- allowed_hosts: the `Host` header values the HTTP server accepts.
+  - Environment variable: `OWNSERP_ALLOWED_HOSTS`, a comma list. Profile key: `allowed_hosts`, a list of strings. Flag: none.
+  - Default: built from the bind address. See Allowed hosts below.
+- trusted_proxies: the proxies whose `X-Forwarded-For` header is read.
+  - Environment variable: `OWNSERP_TRUSTED_PROXIES`, a comma list. Profile key: `trusted_proxies`, a comma string or a list. Flag: none.
+  - Default: none, so `X-Forwarded-For` is ignored.
+  - Bounds: each entry is an IP address or a CIDR range, such as `10.0.0.0/8` or `fd00::/8`.
+- pack: the Serper credit pack, used only for dollar figures.
+  - Environment variable: `OWNSERP_PACK`. Profile key: `pack`. Flag: `--pack`.
+  - Default: `starter`.
+  - Values: `starter` ($1.00 per 1,000 credits), `standard` ($0.75), `scale` ($0.50), `ultimate` ($0.30), and `custom` (no rate; set `usd_per_1k`).
+- usd_per_1k: the dollar price of 1,000 credits, which replaces the pack rate.
+  - Environment variable: `OWNSERP_USD_PER_1K`. Profile key: `usd_per_1k`. Flag: none.
+  - Default: unset, so the pack rate applies. With `custom` and no rate, dollar figures are left out.
+  - Bounds: a finite number of 0 or more.
+- cache_ttl_secs: how long the response cache keeps an answer.
+  - Environment variable: `OWNSERP_CACHE_TTL_SECS`. Profile key: `cache_ttl_secs`. Flag: `--cache-ttl <SECONDS>`.
+  - Default: `0`, which turns the cache off.
+- cache_max_bytes: the most memory the response cache uses.
+  - Environment variable: `OWNSERP_CACHE_MAX_BYTES`. Profile key: `cache_max_bytes`. Flag: none.
+  - Default: `16777216` (16 MiB). Bounds: at most `1073741824` (1 GiB).
+- ledger_dir: the folder that holds the call ledger and the arguments key.
+  - Environment variable: `OWNSERP_LEDGER_DIR`. Profile key: `ledger_dir`. Flag: `--ledger-dir`.
+  - Default: `ledger` in the data folder (see Files and directories). Bounds: an absolute path.
+- per_call_credit_ceiling: the most credits one call may cost.
+  - Environment variable: `OWNSERP_PER_CALL_CREDIT_CEILING`. Profile key: `per_call_credit_ceiling`. Flag: none.
+  - Default: unset, so there is no ceiling. A call whose estimate is above the ceiling is refused with `ownserp.budget_refused` before anything is sent.
+- session_budget_credits: the most credits the current ledger chain may hold.
+  - Environment variable: `OWNSERP_SESSION_BUDGET_CREDITS`. Profile key: `session_budget_credits`. Flag: none.
+  - Default: unset, so there is no budget. `docs/tools.md` explains how the budget counts.
+  - When neither this nor `per_call_credit_ceiling` is set, `ownserp doctor` lists the warning `spending is not capped; set session_budget_credits and per_call_credit_ceiling`, and `serve --http` logs it at startup. The warning does not change the exit code.
+- enable_batch: turn on the `batch` tool.
+  - Environment variable: `OWNSERP_ENABLE_BATCH`. Profile key: `enable_batch`. Flag: `--enable-batch`, or `--no-batch` to turn it off when the profile turns it on.
+  - Default: `false`. The variable takes `true` or `false`.
+- request_timeout_secs: the time one upstream attempt may take.
+  - Environment variable: `OWNSERP_REQUEST_TIMEOUT_SECS`. Profile key: `request_timeout_secs`. Flag: none.
+  - Default: `30`. Bounds: 1 to 600. The `resolve` tool waits at least 90 seconds per attempt.
+- default_freshness: the time window `search`, `images`, and `videos` use when a call sets no `tbs`.
+  - Environment variable: `OWNSERP_DEFAULT_FRESHNESS`. Profile key: `default_freshness`. Flag: none.
+  - Default: `year`. Values: `hour`, `day`, `week`, `month`, `year`, or `all`, which sends no window.
+- auto_resolve_links: resolve the `https://www.google.com/goto` links in search results before the answer.
+  - Environment variable: `OWNSERP_AUTO_RESOLVE_LINKS`. Profile key: `auto_resolve_links`. Flag: none.
+  - Default: `true`. The variable takes `true` or `false`. A call can still send `resolveLinks: false`.
+
+A boolean variable takes exactly `true` or `false`. Any other text, such as `1` or `TRUE`, is refused with `ownserp.config_error`.
+
+## The profile file
+
+The profile is TOML. Every key is optional, and an unknown key is refused. `version = 1` is optional; a higher version is refused with a message to upgrade. The file may be at most 64 KiB.
+
+```toml
+version = 1
+pack = "standard"
+cache_ttl_secs = 600
+per_call_credit_ceiling = 10
+session_budget_credits = 5000
+http = true
+bind = "127.0.0.1:8777"
+require_token = true
+allowed_hosts = ["serp.example.com", "127.0.0.1"]
+trusted_proxies = ["127.0.0.1/32"]
+default_freshness = "month"
+```
+
+The API key and the bearer tokens never go in the profile.
+
+## Files and directories
+
+- The config folder is `$XDG_CONFIG_HOME/ownserp`. Without `XDG_CONFIG_HOME` it is `$HOME/.config/ownserp`. On Windows with no `HOME`, it is `%APPDATA%\ownserp`. The profile is `profile.toml` in that folder.
+- The data folder is `$XDG_DATA_HOME/ownserp`. Without `XDG_DATA_HOME` it is `$HOME/.local/share/ownserp`. On Windows with no `HOME`, it is `%LOCALAPPDATA%\ownserp`. The default ledger folder is `ledger` inside it.
+- A relative `XDG_*` or `HOME` value is ignored. When no absolute base is left, the ledger folder cannot be resolved; set `OWNSERP_LEDGER_DIR` or pass `--ledger-dir`.
+- The ledger folder holds:
+  - `calls.jsonl`, the live ledger.
+  - `calls-<unix seconds>.jsonl`, each archive that `ownserp audit rotate` made.
+  - `args.key`, the 32 byte key behind the hash of each call's arguments. It is created at mode `0600` on first use. `args.key.*` files are temporary and are swept after 60 seconds.
+- On Linux and macOS the arguments key is checked before use. The ledger folder must not be writable by its group or by other users. The key must be a regular file of exactly 32 bytes, owned by the user that runs ownserp, that the group and other users cannot read or write. A failed check is refused with `ownserp.config_error`, and the message names the fix.
+- A ledger folder under the default data folder is set to mode `0700` on Linux and macOS.
+- The token file is any path you name. See Bearer tokens.
+- `ownserp skill install` writes `SKILL.md` into `~/.claude/skills/ownserp`, or into the folder `--dir` names. It creates the folder at mode `0700` and the file owner-only. It refuses to replace a different file unless `--force` is given, and it never writes through a symbolic link.
+
+## Bearer tokens
+
+The HTTP server checks a bearer token on every route except `/healthz`, `/startupz`, and `/readyz`.
+
+- `OWNSERP_BEARER_TOKENS` is a comma list of `name:token` entries, such as `ci:<token>,laptop:<token>`.
+- A name is 1 to 32 characters of `a` to `z`, `0` to `9`, `_`, and `-`.
+- A token is at least 32 characters, every one a printable ASCII character from `0x21` to `0x7E`.
+- Two entries with the same name, or two names with the same token, are refused.
+- A client sends only the token part, as `Authorization: Bearer <token>`.
+- The name shows in the logs, the audit line, and `/metrics`. The token never does.
+
+The token file holds the same entries, one per line or separated by commas. A blank line and a line that starts with `#` are skipped. On Linux and macOS the file is refused when:
+
+- it is a symbolic link or not a regular file,
+- the group or other users can read or write it (run `chmod 600` on it),
+- a user other than the one that runs ownserp owns it,
+- or it is larger than 64 KiB.
+
+On Windows the permissions and the owner are not checked, and a warning says so. Keep the file in a folder only you can read.
+
+Without any token, `serve --http` runs only on a loopback bind, and it logs a warning that anything that can reach the port can spend credits. `require_token` refuses that case too.
+
+## Allowed hosts
+
+The HTTP server refuses a request whose `Host` header is not on its list, with `ownserp.host_refused`. The health routes skip this check.
+
+- With no `allowed_hosts`, the list is built from the bind address: the bind host, the full bind address, and the bind host with port 443. A loopback bind also adds `localhost`, `127.0.0.1`, and `[::1]`.
+- A bind on `0.0.0.0` or `::` builds entries for that address only, which no client sends, so requests are refused until `OWNSERP_ALLOWED_HOSTS` names the host clients send. The server logs a warning at startup.
+- `allowed_hosts` replaces the built list. It does not add to it.
+- An entry without a port matches any port. An entry with a port matches only that port.
+- Entries are compared in lowercase.
+
+Behind a reverse proxy, name the public host, such as `OWNSERP_ALLOWED_HOSTS=serp.example.com`. Add `127.0.0.1` too when you run `tools/smoke.sh` on the same machine.
+
+## Trusted proxies
+
+By default the client address is the connection peer, and `X-Forwarded-For` is ignored.
+
+With `trusted_proxies` set, a request from a trusted peer takes its client address from `X-Forwarded-For`. The server reads the list from the right, skips each trusted entry, and uses the first entry that is not trusted. A request from any other peer keeps the peer address. A trusted proxy is also exempt from the per-address connection cap.
+
+The client address decides the failed-login lockout and appears in the request log. `docs/operations.md` has a Caddy example.
+
+## Outbound requests
+
+- Search calls go to `https://google.serper.dev`, page reads to `https://scrape.serper.dev`, and `locations` and `status` to `https://api.serper.dev`.
+- The key is sent as `X-API-KEY`, only to those three hosts or to loopback.
+- A connection must open within 5 seconds. One attempt may take `request_timeout_secs`.
+- A failed connection is retried, up to 3 attempts. A `5xx` answer is retried only for a `GET`, never for a paid `POST`, because Serper may already have billed it. A `429` is never retried.
+- Redirects are not followed.
+- The HTTP client is built with system proxy support, so the usual `HTTPS_PROXY`, `HTTP_PROXY`, `ALL_PROXY`, and `NO_PROXY` variables apply to outbound calls.
+
+## Logging
+
+All logs go to standard error.
+
+- The default level is `info`.
+- `-v` or `--verbose` logs at `debug`. `-q` or `--quiet` logs only errors. `--log-level <LEVEL>` takes `error`, `warn`, `info`, `debug`, or `trace`. The three flags work on every command and conflict with each other.
+- `RUST_LOG` wins over all three flags. A `RUST_LOG` that does not parse is ignored with a warning, and the flag level applies.
+- `OWNSERP_LOG_FORMAT` takes `text`, the default, or `json`. Any other value falls back to text with a warning.
+- Text logs use color only when standard error is a terminal.
+- A non-empty `NO_COLOR` turns color off, and it wins over everything else. An empty `NO_COLOR` counts as unset.
+- `CLICOLOR_FORCE` turns color on even off a terminal, unless it is empty or `0`.
+- Every tool call writes one audit line at `info` under the target `ownserp::audit`. `docs/operations.md` lists its fields.
+
+## Other variables
+
+- `OWNSERP_IN_CONTAINER`, set to `1`, tells `ownserp update` that the binary runs in a container, so it prints the `docker pull` command. A `/.dockerenv` file has the same effect. The image sets it.
+- `OWNSERP_BEARER_TOKEN` is not read by the server. `ownserp mcp-config --http <URL>` writes it into a client entry as the place where the client keeps its token.
+- The old `OWN_SERPER_*` names and `SERPER_USD_PER_1K` are not read. When one is set, `serve`, the tool commands, and `doctor` print one warning that names it and its new `OWNSERP_*` name. `SERPER_USD_PER_1K` is now `OWNSERP_USD_PER_1K`. The other old names are `OWN_SERPER_PROFILE`, `OWN_SERPER_BIND`, `OWN_SERPER_BEARER_TOKENS`, `OWN_SERPER_ALLOWED_HOSTS`, `OWN_SERPER_CACHE_TTL_SECS`, `OWN_SERPER_LEDGER_DIR`, `OWN_SERPER_PER_CALL_CREDIT_CEILING`, `OWN_SERPER_SESSION_BUDGET_CREDITS`, `OWN_SERPER_DEFAULT_FRESHNESS`, `OWN_SERPER_AUTO_RESOLVE_LINKS`, `OWN_SERPER_LOG_FORMAT`, and `OWN_SERPER_IN_CONTAINER`.
+- The scripts under `tools/` read their own variables: `OWNSERP_STRICT_GATE` (`tools/verify.sh`), `OWNSERP_INSTALL_DIR` and `OWNSERP_STALE_DAYS` (`tools/reinstall.sh`), `OWNSERP_PROTOCOL_VERSION` (`tools/smoke.sh`), and `OWNSERP_ALLOW_PARTIAL` (`tools/release.sh`).
+
+## Check the resolved values
+
+```sh
+ownserp config show
+ownserp config show --json
+ownserp doctor
+ownserp doctor --http --bind 0.0.0.0:8777 --require-token
+```
+
+`config show` prints each setting with its value and source. `doctor` adds every problem `serve` would refuse, the ledger state, the arguments key check, and a probe of the Serper API. `doctor --http` checks the settings as `serve --http` would, and `--bind` implies `--http`.

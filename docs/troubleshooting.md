@@ -1,0 +1,214 @@
+# Troubleshooting
+
+Each entry names what you see and the step that clears it. Read the `remedy` in the answer first: every failure carries one.
+
+## The error body
+
+A failed call carries one JSON body on every surface:
+
+- `code`: a stable `ownserp.*` code from the list below.
+- `message`: what went wrong. A file path in it is cut to its last part, so a client never sees a full path.
+- `remedy`: the next step.
+- `isRetryable`: `true` when the same call may work after a wait. When it is `false`, change something before you send the call again.
+- `retryAfterSecs`: the seconds to wait, when the server knows them.
+- `causes`: the chain of underlying errors, for a network failure and for a key the keychain could not give.
+- `nextCalls`: typed calls that may help, such as a free `status` or `usage` call, or the same call with a smaller `num`.
+
+Over MCP the body is the `structuredContent` of a result with `isError: true`. Over REST it is an RFC 9457 `application/problem+json` body: `type` is `tag:DevOps,2026:ownserp:` plus the code without `ownserp.`, `title` is fixed for each code, `status` is the HTTP status, `detail` is the message, and the members above follow. On the command line it is printed on standard error, and the process exits with the code listed under Exit codes.
+
+## Error codes
+
+### `ownserp.bad_request`
+
+An argument is outside its range or its shape, or the tool does not take it. Common causes: an empty `q`, `num` outside 1 to 100, `page` 0, a `gl` that is not two letters, not exactly one of `cid`, `fid`, and `placeId`, `num` on `autocomplete`, a URL that is not `http` or `https` or that carries a user name or password, a `resolve` link that is not a Google `/goto` link, an unknown or snake_case argument name, and Serper answering 400 or 422. Over REST, a body that is not a JSON object, is not valid JSON, or is too large also uses this code, with status 400, 413 for a body over 1 MiB, or 405 for a wrong method. Fix the argument the message names. REST status 400. Not retryable. Exit code 2.
+
+### `ownserp.unauthorized`
+
+The bearer token is missing or wrong. Send the token part of an entry, not the `name:` part, as `Authorization: Bearer <token>`. REST status 401, with `WWW-Authenticate: Bearer`. Not retryable.
+
+### `ownserp.tool_disabled`
+
+The tool exists, but a setting keeps it off. The only such tool is `batch`, which needs `enable_batch`. Set the profile key `enable_batch = true`, the variable `OWNSERP_ENABLE_BATCH=true`, or pass `serve --enable-batch`, then restart the server. REST status 403. Not retryable. Exit code 2.
+
+### `ownserp.origin_refused`
+
+The request carried an `Origin` header. The server refuses every request from a browser page. Call it from a client that sends no `Origin`, or connect over stdio. REST status 403. Not retryable.
+
+### `ownserp.host_refused`
+
+The `Host` header is not on the allowed list, or it is missing, malformed, or sent twice. The operator adds the host clients send to `OWNSERP_ALLOWED_HOSTS` or the profile's `allowed_hosts` and restarts the server. See A host is refused, below. REST status 403. Not retryable.
+
+### `ownserp.tool_not_found`
+
+No tool has that name in this configuration, or no REST route matches the path. Call `tools/list` or `GET /v1/tools` and use a name it returns. REST status 404. Not retryable. Exit code 2.
+
+### `ownserp.budget_refused`
+
+The call would pass `per_call_credit_ceiling` or `session_budget_credits`, so nothing was sent. The budget counts every credit in the current ledger chain, across restarts and across every server that shares the ledger. Lower `num`, split a batch, or pick a cheaper tool. The operator can raise either limit and restart, or run `ownserp audit rotate` to start a fresh chain. The body carries `nextCalls` with a free `usage` call. REST status 429. Not retryable. Exit code 4.
+
+### `ownserp.rate_limited`
+
+Serper answered 429. The server does not retry it, and Serper sends no retry-after header. Wait, then send fewer calls, or check the balance on the Serper dashboard. Recorded at 0 credits. REST status 429. Retryable. Exit code 4.
+
+### `ownserp.auth_rate_limited`
+
+This client address sent five wrong tokens within 60 seconds and is locked for 30 seconds. Wait the seconds in `Retry-After`, then send a correct token. See Lockout, below. REST status 429. Retryable.
+
+### `ownserp.update_rate_limited`
+
+`ownserp update` asked GitHub for the latest release, and GitHub declined, usually for a rate limit. Wait a few minutes and run it again. Retryable. Exit code 1.
+
+### `ownserp.busy`
+
+The server is full: too many connections, too many from one address, too many requests in flight, or one caller holds its whole share. Retry after one second. REST status 503 with `Retry-After: 1`. Retryable, with `retryAfterSecs: 1`.
+
+### `ownserp.shutting_down`
+
+`/readyz` answers this while the server drains after a stop signal. Send new requests to another instance. The server stops taking connections a few seconds later. REST status 503.
+
+### `ownserp.auth_missing`
+
+No Serper API key was found. Set `SERPER_API_KEY` in the server's environment, or run `ownserp config set-api-key`, then restart the server. A command reads the key on its next run. When the body carries `causes`, the OS keychain could not be read; see The keychain does not answer, below. REST status 503. Not retryable. Exit code 3.
+
+### `ownserp.ledger_fault`
+
+The call ledger could not be read or written, or it is held by another process past the wait. Run `ownserp audit verify`: it names the ledger state and the next step. Common causes are folder permissions, a full disk, and a damaged chain. When the message starts with `ledger busy`, another process held the lock for the whole wait; wait and retry. That case is retryable, and every other case is not. REST status 503. Exit code 1. See The ledger is unhealthy, below.
+
+### `ownserp.cancelled`
+
+The call was cancelled: the client went away, the server shut down, or you pressed Ctrl-C. Send it again only when the work is still needed. A paid call may already have been billed, and it is recorded at its estimate. REST status 503. Not retryable. Exit code 130.
+
+### `ownserp.auth_failed`
+
+Serper answered 401 or 403, so it rejected the API key. Check the key at https://serper.dev/api-keys, set a valid one, and restart the server, which reads the key at startup. REST status 502. Not retryable. Exit code 3.
+
+### `ownserp.credits_exhausted`
+
+The Serper account has no credits left. Top it up at https://serper.dev/dashboard, then call again. Recorded at 0 credits. The body carries `nextCalls` with a free `status` call. REST status 502. Not retryable. Exit code 4.
+
+### `ownserp.upstream_failed`
+
+Serper or the network failed: a 5xx answer, another unexpected status, a redirect (which is never followed), a connection that never opened, or a network error after the request left. Call `status`, wait, and try once more. When it repeats, check https://serper.betteruptime.com. A 5xx other than 501 and a connection that never opened are retryable; another network error is not, because Serper may have billed it. REST status 502. Exit code 5.
+
+### `ownserp.deadline_exceeded`
+
+The call passed its deadline: `request_timeout_secs` times 3 attempts plus 1.25 seconds, or over HTTP 10 seconds past the longest tool deadline. Serper may already have billed it, so do not repeat it unchanged. Call `usage` first, then retry with a narrower request, or raise `request_timeout_secs` and restart. REST status 504. Not retryable. Exit code 5.
+
+### `ownserp.config_error`
+
+A setting is wrong, and the message names it and the fix. Common causes: a value that does not parse (a boolean variable takes only `true` or `false`), a value out of bounds, a profile key the profile does not know, a relative `ledger_dir`, a bad token list or token file, a short bearer token, a bind beyond loopback with no token, and a bad `args.key`. Run `ownserp doctor`: it shows each resolved value and where it came from. REST status 500. Not retryable. Exit code 1.
+
+### `ownserp.keychain_error`
+
+The OS keychain refused a read, a write, or a delete. Use `SERPER_API_KEY` instead, or start a session bus with a keyring service. REST status 500. Not retryable. Exit code 1.
+
+### `ownserp.internal_error`
+
+A local fault: a file or stream that could not be read or written, an answer that could not be read as JSON, or a result that could not be shaped. The remedy depends on the cause. When the listen address could not be opened, another program may hold the port, the address may not belong to this host, or a port below 1024 may need privileges; choose another `--bind`. When the stdio session broke, reconnect the client. When a ledger file failed, run `ownserp audit verify`. REST status 500. Not retryable. Exit code 1.
+
+## Exit codes
+
+- 0: success. A closed output pipe, such as `ownserp search q | head -1`, also exits 0.
+- 1: a failure with no code of its own.
+  - `ownserp.config_error`, `ownserp.keychain_error`, `ownserp.ledger_fault`, `ownserp.internal_error`, and `ownserp.update_rate_limited`.
+  - `ownserp doctor` found a setting problem.
+  - `ownserp audit verify` found a ledger that is not usable.
+  - `ownserp audit remove` without `--yes` could not list the files it would delete. The message names the folder.
+- 2: a usage error.
+  - `ownserp.bad_request`, `ownserp.tool_not_found`, and `ownserp.tool_disabled`.
+  - A flag or a command that does not parse, an unknown `ownserp man` page, a `--json` value that is not one JSON object, and an `ownserp sbom` refusal.
+  - `ownserp config set-api-key` when standard input is a terminal, or when the key is empty, longer than 512 characters, holds whitespace or a control character, or is not UTF-8.
+  - `ownserp skill install` when `HOME` (or `USERPROFILE` on Windows) is missing or relative and no `--dir` is given, when the target is a symbolic link or not a regular file, or when it holds other content and `--force` is not given.
+  - `ownserp audit remove` without `--yes` when there are files to delete. It lists them first and deletes nothing.
+- 3: an authentication problem.
+  - `ownserp.auth_missing` and `ownserp.auth_failed`.
+  - `ownserp doctor` found no key, or Serper rejected the key.
+- 4: a refusal that spends nothing.
+  - `ownserp.budget_refused`, `ownserp.credits_exhausted`, and `ownserp.rate_limited`.
+- 5: an upstream failure.
+  - `ownserp.upstream_failed` and `ownserp.deadline_exceeded`.
+  - `ownserp doctor` got no answer from `api.serper.dev/health`.
+- 130: `ownserp.cancelled`, such as Ctrl-C during a tool command. The first Ctrl-C cancels the call. A second Ctrl-C exits 130 at once.
+
+`tools/verify.sh` and `tools/smoke.sh` use their own codes: 0 for a pass, 1 for a failed check, and 2 for a bad command line.
+
+## Common symptoms
+
+### The server refuses to start
+
+- `bind ... reaches beyond this machine, so the server needs a bearer token`: set `OWNSERP_BEARER_TOKENS`, `OWNSERP_BEARER_TOKEN_FILE`, or `--bearer-token-file`, or bind to loopback.
+- `... is set and no bearer token is configured`, where the start names `--require-token`, `OWNSERP_REQUIRE_TOKEN`, or `require_token`: add a token, or turn that setting off.
+- `bearer token <name> is shorter than 32 characters`: use a longer random value.
+- `entry <n> has no name`: write every entry as `name:token`.
+- An unknown profile key or a newer profile `version`: fix the profile, or upgrade ownserp.
+- `ownserp doctor --http` shows each of these without starting a server.
+
+### A host is refused
+
+The answer is `403` with `ownserp.host_refused`.
+
+- Behind a reverse proxy, the client sends the public name. Add it with `OWNSERP_ALLOWED_HOSTS=serp.example.com`, or `allowed_hosts` in the profile, and restart.
+- `allowed_hosts` replaces the list built from the bind address. Add `127.0.0.1` too when you call the server locally, such as with `tools/smoke.sh`.
+- A bind on `0.0.0.0` or `::` refuses every host until `OWNSERP_ALLOWED_HOSTS` is set. The container needs it.
+- An entry with a port matches only that port. Leave the port out to match any port.
+- The health routes are never refused for their host.
+
+### The token file is refused
+
+The server stops at startup, and the message names the file and the reason:
+
+- `is a symbolic link`: point the setting at the real file.
+- `is not a regular file`: point it at a file, not a folder.
+- `is readable or writable by the group or other users`: run `chmod 600` on it.
+- `is owned by another user`: run `chown` so the user that runs ownserp owns it. In the container that is uid 10001.
+- `is larger than 65536 bytes`: keep only the tokens in it.
+- `gave no token`: the file holds no entry. Add a `name:token` line; blank lines and `#` lines are skipped. On a loopback bind without `require_token`, an empty file is not refused: the server starts with no token and logs a warning.
+
+When both the file and `OWNSERP_BEARER_TOKENS` are set, the file wins and the variable is ignored. `ownserp config show` adds a note that says so. On Windows the permissions and the owner are not checked.
+
+### Lockout
+
+- Five wrong tokens from one address within 60 seconds lock it for 30 seconds. IPv6 addresses in one `/64` count as one.
+- The answer is `429` with `ownserp.auth_rate_limited` and the seconds left in `Retry-After`. A correct token still passes during the lock.
+- Behind a reverse proxy without `trusted_proxies`, every client shares the proxy's address, so one bad client locks out all of them. Set `OWNSERP_TRUSTED_PROXIES` to the proxy address.
+- `/metrics` counts `auth.failures`, `auth.lockouts`, and `auth.lockedRefusals`.
+
+### Readiness answers 503
+
+The body holds only the code. The detail is in the log, at most once a minute, and in `readiness.problem` in `/metrics`.
+
+- `ownserp.shutting_down`: the server is draining after a stop signal. This is expected.
+- `ownserp.auth_missing`: the server started with no API key. Set `SERPER_API_KEY` and restart.
+- `ownserp.ledger_fault`: the ledger failed its last write. See the next entry.
+
+### The ledger is unhealthy
+
+When a ledger write fails, the call still answers, its row waits in memory, and the ledger counts as unhealthy.
+
+- Readiness answers `503`, and `/metrics` shows `ledger.healthy: false`, `ledger.queued`, and `ledger.queuedOldestSecs`.
+- With a budget set, paid calls are refused with `ownserp.ledger_fault` until a write succeeds. Free calls keep working.
+- The server retries the waiting rows on its own, from every 500 milliseconds up to every 30 seconds, and each readiness check tries again at most every 2 seconds. Once a write succeeds, the ledger is healthy again with no restart.
+- Fix the cause: free disk space, fix the folder permissions, or move the ledger with `OWNSERP_LEDGER_DIR`. `ownserp doctor` names the path.
+- When the message says earlier calls could not be recorded, `ledger.lost` is above 0 and the budget can no longer be checked. Restart ownserp, which counts the budget again from the ledger.
+- When `ownserp audit verify` says `damaged_chain`, run `ownserp audit rotate --archive-damaged`. When it says `newer_format`, upgrade ownserp; the file stays in place. When it says `repairable_tail`, do nothing: the next start trims the partial last line.
+
+### The keychain does not answer
+
+On a host with no keyring service, such as a Linux server without a desktop session, the keychain read fails or does not answer within 5 seconds.
+
+- A read that does not answer within 5 seconds is abandoned. Later reads in the same process fail at once with the same `did not answer within 5 seconds` text, so a stuck keychain costs the wait only once.
+- `ownserp doctor` shows `keychain error:` with the cause, and tool calls answer `ownserp.auth_missing` with `causes`.
+- Set `SERPER_API_KEY` in the server's environment instead. The keychain is not read when the variable is set.
+- `ownserp config set-api-key` reads the key from standard input and refuses a terminal, so pipe it in: `printf '%s\n' "$SERPER_API_KEY" | ownserp config set-api-key`.
+- When `SERPER_API_KEY` is set and the keychain also holds a key, the variable wins. `ownserp config show` notes the stored key, and `ownserp config delete-api-key` removes it.
+
+### An old variable is ignored
+
+A setting named `OWN_SERPER_*`, or `SERPER_USD_PER_1K`, has no effect. `serve`, the tool commands, and `doctor` print one warning, such as `OWN_SERPER_BIND is now OWNSERP_BIND` or `SERPER_USD_PER_1K is now OWNSERP_USD_PER_1K`. Rename the variable. `docs/configuration.md` lists every old name, and `UPGRADING.md` holds the upgrade steps.
+
+### The MCP client lists no tools or cannot connect
+
+- Over stdio, run `ownserp serve` by hand: a settings error is printed on standard error before the session starts.
+- Over HTTP, run `tools/smoke.sh` with the same base URL and token. It names the first probe that fails and prints the server's remedy.
+- A browser-based client sends `Origin` and is refused with `ownserp.origin_refused`. Use a client that does not, or stdio.
+- `batch` is listed only when `enable_batch` is on.

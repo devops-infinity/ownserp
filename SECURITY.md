@@ -26,12 +26,22 @@ The report gets a reply on its private thread. No fixed acknowledgement or discl
 
 ## Scope
 
-In scope: the code in this repository. That covers tool argument validation, the HTTP bearer gate, Host and body limits, credential handling, the ledger, the response shaping that treats upstream text as untrusted data, and the release scripts.
+In scope: the code in this repository. That covers:
+
+- Tool argument validation, over MCP, the REST API under `/v1`, and the tool commands.
+- The HTTP bearer gate: named `name:token` tokens, the bearer token file and its permission and owner checks, and the lockout after repeated wrong tokens.
+- The Host check, the Origin refusal, the connection, request, and body limits, and the timeouts.
+- The trusted proxy list and how the server reads `X-Forwarded-For`.
+- Credential handling for the Serper API key.
+- The ledger, the arguments key, and the audit log.
+- The files the commands write: `ownserp skill install`, `ownserp sbom --output`, and `ownserp audit rotate` and `audit remove`.
+- The response shaping that treats upstream text as untrusted data.
+- The release scripts.
 
 Out of scope: the Serper.dev service and its own API, the MCP client and its model, the operating system keychain, and vulnerabilities in a third-party dependency, which belong to that dependency's own security process. An API key that leaked through a channel outside this server is handled at https://serper.dev/api-keys by revoking it there.
 
 ## Data the server handles
 
-The server reads `SERPER_API_KEY` from the environment or the OS keychain, keeps it in memory, and masks it in every display. It sends the query arguments to the Serper API over TLS. It writes one row per call to a local ledger with a keyed hash of the arguments and never the query text. It sends no telemetry.
+The server reads `SERPER_API_KEY` from the environment or the OS keychain, keeps it in memory, and masks it in every display. It sends the query arguments to the Serper API over TLS. It writes one row per call to a local ledger with a keyed hash of the arguments and never the query text. It writes one audit line per call to standard error with the caller's token name, the tool, the outcome, and the argument names, never their values. It sends no telemetry.
 
 `docs/threat-model.md` states the assets, the trust boundaries, the controls, and the residual risks.

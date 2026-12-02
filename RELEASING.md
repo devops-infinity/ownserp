@@ -1,15 +1,15 @@
 # Releasing OwnSERP
 
-Everything is prepared on this machine, and the release build runs on GitHub's native runners. Pushing a `v*` tag starts `.github/workflows/release.yml`, which builds every target and creates the GitHub release. `tools/release.sh` prepares the version and can package locally when you want that.
+Everything is prepared on this machine, and the release build runs on GitHub's native runners. Pushing a `v*` tag starts `.github/workflows/release.yml`, which builds every target and creates the GitHub release. `tools/release.sh` sets the version, packages the release locally as a check, and creates the tag; it never commits, pushes, or publishes.
 
 ## One-time setup
 
-- Rust 1.99.1 or newer, which `rust-toolchain.toml` pins.
-- The gate tools: `cargo install --locked cargo-audit cargo-deny cargo-machete`, plus `shellcheck`, `shfmt`, `gitleaks`, and `jq` from Homebrew.
+- Rust 1.100.1 or newer, which `rust-toolchain.toml` pins, plus the toolchain named by `rust-version` in `Cargo.toml` for the MSRV check: `rustup toolchain install 1.89`.
+- The gate tools: `cargo install --locked cargo-audit cargo-deny cargo-machete cargo-nextest cargo-llvm-cov`, plus `shellcheck`, `shfmt`, `gitleaks`, `jq`, `bats-core`, `ruff`, and `python` (for `python3`) from Homebrew. The release runs the gate in strict mode, so a missing `bats`, `ruff`, `cargo-llvm-cov`, or MSRV toolchain fails it instead of being skipped.
 - cargo-dist 0.32.0, which builds the archives and installers: `cargo install --locked cargo-dist --version 0.32.0`.
-- minisign with the secret key at `~/.minisign/minisign.key`. The matching public key is `minisign.pub` at the repository root, and the release signs `sha256.sum` with it. Without the key the checksums ship unsigned with a warning.
+- minisign with the secret key at `~/.minisign/minisign.key`. The matching public key is `minisign.pub` at the repository root. Signing is optional by design: without the key the local package and the release workflow both ship unsigned checksums with a warning, and the release still goes out.
 - The cross targets: `rustup target add aarch64-apple-darwin x86_64-apple-darwin aarch64-unknown-linux-gnu aarch64-unknown-linux-musl x86_64-unknown-linux-musl x86_64-pc-windows-msvc`.
-- The cross linkers, for a local Linux build: `cargo install --locked cargo-zigbuild`, plus `zig` and `zip` from Homebrew. A local package build on Linux covers the Linux targets and skips the Apple and Windows ones.
+- The cross linkers for the local package: `cargo install --locked cargo-zigbuild`, plus `zig` and `zip` from Homebrew.
 - `gh auth login` with push access to `devops-infinity/ownserp`, or `GITHUB_TOKEN` in the environment.
 - `CARGO_REGISTRY_TOKEN` in the environment for crates.io.
 - `MCP_GITHUB_TOKEN`, `GITHUB_PAT`, or `GITHUB_PERSONAL_ACCESS_TOKEN` with the `read:org` scope, so the MCP Registry login needs no browser.
@@ -32,33 +32,47 @@ It refreshes the GitHub CLI, npm, the MCP Registry, and the ghcr login, and it r
 
 ```bash
 git switch main && git pull
-git switch -c release/prepare-X-Y-Z
+git switch -c prepare-x-y-z
 tools/release.sh --prepare --patch
 ```
 
-Use `--minor`, `--major`, or `--version X.Y.Z` instead of `--patch` as needed. It sets the version in `Cargo.toml`, the `ownserp-core` requirement, `Cargo.lock`, `server.json`, `mcpb/manifest.json`, the Dockerfile label, and the README install snippet, and inserts the `## [X.Y.Z] - DATE` heading in `CHANGELOG.md`.
+Use `--minor`, `--major`, or `--version X.Y.Z` instead of `--patch` as needed, and `--dry-run` to see the changes first. It sets the version in `Cargo.toml`, the `ownserp-core` requirement, `Cargo.lock`, `server.json`, `mcpb/manifest.json`, the Dockerfile label, and the README install snippet, adds the `## [X.Y.Z] - DATE` heading to `CHANGELOG.md`, moves the notes under `[Unreleased]` below it, and adds the compare link. When a step fails partway it prints `git checkout -- .` to undo the change.
 
-2. Write the changelog entries under that heading, then commit and merge.
+2. Review the changelog entries under the new heading, then commit and merge.
 
 ```bash
-git add -A && git commit -m "Prepare X.Y.Z"
-git push -u origin release/prepare-X-Y-Z
+git add -A && git commit -m "chore(release): prepare X.Y.Z"
+git push -u origin prepare-x-y-z
 gh pr create --fill --base main
 ```
 
-3. Tag the merged commit and push the tag. The release workflow builds every target on its own runner and creates the GitHub release.
+3. Package the merged commit on macOS. This runs the strict gate, builds every target this host supports into a temporary folder, writes the archives, installers, Homebrew formula, npm package, `sha256.sum`, the CycloneDX SBOM `ownserp-X.Y.Z.cdx.json`, and the MCPB bundle, swaps the result into `dist/` only when every step worked, writes `dist/COMMIT` with the commit it was built from, and installs the host binary into `~/.local/bin`.
 
 ```bash
 git switch main && git pull
-git tag -a vX.Y.Z -m "OwnSERP X.Y.Z"
+OWNSERP_ALLOW_PARTIAL=1 tools/release.sh --package
+```
+
+A macOS host builds the Apple and Linux targets and skips the Windows one, which needs a Windows host, and a set that skips a target is refused unless `OWNSERP_ALLOW_PARTIAL=1` is set. The release workflow builds every target on its own runner, so the local package serves as the check before the tag and as the source of the SBOM.
+
+4. Create the tag with the script, then push it. `--tag` only runs after `--package`: it requires a clean tree on `main` equal to `origin/main`, changelog entries for the version, a `dist/` packaged for this version, and `dist/COMMIT` equal to `HEAD`. It runs the strict gate again and creates `vX.Y.Z`, signed when `user.signingkey` is set. It never pushes.
+
+```bash
+tools/release.sh --tag
 git push origin vX.Y.Z
 ```
 
-The run is at https://github.com/devops-infinity/ownserp/actions/workflows/release.yml. It attaches one archive and checksum per target, the shell and PowerShell installers, `ownserp.rb`, `ownserp-npm-package.tar.gz`, `sha256.sum`, `source.tar.gz`, and the MCPB bundle. Each target builds on its own native runner (`macos-26`, `ubuntu-24.04`, `ubuntu-24.04-arm`, `windows-2025`), so no cross linker is involved. The `MINISIGN_KEY` repository secret holds the secret key, so the workflow signs `sha256.sum` and attaches `minisign.pub`. A run without that secret ships unsigned checksums with a warning instead.
+The run is at https://github.com/devops-infinity/ownserp/actions/workflows/release.yml. It attaches one archive and checksum per target, the shell and PowerShell installers, `ownserp.rb`, `ownserp-npm-package.tar.gz`, `sha256.sum`, `source.tar.gz`, and the MCPB bundle. Each target builds on its own native runner (`macos-26`, `ubuntu-24.04`, `ubuntu-24.04-arm`, `windows-2025`), so no cross linker is involved. When the `MINISIGN_KEY` repository secret is set, the workflow signs `sha256.sum` and attaches `minisign.pub`; without it the checksums ship unsigned with a warning.
 
-To build the same files locally instead, run `tools/release.sh --package` on macOS, then `tools/release.sh --tag`. A Linux host skips the Apple targets and refuses a partial set.
+5. Attach the SBOM. The release workflow has no SBOM step yet, so the SBOM comes from the local package:
 
-4. Publish the other channels after the release exists, on your order.
+```bash
+gh release upload vX.Y.Z dist/ownserp-X.Y.Z.cdx.json
+```
+
+Its checksum line is in the local `dist/sha256.sum`, not in the `sha256.sum` the workflow signs. Do not upload the local `sha256.sum` over the workflow's file.
+
+6. Publish the other channels after the release exists, on your order.
 
 ```bash
 gh release download vX.Y.Z --pattern 'ownserp-npm-package.tar.gz' --pattern 'ownserp.rb' --dir dist
@@ -70,8 +84,7 @@ cargo publish -p ownserp --locked
 mcp-publisher publish
 ```
 
-After the release exists, finish the other channels:
-
+- npm: `tools/publish-npm.sh` publishes from this machine, not from the workflow, so the npm package is outside the signed checksum list. Its installer checks the archive it downloads against the release checksum.
 - Homebrew: copy `dist/ownserp.rb` into `devops-infinity/homebrew-tap` under `Formula/ownserp.rb`, run `brew audit --strict devops-infinity/tap/ownserp`, then commit and push the tap. The generated formula needs two fixes first: drop the `version` line, because the URL already carries the version, and give `test` a real assertion, because the generated one is empty. `brew audit --strict` fails on both.
 - crates.io: `cargo publish -p ownserp-core --locked`, then `cargo publish -p ownserp --locked`. The core crate goes first, because the binary crate depends on it.
 - MCP Registry: publish npm first, then `mcp-publisher publish`, which reads `server.json`. The listing names the npm package, so the registry checks `mcpName` inside the published package; `tools/publish-npm.sh` injects `mcpName` before packing. A published npm version cannot be changed afterward, so a version published without `mcpName` cannot be listed. To list the MCPB bundle instead, point `server.json` at the release URL and copy `fileSha256` from `ownserp-X.Y.Z.mcpb.sha256`, because each build of the bundle differs; the workflow pins timestamps and drops extra zip attributes, so the hash for a version holds still once built.
@@ -84,6 +97,19 @@ docker buildx build --platform linux/amd64 \
 ```
 
 The image is amd64 only. An arm64 image means a second platform under emulation, which compiles the whole Rust release profile on this machine.
+
+## Roll back a release
+
+A published version cannot be replaced in place on crates.io or npm, so a bad release is withdrawn on each channel and followed by a fixed release with a higher version. Act on every channel the bad version reached.
+
+- GitHub: mark the release as a pre-release or delete it with `gh release delete vX.Y.Z --yes`, so `releases/latest` and the installers point at the previous release again. Keep the tag unless it points at the wrong commit; delete a wrong tag with `git push origin :refs/tags/vX.Y.Z` and `git tag -d vX.Y.Z`.
+- crates.io: `cargo yank --version X.Y.Z ownserp`, then `cargo yank --version X.Y.Z ownserp-core`. A yanked version stays downloadable for existing lockfiles but is no longer picked for new ones.
+- npm: `npm deprecate @devops-infinity/ownserp@X.Y.Z "broken release, use X.Y.W"`, naming the version to use. Move the `latest` dist-tag back with `npm dist-tag add @devops-infinity/ownserp@<previous> latest`.
+- Homebrew: revert the formula commit in `devops-infinity/homebrew-tap` with `git revert <commit>` and push the tap.
+- Container: point `latest` back at the previous image with `docker buildx imagetools create -t ghcr.io/devops-infinity/ownserp:latest ghcr.io/devops-infinity/ownserp:<previous>`.
+- MCP Registry: publish a corrected `server.json` with `mcp-publisher publish`, naming the previous version or the fixed one.
+
+Then record the problem under `[Unreleased]` in `CHANGELOG.md` and cut the fixed release with the steps above.
 
 ## npm without one-time codes
 
@@ -105,7 +131,7 @@ tools/reinstall.sh --skip-gate --dir /usr/local/bin
 
 ## The gate by hand
 
-`tools/verify.sh` is the same set the release runs: shell syntax, shellcheck, shfmt, `cargo fmt --check`, check, clippy with warnings denied, tests, doc tests, docs, `cargo audit` with the three reasoned suppressions, `cargo deny check`, `cargo machete`, and a `gitleaks` scan of the tree and of the commit history. Run it before any push.
+`tools/verify.sh` is the gate the release runs, in strict mode: shell syntax, ShellCheck, the bats shell tests, shfmt, ruff, `cargo fmt --check`, the version stamps, suppression recheck dates, `cargo machete`, a `gitleaks` scan of the tree and of the commit history, `cargo audit` with the three reasoned suppressions, `cargo deny check`, check, clippy with warnings denied, tests through `cargo-nextest` or `cargo test`, the MSRV build, the 80 percent line coverage floor, doc tests, and docs. Without `--strict` or `OWNSERP_STRICT_GATE=1` it skips the bats tests, ruff, the MSRV build, or coverage when their tool is missing, and says so. A failing step keeps its full output in `target/verify-failed.log`. Run it before any push.
 
 ## Check the library API before a tag
 
@@ -121,6 +147,7 @@ The README states that the Rust API of `ownserp-core` is not covered by the sema
 ## What a release does not do
 
 - It does not run the release workflow. Pushing the tag does that.
-- It does not commit, push, tag a remote, or publish a release. Those are separate commands you run.
+- It does not commit, push, push a tag, or publish a release. Those are separate commands you run.
+- It does not attach the SBOM to the GitHub release. Upload it with `gh release upload`.
 - It does not push the Homebrew formula. Copy `dist/ownserp.rb` into the tap and push it.
 - It does not publish to crates.io, npm, the MCP Registry, or the container registry. Each stays a deliberate command after `tools/registry-auth.sh`, so a publish is never an accident.

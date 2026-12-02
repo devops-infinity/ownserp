@@ -1,0 +1,117 @@
+# Architecture
+
+OwnSERP serves the Serper.dev search API as MCP tools, as REST routes, and as commands. Every paid call is checked against a budget and written to a local ledger. This page maps the code, states the boundaries a change must keep, and names the rules that decide where a piece of logic belongs.
+
+`README.md` describes the product for a user. `CLAUDE.md` holds the shortest form of these rules for an AI assistant.
+
+## Crates
+
+The workspace holds two crates.
+
+- `crates/ownserp-core` is the library. It owns the tool registry, argument checks, the Serper client, the cost table, result shaping, the response cache, the ledger, the audit line, and the stdio, HTTP, and REST servers.
+- `crates/ownserp` is the binary. It owns the command tree, terminal output, exit codes, and the setup commands: `doctor`, `config`, `audit`, `update`, `skill`, `sbom`, `mcp-config`, `completions`, and `man`.
+
+The boundary is the central rule. Behavior lives in `ownserp-core`. The binary parses arguments, calls the library, and renders the answer. A command that needs behavior the library does not expose adds it to the library first.
+
+## Codemap
+
+### Entry points
+
+- `crates/ownserp/src/main.rs` installs the panic hook, sets up logging, and dispatches the command tree.
+- `crates/ownserp/src/cli.rs` defines every built-in command and its flags, and adds one subcommand per tool.
+- `crates/ownserp/src/serve.rs` loads the settings and starts `serve_stdio` or `serve_http`.
+- `crates/ownserp-core/src/lib.rs` lists the public API of the library.
+
+### Tools and the registry
+
+- `tools/specs.rs` holds `SPECS`, the one list of the 18 tools: name, title, description, kind, Serper endpoint, and an optional longer timeout. `enabled_specs` drops `batch` unless `enable_batch` is on, and `free` marks the tools that cost nothing.
+- `tools/args.rs` holds one argument struct per tool kind. Each uses camelCase names and refuses unknown fields. Each builds the body Serper receives and checks every bound.
+- `tools/mod.rs` builds the MCP `Tool` list from `SPECS`: input schema, output schema, title, and annotations.
+- `tools/call.rs` runs one call: it checks the arguments, reserves the budget, reads the cache, calls Serper, resolves redirect links, shapes the result, and records the ledger row. Each ledger read and write runs on a blocking thread, off the async runtime.
+- `tools/recovery.rs` builds the typed `nextCalls` that a failed call carries.
+- `projection.rs` shapes each Serper answer into the `minimal`, `standard`, or `full` result, caps text, and sanitizes every string.
+- `response.rs` holds the result types, including the `cost` object.
+- `types.rs` holds the shared value types: `PackTier`, `TimeFilter`, `Preset`, `TextMode`, `MapViewport`, and `LocationQuery`.
+
+### Serper client and cost
+
+- `client.rs` is the HTTP client. It attaches `X-API-KEY` only for the three Serper hosts and loopback, retries a failed connection, retries a 5xx answer only on a `GET`, scrubs the key from upstream text, and caps an answer at 4 MiB.
+- `cost.rs` maps each endpoint to its host, path, and price, and turns credits into dollars by pack.
+- `cache.rs` is the in-memory response cache. Identical calls in flight at the same time share one upstream call.
+
+### Ledger, audit, and the arguments key
+
+- `ledger.rs` writes `calls.jsonl`: one JSON row per call, chained by SHA-256, under a file lock. It reserves credits against the session budget, queues a row when a write fails, heals itself once a write works again, and rotates, verifies, inspects, and removes ledger files.
+- `hash_key.rs` creates and checks `args.key` inside the ledger directory. On Unix it refuses a key that the user running ownserp does not own, read through `rustix`. The ledger stores an HMAC of the arguments under that key, never the arguments.
+- `audit.rs` writes the `ownserp::audit` log line for every tool call: surface, caller, tool, outcome, duration, and argument names.
+- `trace.rs` reads a W3C `traceparent` header and carries its trace id into the audit line.
+
+### Serving
+
+- `server/mod.rs` holds `OwnserpHandler`, the MCP handler shared by every transport. At startup it builds the handler on a blocking thread, which opens the ledger, loads the arguments key, and loads the TLS roots, and at shutdown it writes the ledger rows still queued. It lists tools, prompts, and the skill resource, gives each call its deadline, and runs each call in its own task, so a client that drops the connection cancels the call and its ledger row is still written. An unknown or disabled tool is refused before the call starts.
+- `server/stdio.rs` serves MCP over standard input and output.
+- `server/http.rs` serves Streamable HTTP: connection limits, the header timer, Host and Origin checks, bearer tokens and lockout, the in-flight gate, the health routes, `/metrics`, security headers, and graceful shutdown.
+- `server/rest.rs` serves `/v1/<tool>`, `/v1/tools`, and `/v1/openapi.json`, and turns an error into an RFC 9457 problem body through `STATUS_TABLE`.
+- `server/openapi.rs` builds the OpenAPI 3.1.1 document from the enabled tools.
+- `prompts.rs` holds the three MCP prompts: `find_sources`, `local_business_lookup`, and `check_budget`.
+- `skill.rs` embeds `skill/SKILL.md` and serves it as the resource `skill://ownserp/SKILL.md`.
+
+### Configuration and errors
+
+- `config.rs` resolves every setting from flags, environment variables, the profile file, the OS keychain, and defaults. `KNOBS` is the list of settings, and `Settings::describe()` reports each value and its source with secrets masked. `REMOVED_VARIABLES` maps each old variable name to its new one for the startup warning. A keychain read runs on its own thread with a 5 second deadline, and a read that misses it is abandoned so later reads fail at once.
+- `error.rs` holds the one `Error` type: its `ownserp.*` code, its remedy, whether it is retryable, and its JSON body.
+- `update.rs` asks GitHub for the latest release and names the upgrade command for this install.
+
+### The binary
+
+- `tool.rs` builds one command per tool from the registry, turns flags or `--json` into arguments, and prints the result or the error body.
+- `doctor.rs` prints every setting, lists every problem `serve` would raise, checks the ledger and `args.key`, and probes the Serper API.
+- `config.rs` stores, shows, and removes the API key in the OS keychain.
+- `audit.rs` runs `audit verify`, `audit rotate`, and `audit remove`.
+- `skill.rs` prints the skill or installs it into a skill folder.
+- `sbom.rs` writes a CycloneDX bill of materials from `Cargo.lock`.
+- `mcp_config.rs` prints the client entry for eight MCP clients.
+- `update.rs` prints the answer of the update check.
+- `output.rs` prints lines and JSON, and treats a closed pipe as success.
+- `exit.rs` maps each error code to an exit code. A refused setup command, such as `config set-api-key` with a terminal on standard input, exits with the usage code 2.
+- `atomic_file.rs` writes a file through a temporary file and a rename.
+
+## Boundaries a change must respect
+
+- A tool is defined once, in `SPECS`. The MCP list, the REST route, the OpenAPI document, and the command are all derived from it. A surface added by hand in a second place is a defect.
+- Every failure is the one `Error` type with a stable `ownserp.*` code and a remedy. A client depends on those strings, so a change to one is breaking.
+- Result text is untrusted data. It passes the sanitizers in `projection.rs` before it reaches a client, and no code path treats it as an instruction.
+- The API key comes from `SERPER_API_KEY` or the OS keychain, never from a flag. The client sends it only to `google.serper.dev`, `scrape.serper.dev`, `api.serper.dev`, or loopback.
+- A paid call reserves its credits before it is sent and writes its ledger row after. The ledger keeps the HMAC of the arguments, never the arguments.
+- A setting has one source of truth in `KNOBS`. A value read anywhere else is a defect.
+- No crate in the workspace depends on `libc` directly. Unix calls such as the effective user id and the no-follow open flag go through `rustix`.
+- The workspace lints forbid `unsafe` and deny `unwrap_used`, `expect_used`, `panic`, `indexing_slicing`, `todo`, `unimplemented`, `dbg_macro`, `print_stdout`, and `print_stderr`. Only the binary crate prints.
+
+## Cross-cutting concerns
+
+### Errors
+
+`Error::to_json()` gives the body every surface shares: `code`, `message`, `remedy`, `isRetryable`, and `retryAfterSecs` when a wait is known. A failed tool call adds `nextCalls` when a next step is known. MCP returns that body as `structuredContent` with `isError: true`. REST wraps it in an RFC 9457 problem body with the status from `STATUS_TABLE`. The command line prints it on standard error and exits with the code from `exit.rs`. Messages pass a path redactor, so a client sees a file name and not a full path.
+
+### Configuration
+
+`config.rs` resolves one value per setting. A flag wins over an environment variable, which wins over the profile, which wins over the default. `serve`, `config show`, and the tool commands refuse a bad value with `ownserp.config_error`. `doctor` loads the settings in tolerant mode: it lists each problem and shows the default with the source `default, after a problem`.
+
+### Testing
+
+- `tools/verify.sh` is the gate. It runs formatting, a workspace check, Clippy at `-D warnings`, the tests, the MSRV check, an 80 percent line coverage floor, the doc tests, rustdoc at `-D warnings`, the shell checks, the Bats tests, `cargo audit`, `cargo deny`, `cargo machete`, and two Gitleaks scans.
+- HTTP behavior is tested against `wiremock`. The contract test keeps an `insta` snapshot. `proptest` covers the ledger chain and the text sanitizer.
+- `tests/docs_match_code.rs` checks that the settings, error codes, and tool names in the docs match the code.
+- `tests/skill.rs` checks that the skill names every tool and only codes the server returns.
+
+### Releases
+
+A release is a tag on `main`. Pushing a `v*` tag starts `.github/workflows/release.yml`, which builds every target. `RELEASING.md` holds the steps. `UPGRADING.md` holds the steps a breaking change needs.
+
+## Where to read next
+
+- `README.md`: the product, the install channels, and the quick start.
+- `docs/configuration.md`: every setting, its default, and its bounds.
+- `docs/tools.md`: the tool catalog, the prices, and the result shape.
+- `docs/operations.md`: the routes, the limits, the ledger, and deployment.
+- `docs/troubleshooting.md`: every error code and the step that clears it.

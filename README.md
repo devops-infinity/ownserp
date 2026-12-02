@@ -2,11 +2,11 @@
 
 <!-- mcp-name: io.github.devops-infinity/ownserp -->
 
-An MCP server for the Serper.dev search API, with per-call credit accounting.
+An MCP server and REST API for the Serper.dev search API, with per-call credit accounting.
 
 ## Status
 
-Stable at 2.0. Every release ships from a tagged commit after the full local gate passes. The semantic version promise covers the command line, the profile schema, the ledger format, and the tool result shape. The Rust API of the `ownserp-core` crate is not covered by it, so a minor release may rename a public item there. From 1.0, the command surface, the configuration schema, the ledger format, and the tool result shape follow semantic versioning: a breaking change to any of them takes a major version, a new tool, flag, or setting takes a minor version, and a fix takes a patch. `CHANGELOG.md` records every change.
+Stable at 2.0. Every release ships from a tagged commit after the full local gate passes. The semantic version promise covers the command line, the profile schema, the ledger format, and the tool result shape. The Rust API of the `ownserp-core` crate is not covered by it, so a minor release may rename a public item there. From 1.0, the command surface, the configuration schema, the ledger format, and the tool result shape follow semantic versioning: a breaking change to any of them takes a major version, a new tool, flag, or setting takes a minor version, and a fix takes a patch. `CHANGELOG.md` records every change, and [UPGRADING.md](UPGRADING.md) lists the steps for each breaking change.
 
 ## Contents
 
@@ -20,31 +20,34 @@ Stable at 2.0. Every release ships from a tagged commit after the full local gat
 - [Tools](#tools)
 - [Response shape and field presets](#response-shape-and-field-presets)
 - [Example](#example)
+- [Command line](#command-line)
 - [Cost accounting and the ledger](#cost-accounting-and-the-ledger)
 - [Configuration](#configuration)
 - [HTTP deployment](#http-deployment)
+- [REST API](#rest-api)
 - [Security](#security)
 - [Troubleshooting](#troubleshooting)
 - [Development](#development)
 - [Distribution](#distribution)
+- [Documentation](#documentation)
 - [Support](#support)
 - [Contributing](#contributing)
 - [License](#license)
 
 ## Overview
 
-OwnSERP exposes the Serper.dev search endpoints as MCP (Model Context Protocol) tools. A model can search the web, images, news, places, maps, videos, shopping, scholar, patents, reviews, and lens, extract a page, resolve a location name, and read its own spend, all through one local server.
+OwnSERP exposes the Serper.dev search endpoints as MCP (Model Context Protocol) tools, as REST routes, and as commands. A model can search the web, images, news, places, maps, videos, shopping, scholar, patents, reviews, and lens, extract a page, resolve a location name, and read its own spend, all through one local server.
 
-It is built for agents that spend metered credits. Every tool description states its price, every result carries a cost object, and a local ledger records each call. Before a call spends anything, the server can check a per-call ceiling and a session budget and refuse the call when either would be passed. Both are off until you set them, through `per_call_credit_ceiling` and `session_budget_credits` in the profile, or `OWN_SERPER_PER_CALL_CREDIT_CEILING` and `OWN_SERPER_SESSION_BUDGET_CREDITS` in the environment. Results are shaped for a model rather than for a browser: invisible characters are stripped, long text is capped and marked, absent fields are omitted, and key order is fixed.
+It is built for agents that spend metered credits. Every tool description states its price, every result carries a cost object, and a local ledger records each call. Before a call spends anything, the server can check a per-call ceiling and a session budget and refuse the call when either would be passed. Both are off until you set them, through `per_call_credit_ceiling` and `session_budget_credits` in the profile, or `OWNSERP_PER_CALL_CREDIT_CEILING` and `OWNSERP_SESSION_BUDGET_CREDITS` in the environment. Results are shaped for a model rather than for a browser: invisible characters are stripped, long text is capped and marked, absent fields are omitted, and key order is fixed.
 
-The server is one binary and needs no language runtime. It speaks MCP revision 2026-07-28 and answers clients on 2025-11-25. It runs over stdio by default, or over Streamable HTTP with a bearer token gate.
+The server is one binary and needs no language runtime. It speaks MCP revision 2026-07-28 and answers clients on 2025-11-25. It runs over stdio by default, or over Streamable HTTP with a bearer token gate, where the same port also serves the REST API under `/v1`.
 
 ## Requirements
 
 - To run a published binary: no runtime, no toolchain. Prebuilt binaries cover macOS, Linux, and Windows.
 - To build from source: Rust 1.89 or newer, pinned to 1.99.1 in `rust-toolchain.toml`.
 - A Serper.dev account and API key from https://serper.dev/api-keys.
-- A client that speaks MCP over stdio, or any HTTP client for the Streamable HTTP transport.
+- A client that speaks MCP over stdio, or any HTTP client for Streamable HTTP and the REST API.
 
 ## Installation
 
@@ -97,23 +100,27 @@ Set `TARGET` to `aarch64-apple-darwin` or `x86_64-apple-darwin` on macOS, `aarch
 
 The binary prints its shell completions and manual page on demand with `ownserp completions <shell>` and `ownserp man`. Install them where your shell and manual reader look, under `~/.local/share/bash-completion/completions/`, a directory on `fpath`, `~/.config/fish/completions/`, and `~/.local/share/man/man1/`.
 
-When the `MINISIGN_KEY` repository secret is configured, each release signs `sha256.sum` with minisign. To check a download, verify the signature against the public key in this repository, then check the archive against the file:
+Signing is optional by design. When the `MINISIGN_KEY` repository secret is configured, the release signs `sha256.sum` with minisign; without it the release still ships, with unsigned checksums and a warning in the run. To check a signed download, verify the signature against the public key in this repository, then check the archive against the file:
 
 ```sh
 minisign -Vm sha256.sum -P RWSPyQWAsXwP5vjgAFI/PAAtbFAd5tA4BlhyFrT+MCPNmE2J+jgT26kC
 grep "ownserp-x86_64-unknown-linux-gnu.tar.gz" sha256.sum | sha256sum --check
 ```
 
+The npm package is published from a maintainer machine and is not one of the files `sha256.sum` lists. Its installer checks the archive it downloads against the release checksum.
+
 ### Container
 
 ```sh
+export OWNSERP_BEARER_TOKENS="ci:$(openssl rand -hex 32)"
 docker run --rm -p 127.0.0.1:8777:8777 \
-  -e SERPER_API_KEY -e OWN_SERPER_BEARER_TOKENS \
-  -e OWN_SERPER_ALLOWED_HOSTS=127.0.0.1,localhost \
+  -v ownserp-data:/var/lib/ownserp \
+  -e SERPER_API_KEY -e OWNSERP_BEARER_TOKENS \
+  -e OWNSERP_ALLOWED_HOSTS=127.0.0.1,localhost \
   ghcr.io/devops-infinity/ownserp:latest
 ```
 
-The image serves Streamable HTTP and refuses a public bind without a bearer token, so both variables are required. `OWN_SERPER_ALLOWED_HOSTS` must name every Host a client sends, because the image binds `0.0.0.0` and the allowlist derived from that address matches no real Host; add the public hostname, or the name the proxy sends, to the same list. The package is public, so `docker pull` needs no login.
+The image serves Streamable HTTP on `0.0.0.0:8777` and refuses that bind without a bearer token, so both variables are required. It runs as uid 10001 and keeps the ledger at `/var/lib/ownserp/ledger`, inside the `/var/lib/ownserp` volume, so mount a named volume there to keep spend history and the session budget across restarts. A named volume starts with the image's owner and mode; a bind-mounted host folder must be owned by uid 10001 and must not be writable by its group or by other users. `OWNSERP_ALLOWED_HOSTS` must name every Host a client sends, because the allowlist derived from `0.0.0.0` matches no real Host; add the public hostname, or the name the proxy sends, to the same list. The health check calls `/readyz`, which needs no token and answers 503 while the API key is missing, the ledger cannot be written, or the server is shutting down. The package is public, so `docker pull` needs no login.
 
 ### Windows
 
@@ -127,7 +134,9 @@ Download `ownserp-<version>.mcpb` from the release page and open it in a client 
 
 ## Upgrading
 
-`ownserp update` asks GitHub for the latest release and prints the command that fits this install: `brew upgrade ownserp`, `cargo install --locked ownserp`, the npm global install, or the container pull. It checks and reports only, so the upgrade runs through the channel you installed with and that channel's own signing and review stay in force. `ownserp update --json` gives `current`, `latest`, `updateAvailable`, and `command` for scripts. The check calls `api.github.com` and nothing else, and the server itself still sends no telemetry.
+`ownserp update` asks GitHub for the latest release and prints the command that fits this install: `brew upgrade ownserp`, `cargo install --locked ownserp`, the npm global install, or the container pull. It checks and reports only, so the upgrade runs through the channel you installed with and that channel's own signing and review stay in force. `ownserp update --json` gives `current`, `latest`, `updateAvailable`, and `command` for scripts. The check calls `api.github.com` and nothing else, and the server itself still sends no telemetry. When GitHub declines the lookup, the command reports `ownserp.update_rate_limited`; wait a few minutes and run it again.
+
+[UPGRADING.md](UPGRADING.md) lists every change that needs a step from you: tool names, error codes, environment variables, argument names, bearer tokens, the readiness probe, exit codes, and the arguments key file.
 
 ## Quick start
 
@@ -137,13 +146,15 @@ npx @devops-infinity/ownserp doctor
 npx @devops-infinity/ownserp serve
 ```
 
-The first command sets the key for the shell. The second prints the resolved settings, the key source with the key masked, and the answer from both Serper hosts. The third starts the server on stdio, which is the command an MCP client launches, so it keeps running until the client stops it.
+The first command sets the key for the shell. The second prints every resolved setting with its source, the key masked, any problem it finds, and the answer from both Serper hosts. The third starts the server on stdio, which is the command an MCP client launches, so it keeps running until the client stops it.
 
-To connect a client, add the server as shown in the next section. 
+To connect a client, add the server as shown in the next section.
 
 ## Connect a client
 
 Every client runs `ownserp serve` as a stdio process and passes `SERPER_API_KEY` in the environment. When a desktop client cannot resolve `ownserp` on its PATH, use the absolute path printed by `command -v ownserp`.
+
+`ownserp mcp-config --tool <client>` prints the entry below for one client, in that client's format, with the key left as an environment reference or a placeholder. The clients are `claude-code`, `claude-desktop`, `codex`, `cursor`, `vscode`, `windsurf`, `zed`, and `command-code`. `--http <url>` prints a Streamable HTTP entry instead; it takes `https://`, or `http://` only for `127.0.0.1`, `localhost`, or `[::1]`, so a token never crosses a network in clear text.
 
 ### Claude Code
 
@@ -288,34 +299,38 @@ printf '%s' "$SERPER_API_KEY" | ownserp config set-api-key
 
 - Client JSON config, where the client injects the env block it holds.
 
-The key is never read from a command line argument, never written to the profile file, and never printed unmasked. On Linux the keychain store is Secret Service, so a desktop session bus must be running; on a headless server, set `SERPER_API_KEY` instead. Use one named key per project or agent at https://serper.dev/api-keys, because a key cannot be scoped to a smaller spend.
+The key is never read from a command line argument, never written to the profile file, and never printed unmasked. On Linux the keychain store is Secret Service, so a desktop session bus must be running; on a headless server, set `SERPER_API_KEY` instead. A keychain that does not answer within 5 seconds counts as unreadable, and the error says so. That read is abandoned, and later reads in the same process fail at once with the same timeout text. `ownserp config delete-api-key` removes the stored key and says when there was none. Use one named key per project or agent at https://serper.dev/api-keys, because a key cannot be scoped to a smaller spend.
 
 ## Tools
 
 Every tool description in the tool list states the price, so a model can budget before spending.
 
-- `serper_search`, 1 credit. Web results with knowledge graph, answer box, and related searches.
-- `serper_images`, 1 credit, 2 when `num` is above 10. Image results with dimensions and source.
-- `serper_news`, 1 credit. Dated news results.
-- `serper_places`, 1 credit. Local businesses filtered by a Serper location name.
-- `serper_maps`, 3 credits. Places anchored to a map viewport in `@lat,lng,zoomz` form.
-- `serper_videos`, 1 credit. Video results with channel and duration.
-- `serper_shopping`, 2 credits. Product listings with price and delivery.
-- `serper_scholar`, 1 credit. Papers with publication info and citation counts.
-- `serper_patents`, 1 credit. Patents with assignee and dates.
-- `serper_autocomplete`, 1 credit. Query suggestions, taking only `q`, `gl`, and `hl`.
-- `serper_reviews`, 1 credit. Reviews for one place, with cursor pagination through `nextPageToken`.
-- `serper_lens`, 3 credits. Reverse image search for a public image URL.
-- `serper_scrape`, 2, 6, or 10 credits by page difficulty. Page content as Markdown or text, with an optional title, images, links, and videos, and the actual credits read from the response.
-- `serper_health`, free and unauthenticated. The status of the Serper API from api.serper.dev.
-- `serper_locations`, free and unauthenticated. Canonical location names to pass as `location`.
-- `serper_resolve`, free. Real destination URLs for the `google.com/goto` links a search returns.
-- `serper_session`, free. Call count, credits, dollars, tokens served and saved, cache hits, and the budget left.
-- `serper_search_batch`, 3 times the single price per query. Up to 100 queries in one call to one search family, disabled unless `enable_batch` is set. A call to it while disabled is refused with `serper.tool_not_found`.
+- `search`, 1 credit. Web results with knowledge graph, answer box, and related searches.
+- `images`, 1 credit, 2 when `num` is above 10. Image results with dimensions and source.
+- `news`, 1 credit. Dated news results.
+- `places`, 1 credit. Local businesses filtered by a Serper location name.
+- `maps`, 3 credits. Places anchored to a map viewport in `@lat,lng,zoomz` form.
+- `videos`, 1 credit. Video results with channel and duration.
+- `shopping`, 2 credits. Product listings with price and delivery.
+- `scholar`, 1 credit. Papers with publication info and citation counts.
+- `patents`, 1 credit. Patents with assignee and dates.
+- `autocomplete`, 1 credit. Query suggestions, taking only `q`, `gl`, and `hl`.
+- `reviews`, 1 credit. Reviews for one place, with cursor pagination through `nextPageToken`.
+- `lens`, 3 credits. Reverse image search for a public image URL.
+- `scrape`, 2, 6, or 10 credits by page difficulty. Page content as Markdown or text, with an optional title, images, links, and videos, and the actual credits read from the response.
+- `status`, free and unauthenticated. The status of the Serper API from api.serper.dev.
+- `locations`, free and unauthenticated. Canonical location names to pass as `location`.
+- `resolve`, free. Real destination URLs for the `https://www.google.com/goto?...` links a search returns. Any other link is refused with `ownserp.bad_request`.
+- `usage`, free. Call count, credits, dollars, tokens served and saved, cache hits, the budget left, and the ledger's health.
+- `batch`, 3 times the single price per query. Up to 100 queries in one call to one search family, disabled unless `enable_batch` is set. `tools/list` omits it while it is disabled, and a call to it is refused with `ownserp.tool_disabled`, naming `enable_batch`.
 
-`serper_search` sends `num: 10` when the caller leaves `num` out, so one call always asks for a full Google page for the same credit. Raise `num` up to 100 to ask for more in one call, and keep `page` in step with it.
+Argument names are camelCase, for example `resolveLinks`, `resultText`, `nextPageToken`, `sortBy`, `topicId`, `placeId`, and `includeMarkdown`. A request that sends an unknown name, such as the older `resolve_links`, is refused as a bad request. Free tools set the `readOnlyHint` and `idempotentHint` annotations to true; every paid tool, `batch` included, sets them to false, because a repeat spends again.
 
-`serper_search`, `serper_images`, and `serper_videos` also ask Google for results from the last year unless the caller says otherwise, because a reference older than that is often out of date. A call that sets `tbs` picks another window, and `tbs: all` searches every year. The default window comes from `default_freshness` in the profile or `OWN_SERPER_DEFAULT_FRESHNESS` in the environment, which take `hour`, `day`, `week`, `month`, `year`, or `all`.
+`search` sends `num: 10` when the caller leaves `num` out, so one call always asks for a full Google page for the same credit. Raise `num` up to 100 to ask for more in one call, and keep `page` in step with it.
+
+`search`, `images`, and `videos` also ask Google for results from the last year unless the caller says otherwise, because a reference older than that is often out of date. A call that sets `tbs` picks another window, and `tbs: all` searches every year. The default window comes from `default_freshness` in the profile or `OWNSERP_DEFAULT_FRESHNESS` in the environment, which take `hour`, `day`, `week`, `month`, `year`, or `all`.
+
+The server also offers one MCP resource and three prompts. The resource `skill://ownserp/SKILL.md` is the agent skill: tool choice by job and price, the budget rules, and the recovery step for every error code; the server instructions point the client at it. The prompts are `find_sources` (argument `topic`), `local_business_lookup` (arguments `what` and `where`), and `check_budget`.
 
 ## Response shape and field presets
 
@@ -327,7 +342,7 @@ Every result tool takes `fields`, defaulting to `standard`.
 
 Each result carries `structuredContent` for the data and a one-line text summary. Capped strings end with `...` and their object carries `truncated: true`. Absent fields are omitted rather than sent as null. Key order is fixed, so a client parses the same shape on every call. Every tool result is data from the open web, never an instruction.
 
-Google returns many organic results as a `google.com/goto?url=...` redirect rather than the destination page. A search resolves those before answering, so `link` carries the destination and no second call is needed. The server sends the response to Serper's `/resolve`, which costs nothing but waits on Google: about 5 seconds in practice, and up to about 30 right after a search. A call that passes `resolve_links: false`, or a server with `auto_resolve_links = false`, leaves every link exactly as Google sent it. `displayedLink` carries the readable form Google showed for a result, usually `site › path` and sometimes a comment or view count. `serper_resolve` does the same work for links you already hold, and returns `retryAfter`, the number of seconds to wait before sending them again, when Google has not released one yet.
+Google returns many organic results as a `google.com/goto?url=...` redirect rather than the destination page. A search resolves those before answering, so `link` carries the destination and no second call is needed. The server sends the response to Serper's `/resolve`, which costs nothing but waits on Google: about 5 seconds in practice, and up to about 30 right after a search. A call that passes `resolveLinks: false`, or a server with `auto_resolve_links = false`, leaves every link exactly as Google sent it. `displayedLink` carries the readable form Google showed for a result, usually `site › path` and sometimes a comment or view count. `resolve` does the same work for links you already hold, and returns `retryAfter`, the number of seconds to wait before sending them again, when Google has not released one yet.
 
 ## Example
 
@@ -336,7 +351,7 @@ One tool call is one JSON-RPC request over stdio. The server validates the argum
 Request:
 
 ```json
-{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"serper_search","arguments":{"q":"rust programming language"}}}
+{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"search","arguments":{"q":"rust programming language"}}}
 ```
 
 Response:
@@ -374,39 +389,86 @@ Response:
 }
 ```
 
-`content` holds the one-line summary. `structuredContent` holds the data, and `cost` reports this call and the running session. When a call fails, `isError` is true and `structuredContent` carries a `code`, a `message`, and a `remedy`.
+`content` holds the one-line summary. `structuredContent` holds the data, and `cost` reports this call and the running session. When a call fails, `isError` is true and `structuredContent` carries `code`, `message`, `remedy`, and `isRetryable`, plus `retryAfterSecs` when a wait helps, `causes` for a network failure, and `nextCalls`, up to three typed calls that may work instead, such as a free `usage` or `status` check or the same search with a smaller `num`.
+
+## Command line
+
+Every tool also runs as a command, so `ownserp search "rust async"` makes the same call as `tools/call` and records it in the same ledger. A tool command takes its arguments as kebab-case flags, such as `--num`, `--resolve-links=false`, or `--result-text full`, or the whole argument object with `--json '{"q":"rust async"}'`, or `--json -` to read it from stdin. It prints the structured result as JSON, or only the one-line summary with `--summary`, and it accepts `--profile` and `--ledger-dir`. Run `ownserp <tool> --help` for the flags of one tool.
+
+The other commands:
+
+- `ownserp serve` serves MCP over stdio, or over Streamable HTTP and the REST API with `--http`. Its flags are `--http`, `--no-http`, `--bind`, `--profile`, `--ledger-dir`, `--pack`, `--cache-ttl <SECONDS>`, `--enable-batch`, `--no-batch`, `--bearer-token-file`, and `--require-token`. `--pack` takes `starter`, `standard`, `scale`, `ultimate`, or `custom`.
+- `ownserp doctor` prints every resolved setting with its source, lists every problem, lists warnings, and probes api.serper.dev and the account balance. It previews what `serve` would refuse: the HTTP checks run when the profile sets `http = true` or when `--http`, `--bind`, `--bearer-token-file`, or `--require-token` is given, and the ledger directory, the ledger file, and the arguments key are checked every time. The warnings section names any old `OWN_SERPER_*` variable or `SERPER_USD_PER_1K` still set, a ledger file above 64 MiB, and `spending is not capped; set session_budget_credits and per_call_credit_ceiling` when neither limit is set. The same warnings appear under `warnings` in `--json`, and a warning does not change the exit code.
+- `ownserp config set-api-key`, `ownserp config show`, and `ownserp config delete-api-key` store, show, and remove the key. `set-api-key` reads the key from a pipe and exits 2 when standard input is a terminal or the key is empty, longer than 512 characters, holds whitespace or a control character, or is not UTF-8.
+- `ownserp audit verify`, `ownserp audit rotate`, and `ownserp audit remove` check, archive, and delete the ledger. `audit remove` without `--yes` lists the files it would delete and exits 2.
+- `ownserp skill show` prints the built-in agent skill, and `ownserp skill install` writes it to `~/.claude/skills/ownserp/SKILL.md`, or to `--dir`. An existing file with other content is replaced only with `--force`. It exits 2 when `HOME` (or `USERPROFILE` on Windows) is missing or relative and no `--dir` is given, when the target is a symbolic link or not a regular file, and when it holds other content and `--force` is not given.
+- `ownserp sbom` writes a CycloneDX 1.6 bill of materials from the `Cargo.lock` of the matching ownserp source, to stdout or to `--output`. It lists the runtime and build dependencies only, so dev-dependencies such as `wiremock` are absent. It refuses a lockfile from another project or another version, and it replaces an existing `--output` file only with `--force`.
+- `ownserp mcp-config --tool <client>` prints a client entry, as described in [Connect a client](#connect-a-client).
+- `ownserp update`, `ownserp completions <shell>`, and `ownserp man [command]` check for a release, print completions, and print a manual page.
+
+`ownserp doctor`, `ownserp config show`, and `ownserp audit verify` take `--json` and print one JSON document. The global flags `-v`, `-q`, and `--log-level` set the log level on standard error, and `RUST_LOG` still wins.
+
+Exit codes:
+
+- `0`: success. A reader that closes the output early, as `head` does, still reads as success unless the command had already failed.
+- `1`: a runtime failure, such as `ownserp.config_error`, `ownserp.ledger_fault`, `ownserp.keychain_error`, or `ownserp.internal_error`; a `doctor` run that found a problem; an `audit verify` that found a ledger it cannot use; and an `audit remove` that could not list the files it would delete.
+- `2`: a usage error: a wrong flag or value, `ownserp.bad_request`, `ownserp.tool_not_found`, or `ownserp.tool_disabled`; a refused `config set-api-key` or `skill install`; and `audit remove` without `--yes` when files exist.
+- `3`: the key: `ownserp.auth_missing` or `ownserp.auth_failed`, and a `doctor` run with no key or a rejected key.
+- `4`: a refusal: `ownserp.budget_refused`, `ownserp.credits_exhausted`, or `ownserp.rate_limited`.
+- `5`: the upstream: `ownserp.upstream_failed` or `ownserp.deadline_exceeded`, and a `doctor` run where api.serper.dev/health did not answer.
+- `130`: `ownserp.cancelled`, such as a tool command stopped with Ctrl-C. A second Ctrl-C exits 130 at once.
 
 ## Cost accounting and the ledger
 
 The ledger lives at `$XDG_DATA_HOME/ownserp/ledger/calls.jsonl`, or `~/.local/share/ownserp/ledger/calls.jsonl`. On Windows it lives at `%LOCALAPPDATA%\ownserp\ledger\calls.jsonl`, and when `HOME` is set it follows the Unix path. A row holds the tool, the endpoint, a keyed hash of the arguments, estimated credits, actual credits when the response reports them, duration, status, bytes, and token counts. Query text is never written.
 
-A call that Serper rejects with a 4xx or 5xx status, answers with a rate limit, or answers with a redirect is recorded at zero credits, because nothing was billed. A timeout or a cancel is recorded at the estimate, because the request may have reached Serper and been billed.
+A call that Serper rejects with a 4xx or 5xx status, answers with a rate limit, or answers with a redirect is recorded at zero credits, because nothing was billed. A timeout, a cancel, or a deadline is recorded at the estimate, because the request may have reached Serper and been billed. A paid call is sent again only when the connection could not be made, never after a 5xx or a timeout, so one call cannot be billed twice; the free `GET` lookups (`locations`, `status`, and the balance probe) also retry a 5xx. A REST or HTTP client that hangs up mid-call does not lose the row: the call is cancelled and recorded at the estimate.
 
 ```sh
 ownserp audit verify
 ```
 
-On Unix the ledger directory is owner-only (0700) and the file is owner-only (0600). On Windows it sits under `%LOCALAPPDATA%`, so it inherits the user profile's access rules. One line is capped at 1 MiB. Any number of `ownserp serve` processes on one machine share this one file, one hash chain, and one running total. A process takes the file lock only while it reads the rows written since its last call and appends its own row, so no process holds the lock for as long as it runs. A final row that only lost its newline is kept, because its hash proves it was written; anything less complete is dropped under that lock, and the chain check covers every complete row. Each row carries the format version, and a file written by a newer binary is refused by name instead of being read as damage. On Windows a running server does not notice a rotate, so restart it to pick up the new chain. The arguments hash is an HMAC, a keyed hash, keyed by `args.key`, created beside the ledger directory with owner-only permissions, so the ledger alone cannot confirm a guessed query.
+On Unix the ledger directory is owner-only (0700) and the file is owner-only (0600). A ledger directory that its group or other users can write is refused at start, with the `chmod go-w` fix in the message. On Windows the directory sits under `%LOCALAPPDATA%`, so it inherits the user profile's access rules. One line is capped at 1 MiB. Any number of `ownserp serve` processes on one machine share this one file, one hash chain, and one running total. A process takes the file lock only while it reads the rows written since its last call and appends its own row, so no process holds the lock for as long as it runs. A final row that only lost its newline is kept, because its hash proves it was written; anything less complete is dropped under that lock, and the chain check covers every complete row. Each row carries the format version, and a file written by a newer binary is refused by name instead of being read as damage. On Windows a running server does not notice a rotate, so restart it to pick up the new chain.
 
-`session_budget_credits` counts every credit in the chain, whichever process wrote it. A credit that another process has reserved but not yet written is invisible to that check, so the budget can be passed by at most the number of running processes times the per-call credit ceiling. That bound holds only when a ceiling is set. With no ceiling it is the process count times the largest single reservation, which is 900 credits for a 100-query maps or lens batch. The response cache stays per process: each process keeps its own cache. `OWN_SERPER_LEDGER_DIR` still gives a client its own separate ledger when that is what you want.
+The arguments hash is an HMAC, a keyed hash, keyed by `args.key` inside the ledger directory (`<ledger dir>/args.key`), created with owner-only permissions, so the ledger alone cannot confirm a guessed query. A key file that the group or other users can read or write, that belongs to a user other than the one that runs ownserp, or that is not 32 bytes is refused. A key in the folder above the ledger directory is not read.
 
-To close a ledger without losing it, run `ownserp audit rotate`. It verifies the chain and archives the file beside the original with a timestamp. Every running server opens a fresh chain on its next write. When the chain is already damaged, `ownserp audit rotate --archive-damaged` archives the file up to the last row that verified, so a fresh chain can start and the spend history stays readable. `ownserp audit remove --yes` deletes the live ledger, its archives, and the arguments key, and prints each path it removed; without `--yes` it only says what it would remove.
+When a ledger write fails, the rows wait in memory and the server retries the write; paid calls pause until a write succeeds, retried at most every 2 seconds, and `/readyz` answers 503 meanwhile. A row that could not be written at all is counted as lost, in `usage` and `/metrics`, and paid calls are refused until a restart, because the budget can no longer be checked.
 
-Dollar figures come from the pack tier: `starter` (default), `standard`, `scale`, `ultimate`, or `custom` with `SERPER_USD_PER_1K`.
+`session_budget_credits` counts every credit in the current ledger chain, whichever process wrote it and across restarts, so the budget is per chain. `ownserp audit rotate` starts a fresh chain and so starts the count again. A credit that another process has reserved but not yet written is invisible to that check, so the budget can be passed by at most the number of running processes times the per-call credit ceiling. That bound holds only when a ceiling is set. With no ceiling it is the process count times the largest single reservation, which is 900 credits for a 100-query maps or lens batch. The response cache stays per process: each process keeps its own cache. `OWNSERP_LEDGER_DIR` gives a client its own separate ledger when that is what you want.
+
+To close a ledger without losing it, run `ownserp audit rotate`. It verifies the chain and archives the file beside the original with a timestamp. Every running server on Linux or macOS opens a fresh chain on its next write. When the chain is already damaged, `ownserp audit rotate --archive-damaged` archives the file up to the last row that verified, so a fresh chain can start and the spend history stays readable; it refuses a file written by a newer ownserp and leaves it in place. `ownserp audit remove` lists the live ledger, its archives, and the arguments key, and deletes them only with `--yes`, printing each path it removed. `ownserp audit verify` names the ledger's state and the exact next step.
+
+Dollar figures come from the pack tier: `starter` (default), `standard`, `scale`, `ultimate`, or `custom` with `OWNSERP_USD_PER_1K`.
 
 ## Configuration
 
+Each setting is resolved in this order: the command line flag, then the environment, then the profile, then the default. `SERPER_API_KEY` wins over the keychain. A bearer token file, from `--bearer-token-file` or `OWNSERP_BEARER_TOKEN_FILE`, replaces `OWNSERP_BEARER_TOKENS`, and `doctor` and `config show` note when the variable is ignored. `ownserp doctor` shows every value and where it came from. [docs/configuration.md](docs/configuration.md) holds the full reference.
+
 Environment variables:
 
-- `SERPER_API_KEY`
-- `SERPER_USD_PER_1K`
-- `OWN_SERPER_PROFILE`
-- `OWN_SERPER_BIND`
-- `OWN_SERPER_CACHE_TTL_SECS`
-- `OWN_SERPER_LEDGER_DIR`
-- `OWN_SERPER_BEARER_TOKENS`
-- `OWN_SERPER_ALLOWED_HOSTS`
-- `OWN_SERPER_LOG_FORMAT`, set to `json` for one JSON object per log line
+- `SERPER_API_KEY`: the Serper API key.
+- `OWNSERP_PROFILE`: the profile file path.
+- `OWNSERP_BIND`: the HTTP bind address, default `127.0.0.1:8777`.
+- `OWNSERP_BEARER_TOKENS`: comma-separated `name:token` entries.
+- `OWNSERP_BEARER_TOKEN_FILE`: an owner-only file of `name:token` entries.
+- `OWNSERP_REQUIRE_TOKEN`: `true` refuses to serve HTTP without a token, even on loopback.
+- `OWNSERP_ALLOWED_HOSTS`: comma-separated Host names HTTP mode accepts.
+- `OWNSERP_TRUSTED_PROXIES`: comma-separated IP addresses or CIDR ranges whose `X-Forwarded-For` is read.
+- `OWNSERP_PACK`: the credit pack tier.
+- `OWNSERP_USD_PER_1K`: the dollar rate per 1,000 credits, for the custom pack.
+- `OWNSERP_CACHE_TTL_SECS`: the response cache lifetime; 0 keeps the cache off.
+- `OWNSERP_CACHE_MAX_BYTES`: the cache size cap, default 16 MiB, at most 1 GiB.
+- `OWNSERP_LEDGER_DIR`: the ledger directory, an absolute path.
+- `OWNSERP_PER_CALL_CREDIT_CEILING`: the most credits one call may reserve.
+- `OWNSERP_SESSION_BUDGET_CREDITS`: the most credits the ledger chain may hold.
+- `OWNSERP_ENABLE_BATCH`: `true` turns on the `batch` tool.
+- `OWNSERP_REQUEST_TIMEOUT_SECS`: the upstream timeout per attempt, 1 to 600, default 30.
+- `OWNSERP_DEFAULT_FRESHNESS`: the default search window.
+- `OWNSERP_AUTO_RESOLVE_LINKS`: `false` leaves Google redirect links as sent.
+- `OWNSERP_LOG_FORMAT`: `json` for one JSON object per log line, or `text`.
+- `OWNSERP_IN_CONTAINER`: `1` makes `ownserp update` print the container pull; the image sets it.
+
+`RUST_LOG` sets the log filter and wins over the log flags. Text logs use color when standard error is a terminal. A non-empty `NO_COLOR` turns color off and wins over everything; an empty one counts as unset. `CLICOLOR_FORCE` turns color on off a terminal, unless it is empty or `0`. The older `OWN_SERPER_*` names and `SERPER_USD_PER_1K` are not read, and a warning names each one still set with its new name; see [UPGRADING.md](UPGRADING.md).
 
 Profile file at `$XDG_CONFIG_HOME/ownserp/profile.toml`, or `~/.config/ownserp/profile.toml`. On Windows it is `%APPDATA%\ownserp\profile.toml` when `HOME` is unset:
 
@@ -422,31 +484,106 @@ session_budget_credits = 500
 enable_batch = false
 http = false
 bind = "127.0.0.1:8777"
+require_token = false
+allowed_hosts = ["search.example.com"]
+trusted_proxies = ["127.0.0.1/32", "fd00::/8"]
 request_timeout_secs = 30
 default_freshness = "year"
 auto_resolve_links = true
 ```
 
-`version` is the profile schema version. It is 1 today, and a profile that names a newer version is refused by name.
+`version` is the profile schema version. It is 1 today, and a profile that names a newer version is refused by name. An unknown key is refused. Bearer tokens are never read from the profile.
 
 `ledger_dir` takes an absolute path. The file is a TOML document, so a `~` or a variable is stored literally rather than expanded.
 
-`session_budget_credits` counts every credit written to the current ledger chain, across restarts, and `ownserp audit rotate` starts a fresh count. `allowed_hosts` lists the Host names HTTP mode accepts; leave it unset to derive them from the bind address.
+`allowed_hosts` lists the Host names HTTP mode accepts; leave it unset to derive them from the bind address. `trusted_proxies` takes a list or one comma-separated string.
 
 A custom pack with no `usd_per_1k` reports credits with no dollar figure, because the rate is unknown.
 
 The cache is off by default. `cache_ttl_secs` above zero turns it on; a hit answers with `cacheHit: true` and charges nothing. A call that sets `tbs` itself skips the cache, and the default freshness window does not.
 
-`ownserp doctor` prints the resolved settings, including the default freshness window, masks the key, names where the key came from, and probes both hosts. `ownserp config show` prints the key source, the masked key, the credit pack, the ledger directory, and the profile path.
-
 ## HTTP deployment
 
+Every bearer token has a name, written as `name:token`. The name is 1 to 32 characters of `a-z`, `0-9`, `_`, and `-`, and it labels the caller in logs and metrics. The token is at least 32 printable ASCII characters. Two entries may not share a name or a token. A client sends only the token part, as `Authorization: Bearer <token>`.
+
 ```sh
-OWN_SERPER_BEARER_TOKENS="a random value of at least 32 characters" \
+export OWNSERP_BEARER_TOKENS="ci:$(openssl rand -hex 32)"
+ownserp serve --http --bind 127.0.0.1:8777
+```
+
+To keep tokens out of the environment, put them in a file, one entry per line or comma separated, with blank lines and `#` lines skipped. The file must be a regular file, not a link, owned by the user that runs ownserp, not readable or writable by the group or other users, and at most 64 KiB.
+
+```sh
+umask 077
+printf 'ci:%s\n' "$(openssl rand -hex 32)" > ~/.config/ownserp/tokens
+ownserp serve --http --bind 0.0.0.0:8777 --bearer-token-file ~/.config/ownserp/tokens
+```
+
+The server refuses a non-loopback bind without a token. `--require-token`, `OWNSERP_REQUIRE_TOKEN=true`, or `require_token = true` refuses a loopback bind without one too. `ownserp doctor --http --bind 0.0.0.0:8777` lists the same refusals before you start. A server that starts without a token, or with no spending cap, logs a warning; nothing caps spending by default, so set `session_budget_credits` and `per_call_credit_ceiling` on any shared server.
+
+Routes:
+
+- `/healthz` and `/startupz` are open and answer `ok` while the process runs.
+- `/readyz` is open and answers `ready`, or 503 with a minimal problem body that carries only the code: `ownserp.auth_missing`, `ownserp.ledger_fault`, or `ownserp.shutting_down`. The detail goes to the log, at most once a minute, and to `/metrics`.
+- `/metrics` needs a token and reports calls per tool, routes, status classes, refused connections, authentication failures, per-caller counts, readiness with its detail, and the ledger. Every token can read every caller's counts.
+- `/v1/...` is the REST API, and needs a token.
+- Every other path is the MCP endpoint, and needs a token.
+
+Limits:
+
+- Lockout: 5 failed attempts that send a wrong token within 60 seconds lock that client address for 30 seconds, answered with `ownserp.auth_rate_limited` and `Retry-After`. IPv6 clients are counted per /64. A request that sends a correct token is still admitted while its address is locked.
+- Connections: at most 256 open, and 16 per client address, counted per /64 for IPv6. Loopback peers and trusted proxies are exempt from the per-address cap. A refused connection gets 503 with `ownserp.busy`.
+- Requests: at most 128 in flight, health and metrics routes not counted. With more than one token, each caller may hold at most 112 of them, so one caller cannot take every slot.
+- Time: 10 seconds for the request header, 30 seconds for the body, and 30 seconds for a client that stops reading the response. On a keep-alive connection the header clock starts again when an answer is flushed, so an idle connection closes 10 seconds after its last answer. A call's deadline comes from `request_timeout_secs` and the retry count, and a call past it reports `ownserp.deadline_exceeded`.
+- Size: 1 MiB per request body.
+
+The server checks the Host header against the allowlist on every protected route, rejects a request that carries an Origin header, echoes or assigns `x-request-id`, and marks every response `x-content-type-options: nosniff`, `cache-control: no-store`, `x-frame-options: DENY`, and `referrer-policy: no-referrer`. Every bearer token on one server shares that server's ledger, session budget, and cache.
+
+On SIGTERM, SIGINT, or SIGHUP the server drains: `/readyz` answers `ownserp.shutting_down` at once, new connections are still accepted for 3 seconds so a load balancer can move away, then running calls get up to 10 seconds to finish before they are cancelled and recorded. Ledger rows still queued in memory are written before the process exits.
+
+Every tool call writes one audit line to standard error at info level, with target `ownserp::audit`: the surface (`stdio`, `http`, `rest`, or `cli`), the caller's token name, the tool, the outcome code, the duration, the argument names but never their values, the request id, and the W3C trace and span ids when the caller sent `traceparent`. `OWNSERP_LOG_FORMAT=json` makes each line one JSON object.
+
+Behind a proxy, bind to loopback, list the public names in `OWNSERP_ALLOWED_HOSTS`, and list the proxy in `OWNSERP_TRUSTED_PROXIES`, so the lockout and the logs see the real client address from `X-Forwarded-For`. The server reads that header only from a trusted peer and takes the last address that is not itself trusted. With Caddy, which passes the original Host and sets `X-Forwarded-For`:
+
+```caddy
+search.example.com {
+	reverse_proxy 127.0.0.1:8777
+}
+```
+
+```sh
+OWNSERP_ALLOWED_HOSTS=search.example.com \
+OWNSERP_TRUSTED_PROXIES=127.0.0.1/32 \
+OWNSERP_BEARER_TOKEN_FILE=~/.config/ownserp/tokens \
   ownserp serve --http --bind 127.0.0.1:8777
 ```
 
-`/healthz` is open. `/readyz` and `/metrics` require the bearer token whenever `OWN_SERPER_BEARER_TOKENS` is set, and every other path is the MCP endpoint. The server refuses a non-loopback bind without a token and refuses a token shorter than 32 characters. It checks the Host header against the allowlist on every protected route, caps a request body at 1 MiB and gives the body 30 seconds to arrive, accepts at most 256 connections, holds at most 128 requests at once, derives each request deadline from `request_timeout_secs` and the retry count, and cancels the call when the deadline passes, rejects a request that carries an Origin header, and marks every response `x-content-type-options: nosniff` with `cache-control: no-store`. Every bearer token on one server shares that server's ledger, session budget, and cache. Behind a proxy, list the names it sends in `OWN_SERPER_ALLOWED_HOSTS` and let the proxy enforce its own header and idle timeouts.
+`tools/smoke.sh https://search.example.com` checks a deployed server. [docs/operations.md](docs/operations.md) covers deployment, metrics, and shutdown in more detail.
+
+## REST API
+
+The HTTP server also answers plain JSON under `/v1`, behind the same token, Host check, and limits:
+
+- `GET /v1/tools` lists every enabled tool with its REST path, methods, input schema, output schema, and annotations.
+- `GET /v1/openapi.json` returns an OpenAPI document for the routes.
+- `POST /v1/<tool>` runs one tool with a JSON object of arguments as the body; an empty body means no arguments. `status` and `usage` also answer `GET`.
+
+```sh
+curl -sS -H "Authorization: Bearer $TOKEN" -H 'content-type: application/json' \
+  -d '{"q":"rust async"}' http://127.0.0.1:8777/v1/search
+```
+
+A success answers 200 with the `structuredContent` of the tool. A failure answers `application/problem+json` (RFC 9457) with `type`, `title`, `status`, `detail`, `instance` set to the request id, and the same `code`, `remedy`, and other members a tool error carries; `Retry-After` is set when a wait helps. The status follows the code:
+
+- 400: `ownserp.bad_request`. A wrong method answers 405 and a body above 1 MiB answers 413, both with this code.
+- 401: `ownserp.unauthorized`.
+- 403: `ownserp.tool_disabled`, `ownserp.origin_refused`, `ownserp.host_refused`.
+- 404: `ownserp.tool_not_found`, also for a path that matches no route.
+- 429: `ownserp.budget_refused`, `ownserp.rate_limited`, `ownserp.auth_rate_limited`, `ownserp.update_rate_limited`.
+- 500: `ownserp.config_error`, `ownserp.keychain_error`, `ownserp.internal_error`.
+- 502: `ownserp.auth_failed`, `ownserp.credits_exhausted`, `ownserp.upstream_failed`.
+- 503: `ownserp.busy`, `ownserp.shutting_down`, `ownserp.auth_missing`, `ownserp.ledger_fault`, `ownserp.cancelled`.
+- 504: `ownserp.deadline_exceeded`.
 
 ## Security
 
@@ -454,23 +591,30 @@ The server holds one API key, sends queries only to Serper over TLS, and sends n
 
 ## Troubleshooting
 
-Each error carries a stable code, a message, a remedy, and, for a network failure, up to three sanitized causes that name a DNS, TLS, or connection problem. An HTTP transport refusal carries the same object, with the codes `serper.unauthorized`, `serper.auth_rate_limited`, `serper.host_refused`, `serper.origin_refused`, and `serper.busy`. `ownserp` exits 0 on success, 1 on a runtime failure, and 2 on a usage error. `ownserp doctor` exits 1 when no key is configured or when the Serper health probe fails; a balance the account endpoint does not report is printed but is not a failure. The codes and their fixes:
+Each error carries a stable code, a message, a remedy, `isRetryable`, and, for a network failure, up to three sanitized causes that name a DNS, TLS, or connection problem. An HTTP refusal carries the same object. `ownserp doctor` is the first step for any setup problem. [docs/troubleshooting.md](docs/troubleshooting.md) has the longer guide. The codes and their fixes:
 
-- `serper.auth_missing`. No key is configured, or the OS keychain could not be read; the cause names which. Set `SERPER_API_KEY` or run `ownserp config set-api-key`, then restart the server.
-- `serper.auth_failed`. Serper rejected the key. Check it at https://serper.dev/api-keys.
-- `serper.credits_exhausted`. The Serper account is out of credits. Top up at https://serper.dev/dashboard, then call again.
-- `serper.rate_limited`. The upstream rate limit stopped the call. Serper publishes no retry header, and the server does not retry a 429.
-- `serper.budget_refused`. The per-call ceiling or the session budget would be passed. Raise it in the profile or the environment and restart the server, or lower `num`.
-- `serper.bad_request`. An argument failed validation. The message names the field.
-- `serper.tool_not_found`. The tool is not in this configuration's list. Call `tools/list` and use only the names it returns.
-- `serper.tool_disabled`. The tool exists but a setting keeps it off. Set the key the message names, such as `enable_batch`, and restart the server.
-- `serper.deadline_exceeded`. The call passed the server's deadline and may already have been billed. Retry with a narrower request, or raise `request_timeout_secs`.
-- `serper.config_error`. A setting is malformed. `ownserp doctor` shows each resolved value and its source, even when the setting that failed is the one it cannot resolve.
-- `serper.keychain_error`. The OS keychain is unavailable. Use `SERPER_API_KEY` on a headless host.
-- `serper.ledger_fault`. The local call ledger could not be read or written, or another process holds it. Check the ledger directory and free space, then restart; if the chain is damaged, run `ownserp audit rotate --archive-damaged`.
-- `serper.upstream_failed`. Serper or the network failed after retries. Check https://serper.betteruptime.com.
-- `serper.cancelled`. The request was cancelled on the way out.
-- `serper.internal_error`. An unexpected local failure. Retry once, then open an issue with the message.
+- `ownserp.auth_missing`. No key is configured, or the OS keychain could not be read; the cause names which. Set `SERPER_API_KEY` or run `ownserp config set-api-key`, then restart the server.
+- `ownserp.auth_failed`. Serper rejected the key. Check it at https://serper.dev/api-keys.
+- `ownserp.credits_exhausted`. The Serper account is out of credits. Top up at https://serper.dev/dashboard, then call again.
+- `ownserp.rate_limited`. The upstream rate limit stopped the call. Serper publishes no retry header, and the server does not retry a 429.
+- `ownserp.budget_refused`. The per-call ceiling or the session budget would be passed. Run `ownserp audit rotate` to start a fresh chain, raise the limit in the profile or the environment and restart the server, or lower `num`.
+- `ownserp.bad_request`. An argument failed validation. The message names the field.
+- `ownserp.tool_not_found`. The tool is not in this configuration's list. Call `tools/list` and use only the names it returns.
+- `ownserp.tool_disabled`. The tool exists but a setting keeps it off. Set the key the message names, such as `enable_batch`, and restart the server.
+- `ownserp.deadline_exceeded`. The call passed the server's deadline and may already have been billed, so check `usage` before you repeat it. Retry with a narrower request, or raise `request_timeout_secs`.
+- `ownserp.config_error`. A setting is malformed. `ownserp doctor` shows each resolved value and its source, even when the setting that failed is the one it cannot resolve.
+- `ownserp.keychain_error`. The OS keychain is unavailable. Use `SERPER_API_KEY` on a headless host.
+- `ownserp.ledger_fault`. The local call ledger could not be read or written, or another process held it too long. Run `ownserp audit verify` for the state and the next step.
+- `ownserp.upstream_failed`. Serper or the network failed. Check https://serper.betteruptime.com.
+- `ownserp.cancelled`. The call was cancelled, by the client or by a server shutdown, and was recorded at its estimate.
+- `ownserp.internal_error`. An unexpected local failure. Retry once, then open an issue with the message.
+- `ownserp.unauthorized`. The bearer token is missing or wrong. Send the token part of an entry as `Authorization: Bearer <token>`.
+- `ownserp.auth_rate_limited`. Too many wrong tokens came from this address. Wait the seconds in `Retry-After`, then send a correct token.
+- `ownserp.host_refused`. The Host header is not in the allowlist. Add it to `OWNSERP_ALLOWED_HOSTS` and restart the server.
+- `ownserp.origin_refused`. The request carried an Origin header, as a browser sends. Call from a non-browser client.
+- `ownserp.busy`. The connection, in-flight, or per-caller limit is full. Retry after one second.
+- `ownserp.shutting_down`. The server is draining before it stops. Send new requests to another instance.
+- `ownserp.update_rate_limited`. GitHub declined the release lookup of `ownserp update`, usually a rate limit. Wait a few minutes and run it again.
 
 ## Development
 
@@ -481,16 +625,16 @@ cargo install --path crates/ownserp --locked
 tools/verify.sh
 ```
 
-`tools/verify.sh` runs the whole gate locally: formatting, check, clippy with warnings denied, tests, doc tests, docs, advisories, dependency policy, suppression recheck dates, unused dependencies, the manifest versions, the 80 percent line coverage floor, and a secret scan of the tree and of the git history. A check whose tool is missing is reported as skipped, and `OWN_SERPER_STRICT_GATE=1` turns any skip into a failure; the release runs that way.
+`tools/verify.sh` runs the whole gate locally: shell syntax, ShellCheck, the bats shell tests, shfmt, ruff, formatting, the version stamps, suppression recheck dates, unused dependencies, a secret scan of the tree and of the git history, advisories, dependency policy, check, clippy with warnings denied, tests, the MSRV build, the 80 percent line coverage floor, doc tests, and docs. It stops at once when `cargo`, `jq`, `python3`, `shellcheck`, `shfmt`, `cargo-audit`, `cargo-deny`, `cargo-machete`, or `gitleaks` is missing. It skips a check and says so when `bats`, `ruff`, `cargo-llvm-cov`, or the Rust toolchain named by `rust-version` is missing, and it runs the tests with `cargo-nextest` when installed and with `cargo test` otherwise. `--strict` or `OWNSERP_STRICT_GATE=1` turns any skip into a failure; the release runs that way.
 
-`tools/smoke.sh [base-url]` probes a running server: `/healthz`, `/readyz`, `/metrics`, the MCP handshake, and `tools/list`. It reads `OWN_SERPER_BEARER_TOKENS` when the server requires a token. Run it after a deployment.
+`tools/smoke.sh [base-url]` probes a running server: `/healthz`, `/startupz`, `/readyz`, `/metrics`, the REST tool list, `usage`, and OpenAPI routes, the MCP handshake, and `tools/list`. It reads the token from `OWNSERP_BEARER_TOKEN_FILE` or `OWNSERP_BEARER_TOKENS` and sends the first entry's token. Plain `http` is allowed for a loopback host only. Run it after a deployment.
 
 The release build itself runs in `.github/workflows/release.yml` on a matrix of native runners when a `v*` tag is pushed.
 
 The local lifecycle:
 
 - `tools/reinstall.sh` builds and installs the binary into `~/.local/bin`.
-- `tools/release.sh --prepare` bumps the version; `--package` builds the archive and checksum.
+- `tools/release.sh --prepare` sets the next version; `--package` builds the archives, checksums, SBOM, and bundle; `--tag` creates the tag.
 - `tools/publish-npm.sh` publishes the npm package; `tools/npm-auth-setup.sh` stores the token that makes it OTP-free.
 - `tools/registry-auth.sh` refreshes the GitHub, npm, crates.io, MCP Registry, and ghcr sessions from the environment variables already in your shell, so no registry asks for a login during a release.
 - `tools/install-hooks.sh` points git at the local hooks: a secret scan before each commit and the full gate before each push.
@@ -502,17 +646,28 @@ The local lifecycle:
 - npm: `@devops-infinity/ownserp`.
 - Homebrew tap: `devops-infinity/tap`.
 - MCP Registry: `io.github.devops-infinity/ownserp`.
-- GitHub releases: archives for macOS ARM64 and x86_64, Linux x86_64 and ARM64 with glibc, Linux x86_64 and ARM64 with static musl, and Windows x86_64, each with a checksum, plus a shell installer, a PowerShell installer, and a Linux MCPB bundle.
+- GitHub releases: archives for macOS ARM64 and x86_64, Linux x86_64 and ARM64 with glibc, Linux x86_64 and ARM64 with static musl, and Windows x86_64, each with a checksum, plus a shell installer, a PowerShell installer, a Linux MCPB bundle, and the CycloneDX SBOM `ownserp-<version>.cdx.json`. The release workflow has no SBOM step; `tools/release.sh --package` writes the SBOM on the release machine and it is attached by hand.
 - Container image: `ghcr.io/devops-infinity/ownserp`, public.
 - Manifests in this repository: `server.json`, `mcpb/manifest.json`, and `Dockerfile`.
 
+## Documentation
+
+- [docs/README.md](docs/README.md): the index of the longer guides.
+- [docs/configuration.md](docs/configuration.md): every setting, its sources, and its limits.
+- [docs/tools.md](docs/tools.md): every tool, its arguments, and its price.
+- [docs/operations.md](docs/operations.md): HTTP deployment, metrics, the ledger, and shutdown.
+- [docs/troubleshooting.md](docs/troubleshooting.md): symptoms, codes, and fixes.
+- [docs/threat-model.md](docs/threat-model.md): assets, boundaries, controls, and residual risks.
+- [ARCHITECTURE.md](ARCHITECTURE.md): how the crates and modules fit together.
+- [UPGRADING.md](UPGRADING.md): the steps for each breaking change.
+
 ## Support
 
-Open an issue at https://github.com/devops-infinity/ownserp/issues for a question, a bug, or a feature request. Report a security problem through the private channel in `SECURITY.md`, never in an issue.
+[SUPPORT.md](SUPPORT.md) says where to ask. Open an issue at https://github.com/devops-infinity/ownserp/issues for a question, a bug, or a feature request. Report a security problem through the private channel in `SECURITY.md`, never in an issue.
 
 ## Contributing
 
-Issues and pull requests are welcome at https://github.com/devops-infinity/ownserp. Run `tools/verify.sh` before opening a pull request; a change lands only when the gate passes. Read `RELEASING.md` before cutting a release.
+Issues and pull requests are welcome at https://github.com/devops-infinity/ownserp. [CONTRIBUTING.md](CONTRIBUTING.md) has the workflow. Run `tools/verify.sh` before opening a pull request; a change lands only when the gate passes. Read `RELEASING.md` before cutting a release.
 
 Results come from Google through Serper. Downstream users keep the attribution duty Serper's terms place on them.
 
