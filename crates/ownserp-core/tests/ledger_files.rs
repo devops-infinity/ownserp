@@ -5,19 +5,13 @@
     clippy::indexing_slicing
 )]
 
-use std::path::{Path, PathBuf};
+#[path = "../src/ledger/scratch.rs"]
+mod scratch;
 
-use ownserp_core::{CallRecord, Ledger, LedgerState, args_key_path, remove, rotate, verify};
+use std::path::Path;
 
-fn fresh_dir(label: &str) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!(
-        "ownserp-ledger-files-{}-{label}",
-        std::process::id()
-    ));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).expect("temp dir");
-    dir
-}
+use ownserp_core::{CallRecord, Ledger, LedgerState, remove, rotate, verify};
+use scratch::ScratchDir;
 
 fn record() -> CallRecord {
     CallRecord {
@@ -39,15 +33,8 @@ fn write_rows(path: &Path, count: usize) {
 }
 
 #[test]
-fn the_arguments_key_lives_inside_the_ledger_directory() {
-    let dir = fresh_dir("key-path");
-    assert_eq!(args_key_path(&dir), dir.join("args.key"));
-    let _ = std::fs::remove_dir_all(&dir);
-}
-
-#[test]
 fn remove_deletes_every_ledger_file_and_nothing_else() {
-    let dir = fresh_dir("remove");
+    let dir = ScratchDir::new("ledger-files-remove");
     let ledger = dir.join("calls.jsonl");
     write_rows(&ledger, 1);
     let (_, archive) = rotate(&ledger).expect("rotate");
@@ -74,12 +61,11 @@ fn remove_deletes_every_ledger_file_and_nothing_else() {
         again.is_empty() && failed.is_none(),
         "a second run finds nothing"
     );
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
 fn remove_reports_what_it_deleted_when_a_later_delete_fails() {
-    let dir = fresh_dir("remove-partial");
+    let dir = ScratchDir::new("ledger-files-remove-partial");
     std::fs::create_dir_all(dir.join("calls-0.jsonl")).expect("a directory in the way");
     std::fs::write(dir.join("calls.jsonl"), b"").expect("ledger");
     std::fs::write(dir.join("args.key"), b"x").expect("key");
@@ -89,19 +75,19 @@ fn remove_reports_what_it_deleted_when_a_later_delete_fails() {
         "the directory cannot be removed as a file"
     );
     assert_eq!(removed, vec![dir.join("args.key"), dir.join("calls.jsonl")]);
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
 fn remove_on_a_missing_directory_removes_nothing() {
-    let dir = fresh_dir("remove-missing").join("absent");
+    let scratch = ScratchDir::new("ledger-files-remove-missing");
+    let dir = scratch.join("absent");
     let (removed, failed) = remove(&dir);
     assert!(removed.is_empty() && failed.is_none());
 }
 
 #[test]
 fn inspect_names_the_state_and_a_next_step() {
-    let dir = fresh_dir("inspect");
+    let dir = ScratchDir::new("ledger-files-inspect");
     let path = dir.join("calls.jsonl");
     let absent = Ledger::inspect(&path);
     assert_eq!(absent.state, LedgerState::Absent);
@@ -130,5 +116,4 @@ fn inspect_names_the_state_and_a_next_step() {
     for state in LedgerState::ALL {
         assert!(!state.next_step().is_empty(), "{state}");
     }
-    let _ = std::fs::remove_dir_all(&dir);
 }

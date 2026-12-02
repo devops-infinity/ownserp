@@ -5,8 +5,12 @@
     clippy::indexing_slicing
 )]
 
+#[path = "../src/ledger/scratch.rs"]
+mod scratch;
+
 use ownserp_core::{CallRecord, Ledger, sanitize, verify};
 use proptest::prelude::*;
+use scratch::ScratchDir;
 
 fn record(seq: u32, tool: &str) -> CallRecord {
     CallRecord {
@@ -52,11 +56,8 @@ proptest! {
 
 #[test]
 fn ledger_chain_accepts_appends_and_rejects_a_tampered_line() {
-    let path = std::env::temp_dir().join(format!(
-        "ownserp-property-{}-ledger.jsonl",
-        std::process::id()
-    ));
-    let _ = std::fs::remove_file(&path);
+    let scratch = ScratchDir::new("properties-ledger-chain");
+    let path = scratch.join("calls.jsonl");
     {
         let ledger = Ledger::open(&path).expect("open ledger");
         for seq in 1..=5 {
@@ -80,15 +81,12 @@ fn ledger_chain_accepts_appends_and_rejects_a_tampered_line() {
 
     std::fs::write(&path, original).expect("restore ledger");
     assert_eq!(verify(&path).expect("chain verifies again"), 5);
-    std::fs::remove_file(&path).expect("remove test ledger");
 }
 
 #[test]
 fn rotation_archives_a_verified_ledger_and_starts_a_fresh_chain() {
-    let dir = std::env::temp_dir().join(format!("ownserp-rotate-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).expect("temp dir");
-    let path = dir.join("calls.jsonl");
-    let _ = std::fs::remove_file(&path);
+    let scratch = ScratchDir::new("properties-rotate");
+    let path = scratch.join("calls.jsonl");
     {
         let ledger = Ledger::open(&path).expect("open ledger");
         ledger.append(record(1, "search")).expect("append");
@@ -104,17 +102,14 @@ fn rotation_archives_a_verified_ledger_and_starts_a_fresh_chain() {
     let row = fresh.append(record(1, "locations")).expect("append");
     assert_eq!(row.seq, 1);
     assert_eq!(row.prev, "genesis");
-    std::fs::remove_dir_all(&dir).expect("cleanup");
 }
 
 #[test]
 fn rotation_refuses_when_there_is_no_ledger() {
-    let path = std::env::temp_dir().join(format!(
-        "ownserp-rotate-missing-{}.jsonl",
-        std::process::id()
-    ));
-    let _ = std::fs::remove_file(&path);
-    assert!(ownserp_core::rotate(&path).is_err());
+    let scratch = ScratchDir::new("properties-rotate-missing");
+    let path = scratch.join("calls.jsonl");
+    let error = ownserp_core::rotate(&path).expect_err("a missing ledger must not rotate");
+    assert!(error.to_string().contains("no ledger at"), "{error}");
 }
 
 #[test]
