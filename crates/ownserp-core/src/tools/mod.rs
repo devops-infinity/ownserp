@@ -1,5 +1,6 @@
 pub mod args;
 mod call;
+mod recovery;
 pub(crate) mod specs;
 
 pub use call::{ToolContext, call};
@@ -7,11 +8,12 @@ pub use call::{ToolContext, call};
 use std::sync::Arc;
 
 use rmcp::handler::server::tool::{schema_for_input, schema_for_output};
-use rmcp::model::{JsonObject, Tool, ToolAnnotations};
+use rmcp::model::{JsonObject, MetaObject, Tool, ToolAnnotations};
 use schemars::JsonSchema;
 use serde_json::Value;
 
 use crate::config::Settings;
+use crate::cost::Endpoint;
 use crate::error::{Error, Result};
 use crate::response::{
     BatchOutput, Envelope, HealthOutput, ImageItem, LensItem, ListOutput, LocationItem, NewsItem,
@@ -22,70 +24,86 @@ use crate::tools::args::{
     BatchArgs, HealthArgs, LensArgs, LocationsArgs, ResolveArgs, ReviewsArgs, ScrapeArgs,
     SearchArgs, SessionArgs,
 };
-use crate::tools::specs::ToolSpec;
+use crate::tools::specs::{ToolKind, ToolSpec};
 
-pub(crate) fn definitions(settings: &Settings) -> Result<Vec<Tool>> {
+const MAX_RESULT_SIZE_KEY: &str = "anthropic/maxResultSizeChars";
+
+pub fn definitions(settings: &Settings) -> Result<Vec<Tool>> {
     specs::enabled_specs(settings)
         .into_iter()
         .map(build_tool)
         .collect()
 }
 
+pub fn catalog() -> Result<Vec<Tool>> {
+    specs::SPECS.iter().map(build_tool).collect()
+}
+
 fn build_tool(spec: &'static ToolSpec) -> Result<Tool> {
-    let schema = match spec.name {
-        "serper_search"
-        | "serper_images"
-        | "serper_news"
-        | "serper_places"
-        | "serper_maps"
-        | "serper_videos"
-        | "serper_shopping"
-        | "serper_scholar"
-        | "serper_patents"
-        | "serper_autocomplete" => input_schema::<SearchArgs>()?,
-        "serper_reviews" => input_schema::<ReviewsArgs>()?,
-        "serper_lens" => input_schema::<LensArgs>()?,
-        "serper_scrape" => input_schema::<ScrapeArgs>()?,
-        "serper_locations" => input_schema::<LocationsArgs>()?,
-        "serper_resolve" => input_schema::<ResolveArgs>()?,
-        "serper_search_batch" => input_schema::<BatchArgs>()?,
-        "serper_health" => input_schema::<HealthArgs>()?,
-        "serper_session" => input_schema::<SessionArgs>()?,
-        other => {
-            return Err(Error::Config(format!(
-                "tool {other} has no argument schema"
-            )));
-        }
+    let schema = match spec.kind {
+        ToolKind::Search => input_schema::<SearchArgs>()?,
+        ToolKind::Reviews => input_schema::<ReviewsArgs>()?,
+        ToolKind::Lens => input_schema::<LensArgs>()?,
+        ToolKind::Scrape => input_schema::<ScrapeArgs>()?,
+        ToolKind::Locations => input_schema::<LocationsArgs>()?,
+        ToolKind::Resolve => input_schema::<ResolveArgs>()?,
+        ToolKind::Batch => input_schema::<BatchArgs>()?,
+        ToolKind::Status => input_schema::<HealthArgs>()?,
+        ToolKind::Usage => input_schema::<SessionArgs>()?,
     };
     let description = format!("{} {}", spec.description, specs::cost_sentence(spec));
+    let mut meta = MetaObject::new();
+    meta.insert(
+        MAX_RESULT_SIZE_KEY.to_owned(),
+        Value::from(crate::projection::MAX_RESULT_BYTES),
+    );
     let tool = Tool::new(spec.name, description, schema)
         .with_title(spec.title)
+        .with_meta(meta)
         .annotate(
-            ToolAnnotations::new()
+            ToolAnnotations::with_title(spec.title)
                 .read_only(specs::free(spec))
                 .destructive(false)
                 .idempotent(specs::free(spec))
                 .open_world(true),
         );
-    Ok(match spec.name {
-        "serper_search" => attach_output_schema::<Envelope<OrganicItem>>(tool),
-        "serper_images" => attach_output_schema::<ListOutput<ImageItem>>(tool),
-        "serper_news" => attach_output_schema::<ListOutput<NewsItem>>(tool),
-        "serper_places" | "serper_maps" => attach_output_schema::<ListOutput<PlaceItem>>(tool),
-        "serper_videos" => attach_output_schema::<ListOutput<VideoItem>>(tool),
-        "serper_shopping" => attach_output_schema::<ListOutput<ShoppingItem>>(tool),
-        "serper_scholar" => attach_output_schema::<ListOutput<ScholarItem>>(tool),
-        "serper_patents" => attach_output_schema::<ListOutput<PatentItem>>(tool),
-        "serper_autocomplete" => attach_output_schema::<ListOutput<Suggestion>>(tool),
-        "serper_reviews" => attach_output_schema::<ListOutput<ReviewItem>>(tool),
-        "serper_lens" => attach_output_schema::<ListOutput<LensItem>>(tool),
-        "serper_locations" => attach_output_schema::<ListOutput<LocationItem>>(tool),
-        "serper_resolve" => attach_output_schema::<ResolveOutput>(tool),
-        "serper_scrape" => attach_output_schema::<ScrapeOutput>(tool),
-        "serper_search_batch" => attach_output_schema::<BatchOutput>(tool),
-        "serper_session" => attach_output_schema::<SessionOutput>(tool),
-        "serper_health" => attach_output_schema::<HealthOutput>(tool),
-        _ => tool,
+    Ok(match (spec.kind, spec.endpoint) {
+        (ToolKind::Search, Some(Endpoint::Search)) => {
+            attach_output_schema::<Envelope<OrganicItem>>(tool)
+        }
+        (ToolKind::Search, Some(Endpoint::Images)) => {
+            attach_output_schema::<ListOutput<ImageItem>>(tool)
+        }
+        (ToolKind::Search, Some(Endpoint::News)) => {
+            attach_output_schema::<ListOutput<NewsItem>>(tool)
+        }
+        (ToolKind::Search, Some(Endpoint::Places | Endpoint::Maps)) => {
+            attach_output_schema::<ListOutput<PlaceItem>>(tool)
+        }
+        (ToolKind::Search, Some(Endpoint::Videos)) => {
+            attach_output_schema::<ListOutput<VideoItem>>(tool)
+        }
+        (ToolKind::Search, Some(Endpoint::Shopping)) => {
+            attach_output_schema::<ListOutput<ShoppingItem>>(tool)
+        }
+        (ToolKind::Search, Some(Endpoint::Scholar)) => {
+            attach_output_schema::<ListOutput<ScholarItem>>(tool)
+        }
+        (ToolKind::Search, Some(Endpoint::Patents)) => {
+            attach_output_schema::<ListOutput<PatentItem>>(tool)
+        }
+        (ToolKind::Search, Some(Endpoint::Autocomplete)) => {
+            attach_output_schema::<ListOutput<Suggestion>>(tool)
+        }
+        (ToolKind::Reviews, _) => attach_output_schema::<ListOutput<ReviewItem>>(tool),
+        (ToolKind::Lens, _) => attach_output_schema::<ListOutput<LensItem>>(tool),
+        (ToolKind::Locations, _) => attach_output_schema::<ListOutput<LocationItem>>(tool),
+        (ToolKind::Resolve, _) => attach_output_schema::<ResolveOutput>(tool),
+        (ToolKind::Scrape, _) => attach_output_schema::<ScrapeOutput>(tool),
+        (ToolKind::Batch, _) => attach_output_schema::<BatchOutput>(tool),
+        (ToolKind::Usage, _) => attach_output_schema::<SessionOutput>(tool),
+        (ToolKind::Status, _) => attach_output_schema::<HealthOutput>(tool),
+        (ToolKind::Search, _) => tool,
     })
 }
 

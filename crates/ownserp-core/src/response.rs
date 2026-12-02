@@ -483,7 +483,11 @@ pub struct SessionOutput {
 pub struct LedgerHealth {
     pub healthy: bool,
     pub queued: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub queued_oldest_secs: Option<u64>,
     pub lost: u64,
+    #[serde(default)]
+    pub lost_credits: u64,
     pub credits_stale: bool,
 }
 

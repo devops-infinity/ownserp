@@ -8,34 +8,40 @@
     )
 )]
 
+mod audit;
 mod cache;
 mod client;
 mod config;
 mod cost;
 mod error;
+mod hash_key;
 mod ledger;
 mod projection;
+mod prompts;
 mod response;
 mod server;
+mod skill;
 mod tools;
+mod trace;
 mod types;
 mod update;
 
+pub use audit::{CallIdentity, Surface};
 pub use cache::ResponseCache;
 pub use client::SerperClient;
 pub use config::{
-    KEYRING_SERVICE, KEYRING_USER, Overrides, Settings, default_config_dir, default_data_dir,
-    keychain_delete, keychain_get, keychain_set, mask,
+    KEYRING_SERVICE, KEYRING_USER, KeychainDeletion, KeychainLookup, Overrides, SettingRow,
+    SettingSource, Settings, bind_is_loopback, default_config_dir, default_data_dir,
+    keychain_delete, keychain_get, keychain_lookup, keychain_set, mask, parse_pack_name,
 };
 pub use cost::{BATCH_MULTIPLIER, Endpoint, Host, usd_for_call, usd_for_credits};
 pub use error::{Error, Result};
 pub use ledger::{
-    CallRecord, Ledger, LedgerRow, Reservation, ToolTotals, Totals, remove, rotate, rotate_damaged,
-    verify,
+    CallRecord, CallStatus, Ledger, LedgerInspection, LedgerRow, LedgerState, Reservation,
+    ToolTotals, Totals, args_key_path, removable_files, remove, rotate, rotate_damaged, verify,
 };
 pub use projection::{
-    MAX_RESULT_BYTES, ScrapeContent, SearchSections, fit_to_budget, sanitize, search_sections,
-    summary_text,
+    MAX_RESULT_BYTES, SearchSections, fit_to_budget, sanitize, search_sections, summary_text,
 };
 pub use response::{
     AnswerBox, BatchEntry, BatchOutput, CostInfo, Envelope, HealthOutput, ImageItem,
@@ -44,9 +50,17 @@ pub use response::{
     ScrapeOutput, SessionOutput, ShoppingItem, Suggestion, ToolUsage, VideoItem,
 };
 pub use secrecy::SecretString;
+pub use serde_json;
+#[doc(hidden)]
+pub use server::serve_io;
 pub use server::{Metrics, OwnserpHandler, serve_http, serve_stdio};
-pub use tools::specs::{SPECS, ToolSpec};
-pub use tools::{ToolContext, args, call as call_tool};
+pub use skill::{SKILL_NAME, SKILL_URI, read_skill_resource, skill_markdown, skill_resources};
+pub use tokio_util::sync::CancellationToken;
+pub use tools::specs::{SPECS, ToolKind, ToolSpec};
+pub use tools::{
+    ToolContext, args, call as call_tool, catalog as tool_catalog, definitions as tool_definitions,
+};
+pub use trace::TraceContext;
 pub use types::{
     ApiKeySource, CreditCost, LocationQuery, MapViewport, PackTier, Preset, TextMode, TimeFilter,
 };

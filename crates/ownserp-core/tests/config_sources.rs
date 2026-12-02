@@ -1,0 +1,946 @@
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::indexing_slicing
+)]
+
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+
+use ownserp_core::{
+    ApiKeySource, Overrides, PackTier, SecretString, SettingRow, SettingSource, Settings,
+    TimeFilter,
+};
+
+fn scratch(label: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!(
+        "ownserp-config-sources-{}-{label}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("scratch dir");
+    dir
+}
+
+fn overrides(dir: &Path, profile_body: &str) -> Overrides {
+    let profile = dir.join("profile.toml");
+    std::fs::write(&profile, profile_body).expect("profile");
+    Overrides {
+        profile: Some(profile),
+        ledger_dir: Some(dir.join("ledger")),
+        ..Overrides::default()
+    }
+}
+
+fn environment(pairs: &[(&str, &str)]) -> BTreeMap<String, String> {
+    pairs
+        .iter()
+        .map(|(key, value)| ((*key).to_owned(), (*value).to_owned()))
+        .collect()
+}
+
+fn no_keychain() -> ownserp_core::Result<Option<SecretString>> {
+    Ok(None)
+}
+
+fn strict(overrides: Overrides, pairs: &[(&str, &str)]) -> ownserp_core::Result<Settings> {
+    let map = environment(pairs);
+    Settings::load_with_keychain(overrides, |name| map.get(name).cloned(), no_keychain)
+}
+
+fn tolerant(overrides: Overrides, pairs: &[(&str, &str)]) -> (Settings, Vec<String>) {
+    let map = environment(pairs);
+    Settings::load_tolerant_with_keychain(overrides, |name| map.get(name).cloned(), no_keychain)
+        .expect("tolerant load")
+}
+
+fn row<'a>(rows: &'a [SettingRow], name: &str) -> &'a SettingRow {
+    rows.iter()
+        .find(|row| row.name == name)
+        .unwrap_or_else(|| panic!("no row {name}"))
+}
+
+#[cfg(unix)]
+fn write_private(path: &Path, body: &str, mode: u32) {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::write(path, body).expect("write");
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).expect("chmod");
+}
+
+#[test]
+fn each_value_names_where_it_came_from() {
+    let dir = scratch("sources");
+    let settings = strict(
+        Overrides {
+            pack: Some(PackTier::Scale),
+            ..overrides(&dir, "cache_ttl_secs = 30\nbind = \"127.0.0.1:1111\"\n")
+        },
+        &[
+            ("SERPER_API_KEY", "abcdefgh-test-key"),
+            ("OWNSERP_BIND", "127.0.0.1:2222"),
+        ],
+    )
+    .expect("settings");
+    assert_eq!(settings.source("pack"), SettingSource::Flag);
+    assert_eq!(settings.source("bind"), SettingSource::Environment);
+    assert_eq!(settings.source("cache_ttl_secs"), SettingSource::Profile);
+    assert_eq!(
+        settings.source("request_timeout_secs"),
+        SettingSource::Default
+    );
+    assert_eq!(settings.source("api_key"), SettingSource::Environment);
+    assert_eq!(settings.source("ledger_dir"), SettingSource::Flag);
+    let rows = settings.describe();
+    let bind = row(&rows, "bind");
+    assert_eq!(bind.value, "127.0.0.1:2222");
+    assert_eq!(bind.set_by, Some("OWNSERP_BIND"));
+    assert_eq!(bind.env_var, Some("OWNSERP_BIND"));
+    assert_eq!(bind.profile_key, Some("bind"));
+    assert_eq!(row(&rows, "cache_ttl_secs").set_by, Some("cache_ttl_secs"));
+    assert_eq!(row(&rows, "pack").value, "scale");
+    assert_eq!(row(&rows, "pack").set_by, Some("--pack"));
+    assert_eq!(row(&rows, "request_timeout_secs").set_by, None);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn the_described_rows_never_carry_a_secret() {
+    let dir = scratch("secrets");
+    let settings = strict(
+        overrides(&dir, ""),
+        &[
+            ("SERPER_API_KEY", "abcdefgh-very-secret-key"),
+            (
+                "OWNSERP_BEARER_TOKENS",
+                "ci:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa,ops:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            ),
+        ],
+    )
+    .expect("settings");
+    let rows = settings.describe();
+    let rendered = format!("{rows:?}");
+    assert!(!rendered.contains("very-secret"), "{rendered}");
+    assert!(!rendered.contains("aaaaaaaa"), "{rendered}");
+    assert!(!rendered.contains("bbbbbbbb"), "{rendered}");
+    assert_eq!(row(&rows, "api_key").value, "****-key");
+    assert_eq!(row(&rows, "bearer_tokens").value, "ci, ops");
+    assert_eq!(
+        row(&rows, "bearer_tokens").source,
+        SettingSource::Environment
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn every_knob_has_one_row() {
+    let dir = scratch("rows");
+    let settings =
+        strict(overrides(&dir, ""), &[("SERPER_API_KEY", "test-key")]).expect("settings");
+    let rows = settings.describe();
+    for name in [
+        "profile",
+        "api_key",
+        "http",
+        "bind",
+        "bearer_token_file",
+        "bearer_tokens",
+        "require_token",
+        "allowed_hosts",
+        "trusted_proxies",
+        "pack",
+        "usd_per_1k",
+        "cache_ttl_secs",
+        "cache_max_bytes",
+        "ledger_dir",
+        "per_call_credit_ceiling",
+        "session_budget_credits",
+        "enable_batch",
+        "request_timeout_secs",
+        "default_freshness",
+        "auto_resolve_links",
+    ] {
+        assert_eq!(
+            rows.iter().filter(|row| row.name == name).count(),
+            1,
+            "{name}"
+        );
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn the_new_variables_rank_between_the_flag_and_the_profile() {
+    let dir = scratch("new-env");
+    let body = "request_timeout_secs = 40\ncache_max_bytes = 1000\npack = \"standard\"\nenable_batch = false\n";
+    let env = [
+        ("SERPER_API_KEY", "test-key"),
+        ("OWNSERP_REQUEST_TIMEOUT_SECS", "45"),
+        ("OWNSERP_CACHE_MAX_BYTES", "2048"),
+        ("OWNSERP_PACK", "Ultimate"),
+        ("OWNSERP_ENABLE_BATCH", "true"),
+    ];
+    let settings = strict(overrides(&dir, body), &env).expect("settings");
+    assert_eq!(settings.request_timeout_secs(), 45);
+    assert_eq!(settings.cache_max_bytes(), 2048);
+    assert_eq!(settings.pack(), PackTier::Ultimate);
+    assert!(settings.enable_batch());
+    for name in [
+        "request_timeout_secs",
+        "cache_max_bytes",
+        "pack",
+        "enable_batch",
+    ] {
+        assert_eq!(settings.source(name), SettingSource::Environment, "{name}");
+    }
+    let flagged = strict(
+        Overrides {
+            pack: Some(PackTier::Scale),
+            enable_batch: Some(false),
+            ..overrides(&dir, body)
+        },
+        &env,
+    )
+    .expect("settings");
+    assert_eq!(flagged.pack(), PackTier::Scale);
+    assert!(!flagged.enable_batch());
+    let profiled =
+        strict(overrides(&dir, body), &[("SERPER_API_KEY", "test-key")]).expect("settings");
+    assert_eq!(profiled.request_timeout_secs(), 40);
+    assert_eq!(profiled.cache_max_bytes(), 1000);
+    assert_eq!(profiled.pack(), PackTier::Standard);
+    assert!(!profiled.enable_batch());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn the_new_variables_follow_the_profile_bounds() {
+    let dir = scratch("bounds");
+    for (name, value, expected) in [
+        (
+            "OWNSERP_REQUEST_TIMEOUT_SECS",
+            "0",
+            "OWNSERP_REQUEST_TIMEOUT_SECS is 0; use 1 to 600",
+        ),
+        ("OWNSERP_REQUEST_TIMEOUT_SECS", "601", "use 1 to 600"),
+        (
+            "OWNSERP_REQUEST_TIMEOUT_SECS",
+            "soon",
+            "OWNSERP_REQUEST_TIMEOUT_SECS",
+        ),
+        (
+            "OWNSERP_CACHE_MAX_BYTES",
+            "1073741825",
+            "OWNSERP_CACHE_MAX_BYTES is 1073741825",
+        ),
+        ("OWNSERP_PACK", "gold", "OWNSERP_PACK"),
+        ("OWNSERP_ENABLE_BATCH", "yes", "OWNSERP_ENABLE_BATCH"),
+    ] {
+        let error = strict(
+            overrides(&dir, ""),
+            &[("SERPER_API_KEY", "test-key"), (name, value)],
+        )
+        .expect_err("must fail");
+        assert!(
+            error.to_string().contains(expected),
+            "{name}={value}: {error}"
+        );
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_tolerant_load_collects_every_problem_and_keeps_the_rest() {
+    let dir = scratch("tolerant");
+    let (settings, problems) = tolerant(
+        overrides(&dir, "cache_ttl_secs = 12\n"),
+        &[
+            ("SERPER_API_KEY", "test-key"),
+            ("OWNSERP_REQUEST_TIMEOUT_SECS", "0"),
+            ("OWNSERP_USD_PER_1K", "NaN"),
+            ("OWNSERP_TRUSTED_PROXIES", "proxy.example"),
+            ("OWNSERP_DEFAULT_FRESHNESS", "decade"),
+            ("OWNSERP_BEARER_TOKENS", "bare-secret-value"),
+        ],
+    );
+    assert_eq!(problems.len(), 5, "{problems:?}");
+    let joined = problems.join("\n");
+    for expected in [
+        "OWNSERP_REQUEST_TIMEOUT_SECS",
+        "USD rate",
+        "OWNSERP_TRUSTED_PROXIES",
+        "OWNSERP_DEFAULT_FRESHNESS",
+        "OWNSERP_BEARER_TOKENS entry 1 has no name",
+    ] {
+        assert!(joined.contains(expected), "{expected}: {joined}");
+    }
+    assert!(!joined.contains("bare-secret-value"));
+    assert_eq!(settings.cache_ttl_secs(), 12);
+    assert_eq!(settings.source("cache_ttl_secs"), SettingSource::Profile);
+    assert_eq!(settings.request_timeout_secs(), 30);
+    assert_eq!(
+        settings.source("request_timeout_secs"),
+        SettingSource::Fallback
+    );
+    assert_eq!(settings.default_freshness(), Some(TimeFilter::Year));
+    assert!(settings.bearer_tokens().is_empty());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_tolerant_load_of_a_clean_configuration_matches_the_strict_one() {
+    let dir = scratch("clean");
+    let env = [
+        ("SERPER_API_KEY", "test-key"),
+        ("OWNSERP_BIND", "127.0.0.1:3333"),
+    ];
+    let (settings, problems) = tolerant(overrides(&dir, ""), &env);
+    assert!(problems.is_empty(), "{problems:?}");
+    let strict = strict(overrides(&dir, ""), &env).expect("settings");
+    assert_eq!(settings.describe(), strict.describe());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_tolerant_load_survives_a_broken_profile_and_a_bad_key() {
+    let dir = scratch("broken-profile");
+    let (settings, problems) = tolerant(
+        overrides(&dir, "bogus = 1\n"),
+        &[
+            ("SERPER_API_KEY", "two words"),
+            ("OWNSERP_BIND", "127.0.0.1:4444"),
+        ],
+    );
+    assert_eq!(problems.len(), 2, "{problems:?}");
+    assert!(
+        problems
+            .iter()
+            .any(|problem| problem.contains("unknown field"))
+    );
+    assert!(
+        problems
+            .iter()
+            .any(|problem| problem.contains("whitespace"))
+    );
+    assert!(settings.api_key().is_none());
+    assert_eq!(settings.bind(), "127.0.0.1:4444");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_tolerant_load_without_a_home_still_describes_the_ledger() {
+    let map = environment(&[("SERPER_API_KEY", "test-key")]);
+    let (settings, problems) = Settings::load_tolerant_with_keychain(
+        Overrides::default(),
+        |name| map.get(name).cloned(),
+        no_keychain,
+    )
+    .expect("tolerant load");
+    assert_eq!(problems.len(), 1, "{problems:?}");
+    assert!(problems[0].contains("XDG_DATA_HOME"));
+    assert_eq!(
+        row(&settings.describe(), "ledger_dir").value,
+        "<unresolved>"
+    );
+}
+
+#[test]
+fn the_serve_checks_refuse_an_open_bind_a_short_token_and_a_missing_required_token() {
+    let dir = scratch("refusals");
+    let base = overrides(&dir, "");
+    let open = strict(
+        Overrides {
+            http: Some(true),
+            bind: Some("0.0.0.0:8777".to_owned()),
+            ..base.clone()
+        },
+        &[("SERPER_API_KEY", "test-key")],
+    )
+    .expect("settings");
+    let refusals = open.serve_refusals();
+    assert_eq!(refusals.len(), 1);
+    assert!(
+        refusals[0]
+            .to_string()
+            .contains("reaches beyond this machine")
+    );
+
+    let short = strict(
+        Overrides {
+            http: Some(true),
+            ..base.clone()
+        },
+        &[("OWNSERP_BEARER_TOKENS", "ci:tiny-secret")],
+    )
+    .expect("settings");
+    let refusals = short.serve_refusals();
+    assert_eq!(refusals.len(), 1);
+    let text = refusals[0].to_string();
+    assert!(
+        text.contains("bearer token ci is shorter than 32"),
+        "{text}"
+    );
+    assert!(!text.contains("tiny-secret"), "{text}");
+
+    let required = strict(
+        Overrides {
+            http: Some(true),
+            require_token: Some(true),
+            ..base.clone()
+        },
+        &[("SERPER_API_KEY", "test-key")],
+    )
+    .expect("settings");
+    assert!(required.require_token());
+    let refusals = required.serve_refusals();
+    assert_eq!(refusals.len(), 1);
+    assert!(refusals[0].to_string().contains("--require-token"));
+
+    let loopback = strict(
+        Overrides {
+            http: Some(true),
+            bind: Some("[::1]:8777".to_owned()),
+            ..base.clone()
+        },
+        &[("SERPER_API_KEY", "test-key")],
+    )
+    .expect("settings");
+    assert!(loopback.serve_refusals().is_empty());
+
+    let stdio = strict(
+        Overrides {
+            require_token: Some(true),
+            ..base
+        },
+        &[("OWNSERP_BEARER_TOKENS", "ci:tiny-secret")],
+    )
+    .expect("settings");
+    assert!(stdio.serve_refusals().is_empty());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_non_ascii_bearer_token_is_refused_at_startup() {
+    let dir = scratch("non-ascii-token");
+    let token = format!("ci:{}", "é".repeat(32));
+    let settings = strict(
+        Overrides {
+            http: Some(true),
+            ..overrides(&dir, "")
+        },
+        &[("OWNSERP_BEARER_TOKENS", token.as_str())],
+    )
+    .expect("settings");
+    let refusals = settings.serve_refusals();
+    assert_eq!(refusals.len(), 1);
+    let text = refusals[0].to_string();
+    assert!(text.contains("0x21"), "{text}");
+    assert!(text.contains("bearer token ci"), "{text}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_token_file_ranks_above_the_token_variable() {
+    let dir = scratch("token-file");
+    let file = dir.join("tokens");
+    write_private(
+        &file,
+        "# deploy tokens\n\nci:cccccccccccccccccccccccccccccccccccc\nops:dddddddddddddddddddddddddddddddd, web:eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee\n",
+        0o600,
+    );
+    let env = [
+        ("SERPER_API_KEY", "test-key"),
+        (
+            "OWNSERP_BEARER_TOKENS",
+            "env:ffffffffffffffffffffffffffffffffffff",
+        ),
+    ];
+    let settings = strict(
+        Overrides {
+            bearer_token_file: Some(file.clone()),
+            ..overrides(&dir, "")
+        },
+        &env,
+    )
+    .expect("settings");
+    let names: Vec<&str> = settings
+        .bearer_tokens()
+        .iter()
+        .map(|(name, _)| name.as_str())
+        .collect();
+    assert_eq!(names, ["ci", "ops", "web"]);
+    assert_eq!(settings.bearer_token_file(), Some(file.as_path()));
+    assert_eq!(settings.source("bearer_tokens"), SettingSource::File);
+    assert_eq!(settings.source("bearer_token_file"), SettingSource::Flag);
+
+    let file_text = file.display().to_string();
+    let from_env = strict(
+        overrides(&dir, ""),
+        &[
+            ("SERPER_API_KEY", "test-key"),
+            ("OWNSERP_BEARER_TOKEN_FILE", file_text.as_str()),
+            (
+                "OWNSERP_BEARER_TOKENS",
+                "env:ffffffffffffffffffffffffffffffffffff",
+            ),
+        ],
+    )
+    .expect("settings");
+    assert_eq!(from_env.bearer_tokens().len(), 3);
+    assert_eq!(
+        from_env.source("bearer_token_file"),
+        SettingSource::Environment
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_shared_or_linked_token_file_is_refused() {
+    let dir = scratch("token-file-refused");
+    let file = dir.join("tokens");
+    write_private(&file, "ci:cccccccccccccccccccccccccccccccccccc\n", 0o640);
+    let error = strict(
+        Overrides {
+            bearer_token_file: Some(file.clone()),
+            ..overrides(&dir, "")
+        },
+        &[("SERPER_API_KEY", "test-key")],
+    )
+    .expect_err("group readable");
+    let text = error.to_string();
+    assert!(text.contains("--bearer-token-file"), "{text}");
+    assert!(text.contains("chmod 600"), "{text}");
+    assert!(!text.contains("cccccccc"), "{text}");
+
+    write_private(&file, "ci:cccccccccccccccccccccccccccccccccccc\n", 0o600);
+    let link = dir.join("tokens-link");
+    std::os::unix::fs::symlink(&file, &link).expect("link");
+    let error = strict(
+        Overrides {
+            bearer_token_file: Some(link),
+            ..overrides(&dir, "")
+        },
+        &[("SERPER_API_KEY", "test-key")],
+    )
+    .expect_err("symlink");
+    assert!(error.to_string().contains("symbolic link"), "{error}");
+
+    write_private(
+        &file,
+        "ci:cccccccccccccccccccccccccccccccccccc\nnaked-secret\n",
+        0o600,
+    );
+    let error = strict(
+        Overrides {
+            bearer_token_file: Some(file),
+            ..overrides(&dir, "")
+        },
+        &[("SERPER_API_KEY", "test-key")],
+    )
+    .expect_err("bad entry");
+    let text = error.to_string();
+    assert!(text.contains("entry 2 has no name"), "{text}");
+    assert!(!text.contains("naked-secret"), "{text}");
+
+    let missing = strict(
+        Overrides {
+            bearer_token_file: Some(dir.join("absent")),
+            ..overrides(&dir, "")
+        },
+        &[("SERPER_API_KEY", "test-key")],
+    )
+    .expect_err("missing");
+    assert!(missing.to_string().contains("cannot be read"), "{missing}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn two_names_with_one_token_are_refused_without_echoing_it() {
+    let dir = scratch("duplicate-secret");
+    let error = strict(
+        overrides(&dir, ""),
+        &[(
+            "OWNSERP_BEARER_TOKENS",
+            "ci:gggggggggggggggggggggggggggggggggggg,ops:gggggggggggggggggggggggggggggggggggg",
+        )],
+    )
+    .expect_err("duplicate secret");
+    let text = error.to_string();
+    assert!(text.contains("gives ops the same token as ci"), "{text}");
+    assert!(!text.contains("gggggggg"), "{text}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn require_token_reads_the_flag_the_variable_and_the_profile() {
+    let dir = scratch("require-token");
+    let http = |body: &str| Overrides {
+        http: Some(true),
+        ..overrides(&dir, body)
+    };
+    let from_profile = strict(http("require_token = true\n"), &[]).expect("settings");
+    assert!(from_profile.require_token());
+    assert_eq!(from_profile.source("require_token"), SettingSource::Profile);
+    let refusal = from_profile.serve_refusals()[0].to_string();
+    assert!(
+        refusal.starts_with("configuration: require_token is set"),
+        "{refusal}"
+    );
+
+    let from_env = strict(
+        http("require_token = true\n"),
+        &[("OWNSERP_REQUIRE_TOKEN", "false")],
+    )
+    .expect("settings");
+    assert!(!from_env.require_token());
+    assert_eq!(from_env.source("require_token"), SettingSource::Environment);
+    assert!(from_env.serve_refusals().is_empty());
+
+    let env_on = strict(http(""), &[("OWNSERP_REQUIRE_TOKEN", "true")]).expect("settings");
+    let refusal = env_on.serve_refusals()[0].to_string();
+    assert!(
+        refusal.contains("OWNSERP_REQUIRE_TOKEN is set"),
+        "{refusal}"
+    );
+    let rows = env_on.describe();
+    let require = row(&rows, "require_token");
+    assert_eq!(require.value, "true");
+    assert_eq!(require.set_by, Some("OWNSERP_REQUIRE_TOKEN"));
+    assert_eq!(require.profile_key, Some("require_token"));
+
+    let error = strict(http(""), &[("OWNSERP_REQUIRE_TOKEN", "sometimes")]).expect_err("bad");
+    assert!(
+        error.to_string().contains("OWNSERP_REQUIRE_TOKEN"),
+        "{error}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn renamed_variables_are_named_and_never_read() {
+    let dir = scratch("renamed");
+    let settings = strict(
+        overrides(&dir, ""),
+        &[
+            ("SERPER_API_KEY", "test-key"),
+            ("OWN_SERPER_BIND", "0.0.0.0:9"),
+            ("OWN_SERPER_SESSION_BUDGET_CREDITS", "3"),
+            ("OWN_SERPER_STRICT_GATE", "1"),
+        ],
+    )
+    .expect("settings");
+    assert_eq!(
+        settings.removed_variables(),
+        vec![
+            ("OWN_SERPER_BIND".to_owned(), "OWNSERP_BIND".to_owned()),
+            (
+                "OWN_SERPER_SESSION_BUDGET_CREDITS".to_owned(),
+                "OWNSERP_SESSION_BUDGET_CREDITS".to_owned()
+            ),
+        ]
+    );
+    assert_eq!(settings.bind(), "127.0.0.1:8777");
+    assert_eq!(settings.session_budget_credits(), None);
+    let clean = strict(overrides(&dir, ""), &[("SERPER_API_KEY", "test-key")]).expect("settings");
+    assert!(clean.removed_variables().is_empty());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn the_ledger_directory_resolves_without_tokens_proxies_or_a_key() {
+    let dir = scratch("ledger-only");
+    let profile = dir.join("profile.toml");
+    std::fs::write(&profile, "ledger_dir = \"/profile/ledger\"\n").expect("profile");
+    let noisy = [
+        ("OWNSERP_BEARER_TOKEN_FILE", "/absent/tokens"),
+        ("OWNSERP_BEARER_TOKENS", "bare-secret"),
+        ("OWNSERP_TRUSTED_PROXIES", "proxy.example"),
+        ("SERPER_API_KEY", "two words"),
+        ("HOME", "/home/someone"),
+    ];
+    let resolve = |flag: Option<&str>, extra: &[(&str, &str)]| {
+        let mut pairs = noisy.to_vec();
+        pairs.extend_from_slice(extra);
+        let map = environment(&pairs);
+        Settings::ledger_dir_only_with(
+            Overrides {
+                profile: Some(profile.clone()),
+                ledger_dir: flag.map(PathBuf::from),
+                ..Overrides::default()
+            },
+            |name| map.get(name).cloned(),
+        )
+    };
+    assert_eq!(
+        resolve(None, &[]).expect("profile"),
+        Path::new("/profile/ledger")
+    );
+    assert_eq!(
+        resolve(None, &[("OWNSERP_LEDGER_DIR", "/env/ledger")]).expect("env"),
+        Path::new("/env/ledger")
+    );
+    assert_eq!(
+        resolve(
+            Some("/flag/ledger"),
+            &[("OWNSERP_LEDGER_DIR", "/env/ledger")]
+        )
+        .expect("flag"),
+        Path::new("/flag/ledger")
+    );
+    assert!(resolve(Some("relative"), &[]).is_err());
+    std::fs::write(&profile, "").expect("empty profile");
+    assert_eq!(
+        resolve(None, &[]).expect("default"),
+        Path::new("/home/someone/.local/share/ownserp/ledger")
+    );
+    std::fs::write(&profile, "bogus = 1\n").expect("broken profile");
+    assert!(resolve(None, &[]).is_err());
+    assert_eq!(
+        resolve(Some("/flag/ledger"), &[]).expect("a flag skips the profile"),
+        Path::new("/flag/ledger")
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn config_keychain_that_hangs_is_abandoned_within_the_deadline() {
+    let dir = scratch("keychain-hang");
+    let map = environment(&[]);
+    let started = std::time::Instant::now();
+    let settings = Settings::load_with_keychain(
+        overrides(&dir, ""),
+        |name| map.get(name).cloned(),
+        || {
+            std::thread::sleep(std::time::Duration::from_secs(30));
+            Ok(None)
+        },
+    )
+    .expect("settings");
+    assert!(started.elapsed() < std::time::Duration::from_secs(7));
+    assert!(settings.api_key().is_none());
+    assert_eq!(
+        settings.api_key_error(),
+        Some("the keychain did not answer within 5 seconds")
+    );
+    let error = settings.require_api_key().expect_err("missing");
+    assert_eq!(error.code(), "ownserp.auth_missing");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn config_values_after_a_discarded_profile_are_marked_as_fallbacks() {
+    let dir = scratch("discarded-profile");
+    let (settings, problems) = tolerant(
+        overrides(&dir, "cache_ttl_secs = 30\nbogus = 1\n"),
+        &[
+            ("SERPER_API_KEY", "test-key"),
+            ("OWNSERP_BIND", "127.0.0.1:5555"),
+        ],
+    );
+    assert_eq!(problems.len(), 1, "{problems:?}");
+    assert_eq!(settings.source("profile"), SettingSource::Fallback);
+    assert_eq!(settings.source("cache_ttl_secs"), SettingSource::Fallback);
+    assert_eq!(settings.source("pack"), SettingSource::Fallback);
+    assert_eq!(settings.source("bind"), SettingSource::Environment);
+    assert_eq!(settings.source("ledger_dir"), SettingSource::Flag);
+    assert_eq!(settings.source("api_key"), SettingSource::Environment);
+    assert_eq!(SettingSource::Fallback.label(), "default, after a problem");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[derive(Debug, Clone, Copy)]
+enum KeyState {
+    EnvGood,
+    EnvBad,
+    Stored,
+    Empty,
+    Failed,
+}
+
+#[test]
+fn config_every_key_state_resolves_to_one_source_and_one_message() {
+    for state in [
+        KeyState::EnvGood,
+        KeyState::EnvBad,
+        KeyState::Stored,
+        KeyState::Empty,
+        KeyState::Failed,
+    ] {
+        let dir = scratch(&format!("key-state-{state:?}"));
+        let env: &[(&str, &str)] = match state {
+            KeyState::EnvGood => &[("SERPER_API_KEY", "abcdefgh-env-key")],
+            KeyState::EnvBad => &[("SERPER_API_KEY", "two words")],
+            KeyState::Stored | KeyState::Empty | KeyState::Failed => &[],
+        };
+        let map = environment(env);
+        let keychain: fn() -> ownserp_core::Result<Option<SecretString>> = match state {
+            KeyState::EnvGood | KeyState::EnvBad | KeyState::Stored => {
+                || Ok(Some(SecretString::from("abcdefgh-stored-key")))
+            }
+            KeyState::Failed => || Err(ownserp_core::Error::Config("locked".to_owned())),
+            KeyState::Empty => || Ok(None),
+        };
+        let (settings, problems) = Settings::load_tolerant_with_keychain(
+            overrides(&dir, ""),
+            |name| map.get(name).cloned(),
+            keychain,
+        )
+        .expect("tolerant load");
+        let rows = settings.describe();
+        let key = row(&rows, "api_key");
+        match state {
+            KeyState::EnvGood => {
+                assert!(problems.is_empty());
+                assert_eq!(settings.api_key_source(), ApiKeySource::Environment);
+                assert_eq!(key.value, "****-key");
+                assert_eq!(key.set_by, Some("SERPER_API_KEY"));
+                assert!(settings.require_api_key().is_ok());
+            }
+            KeyState::EnvBad => {
+                assert_eq!(problems.len(), 1, "{problems:?}");
+                assert!(!problems[0].contains("two words"));
+                assert_eq!(settings.api_key_source(), ApiKeySource::Missing);
+                assert_eq!(key.source, SettingSource::Fallback);
+                assert!(settings.require_api_key().is_err());
+            }
+            KeyState::Stored => {
+                assert!(problems.is_empty());
+                assert_eq!(settings.api_key_source(), ApiKeySource::Keychain);
+                assert_eq!(key.source, SettingSource::Keychain);
+                assert_eq!(key.value, "****-key");
+                assert!(settings.api_key_error().is_none());
+            }
+            KeyState::Empty => {
+                assert!(problems.is_empty());
+                assert_eq!(settings.api_key_source(), ApiKeySource::Missing);
+                assert_eq!(key.value, "<unset>");
+                assert!(settings.api_key_error().is_none());
+                let error = settings.require_api_key().expect_err("missing");
+                assert_eq!(error.code(), "ownserp.auth_missing");
+            }
+            KeyState::Failed => {
+                assert!(problems.is_empty());
+                assert_eq!(settings.api_key_source(), ApiKeySource::Missing);
+                assert!(
+                    settings
+                        .api_key_error()
+                        .is_some_and(|text| text.contains("keychain failure")),
+                    "{:?}",
+                    settings.api_key_error()
+                );
+                assert!(settings.require_api_key().is_err());
+            }
+        }
+        let rendered = format!("{rows:?}{settings:?}");
+        assert!(!rendered.contains("abcdefgh-env-key"), "{state:?}");
+        assert!(!rendered.contains("abcdefgh-stored-key"), "{state:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TokenSet {
+    None,
+    Variable,
+    File,
+    FileAndVariable,
+    EmptyFile,
+    FailedFile,
+}
+
+#[cfg(unix)]
+#[test]
+fn config_every_token_set_meets_every_bind() {
+    const TOKEN: &str = "ci:hhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhh";
+    for set in [
+        TokenSet::None,
+        TokenSet::Variable,
+        TokenSet::File,
+        TokenSet::FileAndVariable,
+        TokenSet::EmptyFile,
+        TokenSet::FailedFile,
+    ] {
+        for bind in ["127.0.0.1:8777", "0.0.0.0:8777"] {
+            for require in [false, true] {
+                let dir = scratch(&format!("token-set-{set:?}-{}-{require}", bind.len()));
+                let file = dir.join("tokens");
+                match set {
+                    TokenSet::File | TokenSet::FileAndVariable => {
+                        write_private(&file, &format!("{TOKEN}\n"), 0o600);
+                    }
+                    TokenSet::EmptyFile => write_private(&file, "# none yet\n", 0o600),
+                    TokenSet::FailedFile => write_private(&file, &format!("{TOKEN}\n"), 0o644),
+                    TokenSet::None | TokenSet::Variable => {}
+                }
+                let mut env = vec![("SERPER_API_KEY", "test-key")];
+                if matches!(set, TokenSet::Variable | TokenSet::FileAndVariable) {
+                    env.push((
+                        "OWNSERP_BEARER_TOKENS",
+                        "env:iiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiii",
+                    ));
+                }
+                let uses_file = !matches!(set, TokenSet::None | TokenSet::Variable);
+                let (settings, problems) = tolerant(
+                    Overrides {
+                        http: Some(true),
+                        bind: Some(bind.to_owned()),
+                        require_token: require.then_some(true),
+                        bearer_token_file: uses_file.then(|| file.clone()),
+                        ..overrides(&dir, "")
+                    },
+                    &env,
+                );
+                let label = format!("{set:?} {bind} require={require}");
+                assert_eq!(
+                    problems.len(),
+                    usize::from(set == TokenSet::FailedFile),
+                    "{label}: {problems:?}"
+                );
+                let has_tokens = matches!(
+                    set,
+                    TokenSet::Variable | TokenSet::File | TokenSet::FileAndVariable
+                );
+                assert_eq!(settings.bearer_tokens().is_empty(), !has_tokens, "{label}");
+                if set == TokenSet::FileAndVariable {
+                    let names: Vec<&str> = settings
+                        .bearer_tokens()
+                        .iter()
+                        .map(|(name, _)| name.as_str())
+                        .collect();
+                    assert_eq!(names, ["ci"], "{label}");
+                }
+                let rows = settings.describe();
+                let note = row(&rows, "bearer_tokens").note.clone();
+                assert_eq!(
+                    note.is_some(),
+                    set == TokenSet::FileAndVariable,
+                    "{label}: {note:?}"
+                );
+                let refusals: Vec<String> = settings
+                    .serve_refusals()
+                    .iter()
+                    .map(ToString::to_string)
+                    .collect();
+                let expect_refusal = !has_tokens && (bind.starts_with("0.") || require);
+                assert_eq!(
+                    refusals.len(),
+                    usize::from(expect_refusal),
+                    "{label}: {refusals:?}"
+                );
+                for refusal in &refusals {
+                    assert_eq!(
+                        refusal.contains("set OWNSERP_BEARER_TOKENS"),
+                        !uses_file,
+                        "{label}: {refusal}"
+                    );
+                }
+                let rendered = format!("{rows:?}{refusals:?}{problems:?}");
+                assert!(!rendered.contains("hhhhhhhh"), "{label}");
+                assert!(!rendered.contains("iiiiiiii"), "{label}");
+                let _ = std::fs::remove_dir_all(&dir);
+            }
+        }
+    }
+}

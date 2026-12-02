@@ -1,17 +1,51 @@
+use std::future::Future;
+
 use rmcp::ServiceExt;
 use rmcp::transport::stdio;
+use tokio::io::{AsyncRead, AsyncWrite};
 
 use super::{OwnserpHandler, shutdown_signal};
 use crate::config::Settings;
 use crate::error::{Error, Result};
 
 pub async fn serve_stdio(settings: Settings) -> Result<()> {
-    let deadline = super::http::call_deadline(settings.request_timeout_secs());
-    let handler = OwnserpHandler::with_deadline(settings, Some(deadline))?;
+    let deadline = crate::client::call_deadline(settings.request_timeout_secs());
+    let handler = OwnserpHandler::start(settings, deadline).await?;
+    let (reader, writer) = stdio();
+    serve_io(handler, reader, writer, shutdown_signal()).await
+}
+
+#[doc(hidden)]
+pub async fn serve_io<R, W>(
+    handler: OwnserpHandler,
+    reader: R,
+    writer: W,
+    shutdown: impl Future<Output = ()>,
+) -> Result<()>
+where
+    R: AsyncRead + Send + Unpin + 'static,
+    W: AsyncWrite + Send + Unpin + 'static,
+{
+    let flusher = handler.clone();
+    let outcome = run_session(handler, reader, writer, shutdown).await;
+    flusher.flush_ledger().await;
+    outcome
+}
+
+async fn run_session<R, W>(
+    handler: OwnserpHandler,
+    reader: R,
+    writer: W,
+    shutdown: impl Future<Output = ()>,
+) -> Result<()>
+where
+    R: AsyncRead + Send + Unpin + 'static,
+    W: AsyncWrite + Send + Unpin + 'static,
+{
     let handler_cancel = handler.cancellation_token();
-    let mut shutdown = std::pin::pin!(shutdown_signal());
+    let mut shutdown = std::pin::pin!(shutdown);
     let service = tokio::select! {
-        result = handler.serve(stdio()) => result
+        result = handler.serve((reader, writer)) => result
             .map_err(|error| session_error("starting the stdio session", error))?,
         () = &mut shutdown => return Ok(()),
     };
@@ -51,7 +85,7 @@ mod tests {
     #[test]
     fn a_session_failure_is_an_io_error_not_a_config_error() {
         let error = session_error("running the stdio session", "the pipe closed");
-        assert_eq!(error.code(), "serper.internal_error");
+        assert_eq!(error.code(), "ownserp.internal_error");
         assert!(error.to_string().contains("running the stdio session"));
     }
 }

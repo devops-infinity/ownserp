@@ -2,7 +2,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use reqwest::Response;
-use reqwest::header::CONTENT_TYPE;
+use reqwest::header::{CONTENT_TYPE, HeaderValue};
 use secrecy::{ExposeSecret, SecretString};
 use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
@@ -13,17 +13,42 @@ use crate::cost::{Endpoint, Host};
 use crate::error::{Error, Result};
 
 const MAX_UPSTREAM_BYTES: usize = 4 * 1024 * 1024;
-const MAX_ATTEMPTS: u32 = 3;
+pub(crate) const MAX_ATTEMPTS: u32 = 3;
 const BASE_BACKOFF_MS: u64 = 250;
+const MAX_JITTER_MS: u64 = 250;
+pub(crate) const BACKOFF_BUDGET_MS: u64 = backoff_budget_ms();
 const MAX_ERROR_MESSAGE_CHARS: usize = 300;
 const CONNECT_TIMEOUT_SECS: u64 = 5;
+const API_KEY_HEADER: &str = "X-API-KEY";
+const SCRUBBED_KEY: &str = "[redacted]";
 
 #[derive(Clone)]
 pub struct SerperClient {
     http: reqwest::Client,
     api_key: Option<SecretString>,
+    api_key_header: Option<HeaderValue>,
     base_override: Option<Arc<str>>,
     attach_key: bool,
+    request_timeout_secs: u64,
+}
+
+impl std::fmt::Debug for SerperClient {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("SerperClient")
+            .field(
+                "api_key",
+                &if self.api_key.is_some() {
+                    "<set>"
+                } else {
+                    "<unset>"
+                },
+            )
+            .field("base_override", &self.base_override)
+            .field("attach_key", &self.attach_key)
+            .field("request_timeout_secs", &self.request_timeout_secs)
+            .finish_non_exhaustive()
+    }
 }
 
 impl SerperClient {
@@ -36,14 +61,19 @@ impl SerperClient {
             .tls_backend_preconfigured(tls_client_config()?)
             .build()
             .map_err(|error| Error::network("building the HTTP client", error))?;
+        let api_key = settings.api_key().cloned();
+        let api_key_header = api_key.as_ref().map(key_header).transpose()?;
         Ok(Self {
             http,
-            api_key: settings.api_key().cloned(),
+            api_key,
+            api_key_header,
             base_override: None,
             attach_key: true,
+            request_timeout_secs: settings.request_timeout_secs(),
         })
     }
 
+    #[doc(hidden)]
     pub fn with_base_url(settings: &Settings, base_url: &str) -> Result<Self> {
         let parsed =
             Url::parse(base_url).map_err(|error| Error::Config(format!("base URL: {error}")))?;
@@ -87,23 +117,30 @@ impl SerperClient {
         body: &Value,
         cancellation: &CancellationToken,
     ) -> Result<Value> {
+        self.post_within(endpoint, body, self.timeout_for(endpoint), cancellation)
+            .await
+    }
+
+    pub(crate) async fn post_within(
+        &self,
+        endpoint: Endpoint,
+        body: &Value,
+        timeout: Duration,
+        cancellation: &CancellationToken,
+    ) -> Result<Value> {
         let url = format!("{}{}", self.base_for(endpoint.host()), endpoint.path());
         let bytes = serde_json::to_vec(body).map_err(|error| Error::Json {
             context: "encoding the request body",
             source: error,
         })?;
-        self.send_with_retry(cancellation, || {
-            let mut request = self
+        self.send_with_retry(cancellation, false, || {
+            let request = self
                 .http
                 .post(&url)
+                .timeout(timeout)
                 .header(CONTENT_TYPE, "application/json")
                 .body(bytes.clone());
-            if self.attach_key
-                && let Some(api_key) = &self.api_key
-            {
-                request = request.header("X-API-KEY", api_key.expose_secret());
-            }
-            request
+            self.with_key(request)
         })
         .await
     }
@@ -115,7 +152,12 @@ impl SerperClient {
         cancellation: &CancellationToken,
     ) -> Result<Value> {
         let raw = format!("{}{}", self.base_for(endpoint.host()), endpoint.path());
-        let mut url = Url::parse(&raw)?;
+        let mut url = Url::parse(&raw).map_err(|error| {
+            Error::Config(format!(
+                "the upstream URL for {} is invalid: {error}",
+                endpoint.path()
+            ))
+        })?;
         {
             let mut pairs = url.query_pairs_mut();
             for (key, value) in query {
@@ -123,17 +165,47 @@ impl SerperClient {
             }
         }
         let requires_key = endpoint.requires_key();
-        self.send_with_retry(cancellation, || {
-            let mut request = self.http.get(url.clone());
-            if requires_key
-                && self.attach_key
-                && let Some(api_key) = &self.api_key
-            {
-                request = request.header("X-API-KEY", api_key.expose_secret());
+        let timeout = self.timeout_for(endpoint);
+        self.send_with_retry(cancellation, true, || {
+            let request = self.http.get(url.clone()).timeout(timeout);
+            if requires_key {
+                self.with_key(request)
+            } else {
+                request
             }
-            request
         })
         .await
+    }
+
+    fn attached_key(&self) -> Option<&HeaderValue> {
+        self.api_key_header.as_ref().filter(|_| self.attach_key)
+    }
+
+    fn with_key(&self, request: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
+        match self.attached_key() {
+            Some(header) => request.header(API_KEY_HEADER, header.clone()),
+            None => request,
+        }
+    }
+
+    fn scrub_key(&self, text: &str) -> String {
+        match &self.api_key {
+            Some(api_key) if !api_key.expose_secret().is_empty() => {
+                text.replace(api_key.expose_secret(), SCRUBBED_KEY)
+            }
+            _ => text.to_owned(),
+        }
+    }
+
+    pub(crate) fn default_timeout(&self) -> Duration {
+        Duration::from_secs(self.request_timeout_secs)
+    }
+
+    fn timeout_for(&self, endpoint: Endpoint) -> Duration {
+        Duration::from_secs(crate::tools::specs::endpoint_timeout_secs(
+            endpoint,
+            self.request_timeout_secs,
+        ))
     }
 
     pub async fn health(&self) -> Option<Value> {
@@ -153,12 +225,12 @@ impl SerperClient {
     }
 
     pub async fn account_probe(&self) -> Option<(u16, Option<u64>)> {
-        let api_key = self.api_key.as_ref().filter(|_| self.attach_key)?;
+        let api_key = self.attached_key()?;
         let url = format!("{}/account", self.base_for(Host::Google));
         let response = self
             .http
             .get(&url)
-            .header("X-API-KEY", api_key.expose_secret())
+            .header(API_KEY_HEADER, api_key.clone())
             .timeout(Duration::from_secs(5))
             .send()
             .await
@@ -176,13 +248,10 @@ impl SerperClient {
         Some((status, credits))
     }
 
-    pub async fn live_balance(&self) -> Option<u64> {
-        self.account_probe().await.and_then(|(_, credits)| credits)
-    }
-
     async fn send_with_retry<F>(
         &self,
         cancellation: &CancellationToken,
+        retry_server_errors: bool,
         build_request: F,
     ) -> Result<Value>
     where
@@ -197,12 +266,15 @@ impl SerperClient {
             };
             match sent {
                 Ok(response) => {
-                    if retryable_status(response.status().as_u16()) && attempt < MAX_ATTEMPTS {
+                    if retry_server_errors
+                        && retryable_status(response.status().as_u16())
+                        && attempt < MAX_ATTEMPTS
+                    {
                         pause(attempt, cancellation).await?;
                         continue;
                     }
                     return tokio::select! {
-                        result = read_response(response) => result,
+                        result = read_response(response, |text| self.scrub_key(text)) => result,
                         () = cancellation.cancelled() => Err(Error::Cancelled),
                     };
                 }
@@ -221,6 +293,17 @@ impl SerperClient {
             }
         }
     }
+}
+
+fn key_header(api_key: &SecretString) -> Result<HeaderValue> {
+    let mut header = HeaderValue::from_str(api_key.expose_secret()).map_err(|_| {
+        Error::Config(
+            "SERPER_API_KEY holds a character an HTTP header cannot carry; copy the key again"
+                .into(),
+        )
+    })?;
+    header.set_sensitive(true);
+    Ok(header)
 }
 
 fn key_allowed_for(url: &Url) -> bool {
@@ -257,6 +340,26 @@ fn retryable_error(error: &reqwest::Error) -> bool {
     error.is_connect()
 }
 
+const fn backoff_budget_ms() -> u64 {
+    let mut total = 0u64;
+    let mut attempt = 1u32;
+    while attempt < MAX_ATTEMPTS {
+        let step = BASE_BACKOFF_MS << (attempt - 1);
+        total += step + MAX_JITTER_MS;
+        attempt += 1;
+    }
+    total
+}
+
+pub(crate) fn call_deadline(request_timeout_secs: u64) -> Duration {
+    Duration::from_millis(
+        request_timeout_secs
+            .saturating_mul(u64::from(MAX_ATTEMPTS))
+            .saturating_mul(1000)
+            .saturating_add(BACKOFF_BUDGET_MS),
+    )
+}
+
 fn backoff(attempt: u32) -> Duration {
     let step = BASE_BACKOFF_MS.saturating_mul(1u64 << attempt.saturating_sub(1).min(4));
     Duration::from_millis(step.saturating_add(jitter_ms()))
@@ -272,12 +375,12 @@ async fn pause(attempt: u32, cancellation: &CancellationToken) -> Result<()> {
 fn jitter_ms() -> u64 {
     let mut bytes = [0u8; 2];
     match getrandom::fill(&mut bytes) {
-        Ok(()) => u64::from(u16::from_ne_bytes(bytes)) % 250,
+        Ok(()) => u64::from(u16::from_ne_bytes(bytes)) % MAX_JITTER_MS,
         Err(_) => 0,
     }
 }
 
-async fn read_response(response: Response) -> Result<Value> {
+async fn read_response(response: Response, scrub: impl Fn(&str) -> String) -> Result<Value> {
     let (code, bytes) = read_capped(response).await?;
     if (200..300).contains(&code) {
         return serde_json::from_slice::<Value>(&bytes).map_err(|_| Error::Upstream {
@@ -293,8 +396,8 @@ async fn read_response(response: Response) -> Result<Value> {
         .get("message")
         .and_then(Value::as_str)
         .unwrap_or_else(|| status_text(code));
-    let (message, _) =
-        crate::projection::cap(&crate::projection::sanitize(raw), MAX_ERROR_MESSAGE_CHARS);
+    let cleaned = scrub(&crate::projection::sanitize(&scrub(raw)));
+    let (message, _) = crate::projection::cap(&cleaned, MAX_ERROR_MESSAGE_CHARS);
     let exhausted = code == 400 && mentions_exhausted_credits(&message);
     if exhausted {
         return Err(Error::CreditsExhausted { message });
@@ -459,6 +562,124 @@ mod tests {
         assert!(first >= 250);
         assert!(third >= 1000);
         assert!(backoff(10).as_millis() < 5_000);
+    }
+
+    #[test]
+    fn the_backoff_budget_covers_every_pause_at_its_longest() {
+        assert_eq!(BACKOFF_BUDGET_MS, 250 + 500 + 2 * MAX_JITTER_MS);
+    }
+
+    #[test]
+    fn the_deadline_follows_the_configured_timeout_and_the_retries() {
+        assert_eq!(
+            call_deadline(10),
+            Duration::from_millis(10 * 3 * 1000 + BACKOFF_BUDGET_MS)
+        );
+    }
+
+    #[test]
+    fn a_slow_request_timeout_is_not_cut_at_the_old_120_second_deadline() {
+        assert!(call_deadline(300) > Duration::from_secs(120));
+    }
+
+    #[test]
+    fn each_endpoint_gets_its_own_request_timeout() {
+        let client = SerperClient::new(&settings()).expect("client");
+        assert_eq!(client.default_timeout(), Duration::from_secs(30));
+        assert_eq!(
+            client.timeout_for(Endpoint::Search),
+            Duration::from_secs(30)
+        );
+        assert_eq!(
+            client.timeout_for(Endpoint::Resolve),
+            Duration::from_secs(90)
+        );
+    }
+
+    #[test]
+    fn the_key_header_is_marked_sensitive() {
+        let client = SerperClient::new(&settings()).expect("client");
+        let header = client.attached_key().expect("key header");
+        assert!(header.is_sensitive());
+        assert!(!format!("{header:?}").contains("test-key"));
+        assert!(key_header(&SecretString::from("bad\u{e9}key")).is_err());
+    }
+
+    #[test]
+    fn the_key_is_scrubbed_from_upstream_text() {
+        let client = SerperClient::new(&settings()).expect("client");
+        assert_eq!(
+            client.scrub_key("key test-key is not valid; test-key"),
+            "key [redacted] is not valid; [redacted]"
+        );
+    }
+
+    async fn upstream_answering(verb: &str, route: &str, status: u16) -> wiremock::MockServer {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method(verb))
+            .and(wiremock::matchers::path(route))
+            .respond_with(
+                wiremock::ResponseTemplate::new(status)
+                    .set_body_json(json!({"message": "invalid key test-key"})),
+            )
+            .mount(&server)
+            .await;
+        server
+    }
+
+    #[tokio::test]
+    async fn a_paid_post_is_sent_once_on_a_server_error() {
+        let server = upstream_answering("POST", "/search", 502).await;
+        let client = SerperClient::with_base_url(&settings(), &server.uri()).expect("client");
+        let outcome = client
+            .post(
+                Endpoint::Search,
+                &json!({"q": "x"}),
+                &CancellationToken::new(),
+            )
+            .await;
+        assert!(matches!(outcome, Err(Error::Upstream { status: 502, .. })));
+        let requests = server.received_requests().await.expect("recording");
+        assert_eq!(
+            requests.len(),
+            1,
+            "a 502 on a paid POST must not be sent again"
+        );
+    }
+
+    #[tokio::test]
+    async fn the_free_locations_get_is_retried_on_a_server_error() {
+        let server = upstream_answering("GET", "/locations", 503).await;
+        let client = SerperClient::with_base_url(&settings(), &server.uri()).expect("client");
+        let outcome = client
+            .get(
+                Endpoint::Locations,
+                &[("q", "dhaka".to_owned())],
+                &CancellationToken::new(),
+            )
+            .await;
+        assert!(outcome.is_err());
+        let requests = server.received_requests().await.expect("recording");
+        assert_eq!(requests.len(), MAX_ATTEMPTS as usize);
+    }
+
+    #[tokio::test]
+    async fn an_upstream_message_never_echoes_the_key() {
+        let server = upstream_answering("POST", "/search", 401).await;
+        let client = SerperClient::with_base_url(&settings(), &server.uri()).expect("client");
+        let Err(error) = client
+            .post(
+                Endpoint::Search,
+                &json!({"q": "x"}),
+                &CancellationToken::new(),
+            )
+            .await
+        else {
+            panic!("a 401 must fail");
+        };
+        let text = error.to_string();
+        assert!(!text.contains("test-key"), "{text}");
+        assert!(text.contains("[redacted]"), "{text}");
     }
 
     #[tokio::test]

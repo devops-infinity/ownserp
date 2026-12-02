@@ -3,12 +3,13 @@ use std::time::Duration;
 
 use serde_json::Value;
 
-use crate::error::{Error, Result};
+use crate::error::{Error, Result, code};
 
 const OWNER: &str = "devops-infinity";
 const REPO: &str = "ownserp";
 const LATEST_URL: &str = "https://api.github.com/repos/{owner}/{repo}/releases/latest";
 const TIMEOUT_SECS: u64 = 10;
+const MAX_BODY_BYTES: usize = 64 * 1024;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UpdateStatus {
@@ -40,6 +41,10 @@ impl UpdateStatus {
                     self.current, latest
                 ),
             },
+            (Some(latest), false) if is_newer(&self.current, latest) => format!(
+                "ownserp {} is newer than the latest release ({latest})",
+                self.current
+            ),
             (Some(latest), false) => {
                 format!("ownserp {} is the latest release ({latest})", self.current)
             }
@@ -69,7 +74,7 @@ pub async fn check_for_update() -> Result<UpdateStatus> {
     let status = response.status().as_u16();
     if status == 403 || status == 429 {
         return Err(Error::Refused {
-            code: "serper.update_rate_limited",
+            code: code::UPDATE_RATE_LIMITED,
             message: "GitHub declined the release lookup, usually a rate limit".to_owned(),
             remedy: "Wait a few minutes and run the command again.",
         });
@@ -80,10 +85,11 @@ pub async fn check_for_update() -> Result<UpdateStatus> {
             message: "the GitHub release lookup failed".to_owned(),
         });
     }
-    let body: Value = response
-        .json()
-        .await
-        .map_err(|error| Error::network("reading the GitHub release", error))?;
+    let body = read_capped(response, status).await?;
+    let body: Value = serde_json::from_slice(&body).map_err(|_| Error::Upstream {
+        status,
+        message: "the GitHub release lookup answered with a body that is not JSON".to_owned(),
+    })?;
     let tag = body
         .get("tag_name")
         .and_then(Value::as_str)
@@ -91,8 +97,45 @@ pub async fn check_for_update() -> Result<UpdateStatus> {
     Ok(describe(tag.as_deref(), crate::VERSION, &current_exe()))
 }
 
+async fn read_capped(mut response: reqwest::Response, status: u16) -> Result<Vec<u8>> {
+    let too_large = || Error::Upstream {
+        status,
+        message: format!("the GitHub release answer is larger than {MAX_BODY_BYTES} bytes"),
+    };
+    if response
+        .content_length()
+        .is_some_and(|length| length > MAX_BODY_BYTES as u64)
+    {
+        return Err(too_large());
+    }
+    let mut body = Vec::new();
+    while let Some(chunk) = response
+        .chunk()
+        .await
+        .map_err(|error| Error::network("reading the GitHub release", error))?
+    {
+        if body.len().saturating_add(chunk.len()) > MAX_BODY_BYTES {
+            return Err(too_large());
+        }
+        body.extend_from_slice(&chunk);
+    }
+    Ok(body)
+}
+
+fn release_tag(tag: &str) -> Option<String> {
+    let tag = tag.trim();
+    let version = tag.strip_prefix('v').unwrap_or(tag);
+    let mut parts = version.splitn(3, '.');
+    let major = parts.next()?;
+    let minor = parts.next()?;
+    let rest = parts.next()?;
+    let patch_len = rest.bytes().take_while(u8::is_ascii_digit).count();
+    let numeric = |part: &str| !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_digit());
+    (numeric(major) && numeric(minor) && patch_len > 0).then(|| normalize_version(tag))
+}
+
 fn describe(tag: Option<&str>, current: &str, executable: &Path) -> UpdateStatus {
-    let latest = tag.map(normalize_version).filter(|tag| !tag.is_empty());
+    let latest = tag.and_then(release_tag).filter(|tag| !tag.is_empty());
     let update_available = latest
         .as_deref()
         .is_some_and(|latest| is_newer(latest, current));
@@ -113,7 +156,7 @@ fn normalize_version(tag: &str) -> String {
 fn is_newer(candidate: &str, current: &str) -> bool {
     match (parse_version(candidate), parse_version(current)) {
         (Some(candidate), Some(current)) => candidate > current,
-        _ => candidate != current,
+        _ => false,
     }
 }
 
@@ -152,7 +195,7 @@ fn upgrade_command_for(executable: &Path, container: bool) -> Option<&'static st
 }
 
 fn in_container() -> bool {
-    std::env::var("OWN_SERPER_IN_CONTAINER").as_deref() == Ok("1")
+    std::env::var("OWNSERP_IN_CONTAINER").as_deref() == Ok("1")
         || Path::new("/.dockerenv").exists()
         || Path::new("/run/.containerenv").exists()
 }
@@ -183,9 +226,41 @@ mod tests {
     }
 
     #[test]
-    fn an_unreadable_tag_compares_by_text() {
-        assert!(is_newer("nightly", "2.0.0"));
-        assert!(!is_newer("nightly", "nightly"));
+    fn only_a_version_tag_counts_as_a_release() {
+        assert_eq!(release_tag("v2.1.0").as_deref(), Some("2.1.0"));
+        assert_eq!(release_tag("2.1.0").as_deref(), Some("2.1.0"));
+        assert_eq!(release_tag("v2.1.0-rc.1").as_deref(), Some("2.1.0"));
+        for bad in [
+            "nightly",
+            "v2.1",
+            "v.2.1.0",
+            "2.x.0",
+            "v2.1.x",
+            "\u{1b}[31mv9.9.9",
+            "release-2.1.0",
+            "",
+        ] {
+            assert_eq!(release_tag(bad), None, "{bad:?}");
+        }
+        let status = describe(
+            Some("nightly"),
+            "2.0.0",
+            Path::new("/usr/local/bin/ownserp"),
+        );
+        assert!(status.latest.is_none());
+        assert!(!status.update_available);
+        assert!(status.summary().contains("could not be read"));
+        assert!(!is_newer("nightly", "2.0.0"));
+    }
+
+    #[test]
+    fn a_build_ahead_of_the_release_says_so() {
+        let status = describe(Some("v2.0.0"), "2.1.0", Path::new("/usr/local/bin/ownserp"));
+        assert!(!status.update_available);
+        assert_eq!(
+            status.summary(),
+            "ownserp 2.1.0 is newer than the latest release (2.0.0)"
+        );
     }
 
     #[test]

@@ -127,6 +127,7 @@ impl From<LocationQuery> for String {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[non_exhaustive]
 pub enum TimeFilter {
     #[serde(rename = "qdr:h")]
     Hour,
@@ -180,6 +181,7 @@ impl TimeFilter {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema, Default)]
 #[serde(rename_all = "lowercase")]
+#[non_exhaustive]
 pub enum Preset {
     Minimal,
     #[default]
@@ -189,6 +191,7 @@ pub enum Preset {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema, Default)]
 #[serde(rename_all = "lowercase")]
+#[non_exhaustive]
 pub enum TextMode {
     #[default]
     Summary,
@@ -197,6 +200,7 @@ pub enum TextMode {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema, Default)]
 #[serde(rename_all = "lowercase")]
+#[non_exhaustive]
 pub enum PackTier {
     #[default]
     Starter,
@@ -219,6 +223,7 @@ impl PackTier {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum ApiKeySource {
     Environment,
     Keychain,

@@ -1,0 +1,316 @@
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::indexing_slicing
+)]
+
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::time::Duration;
+
+use ownserp_core::{
+    Metrics, Overrides, OwnserpHandler, SKILL_URI, SerperClient, Settings, ToolContext, serve_io,
+    skill_markdown, tool_definitions,
+};
+use serde_json::{Value, json};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+static SERIAL: AtomicU32 = AtomicU32::new(0);
+const ANSWER_WAIT: Duration = Duration::from_secs(20);
+
+struct Session {
+    reader: tokio::io::Lines<BufReader<tokio::io::ReadHalf<tokio::io::DuplexStream>>>,
+    writer: tokio::io::WriteHalf<tokio::io::DuplexStream>,
+    metrics: Arc<Metrics>,
+    settings: Settings,
+    skipped: Vec<Value>,
+    directory: std::path::PathBuf,
+}
+
+impl Session {
+    async fn open(label: &str, base_url: &str) -> (Self, Value) {
+        let serial = SERIAL.fetch_add(1, Ordering::Relaxed);
+        let directory = std::env::temp_dir().join(format!(
+            "ownserp-protocol-{}-{label}-{serial}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&directory);
+        std::fs::create_dir_all(&directory).expect("temp dir");
+        let profile = directory.join("profile.toml");
+        std::fs::write(&profile, "").expect("profile");
+        let settings = Settings::load_with_keychain(
+            Overrides {
+                profile: Some(profile),
+                ledger_dir: Some(directory.clone()),
+                cache_ttl_secs: Some(0),
+                enable_batch: Some(false),
+                ..Overrides::default()
+            },
+            |name| (name == "SERPER_API_KEY").then(|| "test-key".to_owned()),
+            || Ok(None),
+        )
+        .expect("settings");
+        let mut context = ToolContext::new(settings.clone()).expect("context");
+        context.client = SerperClient::with_base_url(&settings, base_url).expect("client");
+        let handler = OwnserpHandler::from_context(context, None).expect("handler");
+        let metrics = handler.metrics();
+        let (client_side, server_side) = tokio::io::duplex(1 << 20);
+        let (server_read, server_write) = tokio::io::split(server_side);
+        tokio::spawn(serve_io(
+            handler,
+            server_read,
+            server_write,
+            std::future::pending(),
+        ));
+        let (client_read, client_write) = tokio::io::split(client_side);
+        let mut session = Self {
+            reader: BufReader::new(client_read).lines(),
+            writer: client_write,
+            metrics,
+            settings,
+            skipped: Vec::new(),
+            directory,
+        };
+        let initialized = session
+            .request(
+                0,
+                "initialize",
+                json!({
+                    "protocolVersion": "2025-11-25",
+                    "capabilities": {},
+                    "clientInfo": {"name": "protocol-test", "version": "1"}
+                }),
+            )
+            .await;
+        session
+            .send(json!({"jsonrpc": "2.0", "method": "notifications/initialized"}))
+            .await;
+        (session, initialized)
+    }
+
+    async fn send(&mut self, message: Value) {
+        let mut line = message.to_string();
+        line.push('\n');
+        self.writer.write_all(line.as_bytes()).await.expect("write");
+    }
+
+    async fn answer(&mut self, id: u64) -> Value {
+        loop {
+            let line = tokio::time::timeout(ANSWER_WAIT, self.reader.next_line())
+                .await
+                .expect("an answer in time")
+                .expect("read")
+                .expect("a line");
+            let message: Value = serde_json::from_str(&line).expect("JSON-RPC line");
+            if message.get("id") == Some(&json!(id)) {
+                return message;
+            }
+            self.skipped.push(message);
+        }
+    }
+
+    async fn request(&mut self, id: u64, method: &str, params: Value) -> Value {
+        self.send(json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params}))
+            .await;
+        self.answer(id).await
+    }
+}
+
+impl Drop for Session {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.directory);
+    }
+}
+
+const NO_UPSTREAM: &str = "http://127.0.0.1:9";
+
+#[tokio::test]
+async fn initialize_answers_with_the_protocol_version_and_every_capability() {
+    let (_session, answer) = Session::open("initialize", NO_UPSTREAM).await;
+    let result = &answer["result"];
+    assert_eq!(result["protocolVersion"], "2025-11-25", "{answer}");
+    assert_eq!(result["serverInfo"]["title"], "OwnSERP");
+    for capability in ["tools", "resources", "prompts"] {
+        assert!(
+            result["capabilities"][capability].is_object(),
+            "{capability} is not declared: {answer}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn tools_list_names_exactly_the_enabled_registry() {
+    let (mut session, _) = Session::open("tools-list", NO_UPSTREAM).await;
+    let answer = session.request(1, "tools/list", json!({})).await;
+    let mut listed: Vec<String> = answer["result"]["tools"]
+        .as_array()
+        .expect("tools")
+        .iter()
+        .map(|tool| tool["name"].as_str().expect("name").to_owned())
+        .collect();
+    let mut enabled: Vec<String> = tool_definitions(&session.settings)
+        .expect("definitions")
+        .iter()
+        .map(|tool| tool.name.to_string())
+        .collect();
+    listed.sort();
+    enabled.sort();
+    assert_eq!(listed, enabled);
+    assert!(!listed.iter().any(|name| name == "batch"));
+}
+
+#[tokio::test]
+async fn resources_list_and_read_serve_the_skill() {
+    let (mut session, _) = Session::open("resources", NO_UPSTREAM).await;
+    let listed = session.request(1, "resources/list", json!({})).await;
+    assert_eq!(
+        listed["result"]["resources"][0]["uri"], SKILL_URI,
+        "{listed}"
+    );
+    let read = session
+        .request(2, "resources/read", json!({"uri": SKILL_URI}))
+        .await;
+    assert_eq!(
+        read["result"]["contents"][0]["text"].as_str(),
+        Some(skill_markdown())
+    );
+    let missing = session
+        .request(
+            3,
+            "resources/read",
+            json!({"uri": "skill://ownserp/other.md"}),
+        )
+        .await;
+    assert_eq!(missing["error"]["code"], -32602);
+}
+
+#[tokio::test]
+async fn prompts_list_and_get_serve_the_three_prompts() {
+    let (mut session, _) = Session::open("prompts", NO_UPSTREAM).await;
+    let listed = session.request(1, "prompts/list", json!({})).await;
+    let names: Vec<&str> = listed["result"]["prompts"]
+        .as_array()
+        .expect("prompts")
+        .iter()
+        .filter_map(|prompt| prompt["name"].as_str())
+        .collect();
+    assert_eq!(
+        names,
+        ["find_sources", "local_business_lookup", "check_budget"]
+    );
+    let got = session
+        .request(
+            2,
+            "prompts/get",
+            json!({
+                "name": "local_business_lookup",
+                "arguments": {"what": "bakery", "where": "Dhaka"}
+            }),
+        )
+        .await;
+    let text = got["result"]["messages"][0]["content"]["text"]
+        .as_str()
+        .expect("prompt text");
+    assert!(
+        text.contains("locations tool") && text.contains("places tool"),
+        "{text}"
+    );
+    let unknown = session
+        .request(3, "prompts/get", json!({"name": "no_such_prompt"}))
+        .await;
+    assert_eq!(unknown["error"]["code"], -32602, "{unknown}");
+    let missing_argument = session
+        .request(
+            4,
+            "prompts/get",
+            json!({"name": "find_sources", "arguments": {}}),
+        )
+        .await;
+    assert_eq!(missing_argument["error"]["code"], -32602);
+}
+
+#[tokio::test]
+async fn an_unknown_or_disabled_tool_is_a_protocol_error_with_the_code_in_data() {
+    let (mut session, _) = Session::open("unknown-tool", NO_UPSTREAM).await;
+    let unknown = session
+        .request(
+            1,
+            "tools/call",
+            json!({"name": "no_such_tool", "arguments": {}}),
+        )
+        .await;
+    assert!(unknown.get("result").is_none(), "{unknown}");
+    assert_eq!(unknown["error"]["code"], -32602);
+    assert_eq!(unknown["error"]["data"]["code"], "ownserp.tool_not_found");
+    assert!(unknown["error"]["data"]["remedy"].is_string());
+    let disabled = session
+        .request(2, "tools/call", json!({"name": "batch", "arguments": {}}))
+        .await;
+    assert_eq!(disabled["error"]["code"], -32602, "{disabled}");
+    assert_eq!(disabled["error"]["data"]["code"], "ownserp.tool_disabled");
+}
+
+#[tokio::test]
+async fn the_free_usage_tool_returns_structured_content() {
+    let (mut session, _) = Session::open("usage", NO_UPSTREAM).await;
+    let answer = session
+        .request(1, "tools/call", json!({"name": "usage", "arguments": {}}))
+        .await;
+    let result = &answer["result"];
+    assert_ne!(result["isError"], true, "{answer}");
+    assert!(result["structuredContent"]["calls"].is_u64(), "{answer}");
+    assert!(result["structuredContent"]["credits"].is_u64(), "{answer}");
+}
+
+#[tokio::test]
+async fn a_cancelled_in_flight_call_ends_promptly() {
+    let upstream = wiremock::MockServer::start().await;
+    wiremock::Mock::given(wiremock::matchers::method("POST"))
+        .respond_with(
+            wiremock::ResponseTemplate::new(200)
+                .set_body_json(json!({"organic": []}))
+                .set_delay(Duration::from_secs(60)),
+        )
+        .mount(&upstream)
+        .await;
+    let (mut session, _) = Session::open("cancel", &upstream.uri()).await;
+    session
+        .send(json!({
+            "jsonrpc": "2.0",
+            "id": 7,
+            "method": "tools/call",
+            "params": {"name": "search", "arguments": {"q": "slow"}}
+        }))
+        .await;
+    let started = std::time::Instant::now();
+    while session.metrics.snapshot().2 == 0 {
+        assert!(started.elapsed() < ANSWER_WAIT, "the call never started");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    session
+        .send(json!({
+            "jsonrpc": "2.0",
+            "method": "notifications/cancelled",
+            "params": {"requestId": 7, "reason": "the user stopped it"}
+        }))
+        .await;
+    let cancelled_at = std::time::Instant::now();
+    while session.metrics.snapshot().2 != 0 {
+        assert!(
+            cancelled_at.elapsed() < Duration::from_secs(3),
+            "the cancelled call is still running"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let next = session
+        .request(8, "tools/call", json!({"name": "usage", "arguments": {}}))
+        .await;
+    assert_eq!(next["id"], 8, "{next}");
+    assert!(
+        !session.skipped.iter().any(|message| message["id"] == 7),
+        "a cancelled request must not be answered: {:?}",
+        session.skipped
+    );
+    assert_ne!(next["result"]["isError"], true, "{next}");
+}

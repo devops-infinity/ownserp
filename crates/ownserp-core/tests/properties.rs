@@ -60,7 +60,7 @@ fn ledger_chain_accepts_appends_and_rejects_a_tampered_line() {
     {
         let ledger = Ledger::open(&path).expect("open ledger");
         for seq in 1..=5 {
-            ledger.append(record(seq, "serper_search")).expect("append");
+            ledger.append(record(seq, "search")).expect("append");
         }
         let totals = ledger.totals().expect("totals");
         assert_eq!(totals.calls, 5);
@@ -91,8 +91,8 @@ fn rotation_archives_a_verified_ledger_and_starts_a_fresh_chain() {
     let _ = std::fs::remove_file(&path);
     {
         let ledger = Ledger::open(&path).expect("open ledger");
-        ledger.append(record(1, "serper_search")).expect("append");
-        ledger.append(record(2, "serper_news")).expect("append");
+        ledger.append(record(1, "search")).expect("append");
+        ledger.append(record(2, "news")).expect("append");
     }
     let (rows, archive) = ownserp_core::rotate(&path).expect("rotate");
     assert_eq!(rows, 2);
@@ -101,7 +101,7 @@ fn rotation_archives_a_verified_ledger_and_starts_a_fresh_chain() {
     assert_eq!(verify(&archive).expect("archive verifies"), 2);
 
     let fresh = Ledger::open(&path).expect("reopen");
-    let row = fresh.append(record(1, "serper_locations")).expect("append");
+    let row = fresh.append(record(1, "locations")).expect("append");
     assert_eq!(row.seq, 1);
     assert_eq!(row.prev, "genesis");
     std::fs::remove_dir_all(&dir).expect("cleanup");

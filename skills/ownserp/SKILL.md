@@ -1,0 +1,1 @@
+../../crates/ownserp-core/skill/SKILL.md

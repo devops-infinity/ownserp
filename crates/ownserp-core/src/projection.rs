@@ -242,387 +242,232 @@ pub(crate) fn object<'a>(raw: &'a Value, key: &str) -> Option<&'a Value> {
     raw.get(key).filter(|value| value.is_object())
 }
 
-fn snippet_for(value: &Value, preset: Preset) -> (Option<String>, bool) {
+fn tiered_text(value: &Value, key: &str, preset: Preset) -> (Option<String>, bool) {
     match preset {
         Preset::Minimal => (None, false),
-        Preset::Standard => capped_field(value, "snippet", STANDARD_FIELD_CHARS),
-        Preset::Full => (text_field(value, "snippet"), false),
+        Preset::Standard => capped_field(value, key, STANDARD_FIELD_CHARS),
+        Preset::Full => (text_field(value, key), false),
     }
 }
 
-pub(crate) fn organic(raw: &Value, preset: Preset) -> (Vec<OrganicItem>, bool) {
+fn unless_minimal<T>(preset: Preset, read: impl FnOnce() -> Option<T>) -> Option<T> {
+    if preset == Preset::Minimal {
+        None
+    } else {
+        read()
+    }
+}
+
+fn full_only<T>(preset: Preset, read: impl FnOnce() -> Option<T>) -> Option<T> {
+    if preset == Preset::Full { read() } else { None }
+}
+
+fn sanitized_array(value: &Value, key: &str) -> Option<Vec<Value>> {
+    value
+        .get(key)
+        .and_then(Value::as_array)
+        .map(|items| items.iter().map(sanitize_value).collect())
+}
+
+fn sanitized_object(value: &Value, key: &str) -> Option<Value> {
+    object(value, key).map(sanitize_value)
+}
+
+fn sanitized_non_null(value: &Value, key: &str) -> Option<Value> {
+    value
+        .get(key)
+        .filter(|inner| !inner.is_null())
+        .map(sanitize_value)
+}
+
+fn shape_items<T>(entries: &[Value], mut shape: impl FnMut(&Value) -> (T, bool)) -> (Vec<T>, bool) {
     let mut truncated = false;
-    let mut items = Vec::new();
-    for value in array(raw, "organic") {
-        let (snippet, cut) = snippet_for(value, preset);
-        truncated |= cut;
-        let sitelinks = match preset {
-            Preset::Full => value
-                .get("sitelinks")
-                .and_then(Value::as_array)
-                .map(|items| items.iter().map(sanitize_value).collect::<Vec<_>>()),
-            _ => None,
-        };
-        let attributes = match preset {
-            Preset::Full => value
-                .get("attributes")
-                .filter(|attributes| attributes.is_object())
-                .map(sanitize_value),
-            _ => None,
-        };
-        items.push(OrganicItem {
+    let items = entries
+        .iter()
+        .map(|value| {
+            let (item, cut) = shape(value);
+            truncated |= cut;
+            item
+        })
+        .collect();
+    (items, truncated)
+}
+
+pub(crate) fn organic(raw: &Value, preset: Preset) -> (Vec<OrganicItem>, bool) {
+    shape_items(array(raw, "organic"), |value| {
+        let (snippet, cut) = tiered_text(value, "snippet", preset);
+        let item = OrganicItem {
             title: text_field(value, "title"),
             link: text_field(value, "link"),
             displayed_link: text_field(value, "displayedLink"),
             snippet,
             position: integer_field(value, "position"),
-            date: match preset {
-                Preset::Minimal => None,
-                _ => text_field(value, "date"),
-            },
-            sitelinks,
-            attributes,
+            date: unless_minimal(preset, || text_field(value, "date")),
+            sitelinks: full_only(preset, || sanitized_array(value, "sitelinks")),
+            attributes: full_only(preset, || sanitized_object(value, "attributes")),
             truncated: cut.then_some(true),
-        });
-    }
-    (items, truncated)
+        };
+        (item, cut)
+    })
 }
 
 pub(crate) fn images(raw: &Value, preset: Preset) -> (Vec<ImageItem>, bool) {
-    let truncated = false;
-    let mut items = Vec::new();
-    for value in array(raw, "images") {
-        items.push(ImageItem {
+    let items = array(raw, "images")
+        .iter()
+        .map(|value| ImageItem {
             title: text_field(value, "title"),
             image_url: text_field(value, "imageUrl"),
-            thumbnail_url: match preset {
-                Preset::Minimal => None,
-                _ => text_field(value, "thumbnailUrl"),
-            },
-            image_width: match preset {
-                Preset::Minimal => None,
-                _ => integer_field(value, "imageWidth"),
-            },
-            image_height: match preset {
-                Preset::Minimal => None,
-                _ => integer_field(value, "imageHeight"),
-            },
-            thumbnail_width: match preset {
-                Preset::Full => integer_field(value, "thumbnailWidth"),
-                _ => None,
-            },
-            thumbnail_height: match preset {
-                Preset::Full => integer_field(value, "thumbnailHeight"),
-                _ => None,
-            },
-            source: match preset {
-                Preset::Minimal => None,
-                _ => text_field(value, "source"),
-            },
-            domain: match preset {
-                Preset::Minimal => None,
-                _ => text_field(value, "domain"),
-            },
-            google_url: match preset {
-                Preset::Full => text_field(value, "googleUrl"),
-                _ => None,
-            },
-            link: match preset {
-                Preset::Full => text_field(value, "link"),
-                _ => None,
-            },
+            thumbnail_url: unless_minimal(preset, || text_field(value, "thumbnailUrl")),
+            image_width: unless_minimal(preset, || integer_field(value, "imageWidth")),
+            image_height: unless_minimal(preset, || integer_field(value, "imageHeight")),
+            thumbnail_width: full_only(preset, || integer_field(value, "thumbnailWidth")),
+            thumbnail_height: full_only(preset, || integer_field(value, "thumbnailHeight")),
+            source: unless_minimal(preset, || text_field(value, "source")),
+            domain: unless_minimal(preset, || text_field(value, "domain")),
+            google_url: full_only(preset, || text_field(value, "googleUrl")),
+            link: full_only(preset, || text_field(value, "link")),
             position: integer_field(value, "position"),
             truncated: None,
-        });
-    }
-    (items, truncated)
+        })
+        .collect();
+    (items, false)
 }
 
 pub(crate) fn news(raw: &Value, preset: Preset) -> (Vec<NewsItem>, bool) {
-    let mut truncated = false;
-    let mut items = Vec::new();
-    for value in array(raw, "news") {
-        let (snippet, cut) = snippet_for(value, preset);
-        truncated |= cut;
-        items.push(NewsItem {
+    shape_items(array(raw, "news"), |value| {
+        let (snippet, cut) = tiered_text(value, "snippet", preset);
+        let item = NewsItem {
             title: text_field(value, "title"),
             link: text_field(value, "link"),
             snippet,
             date: text_field(value, "date"),
-            source: match preset {
-                Preset::Minimal => None,
-                _ => text_field(value, "source"),
-            },
-            image_url: match preset {
-                Preset::Full => text_field(value, "imageUrl"),
-                _ => None,
-            },
+            source: unless_minimal(preset, || text_field(value, "source")),
+            image_url: full_only(preset, || text_field(value, "imageUrl")),
             position: integer_field(value, "position"),
             truncated: cut.then_some(true),
-        });
-    }
-    (items, truncated)
+        };
+        (item, cut)
+    })
 }
 
 pub(crate) fn places(raw: &Value, preset: Preset) -> (Vec<PlaceItem>, bool) {
-    let mut truncated = false;
-    let mut items = Vec::new();
-    for value in array(raw, "places") {
-        let (description, cut) = match preset {
-            Preset::Standard => capped_field(value, "description", STANDARD_FIELD_CHARS),
-            Preset::Full => (text_field(value, "description"), false),
-            Preset::Minimal => (None, false),
-        };
-        truncated |= cut;
-        items.push(PlaceItem {
+    shape_items(array(raw, "places"), |value| {
+        let (description, cut) = tiered_text(value, "description", preset);
+        let item = PlaceItem {
             title: text_field(value, "title"),
             address: text_field(value, "address"),
-            latitude: match preset {
-                Preset::Minimal => None,
-                _ => number_field(value, "latitude"),
-            },
-            longitude: match preset {
-                Preset::Minimal => None,
-                _ => number_field(value, "longitude"),
-            },
+            latitude: unless_minimal(preset, || number_field(value, "latitude")),
+            longitude: unless_minimal(preset, || number_field(value, "longitude")),
             rating: number_field(value, "rating"),
-            rating_count: match preset {
-                Preset::Minimal => None,
-                _ => count_field(value, "ratingCount"),
-            },
-            kind: match preset {
-                Preset::Minimal => None,
-                _ => text_field(value, "type"),
-            },
-            price_level: match preset {
-                Preset::Minimal => None,
-                _ => text_field(value, "priceLevel"),
-            },
-            place_id: match preset {
-                Preset::Minimal => None,
-                _ => text_field(value, "placeId"),
-            },
-            fid: match preset {
-                Preset::Minimal => None,
-                _ => text_field(value, "fid"),
-            },
-            opening_hours: match preset {
-                Preset::Full => value
-                    .get("openingHours")
-                    .filter(|hours| !hours.is_null())
-                    .map(sanitize_value),
-                _ => None,
-            },
-            thumbnail_url: match preset {
-                Preset::Full => text_field(value, "thumbnailUrl"),
-                _ => None,
-            },
-            phone: match preset {
-                Preset::Minimal => None,
-                _ => text_field(value, "phone").or_else(|| text_field(value, "phoneNumber")),
-            },
-            website: match preset {
-                Preset::Minimal => None,
-                _ => text_field(value, "website"),
-            },
-            cid: match preset {
-                Preset::Standard | Preset::Full => text_field(value, "cid"),
-                Preset::Minimal => None,
-            },
-            category: match preset {
-                Preset::Full => text_field(value, "category"),
-                _ => None,
-            },
+            rating_count: unless_minimal(preset, || count_field(value, "ratingCount")),
+            kind: unless_minimal(preset, || text_field(value, "type")),
+            price_level: unless_minimal(preset, || text_field(value, "priceLevel")),
+            place_id: unless_minimal(preset, || text_field(value, "placeId")),
+            fid: unless_minimal(preset, || text_field(value, "fid")),
+            opening_hours: full_only(preset, || sanitized_non_null(value, "openingHours")),
+            thumbnail_url: full_only(preset, || text_field(value, "thumbnailUrl")),
+            phone: unless_minimal(preset, || {
+                text_field(value, "phone").or_else(|| text_field(value, "phoneNumber"))
+            }),
+            website: unless_minimal(preset, || text_field(value, "website")),
+            cid: unless_minimal(preset, || text_field(value, "cid")),
+            category: full_only(preset, || text_field(value, "category")),
             description,
-            types: match preset {
-                Preset::Full => text_array(value, "types"),
-                _ => None,
-            },
+            types: full_only(preset, || text_array(value, "types")),
             position: integer_field(value, "position"),
             truncated: cut.then_some(true),
-        });
-    }
-    (items, truncated)
+        };
+        (item, cut)
+    })
 }
 
 pub(crate) fn videos(raw: &Value, preset: Preset) -> (Vec<VideoItem>, bool) {
-    let mut truncated = false;
-    let mut items = Vec::new();
-    for value in array(raw, "videos") {
-        let (snippet, cut) = snippet_for(value, preset);
-        truncated |= cut;
-        items.push(VideoItem {
+    shape_items(array(raw, "videos"), |value| {
+        let (snippet, cut) = tiered_text(value, "snippet", preset);
+        let item = VideoItem {
             title: text_field(value, "title"),
             link: text_field(value, "link"),
             snippet,
-            duration: match preset {
-                Preset::Minimal => None,
-                _ => text_field(value, "duration"),
-            },
-            channel: match preset {
-                Preset::Minimal => None,
-                _ => text_field(value, "channel"),
-            },
-            channel_link: match preset {
-                Preset::Standard | Preset::Full => text_field(value, "channelLink"),
-                Preset::Minimal => None,
-            },
-            source: match preset {
-                Preset::Standard | Preset::Full => text_field(value, "source"),
-                Preset::Minimal => None,
-            },
+            duration: unless_minimal(preset, || text_field(value, "duration")),
+            channel: unless_minimal(preset, || text_field(value, "channel")),
+            channel_link: unless_minimal(preset, || text_field(value, "channelLink")),
+            source: unless_minimal(preset, || text_field(value, "source")),
             date: text_field(value, "date"),
-            image_url: match preset {
-                Preset::Full => text_field(value, "imageUrl"),
-                _ => None,
-            },
+            image_url: full_only(preset, || text_field(value, "imageUrl")),
             position: integer_field(value, "position"),
             truncated: cut.then_some(true),
-        });
-    }
-    (items, truncated)
+        };
+        (item, cut)
+    })
 }
 
 pub(crate) fn shopping(raw: &Value, preset: Preset) -> (Vec<ShoppingItem>, bool) {
-    let truncated = false;
-    let mut items = Vec::new();
-    for value in array(raw, "shopping") {
-        items.push(ShoppingItem {
+    let items = array(raw, "shopping")
+        .iter()
+        .map(|value| ShoppingItem {
             title: text_field(value, "title"),
             price: text_field(value, "price"),
-            rating: match preset {
-                Preset::Minimal => None,
-                _ => number_field(value, "rating"),
-            },
-            rating_count: match preset {
-                Preset::Minimal => None,
-                _ => count_field(value, "ratingCount"),
-            },
-            product_id: match preset {
-                Preset::Minimal => None,
-                _ => text_field(value, "productId"),
-            },
+            rating: unless_minimal(preset, || number_field(value, "rating")),
+            rating_count: unless_minimal(preset, || count_field(value, "ratingCount")),
+            product_id: unless_minimal(preset, || text_field(value, "productId")),
             link: text_field(value, "link"),
-            source: match preset {
-                Preset::Minimal => None,
-                _ => text_field(value, "source"),
-            },
-            delivery: match preset {
-                Preset::Minimal => None,
-                _ => text_field(value, "delivery"),
-            },
-            image_url: match preset {
-                Preset::Full => text_field(value, "imageUrl"),
-                _ => None,
-            },
+            source: unless_minimal(preset, || text_field(value, "source")),
+            delivery: unless_minimal(preset, || text_field(value, "delivery")),
+            image_url: full_only(preset, || text_field(value, "imageUrl")),
             position: integer_field(value, "position"),
             truncated: None,
-        });
-    }
-    (items, truncated)
+        })
+        .collect();
+    (items, false)
 }
 
 pub(crate) fn scholar(raw: &Value, preset: Preset) -> (Vec<ScholarItem>, bool) {
-    let mut truncated = false;
-    let mut items = Vec::new();
-    for value in array(raw, "organic") {
-        let (snippet, cut) = snippet_for(value, preset);
-        truncated |= cut;
-        items.push(ScholarItem {
-            id: match preset {
-                Preset::Full => text_field(value, "id"),
-                _ => None,
-            },
+    shape_items(array(raw, "organic"), |value| {
+        let (snippet, cut) = tiered_text(value, "snippet", preset);
+        let item = ScholarItem {
+            id: full_only(preset, || text_field(value, "id")),
             title: text_field(value, "title"),
             link: text_field(value, "link"),
             snippet,
-            publication_info: match preset {
-                Preset::Minimal => None,
-                _ => text_field(value, "publicationInfo"),
-            },
+            publication_info: unless_minimal(preset, || text_field(value, "publicationInfo")),
             year: number_or_text(value, "year"),
-            cited_by: match preset {
-                Preset::Minimal => None,
-                _ => count_field(value, "citedBy"),
-            },
-            pdf_url: match preset {
-                Preset::Full => text_field(value, "pdfUrl"),
-                _ => None,
-            },
-            cluster_id: match preset {
-                Preset::Full => text_field(value, "clusterId"),
-                _ => None,
-            },
-            versions: match preset {
-                Preset::Full => value
-                    .get("versions")
-                    .and_then(Value::as_array)
-                    .map(|items| items.iter().map(sanitize_value).collect()),
-                _ => None,
-            },
+            cited_by: unless_minimal(preset, || count_field(value, "citedBy")),
+            pdf_url: full_only(preset, || text_field(value, "pdfUrl")),
+            cluster_id: full_only(preset, || text_field(value, "clusterId")),
+            versions: full_only(preset, || sanitized_array(value, "versions")),
             position: integer_field(value, "position"),
             truncated: cut.then_some(true),
-        });
-    }
-    (items, truncated)
+        };
+        (item, cut)
+    })
 }
 
 pub(crate) fn patents(raw: &Value, preset: Preset) -> (Vec<PatentItem>, bool) {
-    let mut truncated = false;
     let entries = if array(raw, "patents").is_empty() {
         array(raw, "organic")
     } else {
         array(raw, "patents")
     };
-    let mut items = Vec::new();
-    for value in entries {
-        let (snippet, cut) = snippet_for(value, preset);
-        truncated |= cut;
-        items.push(PatentItem {
+    shape_items(entries, |value| {
+        let (snippet, cut) = tiered_text(value, "snippet", preset);
+        let item = PatentItem {
             title: text_field(value, "title"),
             link: text_field(value, "link"),
             snippet,
-            assignee: match preset {
-                Preset::Minimal => None,
-                _ => text_field(value, "assignee"),
-            },
-            inventor: match preset {
-                Preset::Minimal => None,
-                _ => text_field(value, "inventor"),
-            },
-            language: match preset {
-                Preset::Minimal => None,
-                _ => text_field(value, "language"),
-            },
-            publication_date: match preset {
-                Preset::Minimal => None,
-                _ => text_field(value, "publicationDate"),
-            },
+            assignee: unless_minimal(preset, || text_field(value, "assignee")),
+            inventor: unless_minimal(preset, || text_field(value, "inventor")),
+            language: unless_minimal(preset, || text_field(value, "language")),
+            publication_date: unless_minimal(preset, || text_field(value, "publicationDate")),
             publication_number: text_field(value, "publicationNumber"),
-            filing_date: match preset {
-                Preset::Minimal => None,
-                _ => text_field(value, "filingDate"),
-            },
-            grant_date: match preset {
-                Preset::Minimal => None,
-                _ => text_field(value, "grantDate"),
-            },
-            priority_date: match preset {
-                Preset::Standard | Preset::Full => text_field(value, "priorityDate"),
-                Preset::Minimal => None,
-            },
-            figures: match preset {
-                Preset::Full => value
-                    .get("figures")
-                    .and_then(Value::as_array)
-                    .map(|items| items.iter().map(sanitize_value).collect()),
-                _ => None,
-            },
+            filing_date: unless_minimal(preset, || text_field(value, "filingDate")),
+            grant_date: unless_minimal(preset, || text_field(value, "grantDate")),
+            priority_date: unless_minimal(preset, || text_field(value, "priorityDate")),
+            figures: full_only(preset, || sanitized_array(value, "figures")),
             position: integer_field(value, "position"),
             truncated: cut.then_some(true),
-        });
-    }
-    (items, truncated)
+        };
+        (item, cut)
+    })
 }
 
 pub(crate) fn suggestions(raw: &Value) -> Vec<Suggestion> {
@@ -645,30 +490,21 @@ pub(crate) fn suggestions(raw: &Value) -> Vec<Suggestion> {
 }
 
 pub(crate) fn reviews(raw: &Value, preset: Preset) -> (Vec<ReviewItem>, bool) {
-    let mut truncated = false;
-    let mut items = Vec::new();
-    for value in array(raw, "reviews") {
-        let (snippet, cut) = snippet_for(value, preset);
-        truncated |= cut;
-        items.push(ReviewItem {
+    shape_items(array(raw, "reviews"), |value| {
+        let (snippet, cut) = tiered_text(value, "snippet", preset);
+        let item = ReviewItem {
             rating: number_field(value, "rating"),
             date: text_field(value, "date"),
             snippet,
-            author: match preset {
-                Preset::Standard | Preset::Full => {
-                    text_field(value, "author").or_else(|| reviewer_name(value))
-                }
-                Preset::Minimal => None,
-            },
-            title: match preset {
-                Preset::Standard | Preset::Full => text_field(value, "title"),
-                Preset::Minimal => None,
-            },
+            author: unless_minimal(preset, || {
+                text_field(value, "author").or_else(|| reviewer_name(value))
+            }),
+            title: unless_minimal(preset, || text_field(value, "title")),
             position: integer_field(value, "position"),
             truncated: cut.then_some(true),
-        });
-    }
-    (items, truncated)
+        };
+        (item, cut)
+    })
 }
 
 pub(crate) fn lens(raw: &Value, preset: Preset) -> (Vec<LensItem>, bool) {
@@ -677,26 +513,19 @@ pub(crate) fn lens(raw: &Value, preset: Preset) -> (Vec<LensItem>, bool) {
     } else {
         "visualMatches"
     };
-    let truncated = false;
-    let mut items = Vec::new();
-    for value in array(raw, key) {
-        items.push(LensItem {
+    let items = array(raw, key)
+        .iter()
+        .map(|value| LensItem {
             title: text_field(value, "title"),
-            image_url: match preset {
-                Preset::Minimal => None,
-                _ => text_field(value, "imageUrl"),
-            },
+            image_url: unless_minimal(preset, || text_field(value, "imageUrl")),
             link: text_field(value, "link"),
             source: text_field(value, "source"),
-            thumbnail_url: match preset {
-                Preset::Minimal => None,
-                _ => text_field(value, "thumbnailUrl"),
-            },
+            thumbnail_url: unless_minimal(preset, || text_field(value, "thumbnailUrl")),
             position: integer_field(value, "position"),
             truncated: None,
-        });
-    }
-    (items, truncated)
+        })
+        .collect();
+    (items, false)
 }
 
 pub(crate) fn locations(raw: &Value) -> Vec<LocationItem> {
@@ -716,11 +545,15 @@ pub(crate) fn locations(raw: &Value) -> Vec<LocationItem> {
         .collect()
 }
 
+const GOOGLE_REDIRECT_PREFIX: &str = "https://www.google.com/goto";
+
 pub(crate) fn holds_goto_link(value: &Value) -> bool {
     match value {
-        Value::String(text) => text.contains("google.com/goto"),
         Value::Array(items) => items.iter().any(holds_goto_link),
-        Value::Object(map) => map.values().any(holds_goto_link),
+        Value::Object(map) => map.iter().any(|(key, field)| match field {
+            Value::String(text) => key == "link" && text.starts_with(GOOGLE_REDIRECT_PREFIX),
+            other => holds_goto_link(other),
+        }),
         _ => false,
     }
 }
@@ -775,7 +608,7 @@ pub(crate) fn resolved_links(raw: &Value, sent: &[String]) -> (Vec<ResolvedLink>
     (items, retry_after)
 }
 
-#[derive(Default)]
+#[derive(Debug, Default)]
 pub struct SearchSections {
     pub knowledge_graph: Option<KnowledgeGraph>,
     pub answer_box: Option<AnswerBox>,
@@ -791,11 +624,7 @@ pub fn search_sections(raw: &Value, preset: Preset) -> SearchSections {
     }
     let mut truncated = false;
     let knowledge_graph = object(raw, "knowledgeGraph").map(|value| {
-        let (description, cut) = match preset {
-            Preset::Standard => capped_field(value, "description", STANDARD_FIELD_CHARS),
-            Preset::Full => (text_field(value, "description"), false),
-            Preset::Minimal => (None, false),
-        };
+        let (description, cut) = tiered_text(value, "description", preset);
         truncated |= cut;
         KnowledgeGraph {
             title: text_field(value, "title"),
@@ -805,27 +634,13 @@ pub fn search_sections(raw: &Value, preset: Preset) -> SearchSections {
             description,
             description_source: text_field(value, "descriptionSource"),
             description_link: text_field(value, "descriptionLink"),
-            attributes: match preset {
-                Preset::Full => value
-                    .get("attributes")
-                    .filter(|attributes| attributes.is_object())
-                    .map(sanitize_value),
-                _ => None,
-            },
+            attributes: full_only(preset, || sanitized_object(value, "attributes")),
             truncated: cut.then_some(true),
         }
     });
     let answer_box = object(raw, "answerBox").map(|value| {
-        let (answer, answer_cut) = match preset {
-            Preset::Standard => capped_field(value, "answer", STANDARD_FIELD_CHARS),
-            Preset::Full => (text_field(value, "answer"), false),
-            Preset::Minimal => (None, false),
-        };
-        let (snippet, snippet_cut) = match preset {
-            Preset::Standard => capped_field(value, "snippet", STANDARD_FIELD_CHARS),
-            Preset::Full => (text_field(value, "snippet"), false),
-            Preset::Minimal => (None, false),
-        };
+        let (answer, answer_cut) = tiered_text(value, "answer", preset);
+        let (snippet, snippet_cut) = tiered_text(value, "snippet", preset);
         let cut = answer_cut || snippet_cut;
         truncated |= cut;
         AnswerBox {
@@ -850,11 +665,7 @@ pub fn search_sections(raw: &Value, preset: Preset) -> SearchSections {
                 .iter()
                 .take(limit)
                 .map(|value| {
-                    let (snippet, cut) = match preset {
-                        Preset::Standard => capped_field(value, "snippet", STANDARD_FIELD_CHARS),
-                        Preset::Full => (text_field(value, "snippet"), false),
-                        Preset::Minimal => (None, false),
-                    };
+                    let (snippet, cut) = tiered_text(value, "snippet", preset);
                     truncated |= cut;
                     PeopleAlsoAsk {
                         question: text_field(value, "question"),
@@ -891,13 +702,7 @@ pub fn search_sections(raw: &Value, preset: Preset) -> SearchSections {
             }
         }
     };
-    let search_parameters = match preset {
-        Preset::Full => raw
-            .get("searchParameters")
-            .filter(|parameters| !parameters.is_null())
-            .map(sanitize_value),
-        _ => None,
-    };
+    let search_parameters = full_only(preset, || sanitized_non_null(raw, "searchParameters"));
     SearchSections {
         knowledge_graph,
         answer_box,
@@ -908,15 +713,16 @@ pub fn search_sections(raw: &Value, preset: Preset) -> SearchSections {
     }
 }
 
-pub struct ScrapeContent {
-    pub markdown: Option<String>,
-    pub text: Option<String>,
-    pub title: Option<String>,
-    pub credits: Option<u32>,
-    pub images: Option<Vec<String>>,
-    pub links: Option<Vec<String>>,
-    pub videos: Option<Vec<String>>,
-    pub truncated: bool,
+#[derive(Debug)]
+pub(crate) struct ScrapeContent {
+    pub(crate) markdown: Option<String>,
+    pub(crate) text: Option<String>,
+    pub(crate) title: Option<String>,
+    pub(crate) credits: Option<u32>,
+    pub(crate) images: Option<Vec<String>>,
+    pub(crate) links: Option<Vec<String>>,
+    pub(crate) videos: Option<Vec<String>>,
+    pub(crate) truncated: bool,
 }
 
 pub(crate) fn scrape_content(raw: &Value, preset: Preset) -> ScrapeContent {
@@ -928,28 +734,16 @@ pub(crate) fn scrape_content(raw: &Value, preset: Preset) -> ScrapeContent {
         Some(capped)
     };
     let markdown = capped_text("markdown");
-    let text = match preset {
-        Preset::Minimal => None,
-        _ => capped_text("text"),
-    };
+    let text = unless_minimal(preset, || capped_text("text"));
     let text = if text == markdown { None } else { text };
     ScrapeContent {
         markdown,
         text,
         title: text_field(raw, "title"),
         credits: integer_field(raw, "credits"),
-        images: match preset {
-            Preset::Minimal => None,
-            _ => text_array(raw, "images"),
-        },
-        links: match preset {
-            Preset::Minimal => None,
-            _ => text_array(raw, "links"),
-        },
-        videos: match preset {
-            Preset::Full => text_array(raw, "videos"),
-            _ => None,
-        },
+        images: unless_minimal(preset, || text_array(raw, "images")),
+        links: unless_minimal(preset, || text_array(raw, "links")),
+        videos: full_only(preset, || text_array(raw, "videos")),
         truncated,
     }
 }
@@ -1749,6 +1543,32 @@ mod tests {
             Some("https://en.wikipedia.org/wiki/Apple_Inc.")
         );
         assert_eq!(items[1].resolved.as_deref(), Some("https://www.apple.com/"));
+    }
+
+    #[test]
+    fn only_a_link_field_with_the_redirect_prefix_counts_as_a_goto_link() {
+        let real = serde_json::json!({
+            "organic": [{"link": "https://www.google.com/goto?url=CAESa", "sitelinks": []}]
+        });
+        assert!(holds_goto_link(&real));
+        let nested = serde_json::json!({
+            "organic": [{"sitelinks": [{"link": "https://www.google.com/goto?url=b"}]}]
+        });
+        assert!(holds_goto_link(&nested));
+        let in_snippet = serde_json::json!({
+            "organic": [{
+                "link": "https://example.org/",
+                "snippet": "see https://www.google.com/goto?url=x for more",
+                "title": "google.com/goto"
+            }]
+        });
+        assert!(!holds_goto_link(&in_snippet));
+        let other_host = serde_json::json!({
+            "organic": [{"link": "https://evil.example/google.com/goto?url=x"}]
+        });
+        assert!(!holds_goto_link(&other_host));
+        let plain_string = serde_json::json!(["https://www.google.com/goto?url=x"]);
+        assert!(!holds_goto_link(&plain_string));
     }
 
     #[test]

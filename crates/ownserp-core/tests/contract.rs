@@ -10,14 +10,14 @@ use ownserp_core::{Overrides, SerperClient, Settings, ToolContext};
 mod contexts {
     use super::*;
 
-    pub(crate) fn context(label: &str, base_url: &str, cache_ttl: u64) -> ToolContext {
-        context_with(label, base_url, cache_ttl, false)
+    pub(crate) fn context(label: &str, base_url: &str, cache_ttl_secs: u64) -> ToolContext {
+        context_with(label, base_url, cache_ttl_secs, false)
     }
 
     pub(crate) fn context_with(
         label: &str,
         base_url: &str,
-        cache_ttl: u64,
+        cache_ttl_secs: u64,
         enable_batch: bool,
     ) -> ToolContext {
         let dir =
@@ -28,11 +28,34 @@ mod contexts {
         let settings = Settings::load(Overrides {
             profile: Some(profile),
             ledger_dir: Some(dir),
-            cache_ttl_secs: Some(cache_ttl),
+            cache_ttl_secs: Some(cache_ttl_secs),
             enable_batch: Some(enable_batch),
             ..Overrides::default()
         })
         .expect("settings load");
+        connected(settings, base_url)
+    }
+
+    pub(crate) fn context_with_profile(
+        label: &str,
+        base_url: &str,
+        profile_text: &str,
+    ) -> ToolContext {
+        let dir = std::env::temp_dir().join(format!("ownserp-{label}-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let profile = dir.join("profile.toml");
+        std::fs::write(&profile, profile_text).expect("profile");
+        let settings = Settings::load(Overrides {
+            profile: Some(profile),
+            ledger_dir: Some(dir.join("ledger")),
+            cache_ttl_secs: Some(0),
+            ..Overrides::default()
+        })
+        .expect("settings");
+        connected(settings, base_url)
+    }
+
+    fn connected(settings: Settings, base_url: &str) -> ToolContext {
         let client = SerperClient::with_base_url(&settings, base_url).expect("client");
         let mut context = ToolContext::new(settings).expect("context");
         context.client = client;
@@ -40,7 +63,7 @@ mod contexts {
     }
 }
 
-use contexts::{context, context_with};
+use contexts::{context, context_with, context_with_profile};
 use ownserp_core::call_tool;
 use ownserp_core::{AnswerBox, KnowledgeGraph, OrganicItem, PeopleAlsoAsk};
 use serde_json::{Map, Value, json};
@@ -227,6 +250,55 @@ fn error_code(value: &Value) -> Option<&str> {
         .and_then(Value::as_str)
 }
 
+fn error_message(value: &Value) -> &str {
+    value
+        .pointer("/structuredContent/message")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+}
+
+async fn call(ctx: &ToolContext, tool: &str, args: Value) -> Value {
+    let args = arguments(args);
+    let result = call_tool(ctx, tool, Some(&args), &CancellationToken::new()).await;
+    result_json(&result)
+}
+
+async fn mount(server: &MockServer, verb: &str, route: &str, response: ResponseTemplate) {
+    Mock::given(method(verb))
+        .and(path(route))
+        .respond_with(response)
+        .mount(server)
+        .await;
+}
+
+async fn serve(verb: &str, route: &str, response: ResponseTemplate) -> MockServer {
+    let server = MockServer::start().await;
+    mount(&server, verb, route, response).await;
+    server
+}
+
+async fn assert_booked_free_and_counted(ctx: &ToolContext, failure: &str) {
+    let ledger = std::fs::read_to_string(ctx.ledger.path()).expect("ledger");
+    assert!(
+        ledger.contains("\"credits_actual\":0"),
+        "{failure} must be booked at zero: {ledger}"
+    );
+
+    let body = call(ctx, "usage", json!({})).await;
+    assert_eq!(
+        body.pointer("/structuredContent/credits")
+            .and_then(Value::as_u64),
+        Some(0),
+        "{failure} must not spend credits"
+    );
+    assert_eq!(
+        body.pointer("/structuredContent/calls")
+            .and_then(Value::as_u64),
+        Some(1),
+        "{failure} is still one recorded call"
+    );
+}
+
 #[tokio::test]
 async fn search_returns_a_typed_envelope_with_cost() {
     let server = MockServer::start().await;
@@ -237,15 +309,7 @@ async fn search_returns_a_typed_envelope_with_cost() {
         .mount(&server)
         .await;
     let ctx = context("search", &server.uri(), 0);
-    let args = arguments(json!({"q": "apple inc", "num": 10}));
-    let result = call_tool(
-        &ctx,
-        "serper_search",
-        Some(&args),
-        &CancellationToken::new(),
-    )
-    .await;
-    let value = result_json(&result);
+    let value = call(&ctx, "search", json!({"q": "apple inc", "num": 10})).await;
     assert_eq!(value.get("isError"), Some(&Value::Bool(false)));
     let body = value.get("structuredContent").expect("structured content");
     assert_eq!(
@@ -279,22 +343,19 @@ async fn search_returns_a_typed_envelope_with_cost() {
 
 #[tokio::test]
 async fn minimal_preset_drops_snippets_and_sections() {
-    let server = MockServer::start().await;
-    Mock::given(method("POST"))
-        .and(path("/search"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(fixture()))
-        .mount(&server)
-        .await;
-    let ctx = context("minimal", &server.uri(), 0);
-    let args = arguments(json!({"q": "apple inc", "fields": "minimal"}));
-    let result = call_tool(
-        &ctx,
-        "serper_search",
-        Some(&args),
-        &CancellationToken::new(),
+    let server = serve(
+        "POST",
+        "/search",
+        ResponseTemplate::new(200).set_body_json(fixture()),
     )
     .await;
-    let value = result_json(&result);
+    let ctx = context("minimal", &server.uri(), 0);
+    let value = call(
+        &ctx,
+        "search",
+        json!({"q": "apple inc", "fields": "minimal"}),
+    )
+    .await;
     let body = value.get("structuredContent").expect("structured content");
     assert!(body.get("knowledgeGraph").is_none());
     assert!(body.get("relatedSearches").is_none());
@@ -311,73 +372,55 @@ async fn unknown_arguments_are_rejected_before_any_request() {
         .mount(&server)
         .await;
     let ctx = context("unknown", &server.uri(), 0);
-    let args = arguments(json!({"q": "apple inc", "bogus": true}));
-    let result = call_tool(
-        &ctx,
-        "serper_search",
-        Some(&args),
-        &CancellationToken::new(),
-    )
-    .await;
-    let value = result_json(&result);
+    let value = call(&ctx, "search", json!({"q": "apple inc", "bogus": true})).await;
     assert_eq!(value.get("isError"), Some(&Value::Bool(true)));
-    assert_eq!(error_code(&value), Some("serper.bad_request"));
+    assert_eq!(error_code(&value), Some("ownserp.bad_request"));
+    let message = value
+        .pointer("/structuredContent/message")
+        .and_then(Value::as_str)
+        .expect("message");
+    assert!(message.contains("unknown argument bogus"), "{message}");
+    assert_eq!(
+        value
+            .pointer("/structuredContent/isRetryable")
+            .and_then(Value::as_bool),
+        Some(false)
+    );
 }
 
 #[tokio::test]
 async fn upstream_auth_failure_maps_to_a_stable_error_code() {
-    let server = MockServer::start().await;
-    Mock::given(method("POST"))
-        .and(path("/search"))
-        .respond_with(ResponseTemplate::new(401).set_body_json(json!({"message": "Unauthorized"})))
-        .mount(&server)
-        .await;
-    let ctx = context("auth", &server.uri(), 0);
-    let args = arguments(json!({"q": "apple inc"}));
-    let result = call_tool(
-        &ctx,
-        "serper_search",
-        Some(&args),
-        &CancellationToken::new(),
+    let server = serve(
+        "POST",
+        "/search",
+        ResponseTemplate::new(401).set_body_json(json!({"message": "Unauthorized"})),
     )
     .await;
-    let value = result_json(&result);
-    assert_eq!(error_code(&value), Some("serper.auth_failed"));
-    let message = value
-        .pointer("/structuredContent/message")
-        .and_then(Value::as_str)
-        .unwrap_or_default();
+    let ctx = context("auth", &server.uri(), 0);
+    let value = call(&ctx, "search", json!({"q": "apple inc"})).await;
+    assert_eq!(error_code(&value), Some("ownserp.auth_failed"));
+    let message = error_message(&value);
     assert!(message.contains("401"));
 }
 
 #[tokio::test]
 async fn every_call_lands_in_the_ledger_chain() {
-    let server = MockServer::start().await;
-    Mock::given(method("POST"))
-        .and(path("/search"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(fixture()))
-        .mount(&server)
-        .await;
-    let ctx = context("ledger", &server.uri(), 0);
-    let args = arguments(json!({"q": "apple inc"}));
-    call_tool(
-        &ctx,
-        "serper_search",
-        Some(&args),
-        &CancellationToken::new(),
+    let server = serve(
+        "POST",
+        "/search",
+        ResponseTemplate::new(200).set_body_json(fixture()),
     )
     .await;
-    let path = ctx.ledger.path().expect("ledger path");
+    let ctx = context("ledger", &server.uri(), 0);
+    call(&ctx, "search", json!({"q": "apple inc"})).await;
+    let path = ctx.ledger.path().to_owned();
     let rows = ownserp_core::verify(&path).expect("chain verifies");
     assert_eq!(rows, 1);
     let totals = ctx.ledger.totals().expect("totals");
     assert_eq!(totals.calls, 1);
     assert_eq!(totals.credits, 1);
     assert_eq!(
-        totals
-            .per_tool
-            .get("serper_search")
-            .map(|entry| entry.calls),
+        totals.per_tool.get("search").map(|entry| entry.calls),
         Some(1)
     );
 }
@@ -392,23 +435,8 @@ async fn a_cache_hit_costs_nothing_and_says_so() {
         .mount(&server)
         .await;
     let ctx = context("cache", &server.uri(), 60);
-    let args = arguments(json!({"q": "apple inc"}));
-    let first = call_tool(
-        &ctx,
-        "serper_search",
-        Some(&args),
-        &CancellationToken::new(),
-    )
-    .await;
-    let second = call_tool(
-        &ctx,
-        "serper_search",
-        Some(&args),
-        &CancellationToken::new(),
-    )
-    .await;
-    let first = result_json(&first);
-    let second = result_json(&second);
+    let first = call(&ctx, "search", json!({"q": "apple inc"})).await;
+    let second = call(&ctx, "search", json!({"q": "apple inc"})).await;
     assert_eq!(
         first
             .pointer("/structuredContent/cost/credits")
@@ -445,15 +473,8 @@ async fn a_reported_credit_count_is_not_charged_again_on_a_cache_hit() {
         .mount(&server)
         .await;
     let ctx = context("cache-credits", &server.uri(), 60);
-    let args = arguments(json!({"q": "apple inc"}));
     for _ in 0..2 {
-        call_tool(
-            &ctx,
-            "serper_search",
-            Some(&args),
-            &CancellationToken::new(),
-        )
-        .await;
+        call(&ctx, "search", json!({"q": "apple inc"})).await;
     }
     let totals = ctx.ledger.totals().expect("totals");
     assert_eq!(totals.cache_hits, 1);
@@ -462,10 +483,10 @@ async fn a_reported_credit_count_is_not_charged_again_on_a_cache_hit() {
 
 #[tokio::test]
 async fn locations_are_free_and_unauthenticated() {
-    let server = MockServer::start().await;
-    Mock::given(method("GET"))
-        .and(path("/locations"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(json!([
+    let server = serve(
+        "GET",
+        "/locations",
+        ResponseTemplate::new(200).set_body_json(json!([
             {
                 "name": "Dhaka, Bangladesh",
                 "canonicalName": "Dhaka,Bangladesh",
@@ -473,19 +494,11 @@ async fn locations_are_free_and_unauthenticated() {
                 "countryCode": "BD",
                 "targetType": "City"
             }
-        ])))
-        .mount(&server)
-        .await;
-    let ctx = context("locations", &server.uri(), 0);
-    let args = arguments(json!({"q": "dhaka"}));
-    let result = call_tool(
-        &ctx,
-        "serper_locations",
-        Some(&args),
-        &CancellationToken::new(),
+        ])),
     )
     .await;
-    let value = result_json(&result);
+    let ctx = context("locations", &server.uri(), 0);
+    let value = call(&ctx, "locations", json!({"q": "dhaka"})).await;
     assert_eq!(value.get("isError"), Some(&Value::Bool(false)));
     let body = value.get("structuredContent").expect("structured content");
     assert_eq!(
@@ -500,39 +513,33 @@ async fn locations_are_free_and_unauthenticated() {
 }
 
 #[tokio::test]
-async fn a_search_answers_with_the_real_links_by_default() {
-    let server = MockServer::start().await;
-    Mock::given(method("POST"))
-        .and(path("/search"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+async fn a_search_answers_with_the_destination_links_by_default() {
+    let server = serve(
+        "POST",
+        "/search",
+        ResponseTemplate::new(200).set_body_json(json!({
             "organic": [
                 {"title": "Apple", "link": "https://www.apple.com/", "position": 1},
                 {"title": "Wikipedia", "link": "https://www.google.com/goto?url=CAESa", "position": 2}
             ],
             "credits": 1
-        })))
-        .mount(&server)
-        .await;
-    Mock::given(method("POST"))
-        .and(path("/resolve"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+        })),
+    )
+    .await;
+    mount(
+        &server,
+        "POST",
+        "/resolve",
+        ResponseTemplate::new(200).set_body_json(json!({
             "organic": [
                 {"title": "Apple", "link": "https://www.apple.com/", "position": 1},
                 {"title": "Wikipedia", "link": "https://en.wikipedia.org/wiki/Apple_Inc.", "position": 2}
             ]
-        })))
-        .mount(&server)
-        .await;
-    let ctx = context("auto-resolve", &server.uri(), 0);
-    let args = arguments(json!({"q": "apple"}));
-    let result = call_tool(
-        &ctx,
-        "serper_search",
-        Some(&args),
-        &CancellationToken::new(),
+        })),
     )
     .await;
-    let value = result_json(&result);
+    let ctx = context("auto-resolve", &server.uri(), 0);
+    let value = call(&ctx, "search", json!({"q": "apple"})).await;
     assert_eq!(value.get("isError"), Some(&Value::Bool(false)));
     let body = value.get("structuredContent").expect("structured content");
     assert_eq!(
@@ -547,27 +554,19 @@ async fn a_search_answers_with_the_real_links_by_default() {
 
 #[tokio::test]
 async fn a_search_leaves_the_redirects_when_resolution_is_off() {
-    let server = MockServer::start().await;
-    Mock::given(method("POST"))
-        .and(path("/search"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+    let server = serve(
+        "POST",
+        "/search",
+        ResponseTemplate::new(200).set_body_json(json!({
             "organic": [
                 {"title": "Wikipedia", "link": "https://www.google.com/goto?url=CAESa", "position": 1}
             ],
             "credits": 1
-        })))
-        .mount(&server)
-        .await;
-    let ctx = context("auto-resolve-off", &server.uri(), 0);
-    let args = arguments(json!({"q": "apple", "resolve_links": false}));
-    let result = call_tool(
-        &ctx,
-        "serper_search",
-        Some(&args),
-        &CancellationToken::new(),
+        })),
     )
     .await;
-    let value = result_json(&result);
+    let ctx = context("auto-resolve-off", &server.uri(), 0);
+    let value = call(&ctx, "search", json!({"q": "apple", "resolveLinks": false})).await;
     let body = value.get("structuredContent").expect("structured content");
     assert_eq!(
         body.pointer("/results/0/link").and_then(Value::as_str),
@@ -577,31 +576,28 @@ async fn a_search_leaves_the_redirects_when_resolution_is_off() {
 
 #[tokio::test]
 async fn resolve_turns_google_links_into_destinations_for_free() {
-    let server = MockServer::start().await;
-    Mock::given(method("POST"))
-        .and(path("/resolve"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+    let server = serve(
+        "POST",
+        "/resolve",
+        ResponseTemplate::new(200).set_body_json(json!({
             "organic": [
                 {"title": "Apple Inc. - Wikipedia", "link": "https://en.wikipedia.org/wiki/Apple_Inc."},
                 {"title": "Apple", "link": "https://www.google.com/goto?url=CAESb"}
             ],
             "retryAfter": 20
-        })))
-        .mount(&server)
-        .await;
-    let ctx = context("resolve", &server.uri(), 0);
-    let args = arguments(json!({"links": [
-        "https://www.google.com/goto?url=CAESa",
-        "https://www.google.com/goto?url=CAESb"
-    ]}));
-    let result = call_tool(
-        &ctx,
-        "serper_resolve",
-        Some(&args),
-        &CancellationToken::new(),
+        })),
     )
     .await;
-    let value = result_json(&result);
+    let ctx = context("resolve", &server.uri(), 0);
+    let value = call(
+        &ctx,
+        "resolve",
+        json!({"links": [
+            "https://www.google.com/goto?url=CAESa",
+            "https://www.google.com/goto?url=CAESb"
+        ]}),
+    )
+    .await;
     assert_eq!(value.get("isError"), Some(&Value::Bool(false)));
     let body = value.get("structuredContent").expect("structured content");
     assert_eq!(
@@ -624,25 +620,17 @@ async fn resolve_turns_google_links_into_destinations_for_free() {
 
 #[tokio::test]
 async fn scrape_reports_the_credits_the_response_names() {
-    let server = MockServer::start().await;
-    Mock::given(method("POST"))
-        .and(path("/"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+    let server = serve(
+        "POST",
+        "/",
+        ResponseTemplate::new(200).set_body_json(json!({
             "markdown": "# Example\n\nBody text.",
             "credits": 6
-        })))
-        .mount(&server)
-        .await;
-    let ctx = context("scrape", &server.uri(), 0);
-    let args = arguments(json!({"url": "https://example.org/page"}));
-    let result = call_tool(
-        &ctx,
-        "serper_scrape",
-        Some(&args),
-        &CancellationToken::new(),
+        })),
     )
     .await;
-    let value = result_json(&result);
+    let ctx = context("scrape", &server.uri(), 0);
+    let value = call(&ctx, "scrape", json!({"url": "https://example.org/page"})).await;
     let body = value.get("structuredContent").expect("structured content");
     assert_eq!(body.get("credits").and_then(Value::as_u64), Some(6));
     assert_eq!(
@@ -665,16 +653,13 @@ async fn a_disabled_batch_tool_is_refused() {
         .mount(&server)
         .await;
     let ctx = context("batchoff", &server.uri(), 0);
-    let args = arguments(json!({"kind": "search", "queries": [{"q": "a"}]}));
-    let result = call_tool(
+    let value = call(
         &ctx,
-        "serper_search_batch",
-        Some(&args),
-        &CancellationToken::new(),
+        "batch",
+        json!({"kind": "search", "queries": [{"q": "a"}]}),
     )
     .await;
-    let value = result_json(&result);
-    assert_eq!(error_code(&value), Some("serper.tool_disabled"));
+    assert_eq!(error_code(&value), Some("ownserp.tool_disabled"));
     assert!(
         value.to_string().contains("enable_batch"),
         "the refusal must name the switch: {value}"
@@ -689,30 +674,15 @@ async fn scraping_above_the_ceiling_is_refused_before_spending() {
         .expect(0)
         .mount(&server)
         .await;
-    let dir = std::env::temp_dir().join(format!("ownserp-ceiling-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).expect("temp dir");
-    let profile = dir.join("profile.toml");
-    std::fs::write(&profile, "per_call_credit_ceiling = 5\n").expect("profile");
-    let settings = Settings::load(Overrides {
-        profile: Some(profile),
-        ledger_dir: Some(dir.join("ledger")),
-        cache_ttl_secs: Some(0),
-        ..Overrides::default()
-    })
-    .expect("settings");
-    let client = SerperClient::with_base_url(&settings, &server.uri()).expect("client");
-    let mut ctx = ToolContext::new(settings).expect("context");
-    ctx.client = client;
-    let args = arguments(json!({"url": "https://example.org/hard"}));
-    let result = call_tool(
-        &ctx,
-        "serper_scrape",
-        Some(&args),
-        &CancellationToken::new(),
-    )
-    .await;
-    let value = result_json(&result);
-    assert_eq!(error_code(&value), Some("serper.budget_refused"));
+    let ctx = context_with_profile("ceiling", &server.uri(), "per_call_credit_ceiling = 5\n");
+    let value = call(&ctx, "scrape", json!({"url": "https://example.org/hard"})).await;
+    assert_eq!(error_code(&value), Some("ownserp.budget_refused"));
+    assert_eq!(
+        value
+            .pointer("/structuredContent/nextCalls/0/tool")
+            .and_then(Value::as_str),
+        Some("usage")
+    );
 }
 
 #[tokio::test]
@@ -724,53 +694,24 @@ async fn the_reviews_tool_requires_exactly_one_identifier() {
         .mount(&server)
         .await;
     let ctx = context("reviews", &server.uri(), 0);
-    let args = arguments(json!({"cid": "123", "fid": "456"}));
-    let result = call_tool(
-        &ctx,
-        "serper_reviews",
-        Some(&args),
-        &CancellationToken::new(),
-    )
-    .await;
-    let value = result_json(&result);
-    assert_eq!(error_code(&value), Some("serper.bad_request"));
+    let value = call(&ctx, "reviews", json!({"cid": "123", "fid": "456"})).await;
+    assert_eq!(error_code(&value), Some("ownserp.bad_request"));
 }
 
 #[tokio::test]
 async fn a_one_credit_call_fits_a_one_credit_budget() {
-    let server = MockServer::start().await;
-    Mock::given(method("POST"))
-        .and(path("/reviews"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+    let server = serve(
+        "POST",
+        "/reviews",
+        ResponseTemplate::new(200).set_body_json(json!({
             "reviews": [
                 {"rating": 4.5, "date": "2026-01-02", "snippet": "fine", "author": "A", "title": "T", "position": 1}
             ]
-        })))
-        .mount(&server)
-        .await;
-    let dir = std::env::temp_dir().join(format!("ownserp-budget-once-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).expect("temp dir");
-    let profile = dir.join("profile.toml");
-    std::fs::write(&profile, "session_budget_credits = 1\n").expect("profile");
-    let settings = Settings::load(Overrides {
-        profile: Some(profile),
-        ledger_dir: Some(dir.join("ledger")),
-        cache_ttl_secs: Some(0),
-        ..Overrides::default()
-    })
-    .expect("settings");
-    let client = SerperClient::with_base_url(&settings, &server.uri()).expect("client");
-    let mut ctx = ToolContext::new(settings).expect("context");
-    ctx.client = client;
-    let args = arguments(json!({"cid": "123"}));
-    let result = call_tool(
-        &ctx,
-        "serper_reviews",
-        Some(&args),
-        &CancellationToken::new(),
+        })),
     )
     .await;
-    let value = result_json(&result);
+    let ctx = context_with_profile("budget-once", &server.uri(), "session_budget_credits = 1\n");
+    let value = call(&ctx, "reviews", json!({"cid": "123"})).await;
     assert_eq!(
         error_code(&value),
         None,
@@ -788,73 +729,43 @@ async fn a_one_credit_call_fits_a_one_credit_budget() {
 
 #[tokio::test]
 async fn a_server_error_charges_nothing() {
-    let server = MockServer::start().await;
-    Mock::given(method("POST"))
-        .and(path("/search"))
-        .respond_with(ResponseTemplate::new(500).set_body_json(json!({"message": "boom"})))
-        .mount(&server)
-        .await;
+    let server = serve(
+        "POST",
+        "/search",
+        ResponseTemplate::new(500).set_body_json(json!({"message": "boom"})),
+    )
+    .await;
     let ctx = context("server-error-charge", &server.uri(), 0);
-    let failed = call_tool(
-        &ctx,
-        "serper_search",
-        Some(&arguments(json!({"q": "x"}))),
-        &CancellationToken::new(),
-    )
-    .await;
+    let failed = call(&ctx, "search", json!({"q": "x"})).await;
+    assert_eq!(error_code(&failed), Some("ownserp.upstream_failed"));
     assert_eq!(
-        error_code(&result_json(&failed)),
-        Some("serper.upstream_failed")
+        failed
+            .pointer("/structuredContent/isRetryable")
+            .and_then(Value::as_bool),
+        Some(true)
+    );
+    assert_eq!(
+        failed
+            .pointer("/structuredContent/nextCalls/0/tool")
+            .and_then(Value::as_str),
+        Some("status")
     );
 
-    let ledger = std::fs::read_to_string(ctx.ledger.path().expect("path")).expect("ledger");
-    assert!(
-        ledger.contains("\"credits_actual\":0"),
-        "a 5xx must be booked at zero: {ledger}"
-    );
-
-    let session = call_tool(
-        &ctx,
-        "serper_session",
-        Some(&arguments(json!({}))),
-        &CancellationToken::new(),
-    )
-    .await;
-    let body = result_json(&session);
-    assert_eq!(
-        body.pointer("/structuredContent/credits")
-            .and_then(Value::as_u64),
-        Some(0),
-        "a 5xx must not spend credits"
-    );
-    assert_eq!(
-        body.pointer("/structuredContent/calls")
-            .and_then(Value::as_u64),
-        Some(1)
-    );
+    assert_booked_free_and_counted(&ctx, "a 5xx").await;
 }
 
 #[tokio::test]
 async fn a_scrape_without_a_reported_price_books_the_maximum_estimate() {
-    let server = MockServer::start().await;
-    Mock::given(method("POST"))
-        .and(path("/"))
-        .respond_with(
-            ResponseTemplate::new(200).set_body_json(json!({"markdown": "# Title\n\nBody."})),
-        )
-        .mount(&server)
-        .await;
-    let ctx = context("scrape-estimate", &server.uri(), 0);
-    let args = arguments(json!({"url": "https://example.org/page"}));
-    let result = call_tool(
-        &ctx,
-        "serper_scrape",
-        Some(&args),
-        &CancellationToken::new(),
+    let server = serve(
+        "POST",
+        "/",
+        ResponseTemplate::new(200).set_body_json(json!({"markdown": "# Title\n\nBody."})),
     )
     .await;
-    assert_eq!(error_code(&result_json(&result)), None);
-    let ledger = std::fs::read_to_string(ctx.ledger.path().expect("path")).expect("ledger");
+    let ctx = context("scrape-estimate", &server.uri(), 0);
+    let result = call(&ctx, "scrape", json!({"url": "https://example.org/page"})).await;
+    assert_eq!(error_code(&result), None);
+    let ledger = std::fs::read_to_string(ctx.ledger.path()).expect("ledger");
     assert!(
         ledger.contains("\"credits_estimated\":10"),
         "an unknown scrape price must keep the maximum estimate: {ledger}"
@@ -867,26 +778,17 @@ async fn a_scrape_without_a_reported_price_books_the_maximum_estimate() {
 
 #[tokio::test]
 async fn an_exhausted_balance_reports_its_own_code_and_top_up_remedy() {
-    let server = MockServer::start().await;
-    Mock::given(method("POST"))
-        .and(path("/search"))
-        .respond_with(
-            ResponseTemplate::new(400).set_body_json(json!({"message": "Not enough credits"})),
-        )
-        .mount(&server)
-        .await;
-    let ctx = context("exhausted", &server.uri(), 0);
-    let failed = call_tool(
-        &ctx,
-        "serper_search",
-        Some(&arguments(json!({"q": "x"}))),
-        &CancellationToken::new(),
+    let server = serve(
+        "POST",
+        "/search",
+        ResponseTemplate::new(400).set_body_json(json!({"message": "Not enough credits"})),
     )
     .await;
-    let body = result_json(&failed);
+    let ctx = context("exhausted", &server.uri(), 0);
+    let body = call(&ctx, "search", json!({"q": "x"})).await;
     assert_eq!(
         error_code(&body),
-        Some("serper.credits_exhausted"),
+        Some("ownserp.credits_exhausted"),
         "an exhausted balance must not read as a rate limit"
     );
     assert!(
@@ -897,67 +799,33 @@ async fn an_exhausted_balance_reports_its_own_code_and_top_up_remedy() {
 
 #[tokio::test]
 async fn a_rejected_call_charges_nothing() {
-    let server = MockServer::start().await;
-    Mock::given(method("POST"))
-        .and(path("/search"))
-        .respond_with(ResponseTemplate::new(403).set_body_json(json!({"message": "bad key"})))
-        .mount(&server)
-        .await;
+    let server = serve(
+        "POST",
+        "/search",
+        ResponseTemplate::new(403).set_body_json(json!({"message": "bad key"})),
+    )
+    .await;
     let ctx = context("rejected-charge", &server.uri(), 0);
-    let failed = call_tool(
-        &ctx,
-        "serper_search",
-        Some(&arguments(json!({"q": "x"}))),
-        &CancellationToken::new(),
-    )
-    .await;
-    assert_eq!(
-        error_code(&result_json(&failed)),
-        Some("serper.auth_failed")
-    );
+    let failed = call(&ctx, "search", json!({"q": "x"})).await;
+    assert_eq!(error_code(&failed), Some("ownserp.auth_failed"));
 
-    let ledger = std::fs::read_to_string(ctx.ledger.path().expect("path")).expect("ledger");
-    assert!(
-        ledger.contains("\"credits_actual\":0"),
-        "a rejected call must be booked at zero: {ledger}"
-    );
-
-    let session = call_tool(
-        &ctx,
-        "serper_session",
-        Some(&arguments(json!({}))),
-        &CancellationToken::new(),
-    )
-    .await;
-    let body = result_json(&session);
-    assert_eq!(
-        body.pointer("/structuredContent/credits")
-            .and_then(Value::as_u64),
-        Some(0),
-        "a rejected call must not spend credits"
-    );
-    assert_eq!(
-        body.pointer("/structuredContent/calls")
-            .and_then(Value::as_u64),
-        Some(1),
-        "the rejected call is still one recorded call"
-    );
+    assert_booked_free_and_counted(&ctx, "a rejected call").await;
 }
 
 #[tokio::test]
 async fn a_recorded_call_survives_a_ledger_lock() {
-    let server = MockServer::start().await;
-    Mock::given(method("POST"))
-        .and(path("/search"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+    let server = serve(
+        "POST",
+        "/search",
+        ResponseTemplate::new(200).set_body_json(json!({
             "searchParameters": {"q": "x", "type": "search"},
             "organic": [{"title": "t", "link": "l", "snippet": "s", "position": 1}],
             "credits": 1
-        })))
-        .mount(&server)
-        .await;
+        })),
+    )
+    .await;
     let ctx = context("locked-ledger", &server.uri(), 0);
-    let path = ctx.ledger.path().expect("path");
+    let path = ctx.ledger.path().to_owned();
     let holder = std::fs::OpenOptions::new()
         .read(true)
         .append(true)
@@ -969,14 +837,7 @@ async fn a_recorded_call_survives_a_ledger_lock() {
         let _ = holder.unlock();
     });
 
-    let result = call_tool(
-        &ctx,
-        "serper_search",
-        Some(&arguments(json!({"q": "x"}))),
-        &CancellationToken::new(),
-    )
-    .await;
-    let value = result_json(&result);
+    let value = call(&ctx, "search", json!({"q": "x"})).await;
     assert_eq!(
         error_code(&value),
         None,
@@ -996,76 +857,74 @@ async fn every_search_family_tool_projects_its_own_section() {
     let cases = vec![
         (
             "/news",
-            "serper_news",
+            "news",
             json!({"q": "x"}),
             json!({"news": [{"title": "n", "link": "l", "position": 1}]}),
         ),
         (
             "/images",
-            "serper_images",
+            "images",
             json!({"q": "x"}),
             json!({"images": [{"title": "i", "imageUrl": "u", "position": 1}]}),
         ),
         (
             "/places",
-            "serper_places",
+            "places",
             json!({"q": "x"}),
             json!({"places": [{"title": "p", "address": "a", "position": 1}]}),
         ),
         (
             "/videos",
-            "serper_videos",
+            "videos",
             json!({"q": "x"}),
             json!({"videos": [{"title": "v", "link": "l", "position": 1}]}),
         ),
         (
             "/shopping",
-            "serper_shopping",
+            "shopping",
             json!({"q": "x"}),
             json!({"shopping": [{"title": "s", "price": "$1", "position": 1}]}),
         ),
         (
             "/scholar",
-            "serper_scholar",
+            "scholar",
             json!({"q": "x"}),
             json!({"organic": [{"title": "p", "link": "l", "position": 1}]}),
         ),
         (
             "/patents",
-            "serper_patents",
+            "patents",
             json!({"q": "x"}),
             json!({"patents": [{"title": "p", "link": "l", "position": 1}]}),
         ),
         (
             "/autocomplete",
-            "serper_autocomplete",
+            "autocomplete",
             json!({"q": "x"}),
             json!({"suggestions": [{"value": "a"}]}),
         ),
         (
             "/lens",
-            "serper_lens",
+            "lens",
             json!({"url": "https://example.org/a.png"}),
             json!({"visualMatches": [{"title": "m", "link": "l", "position": 1}]}),
         ),
         (
             "/maps",
-            "serper_maps",
+            "maps",
             json!({"q": "x", "ll": "@1.5,2.5,14z"}),
             json!({"places": [{"title": "p", "position": 1}]}),
         ),
     ];
     for (endpoint, tool, args, body) in cases {
-        let server = MockServer::start().await;
-        Mock::given(method("POST"))
-            .and(path(endpoint))
-            .respond_with(ResponseTemplate::new(200).set_body_json(body))
-            .mount(&server)
-            .await;
+        let server = serve(
+            "POST",
+            endpoint,
+            ResponseTemplate::new(200).set_body_json(body),
+        )
+        .await;
         let ctx = context(&format!("family{tool}"), &server.uri(), 0);
-        let args = arguments(args);
-        let result = call_tool(&ctx, tool, Some(&args), &CancellationToken::new()).await;
-        let value = result_json(&result);
+        let value = call(&ctx, tool, args).await;
         assert_eq!(
             value.get("isError"),
             Some(&Value::Bool(false)),
@@ -1081,25 +940,18 @@ async fn every_search_family_tool_projects_its_own_section() {
 
 #[tokio::test]
 async fn the_batch_tool_reports_each_query() {
-    let server = MockServer::start().await;
-    Mock::given(method("POST"))
-        .and(path("/search"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(json!([
+    let server = serve(
+        "POST",
+        "/search",
+        ResponseTemplate::new(200).set_body_json(json!([
             {"searchParameters": {"q": "a"}, "organic": [{"title": "one", "link": "l", "position": 1}]},
             {"searchParameters": {"q": "b"}, "organic": [{"title": "two", "link": "l", "position": 1}]}
-        ])))
-        .mount(&server)
-        .await;
-    let ctx = context_with("batchtool", &server.uri(), 0, true);
-    let args = arguments(json!({"kind": "search", "queries": [{"q": "a"}, {"q": "b"}]}));
-    let result = call_tool(
-        &ctx,
-        "serper_search_batch",
-        Some(&args),
-        &CancellationToken::new(),
+        ])),
     )
     .await;
-    let value = result_json(&result);
+    let ctx = context_with("batchtool", &server.uri(), 0, true);
+    let args = json!({"kind": "search", "queries": [{"q": "a"}, {"q": "b"}]});
+    let value = call(&ctx, "batch", args).await;
     assert_eq!(value.get("isError"), Some(&Value::Bool(false)), "{value}");
     let body = value.get("structuredContent").expect("structured content");
     let entries = body
@@ -1123,30 +975,15 @@ async fn the_batch_tool_reports_each_query() {
 
 #[tokio::test]
 async fn the_session_tool_reads_the_local_ledger() {
-    let server = MockServer::start().await;
-    Mock::given(method("POST"))
-        .and(path("/search"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(fixture()))
-        .mount(&server)
-        .await;
+    let server = serve(
+        "POST",
+        "/search",
+        ResponseTemplate::new(200).set_body_json(fixture()),
+    )
+    .await;
     let ctx = context("sessiontool", &server.uri(), 0);
-    let args = arguments(json!({"q": "apple inc"}));
-    call_tool(
-        &ctx,
-        "serper_search",
-        Some(&args),
-        &CancellationToken::new(),
-    )
-    .await;
-    let session = arguments(json!({}));
-    let result = call_tool(
-        &ctx,
-        "serper_session",
-        Some(&session),
-        &CancellationToken::new(),
-    )
-    .await;
-    let value = result_json(&result);
+    call(&ctx, "search", json!({"q": "apple inc"})).await;
+    let value = call(&ctx, "usage", json!({})).await;
     let body = value.get("structuredContent").expect("structured content");
     assert_eq!(body.get("calls").and_then(Value::as_u64), Some(1));
     assert_eq!(body.get("credits").and_then(Value::as_u64), Some(1));
@@ -1155,54 +992,32 @@ async fn the_session_tool_reads_the_local_ledger() {
 
 #[tokio::test]
 async fn a_non_json_success_body_is_an_upstream_error() {
-    let server = MockServer::start().await;
-    Mock::given(method("POST"))
-        .and(path("/search"))
-        .respond_with(ResponseTemplate::new(200).set_body_string("<html>not json</html>"))
-        .mount(&server)
-        .await;
-    let ctx = context("nonjson", &server.uri(), 0);
-    let args = arguments(json!({"q": "apple inc"}));
-    let result = call_tool(
-        &ctx,
-        "serper_search",
-        Some(&args),
-        &CancellationToken::new(),
+    let server = serve(
+        "POST",
+        "/search",
+        ResponseTemplate::new(200).set_body_string("<html>not json</html>"),
     )
     .await;
-    let value = result_json(&result);
+    let ctx = context("nonjson", &server.uri(), 0);
+    let value = call(&ctx, "search", json!({"q": "apple inc"})).await;
     assert_eq!(value.get("isError"), Some(&Value::Bool(true)));
-    assert_eq!(error_code(&value), Some("serper.upstream_failed"));
-    let message = value
-        .pointer("/structuredContent/message")
-        .and_then(Value::as_str)
-        .unwrap_or_default();
+    assert_eq!(error_code(&value), Some("ownserp.upstream_failed"));
+    let message = error_message(&value);
     assert!(message.contains("not JSON"), "message was: {message}");
 }
 
 #[tokio::test]
 async fn an_oversized_announced_body_is_refused_before_reading() {
-    let server = MockServer::start().await;
-    Mock::given(method("POST"))
-        .and(path("/search"))
-        .respond_with(ResponseTemplate::new(200).set_body_string(" ".repeat(4 * 1024 * 1024 + 10)))
-        .mount(&server)
-        .await;
-    let ctx = context("oversize", &server.uri(), 0);
-    let args = arguments(json!({"q": "apple inc"}));
-    let result = call_tool(
-        &ctx,
-        "serper_search",
-        Some(&args),
-        &CancellationToken::new(),
+    let server = serve(
+        "POST",
+        "/search",
+        ResponseTemplate::new(200).set_body_string(" ".repeat(4 * 1024 * 1024 + 10)),
     )
     .await;
-    let value = result_json(&result);
+    let ctx = context("oversize", &server.uri(), 0);
+    let value = call(&ctx, "search", json!({"q": "apple inc"})).await;
     assert_eq!(value.get("isError"), Some(&Value::Bool(true)));
-    let message = value
-        .pointer("/structuredContent/message")
-        .and_then(Value::as_str)
-        .unwrap_or_default();
+    let message = error_message(&value);
     assert!(message.contains("byte cap"), "message was: {message}");
 }
 
@@ -1210,24 +1025,16 @@ async fn an_oversized_announced_body_is_refused_before_reading() {
 async fn a_scrape_larger_than_the_budget_is_trimmed_and_marked() {
     let server = MockServer::start().await;
     let oversized_markdown = "word ".repeat(60_000);
-    Mock::given(method("POST"))
-        .and(path("/"))
-        .respond_with(
-            ResponseTemplate::new(200)
-                .set_body_json(json!({"markdown": oversized_markdown, "credits": 2})),
-        )
-        .mount(&server)
-        .await;
-    let ctx = context("scrapebudget", &server.uri(), 0);
-    let args = arguments(json!({"url": "https://example.org/long"}));
-    let result = call_tool(
-        &ctx,
-        "serper_scrape",
-        Some(&args),
-        &CancellationToken::new(),
+    mount(
+        &server,
+        "POST",
+        "/",
+        ResponseTemplate::new(200)
+            .set_body_json(json!({"markdown": oversized_markdown, "credits": 2})),
     )
     .await;
-    let value = result_json(&result);
+    let ctx = context("scrapebudget", &server.uri(), 0);
+    let value = call(&ctx, "scrape", json!({"url": "https://example.org/long"})).await;
     assert_eq!(value.get("isError"), Some(&Value::Bool(false)));
     let body = value.get("structuredContent").expect("structured content");
     assert_eq!(body.get("truncated"), Some(&Value::Bool(true)));
@@ -1236,36 +1043,40 @@ async fn a_scrape_larger_than_the_budget_is_trimmed_and_marked() {
 }
 
 #[tokio::test]
-async fn a_transient_failure_is_retried_once() {
+async fn a_server_error_on_a_paid_call_is_not_sent_again() {
     let server = MockServer::start().await;
     Mock::given(method("POST"))
         .and(path("/search"))
-        .respond_with(ResponseTemplate::new(503).set_body_json(json!({"message": "busy"})))
+        .respond_with(ResponseTemplate::new(502).set_body_json(json!({"message": "busy"})))
         .up_to_n_times(1)
         .mount(&server)
         .await;
-    Mock::given(method("POST"))
-        .and(path("/search"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(fixture()))
-        .mount(&server)
-        .await;
-    let ctx = context("retryok", &server.uri(), 0);
-    let args = arguments(json!({"q": "apple inc"}));
-    let result = call_tool(
-        &ctx,
-        "serper_search",
-        Some(&args),
-        &CancellationToken::new(),
+    mount(
+        &server,
+        "POST",
+        "/search",
+        ResponseTemplate::new(200).set_body_json(fixture()),
     )
     .await;
-    let value = result_json(&result);
-    assert_eq!(value.get("isError"), Some(&Value::Bool(false)), "{value}");
+    let ctx = context("noretry", &server.uri(), 0);
+    let value = call(&ctx, "search", json!({"q": "apple inc"})).await;
+    assert_eq!(
+        error_code(&value),
+        Some("ownserp.upstream_failed"),
+        "{value}"
+    );
     assert_eq!(
         value
-            .pointer("/structuredContent/results")
-            .and_then(Value::as_array)
-            .map(Vec::len),
-        Some(8)
+            .pointer("/structuredContent/isRetryable")
+            .and_then(Value::as_bool),
+        Some(true),
+        "the caller decides whether to pay for a second attempt"
+    );
+    let requests = server.received_requests().await.expect("recording");
+    assert_eq!(
+        requests.len(),
+        1,
+        "a paid POST must reach the upstream once"
     );
 }
 
@@ -1279,30 +1090,20 @@ async fn a_rate_limit_is_not_retried() {
         .mount(&server)
         .await;
     let ctx = context("retry429", &server.uri(), 0);
-    let args = arguments(json!({"q": "apple inc"}));
-    let result = call_tool(
-        &ctx,
-        "serper_search",
-        Some(&args),
-        &CancellationToken::new(),
-    )
-    .await;
-    let value = result_json(&result);
-    assert_eq!(error_code(&value), Some("serper.rate_limited"));
+    let value = call(&ctx, "search", json!({"q": "apple inc"})).await;
+    assert_eq!(error_code(&value), Some("ownserp.rate_limited"));
 }
 
 #[tokio::test]
 async fn a_cancelled_call_reports_cancellation() {
-    let server = MockServer::start().await;
-    Mock::given(method("POST"))
-        .and(path("/search"))
-        .respond_with(
-            ResponseTemplate::new(200)
-                .set_delay(std::time::Duration::from_secs(2))
-                .set_body_json(json!({"organic": []})),
-        )
-        .mount(&server)
-        .await;
+    let server = serve(
+        "POST",
+        "/search",
+        ResponseTemplate::new(200)
+            .set_delay(std::time::Duration::from_secs(2))
+            .set_body_json(json!({"organic": []})),
+    )
+    .await;
     let ctx = context("cancel", &server.uri(), 0);
     let args = arguments(json!({"q": "apple inc"}));
     let token = CancellationToken::new();
@@ -1311,30 +1112,24 @@ async fn a_cancelled_call_reports_cancellation() {
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
         signal.cancel();
     });
-    let result = call_tool(&ctx, "serper_search", Some(&args), &token).await;
+    let result = call_tool(&ctx, "search", Some(&args), &token).await;
     let value = result_json(&result);
-    assert_eq!(error_code(&value), Some("serper.cancelled"));
+    assert_eq!(error_code(&value), Some("ownserp.cancelled"));
 }
 
 #[tokio::test]
 async fn an_upstream_error_message_is_sanitized_and_capped() {
     let server = MockServer::start().await;
     let noisy = format!("bad\u{200B}\u{061C}{}", "word ".repeat(200));
-    Mock::given(method("POST"))
-        .and(path("/search"))
-        .respond_with(ResponseTemplate::new(500).set_body_json(json!({"message": noisy})))
-        .mount(&server)
-        .await;
-    let ctx = context("noisyerror", &server.uri(), 0);
-    let args = arguments(json!({"q": "apple inc"}));
-    let result = call_tool(
-        &ctx,
-        "serper_search",
-        Some(&args),
-        &CancellationToken::new(),
+    mount(
+        &server,
+        "POST",
+        "/search",
+        ResponseTemplate::new(500).set_body_json(json!({"message": noisy})),
     )
     .await;
-    let value = result_json(&result);
+    let ctx = context("noisyerror", &server.uri(), 0);
+    let value = call(&ctx, "search", json!({"q": "apple inc"})).await;
     let message = value
         .pointer("/structuredContent/message")
         .and_then(Value::as_str)
@@ -1350,61 +1145,46 @@ async fn an_upstream_error_message_is_sanitized_and_capped() {
 
 #[tokio::test]
 async fn the_health_and_balance_probes_read_their_own_paths() {
-    let server = MockServer::start().await;
-    Mock::given(method("GET"))
-        .and(path("/health"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"status": "ok"})))
-        .mount(&server)
-        .await;
-    Mock::given(method("GET"))
-        .and(path("/account"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"credits": 1234})))
-        .mount(&server)
-        .await;
+    let server = serve(
+        "GET",
+        "/health",
+        ResponseTemplate::new(200).set_body_json(json!({"status": "ok"})),
+    )
+    .await;
+    mount(
+        &server,
+        "GET",
+        "/account",
+        ResponseTemplate::new(200).set_body_json(json!({"credits": 1234})),
+    )
+    .await;
     let ctx = context("probes", &server.uri(), 0);
     assert!(ctx.client.health().await.is_some());
-    assert_eq!(ctx.client.live_balance().await, Some(1234));
+    assert_eq!(ctx.client.account_probe().await, Some((200, Some(1234))));
 }
 
 #[tokio::test]
 async fn a_failed_probe_reports_nothing() {
-    let server = MockServer::start().await;
-    Mock::given(method("GET"))
-        .and(path("/health"))
-        .respond_with(ResponseTemplate::new(503))
-        .mount(&server)
-        .await;
-    Mock::given(method("GET"))
-        .and(path("/account"))
-        .respond_with(ResponseTemplate::new(401))
-        .mount(&server)
-        .await;
+    let server = serve("GET", "/health", ResponseTemplate::new(503)).await;
+    mount(&server, "GET", "/account", ResponseTemplate::new(401)).await;
     let ctx = context("probesfail", &server.uri(), 0);
     assert!(ctx.client.health().await.is_none());
-    assert!(ctx.client.live_balance().await.is_none());
+    assert_eq!(ctx.client.account_probe().await, Some((401, None)));
 }
 
 #[tokio::test]
 async fn the_health_tool_reports_the_service_state() {
-    let server = MockServer::start().await;
-    Mock::given(method("GET"))
-        .and(path("/health"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+    let server = serve(
+        "GET",
+        "/health",
+        ResponseTemplate::new(200).set_body_json(json!({
             "status": "ok",
             "info": {"region": "us"}
-        })))
-        .mount(&server)
-        .await;
-    let ctx = context("health", &server.uri(), 0);
-    let args = arguments(json!({}));
-    let result = call_tool(
-        &ctx,
-        "serper_health",
-        Some(&args),
-        &CancellationToken::new(),
+        })),
     )
     .await;
-    let value = result_json(&result);
+    let ctx = context("health", &server.uri(), 0);
+    let value = call(&ctx, "status", json!({})).await;
     assert_eq!(value.get("isError"), Some(&Value::Bool(false)), "{value}");
     let body = value.get("structuredContent").expect("structured content");
     assert_eq!(body.get("status").and_then(Value::as_str), Some("ok"));
@@ -1416,32 +1196,24 @@ async fn the_health_tool_reports_the_service_state() {
 
 #[tokio::test]
 async fn reported_credits_replace_the_estimate() {
-    let server = MockServer::start().await;
-    Mock::given(method("POST"))
-        .and(path("/search"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+    let server = serve(
+        "POST",
+        "/search",
+        ResponseTemplate::new(200).set_body_json(json!({
             "credits": 3,
             "organic": [{"title": "one", "link": "l", "position": 1}]
-        })))
-        .mount(&server)
-        .await;
-    let ctx = context("reported", &server.uri(), 0);
-    let args = arguments(json!({"q": "apple inc"}));
-    let result = call_tool(
-        &ctx,
-        "serper_search",
-        Some(&args),
-        &CancellationToken::new(),
+        })),
     )
     .await;
-    let value = result_json(&result);
+    let ctx = context("reported", &server.uri(), 0);
+    let value = call(&ctx, "search", json!({"q": "apple inc"})).await;
     let body = value.get("structuredContent").expect("structured content");
     assert_eq!(
         body.pointer("/cost/credits").and_then(Value::as_u64),
         Some(3),
         "the cost object carries the reported figure"
     );
-    let ledger = std::fs::read_to_string(ctx.ledger.path().expect("path")).expect("ledger");
+    let ledger = std::fs::read_to_string(ctx.ledger.path()).expect("ledger");
     assert!(
         ledger.contains("\"credits_actual\":3"),
         "ledger was: {ledger}"
@@ -1469,17 +1241,10 @@ fn keyless_settings(label: &str) -> Settings {
 #[tokio::test]
 async fn a_paid_call_without_a_key_is_refused_locally_with_the_local_remedy() {
     let ctx = ToolContext::new(keyless_settings("paid")).expect("context");
-    let failed = call_tool(
-        &ctx,
-        "serper_search",
-        Some(&arguments(json!({"q": "x"}))),
-        &CancellationToken::new(),
-    )
-    .await;
-    let body = result_json(&failed);
+    let body = call(&ctx, "search", json!({"q": "x"})).await;
     assert_eq!(
         error_code(&body),
-        Some("serper.auth_missing"),
+        Some("ownserp.auth_missing"),
         "a missing key must be caught before the network call: {body}"
     );
     assert!(
@@ -1491,7 +1256,7 @@ async fn a_paid_call_without_a_key_is_refused_locally_with_the_local_remedy() {
 #[tokio::test]
 async fn a_free_tool_still_answers_when_no_key_is_set() {
     let ctx = ToolContext::new(keyless_settings("free")).expect("context");
-    let answered = call_tool(&ctx, "serper_session", None, &CancellationToken::new()).await;
+    let answered = call_tool(&ctx, "usage", None, &CancellationToken::new()).await;
     assert_eq!(
         result_json(&answered)
             .get("isError")
@@ -1505,15 +1270,8 @@ async fn a_free_tool_still_answers_when_no_key_is_set() {
 async fn a_disabled_batch_tool_names_the_switch_that_enables_it() {
     let server = MockServer::start().await;
     let ctx = context_with("batch-hidden", &server.uri(), 0, false);
-    let failed = call_tool(
-        &ctx,
-        "serper_search_batch",
-        Some(&arguments(json!({"queries": [{"q": "x"}]}))),
-        &CancellationToken::new(),
-    )
-    .await;
-    let body = result_json(&failed);
-    assert_eq!(error_code(&body), Some("serper.tool_disabled"));
+    let body = call(&ctx, "batch", json!({"queries": [{"q": "x"}]})).await;
+    assert_eq!(error_code(&body), Some("ownserp.tool_disabled"));
     assert!(
         body.to_string().contains("enable_batch"),
         "the refusal must name the switch: {body}"
@@ -1558,7 +1316,7 @@ fn every_error_variant_carries_a_code_a_message_and_a_remedy() {
             name: "nope".to_owned(),
         },
         ownserp_core::Error::ToolDisabled {
-            name: "serper_search_batch".to_owned(),
+            name: "batch".to_owned(),
             switch: "enable_batch",
         },
         ownserp_core::Error::Cancelled,
@@ -1567,7 +1325,7 @@ fn every_error_variant_carries_a_code_a_message_and_a_remedy() {
             message: "unreachable".to_owned(),
         },
         ownserp_core::Error::Refused {
-            code: "serper.busy",
+            code: "ownserp.busy",
             message: "busy".to_owned(),
             remedy: "Retry after one second.",
         },
@@ -1583,8 +1341,16 @@ fn every_error_variant_carries_a_code_a_message_and_a_remedy() {
             .get("remedy")
             .and_then(Value::as_str)
             .unwrap_or_default();
-        assert!(code.starts_with("serper."), "{code} is not a serper code");
+        assert!(
+            code.starts_with("ownserp."),
+            "{code} is not an ownserp code"
+        );
         assert!(!message.is_empty(), "{code} carries no message");
         assert!(!remedy.is_empty(), "{code} carries no remedy");
+        assert_eq!(
+            body.get("isRetryable").and_then(Value::as_bool),
+            Some(error.is_retryable()),
+            "{code} does not say whether a retry is safe"
+        );
     }
 }

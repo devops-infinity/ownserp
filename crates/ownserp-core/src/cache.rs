@@ -3,11 +3,71 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use serde_json::Value;
+use tokio::sync::watch;
+use tokio_util::sync::CancellationToken;
 
 use crate::error::{Error, Result};
 
 const ENTRY_OVERHEAD_BYTES: usize = 128;
 
+type FlightAnswer = Option<Arc<Value>>;
+type Flights = HashMap<String, watch::Sender<FlightAnswer>>;
+
+pub(crate) enum Flight<'a> {
+    Leader(FlightLead<'a>),
+    Follower(FlightWait),
+}
+
+pub(crate) struct FlightLead<'a> {
+    cache: &'a ResponseCache,
+    key: Option<String>,
+}
+
+impl FlightLead<'_> {
+    pub(crate) fn finish(mut self, body: &Arc<Value>) {
+        if let Some(key) = self.key.take()
+            && let Some(sender) = self.cache.lock_flights().remove(&key)
+        {
+            sender.send_replace(Some(Arc::clone(body)));
+        }
+    }
+}
+
+impl Drop for FlightLead<'_> {
+    fn drop(&mut self) {
+        if let Some(key) = self.key.take() {
+            self.cache.lock_flights().remove(&key);
+        }
+    }
+}
+
+pub(crate) enum Joined<'a> {
+    Lead(FlightLead<'a>),
+    Shared(Arc<Value>),
+}
+
+pub(crate) struct FlightWait(watch::Receiver<FlightAnswer>);
+
+impl FlightWait {
+    pub(crate) async fn answer(mut self, cancellation: &CancellationToken) -> Result<FlightAnswer> {
+        loop {
+            if let Some(body) = self.0.borrow_and_update().clone() {
+                return Ok(Some(body));
+            }
+            tokio::select! {
+                biased;
+                () = cancellation.cancelled() => return Err(Error::Cancelled),
+                changed = self.0.changed() => {
+                    if changed.is_err() {
+                        return Ok(self.0.borrow().clone());
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[derive(Debug)]
 struct Entry {
     body: Arc<Value>,
     stored_at: Instant,
@@ -15,12 +75,15 @@ struct Entry {
     generation: u64,
 }
 
+#[derive(Debug)]
 pub struct ResponseCache {
     state: Mutex<CacheState>,
+    flights: Mutex<Flights>,
     ttl: Duration,
     max_bytes: usize,
 }
 
+#[derive(Debug)]
 struct CacheState {
     entries: HashMap<String, Entry>,
     order: VecDeque<(String, u64)>,
@@ -37,6 +100,7 @@ impl ResponseCache {
                 bytes: 0,
                 next_generation: 0,
             }),
+            flights: Mutex::new(HashMap::new()),
             ttl: Duration::from_secs(ttl_secs),
             max_bytes,
         }
@@ -53,23 +117,58 @@ impl ResponseCache {
         }
     }
 
-    pub fn get(&self, key: &str) -> Result<Option<(Arc<Value>, u64)>> {
+    fn lock_flights(&self) -> std::sync::MutexGuard<'_, Flights> {
+        match self.flights.lock() {
+            Ok(flights) => flights,
+            Err(poisoned) => poisoned.into_inner(),
+        }
+    }
+
+    pub(crate) fn begin_flight(&self, key: &str) -> Flight<'_> {
+        let mut flights = self.lock_flights();
+        if let Some(sender) = flights.get(key) {
+            return Flight::Follower(FlightWait(sender.subscribe()));
+        }
+        let (sender, _) = watch::channel(None);
+        flights.insert(key.to_owned(), sender);
+        Flight::Leader(FlightLead {
+            cache: self,
+            key: Some(key.to_owned()),
+        })
+    }
+
+    pub(crate) async fn join_flight(
+        &self,
+        key: &str,
+        cancellation: &CancellationToken,
+    ) -> Result<Joined<'_>> {
+        loop {
+            match self.begin_flight(key) {
+                Flight::Leader(lead) => return Ok(Joined::Lead(lead)),
+                Flight::Follower(wait) => {
+                    if let Some(body) = wait.answer(cancellation).await? {
+                        return Ok(Joined::Shared(body));
+                    }
+                }
+            }
+        }
+    }
+
+    pub fn get(&self, key: &str) -> Option<(Arc<Value>, u64)> {
         if !self.enabled() {
-            return Ok(None);
+            return None;
         }
         let mut state = self.lock();
-        let Some(entry) = state.entries.get(key) else {
-            return Ok(None);
-        };
+        let entry = state.entries.get(key)?;
         let age = entry.stored_at.elapsed();
         if age > self.ttl {
             let removed = state.entries.remove(key);
             if let Some(removed) = removed {
                 state.bytes = state.bytes.saturating_sub(removed.bytes);
             }
-            return Ok(None);
+            return None;
         }
-        Ok(Some((Arc::clone(&entry.body), age.as_secs())))
+        Some((Arc::clone(&entry.body), age.as_secs()))
     }
 
     #[cfg(test)]
@@ -154,13 +253,21 @@ mod tests {
     use super::*;
     use serde_json::json;
 
+    fn store(cache: &ResponseCache, key: &str, body: Value) {
+        cache.put(key.to_owned(), Arc::new(body)).expect("put");
+    }
+
+    fn lead_and_follow(cache: &ResponseCache) -> (FlightLead<'_>, FlightWait) {
+        let lead = leader(cache.begin_flight("k"));
+        let wait = follower(cache.begin_flight("k"));
+        (lead, wait)
+    }
+
     #[test]
     fn a_disabled_cache_never_stores() {
         let cache = ResponseCache::new(0, 1024);
-        cache
-            .put("k".to_owned(), Arc::new(json!({"a": 1})))
-            .expect("put");
-        assert!(cache.get("k").expect("get").is_none());
+        store(&cache, "k", json!({"a": 1}));
+        assert!(cache.get("k").is_none());
     }
 
     #[test]
@@ -174,8 +281,8 @@ mod tests {
             .put("second".to_owned(), Arc::clone(&body))
             .expect("put");
         cache.put("third".to_owned(), body).expect("put");
-        assert!(cache.get("first").expect("get").is_none());
-        assert!(cache.get("third").expect("get").is_some());
+        assert!(cache.get("first").is_none());
+        assert!(cache.get("third").is_some());
     }
 
     #[test]
@@ -194,31 +301,27 @@ mod tests {
             "cache holds {bytes} bytes against a {cap} cap"
         );
         assert!(entries <= 32, "cache holds {entries} entries");
-        assert!(cache.get("key-0").expect("get").is_none());
-        assert!(cache.get("key-9999").expect("get").is_some());
+        assert!(cache.get("key-0").is_none());
+        assert!(cache.get("key-9999").is_some());
     }
 
     #[test]
     fn an_entry_larger_than_the_cap_is_not_stored() {
         let cache = ResponseCache::new(60, 300);
-        cache
-            .put("small".to_owned(), Arc::new(json!({"a": 1})))
-            .expect("put");
+        store(&cache, "small", json!({"a": 1}));
         let oversized = Arc::new(json!({"big": "a".repeat(400)}));
         cache.put("big".to_owned(), oversized).expect("put");
         assert!(
-            cache.get("small").expect("get").is_some(),
+            cache.get("small").is_some(),
             "an oversized entry must not empty the cache"
         );
-        assert!(cache.get("big").expect("get").is_none());
+        assert!(cache.get("big").is_none());
     }
 
     #[test]
     fn a_poisoned_cache_lock_still_serves() {
         let cache = Arc::new(ResponseCache::new(60, 4096));
-        cache
-            .put("kept".to_owned(), Arc::new(json!({"a": 1})))
-            .expect("put");
+        store(&cache, "kept", json!({"a": 1}));
         let poisoner = Arc::clone(&cache);
         let _ = std::thread::spawn(move || {
             let _guard = poisoner.state.lock().expect("lock");
@@ -226,24 +329,120 @@ mod tests {
         })
         .join();
         assert!(
-            cache.get("kept").expect("get").is_some(),
+            cache.get("kept").is_some(),
             "a poisoned lock must not lose the cache"
         );
-        cache
-            .put("after".to_owned(), Arc::new(json!({"b": 2})))
-            .expect("put");
-        assert!(cache.get("after").expect("get").is_some());
+        store(&cache, "after", json!({"b": 2}));
+        assert!(cache.get("after").is_some());
     }
 
     #[test]
     fn a_hit_reports_its_age() {
         let cache = ResponseCache::new(60, 1024);
-        cache
-            .put("k".to_owned(), Arc::new(json!({"a": 1})))
-            .expect("put");
-        let (body, age) = cache.get("k").expect("get").expect("hit");
+        store(&cache, "k", json!({"a": 1}));
+        let (body, age) = cache.get("k").expect("hit");
         assert_eq!(*body, json!({"a": 1}));
         assert_eq!(age, 0);
+    }
+
+    fn follower(flight: Flight<'_>) -> FlightWait {
+        match flight {
+            Flight::Follower(wait) => wait,
+            Flight::Leader(_) => panic!("a second caller must wait on the first"),
+        }
+    }
+
+    fn leader(flight: Flight<'_>) -> FlightLead<'_> {
+        match flight {
+            Flight::Leader(lead) => lead,
+            Flight::Follower(_) => panic!("the first caller must lead"),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_follower_gets_the_leader_answer_even_with_the_cache_off_and_nothing_is_stored() {
+        let cache = ResponseCache::new(0, 4096);
+        let (lead, wait) = lead_and_follow(&cache);
+        let body = Arc::new(json!({"a": 1}));
+        lead.finish(&body);
+        let shared = wait
+            .answer(&CancellationToken::new())
+            .await
+            .expect("answer")
+            .expect("the leader's body");
+        assert_eq!(*shared, json!({"a": 1}));
+        assert!(cache.get("k").is_none());
+        let _next = leader(cache.begin_flight("k"));
+    }
+
+    #[tokio::test]
+    async fn a_failed_leader_releases_its_followers_to_call_on_their_own() {
+        let cache = ResponseCache::new(60, 4096);
+        let (lead, wait) = lead_and_follow(&cache);
+        drop(lead);
+        let shared = wait
+            .answer(&CancellationToken::new())
+            .await
+            .expect("answer");
+        assert!(shared.is_none());
+        let _next = leader(cache.begin_flight("k"));
+    }
+
+    #[tokio::test]
+    async fn a_failed_leader_hands_the_flight_to_exactly_one_follower() {
+        let cache = Arc::new(ResponseCache::new(60, 4096));
+        let lead = leader(cache.begin_flight("k"));
+        let joiners: Vec<_> = (0..4)
+            .map(|_| {
+                let cache = Arc::clone(&cache);
+                tokio::spawn(async move {
+                    match cache.join_flight("k", &CancellationToken::new()).await {
+                        Ok(Joined::Lead(next)) => {
+                            tokio::time::sleep(Duration::from_millis(50)).await;
+                            next.finish(&Arc::new(json!({"a": 1})));
+                            "lead"
+                        }
+                        Ok(Joined::Shared(_)) => "shared",
+                        Err(_) => "error",
+                    }
+                })
+            })
+            .collect();
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        drop(lead);
+        let mut roles = Vec::new();
+        for joiner in joiners {
+            roles.push(joiner.await.expect("join"));
+        }
+        assert_eq!(
+            roles.iter().filter(|role| **role == "lead").count(),
+            1,
+            "{roles:?}"
+        );
+        assert_eq!(
+            roles.iter().filter(|role| **role == "shared").count(),
+            3,
+            "{roles:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_follower_honors_its_own_cancellation() {
+        let cache = ResponseCache::new(60, 4096);
+        let (_lead, wait) = lead_and_follow(&cache);
+        let cancellation = CancellationToken::new();
+        cancellation.cancel();
+        let outcome = tokio::time::timeout(Duration::from_secs(1), wait.answer(&cancellation))
+            .await
+            .expect("a cancelled follower must return at once");
+        assert!(matches!(outcome, Err(Error::Cancelled)));
+    }
+
+    #[test]
+    fn different_keys_lead_their_own_flights() {
+        let cache = ResponseCache::new(60, 4096);
+        let _first = leader(cache.begin_flight("a"));
+        let _second = leader(cache.begin_flight("b"));
     }
 
     #[test]
@@ -260,6 +459,6 @@ mod tests {
             "the order queue grew to {} entries",
             cache.order_len()
         );
-        assert!(cache.get("same-key").expect("get").is_some());
+        assert!(cache.get("same-key").is_some());
     }
 }

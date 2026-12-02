@@ -1,6 +1,7 @@
 use crate::types::{CreditCost, PackTier};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Host {
     Google,
     Scrape,
@@ -18,6 +19,7 @@ impl Host {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Endpoint {
     Search,
     Images,
@@ -80,21 +82,21 @@ impl Endpoint {
 
     pub const fn tool_name(self) -> &'static str {
         match self {
-            Self::Search => "serper_search",
-            Self::Images => "serper_images",
-            Self::News => "serper_news",
-            Self::Places => "serper_places",
-            Self::Maps => "serper_maps",
-            Self::Videos => "serper_videos",
-            Self::Shopping => "serper_shopping",
-            Self::Scholar => "serper_scholar",
-            Self::Patents => "serper_patents",
-            Self::Autocomplete => "serper_autocomplete",
-            Self::Reviews => "serper_reviews",
-            Self::Lens => "serper_lens",
-            Self::Scrape => "serper_scrape",
-            Self::Locations => "serper_locations",
-            Self::Resolve => "serper_resolve",
+            Self::Search => "search",
+            Self::Images => "images",
+            Self::News => "news",
+            Self::Places => "places",
+            Self::Maps => "maps",
+            Self::Videos => "videos",
+            Self::Shopping => "shopping",
+            Self::Scholar => "scholar",
+            Self::Patents => "patents",
+            Self::Autocomplete => "autocomplete",
+            Self::Reviews => "reviews",
+            Self::Lens => "lens",
+            Self::Scrape => "scrape",
+            Self::Locations => "locations",
+            Self::Resolve => "resolve",
         }
     }
 

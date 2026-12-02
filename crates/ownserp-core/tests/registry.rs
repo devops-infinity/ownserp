@@ -9,11 +9,15 @@ mod common;
 
 use std::collections::BTreeSet;
 
-use ownserp_core::{Overrides, OwnserpHandler, Settings};
-use serde_json::Value;
+use std::time::Duration;
+
+use ownserp_core::{MAX_RESULT_BYTES, Overrides, OwnserpHandler, SPECS, Settings, tool_catalog};
+use serde_json::{Map, Value};
+
+const MAX_INPUT_SCHEMA_BYTES: usize = 3_200;
 
 #[test]
-fn catalog_tools_have_prefixed_unique_names_and_complete_schemas() {
+fn catalog_tools_have_unique_plain_names_and_complete_schemas() {
     let handler = OwnserpHandler::new(common::settings("catalog")).expect("handler");
     let tools = handler.tools();
     assert_eq!(tools.len(), 17, "batch stays disabled by default");
@@ -21,8 +25,12 @@ fn catalog_tools_have_prefixed_unique_names_and_complete_schemas() {
     let mut descriptions = BTreeSet::new();
     for tool in tools {
         assert!(
-            tool.name.starts_with("serper_"),
-            "{} lacks the prefix",
+            !tool.name.contains("serper")
+                && tool
+                    .name
+                    .chars()
+                    .all(|character| character.is_ascii_lowercase() || character == '_'),
+            "{} is not a plain snake_case name",
             tool.name
         );
         assert!(
@@ -68,7 +76,7 @@ fn catalog_tools_have_prefixed_unique_names_and_complete_schemas() {
         let annotations = tool.annotations.as_ref().expect("annotations");
         let free = matches!(
             tool.name.as_ref(),
-            "serper_locations" | "serper_session" | "serper_health" | "serper_resolve"
+            "locations" | "usage" | "status" | "resolve"
         );
         assert_eq!(
             annotations.read_only_hint,
@@ -85,9 +93,9 @@ fn catalog_tools_have_prefixed_unique_names_and_complete_schemas() {
         );
         assert_eq!(annotations.open_world_hint, Some(true));
     }
-    assert!(names.contains("serper_search"));
-    assert!(names.contains("serper_session"));
-    assert!(names.contains("serper_locations"));
+    assert!(names.contains("search"));
+    assert!(names.contains("usage"));
+    assert!(names.contains("locations"));
 }
 
 #[test]
@@ -118,8 +126,8 @@ fn catalog_fits_the_measured_budget() {
     let handler = OwnserpHandler::new(common::settings("budget")).expect("handler");
     let bytes = serde_json::to_vec(handler.tools()).expect("serialize catalog");
     assert!(
-        bytes.len() < 48_000,
-        "default tools list is {} bytes, above the 48 KB budget",
+        bytes.len() < 64_000,
+        "default tools list is {} bytes, above the 64 KB budget",
         bytes.len()
     );
 }
@@ -128,12 +136,7 @@ fn catalog_fits_the_measured_budget() {
 fn the_batch_tool_appears_only_when_enabled() {
     let base = common::settings("gate");
     let handler = OwnserpHandler::new(base).expect("handler");
-    assert!(
-        !handler
-            .tools()
-            .iter()
-            .any(|tool| tool.name == "serper_search_batch")
-    );
+    assert!(!handler.tools().iter().any(|tool| tool.name == "batch"));
 
     let dir =
         std::env::temp_dir().join(format!("ownserp-test-batch-enabled-{}", std::process::id()));
@@ -149,10 +152,177 @@ fn the_batch_tool_appears_only_when_enabled() {
     };
     let enabled = Settings::load(overrides).expect("settings");
     let handler = OwnserpHandler::new(enabled).expect("handler");
-    assert!(
-        handler
-            .tools()
-            .iter()
-            .any(|tool| tool.name == "serper_search_batch")
+    let batch = handler
+        .tools()
+        .iter()
+        .find(|tool| tool.name == "batch")
+        .expect("batch is listed once enabled");
+    let annotations = batch.annotations.as_ref().expect("annotations");
+    assert_eq!(
+        annotations.read_only_hint,
+        Some(false),
+        "batch spends credits, so it must not report read-only"
     );
+    assert_eq!(
+        annotations.idempotent_hint,
+        Some(false),
+        "a repeated batch spends credits again"
+    );
+}
+
+fn properties_of(schema: &Map<String, Value>) -> Vec<(String, &Value)> {
+    let mut found: Vec<(String, &Value)> = schema
+        .get("properties")
+        .and_then(Value::as_object)
+        .into_iter()
+        .flatten()
+        .map(|(name, property)| (name.clone(), property))
+        .collect();
+    for (definition, body) in schema
+        .get("$defs")
+        .and_then(Value::as_object)
+        .into_iter()
+        .flatten()
+    {
+        for (name, property) in body
+            .get("properties")
+            .and_then(Value::as_object)
+            .into_iter()
+            .flatten()
+        {
+            found.push((format!("{definition}.{name}"), property));
+        }
+    }
+    found
+}
+
+#[test]
+fn every_input_property_carries_a_description() {
+    for tool in tool_catalog().expect("catalog") {
+        for (name, property) in properties_of(&tool.input_schema) {
+            let description = property
+                .get("description")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            assert!(
+                !description.trim().is_empty(),
+                "{}.{name} has no description",
+                tool.name
+            );
+            assert!(
+                !description.contains('\u{2014}'),
+                "{}.{name} uses an em dash",
+                tool.name
+            );
+        }
+    }
+}
+
+#[test]
+fn every_input_property_name_is_camel_case() {
+    for tool in tool_catalog().expect("catalog") {
+        for (name, _) in properties_of(&tool.input_schema) {
+            let field = name.rsplit('.').next().unwrap_or(&name);
+            assert!(
+                field
+                    .chars()
+                    .all(|character| character.is_ascii_alphanumeric())
+                    && field
+                        .chars()
+                        .next()
+                        .is_some_and(|first| first.is_ascii_lowercase()),
+                "{}.{name} is not camelCase",
+                tool.name
+            );
+        }
+    }
+}
+
+#[test]
+fn every_input_schema_stays_under_the_size_cap() {
+    for tool in tool_catalog().expect("catalog") {
+        let bytes = serde_json::to_vec(tool.input_schema.as_ref())
+            .expect("serialize schema")
+            .len();
+        assert!(
+            bytes <= MAX_INPUT_SCHEMA_BYTES,
+            "{} input schema is {bytes} bytes, above the {MAX_INPUT_SCHEMA_BYTES} byte cap",
+            tool.name
+        );
+    }
+}
+
+#[test]
+fn the_runtime_bounds_are_published_in_the_schema() {
+    let catalog = tool_catalog().expect("catalog");
+    let search = catalog
+        .iter()
+        .find(|tool| tool.name == "search")
+        .expect("search");
+    let num = search
+        .input_schema
+        .get("properties")
+        .and_then(|properties| properties.get("num"))
+        .expect("num");
+    assert_eq!(num.get("minimum").and_then(Value::as_u64), Some(1));
+    assert_eq!(num.get("maximum").and_then(Value::as_u64), Some(100));
+    let resolve = catalog
+        .iter()
+        .find(|tool| tool.name == "resolve")
+        .expect("resolve");
+    let links = resolve
+        .input_schema
+        .get("properties")
+        .and_then(|properties| properties.get("links"))
+        .expect("links");
+    assert_eq!(links.get("minItems").and_then(Value::as_u64), Some(1));
+    assert_eq!(links.get("maxItems").and_then(Value::as_u64), Some(100));
+}
+
+#[test]
+fn every_tool_publishes_its_result_cap_and_annotation_title() {
+    for tool in tool_catalog().expect("catalog") {
+        let spec = SPECS
+            .iter()
+            .find(|spec| spec.name == tool.name)
+            .expect("spec");
+        let cap = tool
+            .meta
+            .as_ref()
+            .and_then(|meta| meta.get("anthropic/maxResultSizeChars"))
+            .and_then(Value::as_u64);
+        assert_eq!(
+            cap,
+            Some(MAX_RESULT_BYTES as u64),
+            "{} lacks its result cap",
+            tool.name
+        );
+        let annotations = tool.annotations.as_ref().expect("annotations");
+        assert_eq!(
+            annotations.title.as_deref(),
+            Some(spec.title),
+            "{}",
+            tool.name
+        );
+        assert_eq!(tool.title.as_deref(), Some(spec.title), "{}", tool.name);
+    }
+}
+
+#[test]
+fn resolve_gets_a_longer_deadline_than_a_search() {
+    let settings = common::settings("deadline");
+    let deadline = |name: &str| {
+        SPECS
+            .iter()
+            .find(|spec| spec.name == name)
+            .expect("spec")
+            .call_deadline(&settings)
+    };
+    let backoff = Duration::from_millis(1_250);
+    assert_eq!(
+        deadline("search"),
+        Duration::from_secs(settings.request_timeout_secs() * 3) + backoff
+    );
+    assert_eq!(deadline("resolve"), Duration::from_secs(90 * 3) + backoff);
+    assert!(deadline("resolve") > deadline("search"));
 }
