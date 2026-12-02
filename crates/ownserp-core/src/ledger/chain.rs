@@ -500,7 +500,7 @@ pub(super) fn settle_tail(
     }
     let tail = linked_tail(file, path, cursor)?;
     if !repair {
-        if cursor.offset == 0 && tail.is_none() {
+        if cursor.seq == 0 && tail.is_none() {
             return Err(not_a_ledger(path));
         }
         return Ok(());
@@ -521,7 +521,7 @@ pub(super) fn settle_tail(
         cursor.last_hash = row.hash;
         return Ok(());
     }
-    if cursor.offset == 0 {
+    if cursor.seq == 0 {
         return Err(not_a_ledger(path));
     }
     file.set_len(cursor.offset)

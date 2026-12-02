@@ -288,8 +288,7 @@ impl Error {
     }
 
     pub fn to_json(&self) -> Value {
-        let redacted = redact_paths(&self.to_string());
-        let message = text::clean(&redacted, ERROR_MESSAGE_CHARS);
+        let message = client_text(&self.to_string(), ERROR_MESSAGE_CHARS);
         let mut body = serde_json::Map::new();
         body.insert("code".to_owned(), json!(self.code()));
         body.insert("message".to_owned(), json!(message));
@@ -306,7 +305,7 @@ impl Error {
                 .causes()
                 .into_iter()
                 .take(3)
-                .map(|cause| text::clean(&cause, text::MESSAGE_CHARS))
+                .map(|cause| client_text(&cause, text::MESSAGE_CHARS))
                 .collect();
             if !causes.is_empty() {
                 body.insert("causes".to_owned(), json!(causes));
@@ -343,6 +342,11 @@ fn io_remedy(context: &str) -> &'static str {
     } else {
         "A file or stream could not be read or written. Check the path, its permissions, and free space, then retry."
     }
+}
+
+fn client_text(raw: &str, max_chars: usize) -> String {
+    let visible = text::sanitize(&redact_url_queries(raw));
+    text::clean(&redact_paths(&visible), max_chars)
 }
 
 const PATH_OPENERS: [char; 5] = ['(', '[', '"', '\'', '<'];

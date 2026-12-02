@@ -537,7 +537,7 @@ fn google_redirect(raw: &str) -> Result<String> {
         Ok(normalized)
     } else {
         Err(Error::InvalidArgs(
-            "links must be Google redirect links of the form https://www.google.com/goto?..."
+            "links must be Google redirect links, the www.google.com/goto URLs a search returns"
                 .into(),
         ))
     }
