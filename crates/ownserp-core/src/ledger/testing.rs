@@ -6,7 +6,7 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use super::chain::{WriteFault, chain_hash};
-use super::reservations::Timing;
+use super::reservations::{Claim, Timing, board_path};
 use super::{CallRecord, CallStatus, LOCK_WAIT_LIMIT, Ledger, LedgerRow, guard};
 
 pub(super) fn exclusive_holder(path: &Path) -> File {
@@ -103,6 +103,16 @@ pub(super) fn row_with(seq: u64, previous: &str, format_version: u64) -> LedgerR
 
 pub(super) fn line_of(row: &LedgerRow) -> String {
     format!("{}\n", serde_json::to_string(row).expect("row"))
+}
+
+pub(super) fn plant_claim(ledger: &Path, owner: &str, credits: u64, ts_unix_ms: u64) {
+    let claim = Claim {
+        owner: owner.to_owned(),
+        credits,
+        ts_unix_ms,
+    };
+    let line = format!("{}\n", serde_json::to_string(&claim).expect("claim"));
+    std::fs::write(board_path(ledger), line).expect("plant a claim");
 }
 
 pub(super) fn wait_until(limit: Duration, mut done: impl FnMut() -> bool) -> bool {

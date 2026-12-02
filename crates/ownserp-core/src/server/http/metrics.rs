@@ -11,6 +11,7 @@ use axum::response::{IntoResponse, Response};
 use serde_json::{Map, Value, json};
 
 use super::{HttpState, full_path, readiness_problem};
+use crate::ledger::{Ledger, ReservationState};
 use crate::server::{lock, rest};
 
 #[derive(Debug, Default, Clone, Copy)]
@@ -260,29 +261,32 @@ pub(super) async fn metrics_handler(State(state): State<HttpState>) -> Response 
 async fn ledger_metrics(state: &HttpState) -> Value {
     let context = &state.handler.context;
     let ledger = context.ledger.clone();
-    let read =
-        tokio::task::spawn_blocking(move || (ledger.totals(), ledger.committed_credits())).await;
-    let (totals, committed, stale) = match read {
-        Ok((Ok(totals), committed)) => (totals, committed, false),
-        Ok((Err(error), committed)) => {
+    let budget = context.settings.session_budget_credits();
+    let read = tokio::task::spawn_blocking(move || {
+        let totals = ledger.totals();
+        let view = ledger.budget_view(budget).ok();
+        let reservations = Ledger::inspect_reservations(ledger.path());
+        (totals, view, reservations)
+    })
+    .await;
+    let (totals, view, reservations, stale) = match read {
+        Ok((Ok(totals), view, reservations)) => (totals, view, Some(reservations), false),
+        Ok((Err(error), view, reservations)) => {
             tracing::warn!(
                 %error,
                 "the ledger totals could not be read; /metrics shows the in-memory totals"
             );
-            (context.ledger.snapshot(), committed, true)
+            (context.ledger.snapshot(), view, Some(reservations), true)
         }
         Err(error) => {
             tracing::warn!(
                 %error,
                 "the ledger totals task failed; /metrics shows the in-memory totals"
             );
-            (
-                context.ledger.snapshot(),
-                context.ledger.committed_credits(),
-                true,
-            )
+            (context.ledger.snapshot(), None, None, true)
         }
     };
+    let view = view.unwrap_or_else(|| context.ledger.last_known_budget_view(budget));
     let mut body = Map::new();
     body.insert("healthy".to_owned(), json!(context.ledger.healthy()));
     body.insert("stale".to_owned(), json!(stale));
@@ -301,12 +305,41 @@ async fn ledger_metrics(state: &HttpState) -> Value {
         "lostCredits".to_owned(),
         json!(context.ledger.lost_credits()),
     );
-    if let Some(budget) = context.settings.session_budget_credits() {
+    if let (Some(budget), Some(remaining)) = (view.budget, view.remaining) {
         body.insert("budgetCredits".to_owned(), json!(budget));
+        body.insert("budgetRemaining".to_owned(), json!(remaining));
+        body.insert("budgetHeldHere".to_owned(), json!(view.held_here));
+        body.insert("budgetHeldElsewhere".to_owned(), json!(view.held_elsewhere));
+    }
+    if let Some(reservations) = reservations {
         body.insert(
-            "budgetRemaining".to_owned(),
-            json!(budget.saturating_sub(committed)),
+            "reservations".to_owned(),
+            reservation_metrics(&reservations),
         );
+    }
+    Value::Object(body)
+}
+
+fn reservation_metrics(state: &ReservationState) -> Value {
+    let mut body = Map::new();
+    body.insert("state".to_owned(), json!(state.as_str()));
+    match state {
+        ReservationState::Healthy {
+            live_claims,
+            live_credits,
+            expired_claims,
+            soonest_expiry_secs,
+        } => {
+            body.insert("liveClaims".to_owned(), json!(live_claims));
+            body.insert("liveCredits".to_owned(), json!(live_credits));
+            body.insert("expiredClaims".to_owned(), json!(expired_claims));
+            body.insert("soonestExpirySecs".to_owned(), json!(soonest_expiry_secs));
+        }
+        ReservationState::Damaged { reason, .. } => {
+            body.insert("reason".to_owned(), json!(reason));
+            body.insert("nextStep".to_owned(), json!(state.next_step()));
+        }
+        ReservationState::Absent => {}
     }
     Value::Object(body)
 }
@@ -417,5 +450,51 @@ mod tests {
         let body = json_of(metrics).await;
         assert_eq!(body["ledger"]["budgetCredits"], 40);
         assert_eq!(body["ledger"]["budgetRemaining"], 40);
+        assert_eq!(body["ledger"]["reservations"]["state"], "absent");
+    }
+
+    #[tokio::test]
+    async fn the_budget_left_counts_claims_held_by_other_processes() {
+        let scratch = ScratchDir::new("budget-left-elsewhere");
+        let (router, _) = full_app(
+            &scratch,
+            &[("OWNSERP_SESSION_BUDGET_CREDITS", "40")],
+            MAX_CONCURRENT_REQUESTS,
+        );
+        let path = crate::ledger::ledger_file_path(scratch.path());
+        let other = Ledger::open(&path).expect("another handle");
+        let held = other.reserve(15, 40).expect("reservation elsewhere");
+        let metrics = router
+            .oneshot(get_with("/metrics", None))
+            .await
+            .expect("response");
+        let body = json_of(metrics).await;
+        assert_eq!(body["ledger"]["budgetRemaining"], 25);
+        assert_eq!(body["ledger"]["budgetHeldElsewhere"], 15);
+        assert_eq!(body["ledger"]["reservations"]["state"], "healthy");
+        assert_eq!(body["ledger"]["reservations"]["liveCredits"], 15);
+        drop(held);
+        drop(other);
+    }
+
+    #[tokio::test]
+    async fn a_damaged_reservation_file_shows_in_the_ledger_metrics() {
+        let scratch = ScratchDir::new("metrics-damaged-board");
+        let (router, _) = full_app(&scratch, &[], MAX_CONCURRENT_REQUESTS);
+        let board = scratch.path().join("calls.reservations.jsonl");
+        std::fs::write(&board, b"{not a record}\n").expect("damage");
+        let metrics = router
+            .oneshot(get_with("/metrics", None))
+            .await
+            .expect("response");
+        let body = json_of(metrics).await;
+        let reservations = &body["ledger"]["reservations"];
+        assert_eq!(reservations["state"], "damaged", "{body}");
+        assert!(
+            reservations["nextStep"]
+                .as_str()
+                .is_some_and(|step| step.contains("clear-reservations")),
+            "{body}"
+        );
     }
 }

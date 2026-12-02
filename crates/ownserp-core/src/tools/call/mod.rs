@@ -54,7 +54,7 @@ impl ToolContext {
     }
 
     fn assemble(settings: Settings, client: SerperClient) -> Result<Self> {
-        let ledger = Ledger::open(settings.ledger_dir().join("calls.jsonl"))?;
+        let ledger = Ledger::open(crate::ledger::ledger_file_path(settings.ledger_dir()))?;
         let cache = ResponseCache::new(settings.cache_ttl_secs(), settings.cache_max_bytes());
         let hash_key = crate::hash_key::load_hash_key(settings.ledger_dir())?;
         Ok(Self {

@@ -9,7 +9,7 @@ use sha2::Sha256;
 
 use super::ToolContext;
 use crate::cost::{usd_for_call, usd_for_credits};
-use crate::error::{Error, Result, json};
+use crate::error::{BudgetCause, Error, Result, budget_refused, json};
 use crate::ledger::{CallRecord, CallStatus, Reservation};
 use crate::projection::{self, MAX_RESULT_BYTES};
 use crate::response::CostInfo;
@@ -164,12 +164,18 @@ pub(super) fn usd_text(usd: Option<f64>) -> String {
 }
 
 pub(super) async fn reserve_budget(ctx: &ToolContext, credits: u32) -> Result<Option<Reservation>> {
+    reserve_budget_at(ctx, credits, credits).await
+}
+
+pub(super) async fn reserve_budget_at(
+    ctx: &ToolContext,
+    credits: u32,
+    usual: u32,
+) -> Result<Option<Reservation>> {
     if let Some(ceiling) = ctx.settings.per_call_credit_ceiling()
         && credits > ceiling
     {
-        return Err(Error::BudgetRefused(format!(
-            "{credits} credits is above the per-call ceiling of {ceiling}"
-        )));
+        return Err(ceiling_refusal(credits, usual, ceiling));
     }
     let Some(budget) = ctx.settings.session_budget_credits() else {
         return Ok(None);
@@ -179,6 +185,16 @@ pub(super) async fn reserve_budget(ctx: &ToolContext, credits: u32) -> Result<Op
         .await
         .map_err(|error| Error::Ledger(error.to_string()))??;
     Ok(Some(reservation))
+}
+
+fn ceiling_refusal(credits: u32, usual: u32, ceiling: u32) -> Error {
+    let mut detail = format!("{credits} credits is above the per-call ceiling of {ceiling}");
+    if usual < credits {
+        detail.push_str(&format!(
+            "; the call is checked at its worst price of {credits} credits, and it usually costs {usual}"
+        ));
+    }
+    budget_refused(BudgetCause::Ceiling, &detail)
 }
 
 async fn append_call_record(
@@ -193,8 +209,8 @@ async fn append_call_record(
         status = %call_record.status,
         "tool call"
     );
-    let ledger = ctx.ledger.clone();
-    tokio::task::spawn_blocking(move || ledger.append_reserved(call_record, reservation))
+    let pending = ctx.ledger.pending_row(call_record, reservation);
+    tokio::task::spawn_blocking(move || pending.write())
         .await
         .map_err(|error| Error::Ledger(error.to_string()))??;
     Ok(())
@@ -224,10 +240,28 @@ pub(super) async fn recorded<T>(
     }
 }
 
+pub(super) async fn kept_or_recorded<T>(
+    ctx: &ToolContext,
+    paid: CallRecord,
+    reservation: &mut Option<Reservation>,
+    outcome: Result<T>,
+) -> Result<T> {
+    match outcome {
+        Ok(value) => Ok(value),
+        Err(error) => {
+            let call_record = CallRecord {
+                status: CallStatus::of_error(&error).to_string(),
+                ..paid
+            };
+            append_call_or_log(ctx, call_record, reservation.take()).await;
+            Err(error)
+        }
+    }
+}
+
 pub(super) async fn append_failure(ctx: &ToolContext, attempt: &Attempt<'_>, error: &Error) {
-    let call_record = attempt.failure(error);
-    let ledger = ctx.ledger.clone();
-    match tokio::task::spawn_blocking(move || ledger.append(call_record)).await {
+    let pending = ctx.ledger.pending_row(attempt.failure(error), None);
+    match tokio::task::spawn_blocking(move || pending.write()).await {
         Ok(Ok(_)) => {}
         Ok(Err(ledger_error)) => {
             tracing::warn!(error = %ledger_error, "failed to record a failed call");
@@ -248,4 +282,57 @@ pub(super) fn args_hash(ctx: &ToolContext, body: &Value) -> Result<String> {
 
 fn elapsed_ms(started: Instant) -> u64 {
     u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::{Overrides, Settings};
+
+    fn context(label: &str, profile: &str) -> ToolContext {
+        let dir =
+            std::env::temp_dir().join(format!("ownserp-record-{label}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let profile_path = dir.join("profile.toml");
+        std::fs::write(&profile_path, profile).expect("profile");
+        let settings = Settings::load(Overrides {
+            profile: Some(profile_path),
+            ledger_dir: Some(dir),
+            cache_ttl_secs: Some(0),
+            ..Overrides::default()
+        })
+        .expect("settings");
+        ToolContext::new(settings).expect("context")
+    }
+
+    #[tokio::test]
+    async fn a_shaping_failure_after_a_paid_call_still_records_the_call() {
+        let ctx = context("shaping", "session_budget_credits = 10\n");
+        let mut reservation = reserve_budget(&ctx, 3).await.expect("reservation");
+        assert_eq!(ctx.ledger.pending(), 3);
+        let attempt = Attempt::new("search", "/search", "0", 3);
+        let shaping: Result<Payload> = Err(Error::Projection("shape".to_owned()));
+        let outcome =
+            kept_or_recorded(&ctx, attempt.success(Some(2), 0), &mut reservation, shaping).await;
+        assert!(outcome.is_err());
+        assert!(reservation.is_none(), "the hold went with the row");
+        let totals = ctx.ledger.totals().expect("totals");
+        assert_eq!((totals.calls, totals.credits), (1, 2));
+        assert_eq!(ctx.ledger.pending(), 0);
+    }
+
+    #[tokio::test]
+    async fn a_ceiling_refusal_names_the_usual_price_of_a_reserved_call() {
+        let ctx = context("ceiling", "per_call_credit_ceiling = 5\n");
+        let error = reserve_budget_at(&ctx, 10, 2)
+            .await
+            .expect_err("10 is above 5");
+        let message = error.to_string();
+        assert!(message.contains("per-call ceiling: "), "{message}");
+        assert!(message.contains("usually costs 2"), "{message}");
+        assert!(error.remedy().contains("a scrape reserves 10 credits"));
+        let plain = reserve_budget(&ctx, 6).await.expect_err("6 is above 5");
+        assert!(!plain.to_string().contains("usually costs"), "{plain}");
+    }
 }

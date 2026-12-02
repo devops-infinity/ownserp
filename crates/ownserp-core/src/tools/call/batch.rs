@@ -5,7 +5,8 @@ use tokio_util::sync::CancellationToken;
 use super::ToolContext;
 use super::record::{
     Attempt, Payload, append_call_or_log, append_failure, args_hash, cost_info, deliver,
-    placeholder_cost, recorded, reported_credits, reserve_budget, shaped, usd_text,
+    kept_or_recorded, placeholder_cost, recorded, reported_credits, reserve_budget, shaped,
+    usd_text,
 };
 use super::search::project;
 use crate::cost::{BATCH_MULTIPLIER, Endpoint};
@@ -63,13 +64,18 @@ pub(super) async fn batch(
         cost: placeholder_cost(),
         truncated: false,
     };
-    let payload = Payload::fitted(shaped(&output)?)?;
+    let paid = CallRecord {
+        batch_multiplier: BATCH_MULTIPLIER,
+        ..attempt.success(reported.then_some(charged), 0)
+    };
+    let shaping = shaped(&output).and_then(Payload::fitted);
+    let payload = kept_or_recorded(ctx, paid.clone(), &mut reservation, shaping).await?;
     append_call_or_log(
         ctx,
         CallRecord {
-            batch_multiplier: BATCH_MULTIPLIER,
             tokens: (payload.bytes / 4) as u64,
-            ..attempt.success(reported.then_some(charged), payload.bytes as u64)
+            response_bytes: payload.bytes as u64,
+            ..paid
         },
         reservation.take(),
     )

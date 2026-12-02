@@ -3,7 +3,8 @@ use std::path::Path;
 use anyhow::Context;
 use ownserp_core::serde_json::{Value, json};
 use ownserp_core::{
-    ApiKeySource, CancellationToken, Overrides, SerperClient, SettingRow, Settings,
+    ApiKeySource, CancellationToken, Ledger, LedgerCheck, LedgerState, Overrides, ReservationState,
+    SerperClient, SettingRow, Settings, ledger_file_path,
 };
 
 use crate::cli::DoctorArgs;
@@ -46,8 +47,16 @@ struct Report {
     keychain_error: Option<String>,
     problems: Vec<String>,
     warnings: Vec<String>,
+    notes: Vec<String>,
     key_missing: bool,
     upstream: Upstream,
+}
+
+#[derive(Debug, Default)]
+pub(crate) struct Findings {
+    pub(crate) problems: Vec<String>,
+    pub(crate) warnings: Vec<String>,
+    pub(crate) notes: Vec<String>,
 }
 
 pub(crate) fn run(args: DoctorArgs) -> anyhow::Result<()> {
@@ -80,6 +89,7 @@ fn resolve(
                 keychain_error: None,
                 problems: vec![error.to_string()],
                 warnings: Vec::new(),
+                notes: Vec::new(),
                 key_missing: false,
                 upstream: Upstream::Skipped("the settings could not be resolved"),
             });
@@ -95,10 +105,12 @@ fn resolve(
     }
     warnings.extend(settings.per_call_ceiling_warning());
     let ledger_dir = settings.ledger_dir();
+    let mut notes = Vec::new();
     if !ledger_dir.as_os_str().is_empty() {
-        let (ledger_problems, ledger_warnings) = ledger_checks(ledger_dir);
-        problems.extend(ledger_problems);
-        warnings.extend(ledger_warnings);
+        let findings = ledger_checks(ledger_dir);
+        problems.extend(findings.problems);
+        warnings.extend(findings.warnings);
+        notes = findings.notes;
     }
     let key_missing = settings.api_key_source() == ApiKeySource::Missing;
     let report = Report {
@@ -108,6 +120,7 @@ fn resolve(
         upstream: Upstream::Skipped("the settings have problems; fix them first"),
         problems,
         warnings,
+        notes,
     };
     if !report.problems.is_empty() {
         return Resolved::Done(report);
@@ -137,34 +150,52 @@ fn bind_problem(settings: &Settings) -> Option<String> {
     }
 }
 
-fn ledger_checks(ledger_dir: &Path) -> (Vec<String>, Vec<String>) {
-    let mut problems = Vec::new();
-    let mut warnings = Vec::new();
-    problems.extend(writable_problem(ledger_dir));
-    let ledger = ledger_dir.join("calls.jsonl");
-    let inspection = ownserp_core::Ledger::inspect(&ledger);
-    if !matches!(
-        inspection.state,
-        ownserp_core::LedgerState::Absent | ownserp_core::LedgerState::Healthy
-    ) {
-        problems.push(format!(
-            "ledger {}: {}; {}",
-            ledger.display(),
-            inspection.detail,
-            inspection.next_step
-        ));
-    }
+fn ledger_checks(ledger_dir: &Path) -> Findings {
+    let ledger = ledger_file_path(ledger_dir);
+    let mut findings = ledger_findings(&ledger, &Ledger::check(&ledger));
+    findings.problems.splice(0..0, writable_problem(ledger_dir));
     if let Ok(metadata) = std::fs::metadata(&ledger)
         && metadata.len() > LARGE_LEDGER_BYTES
     {
-        warnings.push(format!(
+        findings.warnings.push(format!(
             "ledger {} is {} MiB; run ownserp audit rotate to archive it and start a fresh chain, which also resets the session budget",
             ledger.display(),
             metadata.len() / (1024 * 1024)
         ));
     }
-    problems.extend(args_key_problem(&ownserp_core::args_key_path(ledger_dir)));
-    (problems, warnings)
+    findings
+        .problems
+        .extend(args_key_problem(&ownserp_core::args_key_path(ledger_dir)));
+    findings
+}
+
+pub(crate) fn ledger_findings(ledger: &Path, check: &LedgerCheck) -> Findings {
+    let mut findings = Findings::default();
+    let chain = &check.chain;
+    let line = format!(
+        "ledger {}: {}; {}",
+        ledger.display(),
+        chain.detail,
+        chain.next_step
+    );
+    if !chain.state.is_usable() {
+        findings.problems.push(line);
+    } else if chain.state == LedgerState::RepairableTail {
+        findings.warnings.push(line);
+    }
+    let reservations = &check.reservations;
+    match reservations {
+        ReservationState::Absent => {}
+        ReservationState::Damaged { .. } => findings.problems.push(format!(
+            "reservation file {}; {}",
+            reservations.detail(),
+            reservations.next_step()
+        )),
+        _ => findings
+            .notes
+            .push(format!("reservation file: {}", reservations.detail())),
+    }
+    findings
 }
 
 fn writable_problem(ledger_dir: &Path) -> Option<String> {
@@ -276,6 +307,10 @@ impl Report {
             lines.push(format!("warnings: {}", self.warnings.len()));
             lines.extend(self.warnings.iter().map(|warning| format!("  - {warning}")));
         }
+        if !self.notes.is_empty() {
+            lines.push(format!("notes: {}", self.notes.len()));
+            lines.extend(self.notes.iter().map(|note| format!("  - {note}")));
+        }
         match &self.upstream {
             Upstream::Skipped(reason) => lines.push(format!("upstream probe: skipped, {reason}")),
             Upstream::Probed { health, balance } => {
@@ -330,6 +365,7 @@ impl Report {
             "keychainError": self.keychain_error,
             "problems": self.problems,
             "warnings": self.warnings,
+            "notes": self.notes,
             "upstream": upstream,
         })
     }
@@ -374,6 +410,7 @@ impl Report {
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeMap;
+    use std::path::PathBuf;
 
     use ownserp_core::SecretString;
 
@@ -516,6 +553,7 @@ mod tests {
             keychain_error: None,
             problems: Vec::new(),
             warnings: Vec::new(),
+            notes: Vec::new(),
             key_missing: false,
             upstream: Upstream::Skipped("test"),
         };
@@ -744,7 +782,7 @@ mod tests {
         std::fs::create_dir_all(&ledger_dir).expect("ledger dir");
         let file = std::fs::File::create(ledger_dir.join("calls.jsonl")).expect("ledger");
         file.set_len(LARGE_LEDGER_BYTES + 1).expect("grow");
-        let (_, warnings) = ledger_checks(&ledger_dir);
+        let warnings = ledger_checks(&ledger_dir).warnings;
         assert_eq!(warnings.len(), 1, "{warnings:?}");
         assert!(warnings[0].contains("ownserp audit rotate"), "{warnings:?}");
     }
@@ -755,12 +793,84 @@ mod tests {
         let ledger_dir = dir.join("ledger");
         std::fs::create_dir_all(&ledger_dir).expect("ledger dir");
         std::fs::write(ledger_dir.join("calls.jsonl"), "{not a ledger row}\n").expect("ledger");
-        let (problems, _) = ledger_checks(&ledger_dir);
+        let problems = ledger_checks(&ledger_dir).problems;
         assert!(
             problems
                 .iter()
                 .any(|problem| problem.contains("calls.jsonl")),
             "{problems:?}"
+        );
+    }
+
+    fn check_of(state: LedgerState, reservations: ReservationState) -> LedgerCheck {
+        LedgerCheck {
+            chain: ownserp_core::LedgerInspection {
+                state,
+                rows: 1,
+                detail: format!("{state} detail"),
+                next_step: state.next_step().to_owned(),
+            },
+            reservations,
+        }
+    }
+
+    #[test]
+    fn the_doctor_verdict_on_the_chain_follows_is_usable() {
+        let ledger = Path::new("/ledger/calls.jsonl");
+        for &state in LedgerState::ALL {
+            let findings = ledger_findings(ledger, &check_of(state, ReservationState::Absent));
+            assert_eq!(findings.problems.is_empty(), state.is_usable(), "{state}");
+            let warned = state == LedgerState::RepairableTail;
+            assert_eq!(!findings.warnings.is_empty(), warned, "{state}");
+            if warned {
+                assert!(
+                    findings.warnings[0].contains(state.next_step()),
+                    "{:?}",
+                    findings.warnings
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_reservation_file_is_a_problem_when_damaged_and_a_note_when_live() {
+        let ledger = Path::new("/ledger/calls.jsonl");
+        let damaged = ReservationState::Damaged {
+            reason: "it ends with a partial line".to_owned(),
+            path: PathBuf::from("/ledger/calls.reservations.jsonl"),
+        };
+        let findings = ledger_findings(ledger, &check_of(LedgerState::Healthy, damaged));
+        assert_eq!(findings.problems.len(), 1, "{findings:?}");
+        assert!(findings.problems[0].contains("clear-reservations"));
+        let live = ReservationState::Healthy {
+            live_claims: 2,
+            live_credits: 7,
+            expired_claims: 0,
+            soonest_expiry_secs: Some(540),
+        };
+        let findings = ledger_findings(ledger, &check_of(LedgerState::Healthy, live));
+        assert!(findings.problems.is_empty(), "{findings:?}");
+        assert_eq!(findings.notes.len(), 1, "{findings:?}");
+        assert!(findings.notes[0].contains("2 live claims hold 7 credits"));
+    }
+
+    #[test]
+    fn a_damaged_reservation_file_on_disk_is_a_doctor_problem() {
+        let dir = scratch_folder("doctor", "damaged-reservations");
+        let ledger_dir = dir.join("ledger");
+        std::fs::create_dir_all(&ledger_dir).expect("ledger dir");
+        std::fs::write(
+            ledger_dir.join("calls.reservations.jsonl"),
+            "{not a record}\n",
+        )
+        .expect("damage");
+        let findings = ledger_checks(&ledger_dir);
+        assert!(
+            findings
+                .problems
+                .iter()
+                .any(|problem| problem.contains("ownserp audit clear-reservations")),
+            "{findings:?}"
         );
     }
 

@@ -803,6 +803,35 @@ async fn a_batch_above_the_session_budget_is_refused_before_any_request() {
 }
 
 #[tokio::test]
+async fn usage_shows_the_budget_other_processes_hold_and_reserve_agrees() {
+    let server = expect_no_post().await;
+    let ctx = context_with_profile(
+        "budget-elsewhere",
+        &server.uri(),
+        "session_budget_credits = 10\n",
+    );
+    let other = ownserp_core::Ledger::open(ctx.ledger().path()).expect("another process");
+    let held = other.reserve(6, 10).expect("held elsewhere");
+    let usage = call(&ctx, "usage", json!({})).await;
+    assert_eq!(
+        usage
+            .pointer("/structuredContent/budgetRemaining")
+            .and_then(Value::as_u64),
+        Some(4),
+        "{usage}"
+    );
+    let value = call(&ctx, "scrape", json!({"url": "https://example.org/page"})).await;
+    assert_budget_refused(&value);
+    assert!(
+        error_message(&value).contains("6 held by other processes"),
+        "{value}"
+    );
+    assert!(error_message(&value).contains("expires in"), "{value}");
+    drop(held);
+    drop(other);
+}
+
+#[tokio::test]
 async fn a_scrape_holds_its_maximum_price_against_the_session_budget() {
     let server = expect_no_post().await;
     let ctx = context_with_profile(

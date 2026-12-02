@@ -8,6 +8,7 @@ pub(crate) const PROFILE_HELP: &str = "Path to a TOML profile file";
 pub(crate) const LEDGER_DIR_HELP: &str = "Directory that holds the call ledger";
 const JSON_HELP: &str = "Print one JSON document instead of text";
 const LEDGER_FILE_HELP: &str = "Ledger file, defaulting to calls.jsonl in the ledger directory";
+const YES_HELP: &str = "Confirm the removal; without this flag nothing is removed";
 
 #[derive(Debug, Parser)]
 #[command(
@@ -146,7 +147,7 @@ pub(crate) enum Command {
     Doctor(DoctorArgs),
     #[command(about = "Store, show, or remove the Serper API key")]
     Config(ConfigArgs),
-    #[command(about = "Verify, rotate, or remove the call ledger")]
+    #[command(about = "Verify, rotate, or remove the call ledger, or clear its reservation file")]
     Audit(AuditArgs),
     #[command(about = "Check the latest release and print the command that upgrades this install")]
     Update {
@@ -358,7 +359,9 @@ pub(crate) struct AuditArgs {
 
 #[derive(Debug, Subcommand)]
 pub(crate) enum AuditAction {
-    #[command(about = "Recompute the ledger hash chain and report any break")]
+    #[command(
+        about = "Recompute the ledger hash chain, check the reservation file, and report any break"
+    )]
     Verify {
         #[arg(long, value_name = "PATH", help = LEDGER_FILE_HELP)]
         ledger_file: Option<PathBuf>,
@@ -388,10 +391,21 @@ pub(crate) enum AuditAction {
     Remove {
         #[command(flatten)]
         paths: PathArgs,
-        #[arg(
-            long,
-            help = "Confirm the removal; without this flag nothing is removed"
-        )]
+        #[arg(long, help = YES_HELP)]
+        yes: bool,
+    },
+    #[command(
+        about = "Delete the reservation file under the ledger lock; without --yes it lists what it would remove",
+        long_about = "Delete calls.reservations.jsonl and its .tmp file under the ledger lock, so paid calls that a damaged reservation file refuses can run again. Without --yes it lists what it would remove. Each running ownserp process that holds credits writes its claim again at its next heartbeat, within 60 seconds."
+    )]
+    ClearReservations {
+        #[arg(long, value_name = "PATH", help = LEDGER_FILE_HELP)]
+        ledger_file: Option<PathBuf>,
+        #[command(flatten)]
+        paths: PathArgs,
+        #[arg(long, help = JSON_HELP)]
+        json: bool,
+        #[arg(long, help = YES_HELP)]
         yes: bool,
     },
 }
@@ -697,13 +711,14 @@ mod tests {
             }) => expected(&args.paths),
             other => panic!("parsed {other:?}"),
         }
-        for action in ["verify", "rotate", "remove"] {
+        for action in ["verify", "rotate", "remove", "clear-reservations"] {
             match parse(&["audit", action]) {
                 Command::Audit(AuditArgs {
                     action:
                         AuditAction::Verify { paths, .. }
                         | AuditAction::Rotate { paths, .. }
-                        | AuditAction::Remove { paths, .. },
+                        | AuditAction::Remove { paths, .. }
+                        | AuditAction::ClearReservations { paths, .. },
                 }) => expected(&paths),
                 other => panic!("parsed {other:?}"),
             }
@@ -745,6 +760,35 @@ mod tests {
             }
             pending.extend(current.get_subcommands());
         }
-        assert_eq!(found, 4);
+        assert_eq!(found, 5);
+    }
+
+    #[test]
+    fn clear_reservations_takes_the_ledger_file_json_and_yes() {
+        let parsed = Cli::try_parse_from([
+            "ownserp",
+            "audit",
+            "clear-reservations",
+            "--ledger-file",
+            "/tmp/calls.jsonl",
+            "--json",
+            "--yes",
+        ])
+        .expect("parse");
+        match parsed.command {
+            Command::Audit(AuditArgs {
+                action:
+                    AuditAction::ClearReservations {
+                        ledger_file,
+                        json,
+                        yes,
+                        ..
+                    },
+            }) => {
+                assert_eq!(ledger_file, Some(PathBuf::from("/tmp/calls.jsonl")));
+                assert!(json && yes);
+            }
+            other => panic!("parsed {other:?}"),
+        }
     }
 }

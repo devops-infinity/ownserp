@@ -7,11 +7,13 @@ use secrecy::SecretBox;
 
 use crate::config::file_shared_with_others;
 use crate::error::{Error, Result, io};
-use crate::ledger::args_key_path;
+use crate::ledger::{args_key_path, lock_down_dir, sync_dir};
 
 const KEY_BYTES: usize = 32;
 const TEMPORARY_PREFIX: &str = "args.key.";
 const STALE_TEMPORARY_AGE: Duration = Duration::from_secs(60);
+const REMOVE_ON_PURPOSE: &str =
+    "the ledger chain goes on, but argument hashes from before the new key stop matching new calls";
 
 struct PendingKeyFile {
     path: PathBuf,
@@ -77,7 +79,7 @@ fn load_key_bytes(ledger_dir: &Path) -> Result<[u8; KEY_BYTES]> {
     temporary_guard.armed = false;
     match linked {
         Ok(()) => {
-            sync_directory(ledger_dir);
+            sync_dir(ledger_dir);
             Ok(key)
         }
         Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
@@ -107,7 +109,7 @@ fn read_checked(path: &Path, metadata: &Metadata) -> Result<[u8; KEY_BYTES]> {
     }
     if file_shared_with_others(metadata) {
         return Err(Error::Config(format!(
-            "{} is readable or writable by another user; make it owner-only or remove it on purpose to start a new ledger chain",
+            "{} is readable or writable by another user; make it owner-only, or remove it on purpose to make a new key: {REMOVE_ON_PURPOSE}",
             path.display()
         )));
     }
@@ -115,7 +117,7 @@ fn read_checked(path: &Path, metadata: &Metadata) -> Result<[u8; KEY_BYTES]> {
     let bytes = std::fs::read(path).map_err(io("reading the ledger's arguments key"))?;
     <[u8; KEY_BYTES]>::try_from(bytes.as_slice()).map_err(|_| {
         Error::Config(format!(
-            "{} is {} bytes, not the {KEY_BYTES}-byte arguments key; restore it or remove it on purpose to start a new ledger chain",
+            "{} is {} bytes, not the {KEY_BYTES}-byte arguments key; restore it, or remove it on purpose to make a new key: {REMOVE_ON_PURPOSE}",
             path.display(),
             bytes.len()
         ))
@@ -130,7 +132,7 @@ fn check_owner(path: &Path, metadata: &Metadata) -> Result<()> {
         Ok(())
     } else {
         Err(Error::Config(format!(
-            "{} belongs to user {}, not to user {runner} who runs ownserp; remove it on purpose to start a new ledger chain",
+            "{} belongs to user {}, not to user {runner} who runs ownserp; remove it on purpose to make a new key: {REMOVE_ON_PURPOSE}",
             path.display(),
             metadata.uid()
         )))
@@ -198,35 +200,14 @@ fn sweep_stale_temporaries(ledger_dir: &Path) {
     }
 }
 
-#[cfg(unix)]
 fn lock_down_key_dir(dir: &Path) -> Result<()> {
-    if dir.starts_with(crate::config::default_data_dir()) {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700)).map_err(|error| {
-            Error::Config(format!(
-                "cannot restrict {} to its owner: {error}",
-                dir.display()
-            ))
-        })
-    } else {
-        Ok(())
+    if !dir.starts_with(crate::config::default_data_dir()) {
+        return Ok(());
     }
-}
-
-#[cfg(not(unix))]
-fn lock_down_key_dir(_dir: &Path) -> Result<()> {
-    Ok(())
-}
-
-fn sync_directory(dir: &Path) {
-    #[cfg(unix)]
-    {
-        if let Ok(handle) = std::fs::File::open(dir) {
-            let _ = handle.sync_all();
-        }
-    }
-    #[cfg(not(unix))]
-    let _ = dir;
+    lock_down_dir(dir).map_err(|error| match error {
+        Error::Ledger(message) => Error::Config(message),
+        other => other,
+    })
 }
 
 #[cfg(test)]
@@ -338,6 +319,27 @@ mod tests {
                 panic!("a key owned by uid {} was accepted", foreign.uid());
             };
             assert!(error.to_string().contains("who runs ownserp"), "{error}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_refused_key_says_the_chain_goes_on() {
+        use std::os::unix::fs::PermissionsExt;
+        let ledger_dir = fresh_dir("wording");
+        let path = args_key_path(&ledger_dir);
+        std::fs::write(&path, [0u8; KEY_BYTES]).expect("key file");
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).expect("mode");
+        let shared = load_hash_key(&ledger_dir)
+            .err()
+            .expect("shared")
+            .to_string();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).expect("mode");
+        std::fs::write(&path, [0u8; 5]).expect("short key");
+        let short = load_hash_key(&ledger_dir).err().expect("short").to_string();
+        for message in [shared, short] {
+            assert!(!message.contains("new ledger chain"), "{message}");
+            assert!(message.contains("chain goes on"), "{message}");
         }
     }
 

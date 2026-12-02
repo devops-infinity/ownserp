@@ -525,6 +525,45 @@ fn a_damaged_ledger_is_found_archived_and_replaced_by_a_fresh_chain() {
 }
 
 #[test]
+fn a_damaged_reservation_file_is_found_and_cleared() {
+    let (dir, profile) = scratch_with_profile("journey-reservations");
+    let path = seed_ledger(&dir.join("ledger"), 1);
+    let board = path.with_file_name("calls.reservations.jsonl");
+    std::fs::write(&board, "{\"owner\":").expect("damage");
+
+    let verify = run_in(&dir, &profile, &["audit", "verify"]);
+    assert_eq!(verify.status.code(), Some(1), "{}", text_of(&verify));
+    assert!(
+        text_of(&verify).contains("ownserp audit clear-reservations"),
+        "{}",
+        text_of(&verify)
+    );
+
+    let dry = run_in(&dir, &profile, &["audit", "clear-reservations"]);
+    assert_eq!(dry.status.code(), Some(2), "{}", text_of(&dry));
+    assert!(
+        String::from_utf8_lossy(&dry.stdout).contains(&format!("would remove {}", board.display())),
+        "{}",
+        text_of(&dry)
+    );
+    assert!(board.exists());
+
+    let cleared = run_in(&dir, &profile, &["audit", "clear-reservations", "--yes"]);
+    assert_eq!(cleared.status.code(), Some(0), "{}", text_of(&cleared));
+    let text = text_of(&cleared);
+    assert!(
+        text.contains(&format!("removed {}", board.display())),
+        "{text}"
+    );
+    assert!(text.contains("next heartbeat"), "{text}");
+    assert!(!board.exists());
+
+    let again = run_in(&dir, &profile, &["audit", "verify"]);
+    assert_eq!(again.status.code(), Some(0), "{}", text_of(&again));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn audit_remove_lists_first_and_deletes_only_with_yes() {
     let (dir, profile) = scratch_with_profile("journey-remove");
     let path = seed_ledger(&dir.join("ledger"), 1);

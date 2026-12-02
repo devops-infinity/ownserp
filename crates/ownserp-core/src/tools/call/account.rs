@@ -10,7 +10,7 @@ use super::record::{
 use crate::client::HEALTH_PATH;
 use crate::cost::usd_for_credits;
 use crate::error::{Error, Result};
-use crate::ledger::Totals;
+use crate::ledger::{BudgetView, Totals};
 use crate::projection;
 use crate::response::{LedgerHealth, StatusOutput, ToolUsage, UsageOutput};
 use crate::text::{self, LABEL_CHARS};
@@ -59,18 +59,14 @@ pub(super) async fn usage(
     args: UsageArgs,
     cancellation: &CancellationToken,
 ) -> Result<CallToolResult> {
-    let (totals, pending, stale) = read_totals(ctx).await;
+    let budget = ctx.settings.session_budget_credits();
+    let (totals, view, stale) = read_totals(ctx, budget).await;
     let per_tool = tool_usage(&totals);
     let (live_balance, live_balance_error) = if args.live.unwrap_or(false) {
         live_balance(ctx, cancellation).await
     } else {
         (None, None)
     };
-    let committed = ctx.ledger.committed_credits();
-    let budget_remaining = ctx
-        .settings
-        .session_budget_credits()
-        .map(|budget| budget.saturating_sub(committed.saturating_add(pending)));
     let ledger = ledger_health(ctx, stale);
     let lost = ledger.lost;
     let output = UsageOutput {
@@ -85,14 +81,17 @@ pub(super) async fn usage(
         tokens_saved: totals.tokens_saved,
         cache_hits: totals.cache_hits,
         per_tool,
-        budget_credits: ctx.settings.session_budget_credits(),
-        budget_remaining,
+        budget_credits: budget,
+        budget_remaining: view.remaining,
         live_balance,
         live_balance_error,
         ledger: Some(ledger),
     };
     let payload = shaped(&output)?;
-    Ok(tool_result(payload, usage_text(&output, stale, lost)))
+    Ok(tool_result(
+        payload,
+        usage_text(&output, &view, stale, lost),
+    ))
 }
 
 fn tool_usage(totals: &Totals) -> Vec<ToolUsage> {
@@ -109,7 +108,7 @@ fn tool_usage(totals: &Totals) -> Vec<ToolUsage> {
         .collect()
 }
 
-fn usage_text(output: &UsageOutput, stale: bool, lost: u64) -> String {
+fn usage_text(output: &UsageOutput, view: &BudgetView, stale: bool, lost: u64) -> String {
     let mut line = format!(
         "{} calls; {} credits ({}); {} tokens, {} saved",
         output.calls,
@@ -118,6 +117,15 @@ fn usage_text(output: &UsageOutput, stale: bool, lost: u64) -> String {
         output.tokens,
         output.tokens_saved
     );
+    if let Some(remaining) = view.remaining {
+        line.push_str(&format!("; {remaining} credits left in the budget"));
+    }
+    if view.held_elsewhere > 0 {
+        line.push_str(&format!(
+            "; {} credits held by other processes",
+            view.held_elsewhere
+        ));
+    }
     if stale {
         line.push_str("; the ledger totals are the last known snapshot");
     }
@@ -127,23 +135,42 @@ fn usage_text(output: &UsageOutput, stale: bool, lost: u64) -> String {
     line
 }
 
-async fn read_totals(ctx: &ToolContext) -> (Totals, u64, bool) {
+async fn read_totals(ctx: &ToolContext, budget: Option<u64>) -> (Totals, BudgetView, bool) {
     let ledger = ctx.ledger.clone();
-    match tokio::task::spawn_blocking(move || (ledger.totals(), ledger.pending())).await {
-        Ok((Ok(totals), pending)) => (totals, pending, false),
-        Ok((Err(error), pending)) => {
-            tracing::warn!(
-                %error,
-                "the ledger totals could not be caught up; reporting the last known snapshot"
-            );
-            (ctx.ledger.snapshot(), pending, true)
+    let read = tokio::task::spawn_blocking(move || {
+        let totals = ledger.totals();
+        let view = ledger.budget_view(budget);
+        (totals, view)
+    })
+    .await;
+    let fallback = || ctx.ledger.last_known_budget_view(budget);
+    match read {
+        Ok((totals, view)) => {
+            if let Err(error) = &totals {
+                tracing::warn!(
+                    %error,
+                    "the ledger totals could not be caught up; reporting the last known snapshot"
+                );
+            }
+            if let Err(error) = &view {
+                tracing::warn!(
+                    %error,
+                    "the budget could not be read with the other processes' claims; reporting this process's share only"
+                );
+            }
+            let stale = totals.is_err();
+            (
+                totals.unwrap_or_else(|_| ctx.ledger.snapshot()),
+                view.unwrap_or_else(|_| fallback()),
+                stale,
+            )
         }
         Err(join_error) => {
             tracing::warn!(
                 %join_error,
                 "the ledger task failed; reporting the last known snapshot"
             );
-            (ctx.ledger.snapshot(), ctx.ledger.pending(), true)
+            (ctx.ledger.snapshot(), fallback(), true)
         }
     }
 }

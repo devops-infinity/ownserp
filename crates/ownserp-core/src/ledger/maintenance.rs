@@ -5,20 +5,23 @@ use std::time::{Duration, Instant};
 use crate::error::{Error, Result, io};
 
 use super::chain::{
-    GENESIS, LEDGER_VERSION, Line, MAX_LINE_BYTES, links, parse_line, read_line_capped, read_rows,
-    reader_from,
+    GENESIS, LEDGER_VERSION, Line, MAX_LINE_BYTES, links, load_chain, parse_line, read_line_capped,
+    read_rows, reader_from, settle_tail,
 };
 use super::file::{
     ensure_regular_file, ensure_same_file, file_label, file_matches, open_for_rotate,
-    open_read_only, sync_dir, sync_parent_dir, wait_for_lock,
+    open_read_only, remove_if_present, sync_dir, sync_parent_dir, wait_for_lock,
 };
-use super::reservations::{board_path, temp_path};
+use super::reservations::{Board, Timing, board_path, temp_path, unix_millis};
 use super::{
-    ARGS_KEY_FILE, LOCK_WAIT_LIMIT, LedgerInspection, LedgerRow, LedgerState, unix_seconds,
+    ARGS_KEY_FILE, LEDGER_FILE, LOCK_WAIT_LIMIT, LedgerInspection, LedgerRow, LedgerState,
+    ReservationState, ledger_stem, unix_seconds,
 };
 
-const LEDGER_FILE: &str = "calls.jsonl";
 const REMOVE_LOCK_WAIT: Duration = Duration::from_secs(1);
+const REMOVE_BUSY: &str = "so nothing was removed; stop the servers and commands that use this ledger, then run this again";
+const CLEAR_BUSY: &str =
+    "so the reservation file was left in place; wait a moment and run this again";
 
 type Verdict = (LedgerState, u64, String);
 
@@ -33,7 +36,11 @@ pub fn verify(path: &Path) -> Result<u64> {
 }
 
 pub fn rotate(path: &Path) -> Result<(u64, PathBuf)> {
-    archive_ledger(path, count_chain)
+    archive_ledger(path, |file, path| {
+        let mut cursor = load_chain(file, path)?;
+        settle_tail(file, path, &mut cursor, true)?;
+        count_chain(file, path)
+    })
 }
 
 pub fn rotate_damaged(path: &Path) -> Result<(u64, PathBuf)> {
@@ -73,7 +80,7 @@ fn archive_path(path: &Path) -> PathBuf {
     let stem = path
         .file_stem()
         .and_then(|name| name.to_str())
-        .unwrap_or("calls");
+        .unwrap_or(ledger_stem());
     let mut archive = parent.join(format!("{stem}-{stamp}.jsonl"));
     let mut counter = 1u32;
     while archive.exists() {
@@ -89,21 +96,18 @@ pub fn remove(ledger_dir: &Path) -> (Vec<PathBuf>, Option<Error>) {
         Ok(candidates) => candidates,
         Err(error) => return (removed, Some(error)),
     };
-    let held = match hold_for_removal(&ledger_dir.join(LEDGER_FILE)) {
+    let held = match hold_for_removal(&ledger_dir.join(LEDGER_FILE), REMOVE_BUSY) {
         Ok(held) => held,
         Err(error) => return (removed, Some(error)),
     };
     let mut first_error = None;
     for path in candidates {
-        match std::fs::remove_file(&path) {
-            Ok(()) => removed.push(path),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        match remove_if_present(&path, "removing a ledger file") {
+            Ok(true) => removed.push(path),
+            Ok(false) => {}
             Err(error) => {
                 if first_error.is_none() {
-                    first_error = Some(Error::Ledger(format!(
-                        "cannot remove {}: {error}",
-                        path.display()
-                    )));
+                    first_error = Some(removal_failure(&path, &error));
                 }
             }
         }
@@ -117,14 +121,53 @@ pub fn remove(ledger_dir: &Path) -> (Vec<PathBuf>, Option<Error>) {
     (removed, first_error)
 }
 
-fn hold_for_removal(path: &Path) -> Result<Option<File>> {
+pub fn reservation_files(ledger: &Path) -> Vec<PathBuf> {
+    let board = board_path(ledger);
+    [temp_path(&board), board]
+        .into_iter()
+        .filter(|path| std::fs::symlink_metadata(path).is_ok())
+        .collect()
+}
+
+pub fn clear_reservations(ledger: &Path) -> Result<Vec<PathBuf>> {
+    let held = hold_for_removal(ledger, CLEAR_BUSY)?;
+    let board = board_path(ledger);
+    let mut removed = Vec::new();
+    let mut failure = None;
+    for path in [temp_path(&board), board] {
+        match remove_if_present(&path, "removing the reservation file") {
+            Ok(true) => removed.push(path),
+            Ok(false) => {}
+            Err(error) => {
+                failure.get_or_insert_with(|| removal_failure(&path, &error));
+            }
+        }
+    }
+    if !removed.is_empty() {
+        sync_parent_dir(ledger);
+    }
+    if let Some(file) = held {
+        let _ = file.unlock();
+    }
+    match failure {
+        Some(error) => Err(error),
+        None => Ok(removed),
+    }
+}
+
+fn removal_failure(path: &Path, error: &Error) -> Error {
+    let cause = error.causes().join(": ");
+    Error::Ledger(format!("cannot remove {}: {cause}", path.display()))
+}
+
+fn hold_for_removal(path: &Path, busy: &str) -> Result<Option<File>> {
     let Ok(file) = open_for_rotate(path) else {
         return Ok(None);
     };
     match wait_for_lock(&file, path, Instant::now() + REMOVE_LOCK_WAIT, true) {
         Ok(()) => Ok(Some(file)),
         Err(Error::LedgerBusy(_)) => Err(Error::LedgerBusy(format!(
-            "{} is in use by a running ownserp process, so nothing was removed; stop the servers and commands that use this ledger, then run this again",
+            "{} is in use by a running ownserp process, {busy}",
             file_label(path)
         ))),
         Err(_) => Ok(None),
@@ -156,12 +199,35 @@ pub fn removable_files(ledger_dir: &Path) -> Result<Vec<PathBuf>> {
 
 fn is_ledger_owned(name: &str) -> bool {
     let board = board_path(Path::new(LEDGER_FILE));
+    let archive_prefix = format!("{}-", ledger_stem());
     name == LEDGER_FILE
         || Path::new(name) == board
         || Path::new(name) == temp_path(&board)
         || name == ARGS_KEY_FILE
-        || name.starts_with("args.key.")
-        || (name.starts_with("calls-") && name.ends_with(".jsonl"))
+        || name.starts_with(&format!("{ARGS_KEY_FILE}."))
+        || (name.starts_with(&archive_prefix) && name.ends_with(".jsonl"))
+}
+
+pub(super) fn inspect_reservations(ledger: &Path, timing: Timing) -> ReservationState {
+    let path = board_path(ledger);
+    match Board::load(&path, unix_millis(), timing) {
+        Ok(board) => {
+            let claims = board.everyone();
+            if claims.live == 0 && claims.expired == 0 && !path.exists() {
+                return ReservationState::Absent;
+            }
+            ReservationState::Healthy {
+                live_claims: claims.live,
+                live_credits: claims.live_credits,
+                expired_claims: claims.expired,
+                soonest_expiry_secs: claims.soonest_expiry_secs,
+            }
+        }
+        Err(fault) => ReservationState::Damaged {
+            reason: fault.reason(),
+            path,
+        },
+    }
 }
 
 pub(super) fn inspect_within(path: &Path, wait: Duration) -> LedgerInspection {
@@ -399,13 +465,230 @@ mod tests {
     use std::path::Path;
     use std::time::Duration;
 
-    use super::{inspect_within, rotate, rotate_damaged, verify};
+    use super::{
+        clear_reservations, inspect_reservations, inspect_within, rotate, rotate_damaged, verify,
+    };
+    use crate::error::Error;
     use crate::ledger::chain::GENESIS;
+    use crate::ledger::reservations::{
+        RESERVATION_STALE_AFTER, Timing, board_path, temp_path, unix_millis,
+    };
     use crate::ledger::scratch::ScratchDir;
     use crate::ledger::testing::{
-        append_raw, exclusive_holder, line_of, record, row_with, write_rows,
+        append_raw, exclusive_holder, line_of, open_timed, plant_claim, record, row_with,
+        wait_until, write_rows,
     };
-    use crate::ledger::{Ledger, LedgerState};
+    use crate::ledger::{Ledger, LedgerState, ReservationState};
+
+    const STALE_MS: u64 = 600_000;
+
+    #[test]
+    fn rotate_settles_a_partial_tail_and_the_archive_verifies() {
+        let scratch = ScratchDir::new("ledger-rotate-tail");
+        let path = scratch.join("calls.jsonl");
+        write_rows(&path, 2);
+        append_raw(&path, b"{\"seq\":3,\"ts");
+        assert_eq!(
+            inspect_within(&path, Duration::from_millis(60)).state,
+            LedgerState::RepairableTail
+        );
+        let (rows, archive) = rotate(&path).expect("rotate works on a repairable tail");
+        assert_eq!(rows, 2);
+        assert_eq!(verify(&archive).expect("the archive verifies"), 2);
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn the_reservation_inspector_names_each_state_and_its_next_step() {
+        let scratch = ScratchDir::new("ledger-board-inspect");
+        let path = scratch.join("calls.jsonl");
+        let timing = Timing::STANDARD;
+        assert_eq!(
+            inspect_reservations(&path, timing),
+            ReservationState::Absent
+        );
+        let now = unix_millis();
+        plant_claim(&path, "live", 4, now);
+        match inspect_reservations(&path, timing) {
+            ReservationState::Healthy {
+                live_claims: 1,
+                live_credits: 4,
+                expired_claims: 0,
+                soonest_expiry_secs: Some(seconds),
+            } => assert!(seconds > 590 && seconds <= 600, "{seconds}"),
+            other => panic!("a live claim: {other:?}"),
+        }
+        plant_claim(&path, "gone", 4, now.saturating_sub(STALE_MS + 1_000));
+        assert!(matches!(
+            inspect_reservations(&path, timing),
+            ReservationState::Healthy {
+                live_claims: 0,
+                expired_claims: 1,
+                ..
+            }
+        ));
+        std::fs::write(board_path(&path), b"{not a record}\n").expect("damage");
+        let damaged = inspect_reservations(&path, timing);
+        assert!(!damaged.is_usable());
+        assert!(
+            damaged
+                .next_step()
+                .contains("ownserp audit clear-reservations")
+        );
+        assert!(damaged.detail().contains("line 1"), "{}", damaged.detail());
+        assert_eq!(
+            Ledger::inspect(&path).state,
+            LedgerState::Absent,
+            "the chain inspection still ignores the reservation file"
+        );
+    }
+
+    #[test]
+    fn clearing_reservations_removes_the_file_and_live_holders_write_it_again() {
+        let scratch = ScratchDir::new("ledger-board-clear");
+        let path = scratch.join("calls.jsonl");
+        let short = Timing {
+            refresh_after: Duration::from_millis(50),
+            stale_after: Duration::from_millis(500),
+        };
+        let ledger = open_timed(&path, short);
+        let held = ledger.reserve(4, 10).expect("reservation");
+        std::fs::write(board_path(&path), b"{not a record}\n").expect("damage");
+        std::fs::write(temp_path(&board_path(&path)), b"x").expect("temp");
+        let removed = clear_reservations(&path).expect("clear");
+        assert_eq!(
+            removed,
+            vec![temp_path(&board_path(&path)), board_path(&path)]
+        );
+        assert!(
+            wait_until(Duration::from_secs(2), || matches!(
+                inspect_reservations(&path, short),
+                ReservationState::Healthy {
+                    live_credits: 4,
+                    ..
+                }
+            )),
+            "the live holder writes its claim again at its next heartbeat"
+        );
+        drop(held);
+        drop(ledger);
+        assert!(clear_reservations(&path).expect("nothing left").len() <= 1);
+    }
+
+    #[test]
+    fn clearing_reservations_waits_for_the_ledger_lock() {
+        let scratch = ScratchDir::new("ledger-board-clear-busy");
+        let path = scratch.join("calls.jsonl");
+        write_rows(&path, 1);
+        std::fs::write(board_path(&path), b"{not a record}\n").expect("damage");
+        let holder = exclusive_holder(&path);
+        assert!(matches!(
+            clear_reservations(&path),
+            Err(Error::LedgerBusy(_))
+        ));
+        assert!(board_path(&path).exists(), "a busy ledger keeps the file");
+        let _ = holder.unlock();
+        assert_eq!(
+            clear_reservations(&path).expect("clear"),
+            vec![board_path(&path)]
+        );
+    }
+
+    #[derive(Clone, Copy, Debug)]
+    enum Board {
+        Absent,
+        Live,
+        Expired,
+        Damaged,
+    }
+
+    #[derive(Clone, Copy, Debug)]
+    enum View {
+        InSync,
+        Replaced,
+        Shortened,
+    }
+
+    fn plant_board(board: Board, path: &Path) {
+        let now = unix_millis();
+        let stale = u64::try_from(RESERVATION_STALE_AFTER.as_millis()).expect("window");
+        match board {
+            Board::Absent => {}
+            Board::Live => plant_claim(path, "elsewhere", 3, now),
+            Board::Expired => plant_claim(path, "killed", 3, now.saturating_sub(stale + 1_000)),
+            Board::Damaged => {
+                std::fs::write(board_path(path), b"{not a record}\n").expect("damage");
+            }
+        }
+    }
+
+    fn open_view(view: View, state: LedgerState, path: &Path) -> Option<Ledger> {
+        let rows = match view {
+            View::InSync => return None,
+            View::Replaced => 2,
+            View::Shortened => 3,
+        };
+        write_rows(path, rows);
+        let handle = Ledger::open(path).expect("a process view");
+        match view {
+            View::Shortened if !matches!(state, LedgerState::Absent | LedgerState::NotRegular) => {
+                std::fs::File::options()
+                    .write(true)
+                    .open(path)
+                    .and_then(|file| file.set_len(0))
+                    .expect("shorten");
+            }
+            _ => std::fs::remove_file(path).expect("replace"),
+        }
+        Some(handle)
+    }
+
+    #[test]
+    fn every_chain_board_and_process_view_has_a_next_step_and_one_verdict() {
+        let short = Duration::from_millis(60);
+        for &state in LedgerState::ALL {
+            for board in [Board::Absent, Board::Live, Board::Expired, Board::Damaged] {
+                for view in [View::InSync, View::Replaced, View::Shortened] {
+                    let case = format!("{state} {board:?} {view:?}");
+                    let scratch = ScratchDir::new(&format!(
+                        "ledger-matrix-{}-{board:?}-{view:?}",
+                        state.as_str()
+                    ));
+                    let path = scratch.join("calls.jsonl");
+                    let handle = open_view(view, state, &path);
+                    let holder = build_state(state, &path);
+                    plant_board(board, &path);
+                    let check = super::super::LedgerCheck {
+                        chain: inspect_within(&path, short),
+                        reservations: inspect_reservations(&path, Timing::STANDARD),
+                    };
+                    assert_eq!(check.chain.state, state, "{case}");
+                    assert!(
+                        check.next_steps().iter().all(|step| !step.is_empty()),
+                        "{case}"
+                    );
+                    assert!(!check.next_steps().is_empty(), "{case}");
+                    let board_usable = !matches!(board, Board::Damaged);
+                    assert_eq!(
+                        check.is_usable(),
+                        state.is_usable() && board_usable,
+                        "{case}"
+                    );
+                    if !board_usable {
+                        assert!(
+                            check
+                                .next_steps()
+                                .iter()
+                                .any(|step| step.contains("clear-reservations")),
+                            "{case}"
+                        );
+                    }
+                    drop(holder);
+                    drop(handle);
+                }
+            }
+        }
+    }
 
     #[test]
     fn rotating_a_damaged_ledger_counts_the_good_prefix_and_archives_it() {

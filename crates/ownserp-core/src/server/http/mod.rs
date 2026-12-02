@@ -568,14 +568,15 @@ async fn readiness_problem(state: &HttpState) -> Option<Value> {
         }
     };
     (!healthy).then(|| {
-        let message = state.handler.context.ledger.last_fault().map_or_else(
+        let ledger = &state.handler.context.ledger;
+        let message = ledger.last_fault().map_or_else(
             || "the call ledger failed its last write".to_owned(),
             |fault| format!("the call ledger failed its last write: {fault}"),
         );
         Error::Refused {
             code: code::LEDGER_FAULT,
             message,
-            remedy: "Check free space and permissions in the ledger directory; `ownserp doctor` names the path. Readiness returns once the ledger writes again.",
+            remedy: ledger.fault_remedy(),
         }
         .to_json()
     })
@@ -1203,6 +1204,40 @@ mod tests {
                     }
                     assert_eq!(metrics["ledger"]["healthy"], healthy, "{class}: {metrics}");
                 }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn the_readiness_remedy_follows_the_fault_it_reports() {
+        for board in [true, false] {
+            let scratch = ScratchDir::new("ready-remedy");
+            let settings = test_settings(&scratch, &[KEY_ENV], false);
+            let handler = OwnserpHandler::new(settings.clone()).expect("handler");
+            let router = build_app(
+                handler.clone(),
+                &settings,
+                Shared::new(MAX_CONCURRENT_REQUESTS),
+            );
+            let ledger = ledger_file(&settings);
+            if board {
+                let reservations = ledger.with_file_name("calls.reservations.jsonl");
+                std::fs::write(&reservations, b"{not a record}\n").expect("damage");
+            } else {
+                corrupt_tail(&ledger);
+            }
+            assert!(handler.context.ledger.reserve(1, 100).is_err());
+            let metrics = ask(&router, "/metrics").await.json();
+            let remedy = metrics["readiness"]["problem"]["remedy"]
+                .as_str()
+                .expect("remedy")
+                .to_owned();
+            assert!(!remedy.contains("free space and permissions"), "{remedy}");
+            if board {
+                assert!(remedy.contains("audit clear-reservations"), "{remedy}");
+                assert_eq!(metrics["ledger"]["reservations"]["state"], "damaged");
+            } else {
+                assert!(remedy.contains("audit verify"), "{remedy}");
             }
         }
     }

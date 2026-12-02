@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::{Error, Result, io, json};
 
-use super::file::{create_private, file_label, open_read_only};
+use super::file::{create_private, file_label, open_read_only, remove_if_present};
 
 pub(super) const RESERVATION_STALE_AFTER: Duration = Duration::from_secs(600);
 const REFRESH_AFTER: Duration = Duration::from_secs(60);
@@ -43,10 +43,56 @@ pub(super) struct Board {
     timing: Timing,
 }
 
+#[derive(Debug)]
+pub(super) enum BoardFault {
+    Damaged(String),
+    Unreadable(Error),
+}
+
+impl BoardFault {
+    pub(super) fn into_error(self, path: &Path) -> Error {
+        match self {
+            Self::Damaged(detail) => damaged(path, &detail),
+            Self::Unreadable(error) => error,
+        }
+    }
+
+    pub(super) fn reason(&self) -> String {
+        match self {
+            Self::Damaged(detail) => detail.clone(),
+            Self::Unreadable(error) => {
+                let mut reason = error.to_string();
+                for cause in error.causes() {
+                    reason.push_str(": ");
+                    reason.push_str(&cause);
+                }
+                reason
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(super) struct ClaimSummary {
+    pub(super) live: usize,
+    pub(super) live_credits: u64,
+    pub(super) expired: usize,
+    pub(super) expired_credits: u64,
+    pub(super) soonest_expiry_secs: Option<u64>,
+}
+
 impl Board {
     pub(super) fn read(path: &Path, now_ms: u64, timing: Timing) -> Result<Self> {
+        Self::load(path, now_ms, timing).map_err(|fault| fault.into_error(path))
+    }
+
+    pub(super) fn load(
+        path: &Path,
+        now_ms: u64,
+        timing: Timing,
+    ) -> std::result::Result<Self, BoardFault> {
         let claims = match read_text(path)? {
-            Some(text) => parse(&text, path)?,
+            Some(text) => parse(&text).map_err(BoardFault::Damaged)?,
             None => Vec::new(),
         };
         Ok(Self {
@@ -56,10 +102,39 @@ impl Board {
         })
     }
 
-    pub(super) fn held_by_others(&self, owner: &str) -> u64 {
-        self.others_live(owner)
-            .map(|claim| claim.credits)
-            .fold(0u64, u64::saturating_add)
+    pub(super) fn others(&self, owner: &str) -> ClaimSummary {
+        self.summarize(self.claims.iter().filter(|claim| claim.owner != owner))
+    }
+
+    pub(super) fn everyone(&self) -> ClaimSummary {
+        self.summarize(self.claims.iter())
+    }
+
+    fn summarize<'a>(&self, claims: impl Iterator<Item = &'a Claim>) -> ClaimSummary {
+        let mut summary = ClaimSummary::default();
+        for claim in claims.filter(|claim| claim.credits > 0) {
+            if self.is_live(claim) {
+                summary.live = summary.live.saturating_add(1);
+                summary.live_credits = summary.live_credits.saturating_add(claim.credits);
+                let left = self.expires_in_secs(claim);
+                summary.soonest_expiry_secs = Some(
+                    summary
+                        .soonest_expiry_secs
+                        .map_or(left, |soonest| soonest.min(left)),
+                );
+            } else {
+                summary.expired = summary.expired.saturating_add(1);
+                summary.expired_credits = summary.expired_credits.saturating_add(claim.credits);
+            }
+        }
+        summary
+    }
+
+    fn expires_in_secs(&self, claim: &Claim) -> u64 {
+        let ends = claim
+            .ts_unix_ms
+            .saturating_add(millis(self.timing.stale_after));
+        ends.saturating_sub(self.now_ms).div_ceil(1000)
     }
 
     pub(super) fn expired(&self, owner: &str) -> Vec<Claim> {
@@ -128,7 +203,7 @@ pub(super) fn board_path(ledger: &Path) -> PathBuf {
     let stem = ledger
         .file_stem()
         .and_then(|stem| stem.to_str())
-        .unwrap_or("calls");
+        .unwrap_or(super::ledger_stem());
     ledger.with_file_name(format!("{stem}{FILE_SUFFIX}"))
 }
 
@@ -165,48 +240,47 @@ fn millis(span: Duration) -> u64 {
     u64::try_from(span.as_millis()).unwrap_or(u64::MAX)
 }
 
-fn read_text(path: &Path) -> Result<Option<String>> {
+fn read_text(path: &Path) -> std::result::Result<Option<String>, BoardFault> {
     match std::fs::symlink_metadata(path) {
         Ok(found) if found.file_type().is_symlink() || !found.is_file() => {
-            return Err(damaged(path, "it is not a regular file"));
+            return Err(BoardFault::Damaged("it is not a regular file".to_owned()));
         }
         Ok(_) => {}
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(source) => {
-            return Err(Error::Io {
+            return Err(BoardFault::Unreadable(Error::Io {
                 context: "reading the reservation file",
                 source,
-            });
+            }));
         }
     }
     let file = match open_read_only(path) {
         Ok(file) => file,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(source) => {
-            return Err(Error::Io {
+            return Err(BoardFault::Unreadable(Error::Io {
                 context: "opening the reservation file",
                 source,
-            });
+            }));
         }
     };
     let mut bytes = Vec::new();
     file.take(MAX_FILE_BYTES.saturating_add(1))
         .read_to_end(&mut bytes)
-        .map_err(io("reading the reservation file"))?;
+        .map_err(|source| BoardFault::Unreadable(io("reading the reservation file")(source)))?;
     if bytes.len() as u64 > MAX_FILE_BYTES {
-        return Err(damaged(
-            path,
-            &format!("it passes the {MAX_FILE_BYTES} byte cap"),
-        ));
+        return Err(BoardFault::Damaged(format!(
+            "it passes the {MAX_FILE_BYTES} byte cap"
+        )));
     }
     String::from_utf8(bytes)
         .map(Some)
-        .map_err(|_| damaged(path, "it is not UTF-8 text"))
+        .map_err(|_| BoardFault::Damaged("it is not UTF-8 text".to_owned()))
 }
 
-fn parse(text: &str, path: &Path) -> Result<Vec<Claim>> {
+fn parse(text: &str) -> std::result::Result<Vec<Claim>, String> {
     if !text.is_empty() && !text.ends_with('\n') {
-        return Err(damaged(path, "it ends with a partial line"));
+        return Err("it ends with a partial line".to_owned());
     }
     let mut claims: Vec<Claim> = Vec::new();
     for (index, line) in text.lines().enumerate() {
@@ -214,17 +288,10 @@ fn parse(text: &str, path: &Path) -> Result<Vec<Claim>> {
         if line.trim().is_empty() {
             continue;
         }
-        let claim: Claim = serde_json::from_str(line).map_err(|error| {
-            damaged(
-                path,
-                &format!("line {number} is not a reservation record: {error}"),
-            )
-        })?;
+        let claim: Claim = serde_json::from_str(line)
+            .map_err(|error| format!("line {number} is not a reservation record: {error}"))?;
         if claim.owner.is_empty() || claims.iter().any(|held| held.owner == claim.owner) {
-            return Err(damaged(
-                path,
-                &format!("line {number} lacks its owner or repeats one"),
-            ));
+            return Err(format!("line {number} lacks its owner or repeats one"));
         }
         claims.push(claim);
     }
@@ -233,14 +300,7 @@ fn parse(text: &str, path: &Path) -> Result<Vec<Claim>> {
 
 fn write(path: &Path, claims: &[Claim]) -> Result<()> {
     if claims.is_empty() {
-        return match std::fs::remove_file(path) {
-            Ok(()) => Ok(()),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
-            Err(source) => Err(Error::Io {
-                context: "removing the reservation file",
-                source,
-            }),
-        };
+        return remove_if_present(path, "removing the reservation file").map(|_| ());
     }
     let mut text = String::new();
     for claim in claims {
@@ -258,7 +318,7 @@ fn write(path: &Path, claims: &[Claim]) -> Result<()> {
 
 fn damaged(path: &Path, detail: &str) -> Error {
     Error::Ledger(format!(
-        "{} is damaged ({detail}), so credits reserved by other processes cannot be counted against the session budget; stop the other ownserp processes on this ledger, then remove the file",
+        "{} is damaged ({detail}), so credits reserved by other processes cannot be counted against the session budget; an operator runs `ownserp audit clear-reservations --yes`, or deletes the file by hand",
         file_label(path)
     ))
 }

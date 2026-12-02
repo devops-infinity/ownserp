@@ -8,8 +8,8 @@ use tokio_util::sync::CancellationToken;
 
 use super::ToolContext;
 use super::record::{
-    Attempt, Payload, append_call_or_log, args_hash, cost_info, deliver, measure, placeholder_cost,
-    recorded, reported_credits, reserve_budget, shaped,
+    Attempt, Payload, append_call_or_log, args_hash, cost_info, deliver, kept_or_recorded, measure,
+    placeholder_cost, recorded, reported_credits, reserve_budget, shaped,
 };
 use crate::cache::{CachedBody, Joined};
 use crate::cost::Endpoint;
@@ -216,7 +216,9 @@ async fn search_and_record(
     let mut fetched = fetch_or_join(ctx, &plan, &attempt, cancellation).await?;
     let booking = Booking::new(attempt, &fetched);
     let projection = project_or_record_failure(ctx, &plan, &booking, &mut fetched).await?;
-    let fitted = Payload::fitted(projection.envelope)?;
+    let shaping = Payload::fitted(projection.envelope);
+    let fitted =
+        kept_or_recorded(ctx, booking.record(0), &mut fetched.reservation, shaping).await?;
     append_call_or_log(
         ctx,
         booking.delivered(fitted.bytes, fetched.raw_bytes),
@@ -256,7 +258,7 @@ async fn fetch_or_join(
         lead.finish(&answer);
         return Ok(Fetched::shared(answer, age));
     }
-    let reservation = reserve_budget(ctx, plan.credits).await?;
+    let mut reservation = reserve_budget(ctx, plan.credits).await?;
     let outcome = ctx
         .client
         .post(plan.endpoint, &plan.body, cancellation)
@@ -264,7 +266,8 @@ async fn fetch_or_join(
     let mut raw = recorded(ctx, attempt, outcome).await?;
     let storable = plan.links == LinkPolicy::Keep
         || resolve_in_place(ctx, &mut raw, plan.deadline, cancellation).await;
-    let bytes = measure(&raw)?;
+    let paid = attempt.success(reported_credits(&raw), 0);
+    let bytes = kept_or_recorded(ctx, paid, &mut reservation, measure(&raw)).await?;
     let answer = CachedBody {
         body: Arc::new(raw),
         bytes,

@@ -2,13 +2,16 @@ use std::path::{Path, PathBuf};
 
 use anyhow::Context;
 use ownserp_core::serde_json::{Value, json};
-use ownserp_core::{Error, Ledger, LedgerInspection, LedgerState, Overrides, Settings};
+use ownserp_core::{
+    Error, Ledger, LedgerCheck, LedgerState, Overrides, ReservationState, Settings,
+    ledger_file_path,
+};
 
 use crate::cli::{AuditAction, AuditArgs};
 use crate::exit::{self, CommandExit};
 use crate::output::{emit, emit_lines, finish_after_print, print};
 
-const LEDGER_FILE: &str = "calls.jsonl";
+const REWRITE_NOTE: &str = "each running ownserp process that holds credits writes its claim again at its next heartbeat, within 60 seconds";
 
 pub(crate) fn run(args: AuditArgs) -> anyhow::Result<()> {
     match args.action {
@@ -49,6 +52,12 @@ pub(crate) fn run(args: AuditArgs) -> anyhow::Result<()> {
                 .context("resolving the ledger directory")?,
             yes,
         ),
+        AuditAction::ClearReservations {
+            ledger_file,
+            paths,
+            json,
+            yes,
+        } => clear(&resolve(ledger_file, paths.into_overrides())?, json, yes),
     }
 }
 
@@ -91,13 +100,55 @@ fn planned_removals(dir: &Path) -> anyhow::Result<Vec<PathBuf>> {
         .with_context(|| format!("listing the ledger files in {}", dir.display()))
 }
 
+fn clear(ledger: &Path, json: bool, yes: bool) -> anyhow::Result<()> {
+    if !yes {
+        let planned = ownserp_core::reservation_files(ledger);
+        let lines = if planned.is_empty() {
+            vec![format!("nothing to remove beside {}", ledger.display())]
+        } else {
+            planned
+                .iter()
+                .map(|path| format!("would remove {}", path.display()))
+                .collect()
+        };
+        let value = json!({ "removed": [], "wouldRemove": displayed(&planned) });
+        print(json, &value, &lines)?;
+        if planned.is_empty() {
+            return Ok(());
+        }
+        return Err(CommandExit::usage(
+            "nothing was removed; pass --yes to remove the files listed above",
+        ));
+    }
+    let removed = ownserp_core::clear_reservations(ledger)
+        .with_context(|| format!("clearing the reservation file beside {}", ledger.display()))?;
+    let mut lines: Vec<String> = removed
+        .iter()
+        .map(|path| format!("removed {}", path.display()))
+        .collect();
+    if removed.is_empty() {
+        lines.push(format!("nothing to remove beside {}", ledger.display()));
+    } else {
+        lines.push(REWRITE_NOTE.to_owned());
+    }
+    let value = json!({ "removed": displayed(&removed), "note": REWRITE_NOTE });
+    print(json, &value, &lines)?;
+    Ok(())
+}
+
+fn displayed(paths: &[PathBuf]) -> Vec<String> {
+    paths
+        .iter()
+        .map(|path| path.display().to_string())
+        .collect()
+}
+
 #[derive(Debug)]
 enum Verification {
-    NoLedgerYet(PathBuf),
-    Missing(PathBuf),
-    Inspected {
+    Checked {
         path: PathBuf,
-        inspection: LedgerInspection,
+        given: bool,
+        check: LedgerCheck,
     },
     Unresolved(Error),
 }
@@ -107,41 +158,54 @@ fn verification(ledger_file: Option<PathBuf>, overrides: Overrides) -> Verificat
     let path = match ledger_file {
         Some(path) => path,
         None => match Settings::ledger_dir_only(overrides) {
-            Ok(dir) => dir.join(LEDGER_FILE),
+            Ok(dir) => ledger_file_path(&dir),
             Err(error) => return Verification::Unresolved(error),
         },
     };
-    let inspection = Ledger::inspect(&path);
-    match inspection.state {
-        LedgerState::Absent if given => Verification::Missing(path),
-        LedgerState::Absent => Verification::NoLedgerYet(path),
-        _ => Verification::Inspected { path, inspection },
-    }
+    let check = Ledger::check(&path);
+    Verification::Checked { path, given, check }
 }
 
 impl Verification {
+    fn missing(&self) -> bool {
+        matches!(self, Self::Checked { given: true, check, .. } if check.chain.state == LedgerState::Absent)
+    }
+
     fn healthy(&self) -> bool {
         match self {
-            Self::NoLedgerYet(_) => true,
-            Self::Inspected { inspection, .. } => inspection.state.is_usable(),
-            Self::Missing(_) | Self::Unresolved(_) => false,
+            Self::Checked { check, .. } => !self.missing() && check.is_usable(),
+            Self::Unresolved(_) => false,
         }
     }
 
     fn text_lines(&self) -> Vec<String> {
-        match self {
-            Self::NoLedgerYet(path) => vec![format!("no ledger yet at {}", path.display())],
-            Self::Missing(path) => vec![format!("no ledger at {}", path.display())],
-            Self::Inspected { path, inspection }
-                if matches!(inspection.state, LedgerState::Healthy) =>
-            {
-                vec![format!(
-                    "ledger verified: {} rows, hash chain intact at {}",
-                    inspection.rows,
-                    path.display()
-                )]
+        let (path, check) = match self {
+            Self::Checked { path, check, .. } => (path, check),
+            Self::Unresolved(error) => {
+                return vec![
+                    format!("the ledger directory could not be resolved: {error}"),
+                    format!("next step: {}", error.remedy()),
+                ];
             }
-            Self::Inspected { path, inspection } if self.healthy() => vec![
+        };
+        let mut lines = self.chain_lines(path, check);
+        lines.extend(reservation_lines(&check.reservations));
+        lines
+    }
+
+    fn chain_lines(&self, path: &Path, check: &LedgerCheck) -> Vec<String> {
+        let inspection = &check.chain;
+        match inspection.state {
+            LedgerState::Absent if self.missing() => {
+                vec![format!("no ledger at {}", path.display())]
+            }
+            LedgerState::Absent => vec![format!("no ledger yet at {}", path.display())],
+            LedgerState::Healthy => vec![format!(
+                "ledger verified: {} rows, hash chain intact at {}",
+                inspection.rows,
+                path.display()
+            )],
+            state if state.is_usable() => vec![
                 format!(
                     "ledger usable: {} complete rows at {}: {}",
                     inspection.rows,
@@ -150,7 +214,7 @@ impl Verification {
                 ),
                 format!("next step: {}", inspection.next_step),
             ],
-            Self::Inspected { path, inspection } => vec![
+            _ => vec![
                 format!(
                     "ledger check failed at {}: {}",
                     path.display(),
@@ -158,63 +222,89 @@ impl Verification {
                 ),
                 format!("next step: {}", inspection.next_step),
             ],
-            Self::Unresolved(error) => vec![
-                format!("the ledger directory could not be resolved: {error}"),
-                format!("next step: {}", error.remedy()),
-            ],
         }
     }
 
     fn to_json(&self) -> Value {
-        let (path, rows, exists) = match self {
-            Self::NoLedgerYet(path) | Self::Missing(path) => (Some(path), None, false),
-            Self::Inspected { path, inspection } => (Some(path), Some(inspection.rows), true),
-            Self::Unresolved(_) => (None, None, false),
+        let (path, check) = match self {
+            Self::Checked { path, check, .. } => (Some(path), Some(check)),
+            Self::Unresolved(_) => (None, None),
         };
-        let error = match self {
-            Self::Inspected { inspection, .. } if !self.healthy() => json!({
-                "code": "ownserp.ledger_fault",
-                "message": inspection.detail,
-                "nextStep": inspection.next_step,
-            }),
-            Self::Unresolved(error) => error.to_json(),
-            Self::Missing(path) => json!({
-                "code": "ownserp.ledger_fault",
-                "message": format!("no ledger at {}", path.display()),
-                "nextStep": "check the --file path, or leave it out to use the ledger directory",
-            }),
-            Self::NoLedgerYet(_) | Self::Inspected { .. } => Value::Null,
-        };
-        let state = match self {
-            Self::NoLedgerYet(_) | Self::Missing(_) => Some(LedgerState::Absent.as_str()),
-            Self::Inspected { inspection, .. } => Some(inspection.state.as_str()),
-            Self::Unresolved(_) => None,
-        };
+        let exists = check.is_some_and(|check| check.chain.state != LedgerState::Absent);
         json!({
             "verified": self.healthy(),
-            "state": state,
+            "state": check.map(|check| check.chain.state.as_str()),
             "path": path.map(|path| path.display().to_string()),
             "exists": exists,
-            "rows": rows,
-            "error": error,
+            "rows": check.filter(|_| exists).map(|check| check.chain.rows),
+            "reservations": check.map(|check| reservation_json(&check.reservations)),
+            "error": self.error_json(),
         })
+    }
+
+    fn error_json(&self) -> Value {
+        let (path, check) = match self {
+            Self::Checked { path, check, .. } => (path, check),
+            Self::Unresolved(error) => return error.to_json(),
+        };
+        if self.missing() {
+            return json!({
+                "code": "ownserp.ledger_fault",
+                "message": format!("no ledger at {}", path.display()),
+                "nextStep": "check the --ledger-file path, or leave it out to use the ledger directory",
+            });
+        }
+        if !check.chain.state.is_usable() {
+            return json!({
+                "code": "ownserp.ledger_fault",
+                "message": check.chain.detail,
+                "nextStep": check.chain.next_step,
+            });
+        }
+        if !check.reservations.is_usable() {
+            return json!({
+                "code": "ownserp.ledger_fault",
+                "message": check.reservations.detail(),
+                "nextStep": check.reservations.next_step(),
+            });
+        }
+        Value::Null
     }
 
     fn result(&self) -> anyhow::Result<()> {
         match self {
             _ if self.healthy() => Ok(()),
             Self::Unresolved(error) => Err(CommandExit::silent(exit::code_for_error(error))),
-            _ => Err(CommandExit::silent(exit::FAILURE)),
+            Self::Checked { .. } => Err(CommandExit::silent(exit::FAILURE)),
         }
     }
+}
+
+fn reservation_lines(state: &ReservationState) -> Vec<String> {
+    match state {
+        ReservationState::Absent => Vec::new(),
+        ReservationState::Damaged { .. } => vec![
+            format!("reservation file check failed: {}", state.detail()),
+            format!("next step: {}", state.next_step()),
+        ],
+        _ => vec![format!("reservation file: {}", state.detail())],
+    }
+}
+
+fn reservation_json(state: &ReservationState) -> Value {
+    json!({
+        "state": state.as_str(),
+        "detail": state.detail(),
+        "nextStep": state.next_step(),
+    })
 }
 
 fn resolve(ledger_file: Option<PathBuf>, overrides: Overrides) -> anyhow::Result<PathBuf> {
     match ledger_file {
         Some(path) => Ok(path),
-        None => Ok(Settings::ledger_dir_only(overrides)
-            .context("resolving the ledger directory")?
-            .join(LEDGER_FILE)),
+        None => Ok(ledger_file_path(
+            &Settings::ledger_dir_only(overrides).context("resolving the ledger directory")?,
+        )),
     }
 }
 
@@ -435,6 +525,103 @@ mod tests {
         assert_eq!(value["error"]["code"], "ownserp.config_error");
         let error = outcome.result().expect_err("unresolved");
         assert_eq!(exit_code_of(&error), Some(exit::FAILURE));
+    }
+
+    #[test]
+    fn a_damaged_reservation_file_fails_verify_with_its_next_step() {
+        let dir = scratch_folder("audit", "damaged-reservations");
+        let path = dir.join("calls.jsonl");
+        {
+            let ledger = Ledger::open(&path).expect("ledger");
+            ledger.append(record()).expect("append");
+        }
+        std::fs::write(dir.join("calls.reservations.jsonl"), "{not a record}\n").expect("damage");
+        let outcome = verification(Some(path.clone()), Overrides::default());
+        let text = outcome.text_lines().join("\n");
+        assert!(text.contains("ledger verified: 1 rows"), "{text}");
+        assert!(text.contains("reservation file check failed"), "{text}");
+        assert!(text.contains("ownserp audit clear-reservations"), "{text}");
+        let value = outcome.to_json();
+        assert_eq!(value["verified"], false);
+        assert_eq!(value["reservations"]["state"], "damaged");
+        assert!(
+            value["error"]["nextStep"]
+                .as_str()
+                .is_some_and(|step| step.contains("clear-reservations")),
+            "{value}"
+        );
+        let error = outcome.result().expect_err("damaged");
+        assert_eq!(exit_code_of(&error), Some(exit::FAILURE));
+    }
+
+    #[test]
+    fn clear_reservations_lists_first_and_removes_only_with_yes() {
+        let dir = scratch_folder("audit", "clear-reservations");
+        let path = dir.join("calls.jsonl");
+        let board = dir.join("calls.reservations.jsonl");
+        std::fs::write(&board, "{not a record}\n").expect("damage");
+        let dry = clear(&path, false, false).expect_err("needs --yes");
+        assert_eq!(exit_code_of(&dry), Some(exit::USAGE));
+        assert!(board.exists(), "a dry run removed the file");
+        clear(&path, false, true).expect("clear");
+        assert!(!board.exists());
+        assert!(
+            verification(Some(path.clone()), Overrides::default()).to_json()["reservations"]["state"]
+                == "absent"
+        );
+        assert!(clear(&path, false, false).is_ok(), "nothing left to list");
+        assert!(clear(&path, true, true).is_ok(), "nothing left to remove");
+    }
+
+    #[test]
+    fn doctor_and_audit_verify_agree_on_every_chain_and_reservation_state() {
+        use ownserp_core::{LedgerInspection, ReservationState};
+        let boards = [
+            ReservationState::Absent,
+            ReservationState::Healthy {
+                live_claims: 1,
+                live_credits: 3,
+                expired_claims: 0,
+                soonest_expiry_secs: Some(300),
+            },
+            ReservationState::Healthy {
+                live_claims: 0,
+                live_credits: 0,
+                expired_claims: 1,
+                soonest_expiry_secs: None,
+            },
+            ReservationState::Damaged {
+                reason: "line 1 is not a reservation record".to_owned(),
+                path: PathBuf::from("/ledger/calls.reservations.jsonl"),
+            },
+        ];
+        let path = PathBuf::from("/ledger/calls.jsonl");
+        for &state in LedgerState::ALL {
+            for board in &boards {
+                let check = LedgerCheck {
+                    chain: LedgerInspection {
+                        state,
+                        rows: 1,
+                        detail: format!("{state} detail"),
+                        next_step: state.next_step().to_owned(),
+                    },
+                    reservations: board.clone(),
+                };
+                let doctor = crate::doctor::ledger_findings(&path, &check);
+                let audit = Verification::Checked {
+                    path: path.clone(),
+                    given: false,
+                    check,
+                };
+                let case = format!("{state} {}", board.as_str());
+                assert_eq!(audit.healthy(), doctor.problems.is_empty(), "{case}");
+                let text = audit.text_lines().join("\n");
+                if !audit.healthy() {
+                    assert!(text.contains("next step: "), "{case}: {text}");
+                    assert!(!audit.error_json()["nextStep"].is_null(), "{case}");
+                }
+            }
+        }
     }
 
     #[test]

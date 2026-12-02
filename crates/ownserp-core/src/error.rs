@@ -68,6 +68,63 @@ pub(crate) fn json(context: &'static str) -> impl FnOnce(serde_json::Error) -> E
     move |source| Error::Json { context, source }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum BudgetCause {
+    Ceiling,
+    Spent,
+    HeldHere,
+    HeldElsewhere,
+}
+
+impl BudgetCause {
+    const ALL: [Self; 4] = [
+        Self::Ceiling,
+        Self::Spent,
+        Self::HeldHere,
+        Self::HeldElsewhere,
+    ];
+
+    const fn lead(self) -> &'static str {
+        match self {
+            Self::Ceiling => "per-call ceiling: ",
+            Self::Spent => "ledger chain spent: ",
+            Self::HeldHere => "held by this process: ",
+            Self::HeldElsewhere => "held by other processes: ",
+        }
+    }
+
+    const fn remedy(self) -> &'static str {
+        match self {
+            Self::Ceiling => {
+                "The call's reserved price is above per_call_credit_ceiling, so nothing was sent. The ceiling is compared with the reservation, which is the worst price: a scrape reserves 10 credits although it usually costs 2. The caller can lower num, split the batch, or pick a cheaper tool. Only the operator can raise per_call_credit_ceiling in the profile or the server's environment and restart the server; a caller that cannot change the settings tells the operator."
+            }
+            Self::Spent => {
+                "The credits recorded in the current ledger chain use up session_budget_credits, and waiting does not free them. The caller cannot act on this beyond a cheaper call: tell the operator. The operator raises session_budget_credits in the profile or the server's environment and restarts the server. `ownserp audit rotate` archives the chain for housekeeping and also starts the count again at zero, so the operator runs it only when a fresh budget is intended."
+            }
+            Self::HeldHere => {
+                "Calls still in flight in this process hold the rest of the budget. Wait for them to finish, then call again; a held credit is freed or recorded when its call ends."
+            }
+            Self::HeldElsewhere => {
+                "Another ownserp process on the same ledger holds the rest of the budget for its calls in flight. Wait the seconds the message names and call again: the credits come back when those calls end, or when the claim expires if that process died. Only the operator can stop the other process or give each server its own ledger directory."
+            }
+        }
+    }
+}
+
+pub(crate) fn budget_refused(cause: BudgetCause, detail: &str) -> Error {
+    Error::BudgetRefused(format!("{}{detail}", cause.lead()))
+}
+
+fn budget_remedy(message: &str) -> &'static str {
+    BudgetCause::ALL
+        .into_iter()
+        .find(|cause| message.starts_with(cause.lead()))
+        .map_or(
+            "The call would pass per_call_credit_ceiling or session_budget_credits, which count every credit recorded in the current ledger chain plus the credits running processes hold. The caller can lower num, split the batch, or pick a cheaper tool. Only the operator can raise the limits and restart the server, or run `ownserp audit rotate`, which archives the chain and starts the count again at zero.",
+            BudgetCause::remedy,
+        )
+}
+
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum Error {
@@ -259,9 +316,7 @@ impl Error {
             Self::CreditsExhausted { .. } => {
                 "Top up the account at https://serper.dev/dashboard, then call the tool again."
             }
-            Self::BudgetRefused(_) => {
-                "The session budget counts every credit recorded in the current ledger chain, across restarts and across every server that shares the ledger. Run `ownserp audit rotate` to archive the chain and start the count again, raise session_budget_credits or per_call_credit_ceiling in the profile or the server's environment and restart the server, or lower num or split the batch to fit."
-            }
+            Self::BudgetRefused(message) => budget_remedy(message),
             Self::Network { .. } => "Check network reachability, then retry.",
             Self::Config(_) => {
                 "Fix the setting the message names in the profile or the server's environment; `ownserp doctor` shows each resolved value and where it came from."
@@ -348,9 +403,9 @@ fn io_remedy(context: &str) -> &'static str {
     } else if context.contains("HTTP") {
         "The HTTP server stopped unexpectedly. Check the server log for the cause, then start the server again."
     } else if context.contains("reservation file") {
-        "The reservation file calls.reservations.jsonl, which shares held credits between ownserp processes, could not be read or written. Check the ledger directory's permissions and free space. If the file is damaged, stop the other ownserp processes on that ledger, then delete calls.reservations.jsonl or run `ownserp audit rotate`."
+        "The reservation file calls.reservations.jsonl, which shares held credits between ownserp processes, could not be read or written. Check the ledger directory's permissions and free space. If the file is damaged, run `ownserp audit clear-reservations --yes`, which deletes it under the ledger lock, or stop the other ownserp processes on that ledger and delete calls.reservations.jsonl by hand."
     } else if context.contains("arguments key") {
-        "The ledger's arguments key args.key could not be created or read. Check the ledger directory's permissions and free space, and keep args.key owner-only. Remove it only on purpose, because a new key starts a new ledger chain."
+        "The ledger's arguments key args.key could not be created or read. Check the ledger directory's permissions and free space, and keep args.key owner-only. Remove it only on purpose: the ledger chain goes on, but a new key makes the argument hashes of older rows stop matching new calls."
     } else if context.contains("locking the ledger") {
         "The file system under the ledger directory refused a file lock. Put the ledger on a local disk that supports locks with --ledger-dir or OWNSERP_LEDGER_DIR, then start ownserp again."
     } else if context.contains("ledger") {
@@ -811,6 +866,43 @@ mod tests {
         let remedy = Error::BudgetRefused("10 credits".to_owned()).remedy();
         assert!(remedy.contains("ownserp audit rotate"), "{remedy}");
         assert!(remedy.contains("ledger chain"), "{remedy}");
+        assert!(remedy.contains("operator"), "{remedy}");
+    }
+
+    #[test]
+    fn a_budget_refusal_remedy_follows_its_cause() {
+        for cause in BudgetCause::ALL {
+            let error = budget_refused(cause, "6 more");
+            assert_eq!(error.code(), "ownserp.budget_refused");
+            assert_eq!(error.remedy(), cause.remedy(), "{cause:?}");
+            assert!(error.to_string().contains("6 more"), "{error}");
+        }
+        let ceiling = budget_refused(BudgetCause::Ceiling, "x").remedy();
+        assert!(ceiling.contains("10 credits") && ceiling.contains("usually costs 2"));
+        let spent = budget_refused(BudgetCause::Spent, "x").remedy();
+        assert!(spent.contains("raises session_budget_credits"), "{spent}");
+        assert!(spent.contains("starts the count again at zero"), "{spent}");
+        let elsewhere = budget_refused(BudgetCause::HeldElsewhere, "x").remedy();
+        assert!(elsewhere.contains("Wait the seconds"), "{elsewhere}");
+        assert!(!elsewhere.contains("audit rotate"), "{elsewhere}");
+        for remedy in [ceiling, spent, elsewhere] {
+            if remedy.contains("ownserp audit") || remedy.contains("raise") {
+                assert!(remedy.contains("operator"), "{remedy}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_damaged_reservation_remedy_offers_the_clear_command_first() {
+        let remedy = io_remedy("reading the reservation file");
+        let command = remedy
+            .find("ownserp audit clear-reservations")
+            .expect("command");
+        let by_hand = remedy.find("by hand").expect("by hand");
+        assert!(command < by_hand, "{remedy}");
+        assert!(!remedy.contains("audit rotate"), "{remedy}");
+        let key = io_remedy("reading the ledger's arguments key");
+        assert!(!key.contains("starts a new ledger chain"), "{key}");
     }
 
     #[test]

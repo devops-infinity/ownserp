@@ -5,7 +5,7 @@ use tokio_util::sync::CancellationToken;
 use super::ToolContext;
 use super::record::{
     Attempt, Payload, append_call_or_log, args_hash, cost_info, deliver, finish_free,
-    placeholder_cost, recorded, reserve_budget, shaped, usd_text,
+    kept_or_recorded, placeholder_cost, recorded, reserve_budget_at, shaped, usd_text,
 };
 use super::search::result_count;
 use crate::cost::{Endpoint, SCRAPE_RESERVATION_CREDITS};
@@ -24,7 +24,8 @@ pub(super) async fn scrape(
     let body = args.body()?;
     let hashed = args_hash(ctx, &body)?;
     let reserved = SCRAPE_RESERVATION_CREDITS;
-    let mut reservation = reserve_budget(ctx, reserved).await?;
+    let usual = endpoint.estimated_cost(None).get();
+    let mut reservation = reserve_budget_at(ctx, reserved, usual).await?;
     let attempt = Attempt::new(endpoint.tool_name(), endpoint.path(), &hashed, reserved);
     let outcome = ctx.client.post(endpoint, &body, cancellation).await;
     let raw = recorded(ctx, &attempt, outcome).await?;
@@ -45,13 +46,18 @@ pub(super) async fn scrape(
         .markdown
         .as_ref()
         .map_or(0, |text| text.chars().count());
-    let payload = Payload::fitted(shaped(&output)?)?;
+    let paid = CallRecord {
+        credits_estimated: actual.unwrap_or(reserved),
+        ..attempt.success(actual, 0)
+    };
+    let shaping = shaped(&output).and_then(Payload::fitted);
+    let payload = kept_or_recorded(ctx, paid.clone(), &mut reservation, shaping).await?;
     append_call_or_log(
         ctx,
         CallRecord {
-            credits_estimated: actual.unwrap_or(reserved),
             tokens: (payload.bytes / 4) as u64,
-            ..attempt.success(actual, payload.bytes as u64)
+            response_bytes: payload.bytes as u64,
+            ..paid
         },
         reservation.take(),
     )

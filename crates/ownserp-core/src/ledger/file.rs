@@ -65,7 +65,7 @@ pub(super) fn sync_parent_dir(path: &Path) {
     }
 }
 
-pub(super) fn sync_dir(dir: &Path) {
+pub(crate) fn sync_dir(dir: &Path) {
     #[cfg(unix)]
     {
         if let Ok(handle) = File::open(dir)
@@ -76,6 +76,14 @@ pub(super) fn sync_dir(dir: &Path) {
     }
     #[cfg(not(unix))]
     let _ = dir;
+}
+
+pub(super) fn remove_if_present(path: &Path, context: &'static str) -> Result<bool> {
+    match std::fs::remove_file(path) {
+        Ok(()) => Ok(true),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(source) => Err(Error::Io { context, source }),
+    }
 }
 
 pub(super) fn file_label(path: &Path) -> String {
@@ -267,7 +275,7 @@ pub(super) fn ensure_same_file(path: &Path, file: &File) -> Result<()> {
 }
 
 #[cfg(unix)]
-fn lock_down_dir(path: &Path) -> Result<()> {
+pub(crate) fn lock_down_dir(path: &Path) -> Result<()> {
     use std::os::unix::fs::PermissionsExt;
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700)).map_err(|error| {
         Error::Ledger(format!(
@@ -278,7 +286,7 @@ fn lock_down_dir(path: &Path) -> Result<()> {
 }
 
 #[cfg(not(unix))]
-fn lock_down_dir(_path: &Path) -> Result<()> {
+pub(crate) fn lock_down_dir(_path: &Path) -> Result<()> {
     Ok(())
 }
 

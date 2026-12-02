@@ -11,7 +11,8 @@ use super::chain::{ChainState, Cursor, WriteFault, Written};
 use super::file::{FileId, Gate};
 use super::reservations::{Board, Claim, Timing, board_path, new_owner, unix_millis};
 use super::{
-    CallRecord, CallStatus, LedgerRow, Reservation, Totals, guard, record_credits, unix_seconds,
+    BudgetView, CallRecord, CallStatus, LedgerRow, Reservation, Totals, guard, record_credits,
+    unix_seconds,
 };
 
 const QUEUE_CAPACITY: usize = 256;
@@ -55,23 +56,23 @@ impl Signal {
 #[derive(Debug)]
 pub(super) struct Inner {
     weak_self: Weak<Inner>,
-    pub(super) path: PathBuf,
-    pub(super) owner: String,
+    path: PathBuf,
+    owner: String,
     board_path: PathBuf,
     board_dirty: AtomicBool,
-    pub(super) board_fault: Mutex<Option<String>>,
+    board_fault: Mutex<Option<String>>,
     timing: Timing,
     lock_wait: Duration,
     chain: Mutex<ChainState>,
-    pub(super) snapshot: Mutex<Totals>,
-    pub(super) pending: AtomicU64,
-    pub(super) queue: Mutex<VecDeque<Queued>>,
-    pub(super) lost: AtomicU64,
-    pub(super) lost_credits: AtomicU64,
+    snapshot: Mutex<Totals>,
+    pending: AtomicU64,
+    queue: Mutex<VecDeque<Queued>>,
+    lost: AtomicU64,
+    lost_credits: AtomicU64,
     lost_marked: AtomicU64,
-    pub(super) healthy: AtomicBool,
-    pub(super) last_fault: Mutex<Option<String>>,
-    pub(super) last_recovery: Mutex<Option<Instant>>,
+    healthy: AtomicBool,
+    last_fault: Mutex<Option<String>>,
+    last_recovery: Mutex<Option<Instant>>,
     pub(super) flusher: Arc<AtomicBool>,
     pub(super) heartbeat: Arc<AtomicBool>,
     heartbeat_signal: Arc<Signal>,
@@ -144,6 +145,97 @@ impl Inner {
 
     pub(super) fn deadline(&self) -> Instant {
         Instant::now() + self.lock_wait
+    }
+
+    pub(super) fn path(&self) -> &std::path::Path {
+        &self.path
+    }
+
+    pub(super) fn reserve(&self, credits: u32, budget: u64) -> Result<()> {
+        self.with_chain(true, self.deadline(), |chain, file| {
+            let board = self.reconcile_board(chain, file)?;
+            let others = board.others(&self.owner);
+            let held = self.hold(credits, budget, |held_here| {
+                BudgetView::new(
+                    self.committed_from(chain.cursor.totals.credits),
+                    held_here,
+                    &others,
+                    Some(budget),
+                )
+            });
+            self.publish_board(&board)?;
+            held
+        })
+    }
+
+    fn hold(&self, credits: u32, budget: u64, view: impl Fn(u64) -> BudgetView) -> Result<()> {
+        let wanted = u64::from(credits);
+        loop {
+            let held = self.pending.load(Ordering::Acquire);
+            if let Some(refusal) = view(held).refusal(credits, budget) {
+                return Err(refusal);
+            }
+            let swapped = self.pending.compare_exchange_weak(
+                held,
+                held.saturating_add(wanted),
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            );
+            if swapped.is_ok() {
+                return Ok(());
+            }
+        }
+    }
+
+    pub(super) fn budget_view(&self, budget: Option<u64>) -> Result<BudgetView> {
+        self.with_chain(false, self.deadline(), |chain, _| {
+            let board = self.read_board()?;
+            Ok(BudgetView::new(
+                self.committed_from(chain.cursor.totals.credits),
+                self.pending.load(Ordering::Acquire),
+                &board.others(&self.owner),
+                budget,
+            ))
+        })
+    }
+
+    pub(super) fn recovery_due(&self, interval: Duration) -> bool {
+        let mut last = guard(&self.last_recovery);
+        if (*last).is_some_and(|attempted| attempted.elapsed() < interval) {
+            return false;
+        }
+        *last = Some(Instant::now());
+        true
+    }
+
+    pub(super) fn snapshot(&self) -> Totals {
+        guard(&self.snapshot).clone()
+    }
+
+    pub(super) fn pending_credits(&self) -> u64 {
+        self.pending.load(Ordering::Acquire)
+    }
+
+    pub(super) fn is_healthy(&self) -> bool {
+        self.healthy.load(Ordering::Acquire) && !self.reservation_fault()
+    }
+
+    pub(super) fn reservation_fault(&self) -> bool {
+        guard(&self.board_fault).is_some()
+    }
+
+    pub(super) fn last_fault(&self) -> Option<String> {
+        guard(&self.last_fault)
+            .clone()
+            .or_else(|| guard(&self.board_fault).clone())
+    }
+
+    pub(super) fn lost(&self) -> u64 {
+        self.lost.load(Ordering::Acquire)
+    }
+
+    pub(super) fn lost_credits(&self) -> u64 {
+        self.lost_credits.load(Ordering::Acquire)
     }
 
     pub(super) fn with_chain<T>(
@@ -448,49 +540,63 @@ impl Inner {
     }
 
     fn wake_flusher(&self, first_delay: Duration) {
-        if self.weak_self.strong_count() == 0 || self.flusher.swap(true, Ordering::AcqRel) {
-            return;
-        }
-        let weak_self = self.weak_self.clone();
-        let exit = WorkerExit {
-            running: Arc::clone(&self.flusher),
-            panic_note: "the ledger retry thread panicked; queued rows wait for the next write, which starts a new one",
-        };
-        let spawned = std::thread::Builder::new()
-            .name("ownserp-ledger-flush".to_owned())
-            .spawn(move || {
-                let _exit = exit;
-                flush_until_empty(&weak_self, first_delay);
-            });
-        if let Err(error) = spawned {
-            self.flusher.store(false, Ordering::Release);
-            tracing::warn!(%error, "could not start the ledger retry thread; queued rows wait for the next write");
-        }
+        self.spawn_worker(
+            &self.flusher,
+            Worker {
+                name: "ownserp-ledger-flush",
+                panic_note: "the ledger retry thread panicked; queued rows wait for the next write, which starts a new one",
+                spawn_failed_note: "could not start the ledger retry thread; queued rows wait for the next write",
+            },
+            move |weak_self, _| flush_until_empty(&weak_self, first_delay),
+        );
     }
 
     pub(super) fn start_heartbeat(&self) {
-        if self.weak_self.strong_count() == 0 || self.heartbeat.swap(true, Ordering::AcqRel) {
+        let signal = Arc::clone(&self.heartbeat_signal);
+        let every = self.timing.refresh_after;
+        self.spawn_worker(
+            &self.heartbeat,
+            Worker {
+                name: "ownserp-ledger-heartbeat",
+                panic_note: "the ledger heartbeat thread panicked; the next reservation starts a new one",
+                spawn_failed_note: "could not start the ledger heartbeat thread; the reservation record is refreshed only by the next write",
+            },
+            move |weak_self, running| beat_while_held(&weak_self, &running, &signal, every),
+        );
+    }
+
+    fn spawn_worker(
+        &self,
+        flag: &Arc<AtomicBool>,
+        worker: Worker,
+        body: impl FnOnce(Weak<Inner>, Arc<AtomicBool>) + Send + 'static,
+    ) {
+        if self.weak_self.strong_count() == 0 || flag.swap(true, Ordering::AcqRel) {
             return;
         }
         let weak_self = self.weak_self.clone();
-        let running = Arc::clone(&self.heartbeat);
-        let signal = Arc::clone(&self.heartbeat_signal);
+        let running = Arc::clone(flag);
         let exit = WorkerExit {
-            running: Arc::clone(&self.heartbeat),
-            panic_note: "the ledger heartbeat thread panicked; the next reservation starts a new one",
+            running: Arc::clone(flag),
+            panic_note: worker.panic_note,
         };
-        let every = self.timing.refresh_after;
         let spawned = std::thread::Builder::new()
-            .name("ownserp-ledger-heartbeat".to_owned())
+            .name(worker.name.to_owned())
             .spawn(move || {
                 let _exit = exit;
-                beat_while_held(&weak_self, &running, &signal, every);
+                body(weak_self, running);
             });
         if let Err(error) = spawned {
-            self.heartbeat.store(false, Ordering::Release);
-            tracing::warn!(%error, "could not start the ledger heartbeat thread; the reservation record is refreshed only by the next write");
+            flag.store(false, Ordering::Release);
+            tracing::warn!(%error, "{}", worker.spawn_failed_note);
         }
     }
+}
+
+struct Worker {
+    name: &'static str,
+    panic_note: &'static str,
+    spawn_failed_note: &'static str,
 }
 
 struct WorkerExit {
