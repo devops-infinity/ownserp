@@ -35,6 +35,7 @@ use super::{Metrics, OwnserpHandler, lock, rest, shutdown_signal};
 use crate::client::call_deadline;
 use crate::config::{Settings, bind_is_loopback, spend_cap_problem};
 use crate::error::{Error, Result, code};
+use crate::token_store::TokenStore;
 use crate::utc::unix_now;
 
 use auth::{Credentials, FailedAuth};
@@ -405,7 +406,10 @@ fn listener_is_loopback(listener: &TcpListener) -> bool {
 
 fn warn_about_open_spending(settings: &Settings) {
     let bind = settings.bind();
-    if !settings.require_token() && settings.usable_token_count() == 0 {
+    let store = settings
+        .token_store()
+        .and_then(|path| TokenStore::load(path).ok());
+    if settings.runs_open(store.as_ref()) {
         tracing::warn!(
             bind = %bind,
             "require_token is off and no bearer token is configured, so the HTTP server runs open; anything that can reach this port can spend credits"

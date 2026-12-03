@@ -24,7 +24,7 @@ pub use keychain::{
 };
 pub(crate) use network::bind_host;
 pub(crate) use network::bind_is_loopback;
-pub(crate) use tokens::{MAX_TOKEN_NAME_CHARS, read_private_text, valid_token_name};
+pub(crate) use tokens::{MAX_TOKEN_NAME_CHARS, read_private_text_retrying, valid_token_name};
 
 const MIN_BEARER_TOKEN_CHARS: usize = 32;
 const MIN_BEARER_TOKEN_DISTINCT_CHARS: usize = 10;
@@ -64,8 +64,10 @@ pub struct Overrides {
 pub struct TokenSources {
     /// Path of the managed token store file.
     pub store: PathBuf,
-    /// Names of the tokens from OWNSERP_BEARER_TOKENS or the bearer token file.
+    /// Names of the tokens from OWNSERP_BEARER_TOKENS or the bearer token file that could be read.
     pub static_names: Vec<String>,
+    /// Problems with OWNSERP_BEARER_TOKENS or the bearer token file; empty when both read cleanly.
+    pub static_problems: Vec<String>,
 }
 
 #[derive(Debug, Default)]
@@ -764,6 +766,17 @@ impl Settings {
 
     pub(crate) fn usable_token_count(&self) -> usize {
         self.token_census(unix_now()).usable
+    }
+
+    pub(crate) fn token_always_required(&self) -> bool {
+        self.access.require_token
+            || self.reach_beyond_this_machine().is_some()
+            || !self.access.bearer_tokens.is_empty()
+    }
+
+    /// Whether serve --http admits a request with no token, given the token store as read now.
+    pub fn runs_open(&self, store: Option<&TokenStore>) -> bool {
+        !self.token_always_required() && store.is_none_or(TokenStore::is_empty)
     }
 
     pub(crate) fn static_token_names(&self) -> Vec<String> {

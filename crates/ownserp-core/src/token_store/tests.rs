@@ -326,7 +326,7 @@ fn a_live_store_sees_a_revocation_within_one_second_and_keeps_the_last_good_copy
     let live = LiveTokens::new(&path, Vec::new());
     let start = Instant::now();
     let token = secret_of(&ci);
-    let verdict = |at: Duration| live.current(start + at).verify(&token, NOW);
+    let verdict = |at: Duration| live.current(start + at).store.verify(&token, NOW);
     assert_eq!(
         verdict(Duration::ZERO),
         StoreVerdict::Accepted(Arc::from("ci"))
@@ -347,14 +347,23 @@ fn a_live_store_sees_a_revocation_within_one_second_and_keeps_the_last_good_copy
     let ops = create(&path, "ops", None);
     assert_eq!(
         live.current(start + Duration::from_secs(2))
+            .store
             .verify(&secret_of(&ops), NOW),
         StoreVerdict::Accepted(Arc::from("ops"))
     );
     std::fs::write(&path, "{broken").expect("damage");
     let kept = live.current(start + Duration::from_secs(3));
-    assert_eq!(kept.tokens().len(), 2, "the last good copy stays in use");
+    assert_eq!(
+        kept.store.tokens().len(),
+        2,
+        "the last good copy stays in use"
+    );
     std::fs::remove_file(&path).expect("remove");
-    assert!(live.current(start + Duration::from_secs(4)).is_empty());
+    assert!(
+        live.current(start + Duration::from_secs(4))
+            .store
+            .is_empty()
+    );
 }
 
 #[test]
@@ -364,11 +373,257 @@ fn a_live_store_refuses_a_reload_whose_name_clashes_with_a_static_token() {
     create(&path, "ci", None);
     let live = LiveTokens::new(&path, vec!["deploy".to_owned()]);
     let start = Instant::now();
-    assert_eq!(live.current(start).tokens().len(), 1);
+    assert_eq!(live.current(start).store.tokens().len(), 1);
     create(&path, "deploy", None);
     assert_eq!(
-        live.current(start + Duration::from_secs(1)).tokens().len(),
+        live.current(start + Duration::from_secs(1))
+            .store
+            .tokens()
+            .len(),
         1,
         "the clashing copy is not loaded"
     );
+}
+
+#[test]
+fn a_reload_that_keeps_failing_refuses_store_tokens_after_sixty_seconds_and_heals() {
+    let scratch = ScratchDir::new("store-live-fail-closed");
+    let path = store_in(&scratch);
+    let ci = create(&path, "ci", None);
+    let good = std::fs::read(&path).expect("store");
+    let live = LiveTokens::new(&path, Vec::new());
+    let start = Instant::now();
+    let view = live.current(start);
+    assert!(!view.reload_failing && !view.refuse_store_tokens);
+    assert_eq!(view.last_good_age, Some(Duration::ZERO));
+    std::fs::write(&path, "{broken").expect("damage");
+    let failing = live.current(start + Duration::from_secs(1));
+    assert!(failing.reload_failing);
+    assert!(
+        !failing.refuse_store_tokens,
+        "the last good copy serves for a minute"
+    );
+    assert_eq!(
+        failing.store.verify(&secret_of(&ci), NOW),
+        StoreVerdict::Accepted(Arc::from("ci"))
+    );
+    let minute = live.current(start + Duration::from_secs(61));
+    assert!(minute.reload_failing && !minute.refuse_store_tokens);
+    assert_eq!(minute.last_good_age, Some(Duration::from_secs(61)));
+    let closed = live.current(start + Duration::from_secs(62));
+    assert!(
+        closed.refuse_store_tokens,
+        "over 60 seconds of failure fails closed"
+    );
+    std::fs::write(&path, &good).expect("repair");
+    let healed = live.current(start + Duration::from_secs(63));
+    assert!(!healed.reload_failing && !healed.refuse_store_tokens);
+    assert_eq!(healed.last_good_age, Some(Duration::ZERO));
+}
+
+#[test]
+fn a_store_seen_with_tokens_stays_latched_after_it_is_emptied() {
+    let scratch = ScratchDir::new("store-live-latch");
+    let path = store_in(&scratch);
+    let unseen = LiveTokens::new(&path, Vec::new());
+    assert!(!unseen.current(Instant::now()).seen_tokens);
+    create(&path, "ci", None);
+    let live = LiveTokens::new(&path, Vec::new());
+    let start = Instant::now();
+    assert!(
+        live.current(start).seen_tokens,
+        "a token at startup latches"
+    );
+    remove_token(&path, "ci").expect("remove");
+    let emptied = live.current(start + Duration::from_secs(1));
+    assert!(emptied.store.is_empty());
+    assert!(emptied.seen_tokens, "emptying the store does not reopen it");
+    std::fs::remove_file(&path).expect("delete");
+    assert!(live.current(start + Duration::from_secs(2)).seen_tokens);
+}
+
+#[test]
+fn a_write_past_the_size_cap_is_refused_and_remove_repairs_an_oversized_store() {
+    let scratch = ScratchDir::new("store-size-cap");
+    let path = store_in(&scratch);
+    create(&path, "ci", None);
+    let entry = |index: usize| {
+        format!(
+            r#"{{"id":"{index:08x}","name":"t{index}","hash":"{}","createdAt":"2027-01-15T08:00:00Z","expiresAt":null,"revokedAt":null}}"#,
+            "a".repeat(64)
+        )
+    };
+    let entries: Vec<String> = (0..7_000).map(entry).collect();
+    let oversized = format!(r#"{{"version":1,"tokens":[{}]}}"#, entries.join(","));
+    assert!(oversized.len() as u64 > file::MAX_STORE_BYTES);
+    assert!((oversized.len() as u64) < file::REPAIR_READ_CAP);
+    std::fs::write(&path, &oversized).expect("hand edit");
+    let error = TokenStore::load(&path).expect_err("too large to serve");
+    assert!(
+        error.to_string().contains("ownserp token remove"),
+        "{error}"
+    );
+    let error = create_token(&path, "more", None, NOW, &[]).expect_err("no read either");
+    assert!(error.to_string().contains("larger than"), "{error}");
+    let error = revoke_token(&path, "t1", NOW).expect_err("a revoke grows the file");
+    assert!(
+        error.to_string().contains("ownserp token remove"),
+        "{error}"
+    );
+    assert!(error.to_string().contains("1048576"), "{error}");
+    assert_eq!(std::fs::read_to_string(&path).expect("store"), oversized);
+    let removed = remove_token(&path, "t1").expect("remove shrinks it");
+    assert_eq!(
+        removed.map(|token| token.name().to_owned()),
+        Some("t1".to_owned())
+    );
+    let text = std::fs::read_to_string(&path).expect("store");
+    let store = file::parse_for_test(&path, &text).expect("parse");
+    assert_eq!(store.tokens().len(), 6_999);
+    assert!(store.find("t1").is_none());
+}
+
+#[test]
+fn a_create_that_would_cross_the_size_cap_writes_nothing() {
+    let scratch = ScratchDir::new("store-size-create");
+    let path = store_in(&scratch);
+    create(&path, "seed-0", None);
+    let store_of = |count: usize| {
+        let entries: Vec<String> = (0..count)
+            .map(|index| {
+                format!(
+                    r#"{{"id":"{index:08x}","name":"t{index:05}","hash":"{}","createdAt":"2027-01-15T08:00:00Z","expiresAt":null,"revokedAt":null}}"#,
+                    "b".repeat(64)
+                )
+            })
+            .collect();
+        file::parse_for_test(
+            &path,
+            &format!(r#"{{"version":1,"tokens":[{}]}}"#, entries.join(",")),
+        )
+        .expect("parse")
+    };
+    let length_of = |count: usize| {
+        file::write_for_test(&path, &store_of(count), u64::MAX).expect("write");
+        std::fs::metadata(&path).expect("store").len()
+    };
+    let (one, two) = (length_of(1), length_of(2));
+    let entry = two - one;
+    let fitting = (file::MAX_STORE_BYTES - (one - entry)) / entry;
+    let count = usize::try_from(fitting).expect("count");
+    assert!(length_of(count) <= file::MAX_STORE_BYTES);
+    let before = std::fs::read(&path).expect("store");
+    let error = create_token(&path, "more-1", None, NOW, &[]).expect_err("would cross the cap");
+    assert!(error.to_string().contains("would grow to"), "{error}");
+    assert!(
+        error.to_string().contains("ownserp token remove"),
+        "{error}"
+    );
+    assert_eq!(std::fs::read(&path).expect("store"), before);
+    let error = file::write_for_test(&path, &store_of(count + 1), file::MAX_STORE_BYTES)
+        .expect_err("past the cap");
+    assert!(error.to_string().contains("would grow to"), "{error}");
+}
+
+#[cfg(unix)]
+#[test]
+fn the_first_write_into_a_folder_others_can_write_is_refused() {
+    use std::os::unix::fs::PermissionsExt;
+    let scratch = ScratchDir::new("store-first-write");
+    let path = store_in(&scratch);
+    let folder = path.parent().expect("folder").to_path_buf();
+    std::fs::create_dir_all(&folder).expect("folder");
+    std::fs::set_permissions(&folder, std::fs::Permissions::from_mode(0o777)).expect("chmod");
+    let error = create_token(&path, "ci", None, NOW, &[]).expect_err("an exposed folder");
+    assert!(error.to_string().contains("chmod 700"), "{error}");
+    assert!(!path.exists(), "nothing was written");
+    std::fs::set_permissions(&folder, std::fs::Permissions::from_mode(0o700)).expect("chmod");
+}
+
+#[test]
+fn a_name_shaped_like_an_id_is_refused_and_an_exact_id_wins_a_lookup() {
+    let scratch = ScratchDir::new("store-id-names");
+    let path = store_in(&scratch);
+    let error = create_token(&path, "1a2b3c4d", None, NOW, &[]).expect_err("id-shaped");
+    assert!(error.to_string().contains("shape of a token id"), "{error}");
+    assert!(create_token(&path, "1a2b3c4g", None, NOW, &[]).is_ok());
+    let hash = "a".repeat(64);
+    let raw = |first_name: &str| {
+        format!(
+            r#"{{"version":1,"tokens":[{{"id":"0a1b2c3d","name":"{first_name}","hash":"{hash}","createdAt":"2027-01-15T08:00:00Z","expiresAt":null,"revokedAt":null}},{{"id":"9f8e7d6c","name":"second","hash":"{hash}","createdAt":"2027-01-15T08:00:00Z","expiresAt":null,"revokedAt":null}}]}}"#
+        )
+    };
+    let error = file::parse_for_test(&path, &raw("9f8e7d6c")).expect_err("id-shaped name");
+    assert!(error.to_string().contains("shape of a token id"), "{error}");
+    let store = file::parse_for_test(&path, &raw("first")).expect("parse");
+    assert_eq!(
+        store.find("9f8e7d6c").map(StoredToken::name),
+        Some("second")
+    );
+    assert_eq!(store.find("first").map(StoredToken::id), Some("0a1b2c3d"));
+}
+
+#[test]
+fn an_expiry_past_year_9999_is_refused() {
+    let scratch = ScratchDir::new("store-far-future");
+    let path = store_in(&scratch);
+    let late = crate::utc::LATEST_RFC3339_SECS - 10 * DAY;
+    let error = create_token(&path, "ci", Some(30), late, &[]).expect_err("past 9999");
+    assert!(
+        error.to_string().contains("9999-12-31T23:59:59Z"),
+        "{error}"
+    );
+    assert!(!path.exists());
+    let created = create_token(&path, "ci", Some(5), late, &[]).expect("inside 9999");
+    let store = TokenStore::load(&path).expect("the store still reads");
+    assert_eq!(
+        store.find("ci").and_then(StoredToken::expires_at),
+        created.entry().expires_at()
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn a_change_that_changes_nothing_leaves_the_file_alone_and_stale_temporaries_go() {
+    use std::os::unix::fs::MetadataExt;
+    let scratch = ScratchDir::new("store-no-op");
+    let path = store_in(&scratch);
+    create(&path, "ci", None);
+    revoke_token(&path, "ci", NOW).expect("revoke");
+    let inode = || std::fs::metadata(&path).expect("store").ino();
+    let before = inode();
+    assert!(matches!(
+        revoke_token(&path, "ci", NOW + 1).expect("again"),
+        Revocation::AlreadyRevoked(_)
+    ));
+    assert_eq!(
+        revoke_token(&path, "nobody", NOW).expect("missing"),
+        Revocation::NotFound
+    );
+    assert_eq!(remove_token(&path, "nobody").expect("missing"), None);
+    assert_eq!(inode(), before, "a no-op change does not rewrite the store");
+    let folder = path.parent().expect("folder");
+    let stale = folder.join(".tokens.json.1.2.tmp");
+    let fresh = folder.join(".tokens.json.3.4.tmp");
+    let other = folder.join("notes.tmp");
+    for file in [&stale, &fresh, &other] {
+        std::fs::write(file, b"x").expect("leftover");
+    }
+    let old = std::time::SystemTime::now() - Duration::from_secs(120);
+    std::fs::File::options()
+        .write(true)
+        .open(&stale)
+        .expect("open")
+        .set_modified(old)
+        .expect("age it");
+    create(&path, "ops", None);
+    assert!(
+        !stale.exists(),
+        "a temporary older than a minute is removed"
+    );
+    assert!(
+        fresh.exists(),
+        "a fresh temporary may belong to a running writer"
+    );
+    assert!(other.exists());
 }

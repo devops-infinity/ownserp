@@ -220,7 +220,7 @@ pub(crate) enum TextMode {
 }
 
 /// Serper credit pack, which sets the price per 1,000 credits.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "lowercase")]
 #[non_exhaustive]
 pub enum PackTier {
@@ -297,6 +297,48 @@ mod tests {
         );
         assert_eq!(TimeFilter::Week.as_str(), Some("qdr:w"));
         assert_eq!(TimeFilter::All.as_str(), None);
+    }
+
+    #[test]
+    fn the_time_filter_schema_lists_exactly_the_serialized_values() {
+        let every = [
+            TimeFilter::Hour,
+            TimeFilter::Day,
+            TimeFilter::Week,
+            TimeFilter::Month,
+            TimeFilter::Year,
+            TimeFilter::All,
+        ];
+        for filter in every {
+            match filter {
+                TimeFilter::Hour
+                | TimeFilter::Day
+                | TimeFilter::Week
+                | TimeFilter::Month
+                | TimeFilter::Year
+                | TimeFilter::All => {}
+            }
+        }
+        let mut serialized: Vec<String> = every
+            .iter()
+            .map(|filter| {
+                serde_json::to_value(filter)
+                    .expect("serialize")
+                    .as_str()
+                    .expect("string")
+                    .to_owned()
+            })
+            .collect();
+        let schema = serde_json::to_value(schemars::schema_for!(TimeFilter)).expect("schema");
+        let mut listed: Vec<String> = schema["enum"]
+            .as_array()
+            .expect("enum list")
+            .iter()
+            .map(|value| value.as_str().expect("string").to_owned())
+            .collect();
+        serialized.sort_unstable();
+        listed.sort_unstable();
+        assert_eq!(serialized, listed);
     }
 
     #[test]

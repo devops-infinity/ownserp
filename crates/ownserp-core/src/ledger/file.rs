@@ -72,7 +72,7 @@ pub(crate) fn sync_dir(dir: &Path) {
         if let Ok(handle) = File::open(dir)
             && let Err(error) = handle.sync_all()
         {
-            tracing::warn!(%error, path = %dir.display(), "could not sync the ledger directory");
+            tracing::warn!(%error, path = %dir.display(), "could not sync the directory");
         }
     }
     #[cfg(not(unix))]

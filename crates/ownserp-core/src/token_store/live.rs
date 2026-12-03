@@ -8,6 +8,7 @@ use crate::server::lock;
 
 const RECHECK_EVERY: Duration = Duration::from_secs(1);
 const WARN_EVERY: Duration = Duration::from_secs(60);
+const FAIL_CLOSED_AFTER: Duration = Duration::from_secs(60);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct FileStamp {
@@ -17,12 +18,40 @@ struct FileStamp {
     length: u64,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Default)]
 struct LiveState {
     store: Arc<TokenStore>,
     stamp: Option<FileStamp>,
     checked_at: Option<Instant>,
+    confirmed_at: Option<Instant>,
+    failing_since: Option<Instant>,
+    fail_closed: bool,
     warned_at: Option<Instant>,
+    empty_warned_at: Option<Instant>,
+    seen_tokens: bool,
+}
+
+impl LiveState {
+    fn view(&self, now: Instant) -> StoreView {
+        StoreView {
+            store: Arc::clone(&self.store),
+            refuse_store_tokens: self.fail_closed,
+            seen_tokens: self.seen_tokens,
+            reload_failing: self.failing_since.is_some(),
+            last_good_age: self
+                .confirmed_at
+                .map(|confirmed| now.saturating_duration_since(confirmed)),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct StoreView {
+    pub(crate) store: Arc<TokenStore>,
+    pub(crate) refuse_store_tokens: bool,
+    pub(crate) seen_tokens: bool,
+    pub(crate) reload_failing: bool,
+    pub(crate) last_good_age: Option<Duration>,
 }
 
 #[derive(Debug)]
@@ -34,56 +63,102 @@ pub(crate) struct LiveTokens {
 
 impl LiveTokens {
     pub(crate) fn new(path: &Path, static_names: Vec<String>) -> Self {
-        Self {
+        let live = Self {
             path: path.to_path_buf(),
             static_names,
-            state: Mutex::new(LiveState {
-                store: Arc::new(TokenStore::default()),
-                stamp: None,
-                checked_at: None,
-                warned_at: None,
-            }),
+            state: Mutex::new(LiveState::default()),
+        };
+        let stamp = stamp_of(&live.path);
+        if let Ok(store) = checked_load(&live.path, &live.static_names) {
+            let mut state = lock(&live.state);
+            state.seen_tokens = !store.is_empty();
+            state.store = Arc::new(store);
+            state.stamp = stamp;
+        }
+        live
+    }
+
+    pub(crate) fn current(&self, now: Instant) -> StoreView {
+        let (known_stamp, failing) = {
+            let mut state = lock(&self.state);
+            let due = state
+                .checked_at
+                .is_none_or(|last| now.saturating_duration_since(last) >= RECHECK_EVERY);
+            if !due {
+                return state.view(now);
+            }
+            state.checked_at = Some(now);
+            (state.stamp.clone(), state.failing_since.is_some())
+        };
+        let stamp = stamp_of(&self.path);
+        let loaded =
+            (failing || stamp != known_stamp).then(|| checked_load(&self.path, &self.static_names));
+        let mut state = lock(&self.state);
+        match loaded {
+            None => state.confirmed_at = Some(now),
+            Some(Ok(store)) => self.accept(&mut state, store, stamp, now),
+            Some(Err(error)) => self.note_failure(&mut state, &error, now),
+        }
+        state.view(now)
+    }
+
+    fn accept(
+        &self,
+        state: &mut LiveState,
+        store: TokenStore,
+        stamp: Option<FileStamp>,
+        now: Instant,
+    ) {
+        if state.fail_closed {
+            tracing::info!(
+                path = %self.path.display(),
+                "the token store reads again; store tokens are accepted again"
+            );
+        }
+        let emptied = !state.store.is_empty() && store.is_empty();
+        state.seen_tokens |= !store.is_empty();
+        state.store = Arc::new(store);
+        state.stamp = stamp;
+        state.confirmed_at = Some(now);
+        state.failing_since = None;
+        state.fail_closed = false;
+        tracing::info!(
+            path = %self.path.display(),
+            tokens = state.store.tokens().len(),
+            "reloaded the token store"
+        );
+        if emptied && admit(&mut state.empty_warned_at, now) {
+            tracing::warn!(
+                path = %self.path.display(),
+                "the token store is now empty; the server still requires a token, so only a static token is accepted until ownserp token create adds one; this warning repeats at most once a minute"
+            );
         }
     }
 
-    pub(crate) fn current(&self, now: Instant) -> Arc<TokenStore> {
-        let mut state = lock(&self.state);
-        let due = state
-            .checked_at
-            .is_none_or(|last| now.saturating_duration_since(last) >= RECHECK_EVERY);
-        if !due {
-            return Arc::clone(&state.store);
+    fn note_failure(&self, state: &mut LiveState, error: &Error, now: Instant) {
+        let since = *state.failing_since.get_or_insert(now);
+        if admit(&mut state.warned_at, now) {
+            tracing::warn!(
+                %error,
+                "the token store could not be reloaded; the last good copy stays in use for up to 60 seconds, then store tokens are refused until the store reads again; this warning repeats at most once a minute"
+            );
         }
-        state.checked_at = Some(now);
-        let stamp = stamp_of(&self.path);
-        if stamp == state.stamp {
-            return Arc::clone(&state.store);
+        if !state.fail_closed && now.saturating_duration_since(since) > FAIL_CLOSED_AFTER {
+            state.fail_closed = true;
+            tracing::warn!(
+                path = %self.path.display(),
+                "the token store has not read for over 60 seconds; store tokens are refused until it reads again, and static tokens still work"
+            );
         }
-        match checked_load(&self.path, &self.static_names) {
-            Ok(store) => {
-                state.store = Arc::new(store);
-                state.stamp = stamp;
-                tracing::info!(
-                    path = %self.path.display(),
-                    tokens = state.store.tokens().len(),
-                    "reloaded the token store"
-                );
-            }
-            Err(error) => {
-                let warn = state
-                    .warned_at
-                    .is_none_or(|last| now.saturating_duration_since(last) >= WARN_EVERY);
-                if warn {
-                    state.warned_at = Some(now);
-                    tracing::warn!(
-                        %error,
-                        "the token store changed and could not be reloaded; the last good copy stays in use, and this warning repeats at most once a minute"
-                    );
-                }
-            }
-        }
-        Arc::clone(&state.store)
     }
+}
+
+fn admit(last: &mut Option<Instant>, now: Instant) -> bool {
+    let open = last.is_none_or(|at| now.saturating_duration_since(at) >= WARN_EVERY);
+    if open {
+        *last = Some(now);
+    }
+    open
 }
 
 fn checked_load(path: &Path, static_names: &[String]) -> Result<TokenStore> {

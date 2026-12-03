@@ -1,6 +1,7 @@
 use std::time::{SystemTime, UNIX_EPOCH};
 
 const SECONDS_PER_DAY: u64 = 86_400;
+pub(crate) const LATEST_RFC3339_SECS: u64 = 253_402_300_799;
 
 /// Current time in Unix seconds, or 0 when the clock reads before 1970.
 pub fn unix_now() -> u64 {
@@ -9,8 +10,9 @@ pub fn unix_now() -> u64 {
         .map_or(0, |elapsed| elapsed.as_secs())
 }
 
-/// Formats Unix seconds as an RFC 3339 timestamp in UTC.
+/// Formats Unix seconds as an RFC 3339 timestamp in UTC; a time after 9999-12-31T23:59:59Z prints as that time.
 pub fn rfc3339(seconds: u64) -> String {
+    let seconds = seconds.min(LATEST_RFC3339_SECS);
     let days = i64::try_from(seconds / SECONDS_PER_DAY).unwrap_or_default();
     let clock = seconds % SECONDS_PER_DAY;
     let (year, month, day) = civil_from_days(days);
@@ -92,6 +94,16 @@ mod tests {
             assert_eq!(rfc3339(seconds), text);
             assert_eq!(parse_rfc3339(text), Some(seconds), "{text}");
         }
+    }
+
+    #[test]
+    fn a_time_past_year_9999_prints_as_the_last_second_that_parses_back() {
+        let latest = "9999-12-31T23:59:59Z";
+        assert_eq!(rfc3339(LATEST_RFC3339_SECS), latest);
+        for beyond in [LATEST_RFC3339_SECS + 1, u64::MAX] {
+            assert_eq!(rfc3339(beyond), latest);
+        }
+        assert_eq!(parse_rfc3339(latest), Some(LATEST_RFC3339_SECS));
     }
 
     #[test]

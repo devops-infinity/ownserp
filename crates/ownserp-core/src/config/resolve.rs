@@ -9,7 +9,7 @@ use secrecy::SecretString;
 use super::dirs::{checked_process_env, ledger_dir, process_env, token_store};
 use super::keychain::{KEYCHAIN_DEADLINE, keychain_get, keychain_within};
 use super::profile::{Profile, resolve_profile};
-use super::tokens::bearer_tokens;
+use super::tokens::{bearer_tokens, readable_static_names};
 use super::{
     Access, BEARER_TOKENS_ENV, Costs, KNOBS, Overrides, SettingSource, Settings, TOKEN_STORE_ENV,
     TokenSources, ToolDefaults, env_var_named, in_container_from, knob_named, parse_pack_name,
@@ -221,31 +221,43 @@ impl Settings {
         Self::token_sources_with(overrides, process_env)
     }
 
-    /// Resolves the token sources with a custom environment lookup.
+    /// Resolves the token sources with a custom environment lookup; a static token problem is reported, not raised.
     pub fn token_sources_with<F>(mut overrides: Overrides, env: F) -> Result<TokenSources>
     where
         F: Fn(&str) -> Option<String>,
     {
-        let mut resolver = Resolver::new(None);
-        let profile_store = match overrides.token_store {
-            Some(_) => None,
-            None => {
-                resolve_profile(&mut resolver, overrides.profile.take(), &env)?
-                    .1
-                    .token_store
-            }
+        let store = store_path(&mut overrides, &env)?;
+        let mut problems = Vec::new();
+        let flag_file = overrides.bearer_token_file.take();
+        let names: Vec<String> = {
+            let mut resolver = Resolver::new(Some(&mut problems));
+            let (_, tokens) = bearer_tokens(&mut resolver, flag_file.clone(), &env)?;
+            tokens.into_iter().map(|(name, _)| name).collect()
         };
-        let store = token_store(&mut resolver, overrides.token_store.take(), &env, profile_store)?
-            .ok_or_else(|| {
-                Error::Config(format!(
-                    "no absolute base directory for the token store; set HOME or XDG_CONFIG_HOME, or set {TOKEN_STORE_ENV} or --token-store to an absolute path"
-                ))
-            })?;
-        let (_, tokens) = bearer_tokens(&mut resolver, overrides.bearer_token_file.take(), &env)?;
+        let static_names = if problems.is_empty() {
+            names
+        } else {
+            readable_static_names(flag_file.as_deref(), &env)
+        };
         Ok(TokenSources {
             store,
-            static_names: tokens.into_iter().map(|(name, _)| name).collect(),
+            static_names,
+            static_problems: problems.iter().map(ToString::to_string).collect(),
         })
+    }
+
+    /// Resolves only the token store path, without reading the static bearer tokens.
+    pub fn token_store_path(overrides: Overrides) -> Result<PathBuf> {
+        checked_process_env()?;
+        Self::token_store_path_with(overrides, process_env)
+    }
+
+    /// Resolves only the token store path, with a custom environment lookup.
+    pub fn token_store_path_with<F>(mut overrides: Overrides, env: F) -> Result<PathBuf>
+    where
+        F: Fn(&str) -> Option<String>,
+    {
+        store_path(&mut overrides, &env)
     }
 
     /// Resolves the settings, replacing each invalid value with its default; returns the settings and the problems found.
@@ -315,6 +327,23 @@ impl Settings {
             failed: resolver.failed,
         })
     }
+}
+
+fn store_path(overrides: &mut Overrides, env: &impl Fn(&str) -> Option<String>) -> Result<PathBuf> {
+    let mut resolver = Resolver::new(None);
+    let profile_store = match overrides.token_store {
+        Some(_) => None,
+        None => {
+            resolve_profile(&mut resolver, overrides.profile.take(), env)?
+                .1
+                .token_store
+        }
+    };
+    token_store(&mut resolver, overrides.token_store.take(), env, profile_store)?.ok_or_else(|| {
+        Error::Config(format!(
+            "no absolute base directory for the token store; set HOME or XDG_CONFIG_HOME, or set {TOKEN_STORE_ENV} or --token-store to an absolute path"
+        ))
+    })
 }
 
 fn resolve_api_key<K>(

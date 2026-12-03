@@ -281,6 +281,9 @@ pub(super) async fn metrics_handler(State(state): State<HttpState>) -> Response 
     body.insert("inflight".to_owned(), json!(inflight));
     body.insert("byTool".to_owned(), json!(state.metrics.per_tool()));
     body.extend(state.http_metrics.to_json());
+    if let Some(Value::Object(auth)) = body.get_mut("auth") {
+        auth.insert("tokenStore".to_owned(), token_store_metrics(&state));
+    }
     let problem = readiness_problem(&state).await;
     body.insert(
         "readiness".to_owned(),
@@ -288,6 +291,18 @@ pub(super) async fn metrics_handler(State(state): State<HttpState>) -> Response 
     );
     body.insert("ledger".to_owned(), ledger_metrics(&state).await);
     (StatusCode::OK, Json(Value::Object(body))).into_response()
+}
+
+fn token_store_metrics(state: &HttpState) -> Value {
+    let Some(view) = state.credentials.store_view(state.clock.now()) else {
+        return Value::Null;
+    };
+    json!({
+        "tokens": view.store.tokens().len(),
+        "reloadFailing": view.reload_failing,
+        "storeTokensRefused": view.refuse_store_tokens,
+        "lastGoodAgeSecs": view.last_good_age.map(|age| age.as_secs()),
+    })
 }
 
 async fn ledger_metrics(state: &HttpState) -> Value {
@@ -479,6 +494,7 @@ mod tests {
         assert_eq!(body["ledger"]["lostCredits"], 0);
         assert!(body["ledger"].get("budgetRemaining").is_none());
         assert_eq!(body["readiness"]["ready"], false);
+        assert!(body["auth"]["tokenStore"].is_null(), "{body}");
         for member in ["calls", "errors", "inflight", "byTool"] {
             assert!(body.get(member).is_some(), "{member}");
         }
@@ -491,6 +507,39 @@ mod tests {
         ] {
             assert!(body["refusedConnections"][member].is_u64(), "{member}");
         }
+    }
+
+    #[tokio::test]
+    async fn a_token_store_that_cannot_be_read_shows_in_the_auth_metrics() {
+        let scratch = ScratchDir::new("metrics-token-store");
+        let path = scratch.join("config").join("tokens.json");
+        crate::token_store::create_token(&path, "ci", None, 1, &[]).expect("create");
+        std::fs::write(&path, "{broken").expect("damage");
+        let store = path.display().to_string();
+        let settings = crate::server::test_support::test_settings(
+            &scratch,
+            &[("OWNSERP_TOKEN_STORE", &store)],
+            false,
+        );
+        let handler = crate::server::OwnserpHandler::new(settings.clone()).expect("handler");
+        let router = super::super::build_app(
+            handler,
+            &settings,
+            super::super::Shared::new(MAX_CONCURRENT_REQUESTS),
+        );
+        let body = json_of(
+            router
+                .oneshot(get_with("/metrics", None))
+                .await
+                .expect("response"),
+        )
+        .await;
+        let store = &body["auth"]["tokenStore"];
+        assert_eq!(store["reloadFailing"], true, "{body}");
+        assert_eq!(store["storeTokensRefused"], false, "{body}");
+        assert!(store["lastGoodAgeSecs"].is_null(), "{body}");
+        assert_eq!(store["tokens"], 0, "{body}");
+        assert!(!body.to_string().contains("tokens.json"), "{body}");
     }
 
     #[tokio::test]

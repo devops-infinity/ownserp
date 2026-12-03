@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::fs::{File, OpenOptions, TryLockError};
 use std::io::Write;
 use std::path::Path;
@@ -7,15 +8,36 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use serde::{Deserialize, Serialize};
 
 use super::{DIGEST_BYTES, StoredToken, TokenStore, valid_id};
-use crate::config::{read_private_text, valid_token_name};
+use crate::config::{read_private_text_retrying, valid_token_name};
 use crate::error::{Error, Result};
 use crate::ledger::{no_follow, sync_dir};
 use crate::utc::{parse_rfc3339, rfc3339};
 
 const STORE_VERSION: u32 = 1;
-const MAX_STORE_BYTES: u64 = 1024 * 1024;
+pub(super) const MAX_STORE_BYTES: u64 = 1024 * 1024;
+pub(super) const REPAIR_READ_CAP: u64 = 4 * MAX_STORE_BYTES;
+
+#[derive(Debug, Clone, Copy)]
+pub(super) struct Limits {
+    read: u64,
+    write: u64,
+}
+
+pub(super) const ADDING: Limits = Limits {
+    read: MAX_STORE_BYTES,
+    write: MAX_STORE_BYTES,
+};
+pub(super) const REVOKING: Limits = Limits {
+    read: REPAIR_READ_CAP,
+    write: MAX_STORE_BYTES,
+};
+pub(super) const REMOVING: Limits = Limits {
+    read: REPAIR_READ_CAP,
+    write: u64::MAX,
+};
 const LOCK_WAIT: Duration = Duration::from_secs(5);
 const LOCK_STEP: Duration = Duration::from_millis(10);
+const STALE_TEMPORARY: Duration = Duration::from_secs(60);
 
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -40,10 +62,14 @@ fn refused(path: &Path, reason: impl std::fmt::Display) -> Error {
 }
 
 pub(super) fn read_store(path: &Path) -> Result<TokenStore> {
+    read_store_capped(path, MAX_STORE_BYTES).map(|(store, _)| store)
+}
+
+fn read_store_capped(path: &Path, cap: u64) -> Result<(TokenStore, u64)> {
     match std::fs::symlink_metadata(path) {
         Ok(_) => {}
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            return Ok(TokenStore::default());
+            return Ok((TokenStore::default(), 0));
         }
         Err(error) => {
             return Err(refused(path, format!("cannot be read: {}", error.kind())));
@@ -53,8 +79,21 @@ pub(super) fn read_store(path: &Path) -> Result<TokenStore> {
         return Err(refused(path, reason));
     }
     let label = format!("token store {}", path.display());
-    let raw = read_private_text(path, &label, MAX_STORE_BYTES)?;
-    parse_store(path, &raw)
+    let raw = read_private_text_retrying(path, &label, cap)
+        .map_err(|error| oversized_remedy(error, cap))?;
+    let length = u64::try_from(raw.len()).unwrap_or(u64::MAX);
+    parse_store(path, &raw).map(|store| (store, length))
+}
+
+fn oversized_remedy(error: Error, cap: u64) -> Error {
+    match error {
+        Error::Config(message) if message.ends_with(&format!("is larger than {cap} bytes")) => {
+            Error::Config(format!(
+                "{message}; ownserp token remove <id> --yes reads a store up to {REPAIR_READ_CAP} bytes, so remove the tokens nobody uses"
+            ))
+        }
+        other => other,
+    }
 }
 
 fn parse_store(path: &Path, raw: &str) -> Result<TokenStore> {
@@ -76,13 +115,15 @@ fn parse_store(path: &Path, raw: &str) -> Result<TokenStore> {
         ));
     }
     let mut tokens: Vec<StoredToken> = Vec::with_capacity(parsed.tokens.len());
+    let mut ids: HashSet<String> = HashSet::with_capacity(parsed.tokens.len());
+    let mut names: HashSet<Arc<str>> = HashSet::with_capacity(parsed.tokens.len());
     for (index, raw_token) in parsed.tokens.into_iter().enumerate() {
         let token = token_from_raw(raw_token)
             .map_err(|reason| refused(path, format!("entry {} {reason}", index + 1)))?;
-        if tokens.iter().any(|known| known.id == token.id) {
+        if !ids.insert(token.id.clone()) {
             return Err(refused(path, format!("holds the id {} twice", token.id)));
         }
-        if tokens.iter().any(|known| known.name == token.name) {
+        if !names.insert(Arc::clone(&token.name)) {
             return Err(refused(
                 path,
                 format!("holds the name {} twice", token.name),
@@ -99,6 +140,12 @@ fn token_from_raw(raw: RawToken) -> std::result::Result<StoredToken, String> {
     }
     if !valid_token_name(&raw.name) {
         return Err("has a name that is not 1 to 32 characters of a-z, 0-9, _ and -".to_owned());
+    }
+    if valid_id(&raw.name) {
+        return Err(
+            "has a name with the shape of a token id, 8 characters of 0-9 and a-f; rename it in the file"
+                .to_owned(),
+        );
     }
     let mut hash = [0_u8; DIGEST_BYTES];
     let hash_ok = raw.hash.len() == DIGEST_BYTES * 2
@@ -152,7 +199,7 @@ fn folder_problem(path: &Path) -> Option<String> {
     let owner = metadata.uid();
     if owner != crate::config::effective_uid() && owner != 0 {
         return Some(format!(
-            "sits in {}, which another user owns; keep the store in a folder of the user that runs ownserp",
+            "sits in {}, which a user other than the one that runs ownserp or root owns; keep the store in a folder of the user that runs ownserp",
             folder.display()
         ));
     }
@@ -178,15 +225,46 @@ fn parent_of(path: &Path) -> &Path {
 
 pub(super) fn update<T>(
     path: &Path,
-    change: impl FnOnce(&mut Vec<StoredToken>) -> Result<T>,
+    limits: Limits,
+    change: impl FnOnce(&mut Vec<StoredToken>) -> Result<(T, bool)>,
 ) -> Result<T> {
     let folder = parent_of(path);
     prepare_folder(path, folder)?;
+    if let Some(reason) = folder_problem(path) {
+        return Err(refused(path, reason));
+    }
     let _lock = StoreLock::acquire(path)?;
-    let mut store = read_store(path)?;
-    let outcome = change(&mut store.tokens)?;
-    write_store(path, folder, &store)?;
+    remove_stale_temporaries(path, folder);
+    let (mut store, old_length) = read_store_capped(path, limits.read)?;
+    let (outcome, changed) = change(&mut store.tokens)?;
+    if changed {
+        write_store(path, folder, &store, old_length.max(limits.write))?;
+    }
     Ok(outcome)
+}
+
+fn remove_stale_temporaries(path: &Path, folder: &Path) {
+    let prefix = format!(".{}.", file_name(path));
+    let Ok(entries) = std::fs::read_dir(folder) else {
+        return;
+    };
+    for entry in entries.filter_map(std::result::Result::ok) {
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if !name.starts_with(&prefix) || !name.ends_with(".tmp") {
+            continue;
+        }
+        let stale = entry
+            .metadata()
+            .ok()
+            .filter(std::fs::Metadata::is_file)
+            .and_then(|metadata| metadata.modified().ok())
+            .and_then(|modified| modified.elapsed().ok())
+            .is_some_and(|age| age > STALE_TEMPORARY);
+        if stale {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
 }
 
 fn prepare_folder(path: &Path, folder: &Path) -> Result<()> {
@@ -254,7 +332,7 @@ fn file_name(path: &Path) -> String {
     )
 }
 
-fn write_store(path: &Path, folder: &Path, store: &TokenStore) -> Result<()> {
+fn write_store(path: &Path, folder: &Path, store: &TokenStore, allowed: u64) -> Result<()> {
     let raw = RawStore {
         version: STORE_VERSION,
         tokens: store.tokens.iter().map(raw_from_token).collect(),
@@ -262,6 +340,15 @@ fn write_store(path: &Path, folder: &Path, store: &TokenStore) -> Result<()> {
     let mut bytes = serde_json::to_vec_pretty(&raw)
         .map_err(|error| refused(path, format!("cannot be encoded: {error}")))?;
     bytes.push(b'\n');
+    let length = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
+    if length > allowed {
+        return Err(refused(
+            path,
+            format!(
+                "would grow to {length} bytes, past the {MAX_STORE_BYTES} bytes a server reads, so nothing was written; remove the tokens nobody uses with ownserp token remove <id> --yes and try again"
+            ),
+        ));
+    }
     let stamp = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |elapsed| elapsed.as_nanos());
@@ -299,4 +386,9 @@ fn write_store(path: &Path, folder: &Path, store: &TokenStore) -> Result<()> {
 #[cfg(test)]
 pub(super) fn parse_for_test(path: &Path, raw: &str) -> Result<TokenStore> {
     parse_store(path, raw)
+}
+
+#[cfg(test)]
+pub(super) fn write_for_test(path: &Path, store: &TokenStore, allowed: u64) -> Result<()> {
+    write_store(path, parent_of(path), store, allowed)
 }

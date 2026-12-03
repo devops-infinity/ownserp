@@ -1459,6 +1459,34 @@ fn token_sources_name_the_store_and_the_static_token_names() {
         PathBuf::from("/srv/conf/ownserp/tokens.json")
     );
     assert_eq!(sources.static_names, vec!["ci".to_owned()]);
+    assert!(sources.static_problems.is_empty());
     let error = Settings::token_sources_with(overrides(&dir, ""), |_| None).expect_err("no home");
     assert!(error.to_string().contains("--token-store"), "{error}");
+}
+
+#[test]
+fn a_malformed_static_token_variable_never_blocks_the_token_store() {
+    let dir = ScratchDir::new("store-sources-malformed");
+    let map = environment(&[
+        ("OWNSERP_BEARER_TOKENS", "ci:first-token-value,leakedvalue"),
+        ("XDG_CONFIG_HOME", "/srv/conf"),
+    ]);
+    let lookup = |name: &str| map.get(name).cloned();
+    let store = Settings::token_store_path_with(overrides(&dir, ""), lookup).expect("store path");
+    assert_eq!(store, PathBuf::from("/srv/conf/ownserp/tokens.json"));
+    let sources = Settings::token_sources_with(overrides(&dir, ""), lookup).expect("sources");
+    assert_eq!(sources.store, store);
+    assert_eq!(sources.static_names, vec!["ci".to_owned()]);
+    assert_eq!(
+        sources.static_problems.len(),
+        1,
+        "{:?}",
+        sources.static_problems
+    );
+    assert!(
+        sources.static_problems[0].contains("entry 2 has no name"),
+        "{:?}",
+        sources.static_problems
+    );
+    assert!(!sources.static_problems[0].contains("leakedvalue"));
 }

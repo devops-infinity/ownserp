@@ -147,28 +147,26 @@ pub(crate) fn token_findings(settings: &Settings, now: u64) -> Findings {
             findings.notes.push(
                 "token store: none, because no config directory resolves; set OWNSERP_TOKEN_STORE to an absolute path to use ownserp token create".to_owned(),
             );
-            None
+            Ok(None)
         }
         Some(path) => match TokenStore::load(path) {
             Ok(store) => {
                 findings.notes.push(store_note(path, &store, now));
                 findings.warnings.extend(expiring_soon(&store, now));
-                Some(store)
+                Ok(Some(store))
             }
-            Err(_) if settings.http() => None,
+            Err(_) if settings.http() => Err(()),
             Err(error) => {
                 findings.warnings.push(format!(
                     "{error}; serve --http refuses to start until it is fixed"
                 ));
-                None
+                Err(())
             }
         },
     };
-    let usable = settings
-        .bearer_tokens()
-        .len()
-        .saturating_add(store.map_or(0, |store| store.usable(now)));
-    if !settings.require_token() && usable == 0 {
+    if let Ok(store) = store
+        && settings.runs_open(store.as_ref())
+    {
         findings.warnings.push(
             "require_token is off and no bearer token is configured, so serve --http runs open and anything that can reach its port can spend credits; create a token with ownserp token create <name> and remove the require_token = false setting".to_owned(),
         );
@@ -1234,6 +1232,34 @@ mod tests {
             report.warnings.iter().any(|warning| warning
                 .starts_with("require_token is off and no bearer token is configured")),
             "{:?}",
+            report.warnings
+        );
+    }
+
+    #[test]
+    fn a_store_of_only_revoked_tokens_does_not_run_open() {
+        let folder = scratch_folder("doctor", "store-revoked-only");
+        let store = folder.join("config").join("tokens.json");
+        let now = ownserp_core::unix_now();
+        ownserp_core::create_token(&store, "old", None, now, &[]).expect("create");
+        ownserp_core::revoke_token(&store, "old", now).expect("revoke");
+        let report = finished(report(
+            "store-revoked-only",
+            &[
+                ("SERPER_API_KEY", "abcdefgh-test-key"),
+                ("OWNSERP_REQUIRE_TOKEN", "false"),
+            ],
+            Overrides {
+                token_store: Some(store),
+                ..Overrides::default()
+            },
+        ));
+        assert!(
+            !report
+                .warnings
+                .iter()
+                .any(|warning| warning.contains("runs open")),
+            "a store that holds any entry is enforced: {:?}",
             report.warnings
         );
     }

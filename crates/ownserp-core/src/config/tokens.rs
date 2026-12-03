@@ -62,8 +62,43 @@ fn read_token_file(path: &Path, label: &str) -> Result<String> {
         .join(","))
 }
 
-pub(crate) fn read_private_text(path: &Path, label: &str, cap: u64) -> Result<String> {
-    let refused = |reason: String| Error::Config(format!("{label} {reason}"));
+fn read_private_text(path: &Path, label: &str, cap: u64) -> Result<String> {
+    read_attempt(path, label, cap).map_err(|failure| failure.into_error(label))
+}
+
+pub(crate) fn read_private_text_retrying(path: &Path, label: &str, cap: u64) -> Result<String> {
+    retry_once_if_swapped(|| read_attempt(path, label, cap), label)
+}
+
+#[derive(Debug)]
+pub(crate) enum ReadFailure {
+    Swapped,
+    Refused(Error),
+}
+
+impl ReadFailure {
+    fn into_error(self, label: &str) -> Error {
+        match self {
+            Self::Swapped => Error::Config(format!(
+                "{label} changed while it was opened; check who else writes to it"
+            )),
+            Self::Refused(error) => error,
+        }
+    }
+}
+
+pub(crate) fn retry_once_if_swapped<T>(
+    mut attempt: impl FnMut() -> std::result::Result<T, ReadFailure>,
+    label: &str,
+) -> Result<T> {
+    match attempt() {
+        Err(ReadFailure::Swapped) => attempt().map_err(|failure| failure.into_error(label)),
+        other => other.map_err(|failure| failure.into_error(label)),
+    }
+}
+
+fn read_attempt(path: &Path, label: &str, cap: u64) -> std::result::Result<String, ReadFailure> {
+    let refused = |reason: String| ReadFailure::Refused(Error::Config(format!("{label} {reason}")));
     let unreadable = |error: std::io::Error| refused(format!("cannot be read: {}", error.kind()));
     let link = std::fs::symlink_metadata(path).map_err(unreadable)?;
     if link.file_type().is_symlink() {
@@ -77,9 +112,7 @@ pub(crate) fn read_private_text(path: &Path, label: &str, cap: u64) -> Result<St
     let file = std::fs::File::open(path).map_err(unreadable)?;
     let metadata = file.metadata().map_err(unreadable)?;
     if !same_file(&link, &metadata) {
-        return Err(refused(
-            "changed while it was opened; check who else writes to it".to_owned(),
-        ));
+        return Err(ReadFailure::Swapped);
     }
     if file_shared_with_others(&metadata) {
         return Err(refused(
@@ -95,6 +128,28 @@ pub(crate) fn read_private_text(path: &Path, label: &str, cap: u64) -> Result<St
     read_capped_text(file, cap)
         .map_err(unreadable)?
         .ok_or_else(|| refused(format!("grew past {cap} bytes while it was read")))
+}
+
+pub(super) fn readable_static_names(
+    flag_file: Option<&Path>,
+    env: &impl Fn(&str) -> Option<String>,
+) -> Vec<String> {
+    let file = flag_file
+        .map(Path::to_path_buf)
+        .or_else(|| non_empty_env(env, BEARER_TOKEN_FILE_ENV).map(PathBuf::from));
+    let raw = match file {
+        Some(path) => read_token_file(&path, BEARER_TOKEN_FILE_ENV).ok(),
+        None => non_empty_env(env, BEARER_TOKENS_ENV),
+    };
+    raw.map(|raw| {
+        raw.split(',')
+            .filter_map(|entry| entry.split_once(':'))
+            .map(|(name, _)| name.trim())
+            .filter(|name| valid_token_name(name))
+            .map(str::to_owned)
+            .collect()
+    })
+    .unwrap_or_default()
 }
 
 fn parse_bearer_tokens(source: &str, raw: &str) -> Result<BearerTokens> {
@@ -186,6 +241,58 @@ mod tests {
         let text = error.to_string();
         assert!(text.contains("entry 2 has no name"), "{text}");
         assert!(!text.contains("secretvalue"), "{text}");
+    }
+
+    #[test]
+    fn a_file_swapped_while_it_was_opened_is_read_again_once() {
+        let mut attempts = 0;
+        let read = retry_once_if_swapped(
+            || {
+                attempts += 1;
+                if attempts == 1 {
+                    Err(ReadFailure::Swapped)
+                } else {
+                    Ok("second read")
+                }
+            },
+            "token store",
+        );
+        assert_eq!(read.expect("the second read wins"), "second read");
+        assert_eq!(attempts, 2);
+        let mut attempts = 0;
+        let error = retry_once_if_swapped(
+            || -> std::result::Result<(), ReadFailure> {
+                attempts += 1;
+                Err(ReadFailure::Swapped)
+            },
+            "token store",
+        )
+        .expect_err("two swaps in a row are reported");
+        assert_eq!(attempts, 2);
+        assert!(
+            error.to_string().contains("changed while it was opened"),
+            "{error}"
+        );
+        let mut attempts = 0;
+        let error = retry_once_if_swapped(
+            || -> std::result::Result<(), ReadFailure> {
+                attempts += 1;
+                Err(ReadFailure::Refused(Error::Config("refused".to_owned())))
+            },
+            "token store",
+        )
+        .expect_err("other refusals are not retried");
+        assert_eq!(attempts, 1);
+        assert!(error.to_string().contains("refused"), "{error}");
+    }
+
+    #[test]
+    fn the_static_names_that_can_be_read_survive_a_malformed_entry() {
+        let env = |name: &str| {
+            (name == BEARER_TOKENS_ENV).then(|| "ci:first,secretvalue,BAD:x, ops : two".to_owned())
+        };
+        assert_eq!(readable_static_names(None, &env), vec!["ci", "ops"]);
+        assert!(readable_static_names(None, &|_: &str| None).is_empty());
     }
 
     #[test]

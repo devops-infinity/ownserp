@@ -501,6 +501,65 @@ fn token_create_refuses_a_taken_or_bad_name_and_a_bad_expiry_with_exit_two() {
     assert!(explicit.exists());
 }
 
+#[test]
+fn a_malformed_static_token_variable_never_blocks_revoking_a_store_token() {
+    let (dir, profile) = scratch_with_profile("token-malformed-static");
+    let malformed = "ci:llllllll-0918273645AKBLCMDNEOFPGQHR,leakedsecret";
+    let with_bad_env = |words: &[&str]| {
+        isolated(&dir)
+            .env("OWNSERP_BEARER_TOKENS", malformed)
+            .arg("token")
+            .args(words)
+            .arg("--profile")
+            .arg(&profile)
+            .output()
+            .expect("run")
+    };
+    let created = with_bad_env(&["create", "deploy"]);
+    assert_eq!(created.status.code(), Some(0), "{}", text_of(&created));
+    let notice = String::from_utf8_lossy(&created.stderr);
+    assert!(notice.contains("warning:"), "{notice}");
+    assert!(notice.contains("entry 2 has no name"), "{notice}");
+    assert!(!notice.contains("leakedsecret"), "{notice}");
+    let clash = with_bad_env(&["create", "ci"]);
+    assert_eq!(clash.status.code(), Some(2), "{}", text_of(&clash));
+    assert!(
+        text_of(&clash).contains("OWNSERP_BEARER_TOKENS"),
+        "{}",
+        text_of(&clash)
+    );
+    let listed = with_bad_env(&["list"]);
+    assert_eq!(listed.status.code(), Some(0), "{}", text_of(&listed));
+    assert!(!String::from_utf8_lossy(&listed.stderr).contains("warning"));
+    let revoked = with_bad_env(&["revoke", "deploy"]);
+    assert_eq!(revoked.status.code(), Some(0), "{}", text_of(&revoked));
+    assert!(
+        text_of(&revoked).contains("once it can read the store"),
+        "{}",
+        text_of(&revoked)
+    );
+    let removed = with_bad_env(&["remove", "deploy", "--yes"]);
+    assert_eq!(removed.status.code(), Some(0), "{}", text_of(&removed));
+}
+
+#[cfg(unix)]
+#[test]
+fn a_created_token_that_cannot_be_printed_fails_and_names_the_cleanup() {
+    let (dir, profile) = scratch_with_profile("token-closed-stdout");
+    let (reader, writer) = std::io::pipe().expect("pipe");
+    drop(reader);
+    let output = isolated(&dir)
+        .args(["token", "create", "ci", "--profile"])
+        .arg(&profile)
+        .stdout(writer)
+        .output()
+        .expect("run");
+    assert_ne!(output.status.code(), Some(0));
+    let notice = String::from_utf8_lossy(&output.stderr);
+    assert!(notice.contains("ownserp token remove ci --yes"), "{notice}");
+    assert!(!notice.contains("ownserp_"), "{notice}");
+}
+
 #[cfg(unix)]
 #[test]
 fn serve_refuses_a_token_file_others_can_read() {

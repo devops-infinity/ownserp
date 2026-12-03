@@ -15,7 +15,9 @@ use super::{HttpState, refusal, request_id_of};
 use crate::config::Settings;
 use crate::error::{Error, code};
 use crate::server::lock;
-use crate::token_store::{LiveTokens, StoreVerdict, TokenStatus, TokenStore, constant_time_eq};
+use crate::token_store::{
+    LiveTokens, StoreVerdict, StoreView, TokenStatus, constant_time_eq, looks_like_store_token,
+};
 
 const FAILED_AUTH_LIMIT: u32 = 5;
 const FAILED_AUTH_WINDOW_SECS: u64 = 60;
@@ -42,7 +44,7 @@ impl NamedToken {
 pub(super) struct Credentials {
     static_tokens: Vec<NamedToken>,
     store: Option<LiveTokens>,
-    require_token: bool,
+    always_enforced: bool,
 }
 
 impl Credentials {
@@ -56,7 +58,7 @@ impl Credentials {
             store: settings
                 .token_store()
                 .map(|path| LiveTokens::new(path, settings.static_token_names())),
-            require_token: settings.require_token(),
+            always_enforced: settings.token_always_required(),
         }
     }
 
@@ -66,10 +68,11 @@ impl Credentials {
         store: Option<LiveTokens>,
         require_token: bool,
     ) -> Self {
+        let always_enforced = require_token || !static_tokens.is_empty();
         Self {
             static_tokens,
             store,
-            require_token,
+            always_enforced,
         }
     }
 
@@ -77,16 +80,22 @@ impl Credentials {
         self.static_tokens.len() > 1 || self.store.is_some()
     }
 
-    fn enforced(&self, store: Option<&TokenStore>) -> bool {
-        self.require_token
-            || !self.static_tokens.is_empty()
-            || store.is_some_and(|store| !store.is_empty())
+    pub(super) fn store_view(&self, now: Instant) -> Option<StoreView> {
+        self.store.as_ref().map(|live| live.current(now))
     }
 
-    fn identify(&self, presented: &str, store: Option<&TokenStore>, now: u64) -> StoreVerdict {
+    fn enforced(&self, view: Option<&StoreView>) -> bool {
+        self.always_enforced || view.is_some_and(|view| view.seen_tokens)
+    }
+
+    fn identify(&self, presented: &str, view: Option<&StoreView>, now: u64) -> StoreVerdict {
         let from_static =
             matching_token(&self.static_tokens, presented).map(|token| Arc::clone(&token.name));
-        let from_store = store.map_or(StoreVerdict::Unknown, |store| store.verify(presented, now));
+        let from_store = view
+            .filter(|view| !view.refuse_store_tokens)
+            .map_or(StoreVerdict::Unknown, |view| {
+                view.store.verify(presented, now)
+            });
         match from_static {
             Some(name) => StoreVerdict::Accepted(name),
             None => from_store,
@@ -250,19 +259,23 @@ pub(super) async fn require_bearer(
     next: Next,
 ) -> Response {
     let now = state.clock.now();
-    let store = state
-        .credentials
-        .store
-        .as_ref()
-        .map(|live| live.current(now));
-    if !state.credentials.enforced(store.as_deref()) {
+    let view = state.credentials.store_view(now);
+    if !state.credentials.enforced(view.as_ref()) {
         return next.run(request).await;
     }
     let instance = request_id_of(&request);
     let client = client_ip(&request);
-    let presents_token = bearer_token(&request).is_some();
-    let locked =
-        client.and_then(|address| state.failed_auth.lock_state(address, now, presents_token));
+    let presented = bearer_token(&request);
+    let store_shaped = presented.is_some_and(looks_like_store_token);
+    let locked = if store_shaped {
+        None
+    } else {
+        client.and_then(|address| {
+            state
+                .failed_auth
+                .lock_state(address, now, presented.is_some())
+        })
+    };
     if let Some(Lock {
         remaining,
         may_guess: false,
@@ -270,10 +283,10 @@ pub(super) async fn require_bearer(
     {
         return refuse_locked(&state, instance.as_deref(), remaining);
     }
-    let verdict = bearer_token(&request).map(|token| {
+    let verdict = presented.map(|token| {
         state
             .credentials
-            .identify(token, store.as_deref(), state.clock.unix_secs())
+            .identify(token, view.as_ref(), state.clock.unix_secs())
     });
     match verdict {
         Some(StoreVerdict::Accepted(name)) => {
@@ -287,7 +300,8 @@ pub(super) async fn require_bearer(
     if let Some(Lock { remaining, .. }) = locked {
         return refuse_locked(&state, instance.as_deref(), remaining);
     }
-    note_bad_credentials(&state, &request, client, now);
+    let counted_client = client.filter(|_| !store_shaped);
+    note_bad_credentials(&state, &request, counted_client, now);
     unauthorized(instance.as_deref())
 }
 
@@ -901,6 +915,184 @@ mod tests {
             .await
             .expect("response");
         assert_eq!(denied.status(), StatusCode::UNAUTHORIZED);
+    }
+
+    fn settings_router(scratch: &ScratchDir, bind: &str) -> StoreRouter {
+        let path = scratch.join("config").join("tokens.json");
+        let store = path.display().to_string();
+        let settings = crate::server::test_support::test_settings(
+            scratch,
+            &[("OWNSERP_BIND", bind), ("OWNSERP_TOKEN_STORE", &store)],
+            false,
+        );
+        assert!(!settings.require_token());
+        let clock = ManualClock::new();
+        let mut state = state_with(scratch, Credentials::from_settings(&settings));
+        state.clock = clock.clock();
+        let metrics = Arc::clone(&state.http_metrics);
+        StoreRouter {
+            router: probe_app(state),
+            clock,
+            path,
+            metrics,
+        }
+    }
+
+    async fn status_without_token(router: &Router) -> StatusCode {
+        router
+            .clone()
+            .oneshot(probe())
+            .await
+            .expect("response")
+            .status()
+    }
+
+    #[tokio::test]
+    async fn a_server_beyond_this_machine_keeps_requiring_a_token_after_the_store_empties() {
+        let scratch = ScratchDir::new("store-open-bind-emptied");
+        let path = scratch.join("config").join("tokens.json");
+        let token = crate::token_store::create_token(&path, "ci", None, 1, &[])
+            .expect("create")
+            .token()
+            .expose_secret()
+            .to_owned();
+        let setup = settings_router(&scratch, "0.0.0.0:8777");
+        let ok = status_of(
+            &setup.router,
+            &token,
+            SocketAddr::from(([192, 0, 2, 9], 4000)),
+        );
+        assert_eq!(ok.await, StatusCode::OK);
+        crate::token_store::remove_token(&setup.path, "ci").expect("remove");
+        setup.clock.advance(Duration::from_secs(1));
+        assert_eq!(
+            status_without_token(&setup.router).await,
+            StatusCode::UNAUTHORIZED
+        );
+        std::fs::remove_file(&setup.path).expect("delete");
+        setup.clock.advance(Duration::from_secs(1));
+        assert_eq!(
+            status_without_token(&setup.router).await,
+            StatusCode::UNAUTHORIZED
+        );
+    }
+
+    #[tokio::test]
+    async fn a_loopback_server_open_on_purpose_stays_closed_once_it_has_seen_a_token() {
+        let scratch = ScratchDir::new("store-open-latch");
+        let setup = settings_router(&scratch, "127.0.0.1:8777");
+        assert_eq!(status_without_token(&setup.router).await, StatusCode::OK);
+        let token = create_in(&setup, "ci", None);
+        setup.clock.advance(Duration::from_secs(1));
+        assert_eq!(
+            status_without_token(&setup.router).await,
+            StatusCode::UNAUTHORIZED
+        );
+        assert_eq!(
+            status_of(
+                &setup.router,
+                &token,
+                SocketAddr::from(([127, 0, 0, 1], 4000))
+            )
+            .await,
+            StatusCode::OK
+        );
+        crate::token_store::remove_token(&setup.path, "ci").expect("remove");
+        setup.clock.advance(Duration::from_secs(1));
+        assert_eq!(
+            status_without_token(&setup.router).await,
+            StatusCode::UNAUTHORIZED,
+            "emptying the store does not reopen the server"
+        );
+    }
+
+    async fn lock_peer(router: &Router, address: SocketAddr) {
+        for _ in 0..FAILED_AUTH_LIMIT {
+            assert_eq!(
+                status_of(router, "wrong", address).await,
+                StatusCode::UNAUTHORIZED
+            );
+        }
+        assert_eq!(
+            status_of(router, "wrong", address).await,
+            StatusCode::TOO_MANY_REQUESTS
+        );
+    }
+
+    #[tokio::test]
+    async fn a_locked_peer_still_authenticates_a_valid_store_token_every_time() {
+        let scratch = ScratchDir::new("store-locked-peer");
+        let setup = store_router(&scratch, &[]);
+        let token = create_in(&setup, "ci", None);
+        let address = SocketAddr::from(([198, 51, 100, 60], 4000));
+        lock_peer(&setup.router, address).await;
+        for _ in 0..5 {
+            assert_eq!(
+                status_of(&setup.router, &token, address).await,
+                StatusCode::OK,
+                "a shared NAT address does not starve a store token"
+            );
+        }
+        assert_eq!(
+            status_of(&setup.router, "wrong", address).await,
+            StatusCode::TOO_MANY_REQUESTS,
+            "other shapes stay locked"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_wrong_well_formed_store_token_never_locks_the_peer() {
+        let scratch = ScratchDir::new("store-wrong-shaped");
+        let setup = store_router(&scratch, &[]);
+        let token = create_in(&setup, "ci", None);
+        let id = token
+            .strip_prefix("ownserp_")
+            .and_then(|rest| rest.split('_').next())
+            .expect("id");
+        let wrong = format!("ownserp_{id}_{}", "A".repeat(43));
+        let unknown = format!("ownserp_00000000_{}", "B".repeat(43));
+        let address = SocketAddr::from(([198, 51, 100, 61], 4000));
+        for presented in std::iter::repeat_n([wrong.as_str(), unknown.as_str()], 10).flatten() {
+            assert_eq!(
+                status_of(&setup.router, presented, address).await,
+                StatusCode::UNAUTHORIZED
+            );
+        }
+        assert_eq!(
+            status_of(&setup.router, "wrong", address).await,
+            StatusCode::UNAUTHORIZED,
+            "the store-shaped failures counted nothing toward the lock"
+        );
+        let counts = setup.metrics.to_json();
+        assert_eq!(counts["auth"]["lockouts"], 0, "{counts:?}");
+        assert_eq!(counts["auth"]["failures"], 21, "{counts:?}");
+        lock_peer(&setup.router, SocketAddr::from(([198, 51, 100, 62], 4000))).await;
+    }
+
+    #[tokio::test]
+    async fn a_store_that_stays_unreadable_refuses_store_tokens_but_not_static_ones() {
+        let scratch = ScratchDir::new("store-fail-closed");
+        let setup = store_router(&scratch, &[("deploy", "secret-static-token")]);
+        let token = create_in(&setup, "ci", None);
+        let address = SocketAddr::from(([198, 51, 100, 70], 4000));
+        assert_eq!(
+            status_of(&setup.router, &token, address).await,
+            StatusCode::OK
+        );
+        std::fs::write(&setup.path, "{broken").expect("damage");
+        setup.clock.advance(Duration::from_secs(1));
+        assert_eq!(
+            status_of(&setup.router, &token, address).await,
+            StatusCode::OK,
+            "the last good copy serves while the reload has failed for under a minute"
+        );
+        setup.clock.advance(Duration::from_secs(61));
+        let refused = refusal_body(&setup.router, &token).await;
+        assert_eq!(refused["code"], "ownserp.unauthorized");
+        assert_eq!(
+            status_of(&setup.router, "secret-static-token", address).await,
+            StatusCode::OK
+        );
     }
 
     #[test]

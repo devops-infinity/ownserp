@@ -10,8 +10,9 @@ use sha2::{Digest, Sha256};
 
 use crate::config::{MAX_TOKEN_NAME_CHARS, valid_token_name};
 use crate::error::{Error, Result};
+use crate::utc::{LATEST_RFC3339_SECS, rfc3339};
 
-pub(crate) use live::{LiveTokens, name_clash_message};
+pub(crate) use live::{LiveTokens, StoreView, name_clash_message};
 
 pub(crate) const TOKEN_PREFIX: &str = "ownserp_";
 pub(crate) const TOKEN_STORE_FILE: &str = "tokens.json";
@@ -104,10 +105,13 @@ impl StoredToken {
                 .expires_at
                 .is_some_and(|expiry| expiry <= now.saturating_add(seconds))
     }
+}
 
-    fn matches(&self, id_or_name: &str) -> bool {
-        self.id == id_or_name || &*self.name == id_or_name
-    }
+fn position_of(tokens: &[StoredToken], id_or_name: &str) -> Option<usize> {
+    tokens
+        .iter()
+        .position(|token| token.id == id_or_name)
+        .or_else(|| tokens.iter().position(|token| &*token.name == id_or_name))
 }
 
 impl std::fmt::Debug for StoredToken {
@@ -152,9 +156,9 @@ impl TokenStore {
         self.tokens.is_empty()
     }
 
-    /// Token with this ID or name.
+    /// Token with this ID, or else the token with this name.
     pub fn find(&self, id_or_name: &str) -> Option<&StoredToken> {
-        self.tokens.iter().find(|token| token.matches(id_or_name))
+        position_of(&self.tokens, id_or_name).and_then(|index| self.tokens.get(index))
     }
 
     /// Number of active tokens at the given Unix time.
@@ -253,12 +257,20 @@ pub fn create_token(
             "--expires-in-days is {days}; use 1 to {MAX_EXPIRY_DAYS}"
         )));
     }
+    let expires_at =
+        expires_in_days.map(|days| now.saturating_add(u64::from(days) * SECONDS_PER_DAY));
+    if expires_at.unwrap_or(now).max(now) > LATEST_RFC3339_SECS {
+        return Err(Error::InvalidArgs(format!(
+            "the token would be stamped after {}, the latest time the store holds; check the system clock or pass a smaller --expires-in-days",
+            rfc3339(LATEST_RFC3339_SECS)
+        )));
+    }
     if static_names.iter().any(|known| known == name) {
         return Err(Error::InvalidArgs(format!(
             "the name {name} is already taken by a token in OWNSERP_BEARER_TOKENS or the bearer token file; pick another name"
         )));
     }
-    file::update(path, |tokens| {
+    file::update(path, file::ADDING, |tokens| {
         if tokens.iter().any(|token| &*token.name == name) {
             return Err(Error::InvalidArgs(format!(
                 "the token store already holds a token named {name}; pick another name, or run ownserp token remove {name} --yes first"
@@ -270,12 +282,11 @@ pub fn create_token(
             id,
             name: Arc::from(name),
             created_at: now,
-            expires_at: expires_in_days
-                .map(|days| now.saturating_add(u64::from(days) * SECONDS_PER_DAY)),
+            expires_at,
             revoked_at: None,
         };
         tokens.push(entry.clone());
-        Ok(CreatedToken { entry, token })
+        Ok((CreatedToken { entry, token }, true))
     })
 }
 
@@ -284,15 +295,16 @@ pub fn revoke_token(path: &Path, id_or_name: &str, now: u64) -> Result<Revocatio
     if !path_holds_file(path)? {
         return Ok(Revocation::NotFound);
     }
-    file::update(path, |tokens| {
-        let Some(token) = tokens.iter_mut().find(|token| token.matches(id_or_name)) else {
-            return Ok(Revocation::NotFound);
+    file::update(path, file::REVOKING, |tokens| {
+        let found = position_of(tokens, id_or_name);
+        let Some(token) = found.and_then(|index| tokens.get_mut(index)) else {
+            return Ok((Revocation::NotFound, false));
         };
         if token.revoked_at.is_some() {
-            return Ok(Revocation::AlreadyRevoked(token.clone()));
+            return Ok((Revocation::AlreadyRevoked(token.clone()), false));
         }
         token.revoked_at = Some(now);
-        Ok(Revocation::Revoked(token.clone()))
+        Ok((Revocation::Revoked(token.clone()), true))
     })
 }
 
@@ -301,9 +313,10 @@ pub fn remove_token(path: &Path, id_or_name: &str) -> Result<Option<StoredToken>
     if !path_holds_file(path)? {
         return Ok(None);
     }
-    file::update(path, |tokens| {
-        let position = tokens.iter().position(|token| token.matches(id_or_name));
-        Ok(position.map(|index| tokens.remove(index)))
+    file::update(path, file::REMOVING, |tokens| {
+        let removed = position_of(tokens, id_or_name).map(|index| tokens.remove(index));
+        let changed = removed.is_some();
+        Ok((removed, changed))
     })
 }
 
@@ -320,13 +333,21 @@ fn path_holds_file(path: &Path) -> Result<bool> {
 }
 
 fn check_name(name: &str) -> Result<()> {
-    if valid_token_name(name) {
-        Ok(())
-    } else {
-        Err(Error::InvalidArgs(format!(
+    if !valid_token_name(name) {
+        return Err(Error::InvalidArgs(format!(
             "the token name {name:?} is not 1 to {MAX_TOKEN_NAME_CHARS} characters of a-z, 0-9, _ and -"
-        )))
+        )));
     }
+    if valid_id(name) {
+        return Err(Error::InvalidArgs(format!(
+            "the token name {name} has the shape of a token id, 8 characters of 0-9 and a-f; pick a name that revoke and remove cannot mistake for an id"
+        )));
+    }
+    Ok(())
+}
+
+pub(crate) fn looks_like_store_token(presented: &str) -> bool {
+    token_id(presented).is_some()
 }
 
 fn generate(taken: impl Fn(&str) -> bool) -> Result<(String, SecretString)> {

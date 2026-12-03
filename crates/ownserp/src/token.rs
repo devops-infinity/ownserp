@@ -8,10 +8,11 @@ use ownserp_core::{
 };
 
 use crate::cli::{StoreArgs, TokenAction, TokenArgs};
-use crate::exit::CommandExit;
+use crate::exit::{self, CommandExit};
 use crate::output::{emit_lines, print, report};
 
 const SHOWN_ONCE: &str = "this is the only time the token is shown, because the store keeps only its hash; copy it now into the client's secret store, such as OWNSERP_BEARER_TOKEN";
+const REFUSED_SOON: &str = "a running server refuses it within about one second once it can read the store; ownserp doctor and /metrics show when it cannot";
 
 pub(crate) fn run(args: TokenArgs) -> anyhow::Result<()> {
     let now = unix_now();
@@ -22,18 +23,27 @@ pub(crate) fn run(args: TokenArgs) -> anyhow::Result<()> {
             store,
             json,
         } => create(&sources(store)?, &name, expires_in_days, now, json),
-        TokenAction::List { store, json } => list(&sources(store)?.store, now, json),
+        TokenAction::List { store, json } => list(&store_path(store)?, now, json),
         TokenAction::Revoke { token, store, json } => {
-            revoke(&sources(store)?.store, &token, now, json)
+            revoke(&store_path(store)?, &token, now, json)
         }
-        TokenAction::Remove { token, store, yes } => {
-            remove(&sources(store)?.store, &token, now, yes)
-        }
+        TokenAction::Remove { token, store, yes } => remove(&store_path(store)?, &token, now, yes),
     }
 }
 
 fn sources(store: StoreArgs) -> anyhow::Result<TokenSources> {
-    Settings::token_sources(store.into_overrides()).context("resolving the token store")
+    let sources =
+        Settings::token_sources(store.into_overrides()).context("resolving the token store")?;
+    for problem in &sources.static_problems {
+        report(&format!(
+            "warning: {problem}; the name check covers only the static token names that could be read"
+        ));
+    }
+    Ok(sources)
+}
+
+fn store_path(store: StoreArgs) -> anyhow::Result<std::path::PathBuf> {
+    Settings::token_store_path(store.into_overrides()).context("resolving the token store")
 }
 
 fn create(
@@ -65,8 +75,14 @@ fn create(
         expiry_text(entry),
         sources.store.display()
     ));
-    print(json, &value, &lines)?;
-    Ok(())
+    print(json, &value, &lines).map_err(|error| {
+        CommandExit::error(
+            exit::FAILURE,
+            format!(
+                "token {name} was stored, but it could not be written to standard output ({error}) and cannot be shown again; remove the entry with ownserp token remove {name} --yes, then create it again"
+            ),
+        )
+    })
 }
 
 fn with_token(mut value: Value, token: &SecretString) -> Value {
@@ -137,7 +153,7 @@ fn revoke(store_path: &Path, wanted: &str, now: u64, json: bool) -> anyhow::Resu
         )
     } else {
         format!(
-            "revoked token {} ({}); a running server refuses it within about one second",
+            "revoked token {} ({}); {REFUSED_SOON}",
             entry.name(),
             entry.id()
         )
@@ -173,7 +189,7 @@ fn remove(store_path: &Path, wanted: &str, now: u64, yes: bool) -> anyhow::Resul
         return Err(not_found(store_path, wanted));
     };
     emit_lines(&[format!(
-        "removed token {} ({}); a running server refuses it within about one second",
+        "removed token {} ({}); {REFUSED_SOON}",
         entry.name(),
         entry.id()
     )])?;
