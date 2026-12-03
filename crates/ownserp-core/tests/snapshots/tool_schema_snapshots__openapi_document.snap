@@ -1436,7 +1436,7 @@ expression: document
             "maxLength": 2048
           },
           "gl": {
-            "description": "Two-letter country code the results come from, such as us.",
+            "description": "Two-letter country code the results come from; us when not set.",
             "type": [
               "string",
               "null"
@@ -1446,7 +1446,7 @@ expression: document
             "default": null
           },
           "hl": {
-            "description": "Language code for the results, such as en, fil, or pt-br.",
+            "description": "Language code for the results, such as fil or pt-br; en when not set.",
             "type": [
               "string",
               "null"
@@ -1901,7 +1901,7 @@ expression: document
             "maxLength": 2048
           },
           "gl": {
-            "description": "Two-letter country code the results come from, such as us.",
+            "description": "Two-letter country code the results come from; us when not set.",
             "type": [
               "string",
               "null"
@@ -1911,7 +1911,7 @@ expression: document
             "default": null
           },
           "hl": {
-            "description": "Language code for the results, such as en, fil, or pt-br.",
+            "description": "Language code for the results, such as fil or pt-br; en when not set.",
             "type": [
               "string",
               "null"
@@ -2230,7 +2230,7 @@ expression: document
             "maxLength": 2048
           },
           "gl": {
-            "description": "Two-letter country code the results come from, such as us.",
+            "description": "Two-letter country code the results come from; us when not set.",
             "type": [
               "string",
               "null"
@@ -2240,7 +2240,7 @@ expression: document
             "default": null
           },
           "hl": {
-            "description": "Language code for the results, such as en, fil, or pt-br.",
+            "description": "Language code for the results, such as fil or pt-br; en when not set.",
             "type": [
               "string",
               "null"
@@ -2521,7 +2521,7 @@ expression: document
             "maxLength": 2048
           },
           "gl": {
-            "description": "Two-letter country code the results come from, such as us.",
+            "description": "Two-letter country code the results come from; us when not set.",
             "type": [
               "string",
               "null"
@@ -2531,7 +2531,7 @@ expression: document
             "default": null
           },
           "hl": {
-            "description": "Language code for the results, such as en, fil, or pt-br.",
+            "description": "Language code for the results, such as fil or pt-br; en when not set.",
             "type": [
               "string",
               "null"
@@ -2887,7 +2887,7 @@ expression: document
             "maxLength": 2048
           },
           "gl": {
-            "description": "Two-letter country code the results come from, such as us.",
+            "description": "Two-letter country code the results come from; us when not set.",
             "type": [
               "string",
               "null"
@@ -2897,7 +2897,7 @@ expression: document
             "default": null
           },
           "hl": {
-            "description": "Language code for the results, such as en, fil, or pt-br.",
+            "description": "Language code for the results, such as fil or pt-br; en when not set.",
             "type": [
               "string",
               "null"
@@ -3253,7 +3253,7 @@ expression: document
             "maxLength": 2048
           },
           "gl": {
-            "description": "Two-letter country code the results come from, such as us.",
+            "description": "Two-letter country code the results come from; us when not set.",
             "type": [
               "string",
               "null"
@@ -3263,7 +3263,7 @@ expression: document
             "default": null
           },
           "hl": {
-            "description": "Language code for the results, such as en, fil, or pt-br.",
+            "description": "Language code for the results, such as fil or pt-br; en when not set.",
             "type": [
               "string",
               "null"
@@ -3562,7 +3562,7 @@ expression: document
             "maxLength": 2048
           },
           "gl": {
-            "description": "Two-letter country code the results come from, such as us.",
+            "description": "Two-letter country code the results come from; us when not set.",
             "type": [
               "string",
               "null"
@@ -3572,7 +3572,7 @@ expression: document
             "default": null
           },
           "hl": {
-            "description": "Language code for the results, such as en, fil, or pt-br.",
+            "description": "Language code for the results, such as fil or pt-br; en when not set.",
             "type": [
               "string",
               "null"
@@ -3874,7 +3874,7 @@ expression: document
             "maxLength": 2048
           },
           "gl": {
-            "description": "Two-letter country code the results come from, such as us.",
+            "description": "Two-letter country code the results come from; us when not set.",
             "type": [
               "string",
               "null"
@@ -3884,7 +3884,7 @@ expression: document
             "default": null
           },
           "hl": {
-            "description": "Language code for the results, such as en, fil, or pt-br.",
+            "description": "Language code for the results, such as fil or pt-br; en when not set.",
             "type": [
               "string",
               "null"
@@ -4193,7 +4193,7 @@ expression: document
             "maxLength": 2048
           },
           "gl": {
-            "description": "Two-letter country code the results come from, such as us.",
+            "description": "Two-letter country code the results come from; us when not set.",
             "type": [
               "string",
               "null"
@@ -4203,7 +4203,7 @@ expression: document
             "default": null
           },
           "hl": {
-            "description": "Language code for the results, such as en, fil, or pt-br.",
+            "description": "Language code for the results, such as fil or pt-br; en when not set.",
             "type": [
               "string",
               "null"
@@ -4521,7 +4521,7 @@ expression: document
             "maxLength": 2048
           },
           "gl": {
-            "description": "Two-letter country code the results come from, such as us.",
+            "description": "Two-letter country code the results come from; us when not set.",
             "type": [
               "string",
               "null"
@@ -4531,7 +4531,7 @@ expression: document
             "default": null
           },
           "hl": {
-            "description": "Language code for the results, such as en, fil, or pt-br.",
+            "description": "Language code for the results, such as fil or pt-br; en when not set.",
             "type": [
               "string",
               "null"
@@ -4711,7 +4711,7 @@ expression: document
             "default": null
           },
           "gl": {
-            "description": "Two-letter country code the results come from, such as us.",
+            "description": "Two-letter country code the results come from; us when not set.",
             "type": [
               "string",
               "null"
@@ -4721,7 +4721,7 @@ expression: document
             "default": null
           },
           "hl": {
-            "description": "Language code for the results, such as en, fil, or pt-br.",
+            "description": "Language code for the results, such as fil or pt-br; en when not set.",
             "type": [
               "string",
               "null"
@@ -4954,7 +4954,7 @@ expression: document
             "maxLength": 2048
           },
           "gl": {
-            "description": "Two-letter country code the results come from, such as us.",
+            "description": "Two-letter country code the results come from; us when not set.",
             "type": [
               "string",
               "null"
@@ -4964,7 +4964,7 @@ expression: document
             "default": null
           },
           "hl": {
-            "description": "Language code for the results, such as en, fil, or pt-br.",
+            "description": "Language code for the results, such as fil or pt-br; en when not set.",
             "type": [
               "string",
               "null"

@@ -119,6 +119,14 @@ Fix: change every stored request body, prompt example, and script that sends an 
 
 This change is breaking too: `autocomplete` takes only `q`, `gl`, `hl`, `resolveLinks`, `fields`, and `resultText`. Any other argument is refused with `ownserp.bad_request`, `tbs` included, even `all`. Fix: remove every other argument from stored `autocomplete` calls.
 
+## Country and language
+
+This change is breaking.
+
+Before: a call without `gl` and `hl` sent neither, so Serper and Google picked the country and language.
+
+After: every tool that takes `gl` and `hl`, each `batch` query included, sends `gl=us` and `hl=en` when the call does not set them. Pass `gl` and `hl` on any call that needs another country or language.
+
 ## Result counts
 
 This change is breaking.

@@ -53,6 +53,7 @@ The minimum supported Rust version is 1.89. Raising it is recorded in this file 
 ### Changed
 
 - The release workflow cancels the other builds when one fails, limits build jobs to 15 minutes and the release job to 10, and keeps build artifacts for 7 days.
+- **Breaking:** every search asks for US English, `gl=us` and `hl=en`, unless the call sets them. Before, neither was sent, so Serper and Google picked.
 - `batch` reserves and estimates the single price of each query, not three times it, because Serper charges the single price: two `search` queries cost 2 credits. The tool description, the skill, and the documents say so.
 - **Breaking:** `serve --http` requires a bearer token by default on every bind, loopback included, because `require_token` now defaults to `true`. With no active store token and no static token it refuses to start and names `ownserp token create <name>`. Set `OWNSERP_REQUIRE_TOKEN=false` or `require_token = false` to run a loopback server open on purpose, with a warning. See UPGRADING.md.
 - **Breaking:** the tools have plain names: `serper_search` is now `search`, `serper_images` is `images`, `serper_news` is `news`, `serper_places` is `places`, `serper_maps` is `maps`, `serper_videos` is `videos`, `serper_shopping` is `shopping`, `serper_scholar` is `scholar`, `serper_patents` is `patents`, `serper_autocomplete` is `autocomplete`, `serper_reviews` is `reviews`, `serper_lens` is `lens`, `serper_scrape` is `scrape`, `serper_locations` is `locations`, `serper_resolve` is `resolve`, `serper_search_batch` is `batch`, `serper_health` is `status`, and `serper_session` is `usage`. A call to an old name is refused with `ownserp.tool_not_found`.
@@ -144,7 +145,7 @@ The minimum supported Rust version is 1.89. Raising it is recorded in this file 
 
 - `sha256.sum` no longer holds an empty line, and the Homebrew formula names a homepage.
 - `scrape` returns the page `title`, which Serper sends under `metadata`.
-- Bangla, other Indic, and Arabic-script words keep their zero-width joiners, and joined or styled emoji stay whole. Other invisible characters are still removed.
+- Result text in any script keeps the zero-width joiners that script needs, and joined or styled emoji stay whole. Other invisible characters are still removed.
 - `fields: full` also returns top-level sections it dropped, such as `scrape` `metadata` and `jsonld`.
 - A coordinate or other decimal number keeps every digit Serper sends.
 - A `batch` answer too large for the response keeps every query with its top results. Whole queries, each already billed, were left out from the end.

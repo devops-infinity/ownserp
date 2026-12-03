@@ -95,8 +95,9 @@ The price is in Serper credits for one call. `cost.rs` holds the table.
 
 The common arguments:
 
-- `gl` is a two-letter country code, such as `us`.
-- `hl` is a language code with an optional region, such as `en`, `fil`, or `pt-br`.
+- `gl` is a two-letter country code. It is `us` when a call does not set it.
+- `hl` is a language code with an optional region, such as `fil` or `pt-br`. It is `en` when a call does not set it.
+- Every tool that takes `gl` and `hl` sends US English by default, each query of a `batch` included. Results can still hold text in other languages. When a call names a `location` in another country, Serper takes the country from the location.
 - `tbs` is `qdr:h`, `qdr:d`, `qdr:w`, `qdr:m`, `qdr:y`, or `all`.
 - `location` is up to 256 characters.
 - Every argument name is camelCase. An unknown name, or a snake_case name such as `place_id`, is refused with `ownserp.bad_request`.
@@ -130,7 +131,7 @@ A search summary line leaves out a page token longer than 512 characters; `nextP
 
 An answer is capped at 256 KiB. A larger one is clipped and carries `truncated: true`. Lower `num`, narrow the query, or use `fields: minimal`.
 
-Every string from Serper is untrusted data. The server strips control and format characters from it before a client sees it. A zero-width joiner or non-joiner stays after a letter of a script that uses it, such as Bangla or Persian, and a joiner or emoji style selector stays inside an emoji.
+Every string from Serper is untrusted data. The server strips control and format characters from it before a client sees it. A zero-width joiner or non-joiner stays after a letter of a script that uses it, such as an Indic or Arabic script, and a joiner or emoji style selector stays inside an emoji.
 
 ## Time window and link resolving
 

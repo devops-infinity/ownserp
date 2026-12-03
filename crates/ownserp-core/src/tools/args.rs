@@ -15,10 +15,12 @@ pub(crate) const MAX_URL_CHARS: usize = 2048;
 pub(crate) const MAX_RESULT_NUM: u8 = 100;
 pub(crate) const MIN_RESULT_NUM: u8 = 10;
 pub(crate) const MAX_IDENTIFIER_CHARS: usize = 512;
+const DEFAULT_COUNTRY: &str = "us";
+const DEFAULT_LANGUAGE: &str = "en";
 
 const QUERY: &str = "Search query, 1 to 2048 characters.";
-const COUNTRY: &str = "Two-letter country code the results come from, such as us.";
-const LANGUAGE: &str = "Language code for the results, such as en, fil, or pt-br.";
+const COUNTRY: &str = "Two-letter country code the results come from; us when not set.";
+const LANGUAGE: &str = "Language code for the results, such as fil or pt-br; en when not set.";
 const RESULT_COUNT: &str = "Number of results to ask for, 1 to 100; a count below 10 is raised to 10 because the price is the same; web search defaults to 10.";
 const PAGE: &str = "Result page to return, starting at 1.";
 const TIME_WINDOW: &str = "Time window for the results; all lifts the server's default window.";
@@ -185,8 +187,7 @@ fn search_body(
 ) -> Result<Value> {
     let mut body = Map::new();
     body.insert("q".to_owned(), Value::String(validate_query(fields.q)?));
-    insert_text(&mut body, "gl", fields.gl, validate_code)?;
-    insert_text(&mut body, "hl", fields.hl, validate_language)?;
+    insert_region(&mut body, fields.gl, fields.hl)?;
     if let Some(num) = fields.num.or(default_result_count(endpoint)) {
         body.insert("num".to_owned(), json!(result_count(num)?));
     }
@@ -219,6 +220,25 @@ fn search_body(
 
 fn default_result_count(endpoint: Endpoint) -> Option<u8> {
     (endpoint == Endpoint::Search).then_some(DEFAULT_RESULT_COUNT)
+}
+
+// Every call asks for US English unless the caller names another country or language.
+fn insert_region(
+    body: &mut Map<String, Value>,
+    gl: Option<&String>,
+    hl: Option<&String>,
+) -> Result<()> {
+    let country = match gl {
+        Some(raw) => validate_code(raw, "gl")?,
+        None => DEFAULT_COUNTRY.to_owned(),
+    };
+    let language = match hl {
+        Some(raw) => validate_language(raw, "hl")?,
+        None => DEFAULT_LANGUAGE.to_owned(),
+    };
+    body.insert("gl".to_owned(), Value::String(country));
+    body.insert("hl".to_owned(), Value::String(language));
+    Ok(())
 }
 
 fn insert_text(
@@ -377,8 +397,7 @@ impl ReviewsArgs {
         insert_text(&mut body, "cid", self.cid.as_ref(), identifier)?;
         insert_text(&mut body, "fid", self.fid.as_ref(), identifier)?;
         insert_text(&mut body, "placeId", self.place_id.as_ref(), identifier)?;
-        insert_text(&mut body, "gl", self.gl.as_ref(), validate_code)?;
-        insert_text(&mut body, "hl", self.hl.as_ref(), validate_language)?;
+        insert_region(&mut body, self.gl.as_ref(), self.hl.as_ref())?;
         insert_text(
             &mut body,
             "nextPageToken",
@@ -433,8 +452,7 @@ impl LensArgs {
     pub(crate) fn body(&self) -> Result<Value> {
         let mut body = Map::new();
         body.insert("url".to_owned(), Value::String(valid_url(&self.url)?));
-        insert_text(&mut body, "gl", self.gl.as_ref(), validate_code)?;
-        insert_text(&mut body, "hl", self.hl.as_ref(), validate_language)?;
+        insert_region(&mut body, self.gl.as_ref(), self.hl.as_ref())?;
         Ok(Value::Object(body))
     }
 }
@@ -777,8 +795,62 @@ mod tests {
         let body = args.body(Endpoint::Search, None).expect("body");
         assert_eq!(body.get("gl").and_then(Value::as_str), Some("us"));
         assert_eq!(body.get("num").and_then(Value::as_u64), Some(25));
-        assert!(body.get("hl").is_none());
+        assert_eq!(body.get("hl").and_then(Value::as_str), Some("en"));
         assert!(body.get("tbs").is_none());
+    }
+
+    #[test]
+    fn every_call_asks_for_us_english_unless_the_caller_says_otherwise() {
+        let region = |body: &Value| {
+            (
+                body.get("gl")
+                    .and_then(Value::as_str)
+                    .map(ToOwned::to_owned),
+                body.get("hl")
+                    .and_then(Value::as_str)
+                    .map(ToOwned::to_owned),
+            )
+        };
+        let us_english = (Some("us".to_owned()), Some("en".to_owned()));
+        let query = "\u{0986}\u{09AC}\u{09B9}\u{09BE}\u{0993}\u{09DF}\u{09BE}";
+        let plain = parse_search_args(serde_json::json!({"q": query}));
+        for endpoint in [
+            Endpoint::Search,
+            Endpoint::Images,
+            Endpoint::News,
+            Endpoint::Places,
+            Endpoint::Maps,
+            Endpoint::Videos,
+            Endpoint::Shopping,
+            Endpoint::Scholar,
+            Endpoint::Patents,
+            Endpoint::Autocomplete,
+        ] {
+            let body = plain.body(endpoint, None).expect("body");
+            assert_eq!(region(&body), us_english, "{}", endpoint.tool_name());
+        }
+        let reviews: ReviewsArgs =
+            serde_json::from_value(serde_json::json!({"cid": "1"})).expect("parse");
+        assert_eq!(region(&reviews.body().expect("body")), us_english);
+        let lens: LensArgs =
+            serde_json::from_value(serde_json::json!({"url": "https://example.org/a.png"}))
+                .expect("parse");
+        assert_eq!(region(&lens.body().expect("body")), us_english);
+        let batch: BatchArgs = serde_json::from_value(
+            serde_json::json!({"kind": "search", "queries": [{"q": "a"}, {"q": "b", "gl": "bd"}]}),
+        )
+        .expect("parse");
+        let bodies = batch.bodies(None).expect("bodies");
+        assert_eq!(bodies.first().map(region), Some(us_english));
+        assert_eq!(
+            bodies.get(1).map(region),
+            Some((Some("bd".to_owned()), Some("en".to_owned())))
+        );
+        let asked = parse_search_args(serde_json::json!({"q": "x", "gl": "JP", "hl": "ja"}));
+        assert_eq!(
+            region(&asked.body(Endpoint::Search, None).expect("body")),
+            (Some("jp".to_owned()), Some("ja".to_owned()))
+        );
     }
 
     #[test]

@@ -76,7 +76,7 @@ fn takes_emoji_style(character: char) -> bool {
     )
 }
 
-// Bangla, other Indic and Arabic-script words and joined emoji read wrong without these; a
+// Words in Indic and Arabic scripts and joined emoji read wrong without these; a
 // neighbor that does not need one, or a second one in a row, still marks hidden text.
 fn is_needed_joiner(previous: Option<char>, character: char, next: Option<char>) -> bool {
     let Some(previous) = previous else {
