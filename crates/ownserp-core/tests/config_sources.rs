@@ -207,13 +207,19 @@ fn a_rate_limit_outside_its_bounds_is_refused() {
         "configuration: OWNSERP_RATE_LIMIT_PER_MINUTE is 100001; use 0 to 100000, where 0 turns the limit off"
     );
     let error = strict(overrides(&dir, "rate_limit_per_minute = -1\n"), &[]).expect_err("negative");
-    assert!(error.to_string().contains("rate_limit_per_minute"), "{error}");
+    assert!(
+        error.to_string().contains("rate_limit_per_minute"),
+        "{error}"
+    );
     let (settings, problems) = tolerant(
         overrides(&dir, ""),
         &[("OWNSERP_RATE_LIMIT_PER_MINUTE", "often")],
     );
     assert_eq!(problems.len(), 1, "{problems:?}");
-    assert!(problems[0].contains("OWNSERP_RATE_LIMIT_PER_MINUTE"), "{problems:?}");
+    assert!(
+        problems[0].contains("OWNSERP_RATE_LIMIT_PER_MINUTE"),
+        "{problems:?}"
+    );
     assert_eq!(settings.rate_limit_per_minute(), 600);
     assert_eq!(
         settings.source("rate_limit_per_minute"),
@@ -1299,7 +1305,9 @@ fn review_a_wide_public_trusted_proxy_range_is_named_in_a_warning() {
         assert_eq!(warnings.len(), 1, "{raw}: {warnings:?}");
         let text = &warnings[0];
         assert!(
-            text.contains(&format!("OWNSERP_TRUSTED_PROXIES trusts {shown}, a public range")),
+            text.contains(&format!(
+                "OWNSERP_TRUSTED_PROXIES trusts {shown}, a public range"
+            )),
             "{text}"
         );
         assert!(
@@ -1331,8 +1339,8 @@ fn review_a_wide_public_trusted_proxy_range_is_named_in_a_warning() {
         "2001:db8::/48",
         "::ffff:10.0.0.0/104",
     ] {
-        let settings = strict(overrides(&dir, ""), &[("OWNSERP_TRUSTED_PROXIES", quiet)])
-            .expect("settings");
+        let settings =
+            strict(overrides(&dir, ""), &[("OWNSERP_TRUSTED_PROXIES", quiet)]).expect("settings");
         assert!(settings.wide_proxy_warnings().is_empty(), "{quiet}");
     }
 }

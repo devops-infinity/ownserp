@@ -396,6 +396,11 @@ fn listener_is_loopback(listener: &TcpListener) -> bool {
 }
 
 fn announce_startup(settings: &Settings) {
+    warn_about_open_spending(settings);
+    announce_trusted_proxies(settings);
+}
+
+fn warn_about_open_spending(settings: &Settings) {
     let bind = settings.bind();
     if settings.bearer_tokens().is_empty() {
         tracing::warn!(
@@ -406,6 +411,9 @@ fn announce_startup(settings: &Settings) {
     if !settings.spending_is_capped() {
         tracing::warn!(bind = %bind, "{}", Settings::UNCAPPED_SPEND_WARNING);
     }
+}
+
+fn announce_trusted_proxies(settings: &Settings) {
     let trusted_proxies = settings.trusted_proxies();
     if !trusted_proxies.is_empty() {
         let listed: Vec<String> = trusted_proxies.iter().map(ToString::to_string).collect();

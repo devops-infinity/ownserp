@@ -1032,7 +1032,10 @@ mod tests {
             clear_reservations(&path).is_err(),
             "no lock means no delete"
         );
-        assert!(board_path(&path).exists(), "the file stays without the lock");
+        assert!(
+            board_path(&path).exists(),
+            "the file stays without the lock"
+        );
         let key = scratch.join("args.key");
         std::fs::write(&key, b"x").expect("key");
         let (removed, failed) = remove(&scratch);

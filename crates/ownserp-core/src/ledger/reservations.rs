@@ -742,7 +742,7 @@ mod tests {
         let mut refusals = 0u32;
         for round in 0..60usize {
             match ledger.reserve(2, budget) {
-                Ok(held) if (worker + round) % 4 == 0 => drop(held),
+                Ok(held) if (worker + round).is_multiple_of(4) => drop(held),
                 Ok(held) => {
                     admitted.fetch_add(2, Ordering::SeqCst);
                     ledger

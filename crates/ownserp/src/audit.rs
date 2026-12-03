@@ -219,7 +219,9 @@ impl Claims {
                 self.expired_credits.unwrap_or(0)
             ),
             ReservationState::Damaged { reason, .. } => {
-                format!("the reservation file is damaged ({reason}), so its claims cannot be counted")
+                format!(
+                    "the reservation file is damaged ({reason}), so its claims cannot be counted"
+                )
             }
             _ => "the reservation file holds no claims".to_owned(),
         }
@@ -707,8 +709,14 @@ mod tests {
             verification(Some(path.clone()), Overrides::default()).to_json()["reservations"]["state"]
                 == "absent"
         );
-        assert!(clear(&path, None, false, false).is_ok(), "nothing left to list");
-        assert!(clear(&path, None, true, true).is_ok(), "nothing left to remove");
+        assert!(
+            clear(&path, None, false, false).is_ok(),
+            "nothing left to list"
+        );
+        assert!(
+            clear(&path, None, true, true).is_ok(),
+            "nothing left to remove"
+        );
     }
 
     #[test]
@@ -769,18 +777,30 @@ mod tests {
     #[test]
     fn a_next_step_names_the_checked_ledger_when_it_is_not_the_default() {
         assert_eq!(
-            scoped("Run `ownserp audit rotate --archive-damaged` now; see `ownserp doctor`.", Some("--ledger-file /x/calls.jsonl")),
+            scoped(
+                "Run `ownserp audit rotate --archive-damaged` now; see `ownserp doctor`.",
+                Some("--ledger-file /x/calls.jsonl")
+            ),
             "Run `ownserp audit rotate --archive-damaged --ledger-file /x/calls.jsonl` now; see `ownserp doctor`."
         );
-        assert_eq!(scoped("Run `ownserp audit verify`.", None), "Run `ownserp audit verify`.");
-        assert_eq!(shell_word(Path::new("/a b/it's.jsonl")), r"'/a b/it'\''s.jsonl'");
+        assert_eq!(
+            scoped("Run `ownserp audit verify`.", None),
+            "Run `ownserp audit verify`."
+        );
+        assert_eq!(
+            shell_word(Path::new("/a b/it's.jsonl")),
+            r"'/a b/it'\''s.jsonl'"
+        );
         let dir = scratch_folder("audit", "scoped-next-step");
         let path = dir.join("calls.jsonl");
         std::fs::write(&path, "{not a ledger row}\n").expect("write");
         let outcome = verification(Some(path.clone()), Overrides::default());
         let expected = format!("--ledger-file {}", shell_word(&path));
         let text = outcome.text_lines().join("\n");
-        assert!(text.contains(&format!("--archive-damaged {expected}`")), "{text}");
+        assert!(
+            text.contains(&format!("--archive-damaged {expected}`")),
+            "{text}"
+        );
         let value = outcome.to_json();
         assert!(
             value["error"]["nextStep"]

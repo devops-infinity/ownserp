@@ -474,7 +474,10 @@ mod tests {
         }
         assert_eq!(limiter.try_take(key.clone(), start), Err(1));
         let other = CallerKey::Named(Arc::from("beta"));
-        assert!(limiter.try_take(other, start).is_ok(), "buckets are per caller");
+        assert!(
+            limiter.try_take(other, start).is_ok(),
+            "buckets are per caller"
+        );
         let later = start + Duration::from_millis(100);
         assert!(limiter.try_take(key.clone(), later).is_ok());
         assert_eq!(limiter.try_take(key.clone(), later), Err(1));
@@ -482,7 +485,10 @@ mod tests {
         for _ in 0..60 {
             assert!(limiter.try_take(key.clone(), refilled).is_ok());
         }
-        assert!(limiter.try_take(key, refilled).is_err(), "the burst caps the refill");
+        assert!(
+            limiter.try_take(key, refilled).is_err(),
+            "the burst caps the refill"
+        );
     }
 
     #[test]
@@ -580,7 +586,11 @@ mod tests {
             .oneshot(get_with("/v1/usage", Some(BETA)))
             .await
             .expect("response");
-        assert_eq!(other.status(), StatusCode::OK, "another caller keeps its own rate");
+        assert_eq!(
+            other.status(),
+            StatusCode::OK,
+            "another caller keeps its own rate"
+        );
         for path in ["/healthz", "/startupz", "/readyz", "/metrics"] {
             let probe = router
                 .clone()

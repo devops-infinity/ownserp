@@ -358,7 +358,10 @@ impl Inner {
             return None;
         }
         let marked = self.lost_credits_marked.load(Ordering::Acquire);
-        let owed = self.lost_credits.load(Ordering::Acquire).saturating_sub(marked);
+        let owed = self
+            .lost_credits
+            .load(Ordering::Acquire)
+            .saturating_sub(marked);
         let carried = u32::try_from(owed).unwrap_or(u32::MAX);
         let mark = LostMark {
             rows,
@@ -994,7 +997,10 @@ mod tests {
                 observed_unix: unix_seconds(),
             });
         }
-        assert!(!ledger.healthy(), "an unwritten marker must show in readiness");
+        assert!(
+            !ledger.healthy(),
+            "an unwritten marker must show in readiness"
+        );
         let message = ledger
             .reserve(1, 10_000)
             .expect_err("the marker cannot be written while the lock is held")
@@ -1009,7 +1015,9 @@ mod tests {
             ledger.last_fault()
         );
         let _ = holder.unlock();
-        ledger.flush().expect("the queue and the marker are written");
+        ledger
+            .flush()
+            .expect("the queue and the marker are written");
         assert!(ledger.healthy(), "a written marker lifts the refusal");
         assert!(ledger.reserve(1, 10_000).is_ok());
         assert_eq!(ledger.lost(), 1, "the loss stays reported");
@@ -1198,7 +1206,10 @@ mod tests {
         let ledger = Ledger::open(&path).expect("ledger");
         let blocker = temp_path(&board_path(&path));
         std::fs::create_dir(&blocker).expect("block the temporary file");
-        assert!(ledger.reserve(3, 10).is_err(), "the claim cannot be written");
+        assert!(
+            ledger.reserve(3, 10).is_err(),
+            "the claim cannot be written"
+        );
         assert_eq!(ledger.pending(), 0, "a failed reservation holds nothing");
         assert!(!ledger.inner.holds_claim(), "no claim is left to renew");
         assert!(claims_on_disk(&path).is_empty());

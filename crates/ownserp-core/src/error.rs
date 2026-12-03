@@ -437,9 +437,7 @@ fn client_text(raw: &str, max_chars: usize) -> String {
     text::clean(&redact_paths(&visible), max_chars)
 }
 
-const PATH_OPENERS: [char; 12] = [
-    '"', '\'', '`', '(', '[', '{', '<', '=', ':', ',', ';', '|',
-];
+const PATH_OPENERS: [char; 12] = ['"', '\'', '`', '(', '[', '{', '<', '=', ':', ',', ';', '|'];
 
 fn redact_paths(text: &str) -> String {
     let mut redacted = String::with_capacity(text.len());
@@ -504,11 +502,8 @@ fn path_run_end(path: &str) -> usize {
 }
 
 fn ends_run_inside(previous: Option<char>, character: char, rest: &str) -> bool {
-    let separator_before_space = is_separator(character)
-        && rest
-            .chars()
-            .nth(1)
-            .is_none_or(|next| next.is_whitespace());
+    let separator_before_space =
+        is_separator(character) && rest.chars().nth(1).is_none_or(|next| next.is_whitespace());
     let after_space = previous.is_some_and(char::is_whitespace);
     separator_before_space || (after_space && starts_absolute_path(rest))
 }

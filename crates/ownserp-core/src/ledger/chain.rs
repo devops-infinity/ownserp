@@ -699,7 +699,10 @@ mod tests {
             text.push_str(&line_of(&row));
         }
         let read = std::fs::metadata(&path).expect("stat").len();
-        assert!(text.len() as u64 > read, "the new chain must reach past the old offset");
+        assert!(
+            text.len() as u64 > read,
+            "the new chain must reach past the old offset"
+        );
         rewrite_in_place(&path, text.as_bytes());
         assert!(
             ledger.reserve(1, 100).is_ok(),

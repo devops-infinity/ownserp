@@ -202,10 +202,7 @@ mod tests {
             .into_iter(),
         )
         .expect_err("must fail");
-        assert!(
-            error.to_string().contains("HOME, XDG_DATA_HOME"),
-            "{error}"
-        );
+        assert!(error.to_string().contains("HOME, XDG_DATA_HOME"), "{error}");
         assert!(
             super::refuse_non_utf8(
                 [(OsString::from("HOME"), OsString::from("/home/someone"))].into_iter()

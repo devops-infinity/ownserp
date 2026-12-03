@@ -215,7 +215,9 @@ pub(crate) fn is_key_temporary(name: &str) -> bool {
     !pid.is_empty()
         && pid.bytes().all(|byte| byte.is_ascii_digit())
         && tag.len() == TAG_HEX_LEN
-        && tag.bytes().all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+        && tag
+            .bytes()
+            .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
 }
 
 fn lock_down_key_dir(dir: &Path) -> Result<()> {

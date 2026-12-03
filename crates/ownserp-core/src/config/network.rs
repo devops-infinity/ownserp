@@ -92,8 +92,9 @@ impl IpNetwork {
         };
         self.prefix < narrowest_quiet
             && !NON_PUBLIC_BLOCKS.iter().any(|block| {
-                IpNetwork::parse(block)
-                    .is_some_and(|block| block.prefix <= self.prefix && block.contains(self.network))
+                IpNetwork::parse(block).is_some_and(|block| {
+                    block.prefix <= self.prefix && block.contains(self.network)
+                })
             })
     }
 

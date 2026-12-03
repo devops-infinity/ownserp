@@ -2,9 +2,9 @@ use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
 
+use super::dirs::config_dir_from;
 #[cfg(unix)]
 use super::effective_uid;
-use super::dirs::config_dir_from;
 use super::resolve::{Resolver, setting_env};
 use crate::error::{Error, Result};
 use crate::fs_read::read_capped_text;
@@ -136,7 +136,10 @@ fn read_profile(path: &Path) -> Result<Profile> {
     let file = std::fs::File::open(path).map_err(unreadable)?;
     let opened = file.metadata().map_err(unreadable)?;
     if let Some(reason) = access_problem(&opened) {
-        return Err(Error::Config(format!("profile {} {reason}", path.display())));
+        return Err(Error::Config(format!(
+            "profile {} {reason}",
+            path.display()
+        )));
     }
     let Some(raw) = read_capped_text(file, MAX_PROFILE_BYTES).map_err(unreadable)? else {
         return Err(Error::Config(format!(
@@ -335,7 +338,11 @@ mod tests {
     #[test]
     fn a_profile_others_can_write_is_refused() {
         let scratch = ScratchDir::new("profile-mode");
-        for (name, mode) in [("open.toml", 0o666), ("group.toml", 0o664), ("other.toml", 0o602)] {
+        for (name, mode) in [
+            ("open.toml", 0o666),
+            ("group.toml", 0o664),
+            ("other.toml", 0o602),
+        ] {
             let error = load_with_mode(&scratch, name, mode).expect_err("must fail");
             let text = error.to_string();
             assert!(
@@ -344,8 +351,13 @@ mod tests {
             );
             assert!(text.contains("chmod 644"), "{mode:o}: {text}");
         }
-        for (name, mode) in [("shared.toml", 0o644), ("private.toml", 0o600), ("read.toml", 0o444)] {
-            let settings = load_with_mode(&scratch, name, mode).expect("readable by others is fine");
+        for (name, mode) in [
+            ("shared.toml", 0o644),
+            ("private.toml", 0o600),
+            ("read.toml", 0o444),
+        ] {
+            let settings =
+                load_with_mode(&scratch, name, mode).expect("readable by others is fine");
             assert_eq!(settings.cache_ttl_secs(), 7, "{mode:o}");
         }
     }
@@ -370,7 +382,9 @@ mod tests {
         )
         .expect_err("a writable target is refused through the link");
         assert!(
-            error.to_string().contains("writable by the group or other users"),
+            error
+                .to_string()
+                .contains("writable by the group or other users"),
             "{error}"
         );
     }

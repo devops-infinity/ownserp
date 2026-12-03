@@ -241,7 +241,8 @@ pub(super) async fn require_bearer(
     let client = client_ip(&state, &request);
     let now = state.clock.now();
     let presents_token = bearer_token(&request).is_some();
-    let locked = client.and_then(|address| state.failed_auth.lock_state(address, now, presents_token));
+    let locked =
+        client.and_then(|address| state.failed_auth.lock_state(address, now, presents_token));
     if let Some(Lock {
         remaining,
         may_guess: false,
@@ -532,10 +533,7 @@ mod tests {
         let scratch = ScratchDir::new("locked-first-guess");
         let (router, clock, address) = locked_router(&scratch).await;
         clock.advance(Duration::from_secs(5));
-        assert_eq!(
-            status_of(&router, "secret", address).await,
-            StatusCode::OK
-        );
+        assert_eq!(status_of(&router, "secret", address).await, StatusCode::OK);
         assert_eq!(
             status_of(&router, "secret", address).await,
             StatusCode::TOO_MANY_REQUESTS
@@ -560,7 +558,10 @@ mod tests {
         let unclaimed = failed
             .lock_state(address, start + Duration::from_millis(999), false)
             .expect("locked");
-        assert!(!unclaimed.may_guess, "a request without a token takes no guess");
+        assert!(
+            !unclaimed.may_guess,
+            "a request without a token takes no guess"
+        );
         let next = failed
             .lock_state(address, start + LOCKED_GUESS_INTERVAL, true)
             .expect("locked");
