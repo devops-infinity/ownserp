@@ -447,7 +447,7 @@ pub(crate) struct ScrapeOutput {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) links: Option<Vec<String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) videos: Option<Vec<String>>,
+    pub(crate) videos: Option<Vec<Value>>,
     #[serde(default)]
     pub(crate) truncated: bool,
     pub(crate) cost: CostInfo,

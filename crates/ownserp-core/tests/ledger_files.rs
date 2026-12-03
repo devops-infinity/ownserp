@@ -21,6 +21,7 @@ fn remove_deletes_every_ledger_file_and_nothing_else() {
     for name in [
         "args.key",
         "args.key.9-0123456789abcdef",
+        "args.key.lock",
         "args.key.old",
         "notes.txt",
         "calls.reservations.jsonl",
@@ -35,6 +36,7 @@ fn remove_deletes_every_ledger_file_and_nothing_else() {
         archive,
         dir.join("args.key"),
         dir.join("args.key.9-0123456789abcdef"),
+        dir.join("args.key.lock"),
         dir.join("calls.reservations.jsonl"),
         dir.join("calls.reservations.jsonl.tmp"),
         ledger.clone(),

@@ -118,6 +118,33 @@ async fn readyz_is_open_but_metrics_need_the_token() {
 }
 
 #[tokio::test]
+async fn the_health_routes_name_a_request_id_and_refuse_other_methods_with_a_problem() {
+    let server = serve("health-method", true).await;
+    let port = server.port;
+    for path in ["/healthz", "/startupz", "/readyz"] {
+        let read = send(port, "GET", path, &[], "").await;
+        assert!(read.header("x-request-id").is_some(), "{path}");
+        let refused = send(port, "POST", path, &[], "").await;
+        assert_problem(&refused, 405, "ownserp.bad_request");
+        assert_eq!(refused.header("allow"), Some("GET, HEAD"), "{path}");
+    }
+    let metrics = authorized(port, "POST", "/metrics", "").await;
+    assert_problem(&metrics, 405, "ownserp.bad_request");
+    assert_eq!(metrics.header("allow"), Some("GET, HEAD"));
+}
+
+#[tokio::test]
+async fn the_bare_rest_prefix_is_a_not_found_problem() {
+    let server = serve("bare-prefix", true).await;
+    for method in ["GET", "POST"] {
+        for path in ["/v1", "/v1/"] {
+            let reply = authorized(server.port, method, path, "").await;
+            assert_problem(&reply, 404, "ownserp.tool_not_found");
+        }
+    }
+}
+
+#[tokio::test]
 async fn a_missing_bearer_token_is_an_unauthorized_problem() {
     let server = serve("unauthorized", true).await;
     let reply = send(server.port, "POST", "/v1/search", &[], r#"{"q": "apple"}"#).await;
@@ -137,6 +164,21 @@ async fn a_paid_call_without_an_api_key_is_a_service_unavailable_problem() {
     let server = serve("keyless", true).await;
     let reply = authorized(server.port, "POST", "/v1/search", r#"{"q": "apple"}"#).await;
     assert_problem(&reply, 503, "ownserp.auth_missing");
+}
+
+#[tokio::test]
+async fn a_chunked_body_over_the_limit_is_a_payload_too_large_problem() {
+    let server = serve("chunked", true).await;
+    let port = server.port;
+    let size = 1024 * 1024 + 1;
+    // The chunk stays open, so the server has no unread bytes left when it answers and closes.
+    let request = format!(
+        "POST /v1/search HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\nAuthorization: Bearer {TOKEN}\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\n\r\n{size:x}\r\n{}",
+        "x".repeat(size)
+    );
+    let reply = exchange(port, &request).await.expect("http exchange");
+    assert_problem(&reply, 413, "ownserp.bad_request");
+    assert_eq!(reply.json()["title"], "Payload too large");
 }
 
 #[tokio::test]

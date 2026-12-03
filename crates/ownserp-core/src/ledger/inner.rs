@@ -10,7 +10,7 @@ use crate::error::{Error, Result};
 use super::chain::{ChainState, Cursor, WriteFault, Written};
 use super::file::{FileId, Gate};
 use super::reservations::{
-    Board, Claim, ClaimKey, ClaimSummary, Timing, board_path, clock_millis, new_owner,
+    Board, Claim, ClaimKey, ClaimSummary, Timing, board_path, clock_millis, new_owner, probe_write,
 };
 use super::{
     BudgetView, CallRecord, CallStatus, LedgerRow, Recorded, Reservation, Totals, guard,
@@ -62,6 +62,7 @@ pub(super) struct Inner {
     owner: String,
     board_path: PathBuf,
     board_dirty: AtomicBool,
+    board_unwritable: AtomicBool,
     board_fault: Mutex<Option<String>>,
     booked: Mutex<Vec<ClaimKey>>,
     timing: Timing,
@@ -127,6 +128,7 @@ impl Inner {
             owner: new_owner(),
             board_path: board_path(&path),
             board_dirty: AtomicBool::new(false),
+            board_unwritable: AtomicBool::new(false),
             board_fault: Mutex::new(None),
             booked: Mutex::new(Vec::new()),
             timing,
@@ -297,6 +299,16 @@ impl Inner {
         self.lost_credits.load(Ordering::Acquire)
     }
 
+    // A writer drains the queue under the ledger lock, so an empty queue is final only once it is free.
+    pub(super) fn wait_for_writer(&self) -> Result<()> {
+        if !self.path.exists() {
+            return Ok(());
+        }
+        Gate::open(&self.path, false, self.deadline())
+            .map(drop)
+            .map_err(ledger_fault)
+    }
+
     pub(super) fn with_chain<T>(
         &self,
         exclusive: bool,
@@ -453,7 +465,7 @@ impl Inner {
             return Ok(());
         }
         // A clock jump can make a live claim look expired; its owner's real row then counts too, which overcounts on the safe side.
-        book_abandoned(chain, file, &self.path, &expired)?;
+        book_abandoned(chain, file, &self.path, &expired, self.next_fault())?;
         booked.extend(expired.iter().map(Claim::key));
         tracing::warn!(
             claims = expired.len(),
@@ -480,14 +492,26 @@ impl Inner {
     fn store_board(&self, board: &Board, refresh: bool) -> Result<()> {
         self.board_dirty.store(false, Ordering::Release);
         let credits = self.own_credits();
-        let published = if refresh {
-            board.refresh(&self.board_path, &self.owner, credits)
+        // A publish with nothing to change writes nothing, so it cannot show that a failed write cleared.
+        let probed = if self.board_unwritable.load(Ordering::Acquire) {
+            probe_write(&self.board_path)
         } else {
-            board.publish(&self.board_path, &self.owner, credits)
+            Ok(())
         };
+        let published = probed.and_then(|()| {
+            if refresh {
+                board.refresh(&self.board_path, &self.owner, credits)
+            } else {
+                board.publish(&self.board_path, &self.owner, credits)
+            }
+        });
         match &published {
-            Ok(()) => *guard(&self.board_fault) = None,
+            Ok(()) => {
+                self.board_unwritable.store(false, Ordering::Release);
+                *guard(&self.board_fault) = None;
+            }
             Err(error) => {
+                self.board_unwritable.store(true, Ordering::Release);
                 self.board_dirty.store(true, Ordering::Release);
                 *guard(&self.board_fault) = Some(error.to_string());
             }
@@ -501,6 +525,7 @@ impl Inner {
             .and_then(|board| self.publish_board(&board));
         if let Err(error) = synced {
             self.board_dirty.store(true, Ordering::Release);
+            guard(&self.board_fault).get_or_insert_with(|| error.to_string());
             tracing::warn!(%error, "the ledger's reservation file could not be updated");
         }
     }
@@ -831,9 +856,10 @@ pub(super) fn book_abandoned(
     file: &File,
     path: &std::path::Path,
     claims: &[Claim],
+    fault: WriteFault,
 ) -> Result<()> {
     let batch = claims.iter().map(abandoned_row).collect();
-    let report = chain.write_batch(file, path, batch, WriteFault::None);
+    let report = chain.write_batch(file, path, batch, fault);
     if let Some(failure) = report.failure {
         return Err(failure);
     }
@@ -847,27 +873,21 @@ pub(super) fn book_abandoned(
 
 fn abandoned_row(claim: &Claim) -> Queued {
     let credits = u32::try_from(claim.credits).unwrap_or(u32::MAX);
-    Queued {
-        record: CallRecord {
-            tool: ABANDONED_TOOL.to_owned(),
-            credits_estimated: credits,
-            credits_actual: Some(credits),
-            batch_multiplier: 1,
-            status: ABANDONED_STATUS.to_string(),
-            ..CallRecord::default()
-        },
-        observed_unix: unix_seconds(),
-    }
+    ledger_written_row(ABANDONED_TOOL, ABANDONED_STATUS, credits)
 }
 
 fn lost_marker(credits: u32) -> Queued {
+    ledger_written_row(ROWS_LOST_TOOL, ROWS_LOST_STATUS, credits)
+}
+
+fn ledger_written_row(tool: &str, status: CallStatus, credits: u32) -> Queued {
     Queued {
         record: CallRecord {
-            tool: ROWS_LOST_TOOL.to_owned(),
+            tool: tool.to_owned(),
             credits_estimated: credits,
             credits_actual: Some(credits),
             batch_multiplier: 1,
-            status: ROWS_LOST_STATUS.to_string(),
+            status: status.to_string(),
             ..CallRecord::default()
         },
         observed_unix: unix_seconds(),
@@ -899,8 +919,8 @@ mod tests {
     use crate::ledger::reservations::{Claim, board_path, temp_path, unix_millis};
     use crate::ledger::testing::{
         SHORT, append_claim, append_raw, busy_ledger, claims_on_disk, exclusive_holder,
-        expired_stamp, inject, line_of, open_timed, plant_claim, record, record_cost, row_with,
-        wait_until,
+        expired_stamp, finishes_under_a_held_lock, inject, line_of, open_timed, plant_claim,
+        record, record_cost, row_with, wait_until,
     };
     use crate::ledger::{Ledger, LedgerRow, unix_seconds, verify};
     use crate::scratch_dir::ScratchDir;
@@ -1218,6 +1238,68 @@ mod tests {
             .reserve(10, 10)
             .expect("the whole budget is free once the file can be written");
         drop(whole);
+        drop(ledger);
+    }
+
+    #[test]
+    fn readiness_stays_off_until_the_reservation_temporary_file_can_be_written() {
+        let scratch = ScratchDir::new("ledger-probe-temporary");
+        let path = scratch.join("calls.jsonl");
+        let ledger = Ledger::open(&path).expect("ledger");
+        let blocker = temp_path(&board_path(&path));
+        std::fs::create_dir(&blocker).expect("block the temporary file");
+        assert!(ledger.reserve(3, 10).is_err());
+        assert!(
+            !ledger.recover_if_unhealthy(),
+            "a recovery with nothing to publish must still probe the write"
+        );
+        assert!(!ledger.healthy());
+        assert!(ledger.fault_remedy().contains("calls.reservations.jsonl"));
+        std::fs::remove_dir(&blocker).expect("unblock");
+        ledger.inner.forget_last_recovery();
+        assert!(ledger.recover_if_unhealthy());
+        assert!(!blocker.exists(), "the probe leaves no file behind");
+        assert!(claims_on_disk(&path).is_empty());
+        drop(ledger);
+    }
+
+    #[test]
+    fn readiness_stays_off_while_an_expired_claim_cannot_be_recorded() {
+        let scratch = ScratchDir::new("ledger-probe-abandoned");
+        let path = scratch.join("calls.jsonl");
+        let ledger = Ledger::open(&path).expect("ledger");
+        ledger.inner.flusher.store(true, Ordering::Release);
+        plant_expired(&path, 6);
+        inject(&ledger, WriteFault::Sync);
+        inject(&ledger, WriteFault::Sync);
+        assert!(ledger.reserve(1, 100).is_err());
+        assert!(
+            !ledger.recover_if_unhealthy(),
+            "the claim still cannot be recorded"
+        );
+        ledger.inner.forget_last_recovery();
+        assert!(ledger.recover_if_unhealthy());
+        assert_eq!(rows_with_status(&path, "error:ownserp.abandoned"), 1);
+        ledger.inner.flusher.store(false, Ordering::Release);
+        drop(ledger);
+    }
+
+    #[test]
+    fn a_flush_waits_for_a_writer_that_has_already_drained_the_queue() {
+        let scratch = ScratchDir::new("ledger-flush-mid-write");
+        let path = scratch.join("calls.jsonl");
+        let ledger = Ledger::open(&path).expect("ledger");
+        assert!(
+            !ledger.inner.has_work(),
+            "the queue is empty, as it is while a writer holds its rows"
+        );
+        let writer = exclusive_holder(&path);
+        let (flushed, early) = finishes_under_a_held_lock(writer, || ledger.flush());
+        assert!(
+            !early,
+            "flush returned while the writer held the ledger lock"
+        );
+        flushed.expect("flush");
         drop(ledger);
     }
 

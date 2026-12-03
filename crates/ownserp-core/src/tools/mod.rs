@@ -16,8 +16,8 @@ use crate::config::Settings;
 use crate::error::{Error, Result};
 use crate::projection::MAX_RESULT_BYTES;
 use crate::tools::args::{
-    BatchArgs, LensArgs, LocationsArgs, ResolveArgs, ReviewsArgs, ScrapeArgs, SearchArgs,
-    StatusArgs, UsageArgs,
+    AutocompleteArgs, BatchArgs, LensArgs, LocationsArgs, ResolveArgs, ReviewsArgs, ScrapeArgs,
+    SearchArgs, StatusArgs, UsageArgs,
 };
 use crate::tools::specs::{ToolKind, ToolSpec};
 
@@ -39,6 +39,7 @@ pub fn catalog() -> Result<Vec<Tool>> {
 fn build_tool(spec: &'static ToolSpec) -> Result<Tool> {
     let schema = match spec.kind {
         ToolKind::Search => input_schema::<SearchArgs>()?,
+        ToolKind::Autocomplete => input_schema::<AutocompleteArgs>()?,
         ToolKind::Reviews => input_schema::<ReviewsArgs>()?,
         ToolKind::Lens => input_schema::<LensArgs>()?,
         ToolKind::Scrape => input_schema::<ScrapeArgs>()?,

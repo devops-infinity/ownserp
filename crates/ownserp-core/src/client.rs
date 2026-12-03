@@ -3,14 +3,17 @@ use std::time::Duration;
 
 use reqwest::Response;
 use reqwest::header::{CONTENT_TYPE, HeaderValue};
+use rustls::pki_types::CertificateDer;
 use secrecy::{ExposeSecret, SecretString};
 use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
 use url::Url;
 
+use crate::capped_body::{CappedBody, read_body_capped};
 use crate::config::Settings;
 use crate::cost::{Endpoint, Host};
-use crate::error::{Error, Result};
+use crate::error::{CALLING_SERPER, Error, READING_SERPER, Result};
+use crate::projection::sanitize_value;
 use crate::text::{self, MESSAGE_CHARS};
 
 const MAX_UPSTREAM_BYTES: usize = 4 * 1024 * 1024;
@@ -24,6 +27,53 @@ pub(crate) const HEALTH_PATH: &str = "/health";
 const ACCOUNT_PATH: &str = "/account";
 const API_KEY_HEADER: &str = "X-API-KEY";
 const SCRUBBED_KEY: &str = "[redacted]";
+
+/// What a probe of the Serper health route found.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum HealthProbe {
+    /// Serper answered with a success status and this JSON body, sanitized.
+    Answered(Value),
+    /// Serper answered with a status that is not a success.
+    Rejected {
+        /// HTTP status of the answer.
+        status: u16,
+    },
+    /// The probe could not be sent, or its answer could not be read.
+    Failed {
+        /// What went wrong.
+        reason: String,
+    },
+    /// The caller cancelled the probe.
+    Cancelled,
+}
+
+/// What a probe of the Serper account route found.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum AccountProbe {
+    /// No API key is attached to this client, so nothing was sent.
+    NoKey,
+    /// Serper answered.
+    Answered {
+        /// HTTP status of the answer.
+        status: u16,
+        /// Credit balance, when a success answer names one.
+        credits: Option<u64>,
+    },
+    /// The probe could not be sent, or its answer could not be read.
+    Failed {
+        /// What went wrong.
+        reason: String,
+    },
+    /// The caller cancelled the probe.
+    Cancelled,
+}
+
+enum Unsent {
+    Cancelled,
+    Failed(String),
+}
 
 /// HTTP client for the Serper API that attaches the API key and applies the request timeouts.
 #[derive(Clone)]
@@ -197,43 +247,62 @@ impl SerperClient {
         Duration::from_secs(endpoint.request_timeout_secs(self.request_timeout_secs))
     }
 
-    /// Reads the Serper health route; returns its JSON body, or None when the probe fails or is cancelled.
-    pub async fn health(&self, cancellation: &CancellationToken) -> Option<Value> {
+    /// Reads the Serper health route.
+    pub async fn health(&self, cancellation: &CancellationToken) -> HealthProbe {
         let url = format!("{}{HEALTH_PATH}", self.base_for(Host::Api));
         let request = self
             .http
             .get(&url)
             .timeout(Duration::from_secs(HEALTH_TIMEOUT_SECS));
-        let response = probe(request, cancellation, "health").await?;
+        let response = match probe(request, cancellation, "health").await {
+            Ok(response) => response,
+            Err(Unsent::Cancelled) => return HealthProbe::Cancelled,
+            Err(Unsent::Failed(reason)) => return HealthProbe::Failed { reason },
+        };
         if !response.status().is_success() {
-            return None;
+            let status = response.status().as_u16();
+            tracing::warn!(probe = "health", status, "the probe was refused");
+            return HealthProbe::Rejected { status };
         }
-        probe_body(response, "health").await
+        match probe_body(response, "health").await {
+            Ok(body) => HealthProbe::Answered(sanitize_value(&body)),
+            Err(reason) => HealthProbe::Failed { reason },
+        }
     }
 
-    /// Asks Serper for the account; returns the HTTP status and the credit balance when the body names one, or None when no key is set or the probe fails.
-    pub async fn account_probe(
-        &self,
-        cancellation: &CancellationToken,
-    ) -> Option<(u16, Option<u64>)> {
-        let api_key = self.attached_key()?;
+    /// Asks Serper for the account and its credit balance.
+    pub async fn account_probe(&self, cancellation: &CancellationToken) -> AccountProbe {
+        let Some(api_key) = self.attached_key() else {
+            return AccountProbe::NoKey;
+        };
         let url = format!("{}{ACCOUNT_PATH}", self.base_for(Host::Google));
         let request = self
             .http
             .get(&url)
             .header(API_KEY_HEADER, api_key.clone())
             .timeout(Duration::from_secs(HEALTH_TIMEOUT_SECS));
-        let response = probe(request, cancellation, "account").await?;
+        let response = match probe(request, cancellation, "account").await {
+            Ok(response) => response,
+            Err(Unsent::Cancelled) => return AccountProbe::Cancelled,
+            Err(Unsent::Failed(reason)) => return AccountProbe::Failed { reason },
+        };
         let status = response.status().as_u16();
         if !(200..300).contains(&status) {
-            return Some((status, None));
+            return AccountProbe::Answered {
+                status,
+                credits: None,
+            };
         }
-        let body = probe_body(response, "account").await?;
-        let credits = body
-            .get("credits")
-            .or_else(|| body.get("balance"))
-            .and_then(Value::as_u64);
-        Some((status, credits))
+        match probe_body(response, "account").await {
+            Ok(body) => AccountProbe::Answered {
+                status,
+                credits: body
+                    .get("credits")
+                    .or_else(|| body.get("balance"))
+                    .and_then(Value::as_u64),
+            },
+            Err(reason) => AccountProbe::Failed { reason },
+        }
     }
 
     async fn send_with_retry<F>(
@@ -267,14 +336,18 @@ impl SerperClient {
                     };
                 }
                 Err(error) => {
-                    if attempt < MAX_ATTEMPTS && retryable_error(&error) {
-                        pause(attempt, cancellation).await?;
+                    // A stop during this pause keeps the connect error: nothing was sent, so nothing was billed.
+                    if attempt < MAX_ATTEMPTS
+                        && retryable_error(&error)
+                        && pause(attempt, cancellation).await.is_ok()
+                        && !cancellation.is_cancelled()
+                    {
                         continue;
                     }
                     if error.is_connect() {
                         return Err(Error::connect_failed(error));
                     }
-                    return Err(Error::network("calling Serper", error));
+                    return Err(Error::network(CALLING_SERPER, error));
                 }
             }
         }
@@ -285,44 +358,51 @@ async fn probe(
     request: reqwest::RequestBuilder,
     cancellation: &CancellationToken,
     name: &str,
-) -> Option<Response> {
+) -> std::result::Result<Response, Unsent> {
     let sent = tokio::select! {
         result = request.send() => result,
         () = cancellation.cancelled() => {
             tracing::warn!(probe = name, "the probe was cancelled");
-            return None;
+            return Err(Unsent::Cancelled);
         }
     };
-    match sent {
-        Ok(response) => Some(response),
-        Err(error) => {
-            tracing::warn!(probe = name, %error, "the probe could not be sent");
-            None
-        }
-    }
+    sent.map_err(|error| {
+        let reason = probe_reason(&error.without_url());
+        tracing::warn!(probe = name, %reason, "the probe could not be sent");
+        Unsent::Failed(reason)
+    })
 }
 
-async fn probe_body(response: Response, name: &str) -> Option<Value> {
+async fn probe_body(response: Response, name: &str) -> std::result::Result<Value, String> {
     let bytes = match read_capped(response).await {
         Ok((_, bytes)) => bytes,
         Err(error) => {
-            tracing::warn!(probe = name, %error, "the probe body could not be read");
-            return None;
+            let reason = probe_reason(&error);
+            tracing::warn!(probe = name, %reason, "the probe body could not be read");
+            return Err(reason);
         }
     };
-    match serde_json::from_slice(&bytes) {
-        Ok(body) => Some(body),
-        Err(error) => {
-            tracing::warn!(probe = name, %error, "the probe body is not JSON");
-            None
-        }
+    serde_json::from_slice(&bytes).map_err(|error| {
+        tracing::warn!(probe = name, %error, "the probe body is not JSON");
+        "the answer is not JSON".to_owned()
+    })
+}
+
+fn probe_reason(error: &(dyn std::error::Error + 'static)) -> String {
+    let mut reason = error.to_string();
+    let mut current = error.source();
+    while let Some(cause) = current {
+        reason.push_str(": ");
+        reason.push_str(&cause.to_string());
+        current = cause.source();
     }
+    text::clean(&reason, MESSAGE_CHARS)
 }
 
 fn key_header(api_key: &SecretString) -> Result<HeaderValue> {
     let mut header = HeaderValue::from_str(api_key.expose_secret()).map_err(|_| {
         Error::Config(
-            "SERPER_API_KEY holds a character an HTTP header cannot carry; copy the key again"
+            "the Serper API key holds a character an HTTP header cannot carry; copy the key again"
                 .into(),
         )
     })?;
@@ -440,33 +520,21 @@ async fn read_response(response: Response, scrub: impl Fn(&str) -> String) -> Re
     })
 }
 
-async fn read_capped(mut response: Response) -> Result<(u16, Vec<u8>)> {
+async fn read_capped(response: Response) -> Result<(u16, Vec<u8>)> {
     let status = response.status().as_u16();
-    if let Some(length) = response.content_length()
-        && length > MAX_UPSTREAM_BYTES as u64
-    {
-        return Err(Error::Upstream {
-            status,
-            message: format!(
-                "upstream announced {length} bytes, above the {MAX_UPSTREAM_BYTES} byte cap"
-            ),
-        });
-    }
-    let mut buffer = Vec::new();
-    while let Some(chunk) = response
-        .chunk()
+    let refused = |message| Err(Error::Upstream { status, message });
+    match read_body_capped(response, MAX_UPSTREAM_BYTES)
         .await
-        .map_err(|error| Error::network("reading the Serper response", error))?
+        .map_err(|error| Error::network(READING_SERPER, error))?
     {
-        if buffer.len().saturating_add(chunk.len()) > MAX_UPSTREAM_BYTES {
-            return Err(Error::Upstream {
-                status,
-                message: format!("upstream body passed the {MAX_UPSTREAM_BYTES} byte cap"),
-            });
-        }
-        buffer.extend_from_slice(&chunk);
+        CappedBody::Whole(body) => Ok((status, body)),
+        CappedBody::Announced(length) => refused(format!(
+            "upstream announced {length} bytes, above the {MAX_UPSTREAM_BYTES} byte cap"
+        )),
+        CappedBody::Overran => refused(format!(
+            "upstream body passed the {MAX_UPSTREAM_BYTES} byte cap"
+        )),
     }
-    Ok((status, buffer))
 }
 
 fn status_text(code: u16) -> &'static str {
@@ -489,7 +557,7 @@ pub(crate) fn tls_client_config() -> Result<rustls::ClientConfig> {
     let mut roots = rustls::RootCertStore::empty();
     roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
     let native = rustls_native_certs::load_native_certs();
-    let _ = roots.add_parsable_certificates(native.certs);
+    add_platform_roots(&mut roots, native.certs, &native.errors);
     if roots.is_empty() {
         return Err(Error::Config(
             "no TLS root certificates could be loaded; install ca-certificates or use the release binary"
@@ -501,6 +569,23 @@ pub(crate) fn tls_client_config() -> Result<rustls::ClientConfig> {
         .with_no_client_auth();
     config.alpn_protocols = vec![b"http/1.1".to_vec()];
     Ok(config)
+}
+
+fn add_platform_roots(
+    roots: &mut rustls::RootCertStore,
+    certs: Vec<CertificateDer<'static>>,
+    errors: &[impl std::fmt::Display],
+) {
+    for error in errors {
+        tracing::warn!(%error, "a platform certificate could not be loaded");
+    }
+    let (_, ignored) = roots.add_parsable_certificates(certs);
+    if ignored > 0 {
+        tracing::warn!(
+            ignored,
+            "platform certificates could not be parsed and were ignored"
+        );
+    }
 }
 
 #[cfg(test)]
@@ -775,6 +860,26 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_cancel_during_the_connect_retry_pause_stays_a_connect_failure() {
+        let closed = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let port = closed.local_addr().expect("address").port();
+        drop(closed);
+        let client = SerperClient::with_base_url(&settings(), &format!("http://127.0.0.1:{port}"))
+            .expect("client");
+        let cancellation = CancellationToken::new();
+        let body = json!({"q": "x"});
+        // The refusal is immediate and the first pause lasts at least 250 ms.
+        let (outcome, ()) =
+            tokio::join!(client.post(Endpoint::Search, &body, &cancellation), async {
+                tokio::time::sleep(Duration::from_millis(150)).await;
+                cancellation.cancel();
+            });
+        let error = outcome.expect_err("nothing listens");
+        assert!(matches!(error, Error::ConnectFailed { .. }), "{error:?}");
+        assert!(error.is_unbilled());
+    }
+
+    #[tokio::test]
     async fn the_serper_client_connects_directly_and_ignores_proxy_variables() {
         use wiremock::matchers::{method, path};
         use wiremock::{Mock, MockServer, ResponseTemplate};
@@ -784,7 +889,7 @@ mod tests {
             direct_probe::assert_a_proxied_client_fails(&health).await;
             let client = SerperClient::with_base_url(&settings(), &upstream).expect("client");
             let answer = client.health(&CancellationToken::new()).await;
-            assert_eq!(answer, Some(json!({"status": "ok"})));
+            assert_eq!(answer, HealthProbe::Answered(json!({"status": "ok"})));
             return;
         }
         let server = MockServer::start().await;
@@ -809,6 +914,73 @@ mod tests {
             1,
             "only the direct request reaches the upstream"
         );
+    }
+
+    #[tokio::test]
+    async fn a_health_answer_is_sanitized_before_any_caller_sees_it() {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::path(HEALTH_PATH))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200)
+                    .set_body_json(json!({"status": "o\u{7f}k\u{9b}\u{202e}"})),
+            )
+            .mount(&server)
+            .await;
+        let client = SerperClient::with_base_url(&settings(), &server.uri()).expect("client");
+        assert_eq!(
+            client.health(&CancellationToken::new()).await,
+            HealthProbe::Answered(json!({"status": "ok"}))
+        );
+    }
+
+    #[tokio::test]
+    async fn a_probe_tells_no_key_cancellation_failure_and_an_answer_apart() {
+        let server = upstream_answering("GET", HEALTH_PATH, 502).await;
+        let client = SerperClient::with_base_url(&settings(), &server.uri()).expect("client");
+        assert_eq!(
+            client.health(&CancellationToken::new()).await,
+            HealthProbe::Rejected { status: 502 }
+        );
+        let cancelled = CancellationToken::new();
+        cancelled.cancel();
+        assert_eq!(client.health(&cancelled).await, HealthProbe::Cancelled);
+        assert_eq!(
+            client.account_probe(&cancelled).await,
+            AccountProbe::Cancelled
+        );
+        let closed = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let port = closed.local_addr().expect("address").port();
+        drop(closed);
+        let unreachable =
+            SerperClient::with_base_url(&settings(), &format!("http://127.0.0.1:{port}"))
+                .expect("client");
+        let failed = unreachable.account_probe(&CancellationToken::new()).await;
+        assert!(
+            matches!(&failed, AccountProbe::Failed { reason } if reason.starts_with("error sending request")),
+            "{failed:?}"
+        );
+        let foreign =
+            SerperClient::with_base_url(&settings(), "https://example.org").expect("client");
+        assert_eq!(
+            foreign.account_probe(&CancellationToken::new()).await,
+            AccountProbe::NoKey
+        );
+    }
+
+    #[test]
+    fn every_platform_certificate_problem_is_warned() {
+        let mut roots = rustls::RootCertStore::empty();
+        let warnings = crate::audit::capture::warnings_during(|| {
+            add_platform_roots(
+                &mut roots,
+                vec![CertificateDer::from(vec![0_u8; 4])],
+                &["the store file is unreadable"],
+            );
+        });
+        assert_eq!(warnings.len(), 2, "{warnings:?}");
+        assert_eq!(warnings[0]["error"], "the store file is unreadable");
+        assert_eq!(warnings[1]["ignored"], "1");
+        assert!(roots.is_empty());
     }
 
     #[tokio::test]

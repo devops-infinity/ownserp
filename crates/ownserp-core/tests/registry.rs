@@ -156,6 +156,18 @@ fn the_batch_tool_appears_only_when_enabled() {
         .iter()
         .find(|tool| tool.name == "batch")
         .expect("batch is listed once enabled");
+    let description = batch.description.as_deref().expect("description");
+    for switch in [
+        "enable_batch = true",
+        "OWNSERP_ENABLE_BATCH=true",
+        "`ownserp serve --enable-batch`",
+    ] {
+        assert!(description.contains(switch), "{switch}: {description}");
+    }
+    assert!(
+        !description.contains("or the --enable-batch flag"),
+        "{description}"
+    );
     let annotations = batch.annotations.as_ref().expect("annotations");
     assert_eq!(
         annotations.read_only_hint,
@@ -249,6 +261,27 @@ fn every_input_schema_stays_under_the_size_cap() {
             tool.name
         );
     }
+}
+
+#[test]
+fn autocomplete_publishes_only_the_arguments_it_accepts() {
+    let catalog = tool_catalog().expect("catalog");
+    let autocomplete = catalog
+        .iter()
+        .find(|tool| tool.name == "autocomplete")
+        .expect("autocomplete");
+    let names: BTreeSet<&str> = autocomplete
+        .input_schema
+        .get("properties")
+        .and_then(Value::as_object)
+        .expect("properties")
+        .keys()
+        .map(String::as_str)
+        .collect();
+    assert_eq!(
+        names,
+        BTreeSet::from(["q", "gl", "hl", "resolveLinks", "fields", "resultText"])
+    );
 }
 
 #[test]

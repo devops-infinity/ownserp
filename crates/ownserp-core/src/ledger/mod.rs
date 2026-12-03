@@ -30,6 +30,7 @@ const LOCK_WAIT_LIMIT: Duration = Duration::from_secs(5);
 const RECOVERY_INTERVAL: Duration = Duration::from_secs(2);
 const LEDGER_FILE: &str = "calls.jsonl";
 const ARGS_KEY_FILE: &str = "args.key";
+pub(crate) const ARGS_KEY_LOCK_FILE: &str = "args.key.lock";
 
 /// Ledger totals for one tool.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -67,7 +68,7 @@ pub struct CallRecord {
     pub args_hash: String,
     /// Credits the call was expected to cost before it ran.
     pub credits_estimated: u32,
-    /// Credits Serper reported for the call, when it reported them.
+    /// Credits charged for the call when known, from Serper or set by ownserp; when None the estimate counts.
     pub credits_actual: Option<u32>,
     /// Price multiplier for the call: 1 for a single call, higher for a batch.
     pub batch_multiplier: u32,
@@ -163,7 +164,7 @@ pub enum LedgerState {
     Foreign,
     /// The path is a link, a directory, or a file this user cannot read and write.
     NotRegular,
-    /// Another process held the ledger lock past the wait limit.
+    /// Another process held the ledger lock past the wait limit, or the file system refused the lock.
     Busy,
 }
 
@@ -489,7 +490,7 @@ impl BudgetView {
     }
 }
 
-/// Append-only, hash-chained log of every tool call, locked so several processes can share it.
+/// Append-only, hash-chained log of recorded tool calls, shared across processes; unknown, disabled, and unparsable calls write no row.
 #[derive(Clone, Debug)]
 pub struct Ledger {
     inner: Arc<Inner>,
@@ -796,7 +797,10 @@ impl Ledger {
     /// Writes every queued row; fails when any work is left unfinished.
     pub fn flush(&self) -> Result<()> {
         if !self.inner.has_work() {
-            return Ok(());
+            self.inner.wait_for_writer()?;
+            if !self.inner.has_work() {
+                return Ok(());
+            }
         }
         let written = self.inner.write_queued(None, None, self.inner.deadline());
         self.inner.note_write(&written);

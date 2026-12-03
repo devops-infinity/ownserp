@@ -7,11 +7,10 @@ use super::record::{
     Attempt, Payload, args_hash, finish_free, measure, placeholder_cost, recorded, shaped,
     tool_result, usd_text,
 };
-use crate::client::HEALTH_PATH;
+use crate::client::{AccountProbe, HEALTH_PATH, HealthProbe};
 use crate::cost::usd_for_credits;
-use crate::error::{Error, Result};
+use crate::error::{Error, HEALTH_RETRY_REMEDY, Result, code};
 use crate::ledger::{BudgetView, Totals};
-use crate::projection;
 use crate::response::{LedgerHealth, StatusOutput, ToolUsage, UsageOutput};
 use crate::text::{self, LABEL_CHARS};
 use crate::tools::args::{StatusArgs, UsageArgs};
@@ -25,19 +24,21 @@ pub(super) async fn status(
     let hashed = args_hash(ctx, &Value::Object(Map::new()))?;
     let attempt = Attempt::new(STATUS_TOOL, HEALTH_PATH, &hashed, 0);
     let outcome = match ctx.client.health(cancellation).await {
-        Some(answer) => Ok(answer),
-        None if cancellation.is_cancelled() => Err(Error::Cancelled),
-        None => Err(Error::Upstream {
-            status: 503,
-            message: "api.serper.dev/health did not answer".to_owned(),
-        }),
+        HealthProbe::Answered(answer) => Ok(answer),
+        HealthProbe::Cancelled => Err(Error::Cancelled),
+        HealthProbe::Rejected { status } => Err(health_failure(format!(
+            "api.serper.dev/health answered {status}"
+        ))),
+        HealthProbe::Failed { reason } => Err(health_failure(format!(
+            "api.serper.dev/health did not answer: {reason}"
+        ))),
     };
     let health = recorded(ctx, &attempt, outcome).await?;
     let service_status = health
         .get("status")
         .and_then(Value::as_str)
         .map(|raw| text::clean(raw, LABEL_CHARS));
-    let info = health.get("info").map(projection::sanitize_value);
+    let info = health.get("info").cloned();
     let response_bytes = measure(&health)?;
     let output = StatusOutput {
         status: service_status.clone(),
@@ -52,6 +53,14 @@ pub(super) async fn status(
         )
     })
     .await
+}
+
+fn health_failure(message: String) -> Error {
+    Error::Refused {
+        code: code::UPSTREAM_FAILED,
+        message,
+        remedy: HEALTH_RETRY_REMEDY,
+    }
 }
 
 pub(super) async fn usage(
@@ -236,21 +245,20 @@ async fn live_balance(
     ctx: &ToolContext,
     cancellation: &CancellationToken,
 ) -> (Option<u64>, Option<String>) {
-    match ctx.client.account_probe(cancellation).await {
-        None => (
-            None,
-            Some("not read: no API key is attached to this client".to_owned()),
-        ),
-        Some((_, Some(credits))) => (Some(credits), None),
-        Some((status, None)) if !(200..300).contains(&status) => (
-            None,
-            Some(format!("not read: the account probe answered {status}")),
-        ),
-        Some((_, None)) => (
-            None,
-            Some("not read: the account probe carried no credit balance".to_owned()),
-        ),
-    }
+    let unread = match ctx.client.account_probe(cancellation).await {
+        AccountProbe::Answered {
+            credits: Some(credits),
+            ..
+        } => return (Some(credits), None),
+        AccountProbe::NoKey => "no API key is attached to this client".to_owned(),
+        AccountProbe::Cancelled => "the account probe was cancelled".to_owned(),
+        AccountProbe::Failed { reason } => format!("the account probe failed: {reason}"),
+        AccountProbe::Answered { status, .. } if !(200..300).contains(&status) => {
+            format!("the account probe answered {status}")
+        }
+        AccountProbe::Answered { .. } => "the account probe carried no credit balance".to_owned(),
+    };
+    (None, Some(format!("not read: {unread}")))
 }
 
 fn ledger_health(ctx: &ToolContext, stale: bool) -> LedgerHealth {

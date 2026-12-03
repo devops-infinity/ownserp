@@ -27,7 +27,7 @@ ownserp serve --http --bind 127.0.0.1:9000 --bearer-token-file /etc/ownserp/toke
 - A bind beyond loopback needs a bearer token and `session_budget_credits`, or the server refuses to start with `ownserp.config_error`. So does a loopback bind with an `allowed_hosts` entry that is not a loopback name, because callers beyond this machine reach it by that name; the message then names the setting that brought them, such as `OWNSERP_ALLOWED_HOSTS names the host serp.internal.example`. The message names every missing setting at once. `per_call_credit_ceiling` stays optional, and `ownserp doctor --http` warns when it is missing on such a server.
 - At startup the server logs a warning when `require_token` is off and no token is configured, so it runs open, when `session_budget_credits` is not set, and when the bind is `0.0.0.0` or `::` with no allowed hosts. The first two can only happen on a loopback bind with no outside allowed host, because every other server refuses to start without a token and a budget. A `per_call_credit_ceiling` alone does not count as a cap. `ownserp doctor` lists the same spending warning: `spending is not capped; set session_budget_credits to cap what all callers spend together, because per_call_credit_ceiling alone caps only one call`.
 - The startup work that touches files or the OS runs on a blocking thread, outside the async runtime: opening the ledger, loading the arguments key, and loading the TLS roots. This holds for stdio too.
-- `ownserp mcp-config --client <client> --url <URL>` prints a client entry for a running server. The token never appears in it: the entry refers to `OWNSERP_BEARER_TOKEN` in the client's environment, or holds a placeholder where the client cannot read a variable. A plain `http://` URL is accepted only for a loopback address (`127.0.0.1`, `localhost`, or `[::1]`) or a private IP literal in `10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`, `169.254.0.0/16`, `fc00::/7`, or `fe80::/10`. A hostname over `http://` is refused, `.local` and internal DNS names included, because a name can resolve anywhere; use `https://` or the address itself.
+- `ownserp mcp-config --client <client> --url <URL>` prints a client entry for a running server. The token never appears in it: the entry refers to `OWNSERP_BEARER_TOKEN` in the client's environment, or holds a placeholder where the client cannot read a variable. A plain `http://` URL is accepted only for a loopback address (`127.0.0.1`, `localhost`, or `[::1]`) or a private IP literal in `10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`, `169.254.0.0/16`, `fc00::/7`, or `fe80::/10`. Any other hostname over `http://` is refused, `.local` and internal DNS names included, because a name can resolve anywhere; use `https://` or the address itself.
 
 ### Container
 
@@ -73,7 +73,7 @@ ownserp token remove ci --yes
 - `token create <name>` prints the token, `ownserp_<id>_<secret>`, once on standard output and keeps only its SHA-256 hash. A line on standard error names the id and the expiry and says the token cannot be shown again. `--expires-in-days` takes 1 to 3650; without it the token never expires. `--json` adds the token to the JSON entry.
 - `token list` shows the id, name, status, creation time, and expiry of every token, never the token or its hash. The status is `active`, `expired`, or `revoked`.
 - `token revoke <id-or-name>` marks the token revoked and keeps the entry, so `token list` still shows it. `token remove <id-or-name> --yes` deletes the entry; without `--yes` it shows the entry and exits 2.
-- Every `token` command takes `--profile` and `--token-store`. They read and write only the store, so they need no API key and no running server. An unknown id or name, a taken or malformed name, and a bad expiry exit 2.
+- Every `token` command takes `--profile` and `--token-store`. They write only the store and need no API key and no running server. `token create` also reads the static token names, from `--bearer-token-file`, `OWNSERP_BEARER_TOKEN_FILE`, or `OWNSERP_BEARER_TOKENS`, so a new name cannot repeat one. Give it the same file as the server's `serve --bearer-token-file`. An unknown id or name, a taken or malformed name, and a bad expiry exit 2.
 - A running server checks the store file at most once a second and loads it again when it changed. A new token works, and a revoked, removed, or expired one stops working, within about one second, with no restart. A store that fails to load keeps the last good copy in use for up to 60 seconds and logs a warning at most once a minute; after that, every store token is refused until the store loads again, so a revocation cannot be lost to a broken file, and static tokens keep working. `/metrics` shows the state under `auth.tokenStore`, and `/readyz` answers `503` with `ownserp.token_store_unreadable` while store tokens are refused. A server that has seen a token keeps requiring one after the store empties.
 - To rotate a token, create the new one, move the client to it, then revoke the old one. `ownserp doctor` warns about each store token that expires within 7 days.
 
@@ -89,7 +89,7 @@ Every other route passes these checks, in this order:
 
 1. A request that carries an `Origin` header is refused with `403` and `ownserp.origin_refused`. Browsers send `Origin`, so the server never answers a web page.
 2. A `Host` header that is not on the allowed list is refused with `403` and `ownserp.host_refused`. So is a missing, malformed, or repeated `Host`.
-3. Unless `require_token` is off with no token configured, a missing, wrong, expired, or revoked token is refused with `401` and `ownserp.unauthorized`, plus `WWW-Authenticate: Bearer`. The four cases get the same answer. A locked address is refused with `429` and `ownserp.auth_rate_limited`. See Lockout below.
+3. Unless `require_token` is off with no token configured, a missing, wrong, expired, or revoked token is refused with `401` and `ownserp.unauthorized`, plus `WWW-Authenticate: Bearer`. The four cases get the same answer. A locked address that sends no correct token gets `429` with `ownserp.auth_rate_limited`, except that a wrong store-shaped token still gets `401`. See Lockout below.
 4. A caller past its rate limit is refused with `429` and `ownserp.rate_limited`, plus a `Retry-After` header. See Rate limit below. `/metrics` is not rate limited.
 5. When the server is full, the request is refused with `503` and `ownserp.busy`, plus `Retry-After: 1`.
 
@@ -101,13 +101,16 @@ The protected routes:
 
 Every answer carries `X-Content-Type-Options: nosniff`, `Cache-Control: no-store`, `X-Frame-Options: DENY`, and `Referrer-Policy: no-referrer`. Every request gets an `X-Request-Id` answer header. A client may send its own `X-Request-Id` of 1 to 128 letters, digits, `-`, `_`, or `.`, and the server keeps it. A `traceparent` header is read, and its trace id goes into the audit line.
 
+A wrong method on `/healthz`, `/startupz`, `/readyz`, or `/metrics` answers `405` with `Allow: GET, HEAD` and a problem body with `ownserp.bad_request`.
+
 ## Request limits
 
 - 256 connections at once. A client address may hold 16 of them. IPv6 addresses in one `/64` count as one address. The client address is the TCP peer address of the connection. Loopback peers are exempt from the per-address cap. Behind NAT, every client that leaves through one gateway shares one address, and with Docker's default bridge every outside client can arrive from the bridge gateway, so all of them share these 16 connections; publish the port with host networking, or give each heavy client its own address, when that is too few.
 - A connection over a cap is answered `503` with `ownserp.busy` and closed.
 - The request headers must arrive within 10 seconds, and the body within 30 seconds.
 - On a keep-alive connection the 10 second header timer starts again when an answer is flushed. A connection that then sends nothing is closed 10 seconds later.
-- A body may be at most 1 MiB. A larger REST body answers `413`.
+- A connection older than 10 minutes is closed after its next answer, which carries `Connection: close`.
+- A body may be at most 1 MiB. A larger body answers `413`, over REST and MCP, with or without a `Content-Length` header.
 - 128 requests may run at once. With a token store or more than one static token, one caller may hold at most 112 of them, so one caller cannot take every slot.
 - A connection whose client stops reading for 30 seconds is closed.
 - One tool call may take `request_timeout_secs` times 3 attempts, plus 1.25 seconds of backoff: 91.25 seconds with the default. `resolve` waits at least 90 seconds per attempt.
@@ -118,8 +121,8 @@ Every answer carries `X-Content-Type-Options: nosniff`, `Cache-Control: no-store
 - Five failed tokens from one client address within 60 seconds lock that address for 30 seconds. The client address is the TCP peer address of the connection, and no request header changes it. IPv6 addresses in one `/64` count as one.
 - Only a request that sends an `Authorization` header counts as a failure.
 - A token with the store shape, `ownserp_`, 8 lowercase hex characters, `_`, and 43 base64url characters, is always checked against the store, also from a locked address, and a wrong one never counts toward the lock, because its 256-bit secret cannot be guessed. So callers behind one NAT gateway or Docker's bridge gateway that use store tokens are never locked out by a neighbor or an attacker on that address.
-- A locked address gets `429` with `ownserp.auth_rate_limited` and a `Retry-After` header with the seconds left.
-- While the lock lasts, the server compares at most one other bearer token per second from that address: a static token or a value without the store shape. Every other such request in that second gets the same `429` and its token is not checked. A correct token on the compared request still passes, so a real caller with a static token that shares the address gets in within a second or two, and guessing is held to one try per second.
+- A locked address that sends no correct token gets `429` with `ownserp.auth_rate_limited` and a `Retry-After` header with the seconds left, except that a wrong store-shaped token still gets `401`. The body gives the same number as `retryAfterSecs`.
+- While the lock lasts, a correct token is admitted at once; only a wrong or missing token gets the 429. Wrong guesses are counted, logged at most once a minute, and do not extend the lock.
 - The server tracks at most 1,024 addresses and drops the oldest first.
 
 ## Rate limit
@@ -128,7 +131,7 @@ Every answer carries `X-Content-Type-Options: nosniff`, `Cache-Control: no-store
 - The caller is the bearer token name. Without tokens it is the client address, the TCP peer address of the connection, with IPv6 addresses in one `/64` counted as one.
 - `rate_limit_per_minute` sets the refill rate, 600 by default. A bucket holds one tenth of the rate, at least 10, so a caller may send that many requests at once before the rate applies. `0` turns the limit off.
 - A caller over its rate gets `429` with `ownserp.rate_limited`, `isRetryable: true`, and a `Retry-After` header with the whole seconds until one token refills. The body repeats it as `retryAfterSecs`.
-- The free tools (`status`, `locations`, `resolve`, `usage`) write a ledger row each, so this limit is what keeps one caller from filling the disk with them.
+- The free tools `status`, `locations`, and `resolve` write a ledger row each, so this limit is what keeps one caller from filling the disk with them. `usage` writes no row.
 - The server tracks at most 4,096 buckets. A full bucket is dropped first, because a new one starts full.
 
 ## Logs and the audit line
@@ -146,7 +149,7 @@ INFO ownserp::audit: tool call surface="http" caller="ci" tool="search" outcome=
 - `outcome` is `ok` or the error code.
 - `arguments` lists the argument names, never their values.
 
-A refused connection is logged at most once every 10 seconds, and a `503` from `/readyz` at most once a minute. `/metrics` counts every one.
+A refused connection is logged at most once every 10 seconds, and a `503` from `/readyz` at most once a minute. The warning for a missing or wrong bearer token is logged at most once a minute for the whole server, and the warning for an expired or revoked store token at most once a minute for each token. Each of those two lines carries `suppressed`, the number of lines held back since the last one. `/metrics` counts every one.
 
 ## Metrics
 
@@ -161,7 +164,7 @@ A refused connection is logged at most once every 10 seconds, and a `503` from `
 - `rateLimited`: requests refused by the rate limit.
 - `callers`: per token name, `requests`, `refused`, and `toolCalls`. `refused` counts every `429` and `503` the caller got, the rate limit included.
 - `readiness`: `ready`, and `problem` with the full error body when not ready.
-- `ledger`: `healthy`, `stale` (`true` when the totals are the last known snapshot or the budget could not be read with the other processes' claims; the second case is logged at most once a minute), `calls` (ledger rows, leaving out `abandoned` and `rows_lost` marker rows), `creditsSpent`, `tokensServed`, `tokensSaved`, `cacheHits`, `queued`, `queuedOldestSecs`, `lost`, `lostCredits`, and `reservations`. With a budget set it adds `budgetCredits`, `budgetRemaining`, `budgetHeldHere` (credits held by calls in flight in this process), and `budgetHeldElsewhere` (credits held by live claims of other processes on the same ledger). `budgetRemaining` subtracts the recorded credits, both held amounts, and the expired claims of other processes.
+- `ledger`: `healthy`, `stale` (`true` when the totals are the last known snapshot or the budget could not be read with the other processes' claims; the second case is logged at most once a minute), `calls` (ledger rows, leaving out `abandoned` and `rows_lost` marker rows), `creditsSpent`, `tokensServed`, `tokensSaved`, `cacheHits`, `queued`, `queuedOldestSecs`, `lost`, `lostCredits`, and `reservations`. With a budget set it adds `budgetCredits`, `budgetRemaining`, `budgetHeldHere` (credits held by calls in flight in this process), and `budgetHeldElsewhere` (credits held by live claims of other processes on the same ledger). `budgetRemaining` subtracts the recorded credits, both held amounts, and the expired claims of other processes. Ledger file figures are reused for one second; a failed read is not reused.
 - `ledger.reservations`: the reservation file's `state`, `absent`, `healthy`, or `damaged`. A healthy file adds `liveClaims`, `liveCredits`, `expiredClaims`, and `soonestExpirySecs`. A damaged one adds `reason` and `nextStep`.
 
 Any valid token can read `/metrics`, so every caller sees the counts of every other caller.
@@ -173,17 +176,17 @@ Any valid token can read `/metrics`, so every caller sees the counts of every ot
 - `ownserp.shutting_down`: the server is draining.
 - `ownserp.auth_missing`: no API key was found at startup.
 - `ownserp.ledger_fault`: the ledger failed its last write, or the reservation file could not be read or written. A readiness check on an unhealthy ledger tries to recover, at most once every 2 seconds, and readiness returns once a write succeeds. A check on a healthy ledger skips that step.
-- `ownserp.token_store_unreadable`: the token store has not loaded for over 60 seconds, so every store token is refused. A deployment with no token store never answers it. A readiness check while store tokens are refused loads the store again, at most once a second, and readiness returns once it loads, with no restart. A check while the store is fine reads no file.
+- `ownserp.token_store_unreadable`: the token store has not loaded for over 60 seconds, so every store token is refused. A deployment with no token store never answers it. Every readiness check that finds none of the other three cases checks the store again, at most once a second: it loads the file when it changed or when the last load failed. Probes alone therefore notice a broken store, and readiness returns once it loads, with no restart.
 
 The `503` body holds only the code. The detail goes to the log and to `readiness.problem` in `/metrics`. Its remedy follows the fault: for the reservation file it names `ownserp audit clear-reservations --yes`, for the ledger file it names `ownserp audit verify`, and for the token store it names `ownserp doctor`.
 
-On `SIGTERM`, `SIGHUP`, or Ctrl-C the server shuts down in steps:
+On Ctrl-C, SIGTERM, or SIGHUP the server shuts down in steps:
 
 1. `/readyz` turns `503`, and new connections are still accepted for 3 seconds so a load balancer can move away.
 2. The listener stops. Running calls get up to 10 seconds to finish.
 3. Calls still running are cancelled. A cancelled paid call is recorded at its estimate.
 4. Connections still open after 3 more seconds are closed.
-5. Ledger rows still queued in memory are written. A stdio session does the same when it ends, and so does a tool command before it returns. A second Ctrl-C during a tool command cancels the call, gives it 2 seconds to finish, then writes the queued rows for up to 2 more seconds and exits 130, with a warning line when rows stay queued.
+5. Ledger rows still queued in memory are written. A stdio session does the same when it ends, and so does a tool command before it returns. Ctrl-C, SIGTERM, or SIGHUP cancels a tool command's call: `130` for Ctrl-C, `143` for SIGTERM, `129` for SIGHUP, each with `ownserp.cancelled`. A second signal gives the call 2 seconds, writes queued rows for up to 2 more, and exits with that signal's code, with a warning line when rows stay queued. A call that ends within the first 2 seconds can exit with the first signal's code.
 
 ## The ledger
 
@@ -206,7 +209,7 @@ The commands:
 - `ownserp audit rotate` trims a partial last line first, verifies the chain, records the expired claims in `calls.reservations.jsonl` as `abandoned` rows at the end of that chain, and renames the file to `calls-<unix seconds>.jsonl`. It deletes nothing, and it keeps the live claims in `calls.reservations.jsonl`, so the credits of calls still in flight keep counting against the fresh chain. When the reservation file cannot be read, it leaves the file as it was, and its expired claims are recorded in the fresh chain later. The next write starts a fresh chain, and the session budget starts again at 0. A running server on Linux or macOS picks up the fresh chain on its next write. On Windows, restart it.
 - `ownserp audit rotate --archive-damaged` archives a `damaged_chain` or `foreign` ledger, such as one whose first row was cut short, and counts the good rows before the break. The archive keeps every row for review. It refuses a `newer_format` ledger and leaves the file in place. It also leaves the reservation file in place.
 - `ownserp audit remove` lists the files it would delete, one `would remove` line each, and exits 2 without deleting anything. With nothing to delete it says so and exits 0. When it cannot list the folder, it exits 1 and the message names the folder.
-- `ownserp audit remove --yes` takes the ledger lock, waiting up to 1 second, then deletes `calls.jsonl`, every `calls-*.jsonl` archive, `calls.reservations.jsonl` and `calls.reservations.jsonl.tmp`, `args.key`, and any temporary key file named `args.key.<pid>-<16 hex digits>`. Another file that only starts with `args.key.`, such as `args.key.old`, is kept. It names each file it removed. It runs without the lock only when `calls.jsonl` does not exist; when the ledger path exists but cannot be locked, such as a folder in its place, it removes nothing. A new key is made on the next call. When a running process holds the lock for the whole wait, it removes nothing and fails with `ownserp.ledger_fault` and exit code 1: `calls.jsonl is in use by a running ownserp process, so nothing was removed; stop the servers and commands that use this ledger, then run this again`.
+- `ownserp audit remove --yes` takes the ledger lock, waiting up to 1 second, then deletes `calls.jsonl`, every `calls-*.jsonl` archive, `calls.reservations.jsonl` and `calls.reservations.jsonl.tmp`, `args.key`, `args.key.lock`, and any temporary key file named `args.key.<pid>-<16 hex digits>`. Another file that only starts with `args.key.`, such as `args.key.old`, is kept. It names each file it removed. It runs without the lock only when `calls.jsonl` does not exist; when the ledger path exists but cannot be locked, such as a folder in its place, it removes nothing. A new key is made on the next call. When a running process holds the lock for the whole wait, it removes nothing and fails with `ownserp.ledger_fault` and exit code 1: `calls.jsonl is in use by a running ownserp process, so nothing was removed; stop the servers and commands that use this ledger, then run this again`.
 - `ownserp audit clear-reservations` lists `calls.reservations.jsonl` and its `.tmp` path, one `would remove` line each, then a line with the claims the file holds, such as `the reservation file holds 1 live claims (4 credits) and 1 expired claims (6 credits)`, or a line that says it is damaged. It exits 2 without deleting anything; with nothing to delete it says so and exits 0. The `.tmp` path is listed when a file, a link, or a folder sits there. With `--yes` it takes the ledger lock, deletes both, names each file it removed, and says how many claims the file held. Each running process that holds credits writes its claim again at its next heartbeat, within 60 seconds. When a running process holds the lock for the whole 1 second wait, it leaves the file and fails with `ownserp.ledger_fault` and exit code 1. It runs without the lock only when `calls.jsonl` does not exist. `--ledger-file` names another ledger; when it is not the default one, the next step it prints carries `--ledger-file <path>`. `--json` prints one shape for both runs: `removed`, `wouldRemove`, `note` (`null` until files are removed), and `claims`, which holds `state` with `liveClaims`, `liveCredits`, `expiredClaims`, and `expiredCredits`, or `reason` for a damaged file. Use it when a damaged reservation file refuses paid calls.
 
 Every audit command takes `--profile` and `--ledger-dir`, and reads only the ledger folder, so it works without an API key or a token.
@@ -217,11 +220,13 @@ Every audit command takes `--profile` and `--ledger-dir`, and reads only the led
 ownserp sbom --output ownserp.cdx.json
 ```
 
-`ownserp sbom` writes a CycloneDX 1.6 JSON bill of materials from `Cargo.lock`, on standard output or to `--output`. It finds the first `Cargo.lock` in the current folder or a folder above it, or reads `--lockfile`. It refuses, with exit code 2, a lock file whose `ownserp` version differs from the binary, and an `--output` file that exists unless `--force` is given.
+`ownserp sbom` writes a CycloneDX 1.6 JSON bill of materials from `Cargo.lock`, on standard output or to `--output`. It finds the first `Cargo.lock` in the current folder or a folder above it, or reads `--lockfile`. Each refusal exits 2, such as a missing lock file, a workspace with no `ownserp` package, a lock file whose `ownserp` version differs from the binary, an unsupported workspace member pattern, a bad `SOURCE_DATE_EPOCH`, or an `--output` file that exists without `--force`.
+
+The bill follows the CISA 2026 minimum elements as far as the lock file and manifests allow. It states the `pre-build` context and a `serialNumber` derived from its content. Producer and license come from the workspace manifests. A value the inputs do not give, including the SBOM author and the producer and license of third-party crates, is a property named `ownserp:sbom:author`, `ownserp:sbom:producer`, `ownserp:sbom:license`, or `ownserp:sbom:hash` with the value `unknown`. Hashes are the `.crate` archive checksums from `Cargo.lock`. The file carries no signature of its own.
 
 The bill lists only what ships: the crates reachable from the workspace members through their normal and build dependencies. Dev-dependencies, such as `wiremock`, and the crates only they pull in are left out.
 
-Every GitHub release attaches the bill for its version as `ownserp-X.Y.Z.cdx.json`. Its checksum is in `sha256.sum`, which the release signs with minisign as `sha256.sum.minisig`, so `minisign -Vm sha256.sum` and `grep "ownserp-X.Y.Z.cdx.json" sha256.sum | sha256sum --check` prove the file. `README.md` holds the public key.
+Every GitHub release attaches the bill for its version as `ownserp-X.Y.Z.cdx.json`. Its checksum is in `sha256.sum`, which the release signs with minisign as `sha256.sum.minisig`, so `minisign -Vm sha256.sum -P RWSPyQWAsXwP5vjgAFI/PAAtbFAd5tA4BlhyFrT+MCPNmE2J+jgT26kC` and `grep "ownserp-X.Y.Z.cdx.json" sha256.sum | sha256sum --check` prove the file. The key is the one in `minisign.pub`, which `README.md` shows too.
 
 ## Direct access
 

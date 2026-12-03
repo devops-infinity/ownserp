@@ -27,7 +27,7 @@ The boundary is the central rule. Behavior lives in `ownserp-core`. The binary p
 - `tools/specs.rs` holds `SPECS`, the one list of the 18 tools: name, title, description, kind, an optional Serper endpoint, and the output schema. A longer timeout, such as the 90 seconds of `resolve`, comes from the endpoint. `enabled_specs` drops `batch` unless `enable_batch` is on, and `free` marks the tools that cost nothing.
 - `tools/args.rs` holds one argument struct per tool kind. Each uses camelCase names and refuses unknown fields. Each builds the body Serper receives and checks every bound.
 - `tools/mod.rs` builds the MCP `Tool` list from `SPECS`: input schema, output schema, title, and annotations.
-- `tools/call/` runs one call: it checks the arguments, reserves the budget, reads the cache, calls Serper, resolves redirect links, shapes the result, and records the ledger row. Each ledger read and write runs on a blocking thread, off the async runtime.
+- `tools/call/` runs one call: it checks the arguments, reads the cache, reserves the budget, calls Serper, resolves redirect links, shapes the result, and records the ledger row. Each ledger read and write runs on a blocking thread, off the async runtime.
 - `tools/recovery.rs` builds the typed `nextCalls` that a failed call carries.
 - `projection/` shapes each Serper answer into the `minimal`, `standard`, or `full` result, caps text, and sanitizes every string.
 - `response.rs` holds the result types, including the `cost` object.
@@ -67,7 +67,7 @@ The boundary is the central rule. Behavior lives in `ownserp-core`. The binary p
 
 ### The binary
 
-- `tool.rs` builds one command per tool from the registry, turns flags or `--args` into arguments, prints the result or the error body, and flushes the ledger before it returns, or for up to 2 seconds after a second Ctrl-C.
+- `tool.rs` builds one command per tool from the registry, turns flags or `--args` into arguments, prints the result or the error body, and flushes the ledger before it returns, or for up to 2 seconds after a second stop signal.
 - `doctor.rs` prints every setting, lists every problem `serve` would raise, checks the ledger, the reservation file, `args.key`, and the token store, and probes the Serper API.
 - `config.rs` stores, shows, and removes the API key in the OS keychain.
 - `audit.rs` runs `audit verify`, `audit rotate`, `audit remove`, and `audit clear-reservations`.

@@ -3,7 +3,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use anyhow::{Context, bail};
+use anyhow::Context;
 use clap::Args;
 use ownserp_core::serde_json::{self, Map, Value, json};
 
@@ -13,6 +13,11 @@ use crate::output::{emit, write_output};
 
 const SPEC_VERSION: &str = "1.6";
 const LATEST_EPOCH: u64 = 253_402_300_799;
+const COMPONENT_GAPS: [(&str, &str); 3] = [
+    ("authors", "ownserp:sbom:producer"),
+    ("licenses", "ownserp:sbom:license"),
+    ("hashes", "ownserp:sbom:hash"),
+];
 
 #[derive(Debug, Args)]
 pub(crate) struct SbomArgs {
@@ -40,6 +45,7 @@ pub(crate) struct SbomArgs {
 struct Member {
     name: String,
     version: String,
+    authors: Vec<String>,
     license: Option<String>,
     description: Option<String>,
     dependencies: BTreeSet<String>,
@@ -146,7 +152,10 @@ fn workspace_members(root: &Path) -> anyhow::Result<Vec<Member>> {
     members.sort();
     members.dedup_by(|left, right| left.name == right.name);
     if members.is_empty() {
-        bail!("{} names no package", manifest_path.display());
+        return Err(CommandExit::usage(format!(
+            "{} names no package",
+            manifest_path.display()
+        )));
     }
     Ok(members)
 }
@@ -186,9 +195,9 @@ fn expand_pattern(root: &Path, pattern: &str) -> anyhow::Result<Vec<PathBuf>> {
     }
     let Some(parent) = pattern.strip_suffix("/*") else {
         if pattern.contains(['*', '?', '[']) {
-            bail!(
+            return Err(CommandExit::usage(format!(
                 "the workspace member pattern {pattern} is not supported; list the member folders or end the pattern with /*"
-            );
+            )));
         }
         return Ok(vec![root.join(pattern)]);
     };
@@ -213,10 +222,11 @@ fn member_of(
     shared: Option<&toml::Table>,
     path: &Path,
 ) -> anyhow::Result<Member> {
+    let refused = |problem: &str| CommandExit::usage(format!("{} has {problem}", path.display()));
     let package = manifest
         .get("package")
         .and_then(toml::Value::as_table)
-        .with_context(|| format!("{} has no [package] table", path.display()))?;
+        .ok_or_else(|| refused("no [package] table"))?;
     let field = |key: &str| match package.get(key) {
         Some(toml::Value::String(text)) => Some(text.clone()),
         Some(toml::Value::Table(table))
@@ -229,10 +239,19 @@ fn member_of(
         }
         _ => None,
     };
-    let name = field("name").with_context(|| format!("{} has no package name", path.display()))?;
+    let name = field("name").ok_or_else(|| refused("no package name"))?;
+    let author_table = match package.get("authors") {
+        Some(toml::Value::Table(table))
+            if table.get("workspace").and_then(toml::Value::as_bool) == Some(true) =>
+        {
+            inherited
+        }
+        _ => Some(package),
+    };
     Ok(Member {
         name,
         version: field("version").unwrap_or_else(|| "0.0.0".to_owned()),
+        authors: string_list(author_table, "authors"),
         license: field("license"),
         description: field("description"),
         dependencies: runtime_dependencies(manifest, shared),
@@ -333,25 +352,31 @@ fn build_document(lock_text: &str, members: &[Member], timestamp: &str) -> anyho
     let root = members
         .iter()
         .find(|member| member.name == env!("CARGO_PKG_NAME"))
-        .with_context(|| format!("the workspace has no {} package", env!("CARGO_PKG_NAME")))?;
+        .ok_or_else(|| {
+            CommandExit::usage(format!(
+                "the workspace has no {} package",
+                env!("CARGO_PKG_NAME")
+            ))
+        })?;
     let root_reference = purl(&root.name, &root.version);
     let versions = index_versions(packages);
     let (mut components, mut graph) =
         collect_components(packages, members, &versions, &root_reference);
     if !graph.contains_key(&root_reference) {
-        bail!(
+        return Err(CommandExit::usage(format!(
             "the lock file does not list {} {}; it does not belong to this workspace, or it needs cargo generate-lockfile",
-            root.name,
-            root.version
-        );
+            root.name, root.version
+        )));
     }
     prune_unreachable(&root_reference, &mut graph, &mut components);
-    Ok(json!({
+    let mut document = json!({
         "bomFormat": "CycloneDX",
         "specVersion": SPEC_VERSION,
+        "serialNumber": "",
         "version": 1,
         "metadata": {
             "timestamp": timestamp,
+            "lifecycles": [{ "phase": "pre-build" }],
             "tools": {
                 "components": [{
                     "type": "application",
@@ -360,10 +385,76 @@ fn build_document(lock_text: &str, members: &[Member], timestamp: &str) -> anyho
                 }],
             },
             "component": root_component(root, &root_reference),
+            // The author is whoever runs this command, and no input names that entity.
+            "properties": [unknown_property("ownserp:sbom:author")],
         },
         "components": components.into_values().collect::<Vec<Value>>(),
         "dependencies": dependency_entries(&graph),
-    }))
+    });
+    let content = serde_json::to_vec(&document).context("encoding the bill of materials")?;
+    if let Some(fields) = document.as_object_mut() {
+        fields.insert("serialNumber".to_owned(), json!(serial_number(&content)));
+    }
+    Ok(document)
+}
+
+// Derived from the content, so a repeat run with the same SOURCE_DATE_EPOCH keeps the serial.
+fn serial_number(content: &[u8]) -> String {
+    const OFFSET: u128 = 0x6c62_272e_07bb_0142_62b8_2175_6295_c58d;
+    const PRIME: u128 = 0x0000_0000_0100_0000_0000_0000_0000_013b;
+    let hash = content.iter().fold(OFFSET, |hash, byte| {
+        (hash ^ u128::from(*byte)).wrapping_mul(PRIME)
+    });
+    let kept = hash & !(0xf_u128 << 76) & !(0b11_u128 << 62);
+    let uuid = kept | (0x8_u128 << 76) | (0b10_u128 << 62);
+    format!(
+        "urn:uuid:{:08x}-{:04x}-{:04x}-{:04x}-{:012x}",
+        uuid >> 96,
+        (uuid >> 80) & 0xffff,
+        (uuid >> 64) & 0xffff,
+        (uuid >> 48) & 0xffff,
+        uuid & 0xffff_ffff_ffff
+    )
+}
+
+fn unknown_property(name: &str) -> Value {
+    json!({ "name": name, "value": "unknown" })
+}
+
+fn declare_unknowns(fields: &mut Map<String, Value>) {
+    let missing: Vec<Value> = COMPONENT_GAPS
+        .iter()
+        .filter(|(key, _)| !fields.contains_key(*key))
+        .map(|(_, name)| unknown_property(name))
+        .collect();
+    if !missing.is_empty() {
+        fields.insert("properties".to_owned(), Value::Array(missing));
+    }
+}
+
+fn contact(author: &str) -> Option<Value> {
+    let author = author.trim();
+    let (name, email) = author
+        .strip_suffix('>')
+        .and_then(|text| text.rsplit_once('<'))
+        .map_or((author, ""), |(name, email)| (name.trim(), email.trim()));
+    if name.is_empty() {
+        return None;
+    }
+    Some(if email.is_empty() {
+        json!({ "name": name })
+    } else {
+        json!({ "name": name, "email": email })
+    })
+}
+
+fn commit_identifier(source: &str) -> Option<String> {
+    let (_, commit) = source.strip_prefix("git+")?.rsplit_once('#')?;
+    (commit.len() == 40
+        && commit
+            .chars()
+            .all(|character| character.is_ascii_hexdigit()))
+    .then(|| format!("swh:1:rev:{}", commit.to_ascii_lowercase()))
 }
 
 fn index_versions(packages: &[toml::Value]) -> BTreeMap<&str, BTreeSet<&str>> {
@@ -448,6 +539,7 @@ fn root_component(root: &Member, root_reference: &str) -> Value {
     fields.insert("version".to_owned(), json!(root.version));
     fields.insert("purl".to_owned(), json!(root_reference));
     add_member_fields(&mut fields, root);
+    declare_unknowns(&mut fields);
     Value::Object(fields)
 }
 
@@ -507,6 +599,14 @@ fn add_member_fields(fields: &mut Map<String, Value>, member: &Member) {
     if let Some(description) = &member.description {
         fields.insert("description".to_owned(), json!(description));
     }
+    let authors: Vec<Value> = member
+        .authors
+        .iter()
+        .filter_map(|author| contact(author))
+        .collect();
+    if !authors.is_empty() {
+        fields.insert("authors".to_owned(), Value::Array(authors));
+    }
     if let Some(license) = &member.license {
         fields.insert("licenses".to_owned(), json!([{ "expression": license }]));
     }
@@ -547,6 +647,10 @@ fn component(
             json!([{ "type": kind, "url": url }]),
         );
     }
+    if let Some(identifier) = text_of(package, "source").and_then(commit_identifier) {
+        fields.insert("swhid".to_owned(), json!([identifier]));
+    }
+    declare_unknowns(&mut fields);
     Value::Object(fields)
 }
 
@@ -623,6 +727,7 @@ source = "git+https://github.com/acme/lib-git?branch=main#abc123"
         Member {
             name: name.to_owned(),
             version: version.to_owned(),
+            authors: Vec::new(),
             license: None,
             description: None,
             dependencies: BTreeSet::new(),
@@ -736,6 +841,165 @@ source = "git+https://github.com/acme/lib-git?branch=main#abc123"
         assert!(core.get("externalReferences").is_none());
     }
 
+    const ELEMENTS_LOCK: &str = r#"
+version = 4
+
+[[package]]
+name = "ownserp"
+version = "2.0.0"
+dependencies = ["lib-git", "serde"]
+
+[[package]]
+name = "lib-git"
+version = "0.3.0"
+source = "git+https://github.com/acme/lib-git?branch=main#0123456789ABCDEF0123456789abcdef01234567"
+
+[[package]]
+name = "serde"
+version = "1.0.200"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789"
+"#;
+
+    fn elements_document(timestamp: &str) -> Value {
+        let root = Member {
+            authors: vec![
+                "Ada Lovelace <ada@example.com>".to_owned(),
+                "Grace Hopper".to_owned(),
+            ],
+            license: Some("MIT".to_owned()),
+            dependencies: names(&["lib-git", "serde"]),
+            ..member("ownserp", "2.0.0")
+        };
+        build_document(ELEMENTS_LOCK, &[root], timestamp).expect("document")
+    }
+
+    #[test]
+    fn the_document_carries_each_minimum_element_or_says_it_is_unknown() {
+        let mut document = elements_document("2023-11-14T22:13:20Z");
+        let serial = document["serialNumber"].clone();
+        document
+            .as_object_mut()
+            .expect("object")
+            .insert("serialNumber".to_owned(), json!(""));
+        let content = serde_json::to_vec(&document).expect("content");
+        assert_eq!(serial, json!(serial_number(&content)));
+        let metadata = json!({
+            "timestamp": "2023-11-14T22:13:20Z",
+            "lifecycles": [{ "phase": "pre-build" }],
+            "tools": {
+                "components": [{
+                    "type": "application",
+                    "name": "ownserp",
+                    "version": env!("CARGO_PKG_VERSION"),
+                }],
+            },
+            "component": {
+                "type": "application",
+                "bom-ref": "pkg:cargo/ownserp@2.0.0",
+                "name": "ownserp",
+                "version": "2.0.0",
+                "purl": "pkg:cargo/ownserp@2.0.0",
+                "authors": [
+                    { "name": "Ada Lovelace", "email": "ada@example.com" },
+                    { "name": "Grace Hopper" }
+                ],
+                "licenses": [{ "expression": "MIT" }],
+                "properties": [{ "name": "ownserp:sbom:hash", "value": "unknown" }],
+            },
+            "properties": [{ "name": "ownserp:sbom:author", "value": "unknown" }],
+        });
+        let components = json!([
+            {
+                "type": "library",
+                "bom-ref": "pkg:cargo/lib-git@0.3.0",
+                "name": "lib-git",
+                "version": "0.3.0",
+                "purl": "pkg:cargo/lib-git@0.3.0",
+                "externalReferences": [
+                    { "type": "vcs", "url": "https://github.com/acme/lib-git" }
+                ],
+                "swhid": ["swh:1:rev:0123456789abcdef0123456789abcdef01234567"],
+                "properties": [
+                    { "name": "ownserp:sbom:producer", "value": "unknown" },
+                    { "name": "ownserp:sbom:license", "value": "unknown" },
+                    { "name": "ownserp:sbom:hash", "value": "unknown" }
+                ],
+            },
+            {
+                "type": "library",
+                "bom-ref": "pkg:cargo/serde@1.0.200",
+                "name": "serde",
+                "version": "1.0.200",
+                "purl": "pkg:cargo/serde@1.0.200",
+                "hashes": [{
+                    "alg": "SHA-256",
+                    "content": "abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789"
+                }],
+                "externalReferences": [{
+                    "type": "distribution",
+                    "url": "https://static.crates.io/crates/serde/serde-1.0.200.crate"
+                }],
+                "properties": [
+                    { "name": "ownserp:sbom:producer", "value": "unknown" },
+                    { "name": "ownserp:sbom:license", "value": "unknown" }
+                ],
+            }
+        ]);
+        let dependencies = json!([
+            { "ref": "pkg:cargo/lib-git@0.3.0", "dependsOn": [] },
+            {
+                "ref": "pkg:cargo/ownserp@2.0.0",
+                "dependsOn": ["pkg:cargo/lib-git@0.3.0", "pkg:cargo/serde@1.0.200"]
+            },
+            { "ref": "pkg:cargo/serde@1.0.200", "dependsOn": [] }
+        ]);
+        assert_eq!(
+            document,
+            json!({
+                "bomFormat": "CycloneDX",
+                "specVersion": "1.6",
+                "serialNumber": "",
+                "version": 1,
+                "metadata": metadata,
+                "components": components,
+                "dependencies": dependencies,
+            })
+        );
+    }
+
+    #[test]
+    fn the_serial_number_is_a_version_eight_uuid_of_the_content() {
+        assert_eq!(
+            serial_number(b""),
+            "urn:uuid:6c62272e-07bb-8142-a2b8-21756295c58d"
+        );
+        assert_eq!(
+            serial_number(b"a"),
+            "urn:uuid:d228cb69-6f1a-8caf-b891-2b704e4a8964"
+        );
+        let first = elements_document("2023-11-14T22:13:20Z");
+        let repeat = elements_document("2023-11-14T22:13:20Z");
+        let later = elements_document("2023-11-14T22:13:21Z");
+        assert_eq!(first["serialNumber"], repeat["serialNumber"]);
+        assert_ne!(first["serialNumber"], later["serialNumber"]);
+    }
+
+    #[test]
+    fn an_author_without_a_name_and_a_short_commit_are_not_claimed() {
+        assert_eq!(contact("<ada@example.com>"), None);
+        assert_eq!(contact("  "), None);
+        assert_eq!(contact("Ada <>"), Some(json!({ "name": "Ada" })));
+        assert_eq!(
+            commit_identifier("git+https://github.com/acme/lib-git#abc123"),
+            None
+        );
+        assert_eq!(
+            commit_identifier("registry+https://github.com/rust-lang/crates.io-index"),
+            None
+        );
+    }
+
     #[test]
     fn every_dependency_reference_is_a_declared_component() {
         let document = document();
@@ -816,6 +1080,32 @@ source = "git+https://github.com/acme/lib-git?branch=main#abc123"
     }
 
     #[test]
+    fn every_workspace_and_lock_file_refusal_is_a_usage_error() {
+        let root = scratch_folder("sbom", "refusals");
+        std::fs::write(root.join("Cargo.toml"), "[workspace]\n").expect("manifest");
+        let empty = workspace_members(&root).expect_err("no package");
+        let unsupported = expand_pattern(&root, "crates/a?p").expect_err("pattern");
+        let unlisted = build_document(
+            "version = 4\n",
+            &[member("ownserp", "2.0.0")],
+            "1970-01-01T00:00:00Z",
+        )
+        .context("building the bill of materials")
+        .expect_err("unlisted");
+        for (error, expected) in [
+            (empty, "names no package"),
+            (unsupported, "is not supported"),
+            (unlisted, "does not list ownserp 2.0.0"),
+        ] {
+            let exit = error.downcast_ref::<CommandExit>().expect("exit");
+            assert_eq!(exit.code, 2, "{expected}");
+            let message = exit.message.as_deref().unwrap_or_default();
+            assert!(message.contains(expected), "{message}");
+        }
+        std::fs::remove_dir_all(&root).expect("cleanup");
+    }
+
+    #[test]
     fn the_timestamp_follows_source_date_epoch() {
         assert_eq!(timestamp(Some("0")).expect("zero"), "1970-01-01T00:00:00Z");
         assert_eq!(timestamp(Some("")).expect("empty").len(), 20);
@@ -875,13 +1165,13 @@ source = "git+https://github.com/acme/lib-git?branch=main#abc123"
         let root = scratch_folder("sbom", "members");
         std::fs::write(
             root.join("Cargo.toml"),
-            "[workspace]\nmembers = [\"crates/*\", \"tools/helper\"]\nexclude = [\"crates/skip\"]\n\n[workspace.package]\nversion = \"3.1.0\"\nlicense = \"MIT\"\n",
+            "[workspace]\nmembers = [\"crates/*\", \"tools/helper\"]\nexclude = [\"crates/skip\"]\n\n[workspace.package]\nversion = \"3.1.0\"\nlicense = \"MIT\"\nauthors = [\"Ada Lovelace <ada@example.com>\"]\n",
         )
         .expect("root manifest");
         for (folder, manifest) in [
             (
                 "crates/app",
-                "[package]\nname = \"app\"\nversion.workspace = true\nlicense.workspace = true\ndescription = \"app\"\n",
+                "[package]\nname = \"app\"\nversion.workspace = true\nlicense.workspace = true\nauthors.workspace = true\ndescription = \"app\"\n",
             ),
             (
                 "crates/skip",
@@ -889,7 +1179,7 @@ source = "git+https://github.com/acme/lib-git?branch=main#abc123"
             ),
             (
                 "tools/helper",
-                "[package]\nname = \"helper\"\nversion = \"0.2.0\"\n",
+                "[package]\nname = \"helper\"\nversion = \"0.2.0\"\nauthors = [\"Grace Hopper\"]\n",
             ),
         ] {
             std::fs::create_dir_all(root.join(folder)).expect("folder");
@@ -901,11 +1191,15 @@ source = "git+https://github.com/acme/lib-git?branch=main#abc123"
             members,
             vec![
                 Member {
+                    authors: vec!["Ada Lovelace <ada@example.com>".to_owned()],
                     license: Some("MIT".to_owned()),
                     description: Some("app".to_owned()),
                     ..member("app", "3.1.0")
                 },
-                member("helper", "0.2.0"),
+                Member {
+                    authors: vec!["Grace Hopper".to_owned()],
+                    ..member("helper", "0.2.0")
+                },
             ]
         );
         std::fs::remove_dir_all(&root).expect("cleanup");

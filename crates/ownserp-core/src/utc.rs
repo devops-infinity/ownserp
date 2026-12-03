@@ -1,6 +1,6 @@
 use std::time::{SystemTime, UNIX_EPOCH};
 
-const SECONDS_PER_DAY: u64 = 86_400;
+pub(crate) const SECONDS_PER_DAY: u64 = 86_400;
 pub(crate) const LATEST_RFC3339_SECS: u64 = 253_402_300_799;
 
 /// Current time in Unix seconds, or 0 when the clock reads before 1970.
@@ -47,7 +47,7 @@ pub(crate) fn parse_rfc3339(text: &str) -> Option<u64> {
     if civil_from_days(days) != (year, month, day) {
         return None;
     }
-    let seconds = days * 86_400 + hour * 3_600 + minute * 60 + second;
+    let seconds = days * SECONDS_PER_DAY.cast_signed() + hour * 3_600 + minute * 60 + second;
     u64::try_from(seconds).ok()
 }
 

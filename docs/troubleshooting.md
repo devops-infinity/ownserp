@@ -14,7 +14,7 @@ A failed call carries one JSON body on every surface:
 - `causes`: the chain of underlying errors, for a network failure and for a key the keychain could not give.
 - `nextCalls`: typed calls that may help, such as a free `status` or `usage` call, or the same call with a smaller `num`.
 
-Over MCP the body is the `structuredContent` of a result with `isError: true`. Over REST it is an RFC 9457 `application/problem+json` body: `type` is `tag:DevOps,2026:ownserp:` plus the code without `ownserp.`, `title` is fixed for each code, `status` is the HTTP status, `detail` is the message, and the members above follow. On the command line it is printed on standard error, and the process exits with the code listed under Exit codes.
+Over MCP the body is the `structuredContent` of a result with `isError: true`. Over REST it is an RFC 9457 `application/problem+json` body: `type` is `tag:DevOps,2026:ownserp:` plus the code without `ownserp.`, `title` is fixed for each code (except `ownserp.bad_request`, which reads `Method not allowed` for a 405 and `Payload too large` for a 413), `status` is the HTTP status, `detail` is the message, and the members above follow. On the command line it is printed on standard error, and the process exits with the code listed under Exit codes.
 
 ## Error codes
 
@@ -28,7 +28,7 @@ The bearer token is missing, wrong, expired, or revoked; the answer is the same 
 
 ### `ownserp.tool_disabled`
 
-The tool exists, but a setting keeps it off. The only such tool is `batch`, which needs `enable_batch`. Set the profile key `enable_batch = true`, the variable `OWNSERP_ENABLE_BATCH=true`, or pass `serve --enable-batch`, then restart the server. REST status 403. Not retryable. Exit code 2.
+The tool exists, but a setting keeps it off. The only such tool is `batch`, which needs `enable_batch`. Set the profile key `enable_batch = true` or the variable `OWNSERP_ENABLE_BATCH=true`, which the server and the command line both read, or pass `ownserp serve --enable-batch`; restart a running server. REST status 403. Not retryable. Exit code 2.
 
 ### `ownserp.origin_refused`
 
@@ -61,7 +61,7 @@ Over HTTP the same code also means this server's own rate limit refused the requ
 
 ### `ownserp.auth_rate_limited`
 
-This client address sent five wrong tokens within 60 seconds and is locked for 30 seconds. Wait the seconds in `Retry-After`, then send a correct token. See Lockout, below. REST status 429. Retryable. Exit code 4.
+This client address sent five wrong tokens within 60 seconds and is locked for 30 seconds. `Retry-After` and `retryAfterSecs` both give the seconds left. Send a correct token, which is admitted at once. See Lockout, below. REST status 429. Retryable. Exit code 4.
 
 ### `ownserp.update_rate_limited`
 
@@ -92,11 +92,11 @@ The call ledger or its reservation file could not be read or written, or it is h
 3. Check that the file holds valid token store JSON. Restore it from a backup, or remove it and create the tokens again.
 4. Check that no store token has the name of a static token in `OWNSERP_BEARER_TOKENS` or the bearer token file. Rename the static token, or run `ownserp token remove <name> --yes` and create the store token again under another name.
 
-Each `/readyz` check while store tokens are refused loads the store again, at most once a second, so readiness returns within about one second of the fix, with no restart and no other traffic. Static tokens keep working meanwhile. See The token store is refused, below. REST status 503. Retryable. Exit code 1.
+Each `/readyz` check that finds no other problem checks the store again, at most once a second, so readiness returns within about one second of the fix, with no restart and no other traffic. Static tokens keep working meanwhile. See The token store is refused, below. REST status 503. Retryable. Exit code 1.
 
 ### `ownserp.cancelled`
 
-The call was cancelled: the client went away, the server shut down, or you pressed Ctrl-C. Send it again only when the work is still needed. A paid call may already have been billed, and it is recorded at its estimate. REST status 503. Not retryable. Exit code 130.
+The call was cancelled: the client went away, the server shut down, or you pressed Ctrl-C. A paid call may already have been billed, and it is recorded at its estimate, so check `usage` first. Send it again only when the work is still needed. REST status 503. Not retryable. Exit code 130, or 143 or 129 when SIGTERM or SIGHUP stopped a tool command.
 
 ### `ownserp.auth_failed`
 
@@ -108,7 +108,9 @@ The Serper account has no credits left. Top it up at https://serper.dev/dashboar
 
 ### `ownserp.upstream_failed`
 
-Serper or the network failed: a 5xx answer, another unexpected status, a redirect (which is never followed), a connection that never opened, or a network error after the request left. Call `status`, wait, and try once more. When it repeats, check https://serper.betteruptime.com. A 500, a 503, and a connection that never opened are retryable and recorded at 0 credits. A redirect or a 404 is recorded at 0 credits and is not retryable. Any other status, such as a 408, a 502 or 504 from a gateway in front of Serper, or another 4xx or 5xx, and a network error after the request left are not retryable: the call may already have been billed, so it is recorded at its estimate and counts against the budget, and the remedy says to call `usage` before you repeat it. REST status 502. Exit code 5.
+Serper or the network failed: a 5xx answer, another unexpected status, a redirect (which is never followed), a connection that never opened, or a network error after the request left. Call `status`, wait, and try once more. When it repeats, check https://serper.betteruptime.com. A 500, a 503, and a connection that never opened are retryable and recorded at 0 credits. A redirect or a 404 is recorded at 0 credits and is not retryable. Any other status, such as a 408, a 502 or 504 from a gateway in front of Serper, or another 4xx or 5xx, and a network error after the request left are not retryable: the call may already have been billed, so it is recorded at its estimate and counts against the budget, and the remedy says to call `usage` before you repeat it. A network failure while calling Serper or reading its answer says the same.
+
+A failed `status` call is free and retryable, whatever Serper answered. `ownserp update` uses this code too: a GitHub 5xx answer to its lookup is free and retryable, and any other unusable GitHub answer, such as a 400, 401, 422, or a body that is not JSON, is not retryable and points at https://www.githubstatus.com. A lookup that never reached GitHub is not retryable either; check network reachability. REST status 502. Exit code 5.
 
 ### `ownserp.deadline_exceeded`
 
@@ -116,7 +118,7 @@ The call passed its deadline: `request_timeout_secs` times 3 attempts plus 1.25 
 
 ### `ownserp.config_error`
 
-A setting is wrong, and the message names it and the fix. Common causes: a value that does not parse (a boolean variable takes only `true` or `false`), a value out of bounds, a profile key the profile does not know, a relative `ledger_dir`, a bad token list or token file, a short or easily guessed bearer token, a profile file that the group or other users can write or that another user owns, a removed profile key, an `OWNSERP_*`, `SERPER_API_KEY`, `HOME`, `XDG_CONFIG_HOME`, `XDG_DATA_HOME`, `APPDATA`, or `LOCALAPPDATA` value that is not UTF-8, a server that callers beyond this machine reach (a bind beyond loopback or an outside allowed host) with no token or no `session_budget_credits`, `serve --http` with no usable token while `require_token` is on (the default), a token store that is refused or shares a name with a static token, and a bad `args.key`. When several checks fail at startup, the message names each one, separated by semicolons. Run `ownserp doctor`: it shows each resolved value and where it came from. REST status 500. Not retryable. Exit code 1.
+A setting is wrong, and the message names it and the fix. Common causes: a value that does not parse (a boolean variable takes only `true` or `false`), a value out of bounds, a profile key the profile does not know, a relative `ledger_dir`, a bad token list or token file, a short or easily guessed bearer token, a profile file that the group or other users can write or that another user owns, a removed profile key, an `OWNSERP_*`, `SERPER_API_KEY`, `HOME`, `XDG_CONFIG_HOME`, `XDG_DATA_HOME`, `APPDATA`, or `LOCALAPPDATA` value that is not UTF-8, a server that callers beyond this machine reach (a bind beyond loopback or an outside allowed host) with no token or no `session_budget_credits`, `serve --http` with no usable token while `require_token` is on (the default), a token store that is refused or shares a name with a static token, and a bad `args.key`. When several checks fail at startup, the message names each one, separated by semicolons. Run `ownserp doctor`: it shows each resolved value and where it came from. If `args.key.lock` is held by another process, stop that process and start again. If it cannot be opened, remove it while no ownserp process is starting. If it cannot be locked, or `args.key` cannot be put in place, move the ledger with `--ledger-dir`. REST status 500. Not retryable. Exit code 1.
 
 ### `ownserp.keychain_error`
 
@@ -138,7 +140,7 @@ A local fault: a file or stream that could not be read or written, an answer tha
 - 2: a usage error.
   - `ownserp.bad_request`, `ownserp.tool_not_found`, and `ownserp.tool_disabled`.
   - A flag or a command that does not parse, an unknown `ownserp man` page, a `--args` value that is not one JSON object, and an `ownserp sbom` refusal.
-  - `ownserp config set-api-key` when standard input is a terminal, or when the key is empty, longer than 512 characters, holds whitespace or a control character, or is not UTF-8.
+  - `ownserp config set-api-key` when standard input is a terminal, or when the key is empty, longer than 512 characters, holds whitespace, a control character, or a character outside ASCII, or is not UTF-8.
   - `ownserp skill install` when `HOME` (or `USERPROFILE` on Windows) is missing or relative and no `--dir` is given, when the target is a symbolic link or not a regular file, or when it holds other content and `--force` is not given.
   - `ownserp audit remove` or `ownserp audit clear-reservations` without `--yes` when there are files to delete. It lists them first and deletes nothing.
 - 3: an authentication problem.
@@ -148,8 +150,8 @@ A local fault: a file or stream that could not be read or written, an answer tha
   - `ownserp.budget_refused`, `ownserp.credits_exhausted`, `ownserp.rate_limited`, `ownserp.auth_rate_limited`, and `ownserp.update_rate_limited`. The three rate limits share one code, so a script retries them the same way.
 - 5: an upstream failure.
   - `ownserp.upstream_failed` and `ownserp.deadline_exceeded`.
-  - `ownserp doctor` got no answer from `api.serper.dev/health`.
-- 130: `ownserp.cancelled`, such as Ctrl-C during a tool command. The first Ctrl-C cancels the call. A second Ctrl-C gives the command 2 seconds to finish on its own, then writes the queued ledger rows for up to 2 more seconds and exits 130. When rows stay queued, it prints `ownserp: interrupted before the ledger could be written: rows still queued may be lost, and the credits this process still holds are recorded as an abandoned row once its claim goes unrenewed for 10 minutes`.
+  - `ownserp doctor` got no answer from `api.serper.dev/health`, or an answer with a status that is not a success.
+- 130, 143, and 129: a stop signal during a tool command: `130` for Ctrl-C, `143` for SIGTERM, `129` for SIGHUP, each with `ownserp.cancelled`. A second signal gives the call 2 seconds, writes queued rows for up to 2 more, and exits with that signal's code. A call that ends within the first 2 seconds can exit with the first signal's code. When rows stay queued, it prints `ownserp: interrupted before the ledger could be written: rows still queued may be lost, and the credits this process still holds are recorded as an abandoned row once its claim goes unrenewed for 10 minutes`.
 
 `tools/verify.sh` and `tools/smoke.sh` use their own codes: 0 for a pass, 1 for a failed check, and 2 for a bad command line.
 
@@ -172,6 +174,7 @@ A local fault: a file or stream that could not be read or written, an answer tha
 - `profile <path> is writable by the group or other users, who could change its budget, token rule, and bind; run chmod 644 or chmod 600 on it`: on Linux and macOS, run one of those commands on the profile file.
 - `profile <path> is owned by another user, who could change its budget, token rule, and bind; chown it to the user that runs ownserp`: on Linux and macOS the profile must belong to the user that runs ownserp or to root. In the container that user is uid 10001. When the profile is a symbolic link, the file it points at is checked.
 - `entry <n> has no name`: write every entry as `name:token`.
+- `OWNSERP_ALLOWED_HOSTS holds "<entry>", which is not a host or host:port; write a name such as api.example.com or api.example.com:443, and an IPv6 address in brackets such as [::1], with no scheme, path, or wildcard`: fix the entry. For a profile value the message starts with `allowed_hosts holds`. A bad port and an IPv6 address without brackets are refused too, and stdio `serve` and the tool commands refuse it as well.
 - `profile <path> sets <key>, which is removed because the server reads each client address from its own TCP connection; delete the key`: the profile holds a setting that no longer exists. Delete that line.
 - An unknown profile key or a newer profile `version`: fix the profile, or upgrade ownserp.
 - `ownserp doctor --http` shows each of these without starting a server.
@@ -201,9 +204,9 @@ The answer is `403` with `ownserp.host_refused`.
 - `is not valid token store JSON`, `is version <n>`, `holds the id <id> twice`, `holds the name <name> twice`, or `entry <n> has ...`: the file was edited by hand or damaged. Restore it from a backup, or remove it and create the tokens again.
 - `is locked by another ownserp token command; wait for it to finish and run the command again`: another `token` command holds `tokens.json.lock`. Run the command again when it ends.
 
-A running server that finds the store changed and broken keeps its last good copy and logs `the token store could not be reloaded; the last good copy stays in use for up to 60 seconds, then store tokens are refused until the store reads again; this warning repeats at most once a minute`. After 60 seconds it logs `the token store has not read for over 60 seconds; store tokens are refused until it reads again, and static tokens still work`, and every store token gets `401`, so a token revoked in the broken file cannot stay in use. `/metrics` shows `auth.tokenStore.reloadFailing` and `auth.tokenStore.storeTokensRefused`, and `/readyz` answers `503` with `ownserp.token_store_unreadable`, so a supervisor sees it. Fix the file; the next good copy loads within about one second, and the server logs `the token store reads again; store tokens are accepted again`.
+A running server that finds the store changed and broken keeps its last good copy and logs `the token store could not be reloaded; the last good copy stays in use for up to 60 seconds, then store tokens are refused until the store reads again; this warning repeats at most once a minute`. After 60 seconds it logs `the token store has not read for over 60 seconds; store tokens are refused until it reads again, and static tokens still work`, and every store token gets `401`, so a token revoked in the broken file cannot stay in use. `/metrics` shows `auth.tokenStore.reloadFailing` and `auth.tokenStore.storeTokensRefused`, and `/readyz` answers `503` with `ownserp.token_store_unreadable`, so a supervisor sees it. Fix the file; the next good copy loads within about one second, and the server logs `the token store reads again; store tokens are accepted again`. A server with `require_token` off also requires a token from the first failed read of a store file that exists, and keeps requiring one until it restarts, even after the file is fixed or removed.
 
-`ownserp token create` refuses with exit code 2 when the name is not 1 to 32 characters of `a-z`, `0-9`, `_`, and `-`, when `the token store already holds a token named <name>`, when `the name <name> is already taken by a token in OWNSERP_BEARER_TOKENS or the bearer token file`, when the name has the shape of a token id (8 characters of `0-9` and `a-f`), when `--expires-in-days` is outside 1 to 3650, or when the expiry would fall after `9999-12-31T23:59:59Z`. A malformed `OWNSERP_BEARER_TOKENS` or bearer token file does not stop a `token` command: `create` prints the problem as a warning and checks the name against the static names it could read, and `list`, `revoke`, and `remove` read only the store. When `create` stores a token but cannot print it, such as when the reader closed standard output, it exits 1 and names `ownserp token remove <name> --yes`, because the token cannot be shown again. `ownserp token revoke` and `ownserp token remove` exit 2 with `the token store <path> holds no token with the id or name <id-or-name>; run ownserp token list to see them`. Without a config folder and no `OWNSERP_TOKEN_STORE`, every `token` command stops with `no absolute base directory for the token store; set HOME or XDG_CONFIG_HOME, or set OWNSERP_TOKEN_STORE or --token-store to an absolute path`.
+`ownserp token create` refuses with exit code 2 when the name is not 1 to 32 characters of `a-z`, `0-9`, `_`, and `-`, when `the token store already holds a token named <name>`, when `the name <name> is already taken by a token in OWNSERP_BEARER_TOKENS or the bearer token file`, when the name has the shape of a token id (8 characters of `0-9` and `a-f`), when `--expires-in-days` is outside 1 to 3650, or when the expiry would fall after `9999-12-31T23:59:59Z`. `create` reads the static names from `--bearer-token-file`, `OWNSERP_BEARER_TOKEN_FILE`, or `OWNSERP_BEARER_TOKENS`; when the server takes its file from `serve --bearer-token-file`, pass the same file to `create`. A malformed `OWNSERP_BEARER_TOKENS` or bearer token file does not stop a `token` command: `create` prints the problem as a warning and checks the name against the static names it could read, and `list`, `revoke`, and `remove` read only the store. When `create` stores a token but cannot print it, such as when the reader closed standard output, it exits 1 and names `ownserp token remove <name> --yes`, because the token cannot be shown again. `ownserp token revoke` and `ownserp token remove` exit 2 with `the token store <path> holds no token with the id or name <id-or-name>; run ownserp token list to see them`. Without a config folder and no `OWNSERP_TOKEN_STORE`, every `token` command stops with `no absolute base directory for the token store; set HOME or XDG_CONFIG_HOME, or set OWNSERP_TOKEN_STORE or --token-store to an absolute path`.
 
 ### The token file is refused
 
@@ -221,7 +224,7 @@ When both the file and `OWNSERP_BEARER_TOKENS` are set, the file wins and the va
 ### Lockout
 
 - Five wrong tokens from one address within 60 seconds lock it for 30 seconds. The address is the TCP peer address of the connection, and no request header changes it. IPv6 addresses in one `/64` count as one.
-- The answer is `429` with `ownserp.auth_rate_limited` and the seconds left in `Retry-After`. During the lock the server compares at most one token per second from that address, and a correct token on that request still passes. A real caller with a static token that shares the address, such as one behind the same NAT gateway or Docker's bridge gateway, may get a 429 for a second or two; wait one second and send it again, or switch it to a store token from `ownserp token create`. A store token is always checked, also from a locked address, and a wrong one never counts toward the lock.
+- The answer is `429` with `ownserp.auth_rate_limited` and the seconds left in `Retry-After`. The body gives the same number as `retryAfterSecs`. While the lock lasts, a correct token is admitted at once; only a wrong or missing token gets the 429. Wrong guesses are counted, logged at most once a minute, and do not extend the lock. A store token is always checked, also from a locked address, and a wrong one never counts toward the lock.
 - `/metrics` counts `auth.failures`, `auth.lockouts`, and `auth.lockedRefusals`.
 
 ### Readiness answers 503

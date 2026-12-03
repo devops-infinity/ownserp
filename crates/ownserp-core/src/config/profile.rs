@@ -2,6 +2,7 @@ use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
 
+use super::KNOBS;
 use super::dirs::config_dir_from;
 #[cfg(unix)]
 use super::effective_uid;
@@ -12,6 +13,7 @@ use crate::types::{PackTier, TimeFilter};
 
 const MAX_PROFILE_BYTES: u64 = 64 * 1024;
 const REMOVED_PROFILE_KEYS: &[&str] = &["trusted_proxies"];
+const LONGEST_SHOWN_WORD: usize = 23;
 
 #[derive(Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -141,8 +143,8 @@ fn read_profile(path: &Path) -> Result<Profile> {
             path.display()
         )));
     };
-    let table: toml::Table = toml::from_str(&raw)
-        .map_err(|error| Error::Config(format!("profile {}: {error}", path.display())))?;
+    let table: toml::Table =
+        toml::from_str(&raw).map_err(|error| parse_problem(path, &raw, &error))?;
     if let Some(toml::Value::Integer(version)) = table.get("version")
         && *version > 1
     {
@@ -160,8 +162,60 @@ fn read_profile(path: &Path) -> Result<Profile> {
             path.display()
         )));
     }
-    toml::from_str::<Profile>(&raw)
-        .map_err(|error| Error::Config(format!("profile {}: {error}", path.display())))
+    toml::from_str::<Profile>(&raw).map_err(|error| parse_problem(path, &raw, &error))
+}
+
+// The error's Display quotes the source line, which may hold a pasted key.
+fn parse_problem(path: &Path, raw: &str, error: &toml::de::Error) -> Error {
+    let place = error
+        .span()
+        .and_then(|span| raw.get(..span.start))
+        .map_or_else(String::new, |before| {
+            let line = before.split('\n').count();
+            let column = before
+                .rsplit('\n')
+                .next()
+                .map_or(0, |last| last.chars().count())
+                + 1;
+            format!(" at line {line}, column {column}")
+        });
+    let key = error
+        .span()
+        .and_then(|span| known_key_at(raw, span.start))
+        .map_or_else(String::new, |key| format!(" in {key}"));
+    Error::Config(format!(
+        "profile {}: TOML error{place}{key}: {}",
+        path.display(),
+        hide_long_words(error.message())
+    ))
+}
+
+// Only a registered key name is repeated, so pasted text on the line stays hidden.
+fn known_key_at(raw: &str, start: usize) -> Option<&'static str> {
+    let line_start = raw.get(..start)?.rfind('\n').map_or(0, |at| at + 1);
+    let (written, _) = raw.get(line_start..)?.split_once('=')?;
+    KNOBS
+        .iter()
+        .filter_map(|knob| knob.profile_key)
+        .find(|key| *key == written.trim())
+}
+
+// The message itself can quote a value or key; no profile key is longer than the limit.
+fn hide_long_words(message: &str) -> String {
+    let in_word = |character: char| {
+        character.is_alphanumeric() || matches!(character, '_' | '-' | '+' | '/' | '=')
+    };
+    message
+        .split_inclusive(|character: char| !in_word(character))
+        .map(|piece| {
+            let word = piece.trim_end_matches(|character: char| !in_word(character));
+            if word.chars().count() > LONGEST_SHOWN_WORD {
+                format!("<hidden>{}", piece.get(word.len()..).unwrap_or_default())
+            } else {
+                piece.to_owned()
+            }
+        })
+        .collect()
 }
 
 #[cfg(unix)]
@@ -242,6 +296,26 @@ mod tests {
         )
         .expect_err("must fail");
         assert!(error.to_string().contains("unknown field"));
+    }
+
+    #[test]
+    fn a_profile_parse_error_never_echoes_the_source_line() {
+        let pasted = "0123456789abcdef".repeat(3);
+        for body in [
+            format!("version = 1\n{pasted}\n"),
+            format!("version = 1\nsession_budget_credits = \"{pasted}\"\n"),
+            format!("version = 1\n{pasted} = 1\n"),
+        ] {
+            let error = load("pasted-line", &body, &[], base_overrides())
+                .expect_err("must fail")
+                .to_string();
+            assert!(!error.contains(&pasted), "{error}");
+            assert!(error.contains("at line 2, column "), "{error}");
+        }
+        let named = load("named-key", "enable_batch = 7\n", &[], base_overrides())
+            .expect_err("must fail")
+            .to_string();
+        assert!(named.contains(" in enable_batch: "), "{named}");
     }
 
     #[test]

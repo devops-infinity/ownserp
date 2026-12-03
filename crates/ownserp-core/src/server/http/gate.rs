@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 
 use axum::body::Body;
 use axum::extract::{Request, State};
-use axum::http::{HeaderValue, Method, StatusCode};
+use axum::http::{HeaderValue, Method};
 use axum::middleware::Next;
 use axum::response::Response;
 use serde_json::{Value, json};
@@ -142,7 +142,7 @@ fn rate_limited(per_minute: u32, retry_after: u64, instance: Option<&str>) -> Re
         members.insert("isRetryable".to_owned(), json!(true));
         members.insert("retryAfterSecs".to_owned(), json!(retry_after));
     }
-    rest::problem(&body, instance, Some(&retry_after.to_string()))
+    rest::problem(&body, instance)
 }
 
 fn over_rate(state: &HttpState, request: &Request, instance: Option<&str>) -> Option<Response> {
@@ -214,7 +214,7 @@ fn busy(message: &str, instance: Option<&str>) -> Response {
             remedy: "Retry after one second.",
         },
         instance,
-        Some("1"),
+        None,
     )
 }
 
@@ -292,17 +292,9 @@ pub(super) async fn count_mcp_tool_calls(
     }
     let instance = request_id_of(&request);
     let (parts, body) = request.into_parts();
-    let bytes = match axum::body::to_bytes(body, MAX_BODY_BYTES).await {
+    let bytes = match rest::read_limited_body(Request::new(body)).await {
         Ok(bytes) => bytes,
-        Err(error) => {
-            return rest::bad_request(
-                StatusCode::BAD_REQUEST,
-                format!(
-                    "the request body could not be read within {MAX_BODY_BYTES} bytes: {error}"
-                ),
-                instance.as_deref(),
-            );
-        }
+        Err((status, message)) => return rest::bad_request(status, message, instance.as_deref()),
     };
     let calls =
         serde_json::from_slice::<Value>(&bytes).map_or(0, |message| mcp_tool_calls(&message));
@@ -359,13 +351,16 @@ pub(super) async fn assign_request_id(
 
 #[cfg(test)]
 mod tests {
-    use super::super::MAX_CONCURRENT_REQUESTS;
     use super::super::test_support::{
-        ALPHA, BETA, KEY_ENV, full_app, get_with, json_of, probe_app, state,
+        ALPHA, BETA, KEY_ENV, full_app, get_with, handler_against, json_of, probe_app, state,
+        wait_until,
     };
+    use super::super::{MAX_CONCURRENT_REQUESTS, Shared, build_app};
     use super::*;
     use crate::scratch_dir::ScratchDir;
+    use crate::test_upstream::delayed_search_upstream;
     use axum::http::Request as HttpRequest;
+    use axum::http::StatusCode;
     use serde_json::json;
     use tower::ServiceExt;
 
@@ -437,6 +432,93 @@ mod tests {
             .expect("response");
         assert_eq!(gated.status(), StatusCode::SERVICE_UNAVAILABLE);
         assert_eq!(json_of(gated).await["code"], "ownserp.busy");
+    }
+
+    const TWO_CALLERS: (&str, &str) = (
+        "OWNSERP_BEARER_TOKENS",
+        "alpha:alpha-token-0918273645akblcmdneofpgqhr,beta:beta-token-0918273645akblcmdneofpgqhri",
+    );
+
+    #[tokio::test]
+    async fn permits_stay_held_while_a_request_runs() {
+        let scratch = ScratchDir::new("gate-held");
+        let upstream = delayed_search_upstream(Duration::from_secs(2), 200).await;
+        let (handler, settings) =
+            handler_against(&scratch, &[KEY_ENV, TWO_CALLERS], &upstream.uri());
+        let shared = Shared::new(8);
+        let router = build_app(handler, &settings, shared.clone());
+        let slow = |token: &str, query: usize| {
+            let request = HttpRequest::builder()
+                .method("POST")
+                .uri("/v1/search")
+                .header(axum::http::header::HOST, "localhost")
+                .header(axum::http::header::AUTHORIZATION, format!("Bearer {token}"))
+                .header(axum::http::header::CONTENT_TYPE, "application/json")
+                .body(Body::from(format!(r#"{{"q": "held {query}"}}"#)))
+                .expect("request");
+            tokio::spawn(router.clone().oneshot(request))
+        };
+        let ask = |token: &'static str| router.clone().oneshot(get_with("/v1/tools", Some(token)));
+        let mut running: Vec<_> = (0..7).map(|query| slow(ALPHA, query)).collect();
+        wait_until(Duration::from_secs(5), || {
+            shared.gate.available_permits() == 1
+        })
+        .await;
+        let own = ask(ALPHA).await.expect("response");
+        assert_eq!(own.status(), StatusCode::SERVICE_UNAVAILABLE);
+        let own = json_of(own).await;
+        assert_eq!(own["code"], "ownserp.busy");
+        assert!(
+            own["detail"]
+                .as_str()
+                .is_some_and(|detail| detail.contains("this caller already holds")),
+            "{own}"
+        );
+        let other = ask(BETA).await.expect("response");
+        assert_eq!(other.status(), StatusCode::OK);
+        running.push(slow(BETA, 7));
+        wait_until(Duration::from_secs(5), || {
+            shared.gate.available_permits() == 0
+        })
+        .await;
+        let full = ask(BETA).await.expect("response");
+        assert_eq!(full.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(json_of(full).await["code"], "ownserp.busy");
+        for call in running {
+            let response = call.await.expect("task").expect("response");
+            assert_eq!(response.status(), StatusCode::OK);
+        }
+        assert_eq!(shared.gate.available_permits(), 8);
+    }
+
+    #[tokio::test]
+    async fn an_oversized_mcp_body_without_a_content_length_is_refused() {
+        let scratch = ScratchDir::new("mcp-oversized");
+        let (router, _) = full_app(&scratch, &[KEY_ENV, TWO_CALLERS], MAX_CONCURRENT_REQUESTS);
+        let request = HttpRequest::builder()
+            .method("POST")
+            .uri("/mcp")
+            .header(axum::http::header::HOST, "localhost")
+            .header(axum::http::header::AUTHORIZATION, format!("Bearer {ALPHA}"))
+            .header(axum::http::header::CONTENT_TYPE, "application/json")
+            .body(Body::from(vec![b' '; MAX_BODY_BYTES + 1]))
+            .expect("request");
+        assert!(
+            !request
+                .headers()
+                .contains_key(axum::http::header::CONTENT_LENGTH)
+        );
+        let response = router.oneshot(request).await.expect("response");
+        assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE);
+        let body = json_of(response).await;
+        assert_eq!(body["code"], "ownserp.bad_request");
+        assert_eq!(body["status"], 413, "{body}");
+        assert!(
+            body["detail"]
+                .as_str()
+                .is_some_and(|detail| detail.contains("larger than 1048576 bytes")),
+            "{body}"
+        );
     }
 
     #[test]

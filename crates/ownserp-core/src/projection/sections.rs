@@ -2,7 +2,7 @@ use serde_json::Value;
 
 use super::fields::{
     array, full_only, integer_field, multiline_text_field, object, sanitized_non_null,
-    sanitized_object, text_array, text_field, tiered_text, unless_minimal,
+    sanitized_object, text_array, text_field, text_or_object_array, tiered_text,
 };
 use super::items::shape_items;
 use super::{MAX_SCRAPE_CHARS, STANDARD_RELATED};
@@ -131,11 +131,18 @@ pub(crate) struct ScrapeContent {
     pub(crate) credits: Option<u32>,
     pub(crate) images: Option<Vec<String>>,
     pub(crate) links: Option<Vec<String>>,
-    pub(crate) videos: Option<Vec<String>>,
+    pub(crate) videos: Option<Vec<Value>>,
     pub(crate) truncated: bool,
 }
 
-pub(crate) fn scrape_content(raw: &Value, preset: Preset) -> ScrapeContent {
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct ScrapeLists {
+    pub(crate) images: bool,
+    pub(crate) links: bool,
+    pub(crate) videos: bool,
+}
+
+pub(crate) fn scrape_content(raw: &Value, preset: Preset, asked: ScrapeLists) -> ScrapeContent {
     let mut truncated = false;
     let mut capped_text = |key: &str| -> Option<String> {
         let text = multiline_text_field(raw, key)?;
@@ -144,16 +151,23 @@ pub(crate) fn scrape_content(raw: &Value, preset: Preset) -> ScrapeContent {
         Some(capped)
     };
     let markdown = capped_text("markdown");
-    let text = unless_minimal(preset, || capped_text("text"));
+    let text = if preset == Preset::Minimal && markdown.is_some() {
+        None
+    } else {
+        capped_text("text")
+    };
     let text = if text == markdown { None } else { text };
+    let list = |key: &str, wanted: bool| wanted.then(|| text_array(raw, key)).flatten();
     ScrapeContent {
         markdown,
         text,
         title: text_field(raw, "title"),
         credits: integer_field(raw, "credits"),
-        images: unless_minimal(preset, || text_array(raw, "images")),
-        links: unless_minimal(preset, || text_array(raw, "links")),
-        videos: full_only(preset, || text_array(raw, "videos")),
+        images: list("images", asked.images || preset != Preset::Minimal),
+        links: list("links", asked.links || preset != Preset::Minimal),
+        videos: (asked.videos || preset == Preset::Full)
+            .then(|| text_or_object_array(raw, "videos"))
+            .flatten(),
         truncated,
     }
 }
@@ -229,7 +243,7 @@ mod tests {
             "markdown": "# Title\n\n- one\n- two\tcell",
             "text": "line one\r\nline two\rdone"
         });
-        let content = scrape_content(&raw, Preset::Standard);
+        let content = scrape_content(&raw, Preset::Standard, ScrapeLists::default());
         let markdown = content.markdown.expect("markdown");
         assert_eq!(markdown.matches('\n').count(), 3);
         assert!(markdown.contains('\t'));
@@ -241,14 +255,14 @@ mod tests {
     #[test]
     fn scrape_text_drops_invisible_characters_inside_a_line() {
         let raw = json!({"markdown": "a\u{200B}b\u{061C}c"});
-        let content = scrape_content(&raw, Preset::Standard);
+        let content = scrape_content(&raw, Preset::Standard, ScrapeLists::default());
         assert_eq!(content.markdown.as_deref(), Some("abc"));
     }
 
     #[test]
     fn scrape_drops_text_when_it_repeats_the_markdown() {
         let raw = json!({"markdown": "# Title\nbody", "text": "# Title\nbody"});
-        let content = scrape_content(&raw, Preset::Standard);
+        let content = scrape_content(&raw, Preset::Standard, ScrapeLists::default());
         assert!(content.markdown.is_some());
         assert!(content.text.is_none());
     }
@@ -256,18 +270,64 @@ mod tests {
     #[test]
     fn scrape_content_reads_the_markdown_and_the_reported_credits() {
         let raw = json!({"markdown": "# Title", "text": "plain", "credits": 6, "images": ["i"], "links": ["l"], "videos": ["v"]});
-        let standard = scrape_content(&raw, Preset::Standard);
+        let unasked = ScrapeLists::default();
+        let standard = scrape_content(&raw, Preset::Standard, unasked);
         assert_eq!(standard.markdown.as_deref(), Some("# Title"));
         assert_eq!(standard.text.as_deref(), Some("plain"));
         assert_eq!(standard.credits, Some(6));
         assert!(standard.images.is_some());
         assert!(standard.videos.is_none());
 
-        let full = scrape_content(&raw, Preset::Full);
+        let full = scrape_content(&raw, Preset::Full, unasked);
         assert!(full.videos.is_some());
 
-        let minimal = scrape_content(&raw, Preset::Minimal);
+        let minimal = scrape_content(&raw, Preset::Minimal, unasked);
         assert!(minimal.text.is_none());
+        assert!(minimal.images.is_none());
         assert!(minimal.links.is_none());
+        assert!(minimal.videos.is_none());
+    }
+
+    #[test]
+    fn scrape_returns_every_list_the_caller_asked_for_under_every_preset() {
+        let raw = json!({"markdown": "# Title", "images": ["i"], "links": ["l"], "videos": ["v"]});
+        let asked = ScrapeLists {
+            images: true,
+            links: true,
+            videos: true,
+        };
+        for preset in [Preset::Minimal, Preset::Standard, Preset::Full] {
+            let content = scrape_content(&raw, preset, asked);
+            assert_eq!(content.images, Some(vec!["i".to_owned()]), "{preset:?}");
+            assert_eq!(content.links, Some(vec!["l".to_owned()]), "{preset:?}");
+            assert_eq!(content.videos, Some(vec![json!("v")]), "{preset:?}");
+        }
+    }
+
+    #[test]
+    fn scrape_keeps_video_strings_and_objects_and_sanitizes_both() {
+        let raw = json!({"videos": [
+            "https://example.org/a\u{200B}.mp4",
+            {"url\u{FEFF}": "https://example.org/b\u{202E}.mp4", "tags": ["x\u{2028}y"], "poster": null},
+            "\u{200B}",
+            {},
+            7,
+            null
+        ]});
+        let content = scrape_content(&raw, Preset::Full, ScrapeLists::default());
+        assert_eq!(
+            content.videos,
+            Some(vec![
+                json!("https://example.org/a.mp4"),
+                json!({"url": "https://example.org/b.mp4", "tags": ["x y"]}),
+            ])
+        );
+    }
+
+    #[test]
+    fn a_minimal_scrape_without_markdown_keeps_the_page_text() {
+        let raw = json!({"text": "the page body"});
+        let content = scrape_content(&raw, Preset::Minimal, ScrapeLists::default());
+        assert_eq!(content.text.as_deref(), Some("the page body"));
     }
 }

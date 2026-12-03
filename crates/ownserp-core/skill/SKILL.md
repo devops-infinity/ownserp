@@ -1,12 +1,12 @@
 ---
 name: ownserp
-description: Load this skill before the first call to any OwnSERP tool. It holds the tool choice by job and price, the budget rules, the exact argument names, and the recovery step for every ownserp error code, which the tool list does not carry. OwnSERP runs Google web, image, news, places, maps, video, shopping, scholar, patent, autocomplete, review, and reverse image searches, plus single page scrapes, through the Serper.dev API, and every paid call spends account credits. Use when a task needs live Google results, local business data, product prices, papers, patents, or the text of one public page, and when planning or checking credit spend. Do not use for files in the open project.
+description: Load this skill before the first call to any OwnSERP tool. It holds the tool choice by job and price, the budget rules, the exact argument names, and the recovery step for each ownserp error code you can act on, which the tool list does not carry. OwnSERP runs Google web, image, news, places, maps, video, shopping, scholar, patent, autocomplete, review, and reverse image searches, plus single page scrapes, through the Serper.dev API, and every paid call spends account credits. Use when a task needs live Google results, local business data, product prices, papers, patents, or the text of one public page, and when planning or checking credit spend. Do not use for files in the open project.
 ---
 
 # OwnSERP
 
 OwnSERP serves the Serper.dev search API as MCP tools.
-Each paid call spends credits on the operator's Serper account, and every result reports what it cost.
+Each paid call spends credits on the operator's Serper account, and every result except `usage` reports what it cost.
 This guide is how to get a correct answer for the fewest credits and how to recover when a call fails.
 
 ## Binding rules
@@ -26,13 +26,13 @@ The number is the price in Serper credits for one call.
 - `news` (1): news stories with source and date. Use it for current events.
 - `scholar` (1): papers with publication info, year, and citation counts.
 - `patents` (1): patent records with assignee, publication number, and filing dates.
-- `images` (1, or 2 when `num` is above 10): image results with dimensions, source, and thumbnail links.
+- `images` (1, or 2 when `num` is above 10): image results with dimensions, source, source page link, and thumbnail links.
 - `videos` (1): video results with duration, channel, and publish date.
 - `shopping` (2): product listings with price, seller, and delivery text.
 - `places` (1): local businesses with address, rating, phone, and website, filtered by a `location` name.
 - `maps` (3): places near a coordinate, given as `ll` in `@lat,lng,zoomz` form.
 - `reviews` (1): reviews for one place, chosen by exactly one of `cid`, `fid`, or `placeId`.
-- `autocomplete` (1): query suggestions for a partial phrase. It takes only `q`, `gl`, and `hl`.
+- `autocomplete` (1): query suggestions for a partial phrase. It takes only `q`, `gl`, `hl`, `resolveLinks`, `fields`, and `resultText`, and refuses anything else, `tbs` included.
 - `lens` (3): reverse image search for a public image URL.
 - `scrape` (2, 6, or 10 by page difficulty): the readable content of one public page as Markdown. The response reports the actual figure.
 - `locations` (free): canonical location names to pass as `location`.
@@ -61,10 +61,10 @@ Size the work to the question:
 
 - `fields` sets how much each result carries. `minimal` keeps the title, link, displayed link, rank, and the one price, date, rating, or year field. `standard`, the default, adds the snippet capped at 300 characters, the date, and the search sections. `full` adds every other upstream field. Use `minimal` in loops and `full` only when a field you need is missing.
 - `resultText` sets the text part of the answer: `summary`, the default one line, or `full`, the whole JSON. The data is always in `structuredContent`.
-- `num` asks for 1 to 100 results. A count below 10 is raised to 10, because Serper charges the same for any count up to 10. `search` sends 10 when you leave it out; the other tools send it only when you set it. `page` starts at 1; keep it in step with `num`.
+- `num` asks for 1 to 100 results. On `search`, `images`, `news`, `videos`, `places`, `maps`, `shopping`, `scholar`, `patents`, and each `batch` query, a count below 10 is raised to 10, because Serper charges the same for any count up to 10; keep only the first results when you want fewer. `reviews` sends the count as you set it. `search` sends 10 when you leave it out; the other tools send it only when you set it. `page` starts at 1; keep it in step with `num`, counting in steps of 10 when you ask for fewer.
 - `gl` takes a two-letter country code. `hl` takes a language code with an optional region, such as `en` or `pt-br`.
 - `search`, `images`, and `videos` ask Google for the last year unless you say otherwise. Set `tbs` to `qdr:h`, `qdr:d`, `qdr:w`, `qdr:m`, or `qdr:y` for another window, or to `all` for every year. The operator can change the default with `default_freshness`.
-- Search tools resolve `google.com/goto` redirect links before they answer, so `link` holds the destination. That waits on Google, up to about 30 seconds right after a search. Pass `resolveLinks: false` when speed matters more than clean links.
+- Search tools resolve `google.com/goto` redirect links before they answer, so `link` holds the destination. That waits on Google, up to about 30 seconds right after a search. Pass `resolveLinks: false` when speed matters more than clean links. `batch` results keep Google redirect links, and `resolve` turns them into destinations.
 - `resolve` does the same work for links you already hold, up to 100 at once. When it answers `retryAfter`, send the same links again after that many seconds.
 - `reviews` pages with a cursor: send the `nextPageToken` from one page back, unchanged, as `nextPageToken` in the next call.
 - When the operator turns the cache on, a repeat of the same search-family call answers from it, the cost object carries `cacheHit: true`, and it costs nothing. A call that sets `tbs` skips the cache, and so do `reviews`, `lens`, `scrape`, and `batch`.
@@ -72,11 +72,12 @@ Size the work to the question:
 
 ## Control the cost
 
-- Every result carries a `cost` object: `credits` for this call, `usd` when the pack rate is known, and `sessionCredits` and `sessionUsd` for the running total.
+- Every result except `usage` carries a `cost` object: `credits` for this call, `usd` when the pack rate is known, and `sessionCredits` and `sessionUsd` for the running total.
 - Call `usage` before a long run and between its rounds. It reads the local ledger with no network call and reports `budgetRemaining` when a session budget is set. Set `live: true` to also ask Serper for the account balance.
 - The operator can set a per-call credit ceiling and a session budget. A call whose reservation is above the ceiling, or that would pass the budget, is refused with `ownserp.budget_refused` before anything is sent.
 - `scrape` reserves 10 credits against the budget and the ceiling before the call, whatever the page then costs.
 - `batch` costs three times the single price for each query, so 50 `search` queries cost 150 credits. Single calls cost a third as much; use `batch` only when the queries are known up front and one call matters more than the price.
+- When Serper returns fewer entries than the queries sent, each missing query is listed after the returned entries with an `error`, and it may still have been billed. When the answer is clipped, entries with an `error` are kept ahead of answered ones.
 - `locations`, `resolve`, `status`, and `usage` are free.
 - A call that Serper refuses before processing it is recorded at zero credits: a redirect, a 400, 401, 403, 404, 422, 429, 500, or 503 status, a refusal for spent credits, or a connection that never opened. Any other status, such as a 408, 502, or 504, and a timeout, a cancel, or another network failure are recorded at the estimate, because Serper may have billed it.
 
@@ -99,9 +100,9 @@ Fix the call, then send it:
 Wait, then send it again:
 
 - `ownserp.rate_limited`: wait, then send fewer calls. From Serper it carries no retry-after and the server does not retry it. From this server's own HTTP rate limit it carries `retryAfterSecs`; wait that many seconds.
-- `ownserp.upstream_failed`: Serper or the network failed. Call `status`, wait, and try once more. When it repeats, tell the user and point at https://serper.betteruptime.com.
+- `ownserp.upstream_failed`: Serper or the network failed. When the remedy says the call may already have been billed, call `usage` first. Call `status`, wait, and try once more. When it repeats, tell the user and point at https://serper.betteruptime.com.
 - `ownserp.deadline_exceeded`: the call passed the server's deadline and may already have been billed. Call `usage`, then retry once with a narrower request.
-- `ownserp.cancelled`: send it again only when the work is still needed. It may already have been billed.
+- `ownserp.cancelled`: it may already have been billed, so call `usage` first, and send it again only when the work is still needed.
 
 Stop and tell the user the code, the message, and the remedy:
 

@@ -3,11 +3,12 @@ use std::path::Path;
 use anyhow::Context;
 use ownserp_core::serde_json::{Value, json};
 use ownserp_core::{
-    ApiKeySource, CancellationToken, Ledger, LedgerCheck, LedgerState, Overrides, ReservationState,
-    SerperClient, SettingRow, Settings, TokenStatus, TokenStore, ledger_file_path, rfc3339,
-    unix_now,
+    AccountProbe, ApiKeySource, CancellationToken, HealthProbe, Ledger, LedgerCheck, LedgerState,
+    Overrides, ReservationState, SerperClient, SettingRow, Settings, TokenStatus, TokenStore,
+    ledger_file_path, rfc3339, unix_now,
 };
 
+use crate::audit::{ledger_flag, scoped};
 use crate::cli::DoctorArgs;
 use crate::exit::{self, CommandExit};
 use crate::output::{finish_after_print, print, removed_variables_warning, setting_lines};
@@ -15,22 +16,55 @@ use crate::runtime;
 
 const LARGE_LEDGER_BYTES: u64 = 64 * 1024 * 1024;
 const UNCAPPED_SPEND_WARNING: &str = Settings::UNCAPPED_SPEND_WARNING;
-const ARGS_KEY_BYTES: u64 = 32;
 const EXPIRY_WARNING_SECS: u64 = 7 * 86_400;
 
-#[derive(Debug, Clone, Copy)]
-struct Balance {
-    status: u16,
-    credits: Option<u64>,
+const fn key_rejected(account: &AccountProbe) -> bool {
+    matches!(
+        account,
+        AccountProbe::Answered {
+            status: 401 | 403,
+            ..
+        }
+    )
 }
 
-impl Balance {
-    const fn key_rejected(self) -> bool {
-        self.status == 401 || self.status == 403
+const fn reported_credits(account: &AccountProbe) -> Option<u64> {
+    match account {
+        AccountProbe::Answered { credits, .. } if !key_rejected(account) => *credits,
+        _ => None,
     }
+}
 
-    fn reported_credits(self) -> Option<u64> {
-        self.credits.filter(|_| !self.key_rejected())
+fn health_line(health: &HealthProbe) -> String {
+    match health {
+        HealthProbe::Answered(body) => format!("upstream status: {body}"),
+        HealthProbe::Rejected { status } => {
+            format!("upstream status: api.serper.dev/health answered {status}")
+        }
+        HealthProbe::Failed { reason } => {
+            format!("upstream status: no answer from api.serper.dev/health ({reason})")
+        }
+        _ => "upstream status: no answer from api.serper.dev/health".to_owned(),
+    }
+}
+
+fn account_line(account: &AccountProbe) -> String {
+    match account {
+        AccountProbe::Answered { status, .. } if key_rejected(account) => {
+            format!("account balance: the key was rejected (HTTP {status})")
+        }
+        AccountProbe::Answered {
+            credits: Some(credits),
+            ..
+        } => format!("account balance: {credits} credits"),
+        AccountProbe::Answered { status, .. } => format!(
+            "account balance: not reported; GET /account answered {status} without a balance"
+        ),
+        AccountProbe::NoKey => "account balance: not reported; no API key is attached".to_owned(),
+        AccountProbe::Failed { reason } => {
+            format!("account balance: not reported; GET /account failed ({reason})")
+        }
+        _ => "account balance: not reported; the probe was cancelled".to_owned(),
     }
 }
 
@@ -38,8 +72,8 @@ impl Balance {
 enum Upstream {
     Skipped(&'static str),
     Probed {
-        health: Option<Value>,
-        balance: Option<Balance>,
+        health: HealthProbe,
+        account: AccountProbe,
     },
 }
 
@@ -175,7 +209,7 @@ pub(crate) fn token_findings(settings: &Settings, now: u64) -> Findings {
     findings
 }
 
-const STORE_UNREADABLE_CONSEQUENCE: &str = "a server already running on this store keeps its last good copy for 60 seconds, then refuses store tokens and its /readyz answers 503 with ownserp.token_store_unreadable until the store reads again";
+const STORE_UNREADABLE_CONSEQUENCE: &str = "a server already running on this store keeps its last good copy for 60 seconds, then refuses store tokens and its /readyz answers 503 with ownserp.token_store_unreadable until the store reads again; a server with require_token off also requires a token from the first failed read until it restarts";
 
 fn name_store_consequence(problems: &mut [String], settings: &Settings) {
     let Some(path) = settings.token_store() else {
@@ -246,7 +280,8 @@ fn bind_problem(settings: &Settings) -> Option<String> {
 
 fn ledger_checks(ledger_dir: &Path) -> Findings {
     let ledger = ledger_file_path(ledger_dir);
-    let mut findings = ledger_findings(&ledger, &Ledger::check(&ledger));
+    let flag = ledger_flag(&ledger);
+    let mut findings = ledger_findings(&ledger, &Ledger::check(&ledger), flag.as_deref());
     let (unwritable, leftover) = writable_check(ledger_dir, |probe| std::fs::remove_file(probe));
     findings.problems.splice(0..0, unwritable);
     findings.warnings.extend(leftover);
@@ -254,25 +289,34 @@ fn ledger_checks(ledger_dir: &Path) -> Findings {
         && metadata.len() > LARGE_LEDGER_BYTES
     {
         findings.warnings.push(format!(
-            "ledger {} is {} MiB; run ownserp audit rotate to archive it and start a fresh chain, which also resets the session budget",
+            "ledger {} is {} MiB; {}",
             ledger.display(),
-            metadata.len() / (1024 * 1024)
+            metadata.len() / (1024 * 1024),
+            scoped(
+                "run `ownserp audit rotate` to archive it and start a fresh chain, which also resets the session budget",
+                flag.as_deref()
+            )
         ));
     }
     findings
         .problems
-        .extend(args_key_problem(&ownserp_core::args_key_path(ledger_dir)));
+        .extend(ownserp_core::args_key_refusal(ledger_dir).map(|refusal| {
+            format!(
+                "arguments key {}: {refusal}",
+                ownserp_core::args_key_path(ledger_dir).display()
+            )
+        }));
     findings
 }
 
-pub(crate) fn ledger_findings(ledger: &Path, check: &LedgerCheck) -> Findings {
+pub(crate) fn ledger_findings(ledger: &Path, check: &LedgerCheck, flag: Option<&str>) -> Findings {
     let mut findings = Findings::default();
     let chain = &check.chain;
     let line = format!(
         "ledger {}: {}; {}",
         ledger.display(),
         chain.detail,
-        chain.next_step
+        scoped(&chain.next_step, flag)
     );
     if !chain.state.is_usable() {
         findings.problems.push(line);
@@ -282,15 +326,15 @@ pub(crate) fn ledger_findings(ledger: &Path, check: &LedgerCheck) -> Findings {
     findings.notes.extend(
         chain
             .abandoned_text()
-            .map(|text| format!("ledger {}: {text}", ledger.display())),
+            .map(|text| format!("ledger {}: {}", ledger.display(), scoped(&text, flag))),
     );
     let reservations = &check.reservations;
     match reservations {
         ReservationState::Absent => {}
         ReservationState::Damaged { .. } => findings.problems.push(format!(
             "reservation file {}; {}",
-            reservations.detail(),
-            reservations.next_step()
+            scoped(&reservations.detail(), flag),
+            scoped(reservations.next_step(), flag)
         )),
         _ => findings
             .notes
@@ -343,64 +387,16 @@ fn writable_check(
     }
 }
 
-fn args_key_problem(path: &Path) -> Option<String> {
-    let metadata = match std::fs::symlink_metadata(path) {
-        Ok(metadata) => metadata,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return None,
-        Err(error) => {
-            return Some(format!(
-                "arguments key {} cannot be read ({}); fix its permissions",
-                path.display(),
-                error.kind()
-            ));
-        }
-    };
-    if !metadata.is_file() {
-        return Some(format!(
-            "arguments key {} is not a regular file; remove it so serve writes a fresh key",
-            path.display()
-        ));
-    }
-    if shared_with_others(&metadata) {
-        return Some(format!(
-            "arguments key {} is open to the group or other users; run chmod 600 on it",
-            path.display()
-        ));
-    }
-    if metadata.len() != ARGS_KEY_BYTES {
-        return Some(format!(
-            "arguments key {} is {} bytes, not {ARGS_KEY_BYTES}; remove it so serve writes a fresh key, and older argument hashes stop matching",
-            path.display(),
-            metadata.len()
-        ));
-    }
-    None
-}
-
-#[cfg(unix)]
-fn shared_with_others(metadata: &std::fs::Metadata) -> bool {
-    use std::os::unix::fs::PermissionsExt;
-    metadata.permissions().mode() & 0o077 != 0
-}
-
-#[cfg(not(unix))]
-fn shared_with_others(_metadata: &std::fs::Metadata) -> bool {
-    false
-}
-
 fn probe(settings: &Settings) -> anyhow::Result<Upstream> {
     let client = SerperClient::new(settings).context("building the client")?;
     let cancellation = CancellationToken::new();
-    let (health, balance) = runtime::block_on_and_stop(runtime::current_thread()?, async {
+    let (health, account) = runtime::block_on_and_stop(runtime::current_thread()?, async {
         tokio::join!(
             client.health(&cancellation),
             client.account_probe(&cancellation)
         )
     });
-    Ok(Upstream::Probed {
-        health,
-        balance: balance.map(|(status, credits)| Balance { status, credits }),
-    })
+    Ok(Upstream::Probed { health, account })
 }
 
 impl Report {
@@ -429,25 +425,9 @@ impl Report {
         }
         match &self.upstream {
             Upstream::Skipped(reason) => lines.push(format!("upstream probe: skipped, {reason}")),
-            Upstream::Probed { health, balance } => {
-                lines.push(match health {
-                    Some(body) => format!("upstream status: {body}"),
-                    None => "upstream status: no answer from api.serper.dev/health".to_owned(),
-                });
-                lines.push(match balance {
-                    Some(balance) if balance.key_rejected() => format!(
-                        "account balance: the key was rejected (HTTP {})",
-                        balance.status
-                    ),
-                    Some(Balance {
-                        credits: Some(credits),
-                        ..
-                    }) => format!("account balance: {credits} credits"),
-                    _ => {
-                        "account balance: not reported; GET /account did not answer with a balance"
-                            .to_owned()
-                    }
-                });
+            Upstream::Probed { health, account } => {
+                lines.push(health_line(health));
+                lines.push(account_line(account));
             }
         }
         if self.problems.is_empty() && self.key_missing {
@@ -466,13 +446,19 @@ impl Report {
     fn to_json(&self) -> Value {
         let upstream = match &self.upstream {
             Upstream::Skipped(reason) => json!({"probed": false, "skipped": reason}),
-            Upstream::Probed { health, balance } => json!({
-                "probed": true,
-                "reachable": health.is_some(),
-                "status": health,
-                "keyRejected": balance.is_some_and(Balance::key_rejected),
-                "balanceCredits": balance.and_then(Balance::reported_credits),
-            }),
+            Upstream::Probed { health, account } => {
+                let body = match health {
+                    HealthProbe::Answered(body) => Some(body),
+                    _ => None,
+                };
+                json!({
+                    "probed": true,
+                    "reachable": body.is_some(),
+                    "status": body,
+                    "keyRejected": key_rejected(account),
+                    "balanceCredits": reported_credits(account),
+                })
+            }
         };
         json!({
             "version": env!("CARGO_PKG_VERSION"),
@@ -500,18 +486,24 @@ impl Report {
             return Some((exit::AUTH, self.missing_key_message()));
         }
         match &self.upstream {
-            Upstream::Probed {
-                balance: Some(balance),
-                ..
-            } if balance.key_rejected() => Some((
+            Upstream::Probed { account, .. } if key_rejected(account) => Some((
                 exit::AUTH,
                 "the API key was rejected; set a valid one".to_owned(),
             )),
-            Upstream::Probed { health: None, .. } => Some((
+            Upstream::Probed {
+                health: HealthProbe::Answered(_),
+                ..
+            }
+            | Upstream::Skipped(_) => None,
+            Upstream::Probed { health, .. } => Some((
                 exit::UPSTREAM,
-                "api.serper.dev/health did not answer".to_owned(),
+                match health {
+                    HealthProbe::Rejected { status } => {
+                        format!("api.serper.dev/health answered {status}")
+                    }
+                    _ => "api.serper.dev/health did not answer".to_owned(),
+                },
             )),
-            Upstream::Probed { .. } | Upstream::Skipped(_) => None,
         }
     }
 
@@ -677,13 +669,12 @@ mod tests {
             key_missing: false,
             upstream: Upstream::Skipped("test"),
         };
+        let answered = |status, credits| AccountProbe::Answered { status, credits };
+        let up = || HealthProbe::Answered(json!({"status": "ok"}));
         let rejected = Report {
             upstream: Upstream::Probed {
-                health: Some(json!({"status": "ok"})),
-                balance: Some(Balance {
-                    status: 401,
-                    credits: None,
-                }),
+                health: up(),
+                account: answered(401, None),
             },
             ..base()
         };
@@ -691,22 +682,44 @@ mod tests {
         assert_eq!(rejected.to_json()["upstream"]["keyRejected"], true);
         let silent = Report {
             upstream: Upstream::Probed {
-                health: None,
-                balance: Some(Balance {
-                    status: 200,
-                    credits: Some(10),
-                }),
+                health: HealthProbe::Failed {
+                    reason: "connection refused".to_owned(),
+                },
+                account: answered(200, Some(10)),
             },
             ..base()
         };
-        assert_eq!(silent.outcome_code().map(|(code, _)| code), Some(5));
+        assert_eq!(
+            silent.outcome_code(),
+            Some((5, "api.serper.dev/health did not answer".to_owned()))
+        );
+        assert_eq!(silent.to_json()["upstream"]["reachable"], false);
+        assert!(
+            silent.text_lines().contains(
+                &"upstream status: no answer from api.serper.dev/health (connection refused)"
+                    .to_owned()
+            )
+        );
+        let refused = Report {
+            upstream: Upstream::Probed {
+                health: HealthProbe::Rejected { status: 502 },
+                account: AccountProbe::Failed {
+                    reason: "timed out".to_owned(),
+                },
+            },
+            ..base()
+        };
+        assert_eq!(
+            refused.outcome_code(),
+            Some((5, "api.serper.dev/health answered 502".to_owned()))
+        );
+        assert!(refused.text_lines().contains(
+            &"account balance: not reported; GET /account failed (timed out)".to_owned()
+        ));
         let healthy = Report {
             upstream: Upstream::Probed {
-                health: Some(json!({"status": "ok"})),
-                balance: Some(Balance {
-                    status: 200,
-                    credits: Some(10),
-                }),
+                health: up(),
+                account: answered(200, Some(10)),
             },
             ..base()
         };
@@ -932,7 +945,34 @@ mod tests {
         file.set_len(LARGE_LEDGER_BYTES + 1).expect("grow");
         let warnings = ledger_checks(&ledger_dir).warnings;
         assert_eq!(warnings.len(), 1, "{warnings:?}");
-        assert!(warnings[0].contains("ownserp audit rotate"), "{warnings:?}");
+        let flag = ledger_flag(&ledger_dir.join("calls.jsonl")).expect("not the default ledger");
+        assert!(
+            warnings[0].contains(&format!("`ownserp audit rotate {flag}`")),
+            "{warnings:?}"
+        );
+    }
+
+    #[test]
+    fn next_step_commands_name_a_ledger_that_is_not_the_default() {
+        let dir = scratch_folder("doctor", "scoped-commands");
+        let ledger_dir = dir.join("ledger");
+        std::fs::create_dir_all(&ledger_dir).expect("ledger dir");
+        std::fs::write(ledger_dir.join("calls.jsonl"), "{not a ledger row}\n").expect("ledger");
+        std::fs::write(
+            ledger_dir.join("calls.reservations.jsonl"),
+            "{not a record}\n",
+        )
+        .expect("damage");
+        let flag = ledger_flag(&ledger_dir.join("calls.jsonl")).expect("not the default ledger");
+        let problems = ledger_checks(&ledger_dir).problems.join("\n");
+        assert!(
+            problems.contains(&format!("--archive-damaged {flag}`")),
+            "{problems}"
+        );
+        assert!(
+            problems.contains(&format!("clear-reservations --yes {flag}`")),
+            "{problems}"
+        );
     }
 
     #[test]
@@ -968,10 +1008,10 @@ mod tests {
     fn abandoned_rows_in_the_chain_are_a_note() {
         let ledger = Path::new("/ledger/calls.jsonl");
         let mut check = check_of(LedgerState::Healthy, ReservationState::Absent);
-        assert!(ledger_findings(ledger, &check).notes.is_empty());
+        assert!(ledger_findings(ledger, &check, None).notes.is_empty());
         check.chain.abandoned_rows = 2;
         check.chain.abandoned_credits = 9;
-        let findings = ledger_findings(ledger, &check);
+        let findings = ledger_findings(ledger, &check, None);
         assert!(findings.problems.is_empty(), "{findings:?}");
         assert_eq!(findings.notes.len(), 1, "{findings:?}");
         assert!(
@@ -1011,7 +1051,8 @@ mod tests {
     fn the_doctor_verdict_on_the_chain_follows_is_usable() {
         let ledger = Path::new("/ledger/calls.jsonl");
         for &state in LedgerState::ALL {
-            let findings = ledger_findings(ledger, &check_of(state, ReservationState::Absent));
+            let check = check_of(state, ReservationState::Absent);
+            let findings = ledger_findings(ledger, &check, None);
             assert_eq!(findings.problems.is_empty(), state.is_usable(), "{state}");
             let warned = state == LedgerState::RepairableTail;
             assert_eq!(!findings.warnings.is_empty(), warned, "{state}");
@@ -1032,7 +1073,7 @@ mod tests {
             reason: "it ends with a partial line".to_owned(),
             path: PathBuf::from("/ledger/calls.reservations.jsonl"),
         };
-        let findings = ledger_findings(ledger, &check_of(LedgerState::Healthy, damaged));
+        let findings = ledger_findings(ledger, &check_of(LedgerState::Healthy, damaged), None);
         assert_eq!(findings.problems.len(), 1, "{findings:?}");
         assert!(findings.problems[0].contains("clear-reservations"));
         let live = ReservationState::Healthy {
@@ -1041,7 +1082,7 @@ mod tests {
             expired_claims: 0,
             soonest_expiry_secs: Some(540),
         };
-        let findings = ledger_findings(ledger, &check_of(LedgerState::Healthy, live));
+        let findings = ledger_findings(ledger, &check_of(LedgerState::Healthy, live), None);
         assert!(findings.problems.is_empty(), "{findings:?}");
         assert_eq!(findings.notes.len(), 1, "{findings:?}");
         assert!(findings.notes[0].contains("2 live claims hold 7 credits"));
@@ -1072,16 +1113,21 @@ mod tests {
     fn a_bad_arguments_key_is_a_problem() {
         use std::os::unix::fs::PermissionsExt;
         let dir = scratch_folder("doctor", "args-key");
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).expect("chmod");
         let key = dir.join("args.key");
-        assert!(args_key_problem(&key).is_none());
+        let problems = || ledger_checks(&dir).problems.join("\n");
+        assert_eq!(problems(), "");
+        assert!(!key.exists(), "doctor must not create the key");
         std::fs::write(&key, [7_u8; 32]).expect("key");
         std::fs::set_permissions(&key, std::fs::Permissions::from_mode(0o600)).expect("chmod");
-        assert!(args_key_problem(&key).is_none());
+        assert_eq!(problems(), "");
         std::fs::set_permissions(&key, std::fs::Permissions::from_mode(0o644)).expect("chmod");
-        assert!(args_key_problem(&key).is_some_and(|problem| problem.contains("chmod 600")));
+        assert!(problems().contains("chmod 600"), "{}", problems());
         std::fs::write(&key, [7_u8; 31]).expect("short key");
         std::fs::set_permissions(&key, std::fs::Permissions::from_mode(0o600)).expect("chmod");
-        assert!(args_key_problem(&key).is_some_and(|problem| problem.contains("31 bytes")));
+        assert!(problems().contains("31 bytes"), "{}", problems());
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o770)).expect("chmod");
+        assert!(problems().contains("chmod go-w"), "{}", problems());
     }
 
     #[test]

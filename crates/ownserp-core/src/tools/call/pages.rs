@@ -11,8 +11,8 @@ use super::search::result_count;
 use crate::cost::{Endpoint, SCRAPE_RESERVATION_CREDITS};
 use crate::error::Result;
 use crate::ledger::CallRecord;
-use crate::projection;
-use crate::response::{Envelope, ResolveOutput, ScrapeOutput};
+use crate::projection::{self, ScrapeLists};
+use crate::response::{CostInfo, Envelope, ResolveOutput, ScrapeOutput};
 use crate::tools::args::{LocationsArgs, PresentedArgs, ResolveArgs, ScrapeArgs};
 
 pub(super) async fn scrape(
@@ -29,7 +29,12 @@ pub(super) async fn scrape(
     let attempt = Attempt::new(endpoint.tool_name(), endpoint.path(), &hashed, reserved);
     let outcome = ctx.client.post(endpoint, &body, cancellation).await;
     let raw = recorded(ctx, &attempt, outcome).await?;
-    let content = projection::scrape_content(&raw, args.preset());
+    let asked = ScrapeLists {
+        images: args.include_images.unwrap_or(false),
+        links: args.include_links.unwrap_or(false),
+        videos: args.include_videos.unwrap_or(false),
+    };
+    let content = projection::scrape_content(&raw, args.preset(), asked);
     let actual = content.credits;
     let output = ScrapeOutput {
         markdown: content.markdown,
@@ -42,10 +47,6 @@ pub(super) async fn scrape(
         truncated: content.truncated,
         cost: placeholder_cost(),
     };
-    let markdown_chars = output
-        .markdown
-        .as_ref()
-        .map_or(0, |text| text.chars().count());
     let paid = CallRecord {
         credits_estimated: actual.unwrap_or(reserved),
         ..attempt.success(actual, 0)
@@ -63,13 +64,25 @@ pub(super) async fn scrape(
     )
     .await;
     let cost = cost_info(ctx, actual.unwrap_or(reserved), None);
-    deliver(payload, &cost, args.text_mode(), |_| {
-        format!(
-            "{markdown_chars} markdown characters; cost: {} credits ({})",
-            cost.credits,
-            usd_text(cost.usd)
-        )
+    deliver(payload, &cost, args.text_mode(), |delivered| {
+        scrape_summary(delivered, &cost)
     })
+}
+
+fn scrape_summary(delivered: &Value, cost: &CostInfo) -> String {
+    let markdown_chars = delivered
+        .get("markdown")
+        .and_then(Value::as_str)
+        .map_or(0, |markdown| markdown.chars().count());
+    let mut line = format!(
+        "{markdown_chars} markdown characters; cost: {} credits ({})",
+        cost.credits,
+        usd_text(cost.usd)
+    );
+    if delivered.get("truncated").and_then(Value::as_bool) == Some(true) {
+        line.push_str("; the page content was truncated to fit the response limits");
+    }
+    line
 }
 
 pub(super) async fn locations(
@@ -129,4 +142,31 @@ pub(super) async fn resolve(
         text
     })
     .await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_scrape_summary_counts_the_delivered_markdown_and_notes_truncation() {
+        let cost = CostInfo {
+            credits: 2,
+            usd: None,
+            session_credits: 2,
+            session_usd: None,
+            cache_hit: None,
+            cached_age_secs: None,
+        };
+        let whole = serde_json::json!({"markdown": "# Title", "truncated": false});
+        assert_eq!(
+            scrape_summary(&whole, &cost),
+            "7 markdown characters; cost: 2 credits (usd unknown)"
+        );
+        let clipped = serde_json::json!({"markdown": "# T...", "truncated": true});
+        assert_eq!(
+            scrape_summary(&clipped, &cost),
+            "6 markdown characters; cost: 2 credits (usd unknown); the page content was truncated to fit the response limits"
+        );
+    }
 }

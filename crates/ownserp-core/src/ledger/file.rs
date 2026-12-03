@@ -69,9 +69,7 @@ pub(super) fn sync_parent_dir(path: &Path) {
 pub(crate) fn sync_dir(dir: &Path) {
     #[cfg(unix)]
     {
-        if let Ok(handle) = File::open(dir)
-            && let Err(error) = handle.sync_all()
-        {
+        if let Err(error) = File::open(dir).and_then(|handle| handle.sync_all()) {
             tracing::warn!(%error, path = %dir.display(), "could not sync the directory");
         }
     }
@@ -104,9 +102,19 @@ pub(crate) fn no_follow(options: &mut OpenOptions) {
     let _ = options;
 }
 
+fn read_and_write(options: &mut OpenOptions) {
+    // A Windows append handle may not set the length, so a repair could not trim the file.
+    if cfg!(windows) {
+        options.read(true).write(true).truncate(false);
+    } else {
+        options.read(true).append(true);
+    }
+}
+
 fn open_ledger_file(path: &Path) -> Result<File> {
     let mut options = OpenOptions::new();
-    options.create(true).read(true).append(true);
+    options.create(true);
+    read_and_write(&mut options);
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
@@ -149,7 +157,7 @@ pub(super) fn open_for_rotate(path: &Path) -> Result<File> {
     }
     ensure_regular_file(path)?;
     let mut options = OpenOptions::new();
-    options.read(true).append(true);
+    read_and_write(&mut options);
     no_follow(&mut options);
     let file = options.open(path).map_err(io("opening the ledger"))?;
     ensure_same_file(path, &file)?;
@@ -312,6 +320,17 @@ mod tests {
     use crate::ledger::testing::{Releaser, exclusive_holder};
     use crate::ledger::{Ledger, verify};
     use crate::scratch_dir::ScratchDir;
+
+    #[cfg(unix)]
+    #[test]
+    fn a_directory_that_cannot_be_opened_for_sync_is_warned() {
+        let scratch = ScratchDir::new("ledger-sync-open");
+        let absent = scratch.join("absent");
+        let warnings = crate::audit::capture::warnings_during(|| super::sync_dir(&absent));
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert_eq!(warnings[0]["message"], "could not sync the directory");
+        assert_eq!(warnings[0]["path"], absent.display().to_string());
+    }
 
     #[test]
     fn opening_waits_for_an_exclusive_holder() {

@@ -4,15 +4,16 @@ use std::path::PathBuf;
 use std::str::FromStr;
 use std::time::Duration;
 
-use secrecy::SecretString;
+use secrecy::{ExposeSecret, SecretString};
 
 use super::dirs::{checked_process_env, ledger_dir, process_env, token_store};
 use super::keychain::{KEYCHAIN_DEADLINE, keychain_get, keychain_within};
+use super::network::is_host_entry;
 use super::profile::{Profile, resolve_profile};
 use super::tokens::{bearer_tokens, readable_static_names};
 use super::{
-    Access, BEARER_TOKENS_ENV, Costs, KNOBS, Overrides, SettingSource, Settings, TOKEN_STORE_ENV,
-    TokenSources, ToolDefaults, env_var_named, in_container_from, knob_named, parse_pack_name,
+    API_KEY_ENV, Access, BEARER_TOKENS_ENV, Costs, KNOBS, Overrides, SettingSource, Settings,
+    TOKEN_STORE_ENV, TokenSources, ToolDefaults, env_var_named, knob_named, parse_pack_name,
 };
 use crate::error::{Error, Result};
 use crate::types::{ApiKeySource, PackTier, TimeFilter};
@@ -73,10 +74,16 @@ impl<'a> Resolver<'a> {
     }
 
     pub(super) fn refuse(&mut self, name: &'static str, error: Error) -> Result<()> {
+        self.report(error)?;
+        self.failed.push(name);
+        Ok(())
+    }
+
+    // Unlike refuse, the value stays in use, so the startup refusals that read it still show.
+    fn report(&mut self, error: Error) -> Result<()> {
         match self.tolerated.as_deref_mut() {
             Some(problems) => {
                 problems.push(error);
-                self.failed.push(name);
                 Ok(())
             }
             None => Err(error),
@@ -320,7 +327,6 @@ impl Settings {
             access,
             costs,
             tools,
-            in_container: in_container_from(env),
             profile_path,
             removed_variables,
             sources: resolver.sources,
@@ -355,16 +361,25 @@ fn resolve_api_key<K>(
 where
     K: FnOnce() -> Result<Option<SecretString>> + Send + 'static,
 {
-    let (key, source, error) = match setting_env(env, "api_key") {
-        Some((_, value)) => match resolver.tolerate("api_key", checked_key(value))? {
-            Some(key) => (Some(key), ApiKeySource::Environment, None),
-            None => (None, ApiKeySource::Missing, None),
-        },
+    let (found, error) = match setting_env(env, "api_key") {
+        Some((_, value)) => (Some((value, ApiKeySource::Environment)), None),
         None => match keychain_within(keychain, deadline) {
-            Ok(Some(key)) => (Some(key), ApiKeySource::Keychain, None),
-            Ok(None) => (None, ApiKeySource::Missing, None),
-            Err(text) => (None, ApiKeySource::Missing, Some(text)),
+            Ok(stored) => (
+                stored
+                    .map(|key| key.expose_secret().trim().to_owned())
+                    .filter(|key| !key.is_empty())
+                    .map(|key| (key, ApiKeySource::Keychain)),
+                None,
+            ),
+            Err(text) => (None, Some(text)),
         },
+    };
+    let (key, source) = match found {
+        Some((value, source)) => match resolver.tolerate("api_key", checked_key(source, value))? {
+            Some(key) => (Some(key), source),
+            None => (None, ApiKeySource::Missing),
+        },
+        None => (None, ApiKeySource::Missing),
     };
     resolver.record(
         "api_key",
@@ -510,7 +525,23 @@ fn resolve_allowed_hosts(
         (None, Some(hosts)) => resolver.tolerate("allowed_hosts", clean_profile_hosts(hosts))?,
         _ => None,
     };
-    Ok(resolver.choose("allowed_hosts", None, env_hosts, profile_hosts))
+    let hosts = resolver
+        .choose("allowed_hosts", None, env_hosts, profile_hosts)
+        .map(|hosts| hosts.into_iter().map(without_userinfo).collect::<Vec<_>>());
+    let origin = resolver.origin("allowed_hosts");
+    for entry in hosts.iter().flatten().filter(|entry| !is_host_entry(entry)) {
+        resolver.report(Error::Config(format!(
+            "{origin} holds {entry:?}, which is not a host or host:port; write a name such as api.example.com or api.example.com:443, and an IPv6 address in brackets such as [::1], with no scheme, path, or wildcard"
+        )))?;
+    }
+    Ok(hosts)
+}
+
+fn without_userinfo(entry: String) -> String {
+    match entry.rsplit_once('@') {
+        Some((_, host)) => format!("<hidden>@{host}"),
+        None => entry,
+    }
 }
 
 fn resolve_usd_rate(
@@ -569,29 +600,45 @@ fn env_pack(env: &impl Fn(&str) -> Option<String>) -> Result<Option<PackTier>> {
     })
 }
 
-fn checked_key(value: String) -> Result<SecretString> {
-    match key_shape_error(&value) {
+fn checked_key(source: ApiKeySource, value: String) -> Result<SecretString> {
+    match key_shape_error(source, &value) {
         Some(problem) => Err(Error::Config(problem)),
         None => Ok(SecretString::from(value)),
     }
 }
 
-fn key_shape_error(key: &str) -> Option<String> {
+/// Says why `key` cannot be sent as a Serper API key, as the rest of a sentence that starts "the key".
+pub fn api_key_problem(key: &str) -> Option<String> {
     if key.chars().count() > API_KEY_MAX_CHARS {
-        return Some(format!(
-            "SERPER_API_KEY is longer than {API_KEY_MAX_CHARS} characters; copy the key from https://serper.dev/api-keys again"
-        ));
-    }
-    if key
+        Some(format!("is longer than {API_KEY_MAX_CHARS} characters"))
+    } else if key
         .chars()
         .any(|character| character.is_whitespace() || character.is_control())
     {
-        return Some(
-            "SERPER_API_KEY holds whitespace or a control character; quote the value or copy the key again"
-                .to_owned(),
-        );
+        Some("holds whitespace or a control character".to_owned())
+    } else if !key.is_ascii() {
+        Some("holds a character an HTTP header cannot carry".to_owned())
+    } else {
+        None
     }
-    None
+}
+
+fn key_shape_error(source: ApiKeySource, key: &str) -> Option<String> {
+    let problem = api_key_problem(key)?;
+    Some(if source == ApiKeySource::Keychain {
+        format!(
+            "the API key in the OS keychain {problem}; store it again with `ownserp config set-api-key`"
+        )
+    } else {
+        let step = if key.chars().count() > API_KEY_MAX_CHARS {
+            "copy the key from https://serper.dev/api-keys again"
+        } else if key.is_ascii() {
+            "quote the value or copy the key again"
+        } else {
+            "copy the key again"
+        };
+        format!("{API_KEY_ENV} {problem}; {step}")
+    })
 }
 
 fn env_parse<T: FromStr>(env: &impl Fn(&str) -> Option<String>, name: &str) -> Result<Option<T>> {
@@ -854,6 +901,87 @@ mod tests {
     }
 
     #[test]
+    fn a_host_entry_that_could_never_match_is_refused_by_name() {
+        for entry in [
+            "https://api.example.com",
+            "::1",
+            "api.example.com/",
+            "*.example.com",
+            "api.example.com:https",
+        ] {
+            let raw = format!("localhost,{entry}");
+            let from_env = load(
+                "bad-host-env",
+                "",
+                &[("OWNSERP_ALLOWED_HOSTS", raw.as_str())],
+                base_overrides(),
+            )
+            .expect_err("must fail");
+            assert_eq!(from_env.code(), "ownserp.config_error");
+            let text = from_env.to_string();
+            assert!(
+                text.contains(&format!("OWNSERP_ALLOWED_HOSTS holds {entry:?}")),
+                "{text}"
+            );
+            let body = format!("allowed_hosts = [\"{entry}\"]\n");
+            let from_profile = load("bad-host-profile", &body, &[], base_overrides())
+                .expect_err("must fail")
+                .to_string();
+            assert!(
+                from_profile.contains(&format!("allowed_hosts holds {entry:?}")),
+                "{from_profile}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_host_entry_with_a_password_is_refused_without_echoing_it() {
+        let error = load(
+            "host-userinfo",
+            "",
+            &[(
+                "OWNSERP_ALLOWED_HOSTS",
+                "https://admin:hunter2@api.example.com",
+            )],
+            base_overrides(),
+        )
+        .expect_err("must fail")
+        .to_string();
+        assert!(error.contains("<hidden>@api.example.com"), "{error}");
+        assert!(!error.contains("hunter2"), "{error}");
+    }
+
+    #[test]
+    fn a_tolerated_bad_host_entry_keeps_the_outside_host_refusals() {
+        let (settings, problems) = Settings::load_tolerant_with_keychain(
+            Overrides {
+                http: Some(true),
+                ..base_overrides()
+            },
+            |name| (name == "OWNSERP_ALLOWED_HOSTS").then(|| "https://api.example.com".to_owned()),
+            || Ok(None),
+        )
+        .expect("tolerant");
+        assert!(
+            problems
+                .iter()
+                .any(|problem| problem.contains("is not a host or host:port")),
+            "{problems:?}"
+        );
+        let refusals: Vec<String> = settings
+            .serve_refusals()
+            .iter()
+            .map(ToString::to_string)
+            .collect();
+        assert!(
+            refusals
+                .iter()
+                .any(|refusal| refusal.contains("names the host https://api.example.com")),
+            "{refusals:?}"
+        );
+    }
+
+    #[test]
     fn an_empty_profile_host_list_is_refused() {
         let error = load(
             "empty-hosts",
@@ -959,8 +1087,9 @@ mod tests {
     #[test]
     fn an_api_key_past_the_length_cap_is_refused() {
         let long = "k".repeat(API_KEY_MAX_CHARS + 1);
-        assert!(key_shape_error(&"k".repeat(API_KEY_MAX_CHARS)).is_none());
-        let problem = key_shape_error(&long).expect("too long");
+        let source = ApiKeySource::Environment;
+        assert!(key_shape_error(source, &"k".repeat(API_KEY_MAX_CHARS)).is_none());
+        let problem = key_shape_error(source, &long).expect("too long");
         assert!(problem.contains("longer than 512 characters"), "{problem}");
         assert!(!problem.contains(&long));
     }

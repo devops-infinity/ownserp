@@ -1,7 +1,8 @@
 use axum::Json;
 use axum::Router;
+use axum::body::Bytes;
 use axum::extract::rejection::PathRejection;
-use axum::extract::{OriginalUri, Path, Request, State};
+use axum::extract::{DefaultBodyLimit, FromRequest, OriginalUri, Path, Request, State};
 use axum::http::header::{ALLOW, CONTENT_LENGTH, CONTENT_TYPE, RETRY_AFTER};
 use axum::http::{HeaderValue, Method, StatusCode};
 use axum::response::{IntoResponse, Response};
@@ -19,6 +20,8 @@ use crate::tools::specs::{self, ToolKind};
 pub(super) const REST_PREFIX: &str = "/v1";
 pub(super) const TOOLS_PATH: &str = "/v1/tools";
 pub(super) const OPENAPI_PATH: &str = "/v1/openapi.json";
+// Nesting under the prefix does not match its trailing-slash form, so the outer router names it.
+pub(super) const REST_ROOT_SLASH_PATH: &str = "/v1/";
 pub(super) const PROBLEM_TYPE_PREFIX: &str = "tag:DevOps,2026:ownserp:";
 pub(super) const PROBLEM_CONTENT_TYPE: &str = "application/problem+json";
 const CODE_PREFIX: &str = "ownserp.";
@@ -125,18 +128,14 @@ pub(super) fn status_for(code: &str) -> Option<(StatusCode, &'static str)> {
         .map(|(_, status, title)| (*status, *title))
 }
 
-pub(super) fn problem(
-    error: &Value,
-    instance: Option<&str>,
-    retry_after: Option<&str>,
-) -> Response {
+pub(super) fn problem(error: &Value, instance: Option<&str>) -> Response {
     let code = error
         .get("code")
         .and_then(Value::as_str)
         .unwrap_or(FALLBACK_CODE);
     let (status, title) =
         status_for(code).unwrap_or((StatusCode::INTERNAL_SERVER_ERROR, "Internal error"));
-    problem_with_status(status, title, error, instance, retry_after)
+    problem_with_status(status, title, error, instance)
 }
 
 fn problem_with_status(
@@ -144,25 +143,17 @@ fn problem_with_status(
     title: &str,
     error: &Value,
     instance: Option<&str>,
-    retry_after: Option<&str>,
 ) -> Response {
     let body = problem_body(status, title, error, instance);
-    let code = body
-        .get("code")
-        .and_then(Value::as_str)
-        .unwrap_or(FALLBACK_CODE);
-    let retry_after = retry_after
-        .map(str::to_owned)
-        .or_else(|| known_retry_after(error))
-        .or_else(|| (code == code::BUSY).then(|| "1".to_owned()));
+    let retry_after = body.get("retryAfterSecs").and_then(Value::as_u64);
     let mut response = (status, Json(body)).into_response();
     response
         .headers_mut()
         .insert(CONTENT_TYPE, HeaderValue::from_static(PROBLEM_CONTENT_TYPE));
-    if let Some(value) = retry_after
-        && let Ok(value) = HeaderValue::from_str(&value)
-    {
-        response.headers_mut().insert(RETRY_AFTER, value);
+    if let Some(seconds) = retry_after {
+        response
+            .headers_mut()
+            .insert(RETRY_AFTER, HeaderValue::from(seconds));
     }
     response
 }
@@ -205,13 +196,6 @@ pub(super) fn problem_body(
     Value::Object(body)
 }
 
-fn known_retry_after(error: &Value) -> Option<String> {
-    ["retryAfterSecs", "retryAfter"]
-        .iter()
-        .find_map(|key| error.get(*key).and_then(Value::as_u64))
-        .map(|seconds| seconds.to_string())
-}
-
 pub(super) fn reads_by_get(name: &str) -> bool {
     specs::find(name).is_some_and(|spec| matches!(spec.kind, ToolKind::Status | ToolKind::Usage))
 }
@@ -246,7 +230,6 @@ pub(super) fn bad_request(status: StatusCode, message: String, instance: Option<
         request_title(status),
         &Error::InvalidArgs(message).to_json(),
         instance,
-        None,
     )
 }
 
@@ -258,7 +241,7 @@ fn request_title(status: StatusCode) -> &'static str {
     }
 }
 
-fn method_refused(allow: &'static str, instance: Option<&str>) -> Response {
+pub(super) fn method_refused(allow: &'static str, instance: Option<&str>) -> Response {
     let mut response = bad_request(
         StatusCode::METHOD_NOT_ALLOWED,
         format!("this route answers {allow} only"),
@@ -327,7 +310,7 @@ async fn openapi_document(State(state): State<HttpState>, request: Request) -> R
         .into_response()
 }
 
-async fn no_route(request: Request) -> Response {
+pub(super) async fn no_route(request: Request) -> Response {
     let path = request.extensions().get::<OriginalUri>().map_or_else(
         || request.uri().path().to_owned(),
         |uri| uri.path().to_owned(),
@@ -340,7 +323,6 @@ async fn no_route(request: Request) -> Response {
         }
         .to_json(),
         request_id_of(&request).as_deref(),
-        None,
     )
 }
 
@@ -405,6 +387,32 @@ async fn dispatch(
     method_refused(allow, instance.as_deref())
 }
 
+pub(super) async fn read_limited_body(mut request: Request) -> Result<Bytes, (StatusCode, String)> {
+    DefaultBodyLimit::max(MAX_BODY_BYTES).apply(&mut request);
+    Bytes::from_request(request, &())
+        .await
+        .map_err(|rejection| {
+            if rejection.status() == StatusCode::PAYLOAD_TOO_LARGE {
+                body_too_large()
+            } else {
+                (
+                    StatusCode::BAD_REQUEST,
+                    format!(
+                        "the request body could not be read: {}",
+                        rejection.body_text()
+                    ),
+                )
+            }
+        })
+}
+
+fn body_too_large() -> (StatusCode, String) {
+    (
+        StatusCode::PAYLOAD_TOO_LARGE,
+        format!("the request body is larger than {MAX_BODY_BYTES} bytes"),
+    )
+}
+
 async fn read_arguments(request: Request) -> Result<Map<String, Value>, (StatusCode, String)> {
     let announced = request
         .headers()
@@ -412,21 +420,9 @@ async fn read_arguments(request: Request) -> Result<Map<String, Value>, (StatusC
         .and_then(|value| value.to_str().ok())
         .and_then(|value| value.parse::<usize>().ok());
     if announced.is_some_and(|length| length > MAX_BODY_BYTES) {
-        return Err((
-            StatusCode::PAYLOAD_TOO_LARGE,
-            format!("the request body is larger than {MAX_BODY_BYTES} bytes"),
-        ));
+        return Err(body_too_large());
     }
-    let bytes = axum::body::to_bytes(request.into_body(), MAX_BODY_BYTES)
-        .await
-        .map_err(|error| {
-            (
-                StatusCode::BAD_REQUEST,
-                format!(
-                    "the request body could not be read within {MAX_BODY_BYTES} bytes: {error}"
-                ),
-            )
-        })?;
+    let bytes = read_limited_body(request).await?;
     if bytes.iter().all(u8::is_ascii_whitespace) {
         return Ok(Map::new());
     }
@@ -468,7 +464,7 @@ fn tool_response(result: CallToolResult, instance: Option<&str>) -> Response {
             .structured_content
             .filter(Value::is_object)
             .unwrap_or_else(|| Error::Projection(content_text(&result.content)).to_json());
-        return problem(&error, instance, None);
+        return problem(&error, instance);
     }
     let body = result
         .structured_content
@@ -660,7 +656,6 @@ mod tests {
                 remedy: "Retry.",
             }
             .to_json(),
-            None,
             None,
         );
         assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
@@ -897,16 +892,15 @@ mod tests {
     #[tokio::test]
     async fn an_unknown_route_under_v1_is_a_not_found_problem() {
         let Served { router, _scratch } = router_against("nested", "http://127.0.0.1:9");
-        for uri in ["/v1/nope", "/v1/a/b"] {
-            let response = router
-                .clone()
-                .oneshot(request("POST", uri, "{}"))
-                .await
-                .expect("response");
-            assert_eq!(response.status(), StatusCode::NOT_FOUND, "{uri}");
-            let problem = json_body(response).await;
-            assert_eq!(problem["code"], "ownserp.tool_not_found", "{uri}");
-            assert_eq!(problem["type"], "tag:DevOps,2026:ownserp:tool_not_found");
+        for method in ["GET", "POST"] {
+            for uri in ["/v1", "/v1/", "/v1/nope", "/v1/a/b"] {
+                let response = router
+                    .clone()
+                    .oneshot(request(method, uri, "{}"))
+                    .await
+                    .expect("response");
+                assert_problem(response, StatusCode::NOT_FOUND, code::TOOL_NOT_FOUND).await;
+            }
         }
     }
 

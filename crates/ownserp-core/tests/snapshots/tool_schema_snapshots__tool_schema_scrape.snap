@@ -196,9 +196,7 @@ expression: contract
           "array",
           "null"
         ],
-        "items": {
-          "type": "string"
-        }
+        "items": true
       },
       "truncated": {
         "type": "boolean",

@@ -3,8 +3,8 @@ use std::io::{IsTerminal, Read};
 use anyhow::Context;
 use ownserp_core::serde_json::{Value, json};
 use ownserp_core::{
-    ApiKeySource, KeychainDeletion, KeychainLookup, SecretString, Settings, keychain_delete,
-    keychain_lookup, keychain_set,
+    API_KEY_ENV, ApiKeySource, KeychainDeletion, KeychainLookup, SecretString, Settings,
+    api_key_problem, keychain_delete, keychain_lookup, keychain_set,
 };
 
 use crate::cli::{ConfigAction, ConfigArgs, ConfigShowArgs};
@@ -45,7 +45,7 @@ const fn deletion_message(deletion: KeychainDeletion) -> &'static str {
 
 fn set_key() -> anyhow::Result<()> {
     let stdin = std::io::stdin();
-    let environment_key = std::env::var_os("SERPER_API_KEY").is_some_and(|value| !value.is_empty());
+    let environment_key = std::env::var_os(API_KEY_ENV).is_some_and(|value| !value.is_empty());
     let lines = store_key(
         stdin.is_terminal(),
         stdin.lock(),
@@ -95,14 +95,8 @@ fn clean_key(raw: &str) -> anyhow::Result<String> {
     if trimmed.is_empty() {
         return Err(CommandExit::usage("no key on stdin"));
     }
-    if trimmed.chars().count() > 512 {
-        return Err(CommandExit::usage("the key is longer than 512 characters"));
-    }
-    if trimmed.chars().any(char::is_control) {
-        return Err(CommandExit::usage("the key contains a control character"));
-    }
-    if trimmed.chars().any(char::is_whitespace) {
-        return Err(CommandExit::usage("the key contains whitespace"));
+    if let Some(problem) = api_key_problem(trimmed) {
+        return Err(CommandExit::usage(format!("the key {problem}")));
     }
     Ok(trimmed.to_owned())
 }
@@ -172,7 +166,7 @@ mod tests {
         let profile = dir.join("profile.toml");
         std::fs::write(&profile, "").expect("profile");
         let map: BTreeMap<String, String> = env_key
-            .map(|key| ("SERPER_API_KEY".to_owned(), key.to_owned()))
+            .map(|key| (API_KEY_ENV.to_owned(), key.to_owned()))
             .into_iter()
             .collect();
         let settings = Settings::load_with_keychain(
@@ -219,6 +213,7 @@ mod tests {
         assert_eq!(usage_code(clean_key("  ")), Some(exit::USAGE));
         assert_eq!(usage_code(clean_key("abc def")), Some(exit::USAGE));
         assert_eq!(usage_code(clean_key(&"a".repeat(513))), Some(exit::USAGE));
+        assert_eq!(usage_code(clean_key("abc\u{e9}def")), Some(exit::USAGE));
         assert_eq!(
             usage_code(read_key(std::io::Cursor::new(b"\xff\xfe"))),
             Some(exit::USAGE)

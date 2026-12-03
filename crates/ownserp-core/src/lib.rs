@@ -11,6 +11,7 @@
 
 mod audit;
 mod cache;
+mod capped_body;
 mod client;
 mod config;
 mod cost;
@@ -25,6 +26,7 @@ mod response;
 mod scratch_dir;
 mod server;
 mod skill;
+mod stale_files;
 #[cfg(test)]
 mod test_upstream;
 mod text;
@@ -36,12 +38,13 @@ mod update;
 mod utc;
 
 pub use audit::CallIdentity;
-pub use client::SerperClient;
+pub use client::{AccountProbe, HealthProbe, SerperClient};
 pub use config::{
-    KeychainDeletion, KeychainLookup, Overrides, SettingRow, SettingSource, Settings, TokenSources,
-    keychain_delete, keychain_lookup, keychain_set, parse_pack_name,
+    API_KEY_ENV, KeychainDeletion, KeychainLookup, Overrides, SettingRow, SettingSource, Settings,
+    TokenSources, api_key_problem, keychain_delete, keychain_lookup, keychain_set, parse_pack_name,
 };
 pub use error::{ERROR_CODES, Error, Result};
+pub use hash_key::args_key_refusal;
 pub use ledger::{
     CallRecord, Ledger, LedgerCheck, LedgerInspection, LedgerRow, LedgerState, PendingRow,
     Reservation, ReservationState, ToolTotals, Totals, args_key_path, clear_reservations,
@@ -53,12 +56,13 @@ pub use secrecy::{ExposeSecret, SecretString};
 pub use serde_json;
 pub use server::{Metrics, OwnserpHandler, serve_http, serve_stdio};
 #[doc(hidden)]
-pub use server::{serve_http_on, serve_io};
+pub use server::{serve_http_on, serve_io, stop_signal};
 pub use skill::{SKILL_NAME, SKILL_URI, read_skill_resource, skill_markdown, skill_resources};
+pub use stale_files::{is_temporary_of, remove_stale_files, temporary_name};
 pub use text::sanitize;
 pub use token_store::{
-    CreatedToken, MAX_EXPIRY_DAYS, Revocation, StoredToken, TokenStatus, TokenStore, create_token,
-    remove_token, revoke_token,
+    CreatedToken, MAX_EXPIRY_DAYS, Revocation, StoredToken, TOKEN_PREFIX, TokenStatus, TokenStore,
+    create_token, remove_token, revoke_token,
 };
 pub use tokio_util::sync::CancellationToken;
 pub use tools::specs::{SPECS, ToolSpec};

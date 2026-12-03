@@ -234,6 +234,36 @@ pub(crate) mod capture {
 
         fn exit(&self, _: &Id) {}
     }
+
+    struct WarningCapture(Events);
+
+    impl Subscriber for WarningCapture {
+        fn enabled(&self, metadata: &Metadata<'_>) -> bool {
+            *metadata.level() == tracing::Level::WARN
+        }
+
+        fn new_span(&self, _: &Attributes<'_>) -> Id {
+            Id::from_u64(1)
+        }
+
+        fn record(&self, _: &Id, _: &Record<'_>) {}
+
+        fn record_follows_from(&self, _: &Id, _: &Id) {}
+
+        fn event(&self, event: &Event<'_>) {
+            AuditCapture(Events::clone(&self.0)).event(event);
+        }
+
+        fn enter(&self, _: &Id) {}
+
+        fn exit(&self, _: &Id) {}
+    }
+
+    pub(crate) fn warnings_during(action: impl FnOnce()) -> Vec<BTreeMap<String, String>> {
+        let events = Events::default();
+        tracing::subscriber::with_default(WarningCapture(Events::clone(&events)), action);
+        events.lock().expect("events").clone()
+    }
 }
 
 #[cfg(test)]

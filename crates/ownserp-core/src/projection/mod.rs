@@ -9,7 +9,7 @@ pub(crate) use items::{
     adopt_resolved_links, holds_goto_link, images, lens, locations, news, organic, patents, places,
     resolved_links, reviews, scholar, shopping, suggestions, videos,
 };
-pub(crate) use sections::scrape_content;
+pub(crate) use sections::{ScrapeLists, scrape_content};
 pub(crate) use sections::{SearchSections, search_sections};
 
 use crate::text::cap;

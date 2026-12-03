@@ -18,6 +18,8 @@ use crate::tools::args::{BatchArgs, MAX_BATCH_QUERIES, PresentedArgs};
 use crate::tools::specs::BATCH_TOOL;
 use crate::types::Preset;
 
+const NO_ENTRY: &str = "Serper returned no entry for this query, and it may still have been billed";
+
 pub(super) fn reject_oversized_queries(arguments: Option<&Map<String, Value>>) -> Result<()> {
     let Some(queries) = arguments
         .and_then(|map| map.get("queries"))
@@ -57,7 +59,12 @@ pub(super) async fn batch(
         return Err(error);
     };
     let (charged, reported) = reconcile_batch_credits(responses, &estimates);
-    let entries = batch_entries(responses, endpoint, args.preset());
+    let sent = args
+        .queries
+        .iter()
+        .map(|query| text::sanitize(&query.q))
+        .collect();
+    let entries = batch_entries(responses, sent, endpoint, args.preset());
     let total_queries = entries.len();
     let output = BatchOutput {
         entries,
@@ -107,11 +114,34 @@ fn batch_estimates(args: &BatchArgs, endpoint: Endpoint) -> (Vec<u32>, u32) {
     (estimates, total)
 }
 
-fn batch_entries(responses: &[Value], endpoint: Endpoint, preset: Preset) -> Vec<BatchEntry> {
-    responses
+fn batch_entries(
+    responses: &[Value],
+    sent: Vec<String>,
+    endpoint: Endpoint,
+    preset: Preset,
+) -> Vec<BatchEntry> {
+    let mut entries: Vec<BatchEntry> = responses
         .iter()
         .map(|query_response| batch_entry(query_response, endpoint, preset))
-        .collect()
+        .collect();
+    let missing = unanswered(&entries, sent);
+    entries.extend(missing.into_iter().map(|query| BatchEntry {
+        query: Some(query),
+        results: Vec::new(),
+        error: Some(NO_ENTRY.to_owned()),
+    }));
+    entries
+}
+
+fn unanswered(entries: &[BatchEntry], mut sent: Vec<String>) -> Vec<String> {
+    let shortfall = sent.len().saturating_sub(entries.len());
+    for echoed in entries.iter().filter_map(|entry| entry.query.as_ref()) {
+        if let Some(index) = sent.iter().position(|query| query == echoed) {
+            sent.remove(index);
+        }
+    }
+    // An entry that echoes no sent query is taken to answer the earliest one left.
+    sent.split_off(sent.len().saturating_sub(shortfall))
 }
 
 fn batch_entry(query_response: &Value, endpoint: Endpoint, preset: Preset) -> BatchEntry {
@@ -242,7 +272,8 @@ mod tests {
             serde_json::json!({"searchParameters": {"q": "a"}, "organic": [{"title": "one", "link": "l", "position": 1}]}),
             serde_json::json!({"statusCode": 502}),
         ];
-        let entries = batch_entries(&responses, Endpoint::Search, Preset::default());
+        let sent = vec!["a".to_owned(), "b".to_owned()];
+        let entries = batch_entries(&responses, sent, Endpoint::Search, Preset::default());
         assert_eq!(entries.len(), 2);
         let first = entries.first().expect("first");
         assert_eq!(first.query.as_deref(), Some("a"));
@@ -250,6 +281,31 @@ mod tests {
         assert!(first.error.is_none());
         let second = entries.get(1).expect("second");
         assert_eq!(second.error.as_deref(), Some("upstream answered 502"));
+    }
+
+    #[test]
+    fn a_query_dropped_from_the_middle_is_the_one_reported_missing() {
+        let responses = vec![
+            serde_json::json!({"searchParameters": {"q": "a"}}),
+            serde_json::json!({"searchParameters": {"q": "c"}}),
+        ];
+        let sent = vec!["a".to_owned(), "b".to_owned(), "c".to_owned()];
+        let entries = batch_entries(&responses, sent, Endpoint::Search, Preset::default());
+        assert_eq!(entries.len(), 3);
+        let missing = entries.get(2).expect("missing");
+        assert_eq!(missing.query.as_deref(), Some("b"));
+        assert!(missing.results.is_empty());
+        assert_eq!(missing.error.as_deref(), Some(NO_ENTRY));
+    }
+
+    #[test]
+    fn entries_without_an_echo_answer_the_earliest_queries() {
+        let responses = vec![serde_json::json!({"statusCode": 502})];
+        let sent = vec!["a".to_owned(), "a".to_owned(), "b".to_owned()];
+        let entries = batch_entries(&responses, sent, Endpoint::Search, Preset::default());
+        let queries: Vec<Option<&str>> =
+            entries.iter().map(|entry| entry.query.as_deref()).collect();
+        assert_eq!(queries, [None, Some("a"), Some("b")]);
     }
 
     #[test]

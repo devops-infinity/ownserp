@@ -22,16 +22,17 @@ pub(crate) use dirs::process_env;
 pub use keychain::{
     KeychainDeletion, KeychainLookup, keychain_delete, keychain_lookup, keychain_set,
 };
-pub(crate) use network::bind_host;
-pub(crate) use network::bind_is_loopback;
+pub(crate) use network::{HostIdentity, bind_host, bind_is_loopback, parse_host};
+pub use resolve::api_key_problem;
 pub(crate) use tokens::{MAX_TOKEN_NAME_CHARS, read_private_text_retrying, valid_token_name};
 
+/// The environment variable that holds the Serper API key.
+pub const API_KEY_ENV: &str = "SERPER_API_KEY";
 const MIN_BEARER_TOKEN_CHARS: usize = 32;
 const MIN_BEARER_TOKEN_DISTINCT_CHARS: usize = 10;
 const MAX_BEARER_TOKEN_RUN: usize = 8;
 const BEARER_TOKENS_ENV: &str = "OWNSERP_BEARER_TOKENS";
 const BEARER_TOKEN_FILE_ENV: &str = "OWNSERP_BEARER_TOKEN_FILE";
-const IN_CONTAINER_ENV: &str = "OWNSERP_IN_CONTAINER";
 const TOKEN_STORE_ENV: &str = "OWNSERP_TOKEN_STORE";
 const SESSION_BUDGET_ENV: &str = "OWNSERP_SESSION_BUDGET_CREDITS";
 const PER_CALL_CEILING_ENV: &str = "OWNSERP_PER_CALL_CREDIT_CEILING";
@@ -122,7 +123,7 @@ pub struct SettingRow {
     pub value: String,
     /// Where the value came from.
     pub source: SettingSource,
-    /// Environment variable, profile key, or flag that set the value, when one did.
+    /// Environment variable, profile key, or flag that set the value, or `bearer_token_file` for a token file.
     pub set_by: Option<&'static str>,
     /// Environment variable that sets this setting, if any.
     pub env_var: Option<&'static str>,
@@ -169,7 +170,7 @@ const KNOBS: &[Knob] = &[
     ),
     knob(
         "api_key",
-        Some("SERPER_API_KEY"),
+        Some(API_KEY_ENV),
         None,
         None,
         Settings::masked_key,
@@ -458,10 +459,6 @@ fn unset_or(value: Option<impl ToString>) -> String {
     value.map_or_else(|| "<unset>".to_owned(), |value| value.to_string())
 }
 
-pub(crate) fn in_container_from(env: &impl Fn(&str) -> Option<String>) -> bool {
-    env(IN_CONTAINER_ENV).as_deref() == Some("1")
-}
-
 /// Resolved configuration, built from flags, the environment, the profile, and the OS keychain.
 #[derive(Clone)]
 pub struct Settings {
@@ -471,7 +468,6 @@ pub struct Settings {
     access: Access,
     costs: Costs,
     tools: ToolDefaults,
-    in_container: bool,
     profile_path: Option<PathBuf>,
     removed_variables: Vec<(String, Option<String>)>,
     sources: Vec<(&'static str, SettingSource)>,
@@ -558,7 +554,7 @@ impl Settings {
         self.access.bearer_token_file.as_deref()
     }
 
-    /// Whether the HTTP server refuses to start without a usable bearer token.
+    /// The require_token setting; when false, a bind or allowed host beyond this machine still requires a token.
     pub fn require_token(&self) -> bool {
         self.access.require_token
     }
@@ -1019,7 +1015,6 @@ impl std::fmt::Debug for Settings {
             .field("request_timeout_secs", &self.tools.request_timeout_secs)
             .field("default_freshness", &self.tools.default_freshness)
             .field("auto_resolve_links", &self.tools.auto_resolve_links)
-            .field("in_container", &self.in_container)
             .field("profile_path", &self.profile_path)
             .field("removed_variables", &self.removed_variables)
             .finish()
@@ -1028,7 +1023,7 @@ impl std::fmt::Debug for Settings {
 
 #[cfg(test)]
 mod tests {
-    use super::test_support::{base_overrides, environment, load};
+    use super::test_support::{base_overrides, load};
     use super::*;
     use crate::scratch_dir::ScratchDir;
 
@@ -1141,31 +1136,6 @@ mod tests {
         .expect("settings");
         assert!(local.serve_refusals().is_empty());
         assert!(local.reach_beyond_this_machine().is_none());
-    }
-
-    #[test]
-    fn the_container_flag_is_on_only_for_the_value_one() {
-        for (pairs, expected) in [
-            (&[(IN_CONTAINER_ENV, "1")][..], true),
-            (&[(IN_CONTAINER_ENV, "true")][..], false),
-            (&[(IN_CONTAINER_ENV, " 1")][..], false),
-            (&[][..], false),
-        ] {
-            let map = environment(pairs);
-            assert_eq!(
-                in_container_from(&|name| map.get(name).cloned()),
-                expected,
-                "{pairs:?}"
-            );
-        }
-        let settings = load(
-            "container",
-            "",
-            &[(IN_CONTAINER_ENV, "1")],
-            base_overrides(),
-        )
-        .expect("settings");
-        assert!(settings.in_container);
     }
 
     #[test]

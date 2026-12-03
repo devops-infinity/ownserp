@@ -4,6 +4,7 @@ use std::path::Path;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::Context;
+use ownserp_core::{is_temporary_of, remove_stale_files, temporary_name};
 
 pub(crate) const OWNER_ONLY: u32 = 0o600;
 pub(crate) const WORLD_READABLE: u32 = 0o644;
@@ -23,7 +24,7 @@ pub(crate) fn write_atomically(file: &Path, bytes: &[u8], mode: u32) -> anyhow::
     let stamp = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |elapsed| elapsed.as_nanos());
-    let temporary = folder.join(format!(".{base}.{}.{stamp}.tmp", std::process::id()));
+    let temporary = folder.join(temporary_name(&base, stamp));
     let mut options = OpenOptions::new();
     options.write(true).create_new(true);
     #[cfg(unix)]
@@ -65,29 +66,7 @@ fn sync_folder(_folder: &Path) -> std::io::Result<()> {
 }
 
 fn remove_stale_temporaries(folder: &Path, base: &str, now: SystemTime) {
-    let Ok(entries) = std::fs::read_dir(folder) else {
-        return;
-    };
-    let prefix = format!(".{base}.");
-    for entry in entries.filter_map(Result::ok) {
-        let name = entry.file_name();
-        let Some(name) = name.to_str() else {
-            continue;
-        };
-        if !(name.starts_with(&prefix) && name.ends_with(".tmp")) {
-            continue;
-        }
-        let stale = entry
-            .metadata()
-            .ok()
-            .filter(std::fs::Metadata::is_file)
-            .and_then(|metadata| metadata.modified().ok())
-            .and_then(|modified| now.duration_since(modified).ok())
-            .is_some_and(|age| age > STALE_AFTER);
-        if stale {
-            let _ = std::fs::remove_file(entry.path());
-        }
-    }
+    remove_stale_files(folder, now, STALE_AFTER, |name| is_temporary_of(name, base));
 }
 
 #[cfg(test)]
@@ -167,6 +146,30 @@ mod tests {
         assert!(other.exists(), "another file's temporary is left alone");
         write_atomically(&file, b"text\n", OWNER_ONLY).expect("write");
         assert_eq!(std::fs::read(&file).expect("read"), b"text\n");
+        std::fs::remove_dir_all(&base).expect("cleanup");
+    }
+
+    #[test]
+    fn an_old_file_that_only_resembles_a_temporary_is_never_swept() {
+        let base = scratch_folder("atomic", "lookalike");
+        let kept = [
+            ".SKILL.md.notes.tmp",
+            ".SKILL.md.1.tmp",
+            ".SKILL.md.1.old.tmp",
+            ".SKILL.md.1.1.1.tmp",
+            ".SKILL.md..1.tmp",
+        ];
+        for name in kept {
+            std::fs::write(base.join(name), "mine").expect("seed");
+        }
+        remove_stale_temporaries(
+            &base,
+            "SKILL.md",
+            SystemTime::now() + Duration::from_secs(120),
+        );
+        for name in kept {
+            assert!(base.join(name).exists(), "{name} was swept");
+        }
         std::fs::remove_dir_all(&base).expect("cleanup");
     }
 

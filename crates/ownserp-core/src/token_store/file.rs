@@ -11,6 +11,7 @@ use super::{DIGEST_BYTES, StoredToken, TokenStore, valid_id};
 use crate::config::{read_private_text_retrying, valid_token_name};
 use crate::error::{Error, Result};
 use crate::ledger::{no_follow, sync_dir};
+use crate::stale_files::{is_temporary_of, remove_stale_files, temporary_name};
 use crate::utc::{parse_rfc3339, rfc3339};
 
 const STORE_VERSION: u32 = 1;
@@ -216,7 +217,7 @@ fn folder_problem(_path: &Path) -> Option<String> {
     None
 }
 
-fn parent_of(path: &Path) -> &Path {
+pub(super) fn parent_of(path: &Path) -> &Path {
     match path.parent() {
         Some(parent) if !parent.as_os_str().is_empty() => parent,
         _ => Path::new("."),
@@ -234,37 +235,16 @@ pub(super) fn update<T>(
         return Err(refused(path, reason));
     }
     let _lock = StoreLock::acquire(path)?;
-    remove_stale_temporaries(path, folder);
+    let base = file_name(path);
+    remove_stale_files(folder, SystemTime::now(), STALE_TEMPORARY, |name| {
+        is_temporary_of(name, &base)
+    });
     let (mut store, old_length) = read_store_capped(path, limits.read)?;
     let (outcome, changed) = change(&mut store.tokens)?;
     if changed {
         write_store(path, folder, &store, old_length.max(limits.write))?;
     }
     Ok(outcome)
-}
-
-fn remove_stale_temporaries(path: &Path, folder: &Path) {
-    let prefix = format!(".{}.", file_name(path));
-    let Ok(entries) = std::fs::read_dir(folder) else {
-        return;
-    };
-    for entry in entries.filter_map(std::result::Result::ok) {
-        let name = entry.file_name();
-        let name = name.to_string_lossy();
-        if !name.starts_with(&prefix) || !name.ends_with(".tmp") {
-            continue;
-        }
-        let stale = entry
-            .metadata()
-            .ok()
-            .filter(std::fs::Metadata::is_file)
-            .and_then(|metadata| metadata.modified().ok())
-            .and_then(|modified| modified.elapsed().ok())
-            .is_some_and(|age| age > STALE_TEMPORARY);
-        if stale {
-            let _ = std::fs::remove_file(entry.path());
-        }
-    }
 }
 
 fn prepare_folder(path: &Path, folder: &Path) -> Result<()> {
@@ -352,11 +332,7 @@ fn write_store(path: &Path, folder: &Path, store: &TokenStore, allowed: u64) -> 
     let stamp = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |elapsed| elapsed.as_nanos());
-    let temporary = folder.join(format!(
-        ".{}.{}.{stamp}.tmp",
-        file_name(path),
-        std::process::id()
-    ));
+    let temporary = folder.join(temporary_name(&file_name(path), stamp));
     let mut options = OpenOptions::new();
     options.write(true).create_new(true);
     #[cfg(unix)]

@@ -5,8 +5,8 @@ use std::time::{Duration, Instant};
 use crate::error::{Error, Result, io};
 
 use super::chain::{
-    ChainState, Cursor, GENESIS, LEDGER_VERSION, Line, MAX_LINE_BYTES, links, load_chain,
-    parse_line, read_line_capped, read_rows, reader_from, settle_tail,
+    ChainState, Cursor, GENESIS, LEDGER_VERSION, Line, MAX_LINE_BYTES, WriteFault, links,
+    load_chain, parse_line, read_line_capped, read_rows, reader_from, settle_tail,
 };
 use super::file::{
     ensure_regular_file, ensure_same_file, file_label, file_matches, open_for_rotate,
@@ -15,8 +15,8 @@ use super::file::{
 use super::inner::{book_abandoned, is_abandoned};
 use super::reservations::{Board, Timing, board_path, clock_millis, temp_fault, temp_path};
 use super::{
-    ARGS_KEY_FILE, LEDGER_FILE, LOCK_WAIT_LIMIT, LedgerInspection, LedgerRow, LedgerState,
-    ReservationState, ledger_stem, unix_seconds,
+    ARGS_KEY_FILE, ARGS_KEY_LOCK_FILE, LEDGER_FILE, LOCK_WAIT_LIMIT, LedgerInspection, LedgerRow,
+    LedgerState, ReservationState, ledger_stem, unix_seconds,
 };
 
 const REMOVE_LOCK_WAIT: Duration = Duration::from_secs(1);
@@ -81,7 +81,7 @@ fn book_expired_claims(file: &File, path: &Path, cursor: Cursor) -> Result<()> {
         cursor,
         identity: None,
     };
-    book_abandoned(&mut chain, file, path, &expired)?;
+    book_abandoned(&mut chain, file, path, &expired, WriteFault::None)?;
     if let Err(error) = board.publish(&board_file, "", 0) {
         tracing::warn!(%error, "the expired claims were recorded in the archived chain but stay in the reservation file, so the fresh chain records them again");
     }
@@ -136,7 +136,7 @@ fn archive_path(path: &Path) -> PathBuf {
     archive
 }
 
-/// Deletes every file the ledger owns in the directory; returns the deleted paths and the error that stopped it, if any.
+/// Deletes every file the ledger owns in the directory; returns the deleted paths and the first error, if any, after trying them all.
 pub fn remove(ledger_dir: &Path) -> (Vec<PathBuf>, Option<Error>) {
     let candidates = match removable_files(ledger_dir) {
         Ok(candidates) => candidates,
@@ -274,6 +274,7 @@ fn is_ledger_owned(name: &str) -> bool {
         || Path::new(name) == board
         || Path::new(name) == temp_path(&board)
         || name == ARGS_KEY_FILE
+        || name == ARGS_KEY_LOCK_FILE
         || crate::hash_key::is_key_temporary(name)
         || (name.starts_with(&archive_prefix) && name.ends_with(".jsonl"))
 }

@@ -83,7 +83,9 @@ mod contexts {
 
 use contexts::{context, context_with, context_with_profile, keyless_context};
 use ownserp_core::call_tool;
-use ownserp_core::{AnswerBox, KnowledgeGraph, OrganicItem, PeopleAlsoAsk};
+use ownserp_core::{
+    AccountProbe, AnswerBox, HealthProbe, KnowledgeGraph, OrganicItem, PeopleAlsoAsk,
+};
 use serde_json::{Map, Value, json};
 use tokio_util::sync::CancellationToken;
 use wiremock::matchers::{method, path};
@@ -1030,6 +1032,73 @@ async fn the_batch_tool_reports_each_query() {
 }
 
 #[tokio::test]
+async fn a_batch_query_with_no_upstream_entry_is_named_and_still_charged() {
+    let server = serve(
+        "POST",
+        "/search",
+        ResponseTemplate::new(200).set_body_json(json!([
+            {"searchParameters": {"q": "a"}, "organic": [{"title": "one", "link": "l", "position": 1}]}
+        ])),
+    )
+    .await;
+    let ctx = context_with("batch-short", &server.uri(), 0, true);
+    let args = json!({"kind": "search", "queries": [{"q": "a"}, {"q": " b "}]});
+    let value = call(&ctx, "batch", args).await;
+    assert_eq!(value.get("isError"), Some(&Value::Bool(false)), "{value}");
+    let body = value.get("structuredContent").expect("structured content");
+    assert_eq!(
+        body.get("entries").and_then(Value::as_array).map(Vec::len),
+        Some(2)
+    );
+    assert_eq!(
+        body.pointer("/entries/1"),
+        Some(&json!({
+            "query": "b",
+            "results": [],
+            "error": "Serper returned no entry for this query, and it may still have been billed"
+        }))
+    );
+    assert_eq!(
+        body.pointer("/cost/credits").and_then(Value::as_u64),
+        Some(6),
+        "the unanswered query keeps its estimate"
+    );
+    assert_settled(&ctx, 6);
+}
+
+#[tokio::test]
+async fn scrape_returns_video_objects_as_well_as_video_strings() {
+    let server = serve(
+        "POST",
+        "/",
+        ResponseTemplate::new(200).set_body_json(json!({
+            "markdown": "# Title",
+            "videos": [
+                "https://example.org/a.mp4",
+                {"url": "https://example.org/b.mp4", "title": "Cl\u{202E}ip"}
+            ],
+            "credits": 2
+        })),
+    )
+    .await;
+    let ctx = context("scrape-videos", &server.uri(), 0);
+    let value = call(
+        &ctx,
+        "scrape",
+        json!({"url": "https://example.org/page", "includeVideos": true}),
+    )
+    .await;
+    assert_eq!(value.get("isError"), Some(&Value::Bool(false)), "{value}");
+    assert_eq!(
+        value.pointer("/structuredContent/videos"),
+        Some(&json!([
+            "https://example.org/a.mp4",
+            {"url": "https://example.org/b.mp4", "title": "Clip"}
+        ]))
+    );
+}
+
+#[tokio::test]
 async fn the_usage_tool_reads_the_local_ledger() {
     let server = serve(
         "POST",
@@ -1120,6 +1189,24 @@ async fn a_live_usage_call_names_why_the_balance_was_not_read() {
 }
 
 #[tokio::test]
+async fn a_live_usage_call_to_an_unreachable_upstream_says_the_probe_failed() {
+    let closed = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+    let port = closed.local_addr().expect("address").port();
+    drop(closed);
+    let ctx = context("live-unreachable", &format!("http://127.0.0.1:{port}"), 0);
+    let body = live_usage(&ctx).await;
+    assert!(body.get("liveBalance").is_none(), "{body}");
+    let error = body
+        .get("liveBalanceError")
+        .and_then(Value::as_str)
+        .expect("liveBalanceError");
+    assert!(
+        error.starts_with("not read: the account probe failed: error sending request"),
+        "{error}"
+    );
+}
+
+#[tokio::test]
 async fn a_held_ledger_lock_reports_the_last_known_usage_snapshot() {
     let server = MockServer::start().await;
     let ctx = context("usage-locked", &server.uri(), 0);
@@ -1178,7 +1265,7 @@ async fn an_oversized_announced_body_is_refused_before_reading() {
     let value = call(&ctx, "search", json!({"q": "apple inc"})).await;
     assert_eq!(value.get("isError"), Some(&Value::Bool(true)));
     let message = error_message(&value);
-    assert!(message.contains("byte cap"), "message was: {message}");
+    assert!(message.contains("announced"), "message was: {message}");
 }
 
 #[tokio::test]
@@ -1320,24 +1407,50 @@ async fn the_health_and_balance_probes_read_their_own_paths() {
     .await;
     let ctx = context("probes", &server.uri(), 0);
     let cancellation = CancellationToken::new();
-    assert!(ctx.client().health(&cancellation).await.is_some());
+    assert_eq!(
+        ctx.client().health(&cancellation).await,
+        HealthProbe::Answered(json!({"status": "ok"}))
+    );
     assert_eq!(
         ctx.client().account_probe(&cancellation).await,
-        Some((200, Some(1234)))
+        AccountProbe::Answered {
+            status: 200,
+            credits: Some(1234)
+        }
     );
 }
 
 #[tokio::test]
-async fn a_failed_probe_reports_nothing() {
+async fn a_refused_probe_reports_its_real_status() {
     let server = serve("GET", "/health", ResponseTemplate::new(503)).await;
     mount(&server, "GET", "/account", ResponseTemplate::new(401)).await;
     let ctx = context("probesfail", &server.uri(), 0);
     let cancellation = CancellationToken::new();
-    assert!(ctx.client().health(&cancellation).await.is_none());
+    assert_eq!(
+        ctx.client().health(&cancellation).await,
+        HealthProbe::Rejected { status: 503 }
+    );
     assert_eq!(
         ctx.client().account_probe(&cancellation).await,
-        Some((401, None))
+        AccountProbe::Answered {
+            status: 401,
+            credits: None
+        }
     );
+    let status = call(&ctx, "status", json!({})).await;
+    assert_eq!(
+        error_code(&status),
+        Some("ownserp.upstream_failed"),
+        "{status}"
+    );
+    assert_eq!(error_message(&status), "api.serper.dev/health answered 503");
+    assert_eq!(retryable(&status), Some(true), "{status}");
+    assert!(
+        remedy_text(&status).contains("nothing was billed"),
+        "{status}"
+    );
+    let ledger = std::fs::read_to_string(ctx.ledger().path()).expect("ledger");
+    assert!(ledger.contains("\"credits_actual\":0"), "{ledger}");
 }
 
 #[tokio::test]

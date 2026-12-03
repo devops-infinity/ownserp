@@ -8,20 +8,6 @@ expression: contract
       "q"
     ],
     "$defs": {
-      "TimeFilter": {
-        "type": "string",
-        "enum": [
-          "qdr:h",
-          "qdr:d",
-          "qdr:w",
-          "qdr:m",
-          "qdr:y",
-          "all"
-        ]
-      },
-      "MapViewport": {
-        "type": "string"
-      },
       "Preset": {
         "type": "string",
         "enum": [
@@ -66,74 +52,11 @@ expression: contract
         "maxLength": 7,
         "default": null
       },
-      "num": {
-        "description": "Number of results to ask for, 1 to 100; a count below 10 is raised to 10 because the price is the same; web search defaults to 10.",
-        "type": [
-          "integer",
-          "null"
-        ],
-        "format": "uint8",
-        "minimum": 1,
-        "maximum": 100,
-        "default": null
-      },
-      "page": {
-        "description": "Result page to return, starting at 1.",
-        "type": [
-          "integer",
-          "null"
-        ],
-        "format": "uint32",
-        "minimum": 1,
-        "default": null
-      },
-      "tbs": {
-        "description": "Time window for the results; all lifts the server's default window.",
-        "anyOf": [
-          {
-            "$ref": "#/$defs/TimeFilter"
-          },
-          {
-            "type": "null"
-          }
-        ],
-        "default": null
-      },
-      "autocorrect": {
-        "description": "Set false to stop Google from correcting the query's spelling.",
-        "type": [
-          "boolean",
-          "null"
-        ],
-        "default": null
-      },
       "resolveLinks": {
         "description": "Set false to keep Google redirect links as sent; the server setting decides by default.",
         "type": [
           "boolean",
           "null"
-        ],
-        "default": null
-      },
-      "location": {
-        "description": "Location name from the locations tool, such as Dhaka, Bangladesh; up to 256 characters.",
-        "type": [
-          "string",
-          "null"
-        ],
-        "minLength": 1,
-        "maxLength": 256,
-        "default": null
-      },
-      "ll": {
-        "description": "Map viewport as @latitude,longitude,zoomz with zoom 1 to 21, such as @40.75,-73.98,14z.",
-        "anyOf": [
-          {
-            "$ref": "#/$defs/MapViewport"
-          },
-          {
-            "type": "null"
-          }
         ],
         "default": null
       },

@@ -4,8 +4,8 @@ use std::path::Path;
 use anyhow::Context;
 use ownserp_core::serde_json::{Value, json};
 use ownserp_core::{
-    Error, ExposeSecret, Revocation, SecretString, Settings, StoredToken, TokenSources, TokenStore,
-    rfc3339, unix_now,
+    Error, ExposeSecret, Overrides, Revocation, SecretString, Settings, StoredToken, TOKEN_PREFIX,
+    TokenSources, TokenStore, rfc3339, unix_now,
 };
 
 use crate::cli::{StoreArgs, TokenAction, TokenArgs};
@@ -21,9 +21,16 @@ pub(crate) fn run(args: TokenArgs) -> anyhow::Result<()> {
         TokenAction::Create {
             name,
             expires_in_days,
+            bearer_token_file,
             store,
             json,
-        } => create(&sources(store)?, &name, expires_in_days, now, json),
+        } => {
+            let overrides = Overrides {
+                bearer_token_file,
+                ..store.into_overrides()
+            };
+            create(&sources(overrides)?, &name, expires_in_days, now, json)
+        }
         TokenAction::List { store, json } => list(&store_path(store)?, now, json),
         TokenAction::Revoke { token, store, json } => {
             revoke(&store_path(store)?, &token, now, json)
@@ -32,9 +39,8 @@ pub(crate) fn run(args: TokenArgs) -> anyhow::Result<()> {
     }
 }
 
-fn sources(store: StoreArgs) -> anyhow::Result<TokenSources> {
-    let sources =
-        Settings::token_sources(store.into_overrides()).context("resolving the token store")?;
+fn sources(overrides: Overrides) -> anyhow::Result<TokenSources> {
+    let sources = Settings::token_sources(overrides).context("resolving the token store")?;
     for problem in &sources.static_problems {
         report(&format!(
             "warning: {problem}; the name check covers only the static token names that could be read"
@@ -218,10 +224,16 @@ fn remove(store_path: &Path, wanted: &str, now: u64, yes: bool) -> anyhow::Resul
 }
 
 fn not_found(store_path: &Path, wanted: &str) -> anyhow::Error {
-    CommandExit::usage(format!(
-        "the token store {} holds no token with the id or name {wanted}; run ownserp token list to see them",
-        store_path.display()
-    ))
+    let store = store_path.display();
+    CommandExit::usage(if wanted.contains(TOKEN_PREFIX) {
+        format!(
+            "the token store {store} holds no token with that id or name; the argument looks like a token, which is a secret and is not repeated here, so pass the id or name that ownserp token list shows"
+        )
+    } else {
+        format!(
+            "the token store {store} holds no token with the id or name {wanted}; run ownserp token list to see them"
+        )
+    })
 }
 
 fn expiry_text(entry: &StoredToken) -> String {
@@ -273,6 +285,61 @@ mod tests {
         assert!(!text.contains(created.token().expose_secret()), "{text}");
         let empty = TokenStore::default();
         assert!(list_lines(&path, &empty, NOW)[0].contains("ownserp token create <name>"));
+    }
+
+    #[test]
+    fn a_token_passed_to_revoke_or_remove_is_never_echoed() {
+        let folder = scratch_folder("token", "no-echo");
+        let path = folder.join("tokens.json");
+        let created = ownserp_core::create_token(&path, "ci", None, NOW, &[]).expect("create");
+        let secret = created.token().expose_secret();
+        for wanted in [secret.to_owned(), format!("Bearer {secret}")] {
+            for error in [
+                revoke(&path, &wanted, NOW, false).expect_err("revoke"),
+                remove(&path, &wanted, NOW, false).expect_err("preview"),
+                remove(&path, &wanted, NOW, true).expect_err("remove"),
+            ] {
+                let text = error.to_string();
+                assert!(!text.contains(secret), "{text}");
+                assert!(text.contains("pass the id or name"), "{text}");
+            }
+        }
+        let text = revoke(&path, "nobody", NOW, false)
+            .expect_err("revoke")
+            .to_string();
+        assert!(text.contains("with the id or name nobody"), "{text}");
+    }
+
+    #[test]
+    fn create_refuses_a_name_the_bearer_token_file_already_uses() {
+        let folder = scratch_folder("token", "file-clash");
+        let tokens = folder.join("static-tokens");
+        std::fs::write(&tokens, "ci:cccccccccccccccccccccccccccccccccccc\n").expect("tokens");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&tokens, std::fs::Permissions::from_mode(0o600))
+                .expect("chmod");
+        }
+        let profile = folder.join("profile.toml");
+        std::fs::write(&profile, "").expect("profile");
+        let store = folder.join("config").join("tokens.json");
+        let error = run(TokenArgs {
+            action: TokenAction::Create {
+                name: "ci".to_owned(),
+                expires_in_days: None,
+                bearer_token_file: Some(tokens),
+                store: StoreArgs {
+                    profile: Some(profile),
+                    token_store: Some(store.clone()),
+                },
+                json: false,
+            },
+        })
+        .expect_err("taken");
+        let text = error.to_string();
+        assert!(text.contains("the name ci is already taken"), "{text}");
+        assert!(!store.exists());
     }
 
     #[test]

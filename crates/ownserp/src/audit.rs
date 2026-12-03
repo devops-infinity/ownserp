@@ -65,7 +65,7 @@ pub(crate) fn run(args: AuditArgs) -> anyhow::Result<()> {
     }
 }
 
-fn ledger_flag(path: &Path) -> Option<String> {
+pub(crate) fn ledger_flag(path: &Path) -> Option<String> {
     let default = Settings::ledger_dir_only(Overrides::default())
         .ok()
         .map(|dir| ledger_file_path(&dir));
@@ -85,7 +85,7 @@ fn shell_word(path: &Path) -> String {
     }
 }
 
-fn scoped(step: &str, flag: Option<&str>) -> String {
+pub(crate) fn scoped(step: &str, flag: Option<&str>) -> String {
     let Some(flag) = flag else {
         return step.to_owned();
     };
@@ -846,7 +846,7 @@ mod tests {
                     },
                     reservations: board.clone(),
                 };
-                let doctor = crate::doctor::ledger_findings(&path, &check);
+                let doctor = crate::doctor::ledger_findings(&path, &check, None);
                 let audit = Verification::Checked {
                     path: path.clone(),
                     given: false,

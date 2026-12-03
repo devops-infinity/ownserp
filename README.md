@@ -61,7 +61,7 @@ Release archives cover macOS ARM64 and x86_64, Linux x86_64 with glibc, Linux AR
 npx @devops-infinity/ownserp serve
 ```
 
-The package downloads the archive for the current platform on install, checks it against the release checksum, and runs the binary. Node 22 or newer.
+The package downloads the archive for the current platform on install and runs the binary. Node 22 or newer.
 
 ### Homebrew
 
@@ -100,14 +100,14 @@ Set `TARGET` to `aarch64-apple-darwin` or `x86_64-apple-darwin` on macOS, `aarch
 
 The binary prints its shell completions and manual page on demand with `ownserp completions <shell>` and `ownserp man`. Install them where your shell and manual reader look, under `~/.local/share/bash-completion/completions/`, a directory on `fpath`, `~/.config/fish/completions/`, and `~/.local/share/man/man1/`.
 
-Every release signs `sha256.sum` with minisign and attaches the signature as `sha256.sum.minisig`; the release workflow fails rather than publish unsigned checksums. `sha256.sum` lists every archive, the installers, the CycloneDX SBOM, and the MCPB bundle. To check a download, verify the signature against the public key in this repository, then check the archive against the file:
+Every release signs `sha256.sum` with minisign and attaches the signature as `sha256.sum.minisig`; the release workflow fails rather than publish unsigned checksums. `sha256.sum` lists every archive, the shell and PowerShell installers, the Homebrew formula `ownserp.rb`, the npm package archive `ownserp-npm-package.tar.gz`, the CycloneDX SBOM, and the MCPB bundle. To check a download, verify the signature against the public key in this repository, then check the archive against the file:
 
 ```sh
 minisign -Vm sha256.sum -P RWSPyQWAsXwP5vjgAFI/PAAtbFAd5tA4BlhyFrT+MCPNmE2J+jgT26kC
 grep "ownserp-x86_64-unknown-linux-gnu.tar.gz" sha256.sum | sha256sum --check
 ```
 
-The npm package is published from a maintainer machine after the release is signed, so it is not one of the files `sha256.sum` lists. The release carries its SHA-256 line in `ownserp-npm.sha256` instead, which matches the tarball that `npm pack @devops-infinity/ownserp@<version>` downloads. Its installer checks the archive it downloads against the release checksum.
+The npm package is published from a maintainer machine after the release is signed, so the published tarball is not in `sha256.sum`; the unmodified `ownserp-npm-package.tar.gz` that it is built from is. The release carries the published tarball's SHA-256 line in `ownserp-npm.sha256`, which matches the tarball that `npm pack @devops-infinity/ownserp@<version>` downloads.
 
 ### Container
 
@@ -140,7 +140,7 @@ Download `ownserp-<version>.mcpb` from the release page and open it in a client 
 
 `ownserp update` asks GitHub for the latest release and prints the command that fits this install: `brew upgrade ownserp`, `cargo install --locked ownserp`, the npm global install, or the container pull. It checks and reports only, so the upgrade runs through the channel you installed with and that channel's own signing and review stay in force. `ownserp update --json` gives `current`, `latest`, `updateAvailable`, and `command` for scripts. The check calls `api.github.com` and nothing else, and the server itself still sends no telemetry. When GitHub declines the lookup, the command reports `ownserp.update_rate_limited`; wait a few minutes and run it again.
 
-[UPGRADING.md](UPGRADING.md) lists every change that needs a step from you, in these sections: before you start, tool names, client allowlists, error codes, environment variables, proxies, arguments, bearer tokens, the spending cap and token for a reachable server, a bearer token required by default, probes, lockout, rate limit, exit codes, the arguments key file, the ledger directory, the profile file, the ledger, the session budget across processes, upstream failures that may have been billed, the resolve tool, containers, the `ownserp-core` Rust API, releasing (for maintainers), verifying the upgrade, and rolling back.
+[UPGRADING.md](UPGRADING.md) lists every change that needs a step from you, in these sections: before you start, tool names, client allowlists, error codes, environment variables, proxies, arguments, result counts, scrape videos, bearer tokens, the spending cap and token for a reachable server, a bearer token required by default, probes, lockout, rate limit, request body size, exit codes, status and doctor output, the arguments key file, the ledger directory, the profile file, allowed hosts, the ledger, the session budget across processes, upstream failures that may have been billed, the resolve tool, containers, the MCPB bundle, the `ownserp-core` Rust API, releasing (for maintainers), scripts under `tools/`, verifying the upgrade, and rolling back.
 
 ## Quick start
 
@@ -165,7 +165,7 @@ npx @devops-infinity/ownserp serve --http
 
 Every client runs `ownserp serve` as a stdio process and passes `SERPER_API_KEY` in the environment. When a desktop client cannot resolve `ownserp` on its PATH, use the absolute path printed by `command -v ownserp`.
 
-`ownserp mcp-config --client <client>` prints the entry below for one client, in that client's format, with the key left as an environment reference or a placeholder. The clients are `claude-code`, `claude-desktop`, `codex`, `cursor`, `vscode`, `windsurf`, `zed`, and `command-code`. `--url <url>` prints a Streamable HTTP entry instead, with an `Authorization: Bearer` header that reads `OWNSERP_BEARER_TOKEN` where the client starts; set that variable to a token from `ownserp token create <name>`. It takes `https://`, or `http://` only for a loopback address (`127.0.0.1`, `localhost`, or `[::1]`) or a private IP literal: `10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`, `169.254.0.0/16`, `fc00::/7`, or `fe80::/10`, such as `http://10.0.0.5:8777/mcp` or `http://[fd00::1]:8777/mcp`. Any other host over `http://`, a hostname included, is refused, because a name can resolve to a public address. `--name <NAME>` sets the server name in the entry, `ownserp` by default. `--command <PATH>` sets the command the client starts and cannot be combined with `--url`.
+`ownserp mcp-config --client <client>` prints the entry below for one client, in that client's format, with the key left as an environment reference or a placeholder. The clients are `claude-code`, `claude-desktop`, `codex`, `cursor`, `vscode`, `windsurf`, `zed`, and `command-code`. `--url <url>` prints a Streamable HTTP entry instead, with an `Authorization: Bearer` header that reads `OWNSERP_BEARER_TOKEN` where the client starts; set that variable to a token from `ownserp token create <name>`. It takes `https://`, or `http://` only for a loopback address (`127.0.0.1`, `localhost`, or `[::1]`) or a private IP literal: `10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`, `169.254.0.0/16`, `fc00::/7`, or `fe80::/10`, such as `http://10.0.0.5:8777/mcp` or `http://[fd00::1]:8777/mcp`. Any other host over `http://`, any other hostname included, is refused, because a name can resolve to a public address. `--name <NAME>` sets the server name in the entry, `ownserp` by default. `--command <PATH>` sets the command the client starts and cannot be combined with `--url`.
 
 ### Claude Code
 
@@ -325,7 +325,7 @@ Every tool description in the tool list states the price, so a model can budget 
 - `shopping`, 2 credits. Product listings with price and delivery.
 - `scholar`, 1 credit. Papers with publication info and citation counts.
 - `patents`, 1 credit. Patents with assignee and dates.
-- `autocomplete`, 1 credit. Query suggestions, taking only `q`, `gl`, and `hl`.
+- `autocomplete`, 1 credit. Query suggestions, taking only `q`, `gl`, `hl`, `resolveLinks`, `fields`, and `resultText`.
 - `reviews`, 1 credit. Reviews for one place, with cursor pagination through `nextPageToken`.
 - `lens`, 3 credits. Reverse image search for a public image URL.
 - `scrape`, 2, 6, or 10 credits by page difficulty. Page content as Markdown or text, with an optional title, images, links, and videos, and the actual credits read from the response.
@@ -341,7 +341,7 @@ Argument names are camelCase, for example `resolveLinks`, `resultText`, `nextPag
 
 `search`, `images`, and `videos` also ask Google for results from the last year unless the caller says otherwise, because a reference older than that is often out of date. A call that sets `tbs` picks another window, and `tbs: all` searches every year. The default window comes from `default_freshness` in the profile or `OWNSERP_DEFAULT_FRESHNESS` in the environment, which take `hour`, `day`, `week`, `month`, `year`, or `all`.
 
-The server also offers one MCP resource and three prompts. The resource `skill://ownserp/SKILL.md` is the agent skill: tool choice by job and price, the budget rules, and the recovery step for every error code; the server instructions point the client at it. The prompts are `find_sources` (argument `topic`), `local_business_lookup` (arguments `what` and `where`), and `check_budget`.
+The server also offers one MCP resource and three prompts. The resource `skill://ownserp/SKILL.md` is the agent skill: tool choice by job and price, the budget rules, and the recovery step for the error codes a model can act on; the server instructions point the client at it. The prompts are `find_sources` (argument `topic`), `local_business_lookup` (arguments `what` and `where`), and `check_budget`.
 
 ## Response shape and field presets
 
@@ -410,12 +410,12 @@ The other commands:
 
 - `ownserp serve` serves MCP over stdio, or over Streamable HTTP and the REST API with `--http`. Its flags are `--http`, `--no-http`, `--bind`, `--profile`, `--ledger-dir`, `--pack`, `--cache-ttl <SECONDS>`, `--enable-batch`, `--no-batch`, `--bearer-token-file`, and `--token-store`. `--pack` takes `starter`, `standard`, `scale`, `ultimate`, or `custom`.
 - `ownserp doctor` prints every resolved setting with its source, lists every problem, lists warnings, and probes api.serper.dev and the account balance. It previews what `serve` would refuse: the HTTP checks run when the profile sets `http = true` or when `--http` or `--bind` is given; `--bearer-token-file` and `--token-store` only name the files to check, and the ledger directory, the ledger file, the reservation file, the arguments key, and the token store are checked every time. A note counts the active, expired, and revoked store tokens, a warning names each store token that expires within 7 days, and another warns when `require_token` is off and no token is configured, because the HTTP server then runs open. A damaged ledger or a damaged reservation file is a problem. The warnings section names any old `OWN_SERPER_*` variable, `SERPER_USD_PER_1K`, or other removed variable still set, a ledger file above 64 MiB, a ledger with a partial last line that the next write trims, `spending is not capped; set session_budget_credits to cap what all callers spend together, because per_call_credit_ceiling alone caps only one call` when no session budget is set, and a missing `per_call_credit_ceiling` when an HTTP server that callers beyond this machine reach has a session budget but no ceiling. The warnings also name a write probe in the ledger directory that could not be removed. A notes section lists the live claims in the reservation file and the credits held in `abandoned` rows. The same lists appear under `warnings` and `notes` in `--json`, and neither changes the exit code.
-- `ownserp token create <name>`, `ownserp token list`, `ownserp token revoke <id-or-name>`, and `ownserp token remove <id-or-name> --yes` manage the bearer tokens of the HTTP server, as described in [HTTP deployment](#http-deployment). Each takes `--profile` and `--token-store`; `create`, `list`, and `revoke` take `--json`, and `create` takes `--expires-in-days <DAYS>`. An unknown id or name, a taken or malformed name, and `remove` without `--yes` exit 2.
+- `ownserp token create <name>`, `ownserp token list`, `ownserp token revoke <id-or-name>`, and `ownserp token remove <id-or-name> --yes` manage the bearer tokens of the HTTP server, as described in [HTTP deployment](#http-deployment). Each takes `--profile` and `--token-store`; `create`, `list`, and `revoke` take `--json`, and `create` takes `--expires-in-days <DAYS>` and `--bearer-token-file <PATH>`. Give `create` the same file as the server's `serve --bearer-token-file`, so a new name cannot repeat a static token name in it. An unknown id or name, a taken or malformed name, and `remove` without `--yes` exit 2.
 - `ownserp config set-api-key`, `ownserp config show`, and `ownserp config delete-api-key` store, show, and remove the key. `set-api-key` reads the key from a pipe and exits 2 when standard input is a terminal or the key is empty, longer than 512 characters, holds whitespace or a control character, or is not UTF-8.
 - `ownserp audit verify`, `ownserp audit rotate`, and `ownserp audit remove` check, archive, and delete the ledger. `audit verify` also checks the reservation file. `audit remove` without `--yes` lists the files it would delete and exits 2.
 - `ownserp audit clear-reservations` deletes `calls.reservations.jsonl` and its `.tmp` file under the ledger lock, so paid calls that a damaged reservation file refuses can run again. Without `--yes` it lists the files and the claims they hold and exits 2. It takes `--ledger-file` and `--json`, and the dry run and the real run print one JSON shape: `removed`, `wouldRemove`, `note`, and `claims`.
 - `ownserp skill show` prints the built-in agent skill, and `ownserp skill install` writes it to `~/.claude/skills/ownserp/SKILL.md`, or to `--dir`. An existing file with other content is replaced only with `--force`. It exits 2 when `HOME` (or `USERPROFILE` on Windows) is missing or relative and no `--dir` is given, when the target is a symbolic link or not a regular file, and when it holds other content and `--force` is not given.
-- `ownserp sbom` writes a CycloneDX 1.6 bill of materials from the `Cargo.lock` of the matching ownserp source, to stdout or to `--output`. It lists the runtime and build dependencies only, so dev-dependencies such as `wiremock` are absent. It refuses a lockfile from another project or another version, and it replaces an existing `--output` file only with `--force`.
+- `ownserp sbom` writes a CycloneDX 1.6 bill of materials from the `Cargo.lock` of the matching ownserp source, to stdout or to `--output`. It lists the runtime and build dependencies only, so dev-dependencies such as `wiremock` are absent. It refuses a lockfile from another project or another version, and it replaces an existing `--output` file only with `--force`. It marks each value its inputs cannot supply, such as a third-party license, as `unknown`.
 - `ownserp mcp-config --client <client>` prints a client entry, as described in [Connect a client](#connect-a-client).
 - `ownserp update`, `ownserp completions <shell>`, and `ownserp man [command]` check for a release, print completions, and print a manual page.
 
@@ -428,8 +428,8 @@ Exit codes:
 - `2`: a usage error: a wrong flag or value, `ownserp.bad_request`, `ownserp.tool_not_found`, or `ownserp.tool_disabled`; a refused `config set-api-key` or `skill install`; and `audit remove` or `audit clear-reservations` without `--yes` when files exist.
 - `3`: the key: `ownserp.auth_missing` or `ownserp.auth_failed`, and a `doctor` run with no key or a rejected key.
 - `4`: a refusal: `ownserp.budget_refused`, `ownserp.credits_exhausted`, `ownserp.rate_limited`, `ownserp.auth_rate_limited`, or `ownserp.update_rate_limited`.
-- `5`: the upstream: `ownserp.upstream_failed` or `ownserp.deadline_exceeded`, and a `doctor` run where api.serper.dev/health did not answer.
-- `130`: `ownserp.cancelled`, such as a tool command stopped with Ctrl-C. A tool command writes its queued ledger rows before it returns. A second Ctrl-C gives the call 2 seconds to finish, then writes the queued rows for up to 2 more seconds and exits 130, with a warning line when rows stay queued.
+- `5`: the upstream: `ownserp.upstream_failed` or `ownserp.deadline_exceeded`, and a `doctor` run where api.serper.dev/health did not answer or answered with a status that is not a success.
+- `130`, `143`, and `129`: a tool command stopped by a signal: `130` for Ctrl-C, `143` for SIGTERM, `129` for SIGHUP, each with `ownserp.cancelled`. A second signal gives the call 2 seconds, writes queued rows for up to 2 more, and exits with that signal's code, with a warning line when rows stay queued. A call that ends within the first 2 seconds can exit with the first signal's code. A tool command writes its queued ledger rows before it returns.
 
 ## Cost accounting and the ledger
 
@@ -451,7 +451,7 @@ When a ledger write fails, the rows wait in memory and the server retries the wr
 
 To close a ledger without losing it, run `ownserp audit rotate`. It trims a partial last line, verifies the chain, and archives the file beside the original with a timestamp. Every running server on Linux or macOS opens a fresh chain on its next write. When the chain is already damaged, `ownserp audit rotate --archive-damaged` archives the file up to the last row that verified, so a fresh chain can start and the spend history stays readable; it refuses a file written by a newer ownserp and leaves it in place. Both forms leave `calls.reservations.jsonl` in place, so calls still in flight count against the fresh chain. `ownserp audit remove` lists the live ledger, its archives, the reservation file, and the arguments key, and deletes them only with `--yes`, under the ledger lock, printing each path it removed; while a running process holds the lock it removes nothing. `ownserp audit verify` names the state of the ledger and of the reservation file, and the exact next step.
 
-Dollar figures come from the pack tier: `starter` (default), `standard`, `scale`, `ultimate`, or `custom` with `OWNSERP_USD_PER_1K`.
+Dollar figures come from the pack tier: `starter` (default), `standard`, `scale`, `ultimate`, or `custom`, which has no rate of its own. `OWNSERP_USD_PER_1K` or the `usd_per_1k` profile key replaces the rate of any pack.
 
 ## Configuration
 
@@ -469,7 +469,7 @@ Environment variables:
 - `OWNSERP_ALLOWED_HOSTS`: comma-separated Host names HTTP mode accepts.
 - `OWNSERP_RATE_LIMIT_PER_MINUTE`: the requests one HTTP caller may send a minute, 0 to 100000, default 600; 0 turns the limit off.
 - `OWNSERP_PACK`: the credit pack tier.
-- `OWNSERP_USD_PER_1K`: the dollar rate per 1,000 credits, for the custom pack.
+- `OWNSERP_USD_PER_1K`: the dollar rate per 1,000 credits, which replaces the rate of any pack.
 - `OWNSERP_CACHE_TTL_SECS`: the response cache lifetime; 0 keeps the cache off.
 - `OWNSERP_CACHE_MAX_BYTES`: the cache size cap, default 16 MiB, at most 1 GiB.
 - `OWNSERP_LEDGER_DIR`: the ledger directory, an absolute path.
@@ -491,7 +491,6 @@ Profile file at `$XDG_CONFIG_HOME/ownserp/profile.toml`, or `~/.config/ownserp/p
 ```toml
 version = 1
 pack = "starter"
-usd_per_1k = 1.0
 cache_ttl_secs = 0
 cache_max_bytes = 16777216
 ledger_dir = "/absolute/path/to/ownserp-ledger"
@@ -563,11 +562,11 @@ Routes:
 Limits:
 
 - Client address: the TCP peer address of the connection, IPv6 masked to its /64. Request headers never change it, so the lockout, the rate limit, the connection cap, and the audit log all key on the peer that connected.
-- Lockout: 5 failed attempts that send a wrong token within 60 seconds lock that client address for 30 seconds, answered with `ownserp.auth_rate_limited` and `Retry-After`. IPv6 clients are counted per /64. While the lock lasts, at most one static token or other value per second from that address is compared; a correct token on that request is still admitted, and every other such request in that second gets the same 429 unchecked. A token with the store shape that `ownserp token create` prints is always checked, also from a locked address, and a wrong one never counts toward the lock, so callers that share one NAT or Docker bridge gateway address keep working with store tokens.
+- Lockout: 5 failed attempts that send a wrong token within 60 seconds lock that client address for 30 seconds, answered with `ownserp.auth_rate_limited` and `Retry-After`. IPv6 clients are counted per /64. While the lock lasts, a correct token is admitted at once; only a wrong or missing token gets the 429. Wrong guesses are counted, logged at most once a minute, and do not extend the lock. A token with the store shape that `ownserp token create` prints is always checked, also from a locked address, and a wrong one never counts toward the lock, so callers that share one NAT or Docker bridge gateway address keep working with store tokens.
 - Rate: each caller, named by its token or by its client address when no token is set, may send `rate_limit_per_minute` requests a minute (default 600, with a burst of one tenth of that, at least 10) over REST and MCP. A request over it gets 429 with `ownserp.rate_limited` and `Retry-After`. `0` turns it off.
 - Connections: at most 256 open, and 16 per client address, counted per /64 for IPv6. Loopback peers are exempt from the per-address cap. Clients behind one NAT gateway, or arriving through Docker's bridge gateway, share one address and so share those 16. A refused connection gets 503 with `ownserp.busy`.
 - Requests: at most 128 in flight, health and metrics routes not counted. With a token store or more than one static token, each caller may hold at most 112 of them, so one caller cannot take every slot.
-- Time: 10 seconds for the request header, 30 seconds for the body, and 30 seconds for a client that stops reading the response. On a keep-alive connection the header clock starts again when an answer is flushed, so an idle connection closes 10 seconds after its last answer. A call's deadline comes from `request_timeout_secs` and the retry count, and a call past it reports `ownserp.deadline_exceeded`.
+- Time: 10 seconds for the request header, 30 seconds for the body, and 30 seconds for a client that stops reading the response. On a keep-alive connection the header clock starts again when an answer is flushed, so an idle connection closes 10 seconds after its last answer. The header clock does not apply while a request is in flight. A connection older than 10 minutes is closed after its next answer, which carries `Connection: close`. A call's deadline comes from `request_timeout_secs` and the retry count, and a call past it reports `ownserp.deadline_exceeded`.
 - Size: 1 MiB per request body.
 
 The server checks the Host header against the allowlist on every protected route, rejects a request that carries an Origin header, echoes or assigns `x-request-id`, and marks every response `x-content-type-options: nosniff`, `cache-control: no-store`, `x-frame-options: DENY`, and `referrer-policy: no-referrer`. Every bearer token on one server shares that server's ledger, session budget, and cache.
@@ -637,7 +636,7 @@ Each error carries a stable code, a message, a remedy, `isRetryable`, and, for a
 - `ownserp.cancelled`. The call was cancelled, by the client or by a server shutdown, and was recorded at its estimate.
 - `ownserp.internal_error`. An unexpected local failure outside a call's ledger write, such as a listen address that could not be opened or an answer that could not be shaped. Follow the remedy, retry once, then open an issue with the message.
 - `ownserp.unauthorized`. The bearer token is missing, wrong, expired, or revoked. Send an active token from `ownserp token create`, or the token part of a static entry, as `Authorization: Bearer <token>`; `ownserp token list` shows which store tokens are active.
-- `ownserp.auth_rate_limited`. Too many wrong tokens came from this address. Wait the seconds in `Retry-After`, then send a correct token.
+- `ownserp.auth_rate_limited`. Too many wrong tokens came from this address. Send a correct token, which is admitted at once.
 - `ownserp.host_refused`. The Host header is not in the allowlist. Add it to `OWNSERP_ALLOWED_HOSTS` and restart the server.
 - `ownserp.origin_refused`. The request carried an Origin header, as a browser sends. Call from a non-browser client.
 - `ownserp.busy`. The connection, in-flight, or per-caller limit is full. Retry after one second.
@@ -653,7 +652,7 @@ cargo install --path crates/ownserp --locked
 tools/verify.sh
 ```
 
-`tools/verify.sh` runs the whole gate locally: shell syntax, ShellCheck, the bats shell tests, shfmt, ruff, formatting, the version stamps, suppression recheck dates, unused dependencies, a secret scan of the tree and of the git history, advisories, dependency policy, check, clippy with warnings denied, tests, the MSRV build, a semver check of `ownserp-core` against its last crates.io release, the 80 percent line coverage floor, doc tests, and docs. It stops at once when `cargo`, `jq`, `python3`, `shellcheck`, `shfmt`, `cargo-audit`, `cargo-deny`, `cargo-machete`, or `gitleaks` is missing. It skips a check and says so when `bats`, `ruff`, `cargo-llvm-cov`, `cargo-semver-checks`, or the Rust toolchain named by `rust-version` is missing, and it skips the semver check when crates.io cannot be reached, when there is neither a crates.io release nor a `v*` tag to compare against, or when `cargo semver-checks` fails with `failed to update dependencies`, a resolution failure that usually means a release newer than the min-publish-age rule in `.cargo/config.toml` and not an API break. While the manifest version equals the baseline, the semver check passes `--release-type major`. It runs the tests with `cargo-nextest` when installed and with `cargo test` otherwise. `--strict` or `OWNSERP_STRICT_GATE=1` turns any skip into a failure; the release runs that way.
+`tools/verify.sh` runs the whole gate locally: shell syntax, ShellCheck, the bats shell tests, shfmt, ruff, formatting, the version stamps, suppression recheck dates, unused dependencies, a secret scan of the tree and of the git history, advisories, dependency policy, check, clippy with warnings denied, tests, the MSRV build, a semver check of `ownserp-core` against its last crates.io release, the 80 percent line coverage floor, doc tests, and docs. It needs bash 4.4 or later. It stops at once when bash is older, or when `cargo`, `jq`, `python3`, `shellcheck`, `shfmt`, `cargo-audit`, `cargo-deny`, `cargo-machete`, or `gitleaks` is missing. It skips a check and says so when `bats`, `ruff`, `cargo-llvm-cov`, `cargo-semver-checks`, or the Rust toolchain named by `rust-version` is missing, and it skips the semver check when crates.io cannot be reached, when there is neither a crates.io release nor a `v*` tag to compare against, or when `cargo semver-checks` fails with `failed to update dependencies`, a resolution failure that usually means a release newer than the min-publish-age rule in `.cargo/config.toml` and not an API break. While the manifest version equals the baseline, the semver check passes `--release-type major`. It runs the tests with `cargo-nextest` when installed and with `cargo test` otherwise. `--strict` or `OWNSERP_STRICT_GATE=1` turns any skip into a failure; the release runs that way.
 
 `tools/smoke.sh [base-url]` probes a running server: `/healthz`, `/startupz`, `/readyz`, `/metrics`, the REST tool list, `usage`, and OpenAPI routes, the MCP handshake, and `tools/list`. It sends the bare token in `OWNSERP_BEARER_TOKEN`, such as one that `ownserp token create` printed, or else the first entry's token from `OWNSERP_BEARER_TOKEN_FILE` or `OWNSERP_BEARER_TOKENS`. Plain `http` is allowed for a loopback host or a private IP literal only. Run it after a deployment.
 
@@ -661,7 +660,8 @@ The release build itself runs in `.github/workflows/release.yml` on a matrix of 
 
 The local lifecycle:
 
-- `tools/reinstall.sh` builds and installs the binary into `~/.local/bin`.
+- `tools/install-local.sh` builds the `dist` profile from this checkout with `cargo auditable`, installs it into `~/.local/bin` or `--dir`, installs the agent skill with `ownserp skill install`, and runs the installed `ownserp doctor`. It runs on macOS and Linux, refuses Windows, and never publishes, pushes, or starts a hosted pipeline. `--gate` runs `tools/verify.sh` first, `--check` or `--dry-run` prints the plan and changes nothing, `--prune-only` and `--stale-days <n>` control the build cache, and `-V` names the commit it would build. It needs `cargo-auditable` (`cargo install --locked cargo-auditable`). A skill file with other content is kept, with a warning that names the `--force` command. When `doctor` fails, for example with no API key, the script says the binary is installed and exits 1.
+- `tools/reinstall.sh` builds and installs the binary into `~/.local/bin`: the release profile, or `--debug`, or `--dist`.
 - `tools/release.sh --prepare` sets the next version; `--package` builds the archives, checksums, SBOM, and bundle, then signs the checksums when the minisign key is present; `--tag` creates the annotated tag.
 - `tools/publish-npm.sh` publishes the npm package from the signed release archive, after it checks the minisign signature and the archive hash; `tools/npm-auth-setup.sh` stores the token that makes it OTP-free.
 - `tools/registry-auth.sh` refreshes the GitHub, npm, crates.io, MCP Registry, and ghcr sessions from the environment variables already in your shell, so no registry asks for a login during a release.

@@ -34,12 +34,14 @@ Then the cargo steps run:
 cargo check --workspace --all-targets --all-features --locked --color=never
 cargo clippy --workspace --all-targets --all-features --locked --color=never -- -D warnings
 cargo nextest run --workspace --all-features --locked --no-tests=warn --color=never
-rustup run 1.89 cargo check --workspace --all-targets --all-features --locked --color=never
+PATH="<1.89 toolchain folder>:$PATH" cargo check --workspace --all-targets --all-features --locked --color=never
 cargo semver-checks check-release --package ownserp-core --color never --baseline-version <crates.io release>
 cargo llvm-cov --workspace --all-features --fail-under-lines 80 --summary-only
 cargo test --workspace --all-features --locked --doc
 RUSTDOCFLAGS="-D warnings" cargo doc --workspace --all-features --no-deps --locked
 ```
+
+The gate puts the toolchain pinned in `rust-toolchain.toml`, as installed through rustup, first on `PATH`. It runs the MSRV build with that version's own toolchain folder first on `PATH`. When the pinned toolchain is not installed through rustup, it warns and uses the `cargo` on `PATH`.
 
 When `cargo-nextest` is missing, the gate runs `cargo test --workspace --all-features --locked --color=never` instead. When Rust 1.89 is not installed through rustup, the MSRV check is skipped. When `cargo-llvm-cov` is missing, the 80 percent coverage floor is skipped. The semver step compares `ownserp-core` with its latest crates.io release, or with the latest `v*` tag when the crate is not on crates.io. While the manifest version equals that release, it adds `--release-type major` and says so, because the unreleased work may break the API on purpose; once `tools/release.sh --prepare` sets the next version, the override drops and an unplanned break fails. It is skipped when `cargo-semver-checks` is missing, when crates.io cannot be reached, when there is neither a crates.io release nor a `v*` tag, or when the tool fails with `failed to update dependencies`. That last one is a resolution failure, usually a release newer than the min-publish-age rule in `.cargo/config.toml`, and not an API break. A skip is listed in a warning. `--strict`, or `OWNSERP_STRICT_GATE=1`, turns every skip into a failure. A failing step prints its last 40 lines and keeps the full output in `target/verify-failed.log`.
 
@@ -49,6 +51,7 @@ Other commands:
 
 ```sh
 tools/install-hooks.sh
+tools/install-local.sh
 tools/reinstall.sh
 tools/smoke.sh http://127.0.0.1:8777
 cargo nextest run -p ownserp-core --all-features --locked <test-name>
@@ -56,7 +59,8 @@ cargo run -p ownserp -- serve
 ```
 
 - `tools/install-hooks.sh` points git at `.githooks`. The pre-commit hook scans the staged content with Gitleaks. The pre-push hook refuses a dirty tree, prunes stale build data, and runs `tools/verify.sh`. `tools/install-hooks.sh --remove` undoes it.
-- `tools/reinstall.sh` runs the gate, builds the release profile, and installs the binary into `~/.local/bin`. `--skip-gate`, `--debug`, `--dir <path>`, `--doctor`, `--full-clean`, `--keep-build`, `--stale-days <n>`, and `--prune-only` change that. Every run drops stale build data from `target/`.
+- `tools/install-local.sh` builds the `dist` profile with `cargo auditable` through `tools/reinstall.sh --dist`, installs the binary into `~/.local/bin`, installs the agent skill, and runs the installed `ownserp doctor`. macOS and Linux only. `--dir <path>`, `--gate`, `--check` or `--dry-run`, `--prune-only`, `--stale-days <n>`, `-h`, and `-V` change that. It runs the gate only with `--gate`.
+- `tools/reinstall.sh` runs the gate, builds the release profile, and installs the binary into `~/.local/bin`. `--skip-gate`, `--debug`, `--dist`, `--dir <path>`, `--doctor`, `--full-clean`, `--keep-build`, `--stale-days <n>`, and `--prune-only` change that. Every run drops stale build data from `target/` unless `--keep-build` is given; `--full-clean` wins over `--keep-build`.
 - `tools/smoke.sh` probes a running server: the health routes, `/metrics`, the MCP handshake, `tools/list`, `/v1/tools`, `/v1/usage`, and `/v1/openapi.json`. It starts no server.
 - `cargo run -p ownserp -- serve` serves over stdio. `--http` serves Streamable HTTP on `127.0.0.1:8777`.
 
@@ -78,7 +82,7 @@ Each fact lives in one place. Change it there, and the other surfaces follow.
 
 - Tools: `SPECS` in `crates/ownserp-core/src/tools/specs.rs`. The arguments of each tool are the structs in `tools/args.rs`. The price of each call is in `cost.rs`.
 - Settings: `KNOBS` in `crates/ownserp-core/src/config/mod.rs`. `Settings::describe()` reports each one with its value, its source, its environment variable, its profile key, and its flag.
-- Error codes: `Error::code()` in `crates/ownserp-core/src/error.rs`, plus the `Error::Refused` codes built in `server/http/` and `update.rs`.
+- Error codes: `Error::code()` in `crates/ownserp-core/src/error.rs`, plus the `Error::Refused` codes built in `server/http/`, `tools/call/account.rs`, and `update.rs`.
 - REST status per code: `STATUS_TABLE` in `crates/ownserp-core/src/server/rest.rs`.
 - Exit code per error code: `code_for` in `crates/ownserp/src/exit.rs`.
 - Skill text: `crates/ownserp-core/skill/SKILL.md`. `skills/ownserp/SKILL.md` is a symbolic link to it. The binary embeds it, serves it as `skill://ownserp/SKILL.md`, and writes it with `ownserp skill install`.
@@ -109,7 +113,7 @@ Each fact lives in one place. Change it there, and the other surfaces follow.
 
 ## When you change X, update Y
 
-- A new tool: add a `ToolSpec` to `SPECS`, its argument struct to `tools/args.rs`, its price to `cost.rs`, its runner to `tools/call/`, its output schema to `tools/mod.rs`, and its projection to the `projection/` folder (`mod.rs`, `items.rs`, `fields.rs`, `sections.rs`, and `budget.rs`). No argument may become `--args`, `--profile`, `--ledger-dir`, `--summary`, `--help`, `--version`, `--verbose`, `--quiet`, or `--log-level` in kebab case, or the CLI refuses to build its command tree. Then name it in `crates/ownserp-core/skill/SKILL.md` and `docs/tools.md`. `tests/skill.rs` and `tests/docs_match_code.rs` fail until both name it.
+- A new tool: add a `ToolSpec` to `SPECS`, its argument struct to `tools/args.rs`, its price to `cost.rs`, its runner to `tools/call/`, its output type to `response.rs`, named as the `output_schema` of its `ToolSpec` in `tools/specs.rs`, and its projection to the `projection/` folder (`mod.rs`, `items.rs`, `fields.rs`, `sections.rs`, and `budget.rs`). No argument may become `--args`, `--profile`, `--ledger-dir`, `--summary`, `--help`, `--version`, `--verbose`, `--quiet`, or `--log-level` in kebab case, or the CLI refuses to build its command tree. Then name it in `crates/ownserp-core/skill/SKILL.md` and `docs/tools.md`. `tests/skill.rs` and `tests/docs_match_code.rs` fail until both name it.
 - A new setting: add a `knob` to `KNOBS`, read it in `Settings::build`, write a `show_*` function in `config/mod.rs` that renders its value and pass it as the knob's fifth argument, and add the profile key to the `Profile` struct. Then list it in `docs/configuration.md`. `tests/docs_match_code.rs` fails until its environment variable and profile key appear there.
 - A new error code: return it from `Error::code()` or an `Error::Refused`, give it a remedy, add it to `STATUS_TABLE`, and map its exit code in `exit.rs` when it is not 1. Then add it to `docs/troubleshooting.md`, and to the skill when a model can act on it. `tests/docs_match_code.rs` fails until the troubleshooting page names it.
 - A new HTTP route or header: add it in `server/http/` or `server/rest.rs`, add its label to `route_label` when it needs its own metrics row, and update `server/openapi.rs`. Then update `docs/operations.md`, `tools/smoke.sh`, and `tools/tests/smoke.bats` when the route should be probed.
@@ -118,7 +122,7 @@ Each fact lives in one place. Change it there, and the other surfaces follow.
 
 ## Reinstall and rehearse
 
-When the maintainer asks to reinstall or to rehearse a change, run `tools/reinstall.sh`. Confirm the copy with `command -v ownserp` and `ownserp --version`. Test the tools, the REST routes, and `tools/smoke.sh` against that installed binary, not against `cargo run`.
+When the maintainer asks to reinstall or to rehearse a change, run `tools/install-local.sh --gate`, which builds as a release does without the GitHub workflow. `tools/reinstall.sh --debug` is the faster loop while iterating. Confirm the copy with `command -v ownserp` and `ownserp --version`. Test the tools, the REST routes, and `tools/smoke.sh` against that installed binary, not against `cargo run`.
 
 ## Release
 

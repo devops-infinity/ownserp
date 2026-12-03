@@ -287,28 +287,19 @@ fn elapsed_ms(started: Instant) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::{Overrides, Settings};
+    use crate::config::test_support::settings_in;
+    use crate::scratch_dir::ScratchDir;
 
-    fn context(label: &str, profile: &str) -> ToolContext {
-        let dir =
-            std::env::temp_dir().join(format!("ownserp-record-{label}-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).expect("temp dir");
-        let profile_path = dir.join("profile.toml");
-        std::fs::write(&profile_path, profile).expect("profile");
-        let settings = Settings::load(Overrides {
-            profile: Some(profile_path),
-            ledger_dir: Some(dir),
-            cache_ttl_secs: Some(0),
-            ..Overrides::default()
-        })
-        .expect("settings");
-        ToolContext::new(settings).expect("context")
+    fn context(label: &str, profile: &str) -> (ToolContext, ScratchDir) {
+        let scratch = ScratchDir::new(label);
+        std::fs::write(scratch.profile(), profile).expect("profile");
+        let settings = settings_in(&scratch, &[], |overrides| overrides);
+        (ToolContext::new(settings).expect("context"), scratch)
     }
 
     #[tokio::test]
     async fn a_shaping_failure_after_a_paid_call_still_records_the_call() {
-        let ctx = context("shaping", "session_budget_credits = 10\n");
+        let (ctx, _scratch) = context("record-shaping", "session_budget_credits = 10\n");
         let mut reservation = reserve_budget(&ctx, 3).await.expect("reservation");
         assert_eq!(ctx.ledger.pending(), 3);
         let attempt = Attempt::new("search", "/search", "0", 3);
@@ -324,7 +315,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_ceiling_refusal_names_the_usual_price_of_a_reserved_call() {
-        let ctx = context("ceiling", "per_call_credit_ceiling = 5\n");
+        let (ctx, _scratch) = context("record-ceiling", "per_call_credit_ceiling = 5\n");
         let error = reserve_budget_at(&ctx, 10, 2)
             .await
             .expect_err("10 is above 5");

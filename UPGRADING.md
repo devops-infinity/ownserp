@@ -55,6 +55,8 @@ After: every code starts with `ownserp.`, such as `ownserp.budget_refused`, and 
 
 Fix: change every script, retry rule, and parser that matches a code. An alert that watched `internal_error` for a full disk under the ledger watches `ownserp.ledger_fault` instead.
 
+This change is breaking too: a `batch` call with no API key now answers `ownserp.auth_missing`, where it answered `ownserp.auth_failed`. A rule that matched `auth_failed` to catch a missing key on `batch` matches `ownserp.auth_missing`.
+
 ## Environment variables
 
 Before: the server read `OWN_SERPER_*` variables and `SERPER_USD_PER_1K`.
@@ -98,7 +100,7 @@ Fix:
 
 - Give the host that runs ownserp a direct route to `google.serper.dev`, `scrape.serper.dev`, and `api.serper.dev`, and to `api.github.com` for `ownserp update`, such as a firewall rule that allows outbound HTTPS to them.
 - Unset `OWNSERP_TRUSTED_PROXIES`, and delete the `trusted_proxies` line from the profile.
-- Take the proxy out from in front of the server, and let clients connect straight to its `host:port`. Bind it to loopback, or to a private network address that only trusted clients reach, list any hostname clients use in `OWNSERP_ALLOWED_HOSTS`, and point each client at `http://<address>:8777/mcp`. Use the private IP address itself in that URL: `ownserp mcp-config --url` and `tools/smoke.sh` send a token over plain `http://` only to a loopback address or a private IP literal, never to a hostname. The server speaks plain HTTP, so keep the port off the public internet.
+- Take the proxy out from in front of the server, and let clients connect straight to its `host:port`. Bind it to loopback, or to a private network address that only trusted clients reach, list any hostname clients use in `OWNSERP_ALLOWED_HOSTS`, and point each client at `http://<address>:8777/mcp`. Use the private IP address itself in that URL: `ownserp mcp-config --url` and `tools/smoke.sh` send a token over plain `http://` only to a loopback address or a private IP literal, never to a hostname other than `localhost`. The server speaks plain HTTP, so keep the port off the public internet.
 - A monitor that matched `ignored renamed variables:` matches `ignored removed variables:`.
 - Run `ownserp doctor --http --bind <your bind>` and confirm that it lists no problem and no removed variable.
 
@@ -114,6 +116,28 @@ After: every argument is camelCase, and an old name is refused as an unknown fie
 - `lens` and `batch`: `result_text` is now `resultText`.
 
 Fix: change every stored request body, prompt example, and script that sends an old name.
+
+This change is breaking too: `autocomplete` takes only `q`, `gl`, `hl`, `resolveLinks`, `fields`, and `resultText`. Any other argument is refused with `ownserp.bad_request`, `tbs` included, even `all`. Fix: remove every other argument from stored `autocomplete` calls.
+
+## Result counts
+
+This change is breaking.
+
+Before: a result count below 10 was sent to Serper as the call set it.
+
+After: on `search`, `images`, `news`, `videos`, `places`, `maps`, `shopping`, `scholar`, `patents`, and each `batch` query, a `num` below 10 is sent as 10, because Serper charges the same for any count up to 10. `page` then counts in steps of 10. `reviews` is not raised.
+
+Fix: a caller that wants fewer results keeps the first ones from the answer. A caller that paged with a smaller count works out its page numbers in steps of 10.
+
+## Scrape videos
+
+This change is breaking.
+
+Before: `scrape` listed `videos` as strings and dropped any other entry.
+
+After: each entry is a string or an object, and the output schema allows any item.
+
+Fix: a client that assumes strings must check the type.
 
 ## Bearer tokens
 
@@ -164,6 +188,8 @@ The command prints the token once; the store keeps only its hash. Set it in the 
 
 To keep a loopback server open on purpose, set `OWNSERP_REQUIRE_TOKEN=false` or `require_token = false` in the profile. The server then starts with a warning, and `ownserp doctor` warns too. A bind beyond loopback or an outside allowed host still needs a token.
 
+This change is breaking: such an open server requires a token once a token store file exists but cannot be read, and keeps requiring one until it restarts. Fix: repair or remove the file that `ownserp doctor` names, then restart the server.
+
 ## Probes
 
 Before: `/readyz` needed the bearer token whenever one was set, and its 503 body carried the full error.
@@ -176,9 +202,19 @@ Fix: drop the Authorization header from readiness probes. A monitor that read th
 
 Before: failed authentication was limited to 5 attempts per second.
 
-After: 5 wrong tokens within 60 seconds lock that client address for 30 seconds, answered with `ownserp.auth_rate_limited` and `Retry-After`. IPv6 clients are counted per /64. While the lock lasts, the server compares at most one bearer token per second from that address. A correct token on that request is still admitted, and every other request in that second gets the same 429 without its token being checked, so a real caller that shares a locked address may wait a second or two. The client address is always the TCP peer address of the connection.
+After: 5 wrong tokens within 60 seconds lock that client address for 30 seconds, answered with `ownserp.auth_rate_limited` and `Retry-After`. IPv6 clients are counted per /64. While the lock lasts, a correct token is admitted at once; only a wrong or missing token gets the 429. Wrong guesses are counted, logged at most once a minute, and do not extend the lock. The client address is always the TCP peer address of the connection.
 
 Fix: let clients connect straight to the server, so each one is counted by its own address; see Proxies. A client that retries on a 429 should honor `Retry-After` rather than retry at once.
+
+This change is breaking too: a lockout answer's `retryAfterSecs` is the real wait, the same number as `Retry-After`, not `1`. Fix: a client that assumed a one second wait reads the value and waits that long.
+
+## HTTP routes and the OpenAPI document
+
+These changes are breaking.
+
+- `/v1/` answers 404 with `ownserp.tool_not_found` and no longer reaches the MCP endpoint. Fix: point an MCP client that used `/v1/` at `/mcp`.
+- In `/v1/openapi.json`, `isRetryable` is a required member of a problem body, and the 401, 405, 429, and 503 answers point to new response components. Fix: generate any client from the document again.
+- A 405 on `/healthz`, `/startupz`, `/readyz`, or `/metrics` now has a problem body with `ownserp.bad_request`. Fix: a monitor that expected an empty body reads the status code instead.
 
 ## Rate limit
 
@@ -187,6 +223,16 @@ Before: an HTTP caller could send requests as fast as the 128 in-flight slots al
 After: each caller, named by its bearer token or by its client address when no token is set, may send `rate_limit_per_minute` requests a minute over REST and MCP, 600 by default, with a burst of one tenth of the rate and at least 10. A request over it gets 429 with `ownserp.rate_limited` and a `Retry-After` header. The open probes, `/metrics`, and stdio are not limited. Without tokens, every local client shares the one bucket of the loopback address.
 
 Fix: a client that sends more than 10 requests a second, such as a tight loop over `usage` or `status`, should wait for `Retry-After` on a 429. To let such a client through, raise `OWNSERP_RATE_LIMIT_PER_MINUTE` or the `rate_limit_per_minute` profile key, up to 100000, or set it to 0 to turn the limit off, and restart the server.
+
+## Request body size
+
+This change is breaking.
+
+Before: a request body over 1 MiB that carried no `Content-Length` header answered 400.
+
+After: it answers 413, on the MCP endpoint and under `/v1`.
+
+Fix: a client or monitor that treated 400 as the answer to an oversized body treats 413 that way.
 
 ## Exit codes
 
@@ -201,10 +247,32 @@ After: the code follows the error class.
   - `ownserp audit remove` without `--yes` when there are files to delete. It lists them first and deletes nothing.
 - `3`: `ownserp.auth_missing` or `ownserp.auth_failed`. `ownserp doctor` exits 3 with no key or a rejected key.
 - `4`: `ownserp.budget_refused`, `ownserp.credits_exhausted`, `ownserp.rate_limited`, `ownserp.auth_rate_limited`, or `ownserp.update_rate_limited`. The three rate limits share this code, so `ownserp update` exits 4 when GitHub declines the lookup.
-- `5`: `ownserp.upstream_failed` or `ownserp.deadline_exceeded`. `ownserp doctor` exits 5 when api.serper.dev/health does not answer.
-- `130`: `ownserp.cancelled`.
+- `5`: `ownserp.upstream_failed` or `ownserp.deadline_exceeded`. `ownserp doctor` exits 5 when api.serper.dev/health does not answer or answers with a status that is not a success. A GitHub answer that `ownserp update` cannot use, a 400, 401, or 422 included, reports `ownserp.upstream_failed` and exits 5.
+- `130`, `143`, or `129`: `ownserp.cancelled`, for Ctrl-C, SIGTERM, or SIGHUP on a tool command.
 
-Fix: a script that treats any non-zero code as one failure keeps working. A script that checks for exactly `1` after `ownserp doctor` checks for `1`, `3`, or `5`. A script that checks for `1` after `config set-api-key` or a dry `audit remove` checks for `2`. A script that retries `ownserp update` on `1` retries on `4`.
+Fix: a script that treats any non-zero code as one failure keeps working. A script that checks for exactly `1` after `ownserp doctor` checks for `1`, `3`, or `5`. A script that checks for `1` after `config set-api-key` or a dry `audit remove` checks for `2`. A script that retries `ownserp update` on `1` retries on `4` or `5`.
+
+This change is breaking too: a tool command stopped by SIGTERM or SIGHUP now exits with 143 or 129 and an error body, where the signal killed it before. `nohup ownserp <tool>` now cancels the call on SIGHUP. Fix: a supervisor or script that checked for death by signal checks for exit code 143 or 129. A job that must outlive its terminal runs in a session that does not send it SIGHUP.
+
+## The API key
+
+This change is breaking.
+
+Before: a malformed key in the OS keychain, or a key with a non-ASCII character, did not stop settings load.
+
+After: a malformed keychain key fails settings load with `ownserp.config_error`, and a non-ASCII key is refused at load.
+
+Fix: copy the key from https://serper.dev/api-keys again, then store it with `ownserp config set-api-key` or set `SERPER_API_KEY`.
+
+## Status and doctor output
+
+This change is breaking for a script that reads the text.
+
+Before: a failed `status` call and the probe lines of `ownserp doctor` used other wording.
+
+After: a failed `status` call reads `api.serper.dev/health answered <status>` or `api.serper.dev/health did not answer: <reason>`. The probe lines of `ownserp doctor` start with `upstream status:` and `account balance:`, and some name the HTTP status or the reason.
+
+Fix: match the error `code` or the exit code instead of the text, or read `ownserp doctor --json`.
 
 ## The arguments key file
 
@@ -213,6 +281,8 @@ Before: the arguments key lived beside the ledger directory, at `~/.local/share/
 After: it lives inside the ledger directory, at `<ledger dir>/args.key`, such as `~/.local/share/ownserp/ledger/args.key`. The old file is not read. The first start writes a new key, so a new key starts a fresh correlation space: argument hashes written from now on do not match the hashes in older rows, and two calls with the same arguments match only within one key. The hash chain does not use the key and stays valid. `ownserp audit remove --yes` now deletes this key with the ledger.
 
 Fix: after the upgrade, delete the old `args.key` beside the ledger directory, for example `rm ~/.local/share/ownserp/args.key`. Keep a copy only if you need to compare argument hashes in older rows.
+
+This change is breaking too: `ownserp audit remove` deletes one more file, `args.key.lock`. Fix: a script that matches the exact list of `would remove` or removed files allows for it.
 
 ## The ledger directory
 
@@ -229,6 +299,16 @@ Before: any readable profile file was read.
 After: on Linux and macOS the profile is refused at start with `ownserp.config_error` when the group or other users can write it, or when its owner is neither the user that runs ownserp nor root. The message names the file and the fix: `is writable by the group or other users, who could change its budget, token rule, and bind; run chmod 644 or chmod 600 on it`, or `is owned by another user, who could change its budget, token rule, and bind; chown it to the user that runs ownserp`. A symbolic link is followed, and the file it points at is checked.
 
 Fix: run `chmod go-w` on the profile, or `chmod 644` or `chmod 600`, and `chown` it to the user that runs ownserp. A profile mounted into the container must belong to uid 10001 or root. Run `ownserp doctor` to confirm.
+
+## Allowed hosts
+
+This change is breaking.
+
+Before: an `allowed_hosts` entry that was not a host or `host:port` did not stop the start.
+
+After: an entry in `OWNSERP_ALLOWED_HOSTS` or the profile that carries a scheme, a path, a wildcard, a user name, or a bad port, or that is an IPv6 address without brackets, stops `serve` (stdio too), `config show`, and the tool commands with `ownserp.config_error`.
+
+Fix: write each entry as a host or `host:port`, such as `api.example.com`, `api.example.com:443`, or `[::1]:8777`, then run `ownserp doctor`.
 
 ## The ledger
 
@@ -275,6 +355,16 @@ After: the image keeps the ledger at `/var/lib/ownserp/ledger` and the token sto
 
 Fix: mount a named volume, such as `-v ownserp-data:/var/lib/ownserp`, so spend history and the session budget survive a restart. A bind-mounted host folder must be owned by uid 10001 and must not be writable by its group or by other users. Rename the `OWN_SERPER_*` variables in the run command, give `OWNSERP_BEARER_TOKENS` the `name:token` form, and set `OWNSERP_SESSION_BUDGET_CREDITS`, because the image binds `0.0.0.0:8777` and refuses to start without it. See Spending cap and token for a reachable server. Instead of `OWNSERP_BEARER_TOKENS`, you can run `token create <name>` in a one-off container that mounts the same volume.
 
+## The MCPB bundle
+
+This change is breaking.
+
+Before: the bundle stored the API key under the `user_config` key `serper_api_key`.
+
+After: the key is `api_key`, so the host does not carry the stored value over.
+
+Fix: after you install the new bundle, enter the API key again.
+
 ## The ownserp-core Rust API
 
 This section matters only to code that depends on the `ownserp-core` crate. The command line, the tools, and the ledger do not change with it.
@@ -284,6 +374,10 @@ Before: the public enums could be matched without a wildcard arm, several ledger
 After: the public API is only what the `ownserp` binary and the crate's integration tests use, and every other item is private to the crate. The public enums are `#[non_exhaustive]`, `Ledger::pending` and `Ledger::path` return plain values, `ScrapeContent`, `Metrics::begin_call`, `Metrics::count_error`, and `Metrics::count_tool_call` are no longer public, and the three `From` impls on `Error` are gone. `Error::ConnectFailed` holds `source`, the transport error, and `Error::connect_failed(error)` builds it. `CHANGELOG.md` lists each item, every removed name included.
 
 Fix: add a `_` arm to every `match` on an `ownserp-core` enum, drop the `?` or `.unwrap()` after the three methods, and build an `Error` variant by hand where `?` used to convert one of the three error types. Replace `Error::ConnectFailed { message }` with `Error::connect_failed(source)`, and match it as `Error::ConnectFailed { .. }`. `OwnserpHandler` counts calls and errors itself, so drop direct calls to the two `Metrics` methods. Code that used a removed name calls the `ownserp` command line or the REST API instead, or keeps its own copy of the item.
+
+The probes and the update check changed too, and this is breaking. `SerperClient::health` returns `HealthProbe` and `SerperClient::account_probe` returns `AccountProbe`. `HealthProbe`, `AccountProbe`, and `args_key_refusal` are public. A GitHub answer that `check_for_update` cannot use is returned as `Error::Refused`.
+
+Fix: match the `HealthProbe` and `AccountProbe` variants, with a `_` arm, and read the `code()` of an update error instead of matching an `Error::Upstream` variant.
 
 ## Releasing (maintainers)
 
@@ -301,6 +395,22 @@ After:
 
 Fix: create the `release` environment with a required reviewer and the tag rule `v*`, move `MINISIGN_KEY` into it, and delete the repository secret, as `RELEASING.md` describes under GitHub settings the release needs. Install `minisign` (`brew install minisign`). Before `tools/publish-npm.sh`, download `ownserp-npm-package.tar.gz`, `sha256.sum`, and `sha256.sum.minisig` from the release into `dist/` with `gh release download vX.Y.Z --pattern ... --dir dist --clobber`. Create tags only with `tools/release.sh --tag`, which makes an annotated tag.
 
+## Scripts under tools
+
+This section matters only to someone who runs the scripts under `tools/`. Each change here is breaking for a caller that relied on the old pass.
+
+Before: these cases did not stop the script.
+
+After:
+
+- The gate fails on any `deny.toml` ignore that has no `by YYYY-MM-DD` recheck date, a plain string entry included.
+- The release workflow and `tools/release.sh --package` fail when `ownserp-installer.sh`, `ownserp-installer.ps1`, `ownserp.rb`, or `ownserp-npm-package.tar.gz` is missing.
+- `tools/reinstall.sh` and `tools/release.sh --package` fail when the new binary cannot run `--version`, and leave the installed copy in place.
+- A script that requires a clean tree fails when `git status` itself fails.
+- `tools/install-hooks.sh --remove` fails when git cannot unset `core.hooksPath`.
+
+Fix: add a recheck date to each ignore's `reason`, which needs the table form of the entry. For the other cases, clear the cause the script names and run it again.
+
 ## Verify the upgrade
 
 1. Run `ownserp --version` and confirm the version you installed.
@@ -314,6 +424,7 @@ Fix: create the `release` environment with a required reviewer and the tag rule 
 Stop `ownserp serve`, install the earlier release through the same channel, and start it again. The ledger needs no step: the format did not change, and the earlier release reads rows with either tool name. Before you start it:
 
 - Rename the environment variables back to `OWN_SERPER_*` and `SERPER_USD_PER_1K`, and write the bearer tokens without their names.
+- Remove the `require_token`, `token_store`, and `rate_limit_per_minute` keys from the profile, because the earlier release refuses a key it does not know.
 - Put the earlier `args.key` back beside the ledger directory if you kept it. Without it the earlier release writes another new key there.
 - Restore the clients' tool names, allowlists, argument names, and error codes.
 - Give `/readyz` probes the bearer token again.

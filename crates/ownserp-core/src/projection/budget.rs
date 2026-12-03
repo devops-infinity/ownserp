@@ -45,6 +45,7 @@ pub(crate) fn fit_to_budget(mut envelope: Value, max_bytes: usize) -> Value {
         return envelope;
     }
     drop_secondary(&mut envelope);
+    cap_videos(&mut envelope, max_bytes);
     let size = byte_len(&envelope);
     if within(size, max_bytes) {
         return envelope;
@@ -57,6 +58,7 @@ pub(crate) fn fit_to_budget(mut envelope: Value, max_bytes: usize) -> Value {
     if fits_budget(&envelope, max_bytes) {
         return envelope;
     }
+    drop_answered_entries(&mut envelope, max_bytes);
     for key in ["results", "entries"] {
         fit_array(&mut envelope, key, max_bytes);
         if fits_budget(&envelope, max_bytes) {
@@ -169,6 +171,35 @@ fn shrink_nested(value: &mut Value, string_budget: usize, item_budget: usize) ->
             cut
         }
         _ => false,
+    }
+}
+
+// Video objects can be large enough to push out the page text, which matters more.
+fn cap_videos(value: &mut Value, max_bytes: usize) {
+    if let Some(videos) = value.get_mut("videos").and_then(Value::as_array_mut) {
+        let fitting = longest_prefix(videos, "[]".len(), max_bytes / 4);
+        videos.truncate(fitting);
+    }
+}
+
+// A failed batch entry is small and names a query the caller must see, so answered ones go first.
+fn drop_answered_entries(value: &mut Value, max_bytes: usize) {
+    let mut size = byte_len(value).unwrap_or(usize::MAX);
+    let Some(entries) = value.get_mut("entries").and_then(Value::as_array_mut) else {
+        return;
+    };
+    for index in (0..entries.len()).rev() {
+        if size <= max_bytes {
+            break;
+        }
+        if entries
+            .get(index)
+            .is_some_and(|entry| entry.get("error").is_none())
+        {
+            let removed = entries.remove(index);
+            let freed = byte_len(&removed).map_or(0, |len| len.saturating_add(1));
+            size = size.saturating_sub(freed);
+        }
     }
 }
 
@@ -478,6 +509,60 @@ mod tests {
             .unwrap_or(0);
         assert!(kept > 50, "binary search kept only {kept} entries");
         assert!(kept < 100);
+        assert!(serde_json::to_vec(&fitted).expect("serialize").len() <= MAX_RESULT_BYTES);
+    }
+
+    #[test]
+    fn oversized_video_objects_are_trimmed_before_the_page_text() {
+        let video: serde_json::Map<String, Value> = (0..5)
+            .map(|index| (format!("k{index}"), Value::String("v".repeat(5000))))
+            .collect();
+        let value = serde_json::json!({
+            "markdown": "m".repeat(150_000),
+            "videos": vec![Value::Object(video); 40],
+            "cost": {"credits": 2}
+        });
+        let fitted = fit_to_budget(value, MAX_RESULT_BYTES);
+        let markdown = fitted
+            .get("markdown")
+            .and_then(Value::as_str)
+            .expect("markdown");
+        assert_eq!(markdown.chars().count(), 150_000);
+        let videos = fitted
+            .get("videos")
+            .and_then(Value::as_array)
+            .expect("videos");
+        assert_eq!(videos.len(), 3);
+        assert_eq!(fitted.get("truncated"), Some(&Value::Bool(true)));
+        assert!(serde_json::to_vec(&fitted).expect("serialize").len() <= MAX_RESULT_BYTES);
+    }
+
+    #[test]
+    fn a_failed_batch_entry_outlives_the_answered_ones() {
+        let mut entries: Vec<Value> = (0..100)
+            .map(|index| {
+                serde_json::json!({
+                    "query": format!("q{index}"),
+                    "results": [{"title": "t".repeat(4000)}]
+                })
+            })
+            .collect();
+        entries.push(serde_json::json!({"query": "lost", "results": [], "error": "no entry"}));
+        let value = serde_json::json!({"entries": entries, "cost": {"credits": 303}});
+        let fitted = fit_to_budget(value, MAX_RESULT_BYTES);
+        let kept = fitted
+            .get("entries")
+            .and_then(Value::as_array)
+            .expect("entries");
+        assert!(kept.len() > 50 && kept.len() < 101, "kept {}", kept.len());
+        assert_eq!(
+            kept.first().and_then(|entry| entry.get("query")),
+            Some(&Value::from("q0"))
+        );
+        assert_eq!(
+            kept.last().and_then(|entry| entry.get("query")),
+            Some(&Value::from("lost"))
+        );
         assert!(serde_json::to_vec(&fitted).expect("serialize").len() <= MAX_RESULT_BYTES);
     }
 

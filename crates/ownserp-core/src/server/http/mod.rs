@@ -9,7 +9,6 @@ mod test_support;
 use std::collections::HashMap;
 use std::future::Future;
 use std::hash::Hash;
-use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -18,8 +17,7 @@ use axum::extract::{OriginalUri, Request, State};
 use axum::http::{HeaderValue, StatusCode};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
-use axum::routing::get;
-use axum::serve::ListenerExt;
+use axum::routing::{any, get};
 use axum::{Router, middleware};
 use rmcp::transport::StreamableHttpServerConfig;
 use rmcp::transport::StreamableHttpService;
@@ -38,9 +36,9 @@ use crate::error::{Error, Result, code};
 use crate::token_store::TokenStore;
 use crate::utc::unix_now;
 
-use auth::{Credentials, FailedAuth};
+use auth::{AuthLog, Credentials, FailedAuth};
 use gate::{CallerGate, RateLimiter};
-use listener::{LimitedListener, ListenerLimits};
+use listener::{LimitedListener, ListenerLimits, connection_service};
 use metrics::HttpMetrics;
 
 pub(super) use auth::Caller;
@@ -89,6 +87,7 @@ pub(super) struct HttpState {
     metrics: Arc<Metrics>,
     pub(super) http_metrics: Arc<HttpMetrics>,
     failed_auth: Arc<FailedAuth>,
+    auth_log: Arc<AuthLog>,
     gate: Arc<Semaphore>,
     caller_gate: Option<Arc<CallerGate>>,
     rate_limiter: Option<Arc<RateLimiter>>,
@@ -99,6 +98,7 @@ pub(super) struct HttpState {
     draining: Arc<AtomicBool>,
     allowed_hosts: Arc<Vec<String>>,
     request_deadline: Duration,
+    body_deadline: Duration,
     pub(super) handler: OwnserpHandler,
 }
 
@@ -199,8 +199,16 @@ fn full_path(request: &Request) -> &str {
         .map_or_else(|| request.uri().path(), |uri| uri.path())
 }
 
-fn refusal(error: Error, instance: Option<&str>, retry_after: Option<&str>) -> Response {
-    rest::problem(&error.to_json(), instance, retry_after)
+fn refusal(error: Error, instance: Option<&str>, retry_after_secs: Option<u64>) -> Response {
+    let mut body = error.to_json();
+    if let (Some(seconds), Value::Object(members)) = (retry_after_secs, &mut body) {
+        members.insert("retryAfterSecs".to_owned(), json!(seconds));
+    }
+    rest::problem(&body, instance)
+}
+
+async fn refuse_method(request: Request) -> Response {
+    rest::method_refused("GET, HEAD", request_id_of(&request).as_deref())
 }
 
 fn take_slot<K: Eq + Hash>(held: &mut HashMap<K, usize>, key: K, limit: usize) -> bool {
@@ -237,11 +245,15 @@ fn build_app(handler: OwnserpHandler, settings: &Settings, shared: Shared) -> Ro
     let state = build_state(settings, handler, shared);
     let service = mcp_service(&state);
     Router::<HttpState>::new()
-        .route("/healthz", get(healthz))
-        .route("/startupz", get(healthz))
-        .route("/readyz", get(readyz))
+        .route("/healthz", get(healthz).fallback(refuse_method))
+        .route("/startupz", get(healthz).fallback(refuse_method))
+        .route("/readyz", get(readyz).fallback(refuse_method))
         .with_state(state.clone())
         .merge(protected_router(state.clone(), service))
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            gate::assign_request_id,
+        ))
         .layer(middleware::from_fn_with_state(state, metrics::track_route))
         .layer(middleware::from_fn(security_headers))
 }
@@ -264,6 +276,7 @@ fn build_state(settings: &Settings, handler: OwnserpHandler, shared: Shared) -> 
         metrics: handler.metrics(),
         http_metrics: shared.http_metrics,
         failed_auth: Arc::new(FailedAuth::default()),
+        auth_log: Arc::default(),
         gate: shared.gate,
         caller_gate,
         rate_limiter: RateLimiter::new(settings.rate_limit_per_minute()).map(Arc::new),
@@ -277,6 +290,7 @@ fn build_state(settings: &Settings, handler: OwnserpHandler, shared: Shared) -> 
             settings.allowed_hosts(),
         )),
         request_deadline: longest_call_deadline(settings),
+        body_deadline: Duration::from_secs(BODY_DEADLINE_SECS),
         handler,
     }
 }
@@ -298,8 +312,12 @@ fn mcp_service(state: &HttpState) -> McpService {
 
 fn protected_router(state: HttpState, service: McpService) -> Router {
     Router::new()
-        .route("/metrics", get(metrics::metrics_handler))
+        .route(
+            "/metrics",
+            get(metrics::metrics_handler).fallback(refuse_method),
+        )
         .nest(rest::REST_PREFIX, rest::router())
+        .route(rest::REST_ROOT_SLASH_PATH, any(rest::no_route))
         .fallback_service(service)
         .layer(middleware::from_fn_with_state(
             state.clone(),
@@ -318,13 +336,7 @@ fn protected_router(state: HttpState, service: McpService) -> Router {
             hosts::require_host,
         ))
         .layer(middleware::from_fn(hosts::reject_origin))
-        .layer(middleware::from_fn_with_state(
-            state.clone(),
-            gate::assign_request_id,
-        ))
-        .layer(RequestBodyDeadlineLayer::new(Duration::from_secs(
-            BODY_DEADLINE_SECS,
-        )))
+        .layer(RequestBodyDeadlineLayer::new(state.body_deadline))
         .with_state(state)
 }
 
@@ -448,16 +460,11 @@ async fn serve_listener(
         Duration::from_secs(HEADER_READ_SECS),
         ListenerLimits::default(),
         Arc::clone(&shared.http_metrics),
-    )
-    // axum implements Connected for SocketAddr only on TcpListener and TapIo.
-    .tap_io(|_| {});
-    let server = axum::serve(
-        listener,
-        app.into_make_service_with_connect_info::<SocketAddr>(),
-    )
-    .with_graceful_shutdown(async move {
-        let _ = stop_rx.changed().await;
-    });
+    );
+    let server =
+        axum::serve(listener, connection_service(app)).with_graceful_shutdown(async move {
+            let _ = stop_rx.changed().await;
+        });
     let mut handle = tokio::spawn(async move { server.await });
     let outcome = tokio::select! {
         result = &mut handle => http_result(result),
@@ -612,9 +619,6 @@ async fn ledger_problem(state: &HttpState) -> Option<Value> {
 }
 
 async fn token_store_problem(state: &HttpState) -> Option<Value> {
-    if !state.credentials.store_refusing() {
-        return None;
-    }
     let credentials = Arc::clone(&state.credentials);
     let now = state.clock.now();
     let reread = tokio::task::spawn_blocking(move || {
@@ -642,7 +646,7 @@ fn minimal_problem(problem: &Value) -> Response {
         .get("code")
         .and_then(Value::as_str)
         .unwrap_or(code::INTERNAL_ERROR);
-    rest::problem(&json!({ "code": code }), None, None)
+    rest::problem(&json!({ "code": code }), None)
 }
 
 async fn readyz(State(state): State<HttpState>) -> Response {
@@ -673,7 +677,7 @@ fn longest_call_deadline(settings: &Settings) -> Duration {
 mod tests {
     use super::test_support::{
         ALPHA, KEY_ENV, ManualClock, answer_to, full_app, get_with, handler_against, json_of,
-        ledger_rows, upstream_count, wait_until,
+        ledger_rows, read_until_closed, upstream_count, wait_until,
     };
     use super::*;
     use crate::scratch_dir::ScratchDir;
@@ -682,6 +686,7 @@ mod tests {
     use axum::body::Body;
     use axum::http::Request as HttpRequest;
     use axum::http::header::RETRY_AFTER;
+    use std::net::SocketAddr;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpStream;
     use tower::ServiceExt;
@@ -971,6 +976,85 @@ mod tests {
         }
     }
 
+    fn probe_request(method: &str, path: &str, request_id: Option<&str>) -> HttpRequest<Body> {
+        let mut builder = HttpRequest::builder()
+            .method(method)
+            .uri(path)
+            .header(axum::http::header::HOST, "localhost");
+        if let Some(id) = request_id {
+            builder = builder.header("x-request-id", id);
+        }
+        builder.body(Body::empty()).expect("request")
+    }
+
+    #[tokio::test]
+    async fn every_health_answer_carries_a_request_id() {
+        let scratch = ScratchDir::new("health-request-id");
+        let (router, _) = full_app(&scratch, &[], MAX_CONCURRENT_REQUESTS);
+        for (path, status) in [
+            ("/healthz", StatusCode::OK),
+            ("/startupz", StatusCode::OK),
+            ("/readyz", StatusCode::SERVICE_UNAVAILABLE),
+        ] {
+            let echoed = router
+                .clone()
+                .oneshot(probe_request("GET", path, Some("probe-7")))
+                .await
+                .expect("response");
+            assert_eq!(echoed.status(), status, "{path}");
+            assert_eq!(
+                echoed.headers().get("x-request-id"),
+                Some(&HeaderValue::from_static("probe-7")),
+                "{path}"
+            );
+            let assigned = router
+                .clone()
+                .oneshot(probe_request("GET", path, None))
+                .await
+                .expect("response");
+            assert!(
+                assigned
+                    .headers()
+                    .get("x-request-id")
+                    .is_some_and(|id| !id.is_empty()),
+                "{path}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_wrong_method_on_an_operations_route_is_a_problem_that_names_the_allowed_ones() {
+        let scratch = ScratchDir::new("operations-method");
+        let (router, _) = full_app(&scratch, &[KEY_ENV], MAX_CONCURRENT_REQUESTS);
+        for path in ["/healthz", "/startupz", "/readyz", "/metrics"] {
+            let response = router
+                .clone()
+                .oneshot(probe_request("POST", path, Some("probe-405")))
+                .await
+                .expect("response");
+            assert_eq!(response.status(), StatusCode::METHOD_NOT_ALLOWED, "{path}");
+            assert_eq!(
+                response.headers().get(axum::http::header::ALLOW),
+                Some(&HeaderValue::from_static("GET, HEAD")),
+                "{path}"
+            );
+            assert_eq!(
+                response.headers().get(axum::http::header::CONTENT_TYPE),
+                Some(&HeaderValue::from_static(rest::PROBLEM_CONTENT_TYPE)),
+                "{path}"
+            );
+            let body = json_of(response).await;
+            assert_eq!(body["status"], 405, "{path}");
+            assert_eq!(body["title"], "Method not allowed", "{path}");
+            assert_eq!(body["code"], code::BAD_REQUEST, "{path}");
+            assert_eq!(
+                body["message"], "invalid arguments: this route answers GET, HEAD only",
+                "{path}"
+            );
+            assert_eq!(body["instance"], "probe-405", "{path}");
+        }
+    }
+
     #[tokio::test]
     async fn the_shutdown_turns_readiness_off_before_it_stops_the_server() {
         let draining = AtomicBool::new(false);
@@ -1128,18 +1212,19 @@ mod tests {
                 remedy: "Connect over stdio.",
             },
             Some("req-7"),
-            Some("1"),
+            Some(7),
         );
         assert_eq!(response.status(), StatusCode::FORBIDDEN);
         assert_eq!(
             response.headers().get(RETRY_AFTER),
-            Some(&HeaderValue::from_static("1"))
+            Some(&HeaderValue::from_static("7"))
         );
         assert_eq!(
             response.headers().get(axum::http::header::CONTENT_TYPE),
             Some(&HeaderValue::from_static("application/problem+json"))
         );
         let value = json_of(response).await;
+        assert_eq!(value["retryAfterSecs"], 7);
         assert_eq!(value["type"], "tag:DevOps,2026:ownserp:origin_refused");
         assert_eq!(value["status"], 403);
         assert_eq!(value["detail"], "no origin");
@@ -1345,7 +1430,127 @@ mod tests {
             healed.body
         );
         assert_eq!(healed.body, "ready");
-        assert!(!state.credentials.store_refusing());
+        let view = state
+            .credentials
+            .store_view(state.clock.now())
+            .expect("store");
+        assert!(!view.refuse_store_tokens);
+    }
+
+    #[tokio::test]
+    async fn readiness_alone_starts_the_fail_closed_clock_on_an_idle_server() {
+        let scratch = ScratchDir::new("ready-idle-store");
+        let clock = ManualClock::new();
+        let path = scratch.join("config").join("tokens.json");
+        crate::token_store::create_token(&path, "ci", None, clock.unix_secs(), &[])
+            .expect("create");
+        let store = path.display().to_string();
+        let state = clocked_state(
+            &[KEY_ENV, ("OWNSERP_TOKEN_STORE", &store)],
+            &scratch,
+            &clock,
+        );
+        let router = readyz_only(state);
+        assert_eq!(ask(&router, "/readyz").await.status, 200);
+        std::fs::write(&path, "{broken").expect("damage");
+        clock.advance(Duration::from_secs(1));
+        assert_eq!(ask(&router, "/readyz").await.status, 200);
+        clock.advance(Duration::from_secs(61));
+        let unready = ask(&router, "/readyz").await;
+        assert_minimal_problem(&unready, code::TOKEN_STORE_UNREADABLE, &["tokens.json"]);
+    }
+
+    #[tokio::test]
+    async fn a_valid_token_never_passes_a_foreign_host_or_an_origin() {
+        let scratch = ScratchDir::new("router-host-origin");
+        let upstream = delayed_search_upstream(Duration::ZERO, 200).await;
+        let (handler, settings) =
+            handler_against(&scratch, &[KEY_ENV, SPEND_CAP_TOKENS], &upstream.uri());
+        let router = build_app(handler, &settings, Shared::new(MAX_CONCURRENT_REQUESTS));
+        let request = |method: &str, path: &str, host: &str, origin: Option<&str>| {
+            let mut builder = HttpRequest::builder()
+                .method(method)
+                .uri(path)
+                .header(axum::http::header::HOST, host)
+                .header(axum::http::header::AUTHORIZATION, format!("Bearer {ALPHA}"))
+                .header(axum::http::header::CONTENT_TYPE, "application/json");
+            if let Some(origin) = origin {
+                builder = builder.header(axum::http::header::ORIGIN, origin);
+            }
+            builder
+                .body(Body::from(r#"{"q": "apple"}"#))
+                .expect("request")
+        };
+        let search = format!("{}/search", rest::REST_PREFIX);
+        for (method, path) in [("POST", search.as_str()), ("GET", "/metrics")] {
+            for (host, origin, expected) in [
+                ("evil.example", None, "ownserp.host_refused"),
+                (
+                    "localhost",
+                    Some("https://evil.example"),
+                    "ownserp.origin_refused",
+                ),
+            ] {
+                let response = router
+                    .clone()
+                    .oneshot(request(method, path, host, origin))
+                    .await
+                    .expect("response");
+                assert_eq!(response.status(), StatusCode::FORBIDDEN, "{path} {host}");
+                assert_eq!(json_of(response).await["code"], expected, "{path} {host}");
+            }
+        }
+        assert_eq!(upstream_count(&upstream).await, 0);
+        let allowed = router
+            .oneshot(request("POST", &search, "localhost", None))
+            .await
+            .expect("response");
+        assert_eq!(allowed.status(), StatusCode::OK);
+        assert_eq!(upstream_count(&upstream).await, 1);
+    }
+
+    #[tokio::test]
+    async fn a_stalled_request_body_is_cut_at_the_body_deadline_and_frees_its_permit() {
+        let scratch = ScratchDir::new("stalled-body");
+        let upstream = delayed_search_upstream(Duration::ZERO, 200).await;
+        let (handler, settings) = handler_against(&scratch, &[KEY_ENV], &upstream.uri());
+        let shared = Shared::new(MAX_CONCURRENT_REQUESTS);
+        let mut state = build_state(&settings, handler, shared.clone());
+        assert_eq!(state.body_deadline, Duration::from_secs(BODY_DEADLINE_SECS));
+        state.body_deadline = Duration::from_secs(1);
+        let service = mcp_service(&state);
+        let router = protected_router(state, service);
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let address = listener.local_addr().expect("address");
+        let server = tokio::spawn(async move {
+            axum::serve(
+                listener,
+                router.into_make_service_with_connect_info::<SocketAddr>(),
+            )
+            .await
+        });
+        let mut stream = TcpStream::connect(address).await.expect("connect");
+        let partial = format!(
+            "POST {}/search HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: 64\r\nConnection: close\r\n\r\n{{\"q\":",
+            rest::REST_PREFIX
+        );
+        stream.write_all(partial.as_bytes()).await.expect("write");
+        wait_until(Duration::from_secs(5), || {
+            shared.gate.available_permits() == MAX_CONCURRENT_REQUESTS - 1
+        })
+        .await;
+        let received = read_until_closed(&mut stream, Duration::from_secs(5))
+            .await
+            .expect("the body deadline must end the request");
+        let text = String::from_utf8_lossy(&received);
+        assert!(text.starts_with("HTTP/1.1 400"), "{text}");
+        assert!(text.contains("ownserp.bad_request"), "{text}");
+        wait_until(Duration::from_secs(5), || {
+            shared.gate.available_permits() == MAX_CONCURRENT_REQUESTS
+        })
+        .await;
+        assert_eq!(upstream_count(&upstream).await, 0);
+        server.abort();
     }
 
     #[tokio::test]
@@ -1355,7 +1560,7 @@ mod tests {
         let state = clocked_state(&[KEY_ENV, SPEND_CAP_TOKENS], &scratch, &clock);
         assert!(state.credentials.store_view(state.clock.now()).is_none());
         clock.advance(Duration::from_secs(120));
-        assert!(!state.credentials.store_refusing());
+        assert!(state.credentials.store_view(state.clock.now()).is_none());
         let ready = ask(&readyz_only(state), "/readyz").await;
         assert_eq!(ready.status, 200, "{}", ready.body);
         assert_eq!(ready.body, "ready");

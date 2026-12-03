@@ -58,6 +58,57 @@ impl ManualClock {
     }
 }
 
+#[derive(Debug, Clone, Default)]
+pub(super) struct Warnings(Arc<std::sync::Mutex<Vec<String>>>);
+
+impl Warnings {
+    pub(super) fn capture(&self) -> tracing::subscriber::DefaultGuard {
+        tracing::subscriber::set_default(self.clone())
+    }
+
+    pub(super) fn matching(&self, text: &str) -> Vec<String> {
+        lock(&self.0)
+            .iter()
+            .filter(|line| line.contains(text))
+            .cloned()
+            .collect()
+    }
+}
+
+struct Line(String);
+
+impl tracing::field::Visit for Line {
+    fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+        self.0.push_str(&format!("{}={value:?} ", field.name()));
+    }
+}
+
+impl tracing::Subscriber for Warnings {
+    fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {
+        true
+    }
+
+    fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+        tracing::span::Id::from_u64(1)
+    }
+
+    fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+
+    fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+
+    fn event(&self, event: &tracing::Event<'_>) {
+        if *event.metadata().level() == tracing::Level::WARN {
+            let mut line = Line(String::new());
+            event.record(&mut line);
+            lock(&self.0).push(line.0);
+        }
+    }
+
+    fn enter(&self, _: &tracing::span::Id) {}
+
+    fn exit(&self, _: &tracing::span::Id) {}
+}
+
 pub(super) const ALPHA: &str = "alpha-token-0918273645akblcmdneofpgqhr";
 pub(super) const BETA: &str = "beta-token-0918273645akblcmdneofpgqhri";
 pub(super) const KEY_ENV: (&str, &str) = ("SERPER_API_KEY", "test-key");
@@ -84,6 +135,7 @@ pub(super) fn state_with(scratch: &ScratchDir, credentials: Credentials) -> Http
         metrics: Arc::new(Metrics::default()),
         http_metrics: Arc::new(HttpMetrics::default()),
         failed_auth: Arc::new(FailedAuth::default()),
+        auth_log: Arc::default(),
         gate: Arc::new(Semaphore::new(MAX_CONCURRENT_REQUESTS)),
         caller_gate: None,
         rate_limiter: None,
@@ -94,6 +146,7 @@ pub(super) fn state_with(scratch: &ScratchDir, credentials: Credentials) -> Http
         draining: Arc::new(AtomicBool::new(false)),
         allowed_hosts: Arc::new(vec!["localhost".to_owned()]),
         request_deadline: Duration::from_secs(30),
+        body_deadline: Duration::from_secs(30),
         handler: OwnserpHandler::new(test_settings(scratch, &[], false)).expect("handler"),
     }
 }

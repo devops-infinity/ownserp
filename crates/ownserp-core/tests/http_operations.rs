@@ -105,6 +105,54 @@ async fn metrics_report_routes_status_classes_and_the_ledger() {
 }
 
 #[tokio::test]
+async fn a_locked_address_still_admits_a_valid_token_and_refuses_the_rest() {
+    let server = start("lockout-valid-token", false, env_lookup(&[named_tokens()])).await;
+    let port = server.port;
+    let wrong = [("Authorization", "Bearer wrong")];
+    for _ in 0..5 {
+        assert_eq!(get(port, "/v1/usage", &wrong).await.status, 401);
+    }
+    let ci = format!("Bearer {TOKEN}");
+    for _ in 0..3 {
+        let refused = get(port, "/v1/usage", &wrong).await;
+        assert_eq!(refused.status, 429, "{}", refused.text());
+        assert_eq!(refused.json()["code"], "ownserp.auth_rate_limited");
+        assert_eq!(
+            refused.json()["retryAfterSecs"].as_u64(),
+            refused
+                .header("retry-after")
+                .and_then(|value| value.parse().ok()),
+            "the body and the header name one wait"
+        );
+        let admitted = get(port, "/v1/usage", &[("Authorization", &ci)]).await;
+        assert_eq!(admitted.status, 200, "{}", admitted.text());
+    }
+    assert_eq!(get(port, "/v1/usage", &[]).await.status, 429);
+}
+
+#[tokio::test]
+async fn a_weak_static_token_is_refused_on_loopback_even_when_no_token_is_required() {
+    let scratch = ScratchDir::new("weak-loopback");
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let settings = load(
+        &scratch,
+        &[
+            ("OWNSERP_BEARER_TOKENS", format!("ci:{}", "a".repeat(40))),
+            ("OWNSERP_REQUIRE_TOKEN", "false".to_owned()),
+        ],
+    )
+    .expect("settings load");
+    let text = serve_http_on(listener, settings)
+        .await
+        .expect_err("must fail")
+        .to_string();
+    assert!(
+        text.contains("bearer token ci has fewer than 10 distinct characters"),
+        "{text}"
+    );
+}
+
+#[tokio::test]
 async fn a_caller_past_its_rate_limit_gets_429_with_retry_after() {
     let server = start(
         "rate-limit",

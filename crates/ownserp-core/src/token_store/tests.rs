@@ -52,7 +52,8 @@ fn the_store_keeps_only_the_hash_and_never_the_secret() {
     let created = create(&path, "ci", Some(30));
     let token = secret_of(&created);
     let text = std::fs::read_to_string(&path).expect("store");
-    let secret = token.rsplit('_').next().expect("secret");
+    let secret = token.splitn(3, '_').nth(2).expect("secret");
+    assert_eq!(secret.len(), 43, "{token}");
     assert!(!text.contains(secret), "{text}");
     assert!(!text.contains(&token), "{text}");
     assert!(text.contains(&hex::encode(digest_of(&token))), "{text}");
@@ -426,20 +427,23 @@ fn a_store_seen_with_tokens_stays_latched_after_it_is_emptied() {
     let scratch = ScratchDir::new("store-live-latch");
     let path = store_in(&scratch);
     let unseen = LiveTokens::new(&path, Vec::new());
-    assert!(!unseen.current(Instant::now()).seen_tokens);
+    assert!(!unseen.current(Instant::now()).requires_token);
     create(&path, "ci", None);
     let live = LiveTokens::new(&path, Vec::new());
     let start = Instant::now();
     assert!(
-        live.current(start).seen_tokens,
+        live.current(start).requires_token,
         "a token at startup latches"
     );
     remove_token(&path, "ci").expect("remove");
     let emptied = live.current(start + Duration::from_secs(1));
     assert!(emptied.store.is_empty());
-    assert!(emptied.seen_tokens, "emptying the store does not reopen it");
+    assert!(
+        emptied.requires_token,
+        "emptying the store does not reopen it"
+    );
     std::fs::remove_file(&path).expect("delete");
-    assert!(live.current(start + Duration::from_secs(2)).seen_tokens);
+    assert!(live.current(start + Duration::from_secs(2)).requires_token);
 }
 
 #[test]
@@ -626,4 +630,91 @@ fn a_change_that_changes_nothing_leaves_the_file_alone_and_stale_temporaries_go(
         "a fresh temporary may belong to a running writer"
     );
     assert!(other.exists());
+}
+
+#[test]
+fn a_change_waits_for_the_store_write_lock() {
+    let scratch = ScratchDir::new("store-write-lock");
+    let path = store_in(&scratch);
+    create(&path, "ci", None);
+    let before = std::fs::read(&path).expect("store");
+    let held = std::fs::OpenOptions::new()
+        .write(true)
+        .open(path.with_file_name(format!("{TOKEN_STORE_FILE}.lock")))
+        .expect("lock file");
+    held.lock().expect("hold the lock");
+    let writer = std::thread::spawn({
+        let path = path.clone();
+        move || revoke_token(&path, "ci", NOW + 1)
+    });
+    std::thread::sleep(Duration::from_millis(200));
+    assert!(!writer.is_finished(), "the revoke must wait for the lock");
+    assert_eq!(std::fs::read(&path).expect("store"), before);
+    held.unlock().expect("release");
+    let outcome = writer.join().expect("writer").expect("revoke");
+    assert!(matches!(outcome, Revocation::Revoked(_)), "{outcome:?}");
+    assert_ne!(std::fs::read(&path).expect("store"), before);
+}
+
+#[test]
+fn a_store_broken_before_the_first_check_still_reports_the_startup_copy_age() {
+    let scratch = ScratchDir::new("store-live-startup-age");
+    let path = store_in(&scratch);
+    create(&path, "ci", None);
+    let live = LiveTokens::new(&path, Vec::new());
+    std::fs::write(&path, "{broken").expect("damage");
+    let view = live.current(Instant::now() + Duration::from_secs(5));
+    assert!(view.reload_failing);
+    assert_eq!(view.store.tokens().len(), 1);
+    assert!(
+        view.last_good_age
+            .is_some_and(|age| age >= Duration::from_secs(5)),
+        "{:?}",
+        view.last_good_age
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn a_stat_error_other_than_not_found_is_a_failed_reload_that_requires_a_token() {
+    let scratch = ScratchDir::new("store-live-stat-error");
+    let path = store_in(&scratch);
+    let live = LiveTokens::new(&path, Vec::new());
+    let start = Instant::now();
+    let absent = live.current(start);
+    assert!(!absent.reload_failing && !absent.requires_token);
+    std::fs::write(path.parent().expect("folder"), "not a folder").expect("block the folder");
+    let blocked = live.current(start + Duration::from_secs(1));
+    assert!(blocked.reload_failing);
+    assert!(blocked.requires_token);
+    let at_startup = LiveTokens::new(&path, Vec::new()).current(start);
+    assert!(at_startup.reload_failing && at_startup.requires_token);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_permission_change_on_a_healthy_store_or_its_folder_is_noticed() {
+    use std::os::unix::fs::PermissionsExt;
+    let scratch = ScratchDir::new("store-live-mode");
+    let path = store_in(&scratch);
+    create(&path, "ci", None);
+    let folder = path.parent().expect("folder").to_path_buf();
+    let live = LiveTokens::new(&path, Vec::new());
+    let start = Instant::now();
+    assert!(!live.current(start).reload_failing);
+    let chmod = |target: &Path, mode: u32| {
+        // Linux file times are coarse, so a change in the same tick keeps the old ctime.
+        std::thread::sleep(Duration::from_millis(50));
+        std::fs::set_permissions(target, std::fs::Permissions::from_mode(mode)).expect("chmod");
+    };
+    for (step, target, open_mode, private_mode) in
+        [(1, &path, 0o644, 0o600), (3, &folder, 0o777, 0o700)]
+    {
+        chmod(target, open_mode);
+        let exposed = live.current(start + Duration::from_secs(step));
+        assert!(exposed.reload_failing, "{open_mode:o}");
+        chmod(target, private_mode);
+        let healed = live.current(start + Duration::from_secs(step + 1));
+        assert!(!healed.reload_failing, "{private_mode:o}");
+    }
 }

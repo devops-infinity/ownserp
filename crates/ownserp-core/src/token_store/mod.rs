@@ -11,18 +11,18 @@ use sha2::{Digest, Sha256};
 
 use crate::config::{MAX_TOKEN_NAME_CHARS, valid_token_name};
 use crate::error::{Error, Result};
-use crate::utc::{LATEST_RFC3339_SECS, rfc3339};
+use crate::utc::{LATEST_RFC3339_SECS, SECONDS_PER_DAY, rfc3339};
 
 pub(crate) use live::{LiveTokens, StoreView, name_clash_message};
 
-pub(crate) const TOKEN_PREFIX: &str = "ownserp_";
+/// The text every token made by the token store starts with.
+pub const TOKEN_PREFIX: &str = "ownserp_";
 pub(crate) const TOKEN_STORE_FILE: &str = "tokens.json";
 /// Longest lifetime a managed token may have, in days.
 pub const MAX_EXPIRY_DAYS: u32 = 3650;
 const ID_BYTES: usize = 4;
 const SECRET_BYTES: usize = 32;
 const DIGEST_BYTES: usize = 32;
-const SECONDS_PER_DAY: u64 = 86_400;
 const BASE64URL: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
 
 type Digest32 = [u8; DIGEST_BYTES];

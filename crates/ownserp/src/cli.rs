@@ -441,7 +441,7 @@ impl StoreArgs {
 pub(crate) enum TokenAction {
     #[command(
         about = "Create a token, print it once on standard output, and store only its hash",
-        long_about = "Create a token of the form ownserp_<id>_<secret>, print it once on standard output, and store only its SHA-256 hash. The name must be 1 to 32 characters of a-z, 0-9, _ and -, and no other store token or OWNSERP_BEARER_TOKENS entry may use it."
+        long_about = "Create a token of the form ownserp_<id>_<secret>, print it once on standard output, and store only its SHA-256 hash. The name must be 1 to 32 characters of a-z, 0-9, _ and -, and no other store token, OWNSERP_BEARER_TOKENS entry, or bearer token file entry may use it."
     )]
     Create {
         #[arg(
@@ -456,6 +456,12 @@ pub(crate) enum TokenAction {
             help = "Let the token expire after this many days, from 1 to 3650; without it the token never expires"
         )]
         expires_in_days: Option<u32>,
+        #[arg(
+            long = "bearer-token-file",
+            value_name = "PATH",
+            help = "Bearer token file of the server, as serve --bearer-token-file, so the new name cannot repeat one in it"
+        )]
+        bearer_token_file: Option<PathBuf>,
         #[command(flatten)]
         store: StoreArgs,
         #[arg(long, help = JSON_HELP)]
@@ -754,6 +760,7 @@ mod tests {
             ("ledger-dir", "DIR"),
             ("ledger-file", "PATH"),
             ("token-store", "PATH"),
+            ("bearer-token-file", "PATH"),
         ] {
             let found: Vec<&String> = seen
                 .iter()
@@ -917,14 +924,18 @@ mod token_tests {
             "30",
             "--token-store",
             "/tmp/tokens.json",
+            "--bearer-token-file",
+            "/tmp/static-tokens",
             "--json",
         ]) {
             TokenAction::Create {
                 name,
                 expires_in_days,
+                bearer_token_file,
                 store,
                 json,
             } => {
+                assert_eq!(bearer_token_file, Some(PathBuf::from("/tmp/static-tokens")));
                 assert_eq!(name, "ci");
                 assert_eq!(expires_in_days, Some(30));
                 assert_eq!(store.token_store, Some(PathBuf::from("/tmp/tokens.json")));
@@ -947,6 +958,21 @@ mod token_tests {
             token_action(&["ownserp", "token", "revoke", "ci"]),
             TokenAction::Revoke { .. }
         ));
+    }
+
+    #[test]
+    fn only_token_create_takes_a_bearer_token_file() {
+        for words in [&["list"][..], &["revoke", "ci"][..], &["remove", "ci"][..]] {
+            let error = Cli::try_parse_from(
+                ["ownserp", "token"]
+                    .iter()
+                    .chain(words)
+                    .chain(&["--bearer-token-file", "/tmp/static-tokens"])
+                    .copied(),
+            )
+            .expect_err("refused");
+            assert_eq!(error.kind(), ErrorKind::UnknownArgument, "{words:?}");
+        }
     }
 
     #[test]

@@ -20,6 +20,7 @@ pub(crate) const BATCH_TOOL: &str = "batch";
 #[non_exhaustive]
 pub(crate) enum ToolKind {
     Search,
+    Autocomplete,
     Reviews,
     Lens,
     Scrape,
@@ -47,6 +48,13 @@ impl ToolSpec {
     #[must_use]
     pub(crate) fn rest_path(&self) -> String {
         format!("/v1/{}", self.name)
+    }
+
+    pub(crate) fn requires_api_key(&self) -> bool {
+        self.kind == ToolKind::Batch
+            || self
+                .endpoint
+                .is_some_and(|endpoint| endpoint.requires_key())
     }
 
     /// Longest a call to this tool may run, from its endpoint timeout or the configured one.
@@ -139,9 +147,9 @@ pub const SPECS: &[ToolSpec] = &[
     ToolSpec {
         name: "autocomplete",
         title: "Google autocomplete",
-        kind: ToolKind::Search,
+        kind: ToolKind::Autocomplete,
         endpoint: Some(Endpoint::Autocomplete),
-        description: "Query suggestions for a partial phrase, taking only q, gl, and hl. Use it to widen or correct a query before a paid search. Batch is not supported.",
+        description: "Query suggestions for a partial phrase, with gl and hl as the only search filters. Use it to widen or correct a query before a paid search. Batch is not supported.",
         output_schema: output_schema::<ListOutput<Suggestion>>,
     },
     ToolSpec {
@@ -189,7 +197,7 @@ pub const SPECS: &[ToolSpec] = &[
         title: "Batch search",
         kind: ToolKind::Batch,
         endpoint: None,
-        description: "Run up to 100 queries against one search family in a single call. Disabled unless enable_batch is set in the profile, the environment variable OWNSERP_ENABLE_BATCH, or the --enable-batch flag.",
+        description: "Run up to 100 queries against one search family in a single call. Disabled until enable_batch = true is set in the profile or OWNSERP_ENABLE_BATCH=true in the environment, which the server and the command line both read; `ownserp serve --enable-batch` also turns it on for that server.",
         output_schema: output_schema::<BatchOutput>,
     },
     ToolSpec {
@@ -222,6 +230,7 @@ pub(crate) fn free(spec: &ToolSpec) -> bool {
     match spec.kind {
         ToolKind::Status | ToolKind::Usage | ToolKind::Locations | ToolKind::Resolve => true,
         ToolKind::Search
+        | ToolKind::Autocomplete
         | ToolKind::Reviews
         | ToolKind::Lens
         | ToolKind::Scrape

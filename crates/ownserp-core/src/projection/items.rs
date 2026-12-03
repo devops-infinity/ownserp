@@ -70,7 +70,7 @@ pub(crate) fn images(raw: &Value, preset: Preset) -> (Vec<ImageItem>, bool) {
             source: unless_minimal(preset, || text_field(value, "source")),
             domain: unless_minimal(preset, || text_field(value, "domain")),
             google_url: full_only(preset, || text_field(value, "googleUrl")),
-            link: full_only(preset, || text_field(value, "link")),
+            link: text_field(value, "link"),
             position: integer_field(value, "position"),
             truncated: None,
         })
@@ -614,6 +614,19 @@ mod tests {
         let place = places_min.first().expect("place");
         assert!(place.phone.is_none());
         assert_eq!(place.address.as_deref(), Some("a"));
+    }
+
+    #[test]
+    fn an_image_names_its_source_page_under_every_preset() {
+        let raw = raw();
+        for preset in [Preset::Minimal, Preset::Standard, Preset::Full] {
+            let (items, _) = images(&raw, preset);
+            assert_eq!(
+                items.first().and_then(|item| item.link.as_deref()),
+                Some("l"),
+                "{preset:?}"
+            );
+        }
     }
 
     #[test]

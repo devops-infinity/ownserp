@@ -41,16 +41,25 @@ pub(crate) fn install_panic_hook() {
     }));
 }
 
+fn flag_filter(level: &str) -> tracing_subscriber::EnvFilter {
+    // rmcp logs whole requests and results, queries included, below info.
+    if matches!(level, "debug" | "trace") {
+        tracing_subscriber::EnvFilter::new(format!("{level},rmcp=info"))
+    } else {
+        tracing_subscriber::EnvFilter::new(level)
+    }
+}
+
 fn tracing_filter(
     rust_log: Option<&str>,
     fallback: &str,
 ) -> (tracing_subscriber::EnvFilter, Option<String>) {
     match rust_log.map(str::trim).filter(|value| !value.is_empty()) {
-        None => (tracing_subscriber::EnvFilter::new(fallback), None),
+        None => (flag_filter(fallback), None),
         Some(directives) => match tracing_subscriber::EnvFilter::try_new(directives) {
             Ok(filter) => (filter, None),
             Err(error) => (
-                tracing_subscriber::EnvFilter::new(fallback),
+                flag_filter(fallback),
                 Some(format!(
                     "RUST_LOG is not a valid filter ({error}); using {fallback}"
                 )),
@@ -95,11 +104,20 @@ fn parse_log_format(raw: Option<&str>) -> (LogFormat, Option<String>) {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeSet;
     use std::sync::atomic::{AtomicBool, Ordering};
 
     use super::*;
 
     static PANIC_HOOK_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    fn directives(filter: &tracing_subscriber::EnvFilter) -> BTreeSet<String> {
+        filter.to_string().split(',').map(str::to_owned).collect()
+    }
+
+    fn set_of(expected: &[&str]) -> BTreeSet<String> {
+        expected.iter().map(|part| (*part).to_owned()).collect()
+    }
 
     #[test]
     fn rust_log_wins_over_the_flag_default() {
@@ -107,8 +125,10 @@ mod tests {
         assert_eq!(filter.to_string(), "warn");
         assert!(warning.is_none());
         let (filter, warning) = tracing_filter(None, "debug");
-        assert_eq!(filter.to_string(), "debug");
+        assert_eq!(directives(&filter), set_of(&["debug", "rmcp=info"]));
         assert!(warning.is_none());
+        let (filter, _) = tracing_filter(Some("debug"), "info");
+        assert_eq!(directives(&filter), set_of(&["debug"]));
         let (filter, _) = tracing_filter(Some("  "), "error");
         assert_eq!(filter.to_string(), "error");
     }
@@ -116,8 +136,16 @@ mod tests {
     #[test]
     fn a_bad_rust_log_falls_back_to_the_flag_default_with_a_warning() {
         let (filter, warning) = tracing_filter(Some("=[bad"), "trace");
-        assert_eq!(filter.to_string(), "trace");
+        assert_eq!(directives(&filter), set_of(&["trace", "rmcp=info"]));
         assert!(warning.is_some_and(|warning| warning.contains("using trace")));
+    }
+
+    #[test]
+    fn a_quiet_flag_level_never_raises_rmcp_to_info() {
+        for level in ["error", "warn", "info"] {
+            let (filter, _) = tracing_filter(None, level);
+            assert_eq!(directives(&filter), set_of(&[level]), "{level}");
+        }
     }
 
     #[test]

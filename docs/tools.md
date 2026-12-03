@@ -21,7 +21,7 @@ OwnSERP has 18 tools. Each one is defined once, in `SPECS` in `crates/ownserp-co
 - `GET /v1/openapi.json` returns an OpenAPI 3.1.1 document built from the enabled tools.
 - A success answers `200` with the same object MCP puts in `structuredContent`.
 - A failure answers an RFC 9457 `application/problem+json` body. `docs/troubleshooting.md` lists the status of each code.
-- A wrong method answers `405` with an `Allow` header. An unknown route answers `404` with `ownserp.tool_not_found`.
+- A wrong method answers `405` with an `Allow` header. An unknown route, including `/v1` and `/v1/`, answers `404` with `ownserp.tool_not_found`.
 
 ### Command line
 
@@ -35,7 +35,7 @@ Every tool is also a command, such as `ownserp search "rust async"`.
 - `--profile` and `--ledger-dir` pick the profile and the ledger, as they do for `serve`.
 - The result is printed as JSON on standard output, indented on a terminal. `--summary` prints only the one-line summary.
 - A failure prints the error body on standard error and exits with the code `docs/troubleshooting.md` lists.
-- The first Ctrl-C cancels the call, which exits 130 with `ownserp.cancelled`. A second Ctrl-C gives the command 2 seconds to finish, then writes the queued ledger rows for up to 2 more seconds and exits 130. When rows stay queued, it prints a warning line that says they may be lost and that the credits it still holds become an abandoned row after 10 minutes. Every tool command writes its queued ledger rows and its reservation record before it returns.
+- Ctrl-C, SIGTERM, or SIGHUP cancels the call: `130` for Ctrl-C, `143` for SIGTERM, `129` for SIGHUP, each with `ownserp.cancelled`. A second signal gives the call 2 seconds, writes queued rows for up to 2 more, and exits with that signal's code. A call that ends within the first 2 seconds can exit with the first signal's code. When rows stay queued, it prints a warning line that says they may be lost and that the credits it still holds become an abandoned row after 10 minutes. Every tool command writes its queued ledger rows and its reservation record before it returns.
 - `ownserp <tool> --help` shows every flag, and `ownserp man <tool>` prints its manual page.
 
 ## The catalog
@@ -65,7 +65,7 @@ The price is in Serper credits for one call. `cost.rs` holds the table.
 - `patents`: patent records with assignee, number, and dates.
   - Price: 1 credit. Arguments: the same as `search`. Batch: yes.
 - `autocomplete`: query suggestions for a partial phrase.
-  - Price: 1 credit. Arguments: `q`, `gl`, and `hl` only; any other argument is refused. Batch: no.
+  - Price: 1 credit. Arguments: `q`, `gl`, `hl`, `resolveLinks`, `fields`, and `resultText` only; any other argument is refused, `tbs` included, even `all`. Batch: no.
 - `reviews`: reviews for one place.
   - Price: 1 credit.
   - Arguments: exactly one of `cid`, `fid`, or `placeId`, plus `gl`, `hl`, `nextPageToken`, `sortBy`, `topicId`, `num` (1 to 100), `fields`, and `resultText`.
@@ -86,6 +86,8 @@ The price is in Serper credits for one call. `cost.rs` holds the table.
   - Price: three times the single price of each query, so 50 `search` queries cost 150 credits.
   - Arguments: `kind` (`search`, `images`, `news`, `places`, `videos`, `shopping`, `scholar`, or `patents`), `queries` (1 to 100 objects, each with `q`, `gl`, `hl`, `num`, `page`, `tbs`, `autocorrect`, `location`, and `ll`), `fields`, and `resultText`.
   - It is off until `enable_batch` is set. The ceiling and the budget check the total of all queries.
+  - When Serper returns fewer entries than the queries sent, each missing query is listed after the returned entries with an `error`, and it may still have been billed.
+  - When the answer is clipped, entries with an `error` are kept ahead of answered ones.
 - `status`: the health of the Serper API, from `api.serper.dev`.
   - Price: free. Arguments: none.
 - `usage`: calls, credits, dollars, tokens served and saved, cache hits, and the budget left, read from the local ledger with no network call.
@@ -103,18 +105,24 @@ The common arguments:
 
 Every result is a JSON object with:
 
-- `results`: the list of items.
-- `cost`: `credits` for this call, `usd` when the rate is known, `sessionCredits` and `sessionUsd` for the ledger chain so far, and `cacheHit` and `cachedAgeSecs` on a cache hit.
+- `results`: the list of items. `scrape`, `batch`, `status`, and `usage` have none.
+- `cost`: `credits` for this call, `usd` when the rate is known, `sessionCredits` and `sessionUsd` for the ledger chain so far, and `cacheHit` and `cachedAgeSecs` on a cache hit. Every result except `usage` carries it.
 - `truncated`: `true` when the answer was clipped.
 - `nextPageToken`: the cursor for the next page, when Serper sends one.
 
-`search` adds `knowledgeGraph`, `answerBox`, `peopleAlsoAsk`, `relatedSearches`, and `searchParameters` when Serper sends them. `scrape` returns `markdown`, `text`, `title`, `credits`, and the lists it was asked for. `batch` returns `entries`, each with its `query`, `results`, and `error`. `resolve` returns `results` with `link` and `resolved`, plus `retryAfter`. `usage` returns `calls`, `credits`, `usd`, `tokens`, `tokensSaved`, `cacheHits`, `perTool`, `budgetCredits`, `budgetRemaining`, `liveBalance`, and a `ledger` object with `healthy`, `queued`, `queuedOldestSecs`, `lost`, `lostCredits`, and `creditsStale`. `calls` leaves out the `abandoned` rows and the `rows_lost` marker rows, whose credits still count in `credits`, and `perTool` lists them under the tools `abandoned` and `ledger`. `creditsStale` is `true` when the totals are the last known snapshot or the other processes' claims could not be read.
+`search` adds `knowledgeGraph`, `answerBox`, `peopleAlsoAsk`, `relatedSearches`, and `searchParameters` when Serper sends them. `scrape` returns `markdown`, `text`, `title`, `credits`, and the lists it was asked for. `images` and `links` are lists of strings. Each `videos` entry is a string or an object, as Serper sends it. `batch` returns `entries`, each with its `query`, `results`, and `error`. `resolve` returns `results` with `link` and `resolved`, plus `retryAfter`. `usage` returns `calls`, `credits`, `usd`, `tokens`, `tokensSaved`, `cacheHits`, `perTool`, `budgetCredits`, `budgetRemaining`, `liveBalance`, `liveBalanceError`, and a `ledger` object with `healthy`, `queued`, `queuedOldestSecs`, `lost`, `lostCredits`, and `creditsStale`. `calls` leaves out the `abandoned` rows and the `rows_lost` marker rows, whose credits still count in `credits`, and `perTool` lists them under the tools `abandoned` and `ledger`. `creditsStale` is `true` when the totals are the last known snapshot or the other processes' claims could not be read.
 
 `fields` sets how much each item carries:
 
 - `minimal` keeps the title, the link, the rank, and the one field that matters most for the kind, such as the price or the date.
 - `standard`, the default, adds the snippet capped at 300 characters, the date, and the search sections.
 - `full` adds every other field Serper sends.
+
+An image result carries `link`, its source page, under every preset.
+
+For `scrape`, a list the call asks for with `includeImages`, `includeLinks`, or `includeVideos` comes back under every preset. `minimal` drops `text` when the answer has Markdown, and keeps it when there is none.
+
+A search summary line leaves out a page token longer than 512 characters; `nextPageToken` in the data still carries it.
 
 `resultText` sets the text part of an MCP answer: `summary`, the default one line, or `full`, the whole JSON. The data is always in `structuredContent`.
 
@@ -125,7 +133,7 @@ Every string from Serper is untrusted data. The server strips control and format
 ## Time window and link resolving
 
 - `search`, `images`, and `videos` ask Google for the last year when a call sets no `tbs`. The operator changes that window with `default_freshness`. A call sets `tbs` for another window, or `all` for no window.
-- When `auto_resolve_links` is on, the default, a search answer that holds `https://www.google.com/goto` links is resolved before it returns, so `link` holds the destination. The resolve step uses what is left of the call deadline. A call sends `resolveLinks: false` to skip it.
+- When `auto_resolve_links` is on, the default, a search answer that holds `https://www.google.com/goto` links is resolved before it returns, so `link` holds the destination. The resolve step gets the smaller of the resolve timeout (90 seconds, or `request_timeout_secs` when that is larger) and the time left in the call deadline minus a 5 second margin. An answer that still holds a redirect link is not cached. A call sends `resolveLinks: false` to skip the step.
 - With the cache on (`cache_ttl_secs` above 0), a repeat of the same search-family call answers from the cache, costs 0 credits, and carries `cacheHit: true`. A call that sets `tbs` skips the cache. `reviews`, `lens`, `scrape`, and `batch` never use it.
 - Identical `search`-family, `reviews`, and `lens` calls that run at the same time in one process share one upstream call.
 
@@ -153,4 +161,4 @@ The server offers three MCP prompts:
 - `local_business_lookup`, with the arguments `what` and `where`: look up the location name, then search with `places`.
 - `check_budget`, with no argument: report the spend and the budget left with `usage`.
 
-The server also offers one MCP resource: `skill://ownserp/SKILL.md`, the agent skill. The server instructions tell a client to read it before the first call. It lists each tool's price, the budget rules, and the fix for each error code. `ownserp skill show` prints it, and `ownserp skill install` writes it into `~/.claude/skills/ownserp`.
+The server also offers one MCP resource: `skill://ownserp/SKILL.md`, the agent skill. The server instructions tell a client to read it before the first call. It lists each tool's price, the budget rules, and the fix for the error codes a model can act on. `ownserp skill show` prints it, and `ownserp skill install` writes it into `~/.claude/skills/ownserp`.

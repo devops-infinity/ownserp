@@ -1,6 +1,6 @@
 use std::io::{IsTerminal, Read};
 use std::path::PathBuf;
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use anyhow::Context;
@@ -9,6 +9,7 @@ use clap::{Arg, ArgAction, ArgMatches, Command, value_parser};
 use ownserp_core::serde_json::{self, Map, Number, Value};
 use ownserp_core::{
     CallIdentity, CancellationToken, Ledger, Overrides, OwnserpHandler, Settings, ToolContext,
+    stop_signal,
 };
 
 use crate::cli::{LEDGER_DIR_HELP, PROFILE_HELP};
@@ -448,6 +449,7 @@ struct Outcome {
     structured: Option<Value>,
     summary: Option<String>,
     failed: bool,
+    stopped_by: Option<u8>,
 }
 
 fn overrides_from(matches: &ArgMatches) -> Overrides {
@@ -458,7 +460,7 @@ fn overrides_from(matches: &ArgMatches) -> Overrides {
     }
 }
 
-fn exit_after_grace(ledger: Ledger) {
+fn exit_after_grace(ledger: Ledger, code: u8) {
     let spawned = std::thread::Builder::new()
         .name("ownserp-interrupt".to_owned())
         .spawn(move || {
@@ -466,10 +468,10 @@ fn exit_after_grace(ledger: Ledger) {
             if let Some(warning) = flush_within(&ledger, INTERRUPT_GRACE) {
                 crate::output::report(warning);
             }
-            std::process::exit(i32::from(exit::CANCELLED));
+            std::process::exit(i32::from(code));
         });
     if spawned.is_err() {
-        std::process::exit(i32::from(exit::CANCELLED));
+        std::process::exit(i32::from(code));
     }
 }
 
@@ -510,14 +512,13 @@ fn execute(
     let outcome = runtime::block_on_and_stop(runtime, async {
         let watcher = cancellation.clone();
         let flushed_at_exit = ledger.clone();
+        let stopped_by = Arc::new(OnceLock::new());
+        let first_signal = Arc::clone(&stopped_by);
         let interrupt = tokio::spawn(async move {
-            if tokio::signal::ctrl_c().await.is_ok() {
-                watcher.cancel();
-                if tokio::signal::ctrl_c().await.is_ok() {
-                    watcher.cancel();
-                    exit_after_grace(flushed_at_exit);
-                }
-            }
+            let _ = first_signal.set(stop_signal().await);
+            watcher.cancel();
+            let second_signal = stop_signal().await;
+            exit_after_grace(flushed_at_exit, second_signal);
         });
         let result = handler
             .invoke_with(
@@ -536,6 +537,7 @@ fn execute(
                 .map(|text| text.text.clone()),
             structured: result.structured_content,
             failed: result.is_error == Some(true),
+            stopped_by: stopped_by.get().copied(),
         }
     });
     flush_before_exit(ledger);
@@ -552,6 +554,7 @@ fn render(
         structured,
         summary,
         failed,
+        stopped_by,
     } = outcome;
     if failed {
         let error = structured.unwrap_or_else(|| Value::String(summary.unwrap_or_default()));
@@ -559,6 +562,10 @@ fn render(
             .get("code")
             .and_then(Value::as_str)
             .map_or(exit::FAILURE, exit::code_for);
+        let code = match stopped_by {
+            Some(signalled) if code == exit::CANCELLED => signalled,
+            _ => code,
+        };
         return (json_line(&error, stderr_tty), Some(code));
     }
     let bytes = match (summary_only, summary, structured) {
@@ -626,6 +633,7 @@ mod tests {
             structured,
             summary: summary.map(str::to_owned),
             failed,
+            stopped_by: None,
         }
     }
 
@@ -673,6 +681,85 @@ mod tests {
         holder.unlock().expect("unlock");
         assert_eq!(flush_within(&ledger, Duration::from_secs(10)), None);
         assert_eq!(ledger.queued(), 0, "the queued row is written");
+    }
+
+    #[cfg(unix)]
+    fn signalling_upstream(
+        signal: &'static str,
+    ) -> (String, std::thread::JoinHandle<std::net::TcpStream>) {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let url = format!("http://{}", listener.local_addr().expect("address"));
+        let upstream = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("the call connects");
+            stream.read_exact(&mut [0_u8; 1]).expect("the request");
+            let sent = std::process::Command::new("kill")
+                .args([signal, &std::process::id().to_string()])
+                .status()
+                .expect("kill");
+            assert!(sent.success());
+            stream
+        });
+        (url, upstream)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_stop_signal_cancels_a_sent_call_and_its_row_is_written() {
+        for (signal, code) in [("-TERM", 143), ("-HUP", 129), ("-INT", exit::CANCELLED)] {
+            let dir = crate::scratch::scratch_folder("tool", "stop-signal");
+            let profile = dir.join("profile.toml");
+            std::fs::write(&profile, "").expect("profile");
+            let settings = Settings::load_with_keychain(
+                Overrides {
+                    profile: Some(profile),
+                    ledger_dir: Some(dir.join("ledger")),
+                    ..Overrides::default()
+                },
+                |name| (name == ownserp_core::API_KEY_ENV).then(|| "test-key".to_owned()),
+                || Ok(None),
+            )
+            .expect("settings");
+            let (url, upstream) = signalling_upstream(signal);
+            let context = ToolContext::with_base_url(settings, &url).expect("context");
+            let ledger = context.ledger().clone();
+            let handler = OwnserpHandler::from_context(context, None).expect("handler");
+            let mut arguments = Map::new();
+            arguments.insert("q".to_owned(), Value::from("x"));
+            let outcome = execute(
+                &handler,
+                &ledger,
+                entry("search"),
+                &arguments,
+                &CancellationToken::new(),
+            )
+            .expect("the call ends");
+            assert_eq!(outcome.stopped_by, Some(code), "{signal}");
+            assert_eq!(
+                ownserp_core::verify(ledger.path()).expect("chain"),
+                1,
+                "{signal}"
+            );
+            assert_eq!(
+                render(outcome, false, false, false).1,
+                Some(code),
+                "{signal}"
+            );
+            upstream.join().expect("upstream");
+        }
+    }
+
+    #[test]
+    fn a_signal_names_the_exit_code_of_a_cancelled_call_only() {
+        for (error, expected) in [
+            ("ownserp.cancelled", 143),
+            ("ownserp.budget_refused", exit::REFUSED),
+        ] {
+            let stopped = Outcome {
+                stopped_by: Some(143),
+                ..outcome(Some(json!({ "code": error })), None, true)
+            };
+            assert_eq!(render(stopped, false, false, false).1, Some(expected));
+        }
     }
 
     #[test]

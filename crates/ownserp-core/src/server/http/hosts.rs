@@ -3,7 +3,7 @@ use axum::middleware::Next;
 use axum::response::Response;
 
 use super::{HttpState, refusal, request_id_of};
-use crate::config::{bind_host, bind_is_loopback};
+use crate::config::{HostIdentity, bind_host, bind_is_loopback, parse_host};
 use crate::error::{Error, code};
 
 const HOST_REMEDY: &str = "The operator must add this Host to OWNSERP_ALLOWED_HOSTS or the profile's allowed_hosts and restart the server.";
@@ -68,32 +68,6 @@ pub(super) async fn require_host(
             &request,
         )
     }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct HostIdentity {
-    host: String,
-    port: Option<u16>,
-}
-
-fn parse_host(value: &str) -> Option<HostIdentity> {
-    let authority: axum::http::uri::Authority = value.parse().ok()?;
-    if authority.as_str().contains('@') {
-        return None;
-    }
-    let raw = authority.host();
-    let host = raw
-        .strip_prefix('[')
-        .and_then(|rest| rest.strip_suffix(']'))
-        .unwrap_or(raw);
-    let host = host.to_ascii_lowercase();
-    if host.is_empty() {
-        return None;
-    }
-    Some(HostIdentity {
-        host,
-        port: authority.port_u16(),
-    })
 }
 
 fn host_matches(request: &HostIdentity, allowed: &HostIdentity) -> bool {

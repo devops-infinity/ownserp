@@ -1,6 +1,5 @@
 use serde_json::{Map, Value, json};
 
-use crate::cost::Endpoint;
 use crate::error::Error;
 use crate::tools::specs::{STATUS_TOOL, ToolKind, ToolSpec, USAGE_TOOL};
 
@@ -68,7 +67,7 @@ fn smaller_result_count(
     arguments: Option<&Map<String, Value>>,
 ) -> Option<NextCall> {
     let endpoint = spec.endpoint?;
-    if spec.kind != ToolKind::Search || endpoint == Endpoint::Autocomplete {
+    if spec.kind != ToolKind::Search {
         return None;
     }
     let arguments = arguments?;

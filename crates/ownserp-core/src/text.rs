@@ -125,7 +125,9 @@ pub(crate) fn clean(text: &str, max: usize) -> String {
 
 pub(crate) fn tool_label(name: &str) -> String {
     name.chars()
-        .filter(|character| !character.is_control())
+        .filter(|&character| {
+            !(character.is_control() || is_invisible(character) || is_break(character))
+        })
         .take(LABEL_CHARS)
         .collect()
 }
@@ -218,5 +220,13 @@ mod tests {
         assert_eq!(tool_label("se\u{7}arch\n"), "search");
         let long = "x".repeat(LABEL_CHARS + 10);
         assert_eq!(tool_label(&long).chars().count(), LABEL_CHARS);
+    }
+
+    #[test]
+    fn a_tool_label_drops_bidirectional_invisible_and_separator_characters() {
+        assert_eq!(
+            tool_label("se\u{202E}ar\u{2028}c\u{200B}h\u{2029}"),
+            "search"
+        );
     }
 }

@@ -125,6 +125,47 @@ impl SearchArgs {
     }
 }
 
+#[derive(Debug, Clone, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub(crate) struct AutocompleteArgs {
+    #[schemars(description = QUERY, length(min = 1, max = MAX_QUERY_CHARS))]
+    pub(crate) q: String,
+    #[serde(default)]
+    #[schemars(description = COUNTRY, length(min = 2, max = 2))]
+    pub(crate) gl: Option<String>,
+    #[serde(default)]
+    #[schemars(description = LANGUAGE, length(min = 2, max = 7))]
+    pub(crate) hl: Option<String>,
+    #[serde(default)]
+    #[schemars(description = RESOLVE_LINKS)]
+    pub(crate) resolve_links: Option<bool>,
+    #[serde(default)]
+    #[schemars(description = FIELDS)]
+    pub(crate) fields: Option<Preset>,
+    #[serde(default)]
+    #[schemars(description = RESULT_TEXT)]
+    pub(crate) result_text: Option<TextMode>,
+}
+
+impl From<AutocompleteArgs> for SearchArgs {
+    fn from(args: AutocompleteArgs) -> Self {
+        Self {
+            q: args.q,
+            gl: args.gl,
+            hl: args.hl,
+            num: None,
+            page: None,
+            tbs: None,
+            autocorrect: None,
+            resolve_links: args.resolve_links,
+            location: None,
+            ll: None,
+            fields: args.fields,
+            result_text: args.result_text,
+        }
+    }
+}
+
 struct QueryFields<'a> {
     q: &'a str,
     gl: Option<&'a String>,
@@ -173,30 +214,11 @@ fn search_body(
     if let Some(ll) = fields.ll {
         body.insert("ll".to_owned(), Value::String(ll.as_str().to_owned()));
     }
-    reject_unsupported(endpoint, &body)?;
     Ok(Value::Object(body))
 }
 
 fn default_result_count(endpoint: Endpoint) -> Option<u8> {
     (endpoint == Endpoint::Search).then_some(DEFAULT_RESULT_COUNT)
-}
-
-fn reject_unsupported(endpoint: Endpoint, body: &Map<String, Value>) -> Result<()> {
-    let allowed_only = |keys: &[&str]| -> Result<()> {
-        for key in body.keys() {
-            if !keys.contains(&key.as_str()) {
-                return Err(Error::InvalidArgs(format!(
-                    "{} does not accept {key}",
-                    endpoint.tool_name()
-                )));
-            }
-        }
-        Ok(())
-    };
-    if endpoint == Endpoint::Autocomplete {
-        allowed_only(&["q", "gl", "hl"])?;
-    }
-    Ok(())
 }
 
 fn insert_text(
@@ -775,10 +797,29 @@ mod tests {
 
     #[test]
     fn autocomplete_rejects_parameters_it_does_not_take() {
-        let args = parse_search_args(serde_json::json!({"q": "appl", "num": 5}));
-        assert!(args.body(Endpoint::Autocomplete, None).is_err());
-        let valid_args = parse_search_args(serde_json::json!({"q": "appl", "gl": "us"}));
-        assert!(valid_args.body(Endpoint::Autocomplete, None).is_ok());
+        for (name, value) in [
+            ("num", json!(5)),
+            ("page", json!(2)),
+            ("autocorrect", json!(false)),
+            ("location", json!("Dhaka, Bangladesh")),
+            ("ll", json!("@40.75,-73.98,14z")),
+            ("tbs", json!("all")),
+            ("tbs", json!("qdr:d")),
+        ] {
+            let mut raw = Map::new();
+            raw.insert("q".to_owned(), json!("appl"));
+            raw.insert(name.to_owned(), value);
+            let error = serde_json::from_value::<AutocompleteArgs>(Value::Object(raw))
+                .expect_err(name)
+                .to_string();
+            assert!(error.starts_with("unknown field"), "{name}: {error}");
+        }
+        let accepted: AutocompleteArgs =
+            serde_json::from_value(json!({"q": "appl", "gl": "US", "hl": "en"})).expect("parse");
+        let body = SearchArgs::from(accepted)
+            .body(Endpoint::Autocomplete, Some(TimeFilter::Year))
+            .expect("body");
+        assert_eq!(body, json!({"q": "appl", "gl": "us", "hl": "en"}));
     }
 
     #[test]

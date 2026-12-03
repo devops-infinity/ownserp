@@ -1,6 +1,7 @@
 use std::ffi::OsString;
 use std::path::PathBuf;
 
+use super::API_KEY_ENV;
 use super::resolve::{Resolver, setting_env};
 use crate::error::{Error, Result};
 use crate::token_store::TOKEN_STORE_FILE;
@@ -39,7 +40,7 @@ fn refuse_non_utf8(variables: impl Iterator<Item = (OsString, OsString)>) -> Res
         .filter_map(|(name, _)| name.into_string().ok())
         .filter(|name| {
             name.starts_with("OWNSERP_")
-                || name == "SERPER_API_KEY"
+                || name == API_KEY_ENV
                 || LOCATION_VARIABLES.contains(&name.as_str())
         })
         .collect();

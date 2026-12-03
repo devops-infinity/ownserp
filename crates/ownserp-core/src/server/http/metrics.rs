@@ -12,11 +12,38 @@ use serde_json::{Map, Value, json};
 
 use super::{HttpState, LogLimiter, full_path, readiness_problem};
 use crate::error::Result;
-use crate::ledger::{BudgetView, Ledger, ReservationState};
+use crate::ledger::{BudgetView, Ledger, ReservationState, Totals};
 use crate::server::{lock, rest};
 use crate::token_store::TokenStatus;
 
 const BUDGET_VIEW_LOG: Duration = Duration::from_secs(60);
+const LEDGER_REUSE: Duration = Duration::from_secs(1);
+
+#[derive(Debug, Clone)]
+struct LedgerRead {
+    totals: Totals,
+    view: Option<BudgetView>,
+    reservations: Option<ReservationState>,
+    totals_stale: bool,
+}
+
+#[derive(Debug, Default)]
+struct LedgerReuse(Mutex<Option<(Instant, LedgerRead)>>);
+
+impl LedgerReuse {
+    fn recent(&self, now: Instant) -> Option<LedgerRead> {
+        lock(&self.0)
+            .as_ref()
+            .filter(|(read_at, _)| now.saturating_duration_since(*read_at) < LEDGER_REUSE)
+            .map(|(_, read)| read.clone())
+    }
+
+    fn keep(&self, read_at: Instant, read: &LedgerRead) {
+        if !read.totals_stale && read.view.is_some() {
+            *lock(&self.0) = Some((read_at, read.clone()));
+        }
+    }
+}
 
 #[derive(Debug)]
 struct BudgetViewLog(LogLimiter);
@@ -84,6 +111,7 @@ pub(in crate::server) struct HttpMetrics {
     rate_limited: AtomicU64,
     callers: Mutex<BTreeMap<String, CallerStats>>,
     budget_view_log: BudgetViewLog,
+    ledger_reuse: LedgerReuse,
 }
 
 impl HttpMetrics {
@@ -305,10 +333,9 @@ fn token_store_metrics(state: &HttpState) -> Value {
     })
 }
 
-async fn ledger_metrics(state: &HttpState) -> Value {
+async fn read_ledger(state: &HttpState, budget: Option<u64>) -> LedgerRead {
     let context = &state.handler.context;
     let ledger = context.ledger.clone();
-    let budget = context.settings.session_budget_credits();
     let read = tokio::task::spawn_blocking(move || {
         let totals = ledger.totals();
         let view = ledger.budget_view(budget);
@@ -343,6 +370,33 @@ async fn ledger_metrics(state: &HttpState) -> Value {
             (context.ledger.snapshot(), None, None, true)
         }
     };
+    LedgerRead {
+        totals,
+        view,
+        reservations,
+        totals_stale,
+    }
+}
+
+async fn ledger_metrics(state: &HttpState) -> Value {
+    let context = &state.handler.context;
+    let budget = context.settings.session_budget_credits();
+    let now = state.clock.now();
+    let reuse = &state.http_metrics.ledger_reuse;
+    let read = match reuse.recent(now) {
+        Some(read) => read,
+        None => {
+            let read = read_ledger(state, budget).await;
+            reuse.keep(now, &read);
+            read
+        }
+    };
+    let LedgerRead {
+        totals,
+        view,
+        reservations,
+        totals_stale,
+    } = read;
     let stale = totals_stale || view.is_none();
     let view = view.unwrap_or_else(|| context.ledger.last_known_budget_view(budget));
     let mut body = Map::new();
@@ -420,13 +474,81 @@ fn reservation_metrics(state: &ReservationState) -> Value {
 #[cfg(test)]
 mod tests {
     use super::super::MAX_CONCURRENT_REQUESTS;
-    use super::super::test_support::{ALPHA, BETA, full_app, get_with, json_of};
+    use super::super::test_support::{
+        ALPHA, BETA, ManualClock, full_app, get_with, json_of, state,
+    };
     use super::*;
+    use crate::ledger::CallRecord;
     use crate::scratch_dir::ScratchDir;
+    use axum::Router;
     use axum::body::Body;
     use axum::http::Request as HttpRequest;
     use axum::http::header::AUTHORIZATION;
+    use axum::routing::get;
+    use std::sync::Arc;
     use tower::ServiceExt;
+
+    fn clocked_metrics(scratch: &ScratchDir) -> (Router, ManualClock, Arc<HttpMetrics>) {
+        let clock = ManualClock::new();
+        let mut state = state(scratch, &[]);
+        state.clock = clock.clock();
+        let http_metrics = Arc::clone(&state.http_metrics);
+        let router = Router::new()
+            .route("/metrics", get(metrics_handler))
+            .with_state(state);
+        (router, clock, http_metrics)
+    }
+
+    async fn read_metrics(router: &Router) -> Value {
+        let response = router
+            .clone()
+            .oneshot(get_with("/metrics", None))
+            .await
+            .expect("response");
+        json_of(response).await
+    }
+
+    #[tokio::test]
+    async fn ledger_figures_are_reused_for_one_second_while_counters_stay_live() {
+        let scratch = ScratchDir::new("metrics-ledger-reuse");
+        let (router, clock, http_metrics) = clocked_metrics(&scratch);
+        assert_eq!(read_metrics(&router).await["ledger"]["calls"], 0);
+        let other =
+            Ledger::open(crate::ledger::ledger_file_path(scratch.path())).expect("another handle");
+        other
+            .append(CallRecord {
+                tool: "search".to_owned(),
+                credits_estimated: 2,
+                status: "ok".to_owned(),
+                ..CallRecord::default()
+            })
+            .expect("append");
+        http_metrics.count_auth_failure();
+        clock.advance(Duration::from_millis(999));
+        let reused = read_metrics(&router).await;
+        assert_eq!(reused["ledger"]["calls"], 0, "{reused}");
+        assert_eq!(reused["ledger"]["creditsSpent"], 0, "{reused}");
+        assert_eq!(reused["auth"]["failures"], 1, "{reused}");
+        clock.advance(Duration::from_millis(1));
+        let fresh = read_metrics(&router).await;
+        assert_eq!(fresh["ledger"]["calls"], 1, "{fresh}");
+        assert_eq!(fresh["ledger"]["creditsSpent"], 2, "{fresh}");
+    }
+
+    #[tokio::test]
+    async fn a_failed_ledger_read_is_read_again_on_the_next_call() {
+        let scratch = ScratchDir::new("metrics-ledger-failed-read");
+        let (router, _, _) = clocked_metrics(&scratch);
+        let board = scratch.path().join("calls.reservations.jsonl");
+        std::fs::write(&board, b"{not a record}\n").expect("damage");
+        let failed = read_metrics(&router).await;
+        assert_eq!(failed["ledger"]["stale"], true, "{failed}");
+        assert_eq!(failed["ledger"]["reservations"]["state"], "damaged");
+        std::fs::remove_file(&board).expect("repair");
+        let healed = read_metrics(&router).await;
+        assert_eq!(healed["ledger"]["stale"], false, "{healed}");
+        assert_ne!(healed["ledger"]["reservations"]["state"], "damaged");
+    }
 
     #[test]
     fn route_labels_stay_bounded() {
@@ -516,9 +638,13 @@ mod tests {
         crate::token_store::create_token(&path, "ci", None, 1, &[]).expect("create");
         std::fs::write(&path, "{broken").expect("damage");
         let store = path.display().to_string();
+        let static_token = format!("alpha:{ALPHA}");
         let settings = crate::server::test_support::test_settings(
             &scratch,
-            &[("OWNSERP_TOKEN_STORE", &store)],
+            &[
+                ("OWNSERP_TOKEN_STORE", &store),
+                ("OWNSERP_BEARER_TOKENS", &static_token),
+            ],
             false,
         );
         let handler = crate::server::OwnserpHandler::new(settings.clone()).expect("handler");
@@ -529,7 +655,7 @@ mod tests {
         );
         let body = json_of(
             router
-                .oneshot(get_with("/metrics", None))
+                .oneshot(get_with("/metrics", Some(ALPHA)))
                 .await
                 .expect("response"),
         )

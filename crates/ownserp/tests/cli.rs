@@ -15,7 +15,9 @@ use std::process::Command;
 use scratch::{ScratchFolder, scratch_folder};
 
 fn ownserp() -> Command {
-    Command::new(env!("CARGO_BIN_EXE_ownserp"))
+    let mut command = Command::new(env!("CARGO_BIN_EXE_ownserp"));
+    command.env_remove("CLICOLOR_FORCE");
+    command
 }
 
 #[test]
@@ -35,13 +37,25 @@ fn a_subcommand_accepts_version_too() {
     assert!(output.status.success());
 }
 
+fn listed_commands(help: &str) -> Vec<&str> {
+    help.lines()
+        .skip_while(|line| *line != "Commands:")
+        .skip(1)
+        .take_while(|line| !line.is_empty())
+        .filter_map(|line| line.strip_prefix("  "))
+        .filter(|entry| !entry.starts_with(' '))
+        .filter_map(|entry| entry.split_whitespace().next())
+        .collect()
+}
+
 #[test]
 fn help_lists_every_subcommand() {
     let output = ownserp().arg("--help").output().expect("run");
     assert!(output.status.success());
     let text = String::from_utf8(output.stdout).expect("utf8");
+    let listed = listed_commands(&text);
     for name in ["serve", "doctor", "config", "audit", "completions", "man"] {
-        assert!(text.contains(name), "{name} is missing from help");
+        assert!(listed.contains(&name), "{name} is missing from {listed:?}");
     }
 }
 
@@ -82,10 +96,11 @@ fn help_lists_every_registry_tool_as_a_command() {
     let output = ownserp().arg("--help").output().expect("run");
     assert!(output.status.success());
     let text = String::from_utf8(output.stdout).expect("utf8");
+    let listed = listed_commands(&text);
     for spec in ownserp_core::SPECS {
         assert!(
-            text.contains(spec.name),
-            "{} is missing from help",
+            listed.contains(&spec.name),
+            "{} is missing from {listed:?}",
             spec.name
         );
     }
@@ -143,8 +158,10 @@ fn a_disabled_batch_tool_exits_with_the_tool_disabled_code() {
 
 #[test]
 fn the_args_object_conflicts_with_the_flags() {
-    let output = ownserp()
+    let (dir, profile) = scratch_with_profile("args-conflict");
+    let output = isolated(&dir)
         .args(["search", "rust", "--args", r#"{"q":"rust"}"#])
+        .args(profile_flags(&dir, &profile))
         .output()
         .expect("run");
     assert_eq!(output.status.code(), Some(2));
@@ -152,8 +169,10 @@ fn the_args_object_conflicts_with_the_flags() {
 
 #[test]
 fn conflicting_transport_flags_are_refused() {
-    let output = ownserp()
-        .args(["serve", "--http", "--no-http"])
+    let (dir, profile) = scratch_with_profile("transport-conflict");
+    let output = isolated(&dir)
+        .args(["serve", "--http", "--no-http", "--bind", "127.0.0.1:0"])
+        .args(profile_flags(&dir, &profile))
         .output()
         .expect("run");
     assert_eq!(output.status.code(), Some(2));
@@ -378,7 +397,7 @@ fn assert_created_token_is_shown_once_and_stored_as_a_hash(
     let stored = std::fs::read_to_string(&store).expect("store");
     assert!(!stored.contains(secret), "{stored}");
     assert!(
-        !stored.contains(secret.rsplit('_').next().expect("secret part")),
+        !stored.contains(secret.splitn(3, '_').nth(2).expect("secret part")),
         "{stored}"
     );
     let listed = token(dir, profile, &["list"]);
@@ -821,7 +840,7 @@ fn audit_remove_lists_first_and_deletes_only_with_yes() {
 fn audit_commands_never_read_tokens_or_the_key() {
     let (dir, profile) = scratch_with_profile("journey-ledger-only");
     let output = isolated(&dir)
-        .env_remove("SERPER_API_KEY")
+        .env("SERPER_API_KEY", "two words")
         .env("OWNSERP_BEARER_TOKEN_FILE", dir.join("absent-tokens"))
         .args(["audit", "verify"])
         .args(profile_flags(&dir, &profile))

@@ -354,13 +354,22 @@ fn write(path: &Path, claims: &[Claim]) -> Result<()> {
         text.push_str(&serde_json::to_string(claim).map_err(json("encoding a reservation"))?);
         text.push('\n');
     }
-    let temp = temp_path(path);
+    let temp = write_temp(path, &text)?;
+    std::fs::rename(&temp, path).map_err(io("replacing the reservation file"))
+}
+
+fn write_temp(board: &Path, text: &str) -> Result<PathBuf> {
+    let temp = temp_path(board);
     let mut file = create_private(&temp)?;
     file.write_all(text.as_bytes())
         .and_then(|()| file.sync_data())
         .map_err(io("writing the reservation file"))?;
-    drop(file);
-    std::fs::rename(&temp, path).map_err(io("replacing the reservation file"))
+    Ok(temp)
+}
+
+pub(super) fn probe_write(board: &Path) -> Result<()> {
+    let temp = write_temp(board, "\n")?;
+    remove_if_present(&temp, "removing the reservation file's temporary copy").map(|_| ())
 }
 
 fn damaged(path: &Path, detail: &str) -> Error {

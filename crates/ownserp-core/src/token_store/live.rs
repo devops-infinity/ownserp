@@ -3,6 +3,8 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
 use super::TokenStore;
+#[cfg(unix)]
+use super::file::parent_of;
 use crate::error::{Error, Result};
 use crate::server::lock;
 
@@ -16,6 +18,10 @@ struct FileStamp {
     inode: u64,
     modified: Option<SystemTime>,
     length: u64,
+    #[cfg(unix)]
+    changed: (i64, i64),
+    #[cfg(unix)]
+    folder_access: Option<(u32, u32)>,
 }
 
 #[derive(Debug, Default)]
@@ -28,7 +34,7 @@ struct LiveState {
     fail_closed: bool,
     warned_at: Option<Instant>,
     empty_warned_at: Option<Instant>,
-    seen_tokens: bool,
+    requires_token: bool,
 }
 
 impl LiveState {
@@ -36,7 +42,7 @@ impl LiveState {
         StoreView {
             store: Arc::clone(&self.store),
             refuse_store_tokens: self.fail_closed,
-            seen_tokens: self.seen_tokens,
+            requires_token: self.requires_token,
             reload_failing: self.failing_since.is_some(),
             last_good_age: self
                 .confirmed_at
@@ -49,7 +55,7 @@ impl LiveState {
 pub(crate) struct StoreView {
     pub(crate) store: Arc<TokenStore>,
     pub(crate) refuse_store_tokens: bool,
-    pub(crate) seen_tokens: bool,
+    pub(crate) requires_token: bool,
     pub(crate) reload_failing: bool,
     pub(crate) last_good_age: Option<Duration>,
 }
@@ -68,18 +74,23 @@ impl LiveTokens {
             static_names,
             state: Mutex::new(LiveState::default()),
         };
-        let stamp = stamp_of(&live.path);
-        if let Ok(store) = checked_load(&live.path, &live.static_names) {
+        let now = Instant::now();
+        let loaded = stamp_of(&live.path).and_then(|stamp| {
+            checked_load(&live.path, &live.static_names).map(|store| (store, stamp))
+        });
+        {
             let mut state = lock(&live.state);
-            state.seen_tokens = !store.is_empty();
-            state.store = Arc::new(store);
-            state.stamp = stamp;
+            match loaded {
+                Ok((store, stamp)) => {
+                    state.requires_token = !store.is_empty();
+                    state.store = Arc::new(store);
+                    state.stamp = stamp;
+                    state.confirmed_at = Some(now);
+                }
+                Err(error) => live.note_failure(&mut state, &error, now),
+            }
         }
         live
-    }
-
-    pub(crate) fn refusing(&self) -> bool {
-        lock(&self.state).fail_closed
     }
 
     pub(crate) fn current(&self, now: Instant) -> StoreView {
@@ -94,13 +105,17 @@ impl LiveTokens {
             state.checked_at = Some(now);
             (state.stamp.clone(), state.failing_since.is_some())
         };
-        let stamp = stamp_of(&self.path);
-        let loaded =
-            (failing || stamp != known_stamp).then(|| checked_load(&self.path, &self.static_names));
+        let loaded = match stamp_of(&self.path) {
+            Ok(stamp) if !failing && stamp == known_stamp => None,
+            Ok(stamp) => {
+                Some(checked_load(&self.path, &self.static_names).map(|store| (store, stamp)))
+            }
+            Err(error) => Some(Err(error)),
+        };
         let mut state = lock(&self.state);
         match loaded {
             None => state.confirmed_at = Some(now),
-            Some(Ok(store)) => self.accept(&mut state, store, stamp, now),
+            Some(Ok((store, stamp))) => self.accept(&mut state, store, stamp, now),
             Some(Err(error)) => self.note_failure(&mut state, &error, now),
         }
         state.view(now)
@@ -120,7 +135,7 @@ impl LiveTokens {
             );
         }
         let emptied = !state.store.is_empty() && store.is_empty();
-        state.seen_tokens |= !store.is_empty();
+        state.requires_token |= !store.is_empty();
         state.store = Arc::new(store);
         state.stamp = stamp;
         state.confirmed_at = Some(now);
@@ -140,6 +155,7 @@ impl LiveTokens {
     }
 
     fn note_failure(&self, state: &mut LiveState, error: &Error, now: Instant) {
+        state.requires_token = true;
         let since = *state.failing_since.get_or_insert(now);
         if admit(&mut state.warned_at, now) {
             tracing::warn!(
@@ -180,25 +196,39 @@ pub(crate) fn name_clash_message(path: &Path, name: &str) -> String {
     )
 }
 
+fn stamp_of(path: &Path) -> Result<Option<FileStamp>> {
+    match std::fs::symlink_metadata(path) {
+        Ok(metadata) => Ok(Some(stamp_from(path, &metadata))),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(Error::Config(format!(
+            "token store {} cannot be read: {}",
+            path.display(),
+            error.kind()
+        ))),
+    }
+}
+
 #[cfg(unix)]
-fn stamp_of(path: &Path) -> Option<FileStamp> {
+fn stamp_from(path: &Path, metadata: &std::fs::Metadata) -> FileStamp {
     use std::os::unix::fs::MetadataExt;
-    let metadata = std::fs::symlink_metadata(path).ok()?;
-    Some(FileStamp {
+    FileStamp {
         device: metadata.dev(),
         inode: metadata.ino(),
         modified: metadata.modified().ok(),
         length: metadata.len(),
-    })
+        changed: (metadata.ctime(), metadata.ctime_nsec()),
+        folder_access: std::fs::metadata(parent_of(path))
+            .ok()
+            .map(|folder| (folder.uid(), folder.mode())),
+    }
 }
 
 #[cfg(not(unix))]
-fn stamp_of(path: &Path) -> Option<FileStamp> {
-    let metadata = std::fs::symlink_metadata(path).ok()?;
-    Some(FileStamp {
+fn stamp_from(_path: &Path, metadata: &std::fs::Metadata) -> FileStamp {
+    FileStamp {
         device: 0,
         inode: 0,
         modified: metadata.modified().ok(),
         length: metadata.len(),
-    })
+    }
 }

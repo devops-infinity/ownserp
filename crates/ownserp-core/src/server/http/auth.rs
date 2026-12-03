@@ -11,7 +11,7 @@ use axum::response::Response;
 use secrecy::{ExposeSecret, SecretString};
 use sha2::{Digest, Sha256};
 
-use super::{HttpState, refusal, request_id_of};
+use super::{HttpState, LogLimiter, refusal, request_id_of};
 use crate::config::Settings;
 use crate::error::{Error, code};
 use crate::server::lock;
@@ -22,9 +22,9 @@ use crate::token_store::{
 const FAILED_AUTH_LIMIT: u32 = 5;
 const FAILED_AUTH_WINDOW_SECS: u64 = 60;
 const LOCKOUT_SECS: u64 = 30;
-const LOCKED_GUESS_INTERVAL: Duration = Duration::from_secs(1);
 const MAX_FAILED_AUTH_ENTRIES: usize = 1024;
-const LOCKOUT_REMEDY: &str = "Wait the number of seconds in Retry-After, then send an active token that ownserp token create printed, or the token part of an entry in OWNSERP_BEARER_TOKENS or in the file named by --bearer-token-file or OWNSERP_BEARER_TOKEN_FILE, as an Authorization: Bearer header.";
+const AUTH_LOG_SECS: u64 = 60;
+const LOCKOUT_REMEDY: &str = "Send an active token that ownserp token create printed, or the token part of an entry in OWNSERP_BEARER_TOKENS or in the file named by --bearer-token-file or OWNSERP_BEARER_TOKEN_FILE, as an Authorization: Bearer header; a correct token is admitted during the lock, and any other request is refused until the seconds in Retry-After pass.";
 const UNAUTHORIZED_REMEDY: &str = "Send an active token that ownserp token create printed, or the token part of an entry in OWNSERP_BEARER_TOKENS or in the file named by --bearer-token-file or OWNSERP_BEARER_TOKEN_FILE, as an Authorization: Bearer header; ownserp token list shows which store tokens are active.";
 
 pub(super) struct NamedToken {
@@ -84,12 +84,8 @@ impl Credentials {
         self.store.as_ref().map(|live| live.current(now))
     }
 
-    pub(super) fn store_refusing(&self) -> bool {
-        self.store.as_ref().is_some_and(LiveTokens::refusing)
-    }
-
     fn enforced(&self, view: Option<&StoreView>) -> bool {
-        self.always_enforced || view.is_some_and(|view| view.seen_tokens)
+        self.always_enforced || view.is_some_and(|view| view.requires_token)
     }
 
     fn identify(&self, presented: &str, view: Option<&StoreView>, now: u64) -> StoreVerdict {
@@ -125,13 +121,6 @@ struct Attempts {
     count: u32,
     first: Instant,
     last: Instant,
-    last_locked_guess: Option<Instant>,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct Lock {
-    remaining: u64,
-    may_guess: bool,
 }
 
 impl Attempts {
@@ -140,18 +129,7 @@ impl Attempts {
             count: 0,
             first: now,
             last: now,
-            last_locked_guess: None,
         }
-    }
-
-    fn claim_locked_guess(&mut self, now: Instant) -> bool {
-        let open = self
-            .last_locked_guess
-            .is_none_or(|last| now.saturating_duration_since(last) >= LOCKED_GUESS_INTERVAL);
-        if open {
-            self.last_locked_guess = Some(now);
-        }
-        open
     }
 
     fn kept_for(&self) -> Duration {
@@ -182,21 +160,10 @@ pub(super) struct FailedAuth {
 }
 
 impl FailedAuth {
-    fn lock_state(&self, address: IpAddr, now: Instant, presents_token: bool) -> Option<Lock> {
+    fn locked_for(&self, address: IpAddr, now: Instant) -> Option<u64> {
         let mut entries = lock(&self.entries);
         entries.retain(|_, attempts| attempts.is_live(now));
-        let attempts = entries.get_mut(&lockout_key(address))?;
-        let remaining = attempts.lock_remaining(now)?;
-        Some(Lock {
-            remaining,
-            may_guess: presents_token && attempts.claim_locked_guess(now),
-        })
-    }
-
-    #[cfg(test)]
-    fn locked_for(&self, address: IpAddr, now: Instant) -> Option<u64> {
-        self.lock_state(address, now, false)
-            .map(|state| state.remaining)
+        entries.get(&lockout_key(address))?.lock_remaining(now)
     }
 
     fn note_failure(&self, address: IpAddr, now: Instant) -> bool {
@@ -236,6 +203,31 @@ impl FailedAuth {
     }
 }
 
+#[derive(Debug)]
+pub(super) struct AuthLog {
+    bad_credentials: LogLimiter,
+    store_refusals: Mutex<HashMap<String, LogLimiter>>,
+}
+
+impl Default for AuthLog {
+    fn default() -> Self {
+        Self {
+            bad_credentials: LogLimiter::new(Duration::from_secs(AUTH_LOG_SECS)),
+            store_refusals: Mutex::default(),
+        }
+    }
+}
+
+impl AuthLog {
+    // Only a token whose secret matches the store reaches this map, so a stranger cannot grow it.
+    fn admit_store_refusal(&self, id: &str, now: Instant) -> Option<u64> {
+        lock(&self.store_refusals)
+            .entry(id.to_owned())
+            .or_insert_with(|| LogLimiter::new(Duration::from_secs(AUTH_LOG_SECS)))
+            .admit(now)
+    }
+}
+
 pub(super) fn lockout_key(address: IpAddr) -> IpAddr {
     match address.to_canonical() {
         IpAddr::V6(v6) => IpAddr::V6(Ipv6Addr::from(u128::from(v6) & !(u128::from(u64::MAX)))),
@@ -271,41 +263,33 @@ pub(super) async fn require_bearer(
     let client = client_ip(&request);
     let presented = bearer_token(&request);
     let store_shaped = presented.is_some_and(looks_like_store_token);
-    let locked = if store_shaped {
-        None
-    } else {
-        client.and_then(|address| {
-            state
-                .failed_auth
-                .lock_state(address, now, presented.is_some())
-        })
-    };
-    if let Some(Lock {
-        remaining,
-        may_guess: false,
-    }) = locked
-    {
-        return refuse_locked(&state, instance.as_deref(), remaining);
-    }
+    let locked = client
+        .filter(|_| !store_shaped)
+        .and_then(|address| state.failed_auth.locked_for(address, now));
     let verdict = presented.map(|token| {
         state
             .credentials
             .identify(token, view.as_ref(), state.clock.unix_secs())
     });
+    let store_refused = matches!(verdict, Some(StoreVerdict::Refused { .. }));
     match verdict {
         Some(StoreVerdict::Accepted(name)) => {
             let caller = Caller(name);
             request.extensions_mut().insert(caller.clone());
             return admit(&state, request, next, &caller).await;
         }
-        Some(StoreVerdict::Refused { id, status }) => note_store_refusal(&state, &id, status),
+        Some(StoreVerdict::Refused { id, status }) => note_store_refusal(&state, &id, status, now),
         Some(StoreVerdict::Unknown) | None => {}
     }
-    if let Some(Lock { remaining, .. }) = locked {
+    if let Some(remaining) = locked {
+        log_bad_credentials(&state, client, now);
         return refuse_locked(&state, instance.as_deref(), remaining);
     }
     let counted_client = client.filter(|_| !store_shaped);
-    note_bad_credentials(&state, &request, counted_client, now);
+    let locked_now = note_bad_credentials(&state, &request, counted_client, now);
+    if !locked_now && !store_refused {
+        log_bad_credentials(&state, client, now);
+    }
     unauthorized(instance.as_deref())
 }
 
@@ -331,17 +315,31 @@ fn refuse_locked(state: &HttpState, instance: Option<&str>, remaining: u64) -> R
             remedy: LOCKOUT_REMEDY,
         },
         instance,
-        Some(&remaining.to_string()),
+        Some(remaining),
     )
 }
 
-fn note_store_refusal(state: &HttpState, id: &str, status: TokenStatus) {
+fn note_store_refusal(state: &HttpState, id: &str, status: TokenStatus, now: Instant) {
     state.http_metrics.count_store_refusal(status);
-    tracing::warn!(
-        token_id = %id,
-        status = status.label(),
-        "refused a store token that is no longer active"
-    );
+    if let Some(suppressed) = state.auth_log.admit_store_refusal(id, now) {
+        tracing::warn!(
+            token_id = %id,
+            status = status.label(),
+            suppressed,
+            "refused a store token that is no longer active; this line repeats at most once a minute for each token"
+        );
+    }
+}
+
+fn log_bad_credentials(state: &HttpState, client: Option<IpAddr>, now: Instant) {
+    if let Some(suppressed) = state.auth_log.bad_credentials.admit(now) {
+        let client = client.map_or_else(|| "unknown".to_owned(), |address| address.to_string());
+        tracing::warn!(
+            %client,
+            suppressed,
+            "refused a request with a missing or wrong bearer token; this line repeats at most once a minute"
+        );
+    }
 }
 
 fn note_bad_credentials(
@@ -349,7 +347,7 @@ fn note_bad_credentials(
     request: &Request,
     client: Option<IpAddr>,
     now: Instant,
-) {
+) -> bool {
     state.http_metrics.count_auth_failure();
     if request.headers().contains_key(AUTHORIZATION)
         && let Some(address) = client
@@ -361,7 +359,9 @@ fn note_bad_credentials(
             lock_secs = LOCKOUT_SECS,
             "address locked after repeated failed authentication"
         );
+        return true;
     }
+    false
 }
 
 fn unauthorized(instance: Option<&str>) -> Response {
@@ -396,7 +396,7 @@ fn token_matches(presented: &str, expected: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::super::test_support::{
-        ManualClock, json_of, peer, probe, probe_app, probe_with_token, state, state_with,
+        ManualClock, Warnings, json_of, peer, probe, probe_app, probe_with_token, state, state_with,
     };
     use super::*;
     use crate::scratch_dir::ScratchDir;
@@ -489,31 +489,17 @@ mod tests {
             .await
             .expect("response");
         assert_eq!(other_address.status(), StatusCode::UNAUTHORIZED);
-        let unevaluated = router
-            .clone()
+        let admitted = router
             .oneshot(peer(
                 probe_with_token("secret"),
                 SocketAddr::from(([127, 0, 0, 1], 6001)),
             ))
             .await
             .expect("response");
-        assert_eq!(
-            unevaluated.status(),
-            StatusCode::TOO_MANY_REQUESTS,
-            "the second guess in one second is not compared"
-        );
-        clock.advance(LOCKED_GUESS_INTERVAL);
-        let admitted = router
-            .oneshot(peer(
-                probe_with_token("secret"),
-                SocketAddr::from(([127, 0, 0, 1], 6002)),
-            ))
-            .await
-            .expect("response");
         assert_eq!(admitted.status(), StatusCode::OK);
         let counts = http_metrics.to_json();
         assert_eq!(counts["auth"]["lockouts"], 1);
-        assert_eq!(counts["auth"]["lockedRefusals"], 3);
+        assert_eq!(counts["auth"]["lockedRefusals"], 2);
         assert_eq!(counts["auth"]["failures"], 6);
     }
 
@@ -544,71 +530,101 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_locked_address_has_one_guess_evaluated_per_second() {
-        let scratch = ScratchDir::new("locked-guesses");
-        let (router, clock, address) = locked_router(&scratch).await;
+    async fn a_flood_from_a_locked_address_never_starves_the_valid_token() {
+        let scratch = ScratchDir::new("locked-flood");
+        let (router, _, address) = locked_router(&scratch).await;
         for _ in 0..50 {
             assert_eq!(
                 status_of(&router, "wrong", address).await,
                 StatusCode::TOO_MANY_REQUESTS
             );
+            assert_eq!(status_of(&router, "secret", address).await, StatusCode::OK);
         }
+        let missing = router
+            .clone()
+            .oneshot(peer(probe(), address))
+            .await
+            .expect("response");
+        assert_eq!(missing.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(json_of(missing).await["code"], "ownserp.auth_rate_limited");
+    }
+
+    #[tokio::test]
+    async fn a_lockout_answer_names_the_same_wait_in_its_header_and_its_body() {
+        let scratch = ScratchDir::new("locked-wait");
+        let (router, clock, address) = locked_router(&scratch).await;
+        for (advance, left) in [(0, LOCKOUT_SECS), (10, LOCKOUT_SECS - 10)] {
+            clock.advance(Duration::from_secs(advance));
+            let response = router
+                .clone()
+                .oneshot(peer(probe_with_token("wrong"), address))
+                .await
+                .expect("response");
+            assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
+            assert_eq!(
+                response.headers().get(RETRY_AFTER),
+                Some(&HeaderValue::from(left))
+            );
+            assert_eq!(json_of(response).await["retryAfterSecs"], left);
+        }
+    }
+
+    #[tokio::test]
+    async fn wrong_guesses_and_a_valid_token_leave_the_lock_and_its_end_unchanged() {
+        let scratch = ScratchDir::new("locked-unchanged");
+        let (router, clock, address) = locked_router(&scratch).await;
+        clock.advance(Duration::from_secs(LOCKOUT_SECS - 1));
+        assert_eq!(status_of(&router, "secret", address).await, StatusCode::OK);
         assert_eq!(
-            status_of(&router, "secret", address).await,
+            status_of(&router, "wrong", address).await,
             StatusCode::TOO_MANY_REQUESTS,
-            "the one guess of this second was spent on the first wrong token"
+            "a valid token does not lift the lock"
         );
-        clock.advance(Duration::from_millis(999));
+        clock.advance(Duration::from_secs(1));
         assert_eq!(
-            status_of(&router, "secret", address).await,
-            StatusCode::TOO_MANY_REQUESTS
-        );
-        clock.advance(Duration::from_millis(1));
-        assert_eq!(
-            status_of(&router, "secret", address).await,
-            StatusCode::OK,
-            "the correct token passes on the next evaluated guess"
+            status_of(&router, "wrong", address).await,
+            StatusCode::UNAUTHORIZED,
+            "a guess during the lock does not extend it"
         );
     }
 
     #[tokio::test]
-    async fn a_correct_first_guess_during_a_lock_still_passes() {
-        let scratch = ScratchDir::new("locked-first-guess");
-        let (router, clock, address) = locked_router(&scratch).await;
-        clock.advance(Duration::from_secs(5));
-        assert_eq!(status_of(&router, "secret", address).await, StatusCode::OK);
-        assert_eq!(
-            status_of(&router, "secret", address).await,
-            StatusCode::TOO_MANY_REQUESTS
-        );
-    }
-
-    #[test]
-    fn many_guesses_in_one_second_during_a_lock_evaluate_exactly_one() {
-        let failed = FailedAuth::default();
-        let address: IpAddr = "198.51.100.40".parse().expect("ip");
-        let start = Instant::now();
+    async fn wrong_guesses_during_a_lock_are_counted_and_logged_at_a_limited_rate() {
+        let warnings = Warnings::default();
+        let _subscriber = warnings.capture();
+        let scratch = ScratchDir::new("locked-log");
+        let clock = ManualClock::new();
+        let mut state = state(&scratch, &[("ci", "secret")]);
+        state.clock = clock.clock();
+        let metrics = Arc::clone(&state.http_metrics);
+        let router = probe_app(state);
+        let address = SocketAddr::from(([198, 51, 100, 31], 4000));
         for _ in 0..FAILED_AUTH_LIMIT {
-            failed.note_failure(address, start);
+            assert_eq!(
+                status_of(&router, "wrong", address).await,
+                StatusCode::UNAUTHORIZED
+            );
         }
-        let mut evaluated = 0;
-        for step in 0..100u64 {
-            let now = start + Duration::from_millis(step * 9);
-            let state = failed.lock_state(address, now, true).expect("locked");
-            evaluated += u32::from(state.may_guess);
+        for _ in 0..3 {
+            assert_eq!(
+                status_of(&router, "locked-guess-value", address).await,
+                StatusCode::TOO_MANY_REQUESTS
+            );
         }
-        assert_eq!(evaluated, 1);
-        let unclaimed = failed
-            .lock_state(address, start + Duration::from_millis(999), false)
-            .expect("locked");
-        assert!(
-            !unclaimed.may_guess,
-            "a request without a token takes no guess"
+        assert_eq!(metrics.to_json()["auth"]["lockedRefusals"], 3);
+        assert_eq!(warnings.matching("missing or wrong").len(), 1);
+        clock.advance(Duration::from_secs(AUTH_LOG_SECS));
+        assert_eq!(
+            status_of(&router, "wrong", address).await,
+            StatusCode::UNAUTHORIZED
         );
-        let next = failed
-            .lock_state(address, start + LOCKED_GUESS_INTERVAL, true)
-            .expect("locked");
-        assert!(next.may_guess);
+        let lines = warnings.matching("missing or wrong");
+        assert_eq!(lines.len(), 2, "{lines:?}");
+        assert!(lines[1].contains("suppressed=6 "), "{lines:?}");
+        assert!(
+            !lines.join("\n").contains("locked-guess-value"),
+            "{lines:?}"
+        );
     }
 
     #[test]
@@ -619,16 +635,10 @@ mod tests {
         for _ in 0..FAILED_AUTH_LIMIT {
             failed.note_failure(address, start);
         }
-        let mut evaluated = 0;
         for second in 0..LOCKOUT_SECS {
-            for step in 0..20u64 {
-                let now = start + Duration::from_secs(second) + Duration::from_millis(step * 40);
-                if let Some(state) = failed.lock_state(address, now, true) {
-                    evaluated += u64::from(state.may_guess);
-                }
-            }
+            let now = start + Duration::from_secs(second);
+            assert_eq!(failed.locked_for(address, now), Some(LOCKOUT_SECS - second));
         }
-        assert_eq!(evaluated, LOCKOUT_SECS);
         assert_eq!(failed.len(), 1);
         let attempts = lock(&failed.entries)
             .get(&lockout_key(address))
@@ -636,7 +646,7 @@ mod tests {
             .expect("entry");
         assert_eq!(attempts.count, FAILED_AUTH_LIMIT);
         let after = start + Duration::from_secs(LOCKOUT_SECS + 1);
-        assert!(failed.lock_state(address, after, true).is_none());
+        assert!(failed.locked_for(address, after).is_none());
         assert_eq!(failed.len(), 0);
     }
 
@@ -1114,5 +1124,120 @@ mod tests {
             assert!(remedy.contains("--bearer-token-file"), "{remedy}");
             assert!(remedy.contains("OWNSERP_BEARER_TOKEN_FILE"), "{remedy}");
         }
+    }
+
+    #[tokio::test]
+    async fn a_loopback_server_closes_when_a_store_file_appears_that_cannot_be_read() {
+        let scratch = ScratchDir::new("store-appears-broken");
+        let setup = settings_router(&scratch, "127.0.0.1:8777");
+        assert_eq!(status_without_token(&setup.router).await, StatusCode::OK);
+        std::fs::create_dir_all(setup.path.parent().expect("folder")).expect("folder");
+        std::fs::write(&setup.path, "{broken").expect("damage");
+        setup.clock.advance(Duration::from_secs(1));
+        assert_eq!(
+            status_without_token(&setup.router).await,
+            StatusCode::UNAUTHORIZED
+        );
+        std::fs::remove_file(&setup.path).expect("delete");
+        setup.clock.advance(Duration::from_secs(1));
+        assert_eq!(
+            status_without_token(&setup.router).await,
+            StatusCode::UNAUTHORIZED,
+            "the requirement holds until a restart"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_store_that_is_unreadable_at_startup_requires_a_token() {
+        let scratch = ScratchDir::new("store-broken-at-start");
+        let path = scratch.join("config").join("tokens.json");
+        std::fs::create_dir_all(path.parent().expect("folder")).expect("folder");
+        std::fs::write(&path, "{broken").expect("damage");
+        let setup = settings_router(&scratch, "127.0.0.1:8777");
+        assert_eq!(
+            status_without_token(&setup.router).await,
+            StatusCode::UNAUTHORIZED
+        );
+        std::fs::remove_file(&setup.path).expect("delete");
+        setup.clock.advance(Duration::from_secs(1));
+        assert_eq!(
+            status_without_token(&setup.router).await,
+            StatusCode::UNAUTHORIZED
+        );
+    }
+
+    #[tokio::test]
+    async fn a_dead_store_token_logs_once_a_minute_per_token_and_counts_every_refusal() {
+        let warnings = Warnings::default();
+        let _subscriber = warnings.capture();
+        let scratch = ScratchDir::new("store-refusal-log");
+        let setup = store_router(&scratch, &[]);
+        let first = create_in(&setup, "first", None);
+        let second = create_in(&setup, "second", None);
+        for name in ["first", "second"] {
+            crate::token_store::revoke_token(&setup.path, name, setup.clock.unix_secs())
+                .expect("revoke");
+        }
+        for token in [&first, &first, &first, &second] {
+            refusal_body(&setup.router, token).await;
+        }
+        setup.clock.advance(Duration::from_secs(AUTH_LOG_SECS));
+        refusal_body(&setup.router, &first).await;
+        let lines = warnings.matching("no longer active");
+        assert_eq!(lines.len(), 3, "{lines:?}");
+        let id_of = |token: &str| token.split('_').nth(1).expect("id").to_owned();
+        for (line, token, suppressed) in [
+            (&lines[0], &first, "suppressed=0 "),
+            (&lines[1], &second, "suppressed=0 "),
+            (&lines[2], &first, "suppressed=2 "),
+        ] {
+            assert!(
+                line.contains(&format!("token_id={} ", id_of(token))),
+                "{line}"
+            );
+            assert!(line.contains(suppressed), "{line}");
+            assert!(!line.contains(token.as_str()), "{line}");
+        }
+        assert!(warnings.matching("missing or wrong").is_empty());
+        assert_eq!(setup.metrics.to_json()["auth"]["revokedTokens"], 5);
+    }
+
+    #[tokio::test]
+    async fn refused_requests_below_the_lockout_leave_a_limited_line_without_the_token() {
+        let warnings = Warnings::default();
+        let _subscriber = warnings.capture();
+        let scratch = ScratchDir::new("bad-credentials-log");
+        let clock = ManualClock::new();
+        let mut state = state(&scratch, &[("ci", "secret")]);
+        state.clock = clock.clock();
+        let router = probe_app(state);
+        let address = SocketAddr::from(([198, 51, 100, 80], 4000));
+        let shaped = format!("ownserp_00000000_{}", "B".repeat(43));
+        for request in [
+            probe(),
+            probe_with_token("wrong-guess-value"),
+            probe_with_token(&shaped),
+        ] {
+            let response = router
+                .clone()
+                .oneshot(peer(request, address))
+                .await
+                .expect("response");
+            assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+        }
+        assert_eq!(warnings.matching("missing or wrong").len(), 1);
+        clock.advance(Duration::from_secs(AUTH_LOG_SECS));
+        assert_eq!(
+            status_of(&router, &shaped, address).await,
+            StatusCode::UNAUTHORIZED
+        );
+        let lines = warnings.matching("missing or wrong");
+        assert_eq!(lines.len(), 2, "{lines:?}");
+        assert!(lines[0].contains("client=198.51.100.80 "), "{lines:?}");
+        assert!(lines[0].contains("suppressed=0 "), "{lines:?}");
+        assert!(lines[1].contains("suppressed=2 "), "{lines:?}");
+        let text = lines.join("\n");
+        assert!(!text.contains("wrong-guess-value"), "{text}");
+        assert!(!text.contains(&shaped), "{text}");
     }
 }

@@ -2,15 +2,23 @@ use std::collections::HashMap;
 use std::future::Future;
 use std::net::{IpAddr, SocketAddr};
 use std::pin::Pin;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
-use axum::http::StatusCode;
-use axum::serve::Listener;
+use axum::Router;
+use axum::extract::connect_info::{Connected, IntoMakeServiceWithConnectInfo};
+use axum::extract::{ConnectInfo, Request};
+use axum::http::header::CONNECTION;
+use axum::http::{HeaderValue, StatusCode};
+use axum::middleware::{self, Next};
+use axum::response::Response;
+use axum::serve::{IncomingStream, Listener};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+use tokio::time::Instant as TokioInstant;
 
 use super::auth::lockout_key;
 use super::metrics::{ConnectionRefusal, HttpMetrics};
@@ -21,6 +29,7 @@ use crate::server::{lock, rest};
 const MAX_CONNECTIONS: usize = 256;
 const MAX_CONNECTIONS_PER_IP: usize = 16;
 const WRITE_IDLE_SECS: u64 = 30;
+const MAX_CONNECTION_AGE_SECS: u64 = 600;
 const REFUSAL_LOG_SECS: u64 = 10;
 const MAX_PENDING_REFUSALS: usize = 256;
 const REFUSAL_WRITE_SECS: u64 = 1;
@@ -34,6 +43,7 @@ pub(super) struct ListenerLimits {
     max_per_ip: usize,
     exempt_loopback: bool,
     write_idle: Duration,
+    max_age: Duration,
 }
 
 impl Default for ListenerLimits {
@@ -43,6 +53,7 @@ impl Default for ListenerLimits {
             max_per_ip: MAX_CONNECTIONS_PER_IP,
             exempt_loopback: true,
             write_idle: Duration::from_secs(WRITE_IDLE_SECS),
+            max_age: Duration::from_secs(MAX_CONNECTION_AGE_SECS),
         }
     }
 }
@@ -71,8 +82,69 @@ impl Drop for AddressHold {
     }
 }
 
+#[derive(Debug, Clone)]
+pub(super) struct ConnectionInfo {
+    peer: SocketAddr,
+    retire_at: TokioInstant,
+    requests_in_flight: Arc<AtomicUsize>,
+}
+
+impl Connected<IncomingStream<'_, LimitedListener>> for ConnectionInfo {
+    fn connect_info(stream: IncomingStream<'_, LimitedListener>) -> Self {
+        Self {
+            peer: *stream.remote_addr(),
+            retire_at: stream.io().retire_at,
+            requests_in_flight: Arc::clone(&stream.io().requests_in_flight),
+        }
+    }
+}
+
+struct InFlightRequest(Arc<AtomicUsize>);
+
+impl InFlightRequest {
+    fn enter(count: Arc<AtomicUsize>) -> Self {
+        count.fetch_add(1, Ordering::SeqCst);
+        Self(count)
+    }
+}
+
+impl Drop for InFlightRequest {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+async fn mark_in_flight(
+    ConnectInfo(connection): ConnectInfo<ConnectionInfo>,
+    mut request: Request,
+    next: Next,
+) -> Response {
+    request
+        .extensions_mut()
+        .insert(ConnectInfo(connection.peer));
+    let retire_at = connection.retire_at;
+    let _in_flight = InFlightRequest::enter(connection.requests_in_flight);
+    let mut response = next.run(request).await;
+    if TokioInstant::now() >= retire_at {
+        // axum::serve gives no per-connection handle; hyper sends this answer, then closes.
+        response
+            .headers_mut()
+            .insert(CONNECTION, HeaderValue::from_static("close"));
+    }
+    response
+}
+
+pub(super) fn connection_service(
+    app: Router,
+) -> IntoMakeServiceWithConnectInfo<Router, ConnectionInfo> {
+    app.layer(middleware::from_fn(mark_in_flight))
+        .into_make_service_with_connect_info::<ConnectionInfo>()
+}
+
 pub(super) struct LimitedStream {
     inner: TcpStream,
+    requests_in_flight: Arc<AtomicUsize>,
+    retire_at: TokioInstant,
     _permit: OwnedSemaphorePermit,
     _address_hold: Option<AddressHold>,
     metrics: Arc<HttpMetrics>,
@@ -224,6 +296,8 @@ impl Listener for LimitedListener {
             return (
                 LimitedStream {
                     inner: stream,
+                    requests_in_flight: Arc::default(),
+                    retire_at: TokioInstant::now() + self.limits.max_age,
                     _permit: permit,
                     _address_hold: address_hold,
                     metrics: Arc::clone(&self.metrics),
@@ -414,7 +488,8 @@ impl AsyncRead for LimitedStream {
         if this.header_done && this.response_started {
             this.restart_header_clock();
         }
-        if this.header_done {
+        // hyper also reads while a pipelined request runs, when no header is being awaited.
+        if this.header_done || this.requests_in_flight.load(Ordering::SeqCst) > 0 {
             return Pin::new(&mut this.inner).poll_read(context, buffer);
         }
         if this.header_timer.is_elapsed() {
@@ -492,9 +567,7 @@ mod tests {
     use super::super::healthz;
     use super::super::test_support::{CLOSING_HEALTHZ, answer_to, read_until_closed, wait_until};
     use super::*;
-    use axum::Router;
-    use axum::routing::get;
-    use axum::serve::ListenerExt;
+    use axum::routing::{get, post};
 
     async fn serve_limited(
         header_wait: Duration,
@@ -504,15 +577,8 @@ mod tests {
         let tcp = TcpListener::bind("127.0.0.1:0").await.expect("bind");
         let address = tcp.local_addr().expect("address");
         let metrics = Arc::new(HttpMetrics::default());
-        let listener =
-            LimitedListener::new(tcp, header_wait, limits, Arc::clone(&metrics)).tap_io(|_| {});
-        tokio::spawn(async move {
-            axum::serve(
-                listener,
-                router.into_make_service_with_connect_info::<SocketAddr>(),
-            )
-            .await
-        });
+        let listener = LimitedListener::new(tcp, header_wait, limits, Arc::clone(&metrics));
+        tokio::spawn(async move { axum::serve(listener, connection_service(router)).await });
         (address, metrics)
     }
 
@@ -577,6 +643,42 @@ mod tests {
         .await;
         assert!(text.starts_with("HTTP/1.1 200"), "{text}");
         assert_eq!(header_timeouts(&metrics), 0);
+    }
+
+    fn slow_router(delay: Duration) -> Router {
+        healthz_router().route(
+            "/slow",
+            post(move |_body: String| async move {
+                tokio::time::sleep(delay).await;
+                "late"
+            }),
+        )
+    }
+
+    const PIPELINED_SLOW: &str = "GET /healthz HTTP/1.1\r\nHost: localhost\r\n\r\nPOST /slow HTTP/1.1\r\nHost: localhost\r\nContent-Length: 2\r\n\r\n{}";
+
+    #[tokio::test]
+    async fn a_slow_pipelined_request_outlives_the_header_deadline() {
+        let wait = Duration::from_millis(300);
+        let (address, metrics) =
+            serve_limited(wait, ListenerLimits::default(), slow_router(wait * 3)).await;
+        let mut stream = TcpStream::connect(address).await.expect("connect");
+        let text = answer_to(&mut stream, PIPELINED_SLOW.as_bytes()).await;
+        assert_eq!(text.matches("HTTP/1.1 200").count(), 2, "{text}");
+        assert!(text.ends_with("late"), "{text}");
+        assert_eq!(header_timeouts(&metrics), 0);
+    }
+
+    #[tokio::test]
+    async fn a_half_header_after_a_slow_pipelined_request_is_still_closed() {
+        let wait = Duration::from_millis(300);
+        let (address, _) =
+            serve_limited(wait, ListenerLimits::default(), slow_router(wait * 3)).await;
+        let mut stream = TcpStream::connect(address).await.expect("connect");
+        let request = format!("{PIPELINED_SLOW}GET /healthz HTTP/1.1\r\nHost: localhost\r\n");
+        let text = answer_to(&mut stream, request.as_bytes()).await;
+        assert_eq!(text.matches("HTTP/1.1 200").count(), 2, "{text}");
+        assert!(text.ends_with("late"), "{text}");
     }
 
     #[tokio::test]
@@ -702,6 +804,68 @@ mod tests {
         assert!(text.starts_with("HTTP/1.1 200"), "{text}");
         assert_eq!(metrics.to_json()["refusedConnections"]["writeTimeout"], 1);
         drop(stalled);
+    }
+
+    async fn one_healthz_on_a_kept_connection(stream: &mut TcpStream) -> String {
+        stream
+            .write_all(b"GET /healthz HTTP/1.1\r\nHost: localhost\r\n\r\n")
+            .await
+            .expect("write");
+        let mut received = Vec::new();
+        let mut chunk = [0u8; 512];
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !received.ends_with(b"ok") {
+                let read = stream.read(&mut chunk).await.expect("read");
+                assert!(read > 0, "the server closed before its answer ended");
+                received.extend_from_slice(&chunk[..read]);
+            }
+        })
+        .await
+        .expect("the answer took too long");
+        String::from_utf8_lossy(&received).into_owned()
+    }
+
+    #[tokio::test]
+    async fn an_old_connection_closes_after_its_in_flight_answer() {
+        let max_age = Duration::from_millis(300);
+        let limits = ListenerLimits {
+            max_age,
+            ..ListenerLimits::default()
+        };
+        let (address, _) =
+            serve_limited(Duration::from_secs(30), limits, slow_router(max_age * 3)).await;
+        let mut stream = TcpStream::connect(address).await.expect("connect");
+        let text = answer_to(
+            &mut stream,
+            b"POST /slow HTTP/1.1\r\nHost: localhost\r\nContent-Length: 2\r\n\r\n{}",
+        )
+        .await;
+        assert!(text.starts_with("HTTP/1.1 200"), "{text}");
+        assert!(text.contains("\r\nconnection: close\r\n"), "{text}");
+        assert!(text.ends_with("late"), "{text}");
+    }
+
+    #[tokio::test]
+    async fn a_young_connection_stays_open_for_the_next_request() {
+        let (address, _) = serve_limited(
+            Duration::from_secs(30),
+            ListenerLimits::default(),
+            healthz_router(),
+        )
+        .await;
+        let mut stream = TcpStream::connect(address).await.expect("connect");
+        let first = one_healthz_on_a_kept_connection(&mut stream).await;
+        assert!(first.starts_with("HTTP/1.1 200"), "{first}");
+        assert!(!first.contains("connection: close"), "{first}");
+        let early = read_until_closed(&mut stream, Duration::from_millis(300)).await;
+        assert!(early.is_none(), "a young connection must stay open");
+        let second = answer_to(&mut stream, CLOSING_HEALTHZ).await;
+        assert!(second.starts_with("HTTP/1.1 200"), "{second}");
+    }
+
+    #[test]
+    fn a_connection_may_live_ten_minutes() {
+        assert_eq!(ListenerLimits::default().max_age, Duration::from_secs(600));
     }
 
     #[tokio::test]

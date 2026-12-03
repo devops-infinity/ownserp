@@ -15,9 +15,11 @@ use tokio_util::sync::CancellationToken;
 use crate::cache::ResponseCache;
 use crate::client::SerperClient;
 use crate::config::Settings;
+use crate::cost::Endpoint;
 use crate::error::{Error, Result};
 use crate::ledger::Ledger;
 use crate::text;
+use crate::tools::args::{AutocompleteArgs, SearchArgs};
 use crate::tools::recovery;
 use crate::tools::specs::{self, ToolKind};
 
@@ -143,10 +145,7 @@ async fn dispatch(
             switch,
         });
     }
-    if spec
-        .endpoint
-        .is_some_and(|endpoint| endpoint.requires_key())
-    {
+    if spec.requires_api_key() {
         ctx.settings.require_api_key()?;
     }
     let deadline = Instant::now().checked_add(spec.call_deadline(&ctx.settings));
@@ -156,6 +155,11 @@ async fn dispatch(
                 Error::Config(format!("tool {} has no upstream endpoint", spec.name))
             })?;
             search::search_from_args(ctx, endpoint, parse(arguments)?, deadline, cancellation).await
+        }
+        ToolKind::Autocomplete => {
+            let args = SearchArgs::from(parse::<AutocompleteArgs>(arguments)?);
+            search::search_from_args(ctx, Endpoint::Autocomplete, args, deadline, cancellation)
+                .await
         }
         ToolKind::Reviews => search::reviews(ctx, parse(arguments)?, cancellation).await,
         ToolKind::Lens => search::lens(ctx, parse(arguments)?, cancellation).await,
@@ -418,21 +422,34 @@ mod tests {
         );
     }
 
-    async fn redirect_upstream(resolve_status: u16, resolved_link: &str) -> wiremock::MockServer {
+    const REDIRECT: &str = "https://www.google.com/goto?url=CAESa";
+
+    fn organic_links(links: &[&str]) -> Value {
+        let organic: Vec<Value> = links
+            .iter()
+            .map(|link| serde_json::json!({"title": "t", "link": link, "position": 1}))
+            .collect();
+        serde_json::json!({ "organic": organic })
+    }
+
+    async fn redirect_upstream(
+        resolve_status: u16,
+        resolved_links: &[&str],
+    ) -> wiremock::MockServer {
         let server = wiremock::MockServer::start().await;
         wiremock::Mock::given(wiremock::matchers::method("POST"))
             .and(wiremock::matchers::path("/search"))
-            .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
-                "organic": [{"title": "t", "link": "https://www.google.com/goto?url=CAESa", "position": 1}]
-            })))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200)
+                    .set_body_json(organic_links(&vec![REDIRECT; resolved_links.len()])),
+            )
             .mount(&server)
             .await;
         wiremock::Mock::given(wiremock::matchers::method("POST"))
             .and(wiremock::matchers::path("/resolve"))
             .respond_with(
-                wiremock::ResponseTemplate::new(resolve_status).set_body_json(serde_json::json!({
-                    "organic": [{"title": "t", "link": resolved_link, "position": 1}]
-                })),
+                wiremock::ResponseTemplate::new(resolve_status)
+                    .set_body_json(organic_links(resolved_links)),
             )
             .mount(&server)
             .await;
@@ -455,22 +472,134 @@ mod tests {
 
     #[tokio::test]
     async fn an_unresolved_result_is_not_cached() {
-        let failed = redirect_upstream(500, "https://a.example/").await;
+        let failed = redirect_upstream(500, &["https://a.example/"]).await;
         assert_eq!(
             searches_sent_for_two_calls("resolve-failed", &failed).await,
             2
         );
-        let unchanged = redirect_upstream(200, "https://www.google.com/goto?url=CAESa").await;
+        let unchanged = redirect_upstream(200, &[REDIRECT]).await;
         assert_eq!(
             searches_sent_for_two_calls("resolve-unchanged", &unchanged).await,
             2
         );
-        let resolved = redirect_upstream(200, "https://a.example/").await;
+        let partial = redirect_upstream(200, &["https://a.example/", REDIRECT]).await;
+        assert_eq!(
+            searches_sent_for_two_calls("resolve-partial", &partial).await,
+            2,
+            "an answer that still holds a redirect is not cached"
+        );
+        let resolved = redirect_upstream(200, &["https://a.example/"]).await;
         assert_eq!(
             searches_sent_for_two_calls("resolve-done", &resolved).await,
             1,
             "a resolved result is cached as before"
         );
+    }
+
+    fn error_code(result: &CallToolResult) -> Option<&str> {
+        result
+            .structured_content
+            .as_ref()
+            .and_then(|body| body.get("code"))
+            .and_then(Value::as_str)
+    }
+
+    async fn call_once(ctx: &ToolContext, tool: &str, arguments: Value) -> CallToolResult {
+        let arguments = arguments.as_object().cloned().expect("object");
+        call(ctx, tool, Some(&arguments), &CancellationToken::new()).await
+    }
+
+    fn batch_context(
+        label: &str,
+        base_url: &str,
+        pairs: &[(&str, &str)],
+    ) -> (ToolContext, ScratchDir) {
+        let scratch = ScratchDir::new(label);
+        std::fs::write(scratch.profile(), "session_budget_credits = 100\n").expect("profile");
+        let settings = settings_in(&scratch, pairs, |overrides| crate::config::Overrides {
+            enable_batch: Some(true),
+            ..overrides
+        });
+        let context = ToolContext::with_base_url(settings, base_url).expect("context");
+        (context, scratch)
+    }
+
+    fn two_queries() -> Value {
+        serde_json::json!({"kind": "search", "queries": [{"q": "a"}, {"q": "b"}]})
+    }
+
+    #[tokio::test]
+    async fn a_keyless_batch_is_refused_before_any_request() {
+        let server = wiremock::MockServer::start().await;
+        let (ctx, _scratch) = batch_context("keyless-batch", &server.uri(), &[]);
+        let result = call_once(&ctx, "batch", two_queries()).await;
+        assert_eq!(error_code(&result), Some("ownserp.auth_missing"));
+        let requests = server.received_requests().await.expect("recording");
+        assert!(requests.is_empty(), "{requests:?}");
+        assert_eq!(ctx.ledger.pending(), 0);
+    }
+
+    async fn batch_upstream(body: Value) -> wiremock::MockServer {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("POST"))
+            .and(wiremock::matchers::path("/search"))
+            .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(body))
+            .mount(&server)
+            .await;
+        server
+    }
+
+    #[tokio::test]
+    async fn a_batch_books_the_credits_each_entry_reports() {
+        let server = batch_upstream(serde_json::json!([
+            {"organic": [], "credits": 1},
+            {"organic": [], "credits": 1}
+        ]))
+        .await;
+        let (ctx, _scratch) = batch_context(
+            "batch-billing",
+            &server.uri(),
+            &[("SERPER_API_KEY", "test-key")],
+        );
+        let result = call_once(&ctx, "batch", two_queries()).await;
+        assert_ne!(result.is_error, Some(true), "{result:?}");
+        let totals = ctx.ledger.totals().expect("totals");
+        assert_eq!((totals.calls, totals.credits), (1, 2));
+        assert_eq!(ctx.ledger.pending(), 0);
+    }
+
+    #[tokio::test]
+    async fn a_batch_answer_that_is_not_an_array_is_booked_once_at_the_estimate() {
+        let server = batch_upstream(serde_json::json!({"organic": []})).await;
+        let (ctx, _scratch) = batch_context(
+            "batch-not-array",
+            &server.uri(),
+            &[("SERPER_API_KEY", "test-key")],
+        );
+        let result = call_once(&ctx, "batch", two_queries()).await;
+        assert_eq!(error_code(&result), Some("ownserp.upstream_failed"));
+        let ledger = std::fs::read_to_string(ctx.ledger.path()).expect("ledger");
+        let rows: Vec<Value> = ledger
+            .lines()
+            .map(|line| serde_json::from_str(line).expect("row"))
+            .collect();
+        assert_eq!(rows.len(), 1, "{ledger}");
+        assert_eq!(rows[0]["status"], "error:ownserp.upstream_failed");
+        assert_eq!(rows[0]["credits_estimated"], 6);
+        assert!(rows[0]["credits_actual"].is_null(), "{ledger}");
+        assert_eq!(ctx.ledger.totals().expect("totals").credits, 6);
+        assert_eq!(ctx.ledger.pending(), 0);
+    }
+
+    #[tokio::test]
+    async fn autocomplete_refuses_a_time_window_before_any_request() {
+        let server = wiremock::MockServer::start().await;
+        let (ctx, _scratch) = keyed_context("autocomplete-tbs", &server.uri(), 0);
+        let arguments = serde_json::json!({"q": "appl", "tbs": "all"});
+        let result = call_once(&ctx, "autocomplete", arguments).await;
+        assert_eq!(error_code(&result), Some("ownserp.bad_request"));
+        let requests = server.received_requests().await.expect("recording");
+        assert!(requests.is_empty(), "{requests:?}");
     }
 
     #[tokio::test]

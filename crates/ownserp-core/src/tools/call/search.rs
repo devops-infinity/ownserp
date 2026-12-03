@@ -17,11 +17,13 @@ use crate::error::{Error, Result};
 use crate::ledger::{CallRecord, CallStatus, Reservation};
 use crate::projection::{self, SearchSections};
 use crate::response::{Envelope, ListOutput};
-use crate::text::{self, LABEL_CHARS};
-use crate::tools::args::{LensArgs, PresentedArgs, ReviewsArgs, SearchArgs};
+use crate::text;
+use crate::tools::args::{LensArgs, MAX_IDENTIFIER_CHARS, PresentedArgs, ReviewsArgs, SearchArgs};
 use crate::types::{Preset, TextMode};
 
 const CLIPPED_NOTE: &str = "; clipped to fit the response budget: lower num, narrow the query, or use fields=minimal to see the rest";
+// The server's deadline starts before the call's, and the paid answer still has to be recorded.
+const RESOLVE_DEADLINE_MARGIN: Duration = Duration::from_secs(5);
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum CachePolicy {
@@ -321,8 +323,9 @@ fn render_search(delivered: &Value, inputs: &SummaryInputs) -> String {
     if clipped {
         line.push_str(CLIPPED_NOTE);
     }
-    if let Some(token) = inputs.next_token.as_deref() {
-        let token = text::clean(token, LABEL_CHARS);
+    if let Some(token) = inputs.next_token.as_deref().map(text::sanitize)
+        && token.chars().count() <= MAX_IDENTIFIER_CHARS
+    {
         line.push_str(&format!("; next page token: {token}"));
     }
     if inputs.cached {
@@ -354,10 +357,12 @@ async fn resolve_in_place(
 }
 
 fn resolve_timeout(ctx: &ToolContext, deadline: Option<Instant>) -> Option<Duration> {
-    let remaining = deadline.map_or(ctx.client.default_timeout(), |deadline| {
-        deadline.saturating_duration_since(Instant::now())
+    let profile_secs = ctx.client.default_timeout().as_secs();
+    let own = Duration::from_secs(Endpoint::Resolve.request_timeout_secs(profile_secs));
+    let timeout = deadline.map_or(own, |deadline| {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        own.min(remaining.saturating_sub(RESOLVE_DEADLINE_MARGIN))
     });
-    let timeout = ctx.client.default_timeout().min(remaining);
     (!timeout.is_zero()).then_some(timeout)
 }
 
@@ -367,11 +372,12 @@ fn adopt_resolution(
 ) -> bool {
     match outcome {
         Ok(Ok(resolved)) => {
-            let adopted = projection::adopt_resolved_links(raw, &resolved);
-            if adopted == 0 {
+            projection::adopt_resolved_links(raw, &resolved);
+            let complete = !projection::holds_goto_link(raw);
+            if !complete {
                 tracing::warn!("the response held a Google link that resolve did not replace");
             }
-            adopted > 0
+            complete
         }
         Ok(Err(error)) => {
             tracing::warn!(%error, "the redirect links could not be resolved before answering");
@@ -524,6 +530,50 @@ fn cache_key(tool: &str, args_hash: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::test_support::settings_in;
+    use crate::scratch_dir::ScratchDir;
+
+    #[test]
+    fn the_automatic_resolve_gets_the_resolve_timeout_and_leaves_a_margin() {
+        let scratch = ScratchDir::new("resolve-timeout");
+        let settings = settings_in(&scratch, &[], |overrides| overrides);
+        let ctx = ToolContext::new(settings).expect("context");
+        let full = Some(Duration::from_secs(90));
+        assert_eq!(resolve_timeout(&ctx, None), full);
+        let distant = Instant::now() + Duration::from_secs(600);
+        assert_eq!(resolve_timeout(&ctx, Some(distant)), full);
+        let near = Instant::now() + Duration::from_secs(60);
+        let granted = resolve_timeout(&ctx, Some(near)).expect("time is left");
+        assert!(
+            granted <= Duration::from_secs(55) && granted > Duration::from_secs(45),
+            "{granted:?}"
+        );
+        let spent = Instant::now() + RESOLVE_DEADLINE_MARGIN;
+        assert_eq!(resolve_timeout(&ctx, Some(spent)), None);
+    }
+
+    #[test]
+    fn the_summary_prints_the_page_token_whole_or_not_at_all() {
+        let summary_with = |token: String| {
+            let inputs = SummaryInputs {
+                result_count: 1,
+                top_title: None,
+                next_token: Some(token),
+                charged: 1,
+                usd: None,
+                cached: false,
+            };
+            render_search(&serde_json::json!({}), &inputs)
+        };
+        let longest = "c".repeat(MAX_IDENTIFIER_CHARS);
+        let line = summary_with(longest.clone());
+        assert!(
+            line.ends_with(&format!("; next page token: {longest}")),
+            "{line}"
+        );
+        let line = summary_with("c".repeat(MAX_IDENTIFIER_CHARS + 1));
+        assert!(!line.contains("next page token"), "{line}");
+    }
 
     #[test]
     fn the_summary_reads_the_delivered_envelope() {

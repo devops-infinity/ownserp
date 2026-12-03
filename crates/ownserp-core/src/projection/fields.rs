@@ -99,6 +99,19 @@ pub(super) fn text_array(value: &Value, key: &str) -> Option<Vec<String>> {
     if out.is_empty() { None } else { Some(out) }
 }
 
+pub(super) fn text_or_object_array(value: &Value, key: &str) -> Option<Vec<Value>> {
+    let items = value.get(key)?.as_array()?;
+    let out: Vec<Value> = items
+        .iter()
+        .filter_map(|item| match sanitize_value(item) {
+            Value::String(text) if !text.is_empty() => Some(Value::String(text)),
+            Value::Object(map) if !map.is_empty() => Some(Value::Object(map)),
+            _ => None,
+        })
+        .collect();
+    if out.is_empty() { None } else { Some(out) }
+}
+
 pub(super) fn array<'a>(raw: &'a Value, key: &str) -> &'a [Value] {
     raw.get(key)
         .and_then(Value::as_array)

@@ -5,6 +5,10 @@ use serde_json::{Value, json};
 use crate::text;
 
 const ERROR_MESSAGE_CHARS: usize = 500;
+pub(crate) const CALLING_SERPER: &str = "calling Serper";
+pub(crate) const READING_SERPER: &str = "reading the Serper response";
+pub(crate) const HEALTH_RETRY_REMEDY: &str = "The health route is free, so nothing was billed. Wait, call `status` again, and check https://serper.betteruptime.com if it repeats.";
+pub(crate) const GITHUB_RETRY_REMEDY: &str = "The lookup is free and nothing was changed. Wait a minute and run the command again, and check https://www.githubstatus.com if it repeats.";
 
 /// Result type whose error defaults to this crate's Error.
 pub type Result<T, E = Error> = std::result::Result<T, E>;
@@ -149,7 +153,7 @@ pub enum Error {
     /// The caller's arguments were refused.
     #[error("invalid arguments: {0}")]
     InvalidArgs(String),
-    /// Serper answered with an error status.
+    /// Serper answered with an error status, or with a 2xx body that cannot be used.
     #[error("upstream returned {status}: {message}")]
     Upstream {
         /// HTTP status from Serper.
@@ -172,7 +176,7 @@ pub enum Error {
     /// The call would pass the per-call ceiling or the session budget.
     #[error("budget refused: {0}")]
     BudgetRefused(String),
-    /// A request to Serper failed in transit.
+    /// A request failed in transit to Serper or in the GitHub release lookup, or an HTTP client could not be built.
     #[error("network failure while {context}")]
     Network {
         /// What the request was doing.
@@ -318,22 +322,28 @@ impl Error {
             Self::RateLimited { .. } => true,
             Self::CreditsExhausted { .. } => true,
             Self::ConnectFailed { .. } => true,
+            Self::Refused {
+                remedy: HEALTH_RETRY_REMEDY,
+                ..
+            } => true,
             _ => false,
         }
     }
 
-    /// Whether sending the same request again may succeed.
+    /// Whether sending the same request again is safe and may succeed.
     pub fn is_retryable(&self) -> bool {
         match self {
             Self::Upstream { status, .. } => matches!(status, 429 | 500 | 503),
             Self::RateLimited { .. } | Self::LedgerBusy(_) | Self::ConnectFailed { .. } => true,
-            Self::Refused { code, .. } => matches!(
-                *code,
-                code::BUSY
-                    | code::AUTH_RATE_LIMITED
-                    | code::UPDATE_RATE_LIMITED
-                    | code::TOKEN_STORE_UNREADABLE
-            ),
+            Self::Refused { code, remedy, .. } => {
+                matches!(
+                    *code,
+                    code::BUSY
+                        | code::AUTH_RATE_LIMITED
+                        | code::UPDATE_RATE_LIMITED
+                        | code::TOKEN_STORE_UNREADABLE
+                ) || matches!(*remedy, HEALTH_RETRY_REMEDY | GITHUB_RETRY_REMEDY)
+            }
             Self::MissingApiKey { .. }
             | Self::InvalidArgs(_)
             | Self::CreditsExhausted { .. }
@@ -353,12 +363,14 @@ impl Error {
     }
 
     pub(crate) fn retry_after_secs(&self) -> Option<u64> {
-        match self {
-            Self::Refused { code, .. } if matches!(*code, code::BUSY | code::AUTH_RATE_LIMITED) => {
-                Some(1)
+        matches!(
+            self,
+            Self::Refused {
+                code: code::BUSY,
+                ..
             }
-            _ => None,
-        }
+        )
+        .then_some(1)
     }
 
     /// Step that clears this error.
@@ -395,7 +407,12 @@ impl Error {
                 "Top up the account at https://serper.dev/dashboard, then call the tool again."
             }
             Self::BudgetRefused(message) => budget_remedy(message),
-            Self::Network { .. } => "Check network reachability, then retry.",
+            Self::Network { context, .. } => match *context {
+                CALLING_SERPER | READING_SERPER => {
+                    "The request had already left for Serper, so the call may already have been billed. Do not repeat it unchanged: call `usage` first, then check network reachability and retry."
+                }
+                _ => "Check network reachability, then retry.",
+            },
             Self::Config(_) => {
                 "Fix the setting the message names in the profile or the server's environment; `ownserp doctor` shows each resolved value and where it came from."
             }
@@ -421,7 +438,9 @@ impl Error {
             Self::ToolDisabled { .. } => {
                 "Set the named profile key or environment variable, then restart the server or run the command again."
             }
-            Self::Cancelled => "Call the tool again if the work is still needed.",
+            Self::Cancelled => {
+                "The call may already have been billed. Check `usage` first, and call the tool again only if the work is still needed."
+            }
             Self::DeadlineExceeded => {
                 "The call may already have been billed, so do not repeat it unchanged. Check `usage` first, then retry with a narrower request, or raise request_timeout_secs and restart the server or run the command again."
             }
@@ -430,7 +449,7 @@ impl Error {
         }
     }
 
-    /// Error body for clients: code, message, remedy, and retry hints.
+    /// Error body for clients: code, message, remedy, retry hints, and for some errors the causes.
     pub fn to_json(&self) -> Value {
         let message = client_text(&self.to_string(), ERROR_MESSAGE_CHARS);
         let mut body = serde_json::Map::new();
@@ -801,6 +820,39 @@ mod tests {
     }
 
     #[test]
+    fn a_failure_after_the_request_left_for_serper_warns_about_billing() {
+        let failed = |context| Error::network(context, std::io::Error::other("reset"));
+        for context in [CALLING_SERPER, READING_SERPER] {
+            assert_eq!(
+                failed(context).remedy(),
+                "The request had already left for Serper, so the call may already have been billed. Do not repeat it unchanged: call `usage` first, then check network reachability and retry.",
+                "{context}"
+            );
+            assert_eq!(failed(context).code(), "ownserp.upstream_failed");
+        }
+        for context in [
+            "building the HTTP client",
+            "building the update client",
+            "asking GitHub for the latest release",
+            "reading the GitHub release",
+        ] {
+            assert_eq!(
+                failed(context).remedy(),
+                "Check network reachability, then retry.",
+                "{context}"
+            );
+        }
+        assert_eq!(
+            Error::Cancelled.remedy(),
+            "The call may already have been billed. Check `usage` first, and call the tool again only if the work is still needed."
+        );
+        assert_eq!(
+            Error::connect_failed(std::io::Error::other("refused")).remedy(),
+            "Check network reachability, then retry."
+        );
+    }
+
+    #[test]
     fn only_a_refusal_with_a_known_wait_carries_retry_after() {
         let busy = Error::Refused {
             code: "ownserp.busy",
@@ -815,6 +867,15 @@ mod tests {
             message: String::new(),
         };
         assert!(limited.to_json().get("retryAfterSecs").is_none());
+        let locked = Error::Refused {
+            code: "ownserp.auth_rate_limited",
+            message: "locked".to_owned(),
+            remedy: "Wait.",
+        };
+        assert!(
+            locked.to_json().get("retryAfterSecs").is_none(),
+            "only the server knows the seconds left on a lock"
+        );
     }
 
     #[test]

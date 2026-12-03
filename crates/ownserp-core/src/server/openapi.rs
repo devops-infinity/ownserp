@@ -9,7 +9,8 @@ use super::rest::{
 use crate::{APP_NAME, VERSION};
 
 const SCHEMA_REF_PREFIX: &str = "#/components/schemas/";
-const PROBLEM_RESPONSE_REF: &str = "#/components/responses/Problem";
+const RESPONSE_REF_PREFIX: &str = "#/components/responses/";
+const PROBLEM_DESCRIPTION: &str = "The call failed. The body is an RFC 9457 problem document with the ownserp error code, message, and remedy.";
 const DEFINITION_KEYS: [&str; 2] = ["$defs", "definitions"];
 
 pub(super) fn document(tools: &[Tool]) -> Value {
@@ -59,12 +60,7 @@ pub(super) fn document(tools: &[Tool]) -> Value {
         "paths": paths,
         "components": {
             "schemas": schemas,
-            "responses": {
-                "Problem": {
-                    "description": "The call failed. The body is an RFC 9457 problem document with the ownserp error code, message, and remedy.",
-                    "content": { PROBLEM_CONTENT_TYPE: { "schema": { "$ref": format!("{SCHEMA_REF_PREFIX}Problem") } } },
-                },
-            },
+            "responses": problem_responses(),
             "securitySchemes": {
                 "bearerAuth": {
                     "type": "http",
@@ -139,15 +135,64 @@ fn responses(description: &str, schema: Value, takes_body: bool) -> Value {
         }),
     );
     for status in statuses {
-        responses.insert(status.to_string(), json!({ "$ref": PROBLEM_RESPONSE_REF }));
+        let reference = format!("{RESPONSE_REF_PREFIX}{}", problem_response_name(status));
+        responses.insert(status.to_string(), json!({ "$ref": reference }));
     }
     Value::Object(responses)
+}
+
+fn problem_response_name(status: u16) -> &'static str {
+    match status {
+        401 => "Unauthorized",
+        405 => "MethodNotAllowed",
+        429 | 503 => "RetryableProblem",
+        _ => "Problem",
+    }
+}
+
+fn problem_responses() -> Value {
+    json!({
+        "Problem": problem_response(None),
+        "Unauthorized": problem_response(Some(json!({
+            "WWW-Authenticate": {
+                "description": "The scheme to authenticate with.",
+                "required": true,
+                "schema": { "type": "string", "const": "Bearer" },
+            },
+        }))),
+        "MethodNotAllowed": problem_response(Some(json!({
+            "Allow": {
+                "description": "The methods this route answers.",
+                "required": true,
+                "schema": { "type": "string" },
+            },
+        }))),
+        "RetryableProblem": problem_response(Some(json!({
+            "Retry-After": {
+                "description": "Seconds to wait before a retry, sent when the wait is known.",
+                "schema": { "type": "integer", "minimum": 1 },
+            },
+        }))),
+    })
+}
+
+fn problem_response(headers: Option<Value>) -> Value {
+    let mut response = Map::new();
+    response.insert("description".to_owned(), json!(PROBLEM_DESCRIPTION));
+    if let Some(headers) = headers {
+        response.insert("headers".to_owned(), headers);
+    }
+    response.insert(
+        "content".to_owned(),
+        json!({ PROBLEM_CONTENT_TYPE: { "schema": { "$ref": format!("{SCHEMA_REF_PREFIX}Problem") } } }),
+    );
+    Value::Object(response)
 }
 
 fn problem_schema() -> Value {
     json!({
         "type": "object",
-        "required": ["type", "title", "status", "detail", "code", "message", "remedy"],
+        "required": ["type", "title", "status", "detail", "code", "message", "remedy", "isRetryable"],
         "properties": {
             "type": { "type": "string", "description": "A tag URI naming the error code." },
             "title": { "type": "string" },
@@ -157,7 +202,22 @@ fn problem_schema() -> Value {
             "code": { "type": "string", "description": "The stable ownserp error code." },
             "message": { "type": "string" },
             "remedy": { "type": "string" },
+            "isRetryable": { "type": "boolean", "description": "Whether sending the same request again is safe and may succeed." },
+            "retryAfterSecs": { "type": "integer", "minimum": 1, "description": "Seconds to wait before a retry, the same value as the Retry-After header." },
             "causes": { "type": "array", "items": { "type": "string" } },
+            "nextCalls": {
+                "type": "array",
+                "description": "Tool calls that may help after this failure.",
+                "items": {
+                    "type": "object",
+                    "required": ["tool", "arguments", "reason"],
+                    "properties": {
+                        "tool": { "type": "string" },
+                        "arguments": { "type": "object" },
+                        "reason": { "type": "string" },
+                    },
+                },
+            },
         },
     })
 }
@@ -310,6 +370,56 @@ mod tests {
         let text = serde_json::to_string(&document).expect("serialize");
         let parsed: Value = serde_json::from_str(&text).expect("valid json");
         assert_eq!(parsed, document);
+    }
+
+    #[test]
+    fn problem_responses_declare_the_headers_and_members_the_server_sends() {
+        let scratch = ScratchDir::new("openapi-problem");
+        let settings = test_settings(&scratch, &[], false);
+        let tools = crate::tools::definitions(&settings).expect("definitions");
+        let document = document(&tools);
+        let responses = &document["paths"]["/v1/search"]["post"]["responses"];
+        for (status, name) in [
+            ("400", "Problem"),
+            ("401", "Unauthorized"),
+            ("405", "MethodNotAllowed"),
+            ("429", "RetryableProblem"),
+            ("500", "Problem"),
+            ("503", "RetryableProblem"),
+        ] {
+            assert_eq!(
+                responses[status]["$ref"],
+                format!("{RESPONSE_REF_PREFIX}{name}"),
+                "{status}"
+            );
+        }
+        let components = &document["components"]["responses"];
+        assert!(components["Problem"].get("headers").is_none());
+        for (name, header, required) in [
+            ("Unauthorized", "WWW-Authenticate", true),
+            ("MethodNotAllowed", "Allow", true),
+            ("RetryableProblem", "Retry-After", false),
+        ] {
+            let headers = components[name]["headers"].as_object().expect("headers");
+            assert_eq!(headers.keys().collect::<Vec<_>>(), [header], "{name}");
+            assert_eq!(
+                headers[header]["required"].as_bool().unwrap_or(false),
+                required,
+                "{name}"
+            );
+        }
+        let problem = &document["components"]["schemas"]["Problem"];
+        assert_eq!(problem["properties"]["isRetryable"]["type"], "boolean");
+        assert_eq!(problem["properties"]["retryAfterSecs"]["type"], "integer");
+        assert_eq!(
+            problem["properties"]["nextCalls"]["items"]["required"],
+            json!(["tool", "arguments", "reason"])
+        );
+        assert!(
+            problem["required"]
+                .as_array()
+                .is_some_and(|required| required.contains(&json!("isRetryable")))
+        );
     }
 
     #[test]

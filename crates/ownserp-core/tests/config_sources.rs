@@ -1,4 +1,4 @@
-//! Tests that each setting reports the source that set it.
+//! Tests setting sources, bounds, start refusals, token strength, spend caps, and the token store.
 #![allow(
     clippy::expect_used,
     clippy::panic,
@@ -11,8 +11,8 @@ use std::path::{Path, PathBuf};
 
 use common::{ScratchDir, environment};
 use ownserp_core::{
-    ApiKeySource, Overrides, PackTier, SecretString, SettingRow, SettingSource, Settings,
-    TimeFilter,
+    ApiKeySource, ExposeSecret, Overrides, PackTier, SecretString, SettingRow, SettingSource,
+    Settings, TimeFilter,
 };
 
 const SPEND_CAP_PROFILE: &str = "session_budget_credits = 500\n";
@@ -892,6 +892,63 @@ fn every_key_state_resolves_to_one_source_and_one_message() {
         assert!(!rendered.contains("abcdefgh-env-key"), "{state:?}");
         assert!(!rendered.contains("abcdefgh-stored-key"), "{state:?}");
     }
+}
+
+fn tolerant_with_stored_key(label: &str, stored: &'static str) -> (Settings, Vec<String>) {
+    let dir = ScratchDir::new(label);
+    Settings::load_tolerant_with_keychain(
+        overrides(&dir, ""),
+        |_| None,
+        move || Ok(Some(SecretString::from(stored))),
+    )
+    .expect("tolerant load")
+}
+
+#[test]
+fn a_keychain_key_with_a_bad_shape_is_refused_by_the_keychain_name() {
+    for (label, stored, problem) in [
+        (
+            "keychain-newline",
+            "abcdefgh\nstored-key",
+            "holds whitespace or a control character",
+        ),
+        (
+            "keychain-accent",
+            "abcdefgh-stor\u{e9}d-key",
+            "holds a character an HTTP header cannot carry",
+        ),
+    ] {
+        let (settings, problems) = tolerant_with_stored_key(label, stored);
+        assert_eq!(
+            problems,
+            vec![format!(
+                "configuration: the API key in the OS keychain {problem}; store it again with `ownserp config set-api-key`"
+            )]
+        );
+        assert_eq!(settings.api_key_source(), ApiKeySource::Missing);
+        assert!(settings.require_api_key().is_err());
+    }
+}
+
+#[test]
+fn a_keychain_key_is_trimmed_and_a_blank_one_counts_as_missing() {
+    for stored in ["", " \n"] {
+        let (settings, problems) = tolerant_with_stored_key("keychain-blank", stored);
+        assert!(problems.is_empty(), "{problems:?}");
+        assert_eq!(
+            settings.api_key_source(),
+            ApiKeySource::Missing,
+            "{stored:?}"
+        );
+        let error = settings.require_api_key().expect_err("missing");
+        assert_eq!(error.code(), "ownserp.auth_missing");
+    }
+    let (settings, problems) =
+        tolerant_with_stored_key("keychain-trailing-newline", "abcdefgh-stored-key\n");
+    assert!(problems.is_empty(), "{problems:?}");
+    assert_eq!(settings.api_key_source(), ApiKeySource::Keychain);
+    let key = settings.require_api_key().expect("key");
+    assert_eq!(key.expose_secret(), "abcdefgh-stored-key");
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

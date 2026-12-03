@@ -4,6 +4,7 @@ use std::path::{Path, PathBuf};
 
 use anyhow::Context;
 use clap::{Args, ValueEnum};
+use ownserp_core::API_KEY_ENV;
 use ownserp_core::serde_json::{self, Map, Value, json};
 
 use crate::exit::CommandExit;
@@ -11,7 +12,6 @@ use crate::output::{report, write_output};
 
 const DEFAULT_NAME: &str = "ownserp";
 const DEFAULT_COMMAND: &str = "ownserp";
-const API_KEY_VAR: &str = "SERPER_API_KEY";
 const BEARER_TOKEN_VAR: &str = "OWNSERP_BEARER_TOKEN";
 const KEY_PLACEHOLDER: &str = "your key";
 const TOKEN_PLACEHOLDER: &str = "your token";
@@ -173,7 +173,7 @@ impl Secrets {
     fn api_key(self) -> Option<String> {
         match self {
             Self::Inherited | Self::Forwarded => None,
-            Self::EnvReference => Some(format!("${{env:{API_KEY_VAR}}}")),
+            Self::EnvReference => Some(format!("${{env:{API_KEY_ENV}}}")),
             Self::Placeholder => Some(KEY_PLACEHOLDER.to_owned()),
         }
     }
@@ -189,13 +189,13 @@ impl Secrets {
     fn key_note(self, label: &str) -> String {
         match self {
             Self::Forwarded => format!(
-                "env_vars passes {API_KEY_VAR} from the environment {label} starts with; when it is unset, the server uses the key stored with ownserp config set-api-key"
+                "env_vars passes {API_KEY_ENV} from the environment {label} starts with; when it is unset, the server uses the key stored with ownserp config set-api-key"
             ),
             Self::Inherited => format!(
-                "{label} passes its own environment to the server, so set {API_KEY_VAR} where {label} starts, or store the key once with ownserp config set-api-key"
+                "{label} passes its own environment to the server, so set {API_KEY_ENV} where {label} starts, or store the key once with ownserp config set-api-key"
             ),
             Self::EnvReference => format!(
-                "the entry reads {API_KEY_VAR} from the environment {label} starts with; when that is empty, the server uses the key stored with ownserp config set-api-key"
+                "the entry reads {API_KEY_ENV} from the environment {label} starts with; when that is empty, the server uses the key stored with ownserp config set-api-key"
             ),
             Self::Placeholder => format!(
                 "replace \"{KEY_PLACEHOLDER}\" with your Serper API key before saving, or delete the env block and store the key once with ownserp config set-api-key"
@@ -409,7 +409,7 @@ fn server_entry(client: Client, transport: &Transport) -> Value {
             entry.insert("command".to_owned(), json!(command));
             entry.insert("args".to_owned(), json!(["serve"]));
             if let Some(value) = secrets.api_key() {
-                entry.insert("env".to_owned(), json!({ API_KEY_VAR: value }));
+                entry.insert("env".to_owned(), json!({ API_KEY_ENV: value }));
             }
         }
         Transport::Http { url } => {
@@ -436,7 +436,7 @@ fn codex_table(name: &str, transport: &Transport) -> String {
         Transport::Stdio { command } => {
             table.push_str(&format!("command = {}\n", toml_string(command)));
             table.push_str("args = [\"serve\"]\n");
-            table.push_str(&format!("env_vars = [{}]\n", toml_string(API_KEY_VAR)));
+            table.push_str(&format!("env_vars = [{}]\n", toml_string(API_KEY_ENV)));
         }
         Transport::Http { url } => {
             table.push_str(&format!("url = {}\n", toml_string(url)));

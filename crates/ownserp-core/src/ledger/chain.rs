@@ -281,13 +281,19 @@ fn encode_row(queued: &Queued, seq: u64, previous: &str) -> Result<(LedgerRow, S
     Ok((row, line))
 }
 
-fn append_and_sync(file: &File, bytes: &[u8], fault: WriteFault) -> std::io::Result<()> {
+fn write_at_end(file: &File, bytes: &[u8]) -> std::io::Result<()> {
     let mut writer = file;
-    writer.write_all(bytes)?;
+    // A Windows handle is not in append mode, so the position is set under the exclusive lock.
+    writer.seek(SeekFrom::End(0))?;
+    writer.write_all(bytes)
+}
+
+fn append_and_sync(file: &File, bytes: &[u8], fault: WriteFault) -> std::io::Result<()> {
+    write_at_end(file, bytes)?;
     if fault.fails_sync() {
         return Err(std::io::Error::other("injected sync failure"));
     }
-    writer.sync_data()
+    file.sync_data()
 }
 
 fn undo_failed_write(
@@ -529,10 +535,8 @@ pub(super) fn settle_tail(
         return Ok(());
     }
     if let Some((row, tail_len)) = tail {
-        let mut writer = file;
-        writer
-            .write_all(b"\n")
-            .and_then(|()| writer.sync_data())
+        write_at_end(file, b"\n")
+            .and_then(|()| file.sync_data())
             .map_err(io("repairing the ledger's final row"))?;
         tracing::warn!(
             path = %path.display(),
@@ -642,7 +646,7 @@ mod tests {
 
     use std::path::Path;
 
-    use super::{GENESIS, MAX_LINE_BYTES, chain_hash};
+    use super::{GENESIS, MAX_LINE_BYTES, WriteFault, append_and_sync, chain_hash};
     use crate::error::Error;
     use crate::ledger::testing::{append_raw, line_of, record, row_with, write_rows};
     use crate::ledger::{Ledger, LedgerRow, LedgerState, verify};
@@ -810,6 +814,20 @@ mod tests {
             "1d30faa8b2b529fda0ddf6a806454b157eb9e4b6e29fd6f99fc7db85e07b2ee6",
             "a versioned row must cover its version"
         );
+    }
+
+    #[test]
+    fn a_write_lands_at_the_end_on_a_handle_that_is_not_in_append_mode() {
+        let scratch = ScratchDir::new("ledger-write-position");
+        let path = scratch.join("calls.jsonl");
+        std::fs::write(&path, b"first\n").expect("seed");
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&path)
+            .expect("open without append");
+        append_and_sync(&file, b"second\n", WriteFault::None).expect("write");
+        assert_eq!(std::fs::read(&path).expect("read"), b"first\nsecond\n");
     }
 
     #[test]

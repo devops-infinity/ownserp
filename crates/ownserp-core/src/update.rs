@@ -3,15 +3,18 @@ use std::time::Duration;
 
 use serde_json::Value;
 
-use crate::config::{in_container_from, process_env};
-use crate::error::{Error, Result, code};
+use crate::capped_body::{CappedBody, read_body_capped};
+use crate::config::process_env;
+use crate::error::{Error, GITHUB_RETRY_REMEDY, Result, code};
 
 const OWNER: &str = "devops-infinity";
 const REPO: &str = "ownserp";
+const IN_CONTAINER_ENV: &str = "OWNSERP_IN_CONTAINER";
 const LATEST_URL: &str = "https://api.github.com/repos/{owner}/{repo}/releases/latest";
 const TIMEOUT_SECS: u64 = 10;
 const CONNECT_TIMEOUT_SECS: u64 = 5;
 const MAX_BODY_BYTES: usize = 64 * 1024;
+const UNUSABLE_ANSWER_REMEDY: &str = "Check https://www.githubstatus.com, or read the latest release at https://github.com/devops-infinity/ownserp/releases.";
 
 /// Result of comparing this build with the latest GitHub release.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -103,15 +106,17 @@ async fn check_within(
         });
     }
     if !(200..300).contains(&status) {
-        return Err(Error::Upstream {
+        return Err(lookup_failure(
             status,
-            message: "the GitHub release lookup failed".to_owned(),
-        });
+            format!("the GitHub release lookup failed with HTTP {status}"),
+        ));
     }
     let body = read_capped(response, status).await?;
-    let body: Value = serde_json::from_slice(&body).map_err(|_| Error::Upstream {
-        status,
-        message: "the GitHub release lookup answered with a body that is not JSON".to_owned(),
+    let body: Value = serde_json::from_slice(&body).map_err(|_| {
+        lookup_failure(
+            status,
+            format!("the GitHub release lookup answered {status} with a body that is not JSON"),
+        )
     })?;
     let tag = body
         .get("tag_name")
@@ -125,41 +130,37 @@ async fn check_within(
     ))
 }
 
-async fn read_capped(mut response: reqwest::Response, status: u16) -> Result<Vec<u8>> {
-    let too_large = || Error::Upstream {
-        status,
-        message: format!("the GitHub release answer is larger than {MAX_BODY_BYTES} bytes"),
-    };
-    if response
-        .content_length()
-        .is_some_and(|length| length > MAX_BODY_BYTES as u64)
-    {
-        return Err(too_large());
+fn lookup_failure(status: u16, message: String) -> Error {
+    Error::Refused {
+        code: code::UPSTREAM_FAILED,
+        message,
+        remedy: if (500..600).contains(&status) {
+            GITHUB_RETRY_REMEDY
+        } else {
+            UNUSABLE_ANSWER_REMEDY
+        },
     }
-    let mut body = Vec::new();
-    while let Some(chunk) = response
-        .chunk()
+}
+
+async fn read_capped(response: reqwest::Response, status: u16) -> Result<Vec<u8>> {
+    match read_body_capped(response, MAX_BODY_BYTES)
         .await
         .map_err(|error| Error::network("reading the GitHub release", error))?
     {
-        if body.len().saturating_add(chunk.len()) > MAX_BODY_BYTES {
-            return Err(too_large());
-        }
-        body.extend_from_slice(&chunk);
+        CappedBody::Whole(body) => Ok(body),
+        CappedBody::Announced(_) | CappedBody::Overran => Err(lookup_failure(
+            status,
+            format!(
+                "the GitHub release answer (HTTP {status}) is larger than {MAX_BODY_BYTES} bytes"
+            ),
+        )),
     }
-    Ok(body)
 }
 
 fn release_tag(tag: &str) -> Option<String> {
-    let tag = tag.trim();
-    let version = tag.strip_prefix('v').unwrap_or(tag);
-    let mut parts = version.splitn(3, '.');
-    let major = parts.next()?;
-    let minor = parts.next()?;
-    let rest = parts.next()?;
-    let patch_len = rest.bytes().take_while(u8::is_ascii_digit).count();
+    let version = normalize_version(tag);
     let numeric = |part: &str| !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_digit());
-    (numeric(major) && numeric(minor) && patch_len > 0).then(|| normalize_version(tag))
+    (version.split('.').count() == 3 && version.split('.').all(numeric)).then_some(version)
 }
 
 fn describe(
@@ -168,7 +169,7 @@ fn describe(
     executable: &Path,
     in_container: bool,
 ) -> UpdateStatus {
-    let latest = tag.and_then(release_tag).filter(|tag| !tag.is_empty());
+    let latest = tag.and_then(release_tag);
     let update_available = latest
         .as_deref()
         .is_some_and(|latest| is_newer(latest, current));
@@ -221,6 +222,10 @@ fn upgrade_command(executable: &Path, container: bool) -> Option<&'static str> {
         return Some("npm install -g @devops-infinity/ownserp");
     }
     None
+}
+
+fn in_container_from(env: &impl Fn(&str) -> Option<String>) -> bool {
+    env(IN_CONTAINER_ENV).as_deref() == Some("1")
 }
 
 fn container_marker_present() -> bool {
@@ -309,13 +314,23 @@ mod tests {
 
     #[tokio::test]
     async fn another_failed_status_is_an_upstream_failure() {
-        let error = check(ResponseTemplate::new(500), false)
-            .await
-            .expect_err("failed");
-        assert!(
-            matches!(error, Error::Upstream { status: 500, .. }),
-            "{error:?}"
-        );
+        for (status, retryable) in [(500, true), (503, true), (404, false)] {
+            let error = check(ResponseTemplate::new(status), false)
+                .await
+                .expect_err("failed");
+            assert_eq!(error.code(), code::UPSTREAM_FAILED, "{status}");
+            assert_eq!(
+                error.to_string(),
+                format!("the GitHub release lookup failed with HTTP {status}")
+            );
+            assert_eq!(error.is_retryable(), retryable, "{status}");
+            assert!(
+                error.remedy().contains("githubstatus.com"),
+                "{}",
+                error.remedy()
+            );
+            assert!(!error.remedy().contains("API key"), "{}", error.remedy());
+        }
     }
 
     #[tokio::test]
@@ -408,6 +423,10 @@ mod tests {
             "2.x.0",
             "v2.1.x",
             "\u{1b}[31mv9.9.9",
+            "999.0.0\u{1b}[31m",
+            "999.0.0\u{9b}31m",
+            "v999.0.0.1",
+            "999.0.0rc1",
             "release-2.1.0",
             "",
         ] {
@@ -428,6 +447,23 @@ mod tests {
             status.summary(),
             "ownserp 2.1.0 is newer than the latest release (2.0.0)"
         );
+    }
+
+    #[test]
+    fn the_container_variable_counts_only_with_the_value_one() {
+        for (value, expected) in [
+            (Some("1"), true),
+            (Some("true"), false),
+            (Some(" 1"), false),
+            (None, false),
+        ] {
+            let env = |name: &str| {
+                value
+                    .filter(|_| name == IN_CONTAINER_ENV)
+                    .map(str::to_owned)
+            };
+            assert_eq!(in_container_from(&env), expected, "{value:?}");
+        }
     }
 
     #[test]
