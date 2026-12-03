@@ -11,7 +11,7 @@ const UNNAMED_FAILURE: &str = crate::error::code::INTERNAL_ERROR;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 #[non_exhaustive]
-pub enum Surface {
+pub(crate) enum Surface {
     Stdio,
     Http,
     #[default]
@@ -21,7 +21,7 @@ pub enum Surface {
 
 impl Surface {
     #[must_use]
-    pub const fn label(self) -> &'static str {
+    pub(crate) const fn label(self) -> &'static str {
         match self {
             Self::Stdio => "stdio",
             Self::Http => "http",
@@ -41,7 +41,7 @@ pub struct CallIdentity {
 
 impl CallIdentity {
     #[must_use]
-    pub fn new(surface: Surface) -> Self {
+    pub(crate) fn new(surface: Surface) -> Self {
         Self {
             surface,
             ..Self::default()
@@ -49,17 +49,12 @@ impl CallIdentity {
     }
 
     #[must_use]
-    pub fn stdio() -> Self {
-        Self::new(Surface::Stdio)
-    }
-
-    #[must_use]
-    pub fn http() -> Self {
+    pub(crate) fn http() -> Self {
         Self::new(Surface::Http)
     }
 
     #[must_use]
-    pub fn rest() -> Self {
+    pub(crate) fn rest() -> Self {
         Self::new(Surface::Rest)
     }
 
@@ -69,46 +64,46 @@ impl CallIdentity {
     }
 
     #[must_use]
-    pub fn with_surface(mut self, surface: Surface) -> Self {
+    pub(crate) fn with_surface(mut self, surface: Surface) -> Self {
         self.surface = surface;
         self
     }
 
     #[must_use]
-    pub fn with_caller(mut self, caller: Option<&str>) -> Self {
+    pub(crate) fn with_caller(mut self, caller: Option<&str>) -> Self {
         self.caller = caller.and_then(clean_label);
         self
     }
 
     #[must_use]
-    pub fn with_request_id(mut self, request_id: Option<&str>) -> Self {
+    pub(crate) fn with_request_id(mut self, request_id: Option<&str>) -> Self {
         self.request_id = request_id.and_then(clean_label);
         self
     }
 
     #[must_use]
-    pub fn with_traceparent(mut self, traceparent: Option<&str>) -> Self {
+    pub(crate) fn with_traceparent(mut self, traceparent: Option<&str>) -> Self {
         self.trace = traceparent.and_then(TraceContext::from_traceparent);
         self
     }
 
     #[must_use]
-    pub const fn surface(&self) -> Surface {
+    pub(crate) const fn surface(&self) -> Surface {
         self.surface
     }
 
     #[must_use]
-    pub fn caller(&self) -> Option<&str> {
+    pub(crate) fn caller(&self) -> Option<&str> {
         self.caller.as_deref()
     }
 
     #[must_use]
-    pub fn request_id(&self) -> Option<&str> {
+    pub(crate) fn request_id(&self) -> Option<&str> {
         self.request_id.as_deref()
     }
 
     #[must_use]
-    pub const fn trace(&self) -> Option<&TraceContext> {
+    pub(crate) const fn trace(&self) -> Option<&TraceContext> {
         self.trace.as_ref()
     }
 }
@@ -350,11 +345,13 @@ mod tests {
         assert_eq!(identity.request_id(), None);
         assert!(identity.trace().is_none());
         assert_eq!(identity.surface(), Surface::Rest);
-        assert_eq!(CallIdentity::stdio().surface().label(), "stdio");
+        assert_eq!(CallIdentity::new(Surface::Stdio).surface().label(), "stdio");
         assert_eq!(CallIdentity::cli().surface(), Surface::Cli);
         assert_eq!(CallIdentity::cli().surface().label(), "cli");
         assert_eq!(
-            CallIdentity::stdio().with_surface(Surface::Http).surface(),
+            CallIdentity::new(Surface::Stdio)
+                .with_surface(Surface::Http)
+                .surface(),
             Surface::Http
         );
     }

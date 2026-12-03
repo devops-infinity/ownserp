@@ -77,8 +77,7 @@ impl SerperClient {
         })
     }
 
-    #[doc(hidden)]
-    pub fn with_base_url(settings: &Settings, base_url: &str) -> Result<Self> {
+    pub(crate) fn with_base_url(settings: &Settings, base_url: &str) -> Result<Self> {
         let parsed =
             Url::parse(base_url).map_err(|error| Error::Config(format!("base URL: {error}")))?;
         if !matches!(parsed.scheme(), "http" | "https") {
@@ -102,7 +101,7 @@ impl SerperClient {
         }
     }
 
-    pub async fn post(
+    pub(crate) async fn post(
         &self,
         endpoint: Endpoint,
         body: &Value,
@@ -136,7 +135,7 @@ impl SerperClient {
         .await
     }
 
-    pub async fn get(
+    pub(crate) async fn get(
         &self,
         endpoint: Endpoint,
         query: &[(&str, String)],

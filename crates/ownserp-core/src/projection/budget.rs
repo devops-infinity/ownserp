@@ -34,7 +34,7 @@ fn fits_budget(value: &Value, max_bytes: usize) -> bool {
     within(byte_len(value), max_bytes)
 }
 
-pub fn fit_to_budget(mut envelope: Value, max_bytes: usize) -> Value {
+pub(crate) fn fit_to_budget(mut envelope: Value, max_bytes: usize) -> Value {
     if fits_budget(&envelope, max_bytes) {
         return envelope;
     }

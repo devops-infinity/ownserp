@@ -17,14 +17,13 @@ use crate::token_store::{TokenStore, name_clash_message};
 use crate::types::{ApiKeySource, PackTier, TimeFilter};
 use crate::utc::unix_now;
 
+pub(crate) use dirs::default_data_dir;
 pub(crate) use dirs::process_env;
-pub use dirs::{default_config_dir, default_data_dir};
 pub use keychain::{
-    KEYRING_SERVICE, KEYRING_USER, KeychainDeletion, KeychainLookup, keychain_delete, keychain_get,
-    keychain_lookup, keychain_set,
+    KeychainDeletion, KeychainLookup, keychain_delete, keychain_lookup, keychain_set,
 };
 pub(crate) use network::bind_host;
-pub use network::bind_is_loopback;
+pub(crate) use network::bind_is_loopback;
 pub(crate) use tokens::{MAX_TOKEN_NAME_CHARS, read_private_text, valid_token_name};
 
 const MIN_BEARER_TOKEN_CHARS: usize = 32;
@@ -524,7 +523,7 @@ impl Settings {
         self.access.token_store.as_deref()
     }
 
-    pub fn allowed_hosts(&self) -> Option<&[String]> {
+    pub(crate) fn allowed_hosts(&self) -> Option<&[String]> {
         self.access.allowed_hosts.as_deref()
     }
 
@@ -536,7 +535,7 @@ impl Settings {
         self.costs.pack
     }
 
-    pub fn usd_per_1k(&self) -> Option<f64> {
+    pub(crate) fn usd_per_1k(&self) -> Option<f64> {
         self.costs.usd_per_1k
     }
 
@@ -552,7 +551,7 @@ impl Settings {
         &self.costs.ledger_dir
     }
 
-    pub fn per_call_credit_ceiling(&self) -> Option<u32> {
+    pub(crate) fn per_call_credit_ceiling(&self) -> Option<u32> {
         self.costs.per_call_credit_ceiling
     }
 
@@ -611,19 +610,11 @@ impl Settings {
         self.tools.default_freshness
     }
 
-    pub fn auto_resolve_links(&self) -> bool {
+    pub(crate) fn auto_resolve_links(&self) -> bool {
         self.tools.auto_resolve_links
     }
 
-    pub fn in_container(&self) -> bool {
-        self.in_container
-    }
-
-    pub fn profile_path(&self) -> Option<&Path> {
-        self.profile_path.as_deref()
-    }
-
-    pub fn masked_key(&self) -> String {
+    pub(crate) fn masked_key(&self) -> String {
         match self.api_key.as_ref() {
             Some(key) => mask(key.expose_secret()),
             None => "<unset>".to_owned(),
@@ -868,7 +859,7 @@ const fn pack_name(pack: PackTier) -> &'static str {
     }
 }
 
-pub fn mask(secret: &str) -> String {
+pub(crate) fn mask(secret: &str) -> String {
     let count = secret.chars().count();
     if count <= 4 {
         return "****".to_owned();
@@ -1102,7 +1093,7 @@ mod tests {
             base_overrides(),
         )
         .expect("settings");
-        assert!(settings.in_container());
+        assert!(settings.in_container);
     }
 
     #[test]

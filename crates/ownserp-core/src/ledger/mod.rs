@@ -34,17 +34,17 @@ const ARGS_KEY_FILE: &str = "args.key";
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ToolTotals {
     pub calls: u64,
-    pub credits: u64,
-    pub tokens: u64,
-    pub cache_hits: u64,
+    pub(crate) credits: u64,
+    pub(crate) tokens: u64,
+    pub(crate) cache_hits: u64,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Totals {
     pub calls: u64,
     pub credits: u64,
-    pub tokens: u64,
-    pub tokens_saved: u64,
+    pub(crate) tokens: u64,
+    pub(crate) tokens_saved: u64,
     pub cache_hits: u64,
     pub per_tool: BTreeMap<String, ToolTotals>,
 }
@@ -67,14 +67,14 @@ pub struct CallRecord {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
-pub enum CallStatus {
+pub(crate) enum CallStatus {
     Ok,
     Cache,
     Error(&'static str),
 }
 
 impl CallStatus {
-    pub fn of_error(error: &Error) -> Self {
+    pub(crate) fn of_error(error: &Error) -> Self {
         Self::Error(error.code())
     }
 }
@@ -98,23 +98,23 @@ impl From<CallStatus> for String {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LedgerRow {
     pub seq: u64,
-    pub ts_unix: u64,
-    pub tool: String,
-    pub endpoint: String,
-    pub args_hash: String,
-    pub credits_estimated: u32,
-    pub credits_actual: Option<u32>,
-    pub batch_multiplier: u32,
-    pub duration_ms: u64,
-    pub status: String,
-    pub response_bytes: u64,
-    pub tokens: u64,
-    pub tokens_saved: u64,
-    pub cache_hit: bool,
+    pub(crate) ts_unix: u64,
+    pub(crate) tool: String,
+    pub(crate) endpoint: String,
+    pub(crate) args_hash: String,
+    pub(crate) credits_estimated: u32,
+    pub(crate) credits_actual: Option<u32>,
+    pub(crate) batch_multiplier: u32,
+    pub(crate) duration_ms: u64,
+    pub(crate) status: String,
+    pub(crate) response_bytes: u64,
+    pub(crate) tokens: u64,
+    pub(crate) tokens_saved: u64,
+    pub(crate) cache_hit: bool,
     #[serde(default, skip_serializing_if = "is_zero")]
-    pub v: u64,
+    pub(crate) v: u64,
     pub prev: String,
-    pub hash: String,
+    pub(crate) hash: String,
 }
 
 const fn is_zero(value: &u64) -> bool {
@@ -314,28 +314,20 @@ impl LedgerCheck {
     pub const fn is_usable(&self) -> bool {
         self.chain.state.is_usable() && self.reservations.is_usable()
     }
-
-    pub fn next_steps(&self) -> Vec<&str> {
-        let mut steps = vec![self.chain.next_step.as_str()];
-        if !matches!(self.reservations, ReservationState::Absent) {
-            steps.push(self.reservations.next_step());
-        }
-        steps
-    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
-pub struct BudgetView {
-    pub recorded: u64,
-    pub abandoned: u64,
-    pub unrecorded_marked: u64,
-    pub held_here: u64,
-    pub held_elsewhere: u64,
-    pub expired_elsewhere: u64,
-    pub soonest_expiry_secs: Option<u64>,
-    pub budget: Option<u64>,
-    pub remaining: Option<u64>,
+pub(crate) struct BudgetView {
+    pub(crate) recorded: u64,
+    pub(crate) abandoned: u64,
+    pub(crate) unrecorded_marked: u64,
+    pub(crate) held_here: u64,
+    pub(crate) held_elsewhere: u64,
+    pub(crate) expired_elsewhere: u64,
+    pub(crate) soonest_expiry_secs: Option<u64>,
+    pub(crate) budget: Option<u64>,
+    pub(crate) remaining: Option<u64>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -373,7 +365,7 @@ impl BudgetView {
         view
     }
 
-    pub const fn counted(&self) -> u64 {
+    pub(crate) const fn counted(&self) -> u64 {
         self.recorded
             .saturating_add(self.expired_elsewhere)
             .saturating_add(self.held_here)
@@ -482,11 +474,8 @@ impl fmt::Debug for Reservation {
 }
 
 impl Reservation {
-    pub fn credits(&self) -> u32 {
-        self.hold.credits
-    }
-
-    pub fn disarm(&self) {
+    #[cfg(test)]
+    pub(crate) fn disarm(&self) {
         self.hold.release();
     }
 }
@@ -498,7 +487,7 @@ pub struct PendingRow {
 }
 
 impl PendingRow {
-    pub fn write(mut self) -> Result<LedgerRow> {
+    pub(crate) fn write(mut self) -> Result<LedgerRow> {
         match self.row.take() {
             Some((queued, reservation)) => self.ledger.write_row(queued, reservation),
             None => Err(Error::Ledger("no ledger row was written".into())),
@@ -571,7 +560,7 @@ impl Ledger {
         self.append_reserved(record, None)
     }
 
-    pub fn append_reserved(
+    pub(crate) fn append_reserved(
         &self,
         record: CallRecord,
         reservation: Option<Reservation>,
@@ -638,11 +627,11 @@ impl Ledger {
         )
     }
 
-    pub fn budget_view(&self, budget: Option<u64>) -> Result<BudgetView> {
+    pub(crate) fn budget_view(&self, budget: Option<u64>) -> Result<BudgetView> {
         self.inner.budget_view(budget)
     }
 
-    pub fn last_known_budget_view(&self, budget: Option<u64>) -> BudgetView {
+    pub(crate) fn last_known_budget_view(&self, budget: Option<u64>) -> BudgetView {
         let snapshot = self.snapshot();
         BudgetView::new(
             Recorded::of(self.inner.committed_from(snapshot.credits), &snapshot),
@@ -664,7 +653,7 @@ impl Ledger {
         written.is_ok() && self.healthy()
     }
 
-    pub fn committed_credits(&self) -> u64 {
+    pub(crate) fn committed_credits(&self) -> u64 {
         self.inner.committed_from(self.snapshot().credits)
     }
 
@@ -672,7 +661,7 @@ impl Ledger {
         self.inner.queued_credits()
     }
 
-    pub fn queued_oldest_secs(&self) -> Option<u64> {
+    pub(crate) fn queued_oldest_secs(&self) -> Option<u64> {
         self.inner.queued_oldest_secs()
     }
 
@@ -683,7 +672,7 @@ impl Ledger {
             })
     }
 
-    pub fn snapshot(&self) -> Totals {
+    pub(crate) fn snapshot(&self) -> Totals {
         self.inner.snapshot()
     }
 
@@ -695,11 +684,11 @@ impl Ledger {
         self.inner.is_healthy()
     }
 
-    pub fn last_fault(&self) -> Option<String> {
+    pub(crate) fn last_fault(&self) -> Option<String> {
         self.inner.last_fault()
     }
 
-    pub fn fault_remedy(&self) -> &'static str {
+    pub(crate) fn fault_remedy(&self) -> &'static str {
         if self.inner.reservation_fault() {
             "The reservation file calls.reservations.jsonl, which shares held credits between ownserp processes, could not be read or written, so paid calls are refused. If it is damaged, an operator runs `ownserp audit clear-reservations --yes`, or deletes the file by hand; otherwise check the ledger directory's permissions and free space. Readiness returns on the next check once the file can be read and written."
         } else {
@@ -711,7 +700,7 @@ impl Ledger {
         self.inner.lost()
     }
 
-    pub fn lost_credits(&self) -> u64 {
+    pub(crate) fn lost_credits(&self) -> u64 {
         self.inner.lost_credits()
     }
 

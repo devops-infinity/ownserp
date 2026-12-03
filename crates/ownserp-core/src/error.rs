@@ -249,7 +249,7 @@ impl Error {
         }
     }
 
-    pub fn is_unbilled(&self) -> bool {
+    pub(crate) fn is_unbilled(&self) -> bool {
         match self {
             Self::Upstream { status, .. } => refused_before_processing(*status),
             Self::RateLimited { .. } => true,
@@ -285,7 +285,7 @@ impl Error {
         }
     }
 
-    pub fn retry_after_secs(&self) -> Option<u64> {
+    pub(crate) fn retry_after_secs(&self) -> Option<u64> {
         match self {
             Self::Refused { code, .. } if matches!(*code, code::BUSY | code::AUTH_RATE_LIMITED) => {
                 Some(1)
@@ -391,7 +391,7 @@ impl Error {
         Value::Object(body)
     }
 
-    pub fn causes(&self) -> Vec<String> {
+    pub(crate) fn causes(&self) -> Vec<String> {
         let mut chain = Vec::new();
         if let Self::MissingApiKey { cause: Some(cause) } = self {
             chain.push(redact_url_queries(&text::sanitize(cause)));

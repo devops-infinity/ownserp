@@ -11,16 +11,16 @@ use crate::text::cap;
 use crate::types::Preset;
 
 #[derive(Debug, Default)]
-pub struct SearchSections {
-    pub knowledge_graph: Option<KnowledgeGraph>,
-    pub answer_box: Option<AnswerBox>,
-    pub people_also_ask: Option<Vec<PeopleAlsoAsk>>,
-    pub related_searches: Option<Vec<String>>,
-    pub search_parameters: Option<Value>,
-    pub truncated: bool,
+pub(crate) struct SearchSections {
+    pub(crate) knowledge_graph: Option<KnowledgeGraph>,
+    pub(crate) answer_box: Option<AnswerBox>,
+    pub(crate) people_also_ask: Option<Vec<PeopleAlsoAsk>>,
+    pub(crate) related_searches: Option<Vec<String>>,
+    pub(crate) search_parameters: Option<Value>,
+    pub(crate) truncated: bool,
 }
 
-pub fn search_sections(raw: &Value, preset: Preset) -> SearchSections {
+pub(crate) fn search_sections(raw: &Value, preset: Preset) -> SearchSections {
     if preset == Preset::Minimal {
         return SearchSections::default();
     }

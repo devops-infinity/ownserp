@@ -4,24 +4,24 @@ use serde::{Deserialize, Serialize};
 use crate::error::Error;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-pub struct CreditCost(u32);
+pub(crate) struct CreditCost(u32);
 
 impl CreditCost {
-    pub const fn new(credits: u32) -> Self {
+    pub(crate) const fn new(credits: u32) -> Self {
         Self(credits)
     }
 
-    pub const fn get(self) -> u32 {
+    pub(crate) const fn get(self) -> u32 {
         self.0
     }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(try_from = "String", into = "String")]
-pub struct MapViewport(String);
+pub(crate) struct MapViewport(String);
 
 impl MapViewport {
-    pub fn as_str(&self) -> &str {
+    pub(crate) fn as_str(&self) -> &str {
         &self.0
     }
 }
@@ -90,7 +90,7 @@ impl From<MapViewport> for String {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(try_from = "String", into = "String")]
-pub struct LocationQuery(String);
+pub(crate) struct LocationQuery(String);
 
 impl TryFrom<String> for LocationQuery {
     type Error = Error;
@@ -138,7 +138,7 @@ pub enum TimeFilter {
 }
 
 impl TimeFilter {
-    pub const fn as_str(self) -> Option<&'static str> {
+    pub(crate) const fn as_str(self) -> Option<&'static str> {
         match self {
             Self::Hour => Some("qdr:h"),
             Self::Day => Some("qdr:d"),
@@ -149,7 +149,7 @@ impl TimeFilter {
         }
     }
 
-    pub fn from_name(name: &str) -> Option<Self> {
+    pub(crate) fn from_name(name: &str) -> Option<Self> {
         match name.trim().to_ascii_lowercase().as_str() {
             "hour" => Some(Self::Hour),
             "day" => Some(Self::Day),
@@ -161,7 +161,7 @@ impl TimeFilter {
         }
     }
 
-    pub const fn name(self) -> &'static str {
+    pub(crate) const fn name(self) -> &'static str {
         match self {
             Self::Hour => "hour",
             Self::Day => "day",
@@ -176,7 +176,7 @@ impl TimeFilter {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema, Default)]
 #[serde(rename_all = "lowercase")]
 #[non_exhaustive]
-pub enum Preset {
+pub(crate) enum Preset {
     Minimal,
     #[default]
     Standard,
@@ -186,7 +186,7 @@ pub enum Preset {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema, Default)]
 #[serde(rename_all = "lowercase")]
 #[non_exhaustive]
-pub enum TextMode {
+pub(crate) enum TextMode {
     #[default]
     Summary,
     Full,
@@ -205,7 +205,7 @@ pub enum PackTier {
 }
 
 impl PackTier {
-    pub const fn usd_per_1k(self) -> Option<f64> {
+    pub(crate) const fn usd_per_1k(self) -> Option<f64> {
         match self {
             Self::Starter => Some(1.00),
             Self::Standard => Some(0.75),
@@ -222,16 +222,6 @@ pub enum ApiKeySource {
     Environment,
     Keychain,
     Missing,
-}
-
-impl ApiKeySource {
-    pub const fn label(self) -> &'static str {
-        match self {
-            Self::Environment => "environment",
-            Self::Keychain => "keychain",
-            Self::Missing => "missing",
-        }
-    }
 }
 
 #[cfg(test)]

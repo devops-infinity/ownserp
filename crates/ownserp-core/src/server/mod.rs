@@ -89,7 +89,7 @@ impl Metrics {
         )
     }
 
-    pub fn per_tool(&self) -> BTreeMap<String, u64> {
+    pub(crate) fn per_tool(&self) -> BTreeMap<String, u64> {
         lock(&self.per_tool).clone()
     }
 }
@@ -114,7 +114,10 @@ impl OwnserpHandler {
         Self::with_deadline(settings, None)
     }
 
-    pub fn with_deadline(settings: Settings, call_deadline: Option<Duration>) -> Result<Self> {
+    pub(crate) fn with_deadline(
+        settings: Settings,
+        call_deadline: Option<Duration>,
+    ) -> Result<Self> {
         let tools = tools::definitions(&settings)?;
         Self::assemble(ToolContext::new(settings)?, tools, call_deadline)
     }
@@ -215,7 +218,7 @@ impl OwnserpHandler {
         Arc::clone(&self.metrics)
     }
 
-    pub fn cancellation_token(&self) -> CancellationToken {
+    pub(crate) fn cancellation_token(&self) -> CancellationToken {
         self.shutdown.clone()
     }
 }

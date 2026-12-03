@@ -8,8 +8,8 @@ use secrecy::{ExposeSecret, SecretString};
 
 use crate::error::{Error, Result};
 
-pub const KEYRING_SERVICE: &str = "ownserp";
-pub const KEYRING_USER: &str = "serper-api-key";
+const KEYRING_SERVICE: &str = "ownserp";
+const KEYRING_USER: &str = "serper-api-key";
 
 pub(super) const KEYCHAIN_DEADLINE: Duration = Duration::from_secs(5);
 
@@ -28,7 +28,7 @@ pub enum KeychainLookup {
     Failed(String),
 }
 
-pub fn keychain_get() -> Result<Option<SecretString>> {
+pub(crate) fn keychain_get() -> Result<Option<SecretString>> {
     let entry = keyring::Entry::new(KEYRING_SERVICE, KEYRING_USER)
         .map_err(|error| Error::keychain("using the OS keychain", error))?;
     match entry.get_password() {

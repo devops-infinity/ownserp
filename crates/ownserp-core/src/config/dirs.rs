@@ -5,11 +5,7 @@ use super::resolve::{Resolver, setting_env};
 use crate::error::{Error, Result};
 use crate::token_store::TOKEN_STORE_FILE;
 
-pub fn default_config_dir() -> PathBuf {
-    config_dir_from(&process_env).unwrap_or_else(|| PathBuf::from("."))
-}
-
-pub fn default_data_dir() -> PathBuf {
+pub(crate) fn default_data_dir() -> PathBuf {
     data_dir_from(&process_env).unwrap_or_else(|| PathBuf::from("."))
 }
 

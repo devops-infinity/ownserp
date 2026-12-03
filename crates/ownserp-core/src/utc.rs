@@ -20,7 +20,7 @@ pub fn rfc3339(seconds: u64) -> String {
     )
 }
 
-pub fn parse_rfc3339(text: &str) -> Option<u64> {
+pub(crate) fn parse_rfc3339(text: &str) -> Option<u64> {
     let bytes = text.as_bytes();
     let shape_ok = bytes.len() == 20
         && bytes.iter().enumerate().all(|(index, byte)| match index {

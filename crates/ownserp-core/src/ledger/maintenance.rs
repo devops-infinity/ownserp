@@ -815,11 +815,8 @@ mod tests {
             reservations: inspect_reservations(&path, Timing::STANDARD),
         };
         assert_eq!(check.chain.state, state, "{case}");
-        assert!(!check.next_steps().is_empty(), "{case}");
-        assert!(
-            check.next_steps().iter().all(|step| !step.is_empty()),
-            "{case}"
-        );
+        assert!(!check.chain.next_step.is_empty(), "{case}");
+        assert!(!check.reservations.next_step().is_empty(), "{case}");
         let board_usable = !matches!(board, Board::Damaged);
         assert_eq!(
             check.is_usable(),
@@ -829,9 +826,9 @@ mod tests {
         if !board_usable {
             assert!(
                 check
-                    .next_steps()
-                    .iter()
-                    .any(|step| step.contains("clear-reservations")),
+                    .reservations
+                    .next_step()
+                    .contains("clear-reservations"),
                 "{case}"
             );
         }

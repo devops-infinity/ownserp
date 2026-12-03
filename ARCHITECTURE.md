@@ -20,7 +20,7 @@ The boundary is the central rule. Behavior lives in `ownserp-core`. The binary p
 - `crates/ownserp/src/main.rs` installs the panic hook, sets up logging, and dispatches the command tree.
 - `crates/ownserp/src/cli.rs` defines every built-in command and its flags, and adds one subcommand per tool.
 - `crates/ownserp/src/serve.rs` loads the settings and starts `serve_stdio` or `serve_http`.
-- `crates/ownserp-core/src/lib.rs` lists the public API of the library.
+- `crates/ownserp-core/src/lib.rs` lists the public API of the library. It exports only what the binary and the crate's integration tests use; every other item stays `pub(crate)` or private.
 
 ### Tools and the registry
 

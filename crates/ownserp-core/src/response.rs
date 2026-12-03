@@ -4,411 +4,411 @@ use serde_json::Value;
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
-pub struct CostInfo {
-    pub credits: u32,
+pub(crate) struct CostInfo {
+    pub(crate) credits: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub usd: Option<f64>,
-    pub session_credits: u64,
+    pub(crate) usd: Option<f64>,
+    pub(crate) session_credits: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub session_usd: Option<f64>,
+    pub(crate) session_usd: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub cache_hit: Option<bool>,
+    pub(crate) cache_hit: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub cached_age_secs: Option<u64>,
+    pub(crate) cached_age_secs: Option<u64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct OrganicItem {
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub title: Option<String>,
+    pub(crate) title: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub link: Option<String>,
+    pub(crate) link: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub displayed_link: Option<String>,
+    pub(crate) displayed_link: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub snippet: Option<String>,
+    pub(crate) snippet: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub position: Option<u32>,
+    pub(crate) position: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub date: Option<String>,
+    pub(crate) date: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub sitelinks: Option<Vec<Value>>,
+    pub(crate) sitelinks: Option<Vec<Value>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub attributes: Option<Value>,
+    pub(crate) attributes: Option<Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub truncated: Option<bool>,
+    pub(crate) truncated: Option<bool>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
-pub struct ResolvedLink {
+pub(crate) struct ResolvedLink {
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub link: Option<String>,
+    pub(crate) link: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub resolved: Option<String>,
+    pub(crate) resolved: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
-pub struct ResolveOutput {
-    pub results: Vec<ResolvedLink>,
+pub(crate) struct ResolveOutput {
+    pub(crate) results: Vec<ResolvedLink>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub retry_after: Option<u64>,
-    pub cost: CostInfo,
+    pub(crate) retry_after: Option<u64>,
+    pub(crate) cost: CostInfo,
     #[serde(default)]
-    pub truncated: bool,
+    pub(crate) truncated: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
-pub struct ImageItem {
+pub(crate) struct ImageItem {
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub title: Option<String>,
+    pub(crate) title: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub image_url: Option<String>,
+    pub(crate) image_url: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub thumbnail_url: Option<String>,
+    pub(crate) thumbnail_url: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub image_width: Option<u32>,
+    pub(crate) image_width: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub image_height: Option<u32>,
+    pub(crate) image_height: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub thumbnail_width: Option<u32>,
+    pub(crate) thumbnail_width: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub thumbnail_height: Option<u32>,
+    pub(crate) thumbnail_height: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub source: Option<String>,
+    pub(crate) source: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub domain: Option<String>,
+    pub(crate) domain: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub google_url: Option<String>,
+    pub(crate) google_url: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub link: Option<String>,
+    pub(crate) link: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub position: Option<u32>,
+    pub(crate) position: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub truncated: Option<bool>,
+    pub(crate) truncated: Option<bool>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
-pub struct NewsItem {
+pub(crate) struct NewsItem {
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub title: Option<String>,
+    pub(crate) title: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub link: Option<String>,
+    pub(crate) link: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub snippet: Option<String>,
+    pub(crate) snippet: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub date: Option<String>,
+    pub(crate) date: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub source: Option<String>,
+    pub(crate) source: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub image_url: Option<String>,
+    pub(crate) image_url: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub position: Option<u32>,
+    pub(crate) position: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub truncated: Option<bool>,
+    pub(crate) truncated: Option<bool>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
-pub struct PlaceItem {
+pub(crate) struct PlaceItem {
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub title: Option<String>,
+    pub(crate) title: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub address: Option<String>,
+    pub(crate) address: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub latitude: Option<f64>,
+    pub(crate) latitude: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub longitude: Option<f64>,
+    pub(crate) longitude: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub rating: Option<f64>,
+    pub(crate) rating: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub rating_count: Option<u64>,
+    pub(crate) rating_count: Option<u64>,
     #[serde(rename = "type", default, skip_serializing_if = "Option::is_none")]
-    pub kind: Option<String>,
+    pub(crate) kind: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub phone: Option<String>,
+    pub(crate) phone: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub price_level: Option<String>,
+    pub(crate) price_level: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub place_id: Option<String>,
+    pub(crate) place_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub fid: Option<String>,
+    pub(crate) fid: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub opening_hours: Option<Value>,
+    pub(crate) opening_hours: Option<Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub thumbnail_url: Option<String>,
+    pub(crate) thumbnail_url: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub website: Option<String>,
+    pub(crate) website: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub cid: Option<String>,
+    pub(crate) cid: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub category: Option<String>,
+    pub(crate) category: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub description: Option<String>,
+    pub(crate) description: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub types: Option<Vec<String>>,
+    pub(crate) types: Option<Vec<String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub position: Option<u32>,
+    pub(crate) position: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub truncated: Option<bool>,
+    pub(crate) truncated: Option<bool>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
-pub struct VideoItem {
+pub(crate) struct VideoItem {
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub title: Option<String>,
+    pub(crate) title: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub link: Option<String>,
+    pub(crate) link: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub snippet: Option<String>,
+    pub(crate) snippet: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub duration: Option<String>,
+    pub(crate) duration: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub channel: Option<String>,
+    pub(crate) channel: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub channel_link: Option<String>,
+    pub(crate) channel_link: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub source: Option<String>,
+    pub(crate) source: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub date: Option<String>,
+    pub(crate) date: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub image_url: Option<String>,
+    pub(crate) image_url: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub position: Option<u32>,
+    pub(crate) position: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub truncated: Option<bool>,
+    pub(crate) truncated: Option<bool>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
-pub struct ShoppingItem {
+pub(crate) struct ShoppingItem {
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub title: Option<String>,
+    pub(crate) title: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub price: Option<String>,
+    pub(crate) price: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub link: Option<String>,
+    pub(crate) link: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub source: Option<String>,
+    pub(crate) source: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub delivery: Option<String>,
+    pub(crate) delivery: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub image_url: Option<String>,
+    pub(crate) image_url: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub rating: Option<f64>,
+    pub(crate) rating: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub rating_count: Option<u64>,
+    pub(crate) rating_count: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub product_id: Option<String>,
+    pub(crate) product_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub position: Option<u32>,
+    pub(crate) position: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub truncated: Option<bool>,
+    pub(crate) truncated: Option<bool>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
-pub struct ScholarItem {
+pub(crate) struct ScholarItem {
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub id: Option<String>,
+    pub(crate) id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub title: Option<String>,
+    pub(crate) title: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub link: Option<String>,
+    pub(crate) link: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub snippet: Option<String>,
+    pub(crate) snippet: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub publication_info: Option<String>,
+    pub(crate) publication_info: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub year: Option<String>,
+    pub(crate) year: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub cited_by: Option<u64>,
+    pub(crate) cited_by: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub pdf_url: Option<String>,
+    pub(crate) pdf_url: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub cluster_id: Option<String>,
+    pub(crate) cluster_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub versions: Option<Vec<Value>>,
+    pub(crate) versions: Option<Vec<Value>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub position: Option<u32>,
+    pub(crate) position: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub truncated: Option<bool>,
+    pub(crate) truncated: Option<bool>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
-pub struct PatentItem {
+pub(crate) struct PatentItem {
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub title: Option<String>,
+    pub(crate) title: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub link: Option<String>,
+    pub(crate) link: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub snippet: Option<String>,
+    pub(crate) snippet: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub assignee: Option<String>,
+    pub(crate) assignee: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub inventor: Option<String>,
+    pub(crate) inventor: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub language: Option<String>,
+    pub(crate) language: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub publication_date: Option<String>,
+    pub(crate) publication_date: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub publication_number: Option<String>,
+    pub(crate) publication_number: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub filing_date: Option<String>,
+    pub(crate) filing_date: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub grant_date: Option<String>,
+    pub(crate) grant_date: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub priority_date: Option<String>,
+    pub(crate) priority_date: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub figures: Option<Vec<Value>>,
+    pub(crate) figures: Option<Vec<Value>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub position: Option<u32>,
+    pub(crate) position: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub truncated: Option<bool>,
+    pub(crate) truncated: Option<bool>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
-pub struct Suggestion {
-    pub value: String,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "camelCase")]
-pub struct ReviewItem {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub rating: Option<f64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub date: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub snippet: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub author: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub title: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub position: Option<u32>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub truncated: Option<bool>,
+pub(crate) struct Suggestion {
+    pub(crate) value: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
-pub struct LensItem {
+pub(crate) struct ReviewItem {
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub title: Option<String>,
+    pub(crate) rating: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub image_url: Option<String>,
+    pub(crate) date: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub link: Option<String>,
+    pub(crate) snippet: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub source: Option<String>,
+    pub(crate) author: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub thumbnail_url: Option<String>,
+    pub(crate) title: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub position: Option<u32>,
+    pub(crate) position: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub truncated: Option<bool>,
+    pub(crate) truncated: Option<bool>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
-pub struct LocationItem {
+pub(crate) struct LensItem {
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub name: Option<String>,
+    pub(crate) title: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub canonical_name: Option<String>,
+    pub(crate) image_url: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub google_id: Option<String>,
+    pub(crate) link: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub country_code: Option<String>,
+    pub(crate) source: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub target_type: Option<String>,
+    pub(crate) thumbnail_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) position: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) truncated: Option<bool>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct LocationItem {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) canonical_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) google_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) country_code: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) target_type: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct KnowledgeGraph {
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub title: Option<String>,
+    pub(crate) title: Option<String>,
     #[serde(rename = "type", default, skip_serializing_if = "Option::is_none")]
-    pub kind: Option<String>,
+    pub(crate) kind: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub website: Option<String>,
+    pub(crate) website: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub image_url: Option<String>,
+    pub(crate) image_url: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub description: Option<String>,
+    pub(crate) description: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub description_source: Option<String>,
+    pub(crate) description_source: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub description_link: Option<String>,
+    pub(crate) description_link: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub attributes: Option<Value>,
+    pub(crate) attributes: Option<Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub truncated: Option<bool>,
+    pub(crate) truncated: Option<bool>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct AnswerBox {
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub title: Option<String>,
+    pub(crate) title: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub answer: Option<String>,
+    pub(crate) answer: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub snippet: Option<String>,
+    pub(crate) snippet: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub link: Option<String>,
+    pub(crate) link: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub list: Option<Vec<String>>,
+    pub(crate) list: Option<Vec<String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub truncated: Option<bool>,
+    pub(crate) truncated: Option<bool>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct PeopleAlsoAsk {
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub question: Option<String>,
+    pub(crate) question: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub snippet: Option<String>,
+    pub(crate) snippet: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub title: Option<String>,
+    pub(crate) title: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub link: Option<String>,
+    pub(crate) link: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub truncated: Option<bool>,
+    pub(crate) truncated: Option<bool>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
-pub struct Envelope<T> {
-    pub results: Vec<T>,
+pub(crate) struct Envelope<T> {
+    pub(crate) results: Vec<T>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub knowledge_graph: Option<KnowledgeGraph>,
+    pub(crate) knowledge_graph: Option<KnowledgeGraph>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub answer_box: Option<AnswerBox>,
+    pub(crate) answer_box: Option<AnswerBox>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub people_also_ask: Option<Vec<PeopleAlsoAsk>>,
+    pub(crate) people_also_ask: Option<Vec<PeopleAlsoAsk>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub related_searches: Option<Vec<String>>,
+    pub(crate) related_searches: Option<Vec<String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub search_parameters: Option<Value>,
+    pub(crate) search_parameters: Option<Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub next_page_token: Option<String>,
-    pub cost: CostInfo,
+    pub(crate) next_page_token: Option<String>,
+    pub(crate) cost: CostInfo,
     #[serde(default)]
-    pub truncated: bool,
+    pub(crate) truncated: bool,
 }
 
 impl<T> Envelope<T> {
-    pub fn new(results: Vec<T>, cost: CostInfo) -> Self {
+    pub(crate) fn new(results: Vec<T>, cost: CostInfo) -> Self {
         Self {
             results,
             knowledge_graph: None,
@@ -425,104 +425,104 @@ impl<T> Envelope<T> {
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
-pub struct ScrapeOutput {
+pub(crate) struct ScrapeOutput {
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub markdown: Option<String>,
+    pub(crate) markdown: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub text: Option<String>,
+    pub(crate) text: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub title: Option<String>,
+    pub(crate) title: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub credits: Option<u32>,
+    pub(crate) credits: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub images: Option<Vec<String>>,
+    pub(crate) images: Option<Vec<String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub links: Option<Vec<String>>,
+    pub(crate) links: Option<Vec<String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub videos: Option<Vec<String>>,
+    pub(crate) videos: Option<Vec<String>>,
     #[serde(default)]
-    pub truncated: bool,
-    pub cost: CostInfo,
+    pub(crate) truncated: bool,
+    pub(crate) cost: CostInfo,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
-pub struct ToolUsage {
-    pub tool: String,
-    pub calls: u64,
-    pub credits: u64,
-    pub tokens: u64,
-    pub cache_hits: u64,
+pub(crate) struct ToolUsage {
+    pub(crate) tool: String,
+    pub(crate) calls: u64,
+    pub(crate) credits: u64,
+    pub(crate) tokens: u64,
+    pub(crate) cache_hits: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
-pub struct UsageOutput {
-    pub calls: u64,
-    pub credits: u64,
+pub(crate) struct UsageOutput {
+    pub(crate) calls: u64,
+    pub(crate) credits: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub usd: Option<f64>,
-    pub tokens: u64,
-    pub tokens_saved: u64,
-    pub cache_hits: u64,
-    pub per_tool: Vec<ToolUsage>,
+    pub(crate) usd: Option<f64>,
+    pub(crate) tokens: u64,
+    pub(crate) tokens_saved: u64,
+    pub(crate) cache_hits: u64,
+    pub(crate) per_tool: Vec<ToolUsage>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub budget_credits: Option<u64>,
+    pub(crate) budget_credits: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub budget_remaining: Option<u64>,
+    pub(crate) budget_remaining: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub live_balance: Option<u64>,
+    pub(crate) live_balance: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub live_balance_error: Option<String>,
+    pub(crate) live_balance_error: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub ledger: Option<LedgerHealth>,
+    pub(crate) ledger: Option<LedgerHealth>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
-pub struct LedgerHealth {
-    pub healthy: bool,
-    pub queued: u64,
+pub(crate) struct LedgerHealth {
+    pub(crate) healthy: bool,
+    pub(crate) queued: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub queued_oldest_secs: Option<u64>,
-    pub lost: u64,
+    pub(crate) queued_oldest_secs: Option<u64>,
+    pub(crate) lost: u64,
     #[serde(default)]
-    pub lost_credits: u64,
-    pub credits_stale: bool,
+    pub(crate) lost_credits: u64,
+    pub(crate) credits_stale: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
-pub struct BatchEntry {
+pub(crate) struct BatchEntry {
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub query: Option<String>,
-    pub results: Vec<Value>,
+    pub(crate) query: Option<String>,
+    pub(crate) results: Vec<Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub error: Option<String>,
+    pub(crate) error: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
-pub struct BatchOutput {
-    pub entries: Vec<BatchEntry>,
-    pub cost: CostInfo,
+pub(crate) struct BatchOutput {
+    pub(crate) entries: Vec<BatchEntry>,
+    pub(crate) cost: CostInfo,
     #[serde(default)]
-    pub truncated: bool,
+    pub(crate) truncated: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
-pub struct ListOutput<T> {
-    pub results: Vec<T>,
+pub(crate) struct ListOutput<T> {
+    pub(crate) results: Vec<T>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub next_page_token: Option<String>,
-    pub cost: CostInfo,
+    pub(crate) next_page_token: Option<String>,
+    pub(crate) cost: CostInfo,
     #[serde(default)]
-    pub truncated: bool,
+    pub(crate) truncated: bool,
 }
 
 impl<T> ListOutput<T> {
-    pub fn new(results: Vec<T>, cost: CostInfo) -> Self {
+    pub(crate) fn new(results: Vec<T>, cost: CostInfo) -> Self {
         Self {
             results,
             next_page_token: None,
@@ -534,10 +534,10 @@ impl<T> ListOutput<T> {
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
-pub struct StatusOutput {
+pub(crate) struct StatusOutput {
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub status: Option<String>,
+    pub(crate) status: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub info: Option<Value>,
-    pub cost: CostInfo,
+    pub(crate) info: Option<Value>,
+    pub(crate) cost: CostInfo,
 }

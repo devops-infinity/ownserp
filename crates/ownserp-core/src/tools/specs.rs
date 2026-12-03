@@ -18,7 +18,7 @@ pub(crate) const BATCH_TOOL: &str = "batch";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
-pub enum ToolKind {
+pub(crate) enum ToolKind {
     Search,
     Reviews,
     Lens,
@@ -34,15 +34,15 @@ pub enum ToolKind {
 pub struct ToolSpec {
     pub name: &'static str,
     pub title: &'static str,
-    pub description: &'static str,
-    pub kind: ToolKind,
-    pub endpoint: Option<Endpoint>,
+    pub(crate) description: &'static str,
+    pub(crate) kind: ToolKind,
+    pub(crate) endpoint: Option<Endpoint>,
     pub(crate) output_schema: fn() -> Arc<JsonObject>,
 }
 
 impl ToolSpec {
     #[must_use]
-    pub fn rest_path(&self) -> String {
+    pub(crate) fn rest_path(&self) -> String {
         format!("/v1/{}", self.name)
     }
 

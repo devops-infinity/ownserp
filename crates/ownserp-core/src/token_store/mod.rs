@@ -13,8 +13,8 @@ use crate::error::{Error, Result};
 
 pub(crate) use live::{LiveTokens, name_clash_message};
 
-pub const TOKEN_PREFIX: &str = "ownserp_";
-pub const TOKEN_STORE_FILE: &str = "tokens.json";
+pub(crate) const TOKEN_PREFIX: &str = "ownserp_";
+pub(crate) const TOKEN_STORE_FILE: &str = "tokens.json";
 pub const MAX_EXPIRY_DAYS: u32 = 3650;
 const ID_BYTES: usize = 4;
 const SECRET_BYTES: usize = 32;
@@ -145,7 +145,10 @@ impl TokenStore {
             .count()
     }
 
-    pub fn name_clash<'a>(&self, names: impl IntoIterator<Item = &'a str>) -> Option<String> {
+    pub(crate) fn name_clash<'a>(
+        &self,
+        names: impl IntoIterator<Item = &'a str>,
+    ) -> Option<String> {
         names
             .into_iter()
             .find(|name| self.tokens.iter().any(|token| &*token.name == *name))

@@ -11,7 +11,7 @@ pub(crate) fn bind_host(bind: &str) -> &str {
     bind.rsplit_once(':').map_or(bind, |(host, _)| host)
 }
 
-pub fn bind_is_loopback(bind: &str) -> bool {
+pub(crate) fn bind_is_loopback(bind: &str) -> bool {
     let trimmed = bind.trim();
     if let Ok(address) = trimmed.parse::<SocketAddr>() {
         return address.ip().to_canonical().is_loopback();

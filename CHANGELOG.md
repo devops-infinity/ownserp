@@ -81,14 +81,27 @@ The minimum supported Rust version is 1.89. Raising it is recorded in this file 
 - A refused connection is logged at most once every 10 seconds; the rest are counted in `/metrics`.
 - Dependencies: `governor` is gone, the tokio `fs` feature and the reqwest `json` feature are off, and `rustix` (features `fs` and `process`, Unix only) supplies the user id check and the no-follow open flag. No direct `libc` dependency is added.
 - **Breaking (library users only):** the `ownserp-core` Rust API changed. The command line, the tools, and the ledger are not affected.
-  - These public enums are `#[non_exhaustive]`, so a `match` on one needs a `_` arm: `Endpoint`, `Host`, `ToolKind`, `PackTier`, `CallStatus`, `LedgerState`, `SettingSource`, `Surface`, `KeychainLookup`, `KeychainDeletion`, `ApiKeySource`, `TimeFilter`, `Preset`, and `TextMode`.
+  - These public enums are `#[non_exhaustive]`, so a `match` on one needs a `_` arm: `PackTier`, `LedgerState`, `SettingSource`, `KeychainLookup`, `KeychainDeletion`, `ApiKeySource`, and `TimeFilter`.
   - `LedgerState::ALL` is a slice.
-  - `Ledger::pending`, `Ledger::path`, and `ResponseCache::get` return plain values instead of a `Result`.
-  - `args::BatchKind` is `#[non_exhaustive]` too.
+  - `Ledger::pending` and `Ledger::path` return plain values instead of a `Result`.
   - `ScrapeContent`, `Metrics::begin_call`, `Metrics::count_error`, and `Metrics::count_tool_call` are no longer public.
   - `Error` no longer converts from `std::io::Error`, `serde_json::Error`, or `url::ParseError` through `From`.
   - `Error::ConnectFailed` holds `source`, the boxed transport error, instead of `message: String`, and keeps it as a cause in the error body. Build it with `Error::connect_failed(error)`.
-  - New public items: `ERROR_CODES`, the list of every `ownserp.*` code; `Error::connect_failed`; `Settings::UNCAPPED_SPEND_WARNING`, `Settings::spending_is_capped` (true only when `session_budget_credits` is set), `Settings::per_call_ceiling_warning`, `Settings::removed_variables` (each old variable with its replacement, or `None` when it has none), `Settings::rate_limit_per_minute`; `Ledger::inspect`, `Ledger::inspect_reservations`, `Ledger::check`, `Ledger::recover_if_unhealthy`, `Ledger::committed_credits`, `Ledger::queued_oldest_secs`, `Ledger::budget_view`, `Ledger::last_known_budget_view`, `Ledger::pending_row`, `Ledger::fault_remedy`, `Ledger::flush`; `args_key_path`, `ledger_file_path`, `removable_files`, `reservation_files`, `clear_reservations`; and the types `CallStatus`, `LedgerState`, `LedgerInspection`, `LedgerCheck`, `ReservationState`, `BudgetView`, and `PendingRow`. `SerperClient`, `ToolContext`, and `OwnserpHandler` implement `Debug`.
+  - New public items: `ERROR_CODES`, the list of every `ownserp.*` code; `Error::connect_failed`; `Settings::UNCAPPED_SPEND_WARNING`, `Settings::spending_is_capped` (true only when `session_budget_credits` is set), `Settings::per_call_ceiling_warning`, `Settings::removed_variables` (each old variable with its replacement, or `None` when it has none), `Settings::rate_limit_per_minute`; `Ledger::inspect`, `Ledger::inspect_reservations`, `Ledger::check`, `Ledger::recover_if_unhealthy`, `Ledger::pending_row`, `Ledger::flush`; `args_key_path`, `ledger_file_path`, `removable_files`, `reservation_files`, `clear_reservations`; and the types `LedgerState`, `LedgerInspection`, `LedgerCheck`, `ReservationState`, and `PendingRow`. `SerperClient`, `ToolContext`, and `OwnserpHandler` implement `Debug`.
+- **Breaking (library users only):** the `ownserp-core` public API is now only what the `ownserp` binary and the crate's own integration tests use. Every other item is private to the crate, and no re-export of a removed name is kept. These names are gone from the crate root:
+  - `audit`: `Surface`.
+  - `cache`: `CachedBody` and `ResponseCache`.
+  - `config`: `KEYRING_SERVICE`, `KEYRING_USER`, `bind_is_loopback`, `default_config_dir`, `default_data_dir`, `keychain_get`, and `mask`.
+  - `cost`: `BATCH_MULTIPLIER`, `Endpoint`, `Host`, `usd_for_call`, and `usd_for_credits`.
+  - `ledger`: `BudgetView` and `CallStatus`.
+  - `projection`: `SearchSections`, `fit_to_budget`, `search_sections`, and `summary_text`.
+  - `response`: `BatchEntry`, `BatchOutput`, `CostInfo`, `Envelope`, `ImageItem`, `LedgerHealth`, `LensItem`, `ListOutput`, `LocationItem`, `NewsItem`, `PatentItem`, `PlaceItem`, `ResolveOutput`, `ResolvedLink`, `ReviewItem`, `ScholarItem`, `ScrapeOutput`, `ShoppingItem`, `StatusOutput`, `Suggestion`, `ToolUsage`, `UsageOutput`, and `VideoItem`.
+  - `token_store`: `TOKEN_PREFIX` and `TOKEN_STORE_FILE`.
+  - `tools`: the `args` module with every argument struct, and `ToolKind`.
+  - `types`: `CreditCost`, `LocationQuery`, `MapViewport`, `Preset`, and `TextMode`.
+  - `utc`: `parse_rfc3339`.
+  - The crate root: `APP_NAME`.
+  - Methods and fields of the kept types that neither the binary nor the tests use are private too, such as `CallIdentity::new`, `Ledger::budget_view`, `Ledger::committed_credits`, `Ledger::fault_remedy`, `Settings::allowed_hosts`, `Settings::masked_key`, the fields of `ToolSpec` other than `name` and `title`, and the fields of `LedgerRow` other than `seq`. `default_config_dir`, `CallIdentity::stdio`, `Settings::in_container`, `Settings::profile_path`, `LedgerCheck::next_steps`, `Reservation::credits`, and `ApiKeySource::label` had no caller and are deleted.
 
 ### Fixed
 

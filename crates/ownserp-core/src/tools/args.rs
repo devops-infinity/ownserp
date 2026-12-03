@@ -65,46 +65,50 @@ presented_args!(SearchArgs, ReviewsArgs, LensArgs, ScrapeArgs, BatchArgs);
 
 #[derive(Debug, Clone, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
-pub struct SearchArgs {
+pub(crate) struct SearchArgs {
     #[schemars(description = QUERY, length(min = 1, max = MAX_QUERY_CHARS))]
-    pub q: String,
+    pub(crate) q: String,
     #[serde(default)]
     #[schemars(description = COUNTRY, length(min = 2, max = 2))]
-    pub gl: Option<String>,
+    pub(crate) gl: Option<String>,
     #[serde(default)]
     #[schemars(description = LANGUAGE, length(min = 2, max = 7))]
-    pub hl: Option<String>,
+    pub(crate) hl: Option<String>,
     #[serde(default)]
     #[schemars(description = RESULT_COUNT, range(min = 1, max = MAX_RESULT_NUM))]
-    pub num: Option<u8>,
+    pub(crate) num: Option<u8>,
     #[serde(default)]
     #[schemars(description = PAGE, range(min = 1))]
-    pub page: Option<u32>,
+    pub(crate) page: Option<u32>,
     #[serde(default)]
     #[schemars(description = TIME_WINDOW)]
-    pub tbs: Option<TimeFilter>,
+    pub(crate) tbs: Option<TimeFilter>,
     #[serde(default)]
     #[schemars(description = AUTOCORRECT)]
-    pub autocorrect: Option<bool>,
+    pub(crate) autocorrect: Option<bool>,
     #[serde(default)]
     #[schemars(description = RESOLVE_LINKS)]
-    pub resolve_links: Option<bool>,
+    pub(crate) resolve_links: Option<bool>,
     #[serde(default)]
     #[schemars(description = LOCATION, length(min = 1, max = 256))]
-    pub location: Option<String>,
+    pub(crate) location: Option<String>,
     #[serde(default)]
     #[schemars(description = VIEWPORT)]
-    pub ll: Option<MapViewport>,
+    pub(crate) ll: Option<MapViewport>,
     #[serde(default)]
     #[schemars(description = FIELDS)]
-    pub fields: Option<Preset>,
+    pub(crate) fields: Option<Preset>,
     #[serde(default)]
     #[schemars(description = RESULT_TEXT)]
-    pub result_text: Option<TextMode>,
+    pub(crate) result_text: Option<TextMode>,
 }
 
 impl SearchArgs {
-    pub fn body(&self, endpoint: Endpoint, default_freshness: Option<TimeFilter>) -> Result<Value> {
+    pub(crate) fn body(
+        &self,
+        endpoint: Endpoint,
+        default_freshness: Option<TimeFilter>,
+    ) -> Result<Value> {
         let fields = QueryFields {
             q: &self.q,
             gl: self.gl.as_ref(),
@@ -274,65 +278,65 @@ fn validate_language(raw: &str, field: &str) -> Result<String> {
 
 #[derive(Debug, Clone, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
-pub struct ReviewsArgs {
+pub(crate) struct ReviewsArgs {
     #[serde(default)]
     #[schemars(
         description = "Google cid of the place; pass exactly one of cid, fid, or placeId.",
         length(min = 1, max = MAX_IDENTIFIER_CHARS)
     )]
-    pub cid: Option<String>,
+    pub(crate) cid: Option<String>,
     #[serde(default)]
     #[schemars(
         description = "Google fid of the place; pass exactly one of cid, fid, or placeId.",
         length(min = 1, max = MAX_IDENTIFIER_CHARS)
     )]
-    pub fid: Option<String>,
+    pub(crate) fid: Option<String>,
     #[serde(default)]
     #[schemars(
         description = "Place ID from the places or maps tool; pass exactly one of cid, fid, or placeId.",
         length(min = 1, max = MAX_IDENTIFIER_CHARS)
     )]
-    pub place_id: Option<String>,
+    pub(crate) place_id: Option<String>,
     #[serde(default)]
     #[schemars(description = COUNTRY, length(min = 2, max = 2))]
-    pub gl: Option<String>,
+    pub(crate) gl: Option<String>,
     #[serde(default)]
     #[schemars(description = LANGUAGE, length(min = 2, max = 7))]
-    pub hl: Option<String>,
+    pub(crate) hl: Option<String>,
     #[serde(default)]
     #[schemars(
         description = "Cursor from the nextPageToken of the previous page.",
         length(min = 1, max = MAX_IDENTIFIER_CHARS)
     )]
-    pub next_page_token: Option<String>,
+    pub(crate) next_page_token: Option<String>,
     #[serde(default)]
     #[schemars(
         description = "Review order, passed to Serper unchanged, such as newest.",
         length(min = 1, max = MAX_IDENTIFIER_CHARS)
     )]
-    pub sort_by: Option<String>,
+    pub(crate) sort_by: Option<String>,
     #[serde(default)]
     #[schemars(
         description = "Review topic ID, passed to Serper unchanged, to narrow the reviews to one topic.",
         length(min = 1, max = MAX_IDENTIFIER_CHARS)
     )]
-    pub topic_id: Option<String>,
+    pub(crate) topic_id: Option<String>,
     #[serde(default)]
     #[schemars(
         description = "Number of reviews to ask for, 1 to 100.",
         range(min = 1, max = MAX_RESULT_NUM)
     )]
-    pub num: Option<u8>,
+    pub(crate) num: Option<u8>,
     #[serde(default)]
     #[schemars(description = FIELDS)]
-    pub fields: Option<Preset>,
+    pub(crate) fields: Option<Preset>,
     #[serde(default)]
     #[schemars(description = RESULT_TEXT)]
-    pub result_text: Option<TextMode>,
+    pub(crate) result_text: Option<TextMode>,
 }
 
 impl ReviewsArgs {
-    pub fn body(&self) -> Result<Value> {
+    pub(crate) fn body(&self) -> Result<Value> {
         let identifiers = [&self.cid, &self.fid, &self.place_id]
             .iter()
             .filter(|value| value.is_some())
@@ -378,28 +382,28 @@ fn identifier(raw: &str, field: &str) -> Result<String> {
 
 #[derive(Debug, Clone, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
-pub struct LensArgs {
+pub(crate) struct LensArgs {
     #[schemars(
         description = "Public http or https URL of the image, up to 2048 characters.",
         length(min = 1, max = MAX_URL_CHARS)
     )]
-    pub url: String,
+    pub(crate) url: String,
     #[serde(default)]
     #[schemars(description = COUNTRY, length(min = 2, max = 2))]
-    pub gl: Option<String>,
+    pub(crate) gl: Option<String>,
     #[serde(default)]
     #[schemars(description = LANGUAGE, length(min = 2, max = 7))]
-    pub hl: Option<String>,
+    pub(crate) hl: Option<String>,
     #[serde(default)]
     #[schemars(description = FIELDS)]
-    pub fields: Option<Preset>,
+    pub(crate) fields: Option<Preset>,
     #[serde(default)]
     #[schemars(description = RESULT_TEXT)]
-    pub result_text: Option<TextMode>,
+    pub(crate) result_text: Option<TextMode>,
 }
 
 impl LensArgs {
-    pub fn body(&self) -> Result<Value> {
+    pub(crate) fn body(&self) -> Result<Value> {
         let mut body = Map::new();
         body.insert("url".to_owned(), Value::String(valid_url(&self.url)?));
         insert_text(&mut body, "gl", self.gl.as_ref(), validate_code)?;
@@ -410,34 +414,34 @@ impl LensArgs {
 
 #[derive(Debug, Clone, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
-pub struct ScrapeArgs {
+pub(crate) struct ScrapeArgs {
     #[schemars(
         description = "Public http or https URL of the page, up to 2048 characters.",
         length(min = 1, max = MAX_URL_CHARS)
     )]
-    pub url: String,
+    pub(crate) url: String,
     #[serde(default)]
     #[schemars(description = "Return the page as Markdown; defaults to true.")]
-    pub include_markdown: Option<bool>,
+    pub(crate) include_markdown: Option<bool>,
     #[serde(default)]
     #[schemars(description = "Also return the images on the page; defaults to false.")]
-    pub include_images: Option<bool>,
+    pub(crate) include_images: Option<bool>,
     #[serde(default)]
     #[schemars(description = "Also return the links on the page; defaults to false.")]
-    pub include_links: Option<bool>,
+    pub(crate) include_links: Option<bool>,
     #[serde(default)]
     #[schemars(description = "Also return the videos on the page; defaults to false.")]
-    pub include_videos: Option<bool>,
+    pub(crate) include_videos: Option<bool>,
     #[serde(default)]
     #[schemars(description = FIELDS)]
-    pub fields: Option<Preset>,
+    pub(crate) fields: Option<Preset>,
     #[serde(default)]
     #[schemars(description = RESULT_TEXT)]
-    pub result_text: Option<TextMode>,
+    pub(crate) result_text: Option<TextMode>,
 }
 
 impl ScrapeArgs {
-    pub fn body(&self) -> Result<Value> {
+    pub(crate) fn body(&self) -> Result<Value> {
         let mut body = Map::new();
         body.insert("url".to_owned(), Value::String(valid_url(&self.url)?));
         body.insert(
@@ -488,22 +492,22 @@ fn valid_url(raw: &str) -> Result<String> {
 
 #[derive(Debug, Clone, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
-pub struct LocationsArgs {
+pub(crate) struct LocationsArgs {
     #[schemars(
         description = "Place term to look up, such as dhaka; 1 to 2048 characters.",
         length(min = 1, max = MAX_QUERY_CHARS)
     )]
-    pub q: String,
+    pub(crate) q: String,
     #[serde(default)]
     #[schemars(
         description = "Most location names to return, 1 to 100.",
         range(min = 1, max = MAX_RESULT_NUM)
     )]
-    pub limit: Option<u8>,
+    pub(crate) limit: Option<u8>,
 }
 
 impl LocationsArgs {
-    pub fn query(&self) -> Result<Vec<(&'static str, String)>> {
+    pub(crate) fn query(&self) -> Result<Vec<(&'static str, String)>> {
         let query = validate_query(&self.q)?;
         let mut pairs = vec![("q", query)];
         if let Some(limit) = self.limit {
@@ -515,12 +519,12 @@ impl LocationsArgs {
 
 #[derive(Debug, Clone, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
-pub struct ResolveArgs {
+pub(crate) struct ResolveArgs {
     #[schemars(
         description = "Google redirect links from a recent search, 1 to 100 links of the form https://www.google.com/goto?...",
         length(min = 1, max = MAX_RESOLVE_LINKS)
     )]
-    pub links: Vec<String>,
+    pub(crate) links: Vec<String>,
 }
 
 fn google_redirect(raw: &str) -> Result<String> {
@@ -544,7 +548,7 @@ fn google_redirect(raw: &str) -> Result<String> {
 }
 
 impl ResolveArgs {
-    pub fn body(&self) -> Result<Value> {
+    pub(crate) fn body(&self) -> Result<Value> {
         if self.links.is_empty() {
             return Err(Error::InvalidArgs("links is empty".into()));
         }
@@ -566,7 +570,7 @@ impl ResolveArgs {
 #[derive(Debug, Clone, Copy, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 #[non_exhaustive]
-pub enum BatchKind {
+pub(crate) enum BatchKind {
     Search,
     Images,
     News,
@@ -578,7 +582,7 @@ pub enum BatchKind {
 }
 
 impl BatchKind {
-    pub const fn endpoint(self) -> Endpoint {
+    pub(crate) const fn endpoint(self) -> Endpoint {
         match self {
             Self::Search => Endpoint::Search,
             Self::Images => Endpoint::Images,
@@ -594,33 +598,33 @@ impl BatchKind {
 
 #[derive(Debug, Clone, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
-pub struct BatchQueryArgs {
+pub(crate) struct BatchQueryArgs {
     #[schemars(description = QUERY, length(min = 1, max = MAX_QUERY_CHARS))]
-    pub q: String,
+    pub(crate) q: String,
     #[serde(default)]
     #[schemars(description = COUNTRY, length(min = 2, max = 2))]
-    pub gl: Option<String>,
+    pub(crate) gl: Option<String>,
     #[serde(default)]
     #[schemars(description = LANGUAGE, length(min = 2, max = 7))]
-    pub hl: Option<String>,
+    pub(crate) hl: Option<String>,
     #[serde(default)]
     #[schemars(description = RESULT_COUNT, range(min = 1, max = MAX_RESULT_NUM))]
-    pub num: Option<u8>,
+    pub(crate) num: Option<u8>,
     #[serde(default)]
     #[schemars(description = PAGE, range(min = 1))]
-    pub page: Option<u32>,
+    pub(crate) page: Option<u32>,
     #[serde(default)]
     #[schemars(description = TIME_WINDOW)]
-    pub tbs: Option<TimeFilter>,
+    pub(crate) tbs: Option<TimeFilter>,
     #[serde(default)]
     #[schemars(description = AUTOCORRECT)]
-    pub autocorrect: Option<bool>,
+    pub(crate) autocorrect: Option<bool>,
     #[serde(default)]
     #[schemars(description = LOCATION, length(min = 1, max = 256))]
-    pub location: Option<String>,
+    pub(crate) location: Option<String>,
     #[serde(default)]
     #[schemars(description = VIEWPORT)]
-    pub ll: Option<MapViewport>,
+    pub(crate) ll: Option<MapViewport>,
 }
 
 impl BatchQueryArgs {
@@ -642,24 +646,24 @@ impl BatchQueryArgs {
 
 #[derive(Debug, Clone, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
-pub struct BatchArgs {
+pub(crate) struct BatchArgs {
     #[schemars(description = "Search family every query runs against.")]
-    pub kind: BatchKind,
+    pub(crate) kind: BatchKind,
     #[schemars(
         description = "Queries to run, 1 to 100, each with its own q and filters.",
         length(min = 1, max = MAX_BATCH_QUERIES)
     )]
-    pub queries: Vec<BatchQueryArgs>,
+    pub(crate) queries: Vec<BatchQueryArgs>,
     #[serde(default)]
     #[schemars(description = FIELDS)]
-    pub fields: Option<Preset>,
+    pub(crate) fields: Option<Preset>,
     #[serde(default)]
     #[schemars(description = RESULT_TEXT)]
-    pub result_text: Option<TextMode>,
+    pub(crate) result_text: Option<TextMode>,
 }
 
 impl BatchArgs {
-    pub fn bodies(&self, default_freshness: Option<TimeFilter>) -> Result<Vec<Value>> {
+    pub(crate) fn bodies(&self, default_freshness: Option<TimeFilter>) -> Result<Vec<Value>> {
         if self.queries.is_empty() {
             return Err(Error::InvalidArgs("queries is empty".into()));
         }
@@ -672,17 +676,17 @@ impl BatchArgs {
 
 #[derive(Debug, Clone, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
-pub struct UsageArgs {
+pub(crate) struct UsageArgs {
     #[serde(default)]
     #[schemars(
         description = "Set true to also ask Serper for the account balance, a network call."
     )]
-    pub live: Option<bool>,
+    pub(crate) live: Option<bool>,
 }
 
 #[derive(Debug, Clone, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
-pub struct StatusArgs {}
+pub(crate) struct StatusArgs {}
 
 #[cfg(test)]
 mod tests {

@@ -261,7 +261,7 @@ mod tests {
     fn an_unresolvable_config_directory_skips_the_default_profile() {
         let settings =
             load_overrides(base_overrides(), &[("SERPER_API_KEY", "test-key")]).expect("settings");
-        assert_eq!(settings.profile_path(), None);
+        assert_eq!(settings.profile_path.as_deref(), None);
     }
 
     #[test]
@@ -285,7 +285,7 @@ mod tests {
         .expect("settings");
         assert_eq!(settings.cache_ttl_secs(), 9);
         let expected = config.join("profile.toml");
-        assert_eq!(settings.profile_path(), Some(expected.as_path()));
+        assert_eq!(settings.profile_path.as_deref(), Some(expected.as_path()));
     }
 
     #[test]

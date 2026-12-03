@@ -11,9 +11,9 @@ use crate::error::{Error, Result};
 const ENTRY_OVERHEAD_BYTES: usize = 128;
 
 #[derive(Debug, Clone)]
-pub struct CachedBody {
-    pub body: Arc<Value>,
-    pub bytes: usize,
+pub(crate) struct CachedBody {
+    pub(crate) body: Arc<Value>,
+    pub(crate) bytes: usize,
 }
 
 type FlightAnswer = Option<CachedBody>;
@@ -82,7 +82,7 @@ struct Entry {
 }
 
 #[derive(Debug)]
-pub struct ResponseCache {
+pub(crate) struct ResponseCache {
     state: Mutex<CacheState>,
     flights: Mutex<Flights>,
     ttl: Duration,
@@ -98,7 +98,7 @@ struct CacheState {
 }
 
 impl ResponseCache {
-    pub fn new(ttl_secs: u64, max_bytes: usize) -> Self {
+    pub(crate) fn new(ttl_secs: u64, max_bytes: usize) -> Self {
         Self {
             state: Mutex::new(CacheState {
                 entries: HashMap::new(),
@@ -112,7 +112,7 @@ impl ResponseCache {
         }
     }
 
-    pub fn enabled(&self) -> bool {
+    pub(crate) fn enabled(&self) -> bool {
         self.ttl > Duration::ZERO
     }
 
@@ -160,7 +160,7 @@ impl ResponseCache {
         }
     }
 
-    pub fn get(&self, key: &str) -> Option<(CachedBody, u64)> {
+    pub(crate) fn get(&self, key: &str) -> Option<(CachedBody, u64)> {
         if !self.enabled() {
             return None;
         }
@@ -193,7 +193,7 @@ impl ResponseCache {
         }
     }
 
-    pub fn put(&self, key: String, body: CachedBody) {
+    pub(crate) fn put(&self, key: String, body: CachedBody) {
         if !self.enabled() {
             return;
         }
