@@ -35,8 +35,9 @@ use super::{Metrics, OwnserpHandler, lock, rest, shutdown_signal};
 use crate::client::call_deadline;
 use crate::config::{Settings, bind_is_loopback, spend_cap_problem};
 use crate::error::{Error, Result, code};
+use crate::utc::unix_now;
 
-use auth::{FailedAuth, NamedToken};
+use auth::{Credentials, FailedAuth};
 use gate::{CallerGate, RateLimiter};
 use listener::{LimitedListener, ListenerLimits};
 use metrics::HttpMetrics;
@@ -57,21 +58,31 @@ const READINESS_LOG_SECS: u64 = 60;
 type McpService = StreamableHttpService<OwnserpHandler, NeverSessionManager>;
 
 #[derive(Clone)]
-struct Clock(Arc<dyn Fn() -> Instant + Send + Sync>);
+struct Clock {
+    instant: Arc<dyn Fn() -> Instant + Send + Sync>,
+    unix: Arc<dyn Fn() -> u64 + Send + Sync>,
+}
 
 impl Clock {
     fn system() -> Self {
-        Self(Arc::new(Instant::now))
+        Self {
+            instant: Arc::new(Instant::now),
+            unix: Arc::new(unix_now),
+        }
     }
 
     fn now(&self) -> Instant {
-        (self.0)()
+        (self.instant)()
+    }
+
+    fn unix_secs(&self) -> u64 {
+        (self.unix)()
     }
 }
 
 #[derive(Clone)]
 pub(super) struct HttpState {
-    tokens: Arc<Vec<NamedToken>>,
+    credentials: Arc<Credentials>,
     metrics: Arc<Metrics>,
     pub(super) http_metrics: Arc<HttpMetrics>,
     failed_auth: Arc<FailedAuth>,
@@ -241,14 +252,12 @@ fn build_state(settings: &Settings, handler: OwnserpHandler, shared: Shared) -> 
             .to_json(),
         )
     });
-    let tokens: Vec<NamedToken> = settings
-        .bearer_tokens()
-        .iter()
-        .map(|(name, secret)| NamedToken::new(name, secret.clone()))
-        .collect();
-    let caller_gate = (tokens.len() > 1).then(|| Arc::new(CallerGate::new(shared.gate_capacity)));
+    let credentials = Credentials::from_settings(settings);
+    let caller_gate = credentials
+        .may_name_several_callers()
+        .then(|| Arc::new(CallerGate::new(shared.gate_capacity)));
     HttpState {
-        tokens: Arc::new(tokens),
+        credentials: Arc::new(credentials),
         metrics: handler.metrics(),
         http_metrics: shared.http_metrics,
         failed_auth: Arc::new(FailedAuth::default()),
@@ -376,9 +385,9 @@ fn resolved_refusal(settings: &Settings, listener_loopback: bool) -> Option<Erro
         format!("{} resolved to a non-loopback address", settings.bind())
     };
     let mut problems = Vec::new();
-    if settings.bearer_tokens().is_empty() {
+    if settings.usable_token_count() == 0 {
         problems.push(format!(
-            "{reason}; set OWNSERP_BEARER_TOKENS, OWNSERP_BEARER_TOKEN_FILE, or serve --bearer-token-file before serving beyond this machine"
+            "{reason}; create a token with ownserp token create <name>, or set OWNSERP_BEARER_TOKENS, OWNSERP_BEARER_TOKEN_FILE, or serve --bearer-token-file before serving beyond this machine"
         ));
     }
     if settings.session_budget_credits().is_none() {
@@ -395,10 +404,10 @@ fn listener_is_loopback(listener: &TcpListener) -> bool {
 
 fn warn_about_open_spending(settings: &Settings) {
     let bind = settings.bind();
-    if settings.bearer_tokens().is_empty() {
+    if !settings.require_token() && settings.usable_token_count() == 0 {
         tracing::warn!(
             bind = %bind,
-            "serving HTTP without a bearer token; anything that can reach this port can spend credits"
+            "require_token is off and no bearer token is configured, so the HTTP server runs open; anything that can reach this port can spend credits"
         );
     }
     if !settings.spending_is_capped() {

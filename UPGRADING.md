@@ -146,6 +146,24 @@ Fix: set a bearer token, the most credits all callers may spend together, and a 
 
 Then run `ownserp doctor --http --bind <your bind>` and confirm it prints `problems: none`.
 
+## A bearer token is required by default
+
+This change is breaking.
+
+Before: `serve --http` on a plain loopback bind, such as the default `127.0.0.1:8777`, started without a bearer token and logged a warning that anything that could reach the port could spend credits.
+
+After: `require_token` is on by default, so `serve --http` refuses to start on every bind, loopback included, when no token is usable. It counts the active tokens in the new token store and the static tokens in `OWNSERP_BEARER_TOKENS` or the bearer token file. The refusal is `ownserp.config_error` and reads `require_token is on by default and no usable bearer token is configured; create one with ownserp token create <name>, or set OWNSERP_BEARER_TOKENS, OWNSERP_BEARER_TOKEN_FILE, or serve --bearer-token-file; to serve HTTP without a token on purpose, set OWNSERP_REQUIRE_TOKEN=false or require_token = false in the profile; the stdio transport needs no token`. A client that sends no token, or an expired or revoked one, gets `401` with `ownserp.unauthorized`. Stdio is unchanged.
+
+Fix: create a token and give it to every HTTP client.
+
+```sh
+ownserp token create laptop
+```
+
+The command prints the token once; the store keeps only its hash. Set it in the client as `Authorization: Bearer <token>`, or as `OWNSERP_BEARER_TOKEN` for an entry from `ownserp mcp-config --url`. For a container, create it on the data volume first: `docker run --rm -v ownserp-data:/var/lib/ownserp ghcr.io/devops-infinity/ownserp:latest token create docker`. Static tokens in `OWNSERP_BEARER_TOKENS` or a token file keep working.
+
+To keep a loopback server open on purpose, set `OWNSERP_REQUIRE_TOKEN=false` or `require_token = false` in the profile. The server then starts with a warning, and `ownserp doctor` warns too. A bind beyond loopback or an outside allowed host still needs a token.
+
 ## Probes
 
 Before: `/readyz` needed the bearer token whenever one was set, and its 503 body carried the full error.
@@ -253,9 +271,9 @@ Fix: send only the redirect links a search returned.
 
 Before: the image kept the ledger in the container's home folder, so it was lost with the container.
 
-After: the image keeps the ledger at `/var/lib/ownserp/ledger` inside a `/var/lib/ownserp` volume owned by uid 10001, sets `OWNSERP_BIND` and `OWNSERP_IN_CONTAINER`, and its health check calls the open `/readyz`.
+After: the image keeps the ledger at `/var/lib/ownserp/ledger` and the token store at `/var/lib/ownserp/tokens.json` inside a `/var/lib/ownserp` volume owned by uid 10001, sets `OWNSERP_BIND`, `OWNSERP_TOKEN_STORE`, and `OWNSERP_IN_CONTAINER`, and its health check calls the open `/readyz`.
 
-Fix: mount a named volume, such as `-v ownserp-data:/var/lib/ownserp`, so spend history and the session budget survive a restart. A bind-mounted host folder must be owned by uid 10001 and must not be writable by its group or by other users. Rename the `OWN_SERPER_*` variables in the run command, give `OWNSERP_BEARER_TOKENS` the `name:token` form, and set `OWNSERP_SESSION_BUDGET_CREDITS`, because the image binds `0.0.0.0:8777` and refuses to start without it. See Spending cap beyond loopback.
+Fix: mount a named volume, such as `-v ownserp-data:/var/lib/ownserp`, so spend history and the session budget survive a restart. A bind-mounted host folder must be owned by uid 10001 and must not be writable by its group or by other users. Rename the `OWN_SERPER_*` variables in the run command, give `OWNSERP_BEARER_TOKENS` the `name:token` form, and set `OWNSERP_SESSION_BUDGET_CREDITS`, because the image binds `0.0.0.0:8777` and refuses to start without it. See Spending cap beyond loopback. Instead of `OWNSERP_BEARER_TOKENS`, you can run `token create <name>` in a one-off container that mounts the same volume.
 
 ## The ownserp-core Rust API
 
@@ -289,7 +307,7 @@ Fix: create the `release` environment with a required reviewer and the tag rule 
 2. Run `ownserp doctor` and confirm it prints `problems: none` and names no old variable under warnings. The `spending is not capped` warning stays until you set `session_budget_credits`; a `per_call_credit_ceiling` alone does not clear it. For an HTTP server that callers beyond this machine reach, through its bind, a trusted proxy, or a public allowed host, run `ownserp doctor --http --bind <your bind>`: a missing token or `session_budget_credits` shows as a problem there, not a warning.
 3. Run `ownserp audit verify` and confirm the chain verifies and no reservation file check failed.
 4. Run one call: `ownserp search "rust async" --summary`.
-5. For an HTTP deployment, run `tools/smoke.sh <base url>` with `OWNSERP_BEARER_TOKENS` or `OWNSERP_BEARER_TOKEN_FILE` set to the same tokens the server uses.
+5. For an HTTP deployment, run `tools/smoke.sh <base url>` with `OWNSERP_BEARER_TOKEN` set to a token from `ownserp token create`, or with `OWNSERP_BEARER_TOKENS` or `OWNSERP_BEARER_TOKEN_FILE` set to the same static tokens the server uses.
 
 ## Roll back
 
@@ -299,3 +317,4 @@ Stop `ownserp serve`, install the earlier release through the same channel, and 
 - Put the earlier `args.key` back beside the ledger directory if you kept it. Without it the earlier release writes another new key there.
 - Restore the clients' tool names, allowlists, argument names, and error codes.
 - Give `/readyz` probes the bearer token again.
+- Move each client from its store token to a static `name:token` entry in `OWNSERP_BEARER_TOKENS`, because the earlier release does not read the token store. The store file can stay; the earlier release ignores it.

@@ -38,9 +38,12 @@ Each entry lists the environment variable, the profile key, the flag, the defaul
 - bearer_tokens: the bearer tokens as a list.
   - Environment variable: `OWNSERP_BEARER_TOKENS`. Profile key: none. Flag: none.
   - Default: none. See Bearer tokens below.
-- require_token: refuse to serve HTTP without a bearer token, even on a loopback bind.
-  - Environment variable: `OWNSERP_REQUIRE_TOKEN`. Profile key: `require_token`. Flag: `--require-token`.
-  - Default: `false`. The variable takes `true` or `false`.
+- require_token: refuse to serve HTTP without a usable bearer token, on every bind.
+  - Environment variable: `OWNSERP_REQUIRE_TOKEN`. Profile key: `require_token`. Flag: none.
+  - Default: `true`. The variable takes `true` or `false`. `false` is the only way to run a loopback HTTP server without a token; see Bearer tokens below.
+- token_store: the file that holds the hashes of the tokens `ownserp token create` made.
+  - Environment variable: `OWNSERP_TOKEN_STORE`. Profile key: `token_store`. Flag: `--token-store`, on `serve`, `doctor`, and every `token` command.
+  - Default: `tokens.json` in the config folder. It must be an absolute path. With no config folder and no setting there is no store, and `ownserp token create` refuses to run.
 - allowed_hosts: the `Host` header values the HTTP server accepts.
   - Environment variable: `OWNSERP_ALLOWED_HOSTS`, a comma list. Profile key: `allowed_hosts`, a list of strings. Flag: none.
   - Default: built from the bind address. See Allowed hosts below.
@@ -106,12 +109,13 @@ session_budget_credits = 5000
 http = true
 bind = "127.0.0.1:8777"
 require_token = true
+token_store = "/home/ops/.config/ownserp/tokens.json"
 allowed_hosts = ["serp.example.com", "127.0.0.1"]
 rate_limit_per_minute = 600
 default_freshness = "month"
 ```
 
-The API key and the bearer tokens never go in the profile.
+The API key and the bearer tokens never go in the profile. `token_store` names only the file that holds token hashes.
 
 ## Files and directories
 
@@ -125,12 +129,25 @@ The API key and the bearer tokens never go in the profile.
   - `args.key`, the 32 byte key behind the hash of each call's arguments. It is created at mode `0600` on first use. While it is written, a temporary file named `args.key.<pid>-<16 hex digits>` sits beside it, and such a file is swept after 60 seconds. Any other file that starts with `args.key.`, such as `args.key.old`, is left alone. Removing the key does not start a new ledger chain: the chain goes on, and only the argument hashes of older rows stop matching new calls.
 - On Linux and macOS the arguments key is checked before use. The ledger folder must not be writable by its group or by other users. The key must be a regular file of exactly 32 bytes, owned by the user that runs ownserp, that the group and other users cannot read or write. A failed check is refused with `ownserp.config_error`, and the message names the fix.
 - A ledger folder under the default data folder is set to mode `0700` on Linux and macOS.
+- The token store is `tokens.json` in the config folder unless `token_store` names another file. `ownserp token create` makes the folder at mode `0700` when it is missing and writes the store at mode `0600`. Each write takes the lock file `tokens.json.lock` beside it, writes `.tokens.json.<pid>.<nanoseconds>.tmp`, syncs it, renames it over the store, and syncs the folder. See Bearer tokens.
 - The token file is any path you name. See Bearer tokens.
 - `ownserp skill install` writes `SKILL.md` into `~/.claude/skills/ownserp`, or into the folder `--dir` names. It creates the folder at mode `0700` and the file owner-only. It refuses to replace a different file unless `--force` is given, and it never writes through a symbolic link.
 
 ## Bearer tokens
 
-The HTTP server checks a bearer token on every route except `/healthz`, `/startupz`, and `/readyz`.
+The HTTP server checks a bearer token on every route except `/healthz`, `/startupz`, and `/readyz`. It accepts a token from the token store or a static token from `OWNSERP_BEARER_TOKENS` or the token file.
+
+### Token store
+
+- `ownserp token create <name>` makes a token of the form `ownserp_<id>_<secret>`, where `<id>` is 8 lowercase hex characters and `<secret>` is 32 bytes from the OS random source in base64url without padding (43 characters). It prints the token once on standard output, and a line on standard error says it cannot be shown again. `--expires-in-days <DAYS>` takes 1 to 3650; without it the token never expires. `--json` prints `id`, `name`, `status`, `createdAt`, `expiresAt`, `revokedAt`, and `token`.
+- The store keeps, for each token, its id, name, the SHA-256 hash of the whole token in hex, and `createdAt`, `expiresAt`, and `revokedAt` as UTC times such as `2026-12-03T10:00:00Z`. The secret is never stored. The file is JSON with `"version": 1`.
+- The name follows the static token rule, and no other store token or static token may use it. `token create` refuses a taken name with exit code 2.
+- `ownserp token list` prints the id, name, status (`active`, `expired`, or `revoked`), creation time, and expiry of each token, never the token or its hash. `ownserp token revoke <id-or-name>` sets `revokedAt`; a second revoke keeps the first time. `ownserp token remove <id-or-name> --yes` deletes the entry; without `--yes` it shows the entry and exits 2. An unknown id or name exits 2.
+- The server reads the store when the first request arrives. On the request path it compares the store file's inode, modification time, and length at most once a second, and it reads the file again when one changed. A new or revoked token therefore takes effect within about one second, with no restart. A file that fails to load keeps the last good copy in use and logs a warning at most once a minute. A missing file is an empty store.
+- A store token is accepted when its id is in the store and the SHA-256 hash of the presented token matches in constant time. An unknown or malformed id still costs the same hash and a compare against a dummy, so the answer time does not tell which ids exist. An expired or revoked token gets the same `401` as a wrong one. The log names its id and status, and `/metrics` counts it under `auth.expiredTokens` or `auth.revokedTokens`.
+- On Linux and macOS the store is refused when it is a symbolic link or not a regular file, when the group or other users can read or write it, when another user owns it, when it is larger than 1 MiB, or when its folder is owned by another user or writable by the group or other users.
+
+### Static tokens
 
 - `OWNSERP_BEARER_TOKENS` is a comma list of `name:token` entries, such as `ci:<token>,laptop:<token>`.
 - A name is 1 to 32 characters of `a` to `z`, `0` to `9`, `_`, and `-`.
@@ -148,7 +165,17 @@ The token file holds the same entries, one per line or separated by commas. A bl
 
 On Windows the permissions and the owner are not checked, and a warning says so. Keep the file in a folder only you can read.
 
-Without any token, `serve --http` runs only on a loopback bind with no outside `allowed_hosts` entry, and it logs a warning that anything that can reach the port can spend credits. `require_token` refuses that case too.
+### When a token is required
+
+`require_token` is `true` by default, so `serve --http` refuses to start on any bind, loopback included, when no token is usable: no active store token and no static token. The refusal reads:
+
+```text
+configuration: require_token is on by default and no usable bearer token is configured; create one with ownserp token create <name>, or set OWNSERP_BEARER_TOKENS, OWNSERP_BEARER_TOKEN_FILE, or serve --bearer-token-file; to serve HTTP without a token on purpose, set OWNSERP_REQUIRE_TOKEN=false or require_token = false in the profile; the stdio transport needs no token
+```
+
+When `OWNSERP_REQUIRE_TOKEN` or the profile set the value, the message starts with `OWNSERP_REQUIRE_TOKEN turns require_token on` or `require_token turns require_token on` instead.
+
+`OWNSERP_REQUIRE_TOKEN=false` or `require_token = false` is the only way to serve HTTP without a token. With it and no token, a loopback server runs open and logs `require_token is off and no bearer token is configured, so the HTTP server runs open; anything that can reach this port can spend credits`, and `ownserp doctor` warns too. As soon as a static token is set or the store holds any entry, the server checks tokens again. A bind beyond loopback, or a loopback bind with an outside `allowed_hosts` entry, needs a token even with `require_token = false`. The stdio transport never needs a token.
 
 ## Allowed hosts
 
@@ -201,7 +228,7 @@ All logs go to standard error.
 ownserp config show
 ownserp config show --json
 ownserp doctor
-ownserp doctor --http --bind 0.0.0.0:8777 --require-token
+ownserp doctor --http --bind 0.0.0.0:8777
 ```
 
-`config show` prints each setting with its value and source. `doctor` adds every problem `serve` would refuse, the ledger state, the reservation file, the arguments key check, and a probe of the Serper API. `doctor --http` checks the settings as `serve --http` would, and `--bind` implies `--http`. For a bind beyond loopback, such as `0.0.0.0:8777` above, or a loopback bind with an outside allowed host, it lists a missing bearer token and a missing `session_budget_credits` as problems and exits 1, and it warns when the budget is set but `per_call_credit_ceiling` is not.
+`config show` prints each setting with its value and source. `doctor` adds every problem `serve` would refuse, the ledger state, the reservation file, the arguments key check, the token store, and a probe of the Serper API. For the store it notes the path and the count of active, expired, and revoked tokens, warns about each token that expires within 7 days, and warns when `require_token` is off and no token is configured. `doctor --http` checks the settings as `serve --http` would, and `--bind` implies `--http`. For a bind beyond loopback, such as `0.0.0.0:8777` above, or a loopback bind with an outside allowed host, it lists a missing bearer token and a missing `session_budget_credits` as problems and exits 1, and it warns when the budget is set but `per_call_credit_ceiling` is not.

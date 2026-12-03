@@ -11,7 +11,7 @@ use crate::error::{Error, Result};
 use crate::fs_read::read_capped_text;
 
 const MAX_BEARER_FILE_BYTES: u64 = 64 * 1024;
-const MAX_TOKEN_NAME_CHARS: usize = 32;
+pub(crate) const MAX_TOKEN_NAME_CHARS: usize = 32;
 
 type BearerTokens = Vec<(String, SecretString)>;
 
@@ -53,6 +53,16 @@ pub(super) fn bearer_tokens(
 }
 
 fn read_token_file(path: &Path, label: &str) -> Result<String> {
+    let raw = read_private_text(path, label, MAX_BEARER_FILE_BYTES)?;
+    Ok(raw
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty() && !line.starts_with('#'))
+        .collect::<Vec<_>>()
+        .join(","))
+}
+
+pub(crate) fn read_private_text(path: &Path, label: &str, cap: u64) -> Result<String> {
     let refused = |reason: String| Error::Config(format!("{label} {reason}"));
     let unreadable = |error: std::io::Error| refused(format!("cannot be read: {}", error.kind()));
     let link = std::fs::symlink_metadata(path).map_err(unreadable)?;
@@ -79,22 +89,12 @@ fn read_token_file(path: &Path, label: &str) -> Result<String> {
     if let Some(reason) = owner_problem(&metadata, path) {
         return Err(refused(reason));
     }
-    if metadata.len() > MAX_BEARER_FILE_BYTES {
-        return Err(refused(format!(
-            "is larger than {MAX_BEARER_FILE_BYTES} bytes"
-        )));
+    if metadata.len() > cap {
+        return Err(refused(format!("is larger than {cap} bytes")));
     }
-    let Some(raw) = read_capped_text(file, MAX_BEARER_FILE_BYTES).map_err(unreadable)? else {
-        return Err(refused(format!(
-            "grew past {MAX_BEARER_FILE_BYTES} bytes while it was read"
-        )));
-    };
-    Ok(raw
-        .lines()
-        .map(str::trim)
-        .filter(|line| !line.is_empty() && !line.starts_with('#'))
-        .collect::<Vec<_>>()
-        .join(","))
+    read_capped_text(file, cap)
+        .map_err(unreadable)?
+        .ok_or_else(|| refused(format!("grew past {cap} bytes while it was read")))
 }
 
 fn parse_bearer_tokens(source: &str, raw: &str) -> Result<BearerTokens> {
@@ -140,7 +140,7 @@ fn parse_bearer_tokens(source: &str, raw: &str) -> Result<BearerTokens> {
     Ok(tokens)
 }
 
-fn valid_token_name(name: &str) -> bool {
+pub(crate) fn valid_token_name(name: &str) -> bool {
     (1..=MAX_TOKEN_NAME_CHARS).contains(&name.chars().count())
         && name.chars().all(|character| {
             character.is_ascii_lowercase()

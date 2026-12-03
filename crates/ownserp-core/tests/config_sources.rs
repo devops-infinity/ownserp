@@ -437,7 +437,6 @@ fn the_serve_checks_refuse_an_open_bind_a_short_token_and_a_missing_required_tok
     let required = strict(
         Overrides {
             http: Some(true),
-            require_token: Some(true),
             ..base.clone()
         },
         &[("SERPER_API_KEY", "test-key")],
@@ -446,7 +445,9 @@ fn the_serve_checks_refuse_an_open_bind_a_short_token_and_a_missing_required_tok
     assert!(required.require_token());
     let refusals = required.serve_refusals();
     assert_eq!(refusals.len(), 1);
-    assert!(refusals[0].to_string().contains("--require-token"));
+    let text = refusals[0].to_string();
+    assert!(text.contains("require_token is on by default"), "{text}");
+    assert!(text.contains("ownserp token create <name>"), "{text}");
 
     let loopback = strict(
         Overrides {
@@ -454,19 +455,15 @@ fn the_serve_checks_refuse_an_open_bind_a_short_token_and_a_missing_required_tok
             bind: Some("[::1]:8777".to_owned()),
             ..base.clone()
         },
-        &[("SERPER_API_KEY", "test-key")],
+        &[
+            ("SERPER_API_KEY", "test-key"),
+            ("OWNSERP_REQUIRE_TOKEN", "false"),
+        ],
     )
     .expect("settings");
     assert!(loopback.serve_refusals().is_empty());
 
-    let stdio = strict(
-        Overrides {
-            require_token: Some(true),
-            ..base
-        },
-        &[("OWNSERP_BEARER_TOKENS", "ci:tiny-secret")],
-    )
-    .expect("settings");
+    let stdio = strict(base, &[("OWNSERP_BEARER_TOKENS", "ci:tiny-secret")]).expect("settings");
     assert!(stdio.serve_refusals().is_empty());
 }
 
@@ -621,7 +618,7 @@ fn two_names_with_one_token_are_refused_without_echoing_it() {
 }
 
 #[test]
-fn require_token_reads_the_flag_the_variable_and_the_profile() {
+fn require_token_reads_the_variable_and_the_profile_and_defaults_to_on() {
     let dir = ScratchDir::new("require-token");
     let http = |body: &str| Overrides {
         http: Some(true),
@@ -632,9 +629,15 @@ fn require_token_reads_the_flag_the_variable_and_the_profile() {
     assert_eq!(from_profile.source("require_token"), SettingSource::Profile);
     let refusal = from_profile.serve_refusals()[0].to_string();
     assert!(
-        refusal.starts_with("configuration: require_token is set"),
+        refusal.starts_with("configuration: require_token turns require_token on"),
         "{refusal}"
     );
+    let by_default = strict(http(""), &[]).expect("settings");
+    assert!(by_default.require_token());
+    assert_eq!(by_default.source("require_token"), SettingSource::Default);
+    let off = strict(http("require_token = false\n"), &[]).expect("settings");
+    assert!(!off.require_token());
+    assert!(off.serve_refusals().is_empty());
 
     let from_env = strict(
         http("require_token = true\n"),
@@ -648,9 +651,10 @@ fn require_token_reads_the_flag_the_variable_and_the_profile() {
     let env_on = strict(http(""), &[("OWNSERP_REQUIRE_TOKEN", "true")]).expect("settings");
     let refusal = env_on.serve_refusals()[0].to_string();
     assert!(
-        refusal.contains("OWNSERP_REQUIRE_TOKEN is set"),
+        refusal.contains("OWNSERP_REQUIRE_TOKEN turns require_token on"),
         "{refusal}"
     );
+    assert_eq!(require_flag(&env_on.describe()), None);
     let rows = env_on.describe();
     let require = row(&rows, "require_token");
     assert_eq!(require.value, "true");
@@ -662,6 +666,10 @@ fn require_token_reads_the_flag_the_variable_and_the_profile() {
         error.to_string().contains("OWNSERP_REQUIRE_TOKEN"),
         "{error}"
     );
+}
+
+fn require_flag(rows: &[SettingRow]) -> Option<&'static str> {
+    row(rows, "require_token").flag
 }
 
 #[test]
@@ -919,7 +927,13 @@ fn every_token_set_meets_every_bind() {
                     TokenSet::FailedFile => write_private(&file, &format!("{TOKEN}\n"), 0o644),
                     TokenSet::None | TokenSet::Variable => {}
                 }
-                let mut env = vec![("SERPER_API_KEY", "test-key")];
+                let mut env = vec![
+                    ("SERPER_API_KEY", "test-key"),
+                    (
+                        "OWNSERP_REQUIRE_TOKEN",
+                        if require { "true" } else { "false" },
+                    ),
+                ];
                 if matches!(set, TokenSet::Variable | TokenSet::FileAndVariable) {
                     env.push((
                         "OWNSERP_BEARER_TOKENS",
@@ -931,7 +945,6 @@ fn every_token_set_meets_every_bind() {
                     Overrides {
                         http: Some(true),
                         bind: Some(bind.to_owned()),
-                        require_token: require.then_some(true),
                         bearer_token_file: uses_file.then(|| file.clone()),
                         ..overrides(&dir, SPEND_CAP_PROFILE)
                     },
@@ -978,6 +991,10 @@ fn every_token_set_meets_every_bind() {
                     assert_eq!(
                         refusal.contains("set OWNSERP_BEARER_TOKENS"),
                         !uses_file,
+                        "{label}: {refusal}"
+                    );
+                    assert!(
+                        refusal.contains("ownserp token create"),
                         "{label}: {refusal}"
                     );
                 }
@@ -1094,7 +1111,7 @@ fn spend_cap_a_loopback_bind_and_stdio_may_run_uncapped() {
                 bind: Some(bind.to_owned()),
                 ..overrides(&dir, "")
             },
-            &[("SERPER_API_KEY", "test-key")],
+            &[("SERPER_API_KEY", "test-key"), SPEND_CAP_TOKEN],
         )
         .expect("settings");
         assert!(loopback.serve_refusals().is_empty(), "{bind}");
@@ -1155,7 +1172,10 @@ fn review_a_loopback_bind_with_an_outside_host_needs_a_token_and_a_budget() {
     assert!(settings.per_call_ceiling_warning().is_some());
     let local_hosts = strict(
         loopback(),
-        &[("OWNSERP_ALLOWED_HOSTS", "localhost:8777,127.0.0.1,[::1]")],
+        &[
+            ("OWNSERP_ALLOWED_HOSTS", "localhost:8777,127.0.0.1,[::1]"),
+            ("OWNSERP_REQUIRE_TOKEN", "false"),
+        ],
     )
     .expect("settings");
     assert!(refusal_texts(&local_hosts).is_empty());
@@ -1169,8 +1189,14 @@ fn the_removed_trusted_proxies_setting_never_changes_the_access_rules() {
         bind: Some("127.0.0.1:8777".to_owned()),
         ..overrides(&dir, "")
     };
-    let settings =
-        strict(loopback(), &[("OWNSERP_TRUSTED_PROXIES", "10.0.0.0/8")]).expect("settings");
+    let settings = strict(
+        loopback(),
+        &[
+            ("OWNSERP_TRUSTED_PROXIES", "10.0.0.0/8"),
+            ("OWNSERP_REQUIRE_TOKEN", "false"),
+        ],
+    )
+    .expect("settings");
     assert!(refusal_texts(&settings).is_empty());
     assert!(settings.per_call_ceiling_warning().is_none());
     assert_eq!(
@@ -1286,4 +1312,152 @@ fn review_a_per_call_ceiling_alone_leaves_spending_uncapped() {
     assert!(Settings::UNCAPPED_SPEND_WARNING.contains("session_budget_credits"));
     let budget = strict(overrides(&dir, SPEND_CAP_PROFILE), &[]).expect("settings");
     assert!(budget.spending_is_capped());
+}
+
+fn store_overrides(dir: &Path, store: &Path) -> Overrides {
+    Overrides {
+        http: Some(true),
+        token_store: Some(store.to_path_buf()),
+        ..overrides(dir, "")
+    }
+}
+
+#[test]
+fn the_token_store_path_comes_from_the_flag_the_variable_the_profile_or_the_config_folder() {
+    let dir = ScratchDir::new("store-path");
+    let xdg = dir.join("xdg");
+    let xdg_text = xdg.display().to_string();
+    let by_default =
+        strict(overrides(&dir, ""), &[("XDG_CONFIG_HOME", &xdg_text)]).expect("settings");
+    assert_eq!(
+        by_default.token_store(),
+        Some(xdg.join("ownserp").join("tokens.json").as_path())
+    );
+    assert_eq!(by_default.source("token_store"), SettingSource::Default);
+    let profile_path = dir.join("profile-store.json");
+    let from_profile = strict(
+        overrides(
+            &dir,
+            &format!("token_store = {:?}\n", profile_path.display().to_string()),
+        ),
+        &[],
+    )
+    .expect("settings");
+    assert_eq!(from_profile.token_store(), Some(profile_path.as_path()));
+    assert_eq!(from_profile.source("token_store"), SettingSource::Profile);
+    let env_path = dir.join("env-store.json");
+    let env_text = env_path.display().to_string();
+    let from_env =
+        strict(overrides(&dir, ""), &[("OWNSERP_TOKEN_STORE", &env_text)]).expect("settings");
+    assert_eq!(from_env.token_store(), Some(env_path.as_path()));
+    let rows = from_env.describe();
+    let store_row = row(&rows, "token_store");
+    assert_eq!(store_row.env_var, Some("OWNSERP_TOKEN_STORE"));
+    assert_eq!(store_row.profile_key, Some("token_store"));
+    assert_eq!(store_row.flag, Some("--token-store"));
+    assert!(
+        store_row.value.ends_with("(not present)"),
+        "{}",
+        store_row.value
+    );
+    let flag_path = dir.join("flag-store.json");
+    let from_flag = strict(
+        Overrides {
+            token_store: Some(flag_path.clone()),
+            ..overrides(&dir, "")
+        },
+        &[("OWNSERP_TOKEN_STORE", &env_text)],
+    )
+    .expect("settings");
+    assert_eq!(from_flag.token_store(), Some(flag_path.as_path()));
+    let error = strict(
+        overrides(&dir, ""),
+        &[("OWNSERP_TOKEN_STORE", "relative.json")],
+    )
+    .expect_err("relative");
+    assert!(
+        error.to_string().contains("must be an absolute path"),
+        "{error}"
+    );
+    let unresolved = strict(overrides(&dir, ""), &[]).expect("settings");
+    assert_eq!(unresolved.token_store(), None);
+}
+
+#[test]
+fn an_active_store_token_satisfies_the_token_rule_and_only_dead_ones_do_not() {
+    let dir = ScratchDir::new("store-census");
+    let store = dir.join("config").join("tokens.json");
+    let settings = || strict(store_overrides(&dir, &store), &[]).expect("settings");
+    assert_eq!(refusal_texts(&settings()).len(), 1);
+    ownserp_core::create_token(
+        &store,
+        "old",
+        Some(1),
+        ownserp_core::unix_now() - 2 * 86_400,
+        &[],
+    )
+    .expect("expired");
+    ownserp_core::create_token(&store, "gone", None, ownserp_core::unix_now(), &[])
+        .expect("create");
+    ownserp_core::revoke_token(&store, "gone", ownserp_core::unix_now()).expect("revoke");
+    let refusals = refusal_texts(&settings());
+    assert_eq!(refusals.len(), 1, "{refusals:?}");
+    assert!(
+        refusals[0].contains("no usable bearer token"),
+        "{refusals:?}"
+    );
+    ownserp_core::create_token(&store, "ci", None, ownserp_core::unix_now(), &[]).expect("create");
+    assert!(refusal_texts(&settings()).is_empty());
+}
+
+#[test]
+fn a_store_name_that_a_static_token_also_uses_is_refused() {
+    let dir = ScratchDir::new("store-clash");
+    let store = dir.join("config").join("tokens.json");
+    ownserp_core::create_token(&store, "ci", None, ownserp_core::unix_now(), &[]).expect("create");
+    let settings = strict(store_overrides(&dir, &store), &[SPEND_CAP_TOKEN]).expect("settings");
+    let refusals = refusal_texts(&settings);
+    assert_eq!(refusals.len(), 1, "{refusals:?}");
+    assert!(
+        refusals[0].contains("the token name ci is used both by the token store"),
+        "{refusals:?}"
+    );
+    assert!(!refusals[0].contains("jjjjjjjj"), "{refusals:?}");
+}
+
+#[cfg(unix)]
+#[test]
+fn a_store_that_others_can_read_or_a_symlinked_store_refuses_the_http_start() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = ScratchDir::new("store-shared");
+    let store = dir.join("config").join("tokens.json");
+    ownserp_core::create_token(&store, "ci", None, ownserp_core::unix_now(), &[]).expect("create");
+    std::fs::set_permissions(&store, std::fs::Permissions::from_mode(0o644)).expect("chmod");
+    let refusals = refusal_texts(&strict(store_overrides(&dir, &store), &[]).expect("settings"));
+    assert_eq!(refusals.len(), 2, "{refusals:?}");
+    assert!(refusals[0].contains("run chmod 600 on it"), "{refusals:?}");
+    assert!(
+        refusals[1].contains("no usable bearer token"),
+        "{refusals:?}"
+    );
+    std::fs::set_permissions(&store, std::fs::Permissions::from_mode(0o600)).expect("chmod");
+    let link = dir.join("config").join("linked.json");
+    std::os::unix::fs::symlink(&store, &link).expect("link");
+    let refusals = refusal_texts(&strict(store_overrides(&dir, &link), &[]).expect("settings"));
+    assert!(refusals[0].contains("is a symbolic link"), "{refusals:?}");
+}
+
+#[test]
+fn token_sources_name_the_store_and_the_static_token_names() {
+    let dir = ScratchDir::new("store-sources");
+    let map = environment(&[SPEND_CAP_TOKEN, ("XDG_CONFIG_HOME", "/srv/conf")]);
+    let sources = Settings::token_sources_with(overrides(&dir, ""), |name| map.get(name).cloned())
+        .expect("sources");
+    assert_eq!(
+        sources.store,
+        PathBuf::from("/srv/conf/ownserp/tokens.json")
+    );
+    assert_eq!(sources.static_names, vec!["ci".to_owned()]);
+    let error = Settings::token_sources_with(overrides(&dir, ""), |_| None).expect_err("no home");
+    assert!(error.to_string().contains("--token-store"), "{error}");
 }

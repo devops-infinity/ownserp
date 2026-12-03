@@ -24,7 +24,7 @@ An argument is outside its range or its shape, or the tool does not take it. Com
 
 ### `ownserp.unauthorized`
 
-The bearer token is missing or wrong. Send the token part of an entry, not the `name:` part, as `Authorization: Bearer <token>`. REST status 401, with `WWW-Authenticate: Bearer`. Not retryable.
+The bearer token is missing, wrong, expired, or revoked; the answer is the same for all four. Send an active token that `ownserp token create` printed, or the token part of a static entry, not the `name:` part, as `Authorization: Bearer <token>`. `ownserp token list` shows which store tokens are active. A token revoked or removed while the server runs stops working within about one second. REST status 401, with `WWW-Authenticate: Bearer`. Not retryable.
 
 ### `ownserp.tool_disabled`
 
@@ -105,7 +105,7 @@ The call passed its deadline: `request_timeout_secs` times 3 attempts plus 1.25 
 
 ### `ownserp.config_error`
 
-A setting is wrong, and the message names it and the fix. Common causes: a value that does not parse (a boolean variable takes only `true` or `false`), a value out of bounds, a profile key the profile does not know, a relative `ledger_dir`, a bad token list or token file, a short or easily guessed bearer token, a profile file that the group or other users can write or that another user owns, a removed profile key, an `OWNSERP_*`, `SERPER_API_KEY`, `HOME`, `XDG_CONFIG_HOME`, `XDG_DATA_HOME`, `APPDATA`, or `LOCALAPPDATA` value that is not UTF-8, a server that callers beyond this machine reach (a bind beyond loopback or an outside allowed host) with no token or no `session_budget_credits`, and a bad `args.key`. When several checks fail at startup, the message names each one, separated by semicolons. Run `ownserp doctor`: it shows each resolved value and where it came from. REST status 500. Not retryable. Exit code 1.
+A setting is wrong, and the message names it and the fix. Common causes: a value that does not parse (a boolean variable takes only `true` or `false`), a value out of bounds, a profile key the profile does not know, a relative `ledger_dir`, a bad token list or token file, a short or easily guessed bearer token, a profile file that the group or other users can write or that another user owns, a removed profile key, an `OWNSERP_*`, `SERPER_API_KEY`, `HOME`, `XDG_CONFIG_HOME`, `XDG_DATA_HOME`, `APPDATA`, or `LOCALAPPDATA` value that is not UTF-8, a server that callers beyond this machine reach (a bind beyond loopback or an outside allowed host) with no token or no `session_budget_credits`, `serve --http` with no usable token while `require_token` is on (the default), a token store that is refused or shares a name with a static token, and a bad `args.key`. When several checks fail at startup, the message names each one, separated by semicolons. Run `ownserp doctor`: it shows each resolved value and where it came from. REST status 500. Not retryable. Exit code 1.
 
 ### `ownserp.keychain_error`
 
@@ -146,11 +146,13 @@ A local fault: a file or stream that could not be read or written, an answer tha
 
 ### The server refuses to start
 
-- `bind ... reaches beyond this machine, so the server needs a bearer token`: set `OWNSERP_BEARER_TOKENS`, `OWNSERP_BEARER_TOKEN_FILE`, or `--bearer-token-file`, or bind to loopback.
+- `require_token is on by default and no usable bearer token is configured; create one with ownserp token create <name>, or set OWNSERP_BEARER_TOKENS, OWNSERP_BEARER_TOKEN_FILE, or serve --bearer-token-file; to serve HTTP without a token on purpose, set OWNSERP_REQUIRE_TOKEN=false or require_token = false in the profile; the stdio transport needs no token`: run `ownserp token create <name>` and give the printed token to the client. A store that holds only expired or revoked tokens counts as empty. When the setting came from the environment or the profile, the message starts with `OWNSERP_REQUIRE_TOKEN turns require_token on` or `require_token turns require_token on`. With a bearer token file the middle part reads `the bearer token file <path> gave no token; fix the problem reported for it, add a name:token line to it, or create a token with ownserp token create <name>`.
+- `bind ... reaches beyond this machine, so the server needs a bearer token; create one with ownserp token create <name>, or set OWNSERP_BEARER_TOKENS, OWNSERP_BEARER_TOKEN_FILE, or serve --bearer-token-file`: create a token, or bind to loopback. `require_token = false` does not lift this one.
 - `bind ... reaches beyond this machine, so the server needs a spending cap`: set `session_budget_credits` (`OWNSERP_SESSION_BUDGET_CREDITS`, or the `session_budget_credits` profile key) to the most credits all callers may spend together. Set `per_call_credit_ceiling` (`OWNSERP_PER_CALL_CREDIT_CEILING`) too, to cap one call. Then run `ownserp doctor --http --bind <your bind>` to confirm. The container image binds `0.0.0.0:8777`, so it needs `-e OWNSERP_SESSION_BUDGET_CREDITS=<credits>`. A loopback bind such as `127.0.0.1:8777` may run uncapped with a warning when no outside allowed host is set.
 - `OWNSERP_ALLOWED_HOSTS names the host <host>, so callers beyond this machine reach the server by that name`: an allowed host that is not `localhost`, an address in `127.0.0.0/8`, or `[::1]` means outside callers use the server. Set a bearer token and `session_budget_credits`, or list only loopback names.
 - `... resolved to a non-loopback address`: the bind name resolved to an address beyond this machine. It needs the same bearer token and session budget, or a loopback bind.
-- `... is set and no bearer token is configured`, where the start names `--require-token`, `OWNSERP_REQUIRE_TOKEN`, or `require_token`: add a token, or turn that setting off.
+- `... resolved to a non-loopback address; create a token with ownserp token create <name>, or set OWNSERP_BEARER_TOKENS, OWNSERP_BEARER_TOKEN_FILE, or serve --bearer-token-file before serving beyond this machine`: the listener landed beyond loopback with no usable token. Create one, or bind to a loopback address.
+- `the token name <name> is used both by the token store <path> and by OWNSERP_BEARER_TOKENS or the bearer token file; rename the static token, or run ownserp token remove <name> --yes and create the store token again under another name`: two callers would share one name in the logs and metrics. Rename one of them.
 - `bearer token <name> is shorter than 32 characters; generate one with openssl rand -base64 48`: use a longer random value.
 - `bearer token <name> has fewer than 10 distinct characters, so it is easy to guess; generate one with openssl rand -base64 48`: a token such as 32 copies of one letter is refused. Replace it with a random value.
 - `bearer token <name> repeats one block of <n> characters, so it is easy to guess; generate one with openssl rand -base64 48`: the token is one short block written over and over, such as one 10 character block written four times. Replace it with a random value.
@@ -173,6 +175,24 @@ The answer is `403` with `ownserp.host_refused`.
 - An entry with a port matches only that port. Leave the port out to match any port.
 - The health routes are never refused for their host.
 
+### The token store is refused
+
+`serve --http` stops at startup, the `token` commands stop, and `ownserp doctor` lists the problem. The message starts with `token store <path>` and names the reason:
+
+- `is a symbolic link; point the setting at the real file`: set `OWNSERP_TOKEN_STORE` or `token_store` to the real file.
+- `is not a regular file`: point the setting at a file, not a folder.
+- `is readable or writable by the group or other users; run chmod 600 on it`: run that command on the store.
+- `is owned by another user; chown it to the user that runs ownserp`: in the container that user is uid 10001.
+- `sits in <folder>, which the group or other users can write; run chmod 700 on that folder`: another user could swap the file. Run the command.
+- `sits in <folder>, which another user owns; keep the store in a folder of the user that runs ownserp`: move the store, and set `OWNSERP_TOKEN_STORE`.
+- `is larger than 1048576 bytes`: remove entries you no longer need with `ownserp token remove <id-or-name> --yes`.
+- `is not valid token store JSON`, `is version <n>`, `holds the id <id> twice`, `holds the name <name> twice`, or `entry <n> has ...`: the file was edited by hand or damaged. Restore it from a backup, or remove it and create the tokens again.
+- `is locked by another ownserp token command; wait for it to finish and run the command again`: another `token` command holds `tokens.json.lock`. Run the command again when it ends.
+
+A running server that finds the store changed and broken keeps its last good copy and logs `the token store changed and could not be reloaded; the last good copy stays in use, and this warning repeats at most once a minute`. Fix the file; the next good copy loads within about one second.
+
+`ownserp token create` refuses with exit code 2 when the name is not 1 to 32 characters of `a-z`, `0-9`, `_`, and `-`, when `the token store already holds a token named <name>`, when `the name <name> is already taken by a token in OWNSERP_BEARER_TOKENS or the bearer token file`, or when `--expires-in-days` is outside 1 to 3650. `ownserp token revoke` and `ownserp token remove` exit 2 with `the token store <path> holds no token with the id or name <id-or-name>; run ownserp token list to see them`. Without a config folder and no `OWNSERP_TOKEN_STORE`, every `token` command stops with `no absolute base directory for the token store; set HOME or XDG_CONFIG_HOME, or set OWNSERP_TOKEN_STORE or --token-store to an absolute path`.
+
 ### The token file is refused
 
 The server stops at startup, and the message names the file and the reason:
@@ -182,7 +202,7 @@ The server stops at startup, and the message names the file and the reason:
 - `is readable or writable by the group or other users`: run `chmod 600` on it.
 - `is owned by another user`: run `chown` so the user that runs ownserp owns it. In the container that is uid 10001.
 - `is larger than 65536 bytes`: keep only the tokens in it.
-- `gave no token`: the file holds no entry. Add a `name:token` line; blank lines and `#` lines are skipped. On a loopback bind without `require_token`, an empty file is not refused: the server starts with no token and logs a warning.
+- `gave no token`: the file holds no entry. Add a `name:token` line; blank lines and `#` lines are skipped. With `require_token = false` on a loopback bind and no store token, an empty file is not refused: the server starts with no token and logs a warning.
 
 When both the file and `OWNSERP_BEARER_TOKENS` are set, the file wins and the variable is ignored. `ownserp config show` adds a note that says so. On Windows the permissions and the owner are not checked.
 

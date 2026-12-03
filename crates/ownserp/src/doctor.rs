@@ -4,7 +4,8 @@ use anyhow::Context;
 use ownserp_core::serde_json::{Value, json};
 use ownserp_core::{
     ApiKeySource, CancellationToken, Ledger, LedgerCheck, LedgerState, Overrides, ReservationState,
-    SerperClient, SettingRow, Settings, ledger_file_path,
+    SerperClient, SettingRow, Settings, TokenStatus, TokenStore, ledger_file_path, rfc3339,
+    unix_now,
 };
 
 use crate::cli::DoctorArgs;
@@ -15,6 +16,7 @@ use crate::runtime;
 const LARGE_LEDGER_BYTES: u64 = 64 * 1024 * 1024;
 const UNCAPPED_SPEND_WARNING: &str = Settings::UNCAPPED_SPEND_WARNING;
 const ARGS_KEY_BYTES: u64 = 32;
+const EXPIRY_WARNING_SECS: u64 = 7 * 86_400;
 
 #[derive(Debug, Clone, Copy)]
 struct Balance {
@@ -112,6 +114,10 @@ fn resolve(
         warnings.extend(findings.warnings);
         notes = findings.notes;
     }
+    let tokens = token_findings(&settings, unix_now());
+    problems.extend(tokens.problems);
+    warnings.extend(tokens.warnings);
+    notes.extend(tokens.notes);
     let key_missing = settings.api_key_source() == ApiKeySource::Missing;
     let report = Report {
         rows: settings.describe(),
@@ -132,6 +138,82 @@ fn resolve(
         });
     }
     Resolved::Ready(Box::new(settings), report)
+}
+
+pub(crate) fn token_findings(settings: &Settings, now: u64) -> Findings {
+    let mut findings = Findings::default();
+    let store = match settings.token_store() {
+        None => {
+            findings.notes.push(
+                "token store: none, because no config directory resolves; set OWNSERP_TOKEN_STORE to an absolute path to use ownserp token create".to_owned(),
+            );
+            None
+        }
+        Some(path) => match TokenStore::load(path) {
+            Ok(store) => {
+                findings.notes.push(store_note(path, &store, now));
+                findings.warnings.extend(expiring_soon(&store, now));
+                Some(store)
+            }
+            Err(_) if settings.http() => None,
+            Err(error) => {
+                findings.warnings.push(format!(
+                    "{error}; serve --http refuses to start until it is fixed"
+                ));
+                None
+            }
+        },
+    };
+    let usable = settings
+        .bearer_tokens()
+        .len()
+        .saturating_add(store.map_or(0, |store| store.usable(now)));
+    if !settings.require_token() && usable == 0 {
+        findings.warnings.push(
+            "require_token is off and no bearer token is configured, so serve --http runs open and anything that can reach its port can spend credits; create a token with ownserp token create <name> and remove the require_token = false setting".to_owned(),
+        );
+    }
+    findings
+}
+
+fn store_note(path: &Path, store: &TokenStore, now: u64) -> String {
+    if !path.exists() {
+        return format!(
+            "token store {}: not present yet; ownserp token create <name> makes it",
+            path.display()
+        );
+    }
+    let count = |wanted: TokenStatus| {
+        store
+            .tokens()
+            .iter()
+            .filter(|token| token.status(now) == wanted)
+            .count()
+    };
+    format!(
+        "token store {}: {} active, {} expired, {} revoked",
+        path.display(),
+        count(TokenStatus::Active),
+        count(TokenStatus::Expired),
+        count(TokenStatus::Revoked)
+    )
+}
+
+fn expiring_soon(store: &TokenStore, now: u64) -> Vec<String> {
+    store
+        .tokens()
+        .iter()
+        .filter(|token| token.expires_within(now, EXPIRY_WARNING_SECS))
+        .map(|token| {
+            format!(
+                "store token {} ({}) expires at {}; create a replacement with ownserp token create, then run ownserp token revoke {}",
+                token.name(),
+                token.id(),
+                token.expires_at().map_or_else(String::new, rfc3339),
+                token.id()
+            )
+        })
+        .collect()
 }
 
 fn bind_problem(settings: &Settings) -> Option<String> {
@@ -434,7 +516,7 @@ mod tests {
     use std::collections::BTreeMap;
     use std::path::PathBuf;
 
-    use ownserp_core::SecretString;
+    use ownserp_core::{ExposeSecret, SecretString};
 
     use super::*;
     use crate::scratch::scratch_folder;
@@ -460,6 +542,11 @@ mod tests {
             )
         })
     }
+
+    const DOCTOR_TOKEN: (&str, &str) = (
+        "OWNSERP_BEARER_TOKENS",
+        "ci:kkkkkkkk-0918273645AKBLCMDNEOFPGQHR",
+    );
 
     fn finished(resolved: Resolved) -> Report {
         match resolved {
@@ -787,7 +874,7 @@ mod tests {
 
         let loopback = finished(report(
             "spend-cap-loopback",
-            &[("SERPER_API_KEY", "abcdefgh-test-key")],
+            &[("SERPER_API_KEY", "abcdefgh-test-key"), DOCTOR_TOKEN],
             Overrides {
                 http: Some(true),
                 ..Overrides::default()
@@ -805,6 +892,7 @@ mod tests {
                 ("SERPER_API_KEY", "abcdefgh-test-key"),
                 ("OWNSERP_SESSION_BUDGET_CREDITS", "10"),
                 ("OWNSERP_TRUSTED_PROXIES", "10.0.0.0/8"),
+                DOCTOR_TOKEN,
             ],
             Overrides {
                 http: Some(true),
@@ -1045,5 +1133,108 @@ mod tests {
         assert!(!joined.contains(&secret), "{joined}");
         assert!(!shared.to_json().to_string().contains(&secret));
         assert_eq!(shared.outcome_code().map(|(code, _)| code), Some(1));
+    }
+
+    #[test]
+    fn the_token_store_is_counted_and_a_token_expiring_within_a_week_is_a_warning() {
+        let folder = scratch_folder("doctor", "store");
+        let store = folder.join("config").join("tokens.json");
+        let now = unix_now();
+        ownserp_core::create_token(&store, "ci", None, now, &[]).expect("create");
+        let soon = ownserp_core::create_token(&store, "soon", Some(3), now, &[]).expect("create");
+        ownserp_core::create_token(&store, "old", None, now, &[]).expect("create");
+        ownserp_core::revoke_token(&store, "old", now).expect("revoke");
+        let report = finished(report(
+            "store-counts",
+            &[("SERPER_API_KEY", "abcdefgh-test-key")],
+            Overrides {
+                http: Some(true),
+                token_store: Some(store.clone()),
+                ..Overrides::default()
+            },
+        ));
+        assert!(report.problems.is_empty(), "{:?}", report.problems);
+        let notes = report.notes.join("\n");
+        assert!(
+            notes.contains(&format!(
+                "token store {}: 2 active, 0 expired, 1 revoked",
+                store.display()
+            )),
+            "{notes}"
+        );
+        let warnings = report.warnings.join("\n");
+        assert!(
+            warnings.contains(&format!(
+                "store token soon ({}) expires at",
+                soon.entry().id()
+            )),
+            "{warnings}"
+        );
+        assert!(!warnings.contains("store token ci"), "{warnings}");
+        let text = report.to_json().to_string();
+        assert!(!text.contains(soon.token().expose_secret()), "{text}");
+    }
+
+    #[test]
+    fn the_http_preview_names_the_create_command_when_no_token_is_usable() {
+        let folder = scratch_folder("doctor", "store-empty");
+        let store = folder.join("tokens.json");
+        let report = finished(report(
+            "store-empty",
+            &[("SERPER_API_KEY", "abcdefgh-test-key")],
+            Overrides {
+                http: Some(true),
+                token_store: Some(store.clone()),
+                ..Overrides::default()
+            },
+        ));
+        let joined = report.problems.join("\n");
+        assert!(
+            joined.contains(
+                "require_token is on by default and no usable bearer token is configured"
+            ),
+            "{joined}"
+        );
+        assert!(joined.contains("ownserp token create <name>"), "{joined}");
+        assert!(
+            report.notes.join("\n").contains("not present yet"),
+            "{:?}",
+            report.notes
+        );
+        let stdio = finished(report_stdio(&store));
+        assert!(stdio.problems.is_empty(), "{:?}", stdio.problems);
+    }
+
+    fn report_stdio(store: &Path) -> Resolved {
+        report(
+            "store-stdio",
+            &[("SERPER_API_KEY", "abcdefgh-test-key")],
+            Overrides {
+                token_store: Some(store.to_path_buf()),
+                ..Overrides::default()
+            },
+        )
+    }
+
+    #[test]
+    fn running_open_on_purpose_is_a_warning() {
+        let report = finished(report(
+            "require-off",
+            &[
+                ("SERPER_API_KEY", "abcdefgh-test-key"),
+                ("OWNSERP_REQUIRE_TOKEN", "false"),
+            ],
+            Overrides {
+                http: Some(true),
+                ..Overrides::default()
+            },
+        ));
+        assert!(report.problems.is_empty(), "{:?}", report.problems);
+        assert!(
+            report.warnings.iter().any(|warning| warning
+                .starts_with("require_token is off and no bearer token is configured")),
+            "{:?}",
+            report.warnings
+        );
     }
 }

@@ -281,6 +281,8 @@ fn spend_cap_serve_refuses_an_open_bind_with_every_problem_in_one_error() {
 fn spend_cap_serve_on_loopback_starts_uncapped_and_warns() {
     use std::io::{BufRead, BufReader};
     let (dir, profile) = scratch_with_profile("spend-cap-loopback");
+    let created = token(&dir, &profile, &["create", "loopback"]);
+    assert_eq!(created.status.code(), Some(0), "{}", text_of(&created));
     let mut child = isolated(&dir)
         .env("RUST_LOG", "warn")
         .args(["serve", "--http", "--bind", "127.0.0.1:0"])
@@ -320,16 +322,166 @@ fn spend_cap_serve_on_loopback_starts_uncapped_and_warns() {
 }
 
 #[test]
-fn serve_refuses_to_start_without_a_required_token() {
+fn serve_refuses_to_start_without_a_token_by_default() {
     let (dir, profile) = scratch_with_profile("serve-require");
     let output = isolated(&dir)
-        .args(["serve", "--http", "--require-token"])
+        .args(["serve", "--http"])
         .args(profile_flags(&dir, &profile))
         .output()
         .expect("run");
     assert_eq!(output.status.code(), Some(1));
     let text = String::from_utf8(output.stderr).expect("utf8");
-    assert!(text.contains("--require-token"), "{text}");
+    for expected in [
+        "require_token is on by default and no usable bearer token is configured",
+        "ownserp token create <name>",
+        "OWNSERP_REQUIRE_TOKEN=false",
+        "the stdio transport needs no token",
+    ] {
+        assert!(text.contains(expected), "{expected}: {text}");
+    }
+    let removed = isolated(&dir)
+        .args(["serve", "--http", "--require-token"])
+        .output()
+        .expect("run");
+    assert_eq!(removed.status.code(), Some(2), "{}", text_of(&removed));
+}
+
+fn token(dir: &std::path::Path, profile: &std::path::Path, words: &[&str]) -> std::process::Output {
+    isolated(dir)
+        .arg("token")
+        .args(words)
+        .arg("--profile")
+        .arg(profile)
+        .output()
+        .expect("run")
+}
+
+#[test]
+fn token_create_list_revoke_and_remove_work_against_an_isolated_store() {
+    let (dir, profile) = scratch_with_profile("token-journey");
+    let store = dir.join(".config").join("ownserp").join("tokens.json");
+    let created = token(&dir, &profile, &["create", "ci", "--expires-in-days", "30"]);
+    assert_eq!(created.status.code(), Some(0), "{}", text_of(&created));
+    let secret = String::from_utf8(created.stdout.clone()).expect("utf8");
+    let secret = secret.trim();
+    assert_eq!(secret.lines().count(), 1, "{secret}");
+    assert!(secret.starts_with("ownserp_"), "{secret}");
+    assert_eq!(secret.len(), "ownserp_".len() + 8 + 1 + 43, "{secret}");
+    let notice = String::from_utf8_lossy(&created.stderr);
+    assert!(
+        notice.contains("this is the only time the token is shown"),
+        "{notice}"
+    );
+    assert!(!notice.contains(secret), "{notice}");
+    let stored = std::fs::read_to_string(&store).expect("store");
+    assert!(!stored.contains(secret), "{stored}");
+    assert!(
+        !stored.contains(secret.rsplit('_').next().expect("secret part")),
+        "{stored}"
+    );
+
+    let json = token(&dir, &profile, &["create", "deploy", "--json"]);
+    assert_eq!(json.status.code(), Some(0), "{}", text_of(&json));
+    let value = parse_json(&json.stdout);
+    let deploy_id = value["id"].as_str().expect("id").to_owned();
+    assert_eq!(value["name"], "deploy");
+    assert_eq!(value["status"], "active");
+    assert!(value["expiresAt"].is_null());
+    assert!(
+        value["token"]
+            .as_str()
+            .is_some_and(|token| token.contains(&deploy_id))
+    );
+
+    let listed = token(&dir, &profile, &["list"]);
+    assert_eq!(listed.status.code(), Some(0), "{}", text_of(&listed));
+    let text = String::from_utf8(listed.stdout).expect("utf8");
+    assert!(text.starts_with("ID        NAME    STATUS"), "{text}");
+    assert!(text.contains("ci      active"), "{text}");
+    assert!(!text.contains(secret), "{text}");
+    let listed = parse_json(&token(&dir, &profile, &["list", "--json"]).stdout);
+    assert_eq!(listed["tokens"].as_array().map(Vec::len), Some(2));
+    assert!(listed["tokens"][0].get("hash").is_none(), "{listed}");
+
+    let revoked = token(&dir, &profile, &["revoke", &deploy_id]);
+    assert_eq!(revoked.status.code(), Some(0), "{}", text_of(&revoked));
+    assert!(
+        text_of(&revoked).contains("revoked token deploy"),
+        "{}",
+        text_of(&revoked)
+    );
+    let again = parse_json(&token(&dir, &profile, &["revoke", "deploy", "--json"]).stdout);
+    assert_eq!(again["alreadyRevoked"], true);
+    assert_eq!(again["token"]["status"], "revoked");
+
+    let preview = token(&dir, &profile, &["remove", "deploy"]);
+    assert_eq!(preview.status.code(), Some(2), "{}", text_of(&preview));
+    assert!(
+        text_of(&preview).contains("would remove token deploy"),
+        "{}",
+        text_of(&preview)
+    );
+    let removed = token(&dir, &profile, &["remove", "deploy", "--yes"]);
+    assert_eq!(removed.status.code(), Some(0), "{}", text_of(&removed));
+    let missing = token(&dir, &profile, &["remove", "deploy", "--yes"]);
+    assert_eq!(missing.status.code(), Some(2), "{}", text_of(&missing));
+    assert!(
+        text_of(&missing).contains("ownserp token list"),
+        "{}",
+        text_of(&missing)
+    );
+    let missing = token(&dir, &profile, &["revoke", "nobody"]);
+    assert_eq!(missing.status.code(), Some(2), "{}", text_of(&missing));
+    let listed = parse_json(&token(&dir, &profile, &["list", "--json"]).stdout);
+    assert_eq!(listed["tokens"].as_array().map(Vec::len), Some(1));
+}
+
+#[test]
+fn token_create_refuses_a_taken_or_bad_name_and_a_bad_expiry_with_exit_two() {
+    let (dir, profile) = scratch_with_profile("token-refusals");
+    assert_eq!(
+        token(&dir, &profile, &["create", "ci"]).status.code(),
+        Some(0)
+    );
+    let taken = token(&dir, &profile, &["create", "ci"]);
+    assert_eq!(taken.status.code(), Some(2), "{}", text_of(&taken));
+    assert!(
+        text_of(&taken).contains("already holds a token named ci"),
+        "{}",
+        text_of(&taken)
+    );
+    let bad = token(&dir, &profile, &["create", "Not Valid"]);
+    assert_eq!(bad.status.code(), Some(2), "{}", text_of(&bad));
+    let expiry = token(
+        &dir,
+        &profile,
+        &["create", "later", "--expires-in-days", "0"],
+    );
+    assert_eq!(expiry.status.code(), Some(2), "{}", text_of(&expiry));
+    let clash = isolated(&dir)
+        .env(
+            "OWNSERP_BEARER_TOKENS",
+            "deploy:llllllll-0918273645AKBLCMDNEOFPGQHR",
+        )
+        .args(["token", "create", "deploy", "--profile"])
+        .arg(&profile)
+        .output()
+        .expect("run");
+    assert_eq!(clash.status.code(), Some(2), "{}", text_of(&clash));
+    assert!(
+        text_of(&clash).contains("OWNSERP_BEARER_TOKENS"),
+        "{}",
+        text_of(&clash)
+    );
+    assert!(!text_of(&clash).contains("llllllll"), "{}", text_of(&clash));
+    let explicit = dir.join("elsewhere").join("tokens.json");
+    let output = isolated(&dir)
+        .args(["token", "create", "ci", "--token-store"])
+        .arg(&explicit)
+        .output()
+        .expect("run");
+    assert_eq!(output.status.code(), Some(0), "{}", text_of(&output));
+    assert!(explicit.exists());
 }
 
 #[cfg(unix)]
@@ -388,7 +540,14 @@ fn a_subcommand_has_its_own_manual_page() {
     assert!(output.status.success());
     let text = String::from_utf8(output.stdout).expect("utf8");
     assert!(text.contains(".TH ownserp-serve "), "{text}");
-    assert!(text.contains("require\\-token"), "{text}");
+    assert!(text.contains("token\\-store"), "{text}");
+    let page = ownserp()
+        .args(["man", "token", "create"])
+        .output()
+        .expect("run");
+    assert!(page.status.success());
+    let text = String::from_utf8(page.stdout).expect("utf8");
+    assert!(text.contains("expires\\-in\\-days"), "{text}");
     let unknown = ownserp().args(["man", "nope"]).output().expect("run");
     assert_eq!(unknown.status.code(), Some(2));
 }
@@ -736,7 +895,7 @@ fn removed_variables_draw_one_warning_line_and_change_nothing() {
 
     let serve = isolated(&dir)
         .env("OWN_SERPER_PROFILE", "/elsewhere/profile.toml")
-        .args(["serve", "--http", "--require-token"])
+        .args(["serve", "--http"])
         .args(profile_flags(&dir, &profile))
         .output()
         .expect("run");

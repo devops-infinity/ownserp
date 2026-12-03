@@ -16,6 +16,7 @@ mod sbom;
 mod scratch;
 mod serve;
 mod skill;
+mod token;
 mod tool;
 mod update;
 
@@ -65,6 +66,7 @@ fn run(invocation: cli::Invocation) -> anyhow::Result<()> {
         cli::Command::Doctor(args) => doctor::run(args),
         cli::Command::Config(args) => config::run(args),
         cli::Command::Audit(args) => audit::run(args),
+        cli::Command::Token(args) => token::run(args),
         cli::Command::Update { json } => update::run(json),
         cli::Command::Completions { shell } => man::completions(std::io::stdout().lock(), shell),
         cli::Command::Skill(args) => skill::run(args),

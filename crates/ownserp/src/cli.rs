@@ -9,6 +9,7 @@ pub(crate) const LEDGER_DIR_HELP: &str = "Directory that holds the call ledger";
 const JSON_HELP: &str = "Print one JSON document instead of text";
 const LEDGER_FILE_HELP: &str = "Ledger file, defaulting to calls.jsonl in the ledger directory";
 const YES_HELP: &str = "Confirm the removal; without this flag nothing is removed";
+const TOKEN_STORE_HELP: &str = "Token store file, defaulting to tokens.json in the config directory; OWNSERP_TOKEN_STORE and the token_store profile key set the same";
 
 #[derive(Debug, Parser)]
 #[command(
@@ -149,6 +150,11 @@ pub(crate) enum Command {
     Config(ConfigArgs),
     #[command(about = "Verify, rotate, or remove the call ledger, or clear its reservation file")]
     Audit(AuditArgs),
+    #[command(
+        about = "Create, list, revoke, or remove the bearer tokens that serve --http accepts",
+        long_about = "Create, list, revoke, or remove the bearer tokens that serve --http accepts. The store keeps only a SHA-256 hash of each token, so create prints the token once and never again. A running server reads the store again within about one second, so a new or revoked token takes effect without a restart."
+    )]
+    Token(TokenArgs),
     #[command(about = "Check the latest release and print the command that upgrades this install")]
     Update {
         #[arg(long, help = JSON_HELP)]
@@ -251,11 +257,8 @@ pub(crate) struct ServeArgs {
         help = "Owner-only file of name:token bearer tokens, one per line or comma separated; it ranks above OWNSERP_BEARER_TOKENS"
     )]
     pub(crate) bearer_token_file: Option<PathBuf>,
-    #[arg(
-        long = "require-token",
-        help = "Refuse to serve HTTP without a bearer token, even on a loopback bind; OWNSERP_REQUIRE_TOKEN and the require_token profile key set the same"
-    )]
-    pub(crate) require_token: bool,
+    #[arg(long = "token-store", value_name = "PATH", help = TOKEN_STORE_HELP)]
+    pub(crate) token_store: Option<PathBuf>,
 }
 
 const fn flag_pair_choice(enabled: bool, disabled: bool) -> Option<bool> {
@@ -277,7 +280,7 @@ impl ServeArgs {
             cache_ttl_secs: self.cache_ttl_secs,
             enable_batch: flag_pair_choice(self.enable_batch, self.no_batch),
             bearer_token_file: self.bearer_token_file,
-            require_token: self.require_token.then_some(true),
+            token_store: self.token_store,
             ..self.paths.into_overrides()
         }
     }
@@ -303,8 +306,8 @@ pub(crate) struct DoctorArgs {
         help = "Bearer token file to check, as serve --bearer-token-file"
     )]
     pub(crate) bearer_token_file: Option<PathBuf>,
-    #[arg(long = "require-token", help = "Check as serve --require-token would")]
-    pub(crate) require_token: bool,
+    #[arg(long = "token-store", value_name = "PATH", help = TOKEN_STORE_HELP)]
+    pub(crate) token_store: Option<PathBuf>,
 }
 
 impl DoctorArgs {
@@ -313,7 +316,7 @@ impl DoctorArgs {
             http: (self.http || self.bind.is_some()).then_some(true),
             bind: self.bind,
             bearer_token_file: self.bearer_token_file,
-            require_token: self.require_token.then_some(true),
+            token_store: self.token_store,
             ..self.paths.into_overrides()
         }
     }
@@ -405,6 +408,91 @@ pub(crate) enum AuditAction {
         paths: PathArgs,
         #[arg(long, help = JSON_HELP)]
         json: bool,
+        #[arg(long, help = YES_HELP)]
+        yes: bool,
+    },
+}
+
+#[derive(Debug, Args)]
+pub(crate) struct TokenArgs {
+    #[command(subcommand)]
+    pub(crate) action: TokenAction,
+}
+
+#[derive(Debug, Default, Args)]
+pub(crate) struct StoreArgs {
+    #[arg(long, value_name = "PATH", help = PROFILE_HELP)]
+    pub(crate) profile: Option<PathBuf>,
+    #[arg(long = "token-store", value_name = "PATH", help = TOKEN_STORE_HELP)]
+    pub(crate) token_store: Option<PathBuf>,
+}
+
+impl StoreArgs {
+    pub(crate) fn into_overrides(self) -> Overrides {
+        Overrides {
+            profile: self.profile,
+            token_store: self.token_store,
+            ..Overrides::default()
+        }
+    }
+}
+
+#[derive(Debug, Subcommand)]
+pub(crate) enum TokenAction {
+    #[command(
+        about = "Create a token, print it once on standard output, and store only its hash",
+        long_about = "Create a token of the form ownserp_<id>_<secret>, print it once on standard output, and store only its SHA-256 hash. The name must be 1 to 32 characters of a-z, 0-9, _ and -, and no other store token or OWNSERP_BEARER_TOKENS entry may use it."
+    )]
+    Create {
+        #[arg(
+            value_name = "NAME",
+            help = "Name the server reports for this caller in /metrics and the logs"
+        )]
+        name: String,
+        #[arg(
+            long = "expires-in-days",
+            value_name = "DAYS",
+            value_parser = clap::value_parser!(u32).range(1..=i64::from(ownserp_core::MAX_EXPIRY_DAYS)),
+            help = "Let the token expire after this many days, from 1 to 3650; without it the token never expires"
+        )]
+        expires_in_days: Option<u32>,
+        #[command(flatten)]
+        store: StoreArgs,
+        #[arg(long, help = JSON_HELP)]
+        json: bool,
+    },
+    #[command(
+        about = "List the stored tokens with their status; the token and its hash are never shown"
+    )]
+    List {
+        #[command(flatten)]
+        store: StoreArgs,
+        #[arg(long, help = JSON_HELP)]
+        json: bool,
+    },
+    #[command(
+        about = "Revoke a token by id or name; a running server refuses it within about one second"
+    )]
+    Revoke {
+        #[arg(
+            value_name = "ID_OR_NAME",
+            help = "Token id, such as 1a2b3c4d, or token name"
+        )]
+        token: String,
+        #[command(flatten)]
+        store: StoreArgs,
+        #[arg(long, help = JSON_HELP)]
+        json: bool,
+    },
+    #[command(about = "Delete a token from the store; without --yes it shows what it would remove")]
+    Remove {
+        #[arg(
+            value_name = "ID_OR_NAME",
+            help = "Token id, such as 1a2b3c4d, or token name"
+        )]
+        token: String,
+        #[command(flatten)]
+        store: StoreArgs,
         #[arg(long, help = YES_HELP)]
         yes: bool,
     },
@@ -513,12 +601,15 @@ mod tests {
         assert_eq!(overrides.bind.as_deref(), Some("0.0.0.0:8777"));
         let overrides = DoctorArgs {
             http: true,
-            require_token: true,
+            token_store: Some(PathBuf::from("/tmp/tokens.json")),
             ..DoctorArgs::default()
         }
         .into_overrides();
         assert_eq!(overrides.http, Some(true));
-        assert_eq!(overrides.require_token, Some(true));
+        assert_eq!(
+            overrides.token_store,
+            Some(PathBuf::from("/tmp/tokens.json"))
+        );
     }
 
     #[test]
@@ -526,7 +617,7 @@ mod tests {
         let overrides = ServeArgs::default().into_overrides();
         assert_eq!(overrides.http, None);
         assert_eq!(overrides.enable_batch, None);
-        assert_eq!(overrides.require_token, None);
+        assert_eq!(overrides.token_store, None);
         assert_eq!(overrides.bearer_token_file, None);
         assert_eq!(overrides.profile, None);
         let overrides = ServeArgs {
@@ -542,7 +633,7 @@ mod tests {
     fn the_token_flags_become_overrides() {
         let overrides = ServeArgs {
             bearer_token_file: Some(PathBuf::from("/tmp/tokens")),
-            require_token: true,
+            token_store: Some(PathBuf::from("/tmp/tokens.json")),
             ..ServeArgs::default()
         }
         .into_overrides();
@@ -550,7 +641,12 @@ mod tests {
             overrides.bearer_token_file,
             Some(PathBuf::from("/tmp/tokens"))
         );
-        assert_eq!(overrides.require_token, Some(true));
+        assert_eq!(
+            overrides.token_store,
+            Some(PathBuf::from("/tmp/tokens.json"))
+        );
+        let error = parse_error(&["ownserp", "serve", "--require-token"]);
+        assert_eq!(error.kind(), ErrorKind::UnknownArgument);
     }
 
     #[test]
@@ -657,6 +753,7 @@ mod tests {
             ("profile", "PATH"),
             ("ledger-dir", "DIR"),
             ("ledger-file", "PATH"),
+            ("token-store", "PATH"),
         ] {
             let found: Vec<&String> = seen
                 .iter()
@@ -760,7 +857,7 @@ mod tests {
             }
             pending.extend(current.get_subcommands());
         }
-        assert_eq!(found, 5);
+        assert_eq!(found, 8);
     }
 
     #[test]
@@ -789,6 +886,90 @@ mod tests {
                 assert!(json && yes);
             }
             other => panic!("parsed {other:?}"),
+        }
+    }
+}
+
+#[cfg(test)]
+mod token_tests {
+    use clap::error::ErrorKind;
+
+    use super::*;
+
+    fn token_action(arguments: &[&str]) -> TokenAction {
+        match Cli::try_parse_from(arguments.iter().copied())
+            .expect("parse")
+            .command
+        {
+            Command::Token(args) => args.action,
+            other => panic!("parsed {other:?}"),
+        }
+    }
+
+    #[test]
+    fn the_token_commands_parse_their_flags() {
+        match token_action(&[
+            "ownserp",
+            "token",
+            "create",
+            "ci",
+            "--expires-in-days",
+            "30",
+            "--token-store",
+            "/tmp/tokens.json",
+            "--json",
+        ]) {
+            TokenAction::Create {
+                name,
+                expires_in_days,
+                store,
+                json,
+            } => {
+                assert_eq!(name, "ci");
+                assert_eq!(expires_in_days, Some(30));
+                assert_eq!(store.token_store, Some(PathBuf::from("/tmp/tokens.json")));
+                assert!(json);
+            }
+            other => panic!("parsed {other:?}"),
+        }
+        match token_action(&["ownserp", "token", "remove", "1a2b3c4d", "--yes"]) {
+            TokenAction::Remove { token, yes, .. } => {
+                assert_eq!(token, "1a2b3c4d");
+                assert!(yes);
+            }
+            other => panic!("parsed {other:?}"),
+        }
+        assert!(matches!(
+            token_action(&["ownserp", "token", "list", "--profile", "/tmp/p.toml"]),
+            TokenAction::List { .. }
+        ));
+        assert!(matches!(
+            token_action(&["ownserp", "token", "revoke", "ci"]),
+            TokenAction::Revoke { .. }
+        ));
+    }
+
+    #[test]
+    fn an_expiry_outside_one_to_3650_days_is_a_usage_error() {
+        for days in ["0", "3651", "soon"] {
+            let error = Cli::try_parse_from([
+                "ownserp",
+                "token",
+                "create",
+                "ci",
+                "--expires-in-days",
+                days,
+            ])
+            .expect_err("refused");
+            assert_eq!(error.exit_code(), 2, "{days}");
+            assert!(
+                matches!(
+                    error.kind(),
+                    ErrorKind::ValueValidation | ErrorKind::InvalidValue
+                ),
+                "{days}: {:?}",
+                error.kind()
+            );
         }
     }
 }

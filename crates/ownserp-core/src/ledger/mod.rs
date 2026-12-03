@@ -19,7 +19,7 @@ use crate::error::{BudgetCause, Error, Result, budget_refused};
 
 use chain::{load_chain, settle_tail};
 use file::{Gate, file_identity, lock_down_file, prepare_dir, sync_parent_dir};
-pub(crate) use file::{lock_down_dir, sync_dir};
+pub(crate) use file::{lock_down_dir, no_follow, sync_dir};
 use inner::{ABANDONED_TOOL, Inner, Queued, ROWS_LOST_TOOL};
 pub use maintenance::{
     clear_reservations, removable_files, remove, reservation_files, rotate, rotate_damaged, verify,

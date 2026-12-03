@@ -29,6 +29,7 @@ pub(super) struct Profile {
     pub(super) http: Option<bool>,
     pub(super) bind: Option<String>,
     pub(super) require_token: Option<bool>,
+    pub(super) token_store: Option<PathBuf>,
     pub(super) allowed_hosts: Option<Vec<String>>,
     pub(super) rate_limit_per_minute: Option<u32>,
     pub(super) request_timeout_secs: Option<u64>,

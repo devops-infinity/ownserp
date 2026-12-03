@@ -95,6 +95,8 @@ PYSERVER
 	[[ "$output" == *"Usage: tools/smoke.sh [BASE_URL]"* ]]
 	[[ "$output" == *"OWNSERP_BEARER_TOKENS"* ]]
 	[[ "$output" == *"OWNSERP_BEARER_TOKEN_FILE"* ]]
+	[[ "$output" == *"OWNSERP_BEARER_TOKEN "* ]]
+	[[ "$output" == *"ownserp token create"* ]]
 	[[ "$output" == *"first 400 bytes"* ]]
 	[[ "$output" == *"loopback host only"* ]]
 	[[ "$output" == *"Exit codes:"* ]]
@@ -164,6 +166,17 @@ PYSERVER
 	[[ "$output" == *"rest usage"* ]]
 	[[ "$output" == *"rest tool list, usage report, and openapi document"* ]]
 	[[ "$output" == *"smoke test passed against $BASE_URL"* ]]
+}
+
+@test "smoke sends OWNSERP_BEARER_TOKEN as it is and prefers it over the other sources" {
+	start_server ok
+	printf 'smoke:wrong\n' >"$BATS_TEST_TMPDIR/tokens"
+	chmod 600 "$BATS_TEST_TMPDIR/tokens"
+	OWNSERP_BEARER_TOKEN=" secret " OWNSERP_BEARER_TOKEN_FILE="$BATS_TEST_TMPDIR/tokens" OWNSERP_BEARER_TOKENS=smoke:wrong run "$REPO/tools/smoke.sh" "$BASE_URL"
+	[ "$status" -eq 0 ]
+	OWNSERP_BEARER_TOKEN=secret run "$REPO/tools/smoke.sh" http://example.test:8777
+	[ "$status" -eq 1 ]
+	[[ "$output" == *"refusing to send a bearer token over plain http"* ]]
 }
 
 @test "smoke sends only the first token of a list and trims it" {

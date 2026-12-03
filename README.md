@@ -112,14 +112,17 @@ The npm package is published from a maintainer machine after the release is sign
 ### Container
 
 ```sh
-export OWNSERP_BEARER_TOKENS="ci:$(openssl rand -base64 48)"
+docker run --rm -v ownserp-data:/var/lib/ownserp \
+  ghcr.io/devops-infinity/ownserp:latest token create docker
 docker run --rm -p 127.0.0.1:8777:8777 \
   -v ownserp-data:/var/lib/ownserp \
-  -e SERPER_API_KEY -e OWNSERP_BEARER_TOKENS \
+  -e SERPER_API_KEY \
   -e OWNSERP_ALLOWED_HOSTS=127.0.0.1,localhost \
   -e OWNSERP_SESSION_BUDGET_CREDITS=5000 \
   ghcr.io/devops-infinity/ownserp:latest
 ```
+
+The first command creates a bearer token named `docker` and prints it once; copy it into the client. The image sets `OWNSERP_TOKEN_STORE=/var/lib/ownserp/tokens.json`, so the token store sits on the same volume as the ledger, and the server container that mounts that volume accepts the token. Mount a volume there, or the store is lost with the container. Run `token list`, `token revoke docker`, or `token create` the same way while the server runs; it reads the store again within about one second. An orchestrator that injects secrets can pass `OWNSERP_BEARER_TOKENS` instead.
 
 The image serves Streamable HTTP on `0.0.0.0:8777`. That bind reaches beyond the container, so the server refuses to start without a bearer token and without `OWNSERP_SESSION_BUDGET_CREDITS`, the most credits all callers may spend together. Add `OWNSERP_PER_CALL_CREDIT_CEILING` to cap one call too. It runs as uid 10001 and keeps the ledger at `/var/lib/ownserp/ledger`, inside the `/var/lib/ownserp` volume, so mount a named volume there to keep spend history and the session budget across restarts. A named volume starts with the image's owner and mode; a bind-mounted host folder must be owned by uid 10001 and must not be writable by its group or by other users. `OWNSERP_ALLOWED_HOSTS` must name every Host a client sends, because the allowlist derived from `0.0.0.0` matches no real Host; list the address or hostname that clients connect to. The server speaks plain HTTP, so publish the port on loopback, as above, or on a private interface that only trusted clients reach, such as `-p 10.0.0.5:8777:8777` with `OWNSERP_ALLOWED_HOSTS=10.0.0.5:8777`. The health check calls `/readyz`, which needs no token and answers 503 while the API key is missing, the ledger cannot be written, or the server is shutting down. The package is public, so `docker pull` needs no login.
 
@@ -149,13 +152,20 @@ npx @devops-infinity/ownserp serve
 
 The first command sets the key for the shell. The second prints every resolved setting with its source, the key masked, any problem it finds, and the answer from both Serper hosts. The third starts the server on stdio, which is the command an MCP client launches, so it keeps running until the client stops it.
 
-To connect a client, add the server as shown in the next section.
+To connect a client, add the server as shown in the next section. Stdio needs no bearer token. To serve Streamable HTTP and the REST API instead, create a token first, because `serve --http` refuses to start without one:
+
+```sh
+export OWNSERP_BEARER_TOKEN="$(npx @devops-infinity/ownserp token create laptop)"
+npx @devops-infinity/ownserp serve --http
+```
+
+`token create` prints the token once; the store keeps only its hash. Give the token to the client as `Authorization: Bearer <token>`.
 
 ## Connect a client
 
 Every client runs `ownserp serve` as a stdio process and passes `SERPER_API_KEY` in the environment. When a desktop client cannot resolve `ownserp` on its PATH, use the absolute path printed by `command -v ownserp`.
 
-`ownserp mcp-config --client <client>` prints the entry below for one client, in that client's format, with the key left as an environment reference or a placeholder. The clients are `claude-code`, `claude-desktop`, `codex`, `cursor`, `vscode`, `windsurf`, `zed`, and `command-code`. `--url <url>` prints a Streamable HTTP entry instead; it takes `https://`, or `http://` only for `127.0.0.1`, `localhost`, or `[::1]`, so a token never crosses a network in clear text.
+`ownserp mcp-config --client <client>` prints the entry below for one client, in that client's format, with the key left as an environment reference or a placeholder. The clients are `claude-code`, `claude-desktop`, `codex`, `cursor`, `vscode`, `windsurf`, `zed`, and `command-code`. `--url <url>` prints a Streamable HTTP entry instead, with an `Authorization: Bearer` header that reads `OWNSERP_BEARER_TOKEN` where the client starts; set that variable to a token from `ownserp token create <name>`. It takes `https://`, or `http://` only for `127.0.0.1`, `localhost`, or `[::1]`, so a token never crosses a network in clear text.
 
 ### Claude Code
 
@@ -398,8 +408,9 @@ Every tool also runs as a command, so `ownserp search "rust async"` makes the sa
 
 The other commands:
 
-- `ownserp serve` serves MCP over stdio, or over Streamable HTTP and the REST API with `--http`. Its flags are `--http`, `--no-http`, `--bind`, `--profile`, `--ledger-dir`, `--pack`, `--cache-ttl <SECONDS>`, `--enable-batch`, `--no-batch`, `--bearer-token-file`, and `--require-token`. `--pack` takes `starter`, `standard`, `scale`, `ultimate`, or `custom`.
-- `ownserp doctor` prints every resolved setting with its source, lists every problem, lists warnings, and probes api.serper.dev and the account balance. It previews what `serve` would refuse: the HTTP checks run when the profile sets `http = true` or when `--http`, `--bind`, `--bearer-token-file`, or `--require-token` is given, and the ledger directory, the ledger file, the reservation file, and the arguments key are checked every time. A damaged ledger or a damaged reservation file is a problem. The warnings section names any old `OWN_SERPER_*` variable, `SERPER_USD_PER_1K`, or other removed variable still set, a ledger file above 64 MiB, a ledger with a partial last line that the next write trims, `spending is not capped; set session_budget_credits to cap what all callers spend together, because per_call_credit_ceiling alone caps only one call` when no session budget is set, and a missing `per_call_credit_ceiling` when an HTTP server that callers beyond this machine reach has a session budget but no ceiling. The warnings also name a write probe in the ledger directory that could not be removed. A notes section lists the live claims in the reservation file and the credits held in `abandoned` rows. The same lists appear under `warnings` and `notes` in `--json`, and neither changes the exit code.
+- `ownserp serve` serves MCP over stdio, or over Streamable HTTP and the REST API with `--http`. Its flags are `--http`, `--no-http`, `--bind`, `--profile`, `--ledger-dir`, `--pack`, `--cache-ttl <SECONDS>`, `--enable-batch`, `--no-batch`, `--bearer-token-file`, and `--token-store`. `--pack` takes `starter`, `standard`, `scale`, `ultimate`, or `custom`.
+- `ownserp doctor` prints every resolved setting with its source, lists every problem, lists warnings, and probes api.serper.dev and the account balance. It previews what `serve` would refuse: the HTTP checks run when the profile sets `http = true` or when `--http`, `--bind`, or `--bearer-token-file` is given, and the ledger directory, the ledger file, the reservation file, the arguments key, and the token store are checked every time. A note counts the active, expired, and revoked store tokens, a warning names each store token that expires within 7 days, and another warns when `require_token` is off and no token is configured, because the HTTP server then runs open. A damaged ledger or a damaged reservation file is a problem. The warnings section names any old `OWN_SERPER_*` variable, `SERPER_USD_PER_1K`, or other removed variable still set, a ledger file above 64 MiB, a ledger with a partial last line that the next write trims, `spending is not capped; set session_budget_credits to cap what all callers spend together, because per_call_credit_ceiling alone caps only one call` when no session budget is set, and a missing `per_call_credit_ceiling` when an HTTP server that callers beyond this machine reach has a session budget but no ceiling. The warnings also name a write probe in the ledger directory that could not be removed. A notes section lists the live claims in the reservation file and the credits held in `abandoned` rows. The same lists appear under `warnings` and `notes` in `--json`, and neither changes the exit code.
+- `ownserp token create <name>`, `ownserp token list`, `ownserp token revoke <id-or-name>`, and `ownserp token remove <id-or-name> --yes` manage the bearer tokens of the HTTP server, as described in [HTTP deployment](#http-deployment). Each takes `--profile` and `--token-store`; `create`, `list`, and `revoke` take `--json`, and `create` takes `--expires-in-days <DAYS>`. An unknown id or name, a taken or malformed name, and `remove` without `--yes` exit 2.
 - `ownserp config set-api-key`, `ownserp config show`, and `ownserp config delete-api-key` store, show, and remove the key. `set-api-key` reads the key from a pipe and exits 2 when standard input is a terminal or the key is empty, longer than 512 characters, holds whitespace or a control character, or is not UTF-8.
 - `ownserp audit verify`, `ownserp audit rotate`, and `ownserp audit remove` check, archive, and delete the ledger. `audit verify` also checks the reservation file. `audit remove` without `--yes` lists the files it would delete and exits 2.
 - `ownserp audit clear-reservations` deletes `calls.reservations.jsonl` and its `.tmp` file under the ledger lock, so paid calls that a damaged reservation file refuses can run again. Without `--yes` it lists the files and the claims they hold and exits 2. It takes `--ledger-file` and `--json`, and the dry run and the real run print one JSON shape: `removed`, `wouldRemove`, `note`, and `claims`.
@@ -453,7 +464,8 @@ Environment variables:
 - `OWNSERP_BIND`: the HTTP bind address, default `127.0.0.1:8777`.
 - `OWNSERP_BEARER_TOKENS`: comma-separated `name:token` entries.
 - `OWNSERP_BEARER_TOKEN_FILE`: an owner-only file of `name:token` entries.
-- `OWNSERP_REQUIRE_TOKEN`: `true` refuses to serve HTTP without a token, even on loopback.
+- `OWNSERP_REQUIRE_TOKEN`: default `true`, which refuses to serve HTTP without a usable token on any bind; `false` lets a loopback server run open on purpose.
+- `OWNSERP_TOKEN_STORE`: the token store file, an absolute path, default `tokens.json` in the config folder.
 - `OWNSERP_ALLOWED_HOSTS`: comma-separated Host names HTTP mode accepts.
 - `OWNSERP_RATE_LIMIT_PER_MINUTE`: the requests one HTTP caller may send a minute, 0 to 100000, default 600; 0 turns the limit off.
 - `OWNSERP_PACK`: the credit pack tier.
@@ -488,7 +500,8 @@ session_budget_credits = 500
 enable_batch = false
 http = false
 bind = "127.0.0.1:8777"
-require_token = false
+require_token = true
+token_store = "/absolute/path/to/tokens.json"
 allowed_hosts = ["search.example.com"]
 rate_limit_per_minute = 600
 request_timeout_secs = 30
@@ -496,11 +509,11 @@ default_freshness = "year"
 auto_resolve_links = true
 ```
 
-`version` is the profile schema version. It is 1 today, and a profile that names a newer version is refused by name. An unknown key is refused. Bearer tokens are never read from the profile. On Linux and macOS the profile is refused when the group or other users can write it, or when its owner is neither the user that runs ownserp nor root; a symbolic link is judged by the file it points at.
+`version` is the profile schema version. It is 1 today, and a profile that names a newer version is refused by name. An unknown key is refused. Bearer tokens are never read from the profile; `token_store` names only the file that holds their hashes. On Linux and macOS the profile is refused when the group or other users can write it, or when its owner is neither the user that runs ownserp nor root; a symbolic link is judged by the file it points at.
 
 `ledger_dir` takes an absolute path. The file is a TOML document, so a `~` or a variable is stored literally rather than expanded.
 
-`allowed_hosts` lists the Host names HTTP mode accepts, which are the names and addresses clients use to reach the server directly; leave it unset to derive them from the bind address. An allowed host that is not a loopback name makes `serve --http` need a bearer token and `session_budget_credits`. The profile above sets the budget; the token comes from the environment or a token file.
+`allowed_hosts` lists the Host names HTTP mode accepts, which are the names and addresses clients use to reach the server directly; leave it unset to derive them from the bind address. An allowed host that is not a loopback name makes `serve --http` need a bearer token and `session_budget_credits`. The profile above sets the budget; the token comes from the token store, the environment, or a token file.
 
 A custom pack with no `usd_per_1k` reports credits with no dollar figure, because the rate is unknown.
 
@@ -508,7 +521,20 @@ The cache is off by default. `cache_ttl_secs` above zero turns it on; a hit answ
 
 ## HTTP deployment
 
-Every bearer token has a name, written as `name:token`. The name is 1 to 32 characters of `a-z`, `0-9`, `_`, and `-`, and it labels the caller in logs and metrics. The token is at least 32 printable ASCII characters, with at least 10 distinct characters. A token that repeats one block, or that holds a run of 8 or more consecutive characters such as `abcdefgh` or `87654321`, is refused as easy to guess. Two entries may not share a name or a token. A client sends only the token part, as `Authorization: Bearer <token>`.
+The HTTP server requires a bearer token by default, on every bind, loopback included. Create one with `ownserp token create`:
+
+```sh
+ownserp token create laptop
+ownserp serve --http
+```
+
+`ownserp token create <name>` prints a token of the form `ownserp_<id>_<secret>` once on standard output, where `<id>` is 8 hex characters and `<secret>` is 32 random bytes from the OS random source in base64url. A line on standard error names the token's id and expiry and says the token cannot be shown again, because the store keeps only its SHA-256 hash. `--expires-in-days <DAYS>`, from 1 to 3650, makes it expire; without it the token never expires. The store is `tokens.json` in the config folder, `~/.config/ownserp/tokens.json` on Linux and macOS, or the path in `OWNSERP_TOKEN_STORE`, the `token_store` profile key, or `--token-store`.
+
+`ownserp token list` shows each token's id, name, status (`active`, `expired`, or `revoked`), creation time, and expiry, and never the token or its hash. `ownserp token revoke <id-or-name>` marks a token revoked, and `ownserp token remove <id-or-name> --yes` deletes its entry. A running server checks the store file at most once a second and reloads it when it changed, so a new token works and a revoked one stops working within about one second, with no restart. A store that fails to reload leaves the last good copy in use and logs a warning at most once a minute. An expired or revoked token gets the same 401 answer as a wrong one; the log and `/metrics` count it under `expiredTokens` or `revokedTokens`, by token id, never by token.
+
+The store file is owner-only (mode 0600) in a folder that `token create` makes owner-only (0700). The server and every `token` command refuse a store that is a symbolic link, open to the group or other users, owned by another user, or kept in a folder the group or other users can write. Each write takes a lock file beside the store, writes a temporary file, syncs it, and renames it over the store.
+
+Static tokens remain for an orchestrator that injects secrets. Every bearer token has a name, written as `name:token`. The name is 1 to 32 characters of `a-z`, `0-9`, `_`, and `-`, and it labels the caller in logs and metrics. The token is at least 32 printable ASCII characters, with at least 10 distinct characters. A token that repeats one block, or that holds a run of 8 or more consecutive characters such as `abcdefgh` or `87654321`, is refused as easy to guess. Two entries may not share a name or a token, and no store token may use a static token's name: `token create` refuses such a name, and `serve --http` refuses to start when the store and a static source share one. A client sends only the token part, as `Authorization: Bearer <token>`.
 
 ```sh
 export OWNSERP_BEARER_TOKENS="ci:$(openssl rand -base64 48)"
@@ -524,7 +550,7 @@ export OWNSERP_SESSION_BUDGET_CREDITS=5000 OWNSERP_PER_CALL_CREDIT_CEILING=100
 ownserp serve --http --bind 0.0.0.0:8777 --bearer-token-file ~/.config/ownserp/tokens
 ```
 
-A bind beyond loopback needs a bearer token and a session budget. So does a loopback bind with an `OWNSERP_ALLOWED_HOSTS` entry that is not a loopback name, because callers beyond this machine reach it by that name. Without either, the server refuses to start with `ownserp.config_error`, and the message names the setting that brought outside callers and every missing setting at once. `per_call_credit_ceiling` stays optional there, but set it too, so one call cannot spend the whole budget. `--require-token`, `OWNSERP_REQUIRE_TOKEN=true`, or `require_token = true` refuses a loopback bind without a token too. `ownserp doctor --http --bind 0.0.0.0:8777` lists the same refusals before you start, and warns when that bind has a budget but no per-call ceiling. A plain loopback bind may run without a token and without a session budget; it then logs a warning for each, and a per-call ceiling alone does not silence the second.
+A bind beyond loopback needs a bearer token and a session budget. So does a loopback bind with an `OWNSERP_ALLOWED_HOSTS` entry that is not a loopback name, because callers beyond this machine reach it by that name. Without either, the server refuses to start with `ownserp.config_error`, and the message names the setting that brought outside callers and every missing setting at once. `per_call_credit_ceiling` stays optional there, but set it too, so one call cannot spend the whole budget. With no usable token, no active store token and no static token, `serve --http` refuses to start on a loopback bind too, and the message names `ownserp token create <name>`. To run a loopback server without a token on purpose, set `OWNSERP_REQUIRE_TOKEN=false` or `require_token = false`; the server then logs a warning that it runs open, and `ownserp doctor` warns too. That setting never opens a bind beyond loopback or an outside allowed host. The stdio transport never needs a token. `ownserp doctor --http --bind 0.0.0.0:8777` lists the same refusals before you start, and warns when that bind has a budget but no per-call ceiling. A plain loopback bind may run without a session budget; it then logs a warning, and a per-call ceiling alone does not silence it.
 
 Routes:
 
@@ -540,7 +566,7 @@ Limits:
 - Lockout: 5 failed attempts that send a wrong token within 60 seconds lock that client address for 30 seconds, answered with `ownserp.auth_rate_limited` and `Retry-After`. IPv6 clients are counted per /64. While the lock lasts, at most one token per second from that address is compared; a correct token on that request is still admitted, and every other request in that second gets the same 429 unchecked.
 - Rate: each caller, named by its token or by its client address when no token is set, may send `rate_limit_per_minute` requests a minute (default 600, with a burst of one tenth of that, at least 10) over REST and MCP. A request over it gets 429 with `ownserp.rate_limited` and `Retry-After`. `0` turns it off.
 - Connections: at most 256 open, and 16 per client address, counted per /64 for IPv6. Loopback peers are exempt from the per-address cap. A refused connection gets 503 with `ownserp.busy`.
-- Requests: at most 128 in flight, health and metrics routes not counted. With more than one token, each caller may hold at most 112 of them, so one caller cannot take every slot.
+- Requests: at most 128 in flight, health and metrics routes not counted. With a token store or more than one static token, each caller may hold at most 112 of them, so one caller cannot take every slot.
 - Time: 10 seconds for the request header, 30 seconds for the body, and 30 seconds for a client that stops reading the response. On a keep-alive connection the header clock starts again when an answer is flushed, so an idle connection closes 10 seconds after its last answer. A call's deadline comes from `request_timeout_secs` and the retry count, and a call past it reports `ownserp.deadline_exceeded`.
 - Size: 1 MiB per request body.
 
@@ -603,13 +629,13 @@ Each error carries a stable code, a message, a remedy, `isRetryable`, and, for a
 - `ownserp.tool_not_found`. The tool is not in this configuration's list. Call `tools/list` and use only the names it returns.
 - `ownserp.tool_disabled`. The tool exists but a setting keeps it off. Set the key the message names, such as `enable_batch`, and restart the server.
 - `ownserp.deadline_exceeded`. The call passed the server's deadline and may already have been billed, so check `usage` before you repeat it. Retry with a narrower request, or raise `request_timeout_secs`.
-- `ownserp.config_error`. A setting is malformed or not UTF-8, `HOME` or an `XDG_*`, `APPDATA`, or `LOCALAPPDATA` folder variable is not UTF-8, the profile file is writable by the group or other users or owned by another user, a bearer token is short, has fewer than 10 distinct characters, repeats one block, or holds a run of 8 consecutive characters, the profile sets a removed key, or a server that callers beyond this machine reach (a bind beyond loopback or an outside allowed host) lacks a bearer token or `session_budget_credits`. `ownserp doctor` shows each resolved value and its source, even when the setting that failed is the one it cannot resolve.
+- `ownserp.config_error`. A setting is malformed or not UTF-8, `HOME` or an `XDG_*`, `APPDATA`, or `LOCALAPPDATA` folder variable is not UTF-8, the profile file is writable by the group or other users or owned by another user, a bearer token is short, has fewer than 10 distinct characters, repeats one block, or holds a run of 8 consecutive characters, the profile sets a removed key, the token store is a link, open to other users, malformed, or shares a name with a static token, `serve --http` has no usable bearer token while `require_token` is on (the default), or a server that callers beyond this machine reach (a bind beyond loopback or an outside allowed host) lacks a bearer token or `session_budget_credits`. `ownserp doctor` shows each resolved value and its source, even when the setting that failed is the one it cannot resolve.
 - `ownserp.keychain_error`. The OS keychain is unavailable. Use `SERPER_API_KEY` on a headless host.
 - `ownserp.ledger_fault`. The local call ledger or its reservation file could not be read or written, or another process held it too long. Run `ownserp audit verify` for the state and the next step. A damaged reservation file clears with `ownserp audit clear-reservations --yes`.
 - `ownserp.upstream_failed`. Serper or the network failed. Check https://serper.betteruptime.com.
 - `ownserp.cancelled`. The call was cancelled, by the client or by a server shutdown, and was recorded at its estimate.
 - `ownserp.internal_error`. An unexpected local failure outside a call's ledger write, such as a listen address that could not be opened or an answer that could not be shaped. Follow the remedy, retry once, then open an issue with the message.
-- `ownserp.unauthorized`. The bearer token is missing or wrong. Send the token part of an entry as `Authorization: Bearer <token>`.
+- `ownserp.unauthorized`. The bearer token is missing, wrong, expired, or revoked. Send an active token from `ownserp token create`, or the token part of a static entry, as `Authorization: Bearer <token>`; `ownserp token list` shows which store tokens are active.
 - `ownserp.auth_rate_limited`. Too many wrong tokens came from this address. Wait the seconds in `Retry-After`, then send a correct token.
 - `ownserp.host_refused`. The Host header is not in the allowlist. Add it to `OWNSERP_ALLOWED_HOSTS` and restart the server.
 - `ownserp.origin_refused`. The request carried an Origin header, as a browser sends. Call from a non-browser client.
@@ -628,7 +654,7 @@ tools/verify.sh
 
 `tools/verify.sh` runs the whole gate locally: shell syntax, ShellCheck, the bats shell tests, shfmt, ruff, formatting, the version stamps, suppression recheck dates, unused dependencies, a secret scan of the tree and of the git history, advisories, dependency policy, check, clippy with warnings denied, tests, the MSRV build, a semver check of `ownserp-core` against its last crates.io release, the 80 percent line coverage floor, doc tests, and docs. It stops at once when `cargo`, `jq`, `python3`, `shellcheck`, `shfmt`, `cargo-audit`, `cargo-deny`, `cargo-machete`, or `gitleaks` is missing. It skips a check and says so when `bats`, `ruff`, `cargo-llvm-cov`, `cargo-semver-checks`, or the Rust toolchain named by `rust-version` is missing, or when crates.io cannot be reached for the semver baseline, and it runs the tests with `cargo-nextest` when installed and with `cargo test` otherwise. `--strict` or `OWNSERP_STRICT_GATE=1` turns any skip into a failure; the release runs that way.
 
-`tools/smoke.sh [base-url]` probes a running server: `/healthz`, `/startupz`, `/readyz`, `/metrics`, the REST tool list, `usage`, and OpenAPI routes, the MCP handshake, and `tools/list`. It reads the token from `OWNSERP_BEARER_TOKEN_FILE` or `OWNSERP_BEARER_TOKENS` and sends the first entry's token. Plain `http` is allowed for a loopback host only. Run it after a deployment.
+`tools/smoke.sh [base-url]` probes a running server: `/healthz`, `/startupz`, `/readyz`, `/metrics`, the REST tool list, `usage`, and OpenAPI routes, the MCP handshake, and `tools/list`. It sends the bare token in `OWNSERP_BEARER_TOKEN`, such as one that `ownserp token create` printed, or else the first entry's token from `OWNSERP_BEARER_TOKEN_FILE` or `OWNSERP_BEARER_TOKENS`. Plain `http` is allowed for a loopback host only. Run it after a deployment.
 
 The release build itself runs in `.github/workflows/release.yml` on a matrix of native runners when a `v*` tag is pushed.
 

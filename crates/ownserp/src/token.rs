@@ -1,0 +1,264 @@
+use std::path::Path;
+
+use anyhow::Context;
+use ownserp_core::serde_json::{Value, json};
+use ownserp_core::{
+    Error, ExposeSecret, Revocation, SecretString, Settings, StoredToken, TokenSources, TokenStore,
+    rfc3339, unix_now,
+};
+
+use crate::cli::{StoreArgs, TokenAction, TokenArgs};
+use crate::exit::CommandExit;
+use crate::output::{emit_lines, print, report};
+
+const SHOWN_ONCE: &str = "this is the only time the token is shown, because the store keeps only its hash; copy it now into the client's secret store, such as OWNSERP_BEARER_TOKEN";
+
+pub(crate) fn run(args: TokenArgs) -> anyhow::Result<()> {
+    let now = unix_now();
+    match args.action {
+        TokenAction::Create {
+            name,
+            expires_in_days,
+            store,
+            json,
+        } => create(&sources(store)?, &name, expires_in_days, now, json),
+        TokenAction::List { store, json } => list(&sources(store)?.store, now, json),
+        TokenAction::Revoke { token, store, json } => {
+            revoke(&sources(store)?.store, &token, now, json)
+        }
+        TokenAction::Remove { token, store, yes } => {
+            remove(&sources(store)?.store, &token, now, yes)
+        }
+    }
+}
+
+fn sources(store: StoreArgs) -> anyhow::Result<TokenSources> {
+    Settings::token_sources(store.into_overrides()).context("resolving the token store")
+}
+
+fn create(
+    sources: &TokenSources,
+    name: &str,
+    expires_in_days: Option<u32>,
+    now: u64,
+    json: bool,
+) -> anyhow::Result<()> {
+    let created = ownserp_core::create_token(
+        &sources.store,
+        name,
+        expires_in_days,
+        now,
+        &sources.static_names,
+    )
+    .map_err(|error| match error {
+        Error::InvalidArgs(message) => CommandExit::usage(message),
+        other => anyhow::Error::from(other)
+            .context(format!("creating a token in {}", sources.store.display())),
+    })?;
+    let entry = created.entry();
+    let value = with_token(entry_json(entry, now), created.token());
+    let lines = vec![created.token().expose_secret().to_owned()];
+    report(&format!(
+        "created token {} (id {}), {}, in {}; {SHOWN_ONCE}",
+        entry.name(),
+        entry.id(),
+        expiry_text(entry),
+        sources.store.display()
+    ));
+    print(json, &value, &lines)?;
+    Ok(())
+}
+
+fn with_token(mut value: Value, token: &SecretString) -> Value {
+    if let Value::Object(members) = &mut value {
+        members.insert("token".to_owned(), json!(token.expose_secret()));
+    }
+    value
+}
+
+fn list(store_path: &Path, now: u64, json: bool) -> anyhow::Result<()> {
+    let store = TokenStore::load(store_path)
+        .with_context(|| format!("reading the token store {}", store_path.display()))?;
+    let value = json!({
+        "store": store_path.display().to_string(),
+        "tokens": store.tokens().iter().map(|entry| entry_json(entry, now)).collect::<Vec<_>>(),
+    });
+    print(json, &value, &list_lines(store_path, &store, now))?;
+    Ok(())
+}
+
+fn list_lines(store_path: &Path, store: &TokenStore, now: u64) -> Vec<String> {
+    if store.is_empty() {
+        return vec![format!(
+            "no tokens in {}; create one with ownserp token create <name>",
+            store_path.display()
+        )];
+    }
+    let width = store
+        .tokens()
+        .iter()
+        .map(|entry| entry.name().len())
+        .max()
+        .unwrap_or(0)
+        .max("NAME".len());
+    let mut lines = vec![format!(
+        "{:<8}  {:<width$}  {:<7}  {:<20}  EXPIRES",
+        "ID", "NAME", "STATUS", "CREATED"
+    )];
+    lines.extend(store.tokens().iter().map(|entry| {
+        format!(
+            "{:<8}  {:<width$}  {:<7}  {:<20}  {}",
+            entry.id(),
+            entry.name(),
+            entry.status(now).label(),
+            rfc3339(entry.created_at()),
+            entry
+                .expires_at()
+                .map_or_else(|| "never".to_owned(), rfc3339)
+        )
+    }));
+    lines
+}
+
+fn revoke(store_path: &Path, wanted: &str, now: u64, json: bool) -> anyhow::Result<()> {
+    let outcome = ownserp_core::revoke_token(store_path, wanted, now)
+        .with_context(|| format!("revoking a token in {}", store_path.display()))?;
+    let (entry, already) = match outcome {
+        Revocation::Revoked(entry) => (entry, false),
+        Revocation::AlreadyRevoked(entry) => (entry, true),
+        _ => return Err(not_found(store_path, wanted)),
+    };
+    let line = if already {
+        format!(
+            "token {} ({}) was already revoked at {}",
+            entry.name(),
+            entry.id(),
+            entry.revoked_at().map_or_else(String::new, rfc3339)
+        )
+    } else {
+        format!(
+            "revoked token {} ({}); a running server refuses it within about one second",
+            entry.name(),
+            entry.id()
+        )
+    };
+    let value = json!({
+        "token": entry_json(&entry, now),
+        "alreadyRevoked": already,
+    });
+    print(json, &value, &[line])?;
+    Ok(())
+}
+
+fn remove(store_path: &Path, wanted: &str, now: u64, yes: bool) -> anyhow::Result<()> {
+    if !yes {
+        let store = TokenStore::load(store_path)
+            .with_context(|| format!("reading the token store {}", store_path.display()))?;
+        let Some(entry) = store.find(wanted) else {
+            return Err(not_found(store_path, wanted));
+        };
+        emit_lines(&[format!(
+            "would remove token {} ({}), {}",
+            entry.name(),
+            entry.id(),
+            entry.status(now).label()
+        )])?;
+        return Err(CommandExit::usage(
+            "nothing was removed; pass --yes to remove the token listed above",
+        ));
+    }
+    let removed = ownserp_core::remove_token(store_path, wanted)
+        .with_context(|| format!("removing a token from {}", store_path.display()))?;
+    let Some(entry) = removed else {
+        return Err(not_found(store_path, wanted));
+    };
+    emit_lines(&[format!(
+        "removed token {} ({}); a running server refuses it within about one second",
+        entry.name(),
+        entry.id()
+    )])?;
+    Ok(())
+}
+
+fn not_found(store_path: &Path, wanted: &str) -> anyhow::Error {
+    CommandExit::usage(format!(
+        "the token store {} holds no token with the id or name {wanted}; run ownserp token list to see them",
+        store_path.display()
+    ))
+}
+
+fn expiry_text(entry: &StoredToken) -> String {
+    entry.expires_at().map_or_else(
+        || "never expires".to_owned(),
+        |expiry| format!("expires at {}", rfc3339(expiry)),
+    )
+}
+
+fn entry_json(entry: &StoredToken, now: u64) -> Value {
+    json!({
+        "id": entry.id(),
+        "name": entry.name(),
+        "status": entry.status(now),
+        "createdAt": rfc3339(entry.created_at()),
+        "expiresAt": entry.expires_at().map(rfc3339),
+        "revokedAt": entry.revoked_at().map(rfc3339),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::scratch::scratch_folder;
+
+    const NOW: u64 = 1_800_000_000;
+
+    #[test]
+    fn the_list_lines_align_and_never_show_a_hash() {
+        let folder = scratch_folder("token", "list");
+        let path = folder.join("tokens.json");
+        let created = ownserp_core::create_token(&path, "ci", Some(2), NOW, &[]).expect("create");
+        ownserp_core::create_token(&path, "deploy-bot", None, NOW, &[]).expect("create");
+        ownserp_core::revoke_token(&path, "deploy-bot", NOW).expect("revoke");
+        let store = TokenStore::load(&path).expect("load");
+        let lines = list_lines(&path, &store, NOW + 3 * 86_400);
+        assert_eq!(lines.len(), 3, "{lines:?}");
+        assert!(
+            lines[0].starts_with("ID        NAME        STATUS"),
+            "{lines:?}"
+        );
+        assert!(
+            lines[1].contains("  ci          expired  2027-01-15T08:00:00Z  2027-01-17T08:00:00Z"),
+            "{lines:?}"
+        );
+        assert!(lines[2].contains("deploy-bot  revoked"), "{lines:?}");
+        assert!(lines[2].ends_with("never"), "{lines:?}");
+        let text = lines.join("\n");
+        assert!(!text.contains(created.token().expose_secret()), "{text}");
+        let empty = TokenStore::default();
+        assert!(list_lines(&path, &empty, NOW)[0].contains("ownserp token create <name>"));
+    }
+
+    #[test]
+    fn the_entry_json_has_every_field_and_no_hash() {
+        let folder = scratch_folder("token", "json");
+        let path = folder.join("tokens.json");
+        let created = ownserp_core::create_token(&path, "ci", None, NOW, &[]).expect("create");
+        let value = entry_json(created.entry(), NOW);
+        let mut keys: Vec<&String> = value.as_object().expect("object").keys().collect();
+        keys.sort_unstable();
+        assert_eq!(
+            keys,
+            [
+                "createdAt",
+                "expiresAt",
+                "id",
+                "name",
+                "revokedAt",
+                "status"
+            ]
+        );
+        assert_eq!(value["status"], "active");
+        let with_secret = with_token(value, created.token());
+        assert_eq!(with_secret["token"], created.token().expose_secret());
+    }
+}

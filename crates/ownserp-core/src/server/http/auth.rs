@@ -12,16 +12,18 @@ use secrecy::{ExposeSecret, SecretString};
 use sha2::{Digest, Sha256};
 
 use super::{HttpState, refusal, request_id_of};
+use crate::config::Settings;
 use crate::error::{Error, code};
 use crate::server::lock;
+use crate::token_store::{LiveTokens, StoreVerdict, TokenStatus, TokenStore, constant_time_eq};
 
 const FAILED_AUTH_LIMIT: u32 = 5;
 const FAILED_AUTH_WINDOW_SECS: u64 = 60;
 const LOCKOUT_SECS: u64 = 30;
 const LOCKED_GUESS_INTERVAL: Duration = Duration::from_secs(1);
 const MAX_FAILED_AUTH_ENTRIES: usize = 1024;
-const LOCKOUT_REMEDY: &str = "Wait the number of seconds in Retry-After, then send the token part of an entry in OWNSERP_BEARER_TOKENS, or in the file named by --bearer-token-file or OWNSERP_BEARER_TOKEN_FILE, as an Authorization: Bearer header.";
-const UNAUTHORIZED_REMEDY: &str = "Send the token part of an entry in OWNSERP_BEARER_TOKENS, or in the file named by --bearer-token-file or OWNSERP_BEARER_TOKEN_FILE, as an Authorization: Bearer header.";
+const LOCKOUT_REMEDY: &str = "Wait the number of seconds in Retry-After, then send an active token that ownserp token create printed, or the token part of an entry in OWNSERP_BEARER_TOKENS or in the file named by --bearer-token-file or OWNSERP_BEARER_TOKEN_FILE, as an Authorization: Bearer header.";
+const UNAUTHORIZED_REMEDY: &str = "Send an active token that ownserp token create printed, or the token part of an entry in OWNSERP_BEARER_TOKENS or in the file named by --bearer-token-file or OWNSERP_BEARER_TOKEN_FILE, as an Authorization: Bearer header; ownserp token list shows which store tokens are active.";
 
 pub(super) struct NamedToken {
     name: Arc<str>,
@@ -33,6 +35,61 @@ impl NamedToken {
         Self {
             name: Arc::from(name),
             secret,
+        }
+    }
+}
+
+pub(super) struct Credentials {
+    static_tokens: Vec<NamedToken>,
+    store: Option<LiveTokens>,
+    require_token: bool,
+}
+
+impl Credentials {
+    pub(super) fn from_settings(settings: &Settings) -> Self {
+        Self {
+            static_tokens: settings
+                .bearer_tokens()
+                .iter()
+                .map(|(name, secret)| NamedToken::new(name, secret.clone()))
+                .collect(),
+            store: settings
+                .token_store()
+                .map(|path| LiveTokens::new(path, settings.static_token_names())),
+            require_token: settings.require_token(),
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn new(
+        static_tokens: Vec<NamedToken>,
+        store: Option<LiveTokens>,
+        require_token: bool,
+    ) -> Self {
+        Self {
+            static_tokens,
+            store,
+            require_token,
+        }
+    }
+
+    pub(super) fn may_name_several_callers(&self) -> bool {
+        self.static_tokens.len() > 1 || self.store.is_some()
+    }
+
+    fn enforced(&self, store: Option<&TokenStore>) -> bool {
+        self.require_token
+            || !self.static_tokens.is_empty()
+            || store.is_some_and(|store| !store.is_empty())
+    }
+
+    fn identify(&self, presented: &str, store: Option<&TokenStore>, now: u64) -> StoreVerdict {
+        let from_static =
+            matching_token(&self.static_tokens, presented).map(|token| Arc::clone(&token.name));
+        let from_store = store.map_or(StoreVerdict::Unknown, |store| store.verify(presented, now));
+        match from_static {
+            Some(name) => StoreVerdict::Accepted(name),
+            None => from_store,
         }
     }
 }
@@ -192,12 +249,17 @@ pub(super) async fn require_bearer(
     mut request: Request,
     next: Next,
 ) -> Response {
-    if state.tokens.is_empty() {
+    let now = state.clock.now();
+    let store = state
+        .credentials
+        .store
+        .as_ref()
+        .map(|live| live.current(now));
+    if !state.credentials.enforced(store.as_deref()) {
         return next.run(request).await;
     }
     let instance = request_id_of(&request);
     let client = client_ip(&request);
-    let now = state.clock.now();
     let presents_token = bearer_token(&request).is_some();
     let locked =
         client.and_then(|address| state.failed_auth.lock_state(address, now, presents_token));
@@ -208,12 +270,19 @@ pub(super) async fn require_bearer(
     {
         return refuse_locked(&state, instance.as_deref(), remaining);
     }
-    let caller = bearer_token(&request)
-        .and_then(|token| matching_token(&state.tokens, token))
-        .map(|token| Caller(Arc::clone(&token.name)));
-    if let Some(caller) = caller {
-        request.extensions_mut().insert(caller.clone());
-        return admit(&state, request, next, &caller).await;
+    let verdict = bearer_token(&request).map(|token| {
+        state
+            .credentials
+            .identify(token, store.as_deref(), state.clock.unix_secs())
+    });
+    match verdict {
+        Some(StoreVerdict::Accepted(name)) => {
+            let caller = Caller(name);
+            request.extensions_mut().insert(caller.clone());
+            return admit(&state, request, next, &caller).await;
+        }
+        Some(StoreVerdict::Refused { id, status }) => note_store_refusal(&state, &id, status),
+        Some(StoreVerdict::Unknown) | None => {}
     }
     if let Some(Lock { remaining, .. }) = locked {
         return refuse_locked(&state, instance.as_deref(), remaining);
@@ -246,6 +315,15 @@ fn refuse_locked(state: &HttpState, instance: Option<&str>, remaining: u64) -> R
         instance,
         Some(&remaining.to_string()),
     )
+}
+
+fn note_store_refusal(state: &HttpState, id: &str, status: TokenStatus) {
+    state.http_metrics.count_store_refusal(status);
+    tracing::warn!(
+        token_id = %id,
+        status = status.label(),
+        "refused a store token that is no longer active"
+    );
 }
 
 fn note_bad_credentials(
@@ -297,21 +375,10 @@ fn token_matches(presented: &str, expected: &str) -> bool {
     constant_time_eq(&left, &right)
 }
 
-fn constant_time_eq(left: &[u8], right: &[u8]) -> bool {
-    if left.len() != right.len() {
-        return false;
-    }
-    let mut difference = 0u8;
-    for (a, b) in left.iter().zip(right.iter()) {
-        difference |= a ^ b;
-    }
-    difference == 0
-}
-
 #[cfg(test)]
 mod tests {
     use super::super::test_support::{
-        ManualClock, json_of, peer, probe, probe_app, probe_with_token, state,
+        ManualClock, json_of, peer, probe, probe_app, probe_with_token, state, state_with,
     };
     use super::*;
     use crate::scratch_dir::ScratchDir;
@@ -686,6 +753,156 @@ mod tests {
         }
     }
 
+    struct StoreRouter {
+        router: Router,
+        clock: ManualClock,
+        path: std::path::PathBuf,
+        metrics: Arc<super::super::metrics::HttpMetrics>,
+    }
+
+    fn store_router(scratch: &ScratchDir, statics: &[(&str, &str)]) -> StoreRouter {
+        let path = scratch.join("config").join("tokens.json");
+        let clock = ManualClock::new();
+        let named = statics
+            .iter()
+            .map(|(name, token)| NamedToken::new(name, SecretString::from(*token)))
+            .collect();
+        let names = statics.iter().map(|(name, _)| (*name).to_owned()).collect();
+        let credentials = Credentials::new(named, Some(LiveTokens::new(&path, names)), true);
+        let mut state = state_with(scratch, credentials);
+        state.clock = clock.clock();
+        let metrics = Arc::clone(&state.http_metrics);
+        StoreRouter {
+            router: probe_app(state),
+            clock,
+            path,
+            metrics,
+        }
+    }
+
+    fn create_in(setup: &StoreRouter, name: &str, days: Option<u32>) -> String {
+        crate::token_store::create_token(&setup.path, name, days, setup.clock.unix_secs(), &[])
+            .expect("create")
+            .token()
+            .expose_secret()
+            .to_owned()
+    }
+
+    async fn refusal_body(router: &Router, token: &str) -> serde_json::Value {
+        let response = router
+            .clone()
+            .oneshot(probe_with_token(token))
+            .await
+            .expect("response");
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+        assert_eq!(
+            response
+                .headers()
+                .get(axum::http::header::WWW_AUTHENTICATE)
+                .and_then(|value| value.to_str().ok()),
+            Some("Bearer")
+        );
+        let mut body = json_of(response).await;
+        if let Some(members) = body.as_object_mut() {
+            members.remove("instance");
+        }
+        body
+    }
+
+    #[tokio::test]
+    async fn a_store_token_authenticates_and_names_its_caller() {
+        let scratch = ScratchDir::new("store-auth");
+        let setup = store_router(&scratch, &[]);
+        let token = create_in(&setup, "ci", None);
+        let response = setup
+            .router
+            .clone()
+            .oneshot(probe_with_token(&token))
+            .await
+            .expect("response");
+        assert_eq!(response.status(), StatusCode::OK);
+        let counts = setup.metrics.to_json();
+        assert_eq!(counts["callers"]["ci"]["requests"], 1, "{counts:?}");
+    }
+
+    #[tokio::test]
+    async fn expired_and_revoked_store_tokens_get_the_same_401_as_a_wrong_token() {
+        let scratch = ScratchDir::new("store-refusal");
+        let setup = store_router(&scratch, &[]);
+        let expiring = create_in(&setup, "short", Some(1));
+        let revoked = create_in(&setup, "gone", None);
+        crate::token_store::revoke_token(&setup.path, "gone", setup.clock.unix_secs())
+            .expect("revoke");
+        setup.clock.advance(Duration::from_secs(86_400));
+        let wrong = refusal_body(&setup.router, "wrong-token").await;
+        assert_eq!(wrong["code"], "ownserp.unauthorized");
+        let malformed = format!("{}0", &expiring);
+        for token in [expiring.as_str(), revoked.as_str(), malformed.as_str()] {
+            assert_eq!(refusal_body(&setup.router, token).await, wrong);
+        }
+        let counts = setup.metrics.to_json();
+        assert_eq!(counts["auth"]["expiredTokens"], 1, "{counts:?}");
+        assert_eq!(counts["auth"]["revokedTokens"], 1, "{counts:?}");
+        assert_eq!(counts["auth"]["failures"], 4, "{counts:?}");
+        let text = counts
+            .iter()
+            .map(|(key, value)| format!("{key}{value}"))
+            .collect::<String>();
+        assert!(!text.contains(&expiring), "{text}");
+    }
+
+    #[tokio::test]
+    async fn a_running_server_sees_a_revocation_and_a_new_token_after_one_second() {
+        let scratch = ScratchDir::new("store-live-auth");
+        let setup = store_router(&scratch, &[]);
+        let first = create_in(&setup, "first", None);
+        let ok = |token: String| {
+            let router = setup.router.clone();
+            async move {
+                router
+                    .oneshot(probe_with_token(&token))
+                    .await
+                    .expect("response")
+                    .status()
+            }
+        };
+        assert_eq!(ok(first.clone()).await, StatusCode::OK);
+        crate::token_store::revoke_token(&setup.path, "first", setup.clock.unix_secs())
+            .expect("revoke");
+        let second = create_in(&setup, "second", None);
+        assert_eq!(
+            ok(first.clone()).await,
+            StatusCode::OK,
+            "the store is checked at most once a second"
+        );
+        setup.clock.advance(Duration::from_secs(1));
+        assert_eq!(ok(first).await, StatusCode::UNAUTHORIZED);
+        assert_eq!(ok(second).await, StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn a_static_token_still_works_beside_the_store_and_an_empty_store_still_requires_one() {
+        let scratch = ScratchDir::new("store-static");
+        let setup = store_router(&scratch, &[("deploy", "secret-static-token")]);
+        let allowed = setup
+            .router
+            .clone()
+            .oneshot(probe_with_token("secret-static-token"))
+            .await
+            .expect("response");
+        assert_eq!(allowed.status(), StatusCode::OK);
+        assert_eq!(setup.metrics.to_json()["callers"]["deploy"]["requests"], 1);
+        let scratch = ScratchDir::new("store-empty-required");
+        let empty = store_router(&scratch, &[]);
+        let denied = empty
+            .router
+            .clone()
+            .oneshot(probe())
+            .await
+            .expect("response");
+        assert_eq!(denied.status(), StatusCode::UNAUTHORIZED);
+    }
+
     #[test]
     fn bearer_comparison_matches_only_equal_bytes() {
         assert!(constant_time_eq(b"token", b"token"));
@@ -696,6 +913,7 @@ mod tests {
     #[test]
     fn the_token_remedies_name_the_token_file_too() {
         for remedy in [UNAUTHORIZED_REMEDY, LOCKOUT_REMEDY] {
+            assert!(remedy.contains("ownserp token create"), "{remedy}");
             assert!(remedy.contains("OWNSERP_BEARER_TOKENS"), "{remedy}");
             assert!(remedy.contains("--bearer-token-file"), "{remedy}");
             assert!(remedy.contains("OWNSERP_BEARER_TOKEN_FILE"), "{remedy}");

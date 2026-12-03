@@ -6,13 +6,13 @@ use std::time::Duration;
 
 use secrecy::SecretString;
 
-use super::dirs::{checked_process_env, ledger_dir, process_env};
+use super::dirs::{checked_process_env, ledger_dir, process_env, token_store};
 use super::keychain::{KEYCHAIN_DEADLINE, keychain_get, keychain_within};
 use super::profile::{Profile, resolve_profile};
 use super::tokens::bearer_tokens;
 use super::{
-    Access, BEARER_TOKENS_ENV, Costs, KNOBS, Overrides, SettingSource, Settings, ToolDefaults,
-    env_var_named, in_container_from, knob_named, parse_pack_name,
+    Access, BEARER_TOKENS_ENV, Costs, KNOBS, Overrides, SettingSource, Settings, TOKEN_STORE_ENV,
+    TokenSources, ToolDefaults, env_var_named, in_container_from, knob_named, parse_pack_name,
 };
 use crate::error::{Error, Result};
 use crate::types::{ApiKeySource, PackTier, TimeFilter};
@@ -210,6 +210,37 @@ impl Settings {
         ledger_dir(&mut resolver, None, &env, profile.ledger_dir)
     }
 
+    pub fn token_sources(overrides: Overrides) -> Result<TokenSources> {
+        checked_process_env()?;
+        Self::token_sources_with(overrides, process_env)
+    }
+
+    pub fn token_sources_with<F>(mut overrides: Overrides, env: F) -> Result<TokenSources>
+    where
+        F: Fn(&str) -> Option<String>,
+    {
+        let mut resolver = Resolver::new(None);
+        let profile_store = match overrides.token_store {
+            Some(_) => None,
+            None => {
+                resolve_profile(&mut resolver, overrides.profile.take(), &env)?
+                    .1
+                    .token_store
+            }
+        };
+        let store = token_store(&mut resolver, overrides.token_store.take(), &env, profile_store)?
+            .ok_or_else(|| {
+                Error::Config(format!(
+                    "no absolute base directory for the token store; set HOME or XDG_CONFIG_HOME, or set {TOKEN_STORE_ENV} or --token-store to an absolute path"
+                ))
+            })?;
+        let (_, tokens) = bearer_tokens(&mut resolver, overrides.bearer_token_file.take(), &env)?;
+        Ok(TokenSources {
+            store,
+            static_names: tokens.into_iter().map(|(name, _)| name).collect(),
+        })
+    }
+
     pub fn load_tolerant(overrides: Overrides) -> Result<(Self, Vec<String>)> {
         checked_process_env()?;
         Self::load_tolerant_with(overrides, process_env)
@@ -318,11 +349,12 @@ fn resolve_access(
     let bind = resolver.choose("bind", overrides.bind.take(), bind_env, profile.bind.take());
     let (bearer_token_file, bearer_tokens) =
         bearer_tokens(resolver, overrides.bearer_token_file.take(), env)?;
-    let require_token = resolver.pick(
+    let require_token = resolver.pick(env, "require_token", None, profile.require_token)?;
+    let token_store = token_store(
+        resolver,
+        overrides.token_store.take(),
         env,
-        "require_token",
-        overrides.require_token,
-        profile.require_token,
+        profile.token_store.take(),
     )?;
     let rate_limit_per_minute = resolver.pick_bounded(
         env,
@@ -339,7 +371,8 @@ fn resolve_access(
             && non_empty_env(env, BEARER_TOKENS_ENV).is_some(),
         bearer_tokens,
         bearer_token_file,
-        require_token: require_token.unwrap_or(false),
+        require_token: require_token.unwrap_or(true),
+        token_store,
         allowed_hosts: resolve_allowed_hosts(resolver, env, profile.allowed_hosts.take())?,
         rate_limit_per_minute,
     })
@@ -591,6 +624,7 @@ mod tests {
             "api_key",
             "bind",
             "require_token",
+            "token_store",
             "allowed_hosts",
             "rate_limit_per_minute",
             "pack",

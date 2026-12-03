@@ -21,6 +21,8 @@ a network in clear text. Proxy settings and ~/.curlrc are ignored, and the
 token is handed to curl through a file descriptor, never on its command line.
 
 Environment:
+  OWNSERP_BEARER_TOKEN      one bare token, such as the one ownserp token create
+                            printed; it wins over the two settings below
   OWNSERP_BEARER_TOKEN_FILE a file of name:token lines, blank lines and # lines
                             skipped; the token of the first entry is sent to
                             every probe, and the file wins over the variable
@@ -30,7 +32,7 @@ Environment:
   OWNSERP_PROTOCOL_VERSION  MCP protocol version to announce, default 2025-11-25
 
 Example:
-  OWNSERP_BEARER_TOKENS=... tools/smoke.sh http://127.0.0.1:8777
+  OWNSERP_BEARER_TOKEN="$(ownserp token create smoke)" tools/smoke.sh http://127.0.0.1:8777
 
 Exit codes:
   0  every check passed
@@ -74,7 +76,10 @@ fi
 BEARER=""
 TOKEN_ENTRY=""
 TOKEN_SOURCE=""
-if [[ -n "${OWNSERP_BEARER_TOKEN_FILE:-}" ]]; then
+if [[ -n "${OWNSERP_BEARER_TOKEN:-}" ]]; then
+	TOKEN_SOURCE="OWNSERP_BEARER_TOKEN"
+	TOKEN_ENTRY="bearer:$(trim "$OWNSERP_BEARER_TOKEN")"
+elif [[ -n "${OWNSERP_BEARER_TOKEN_FILE:-}" ]]; then
 	TOKEN_SOURCE="OWNSERP_BEARER_TOKEN_FILE"
 	[[ -f "$OWNSERP_BEARER_TOKEN_FILE" && -r "$OWNSERP_BEARER_TOKEN_FILE" ]] || die "$TOKEN_SOURCE is not a readable file: $OWNSERP_BEARER_TOKEN_FILE"
 	while IFS= read -r line || [[ -n "$line" ]]; do

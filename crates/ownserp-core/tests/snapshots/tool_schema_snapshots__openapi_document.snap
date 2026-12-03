@@ -5891,7 +5891,7 @@ expression: document
       "bearerAuth": {
         "type": "http",
         "scheme": "bearer",
-        "description": "The token part of a name:token entry in OWNSERP_BEARER_TOKENS. Required only when the server has tokens configured."
+        "description": "A token that ownserp token create printed, of the form ownserp_<id>_<secret>, or the token part of a name:token entry in OWNSERP_BEARER_TOKENS or the bearer token file. Required unless the operator set require_token to false and configured no token."
       }
     }
   }

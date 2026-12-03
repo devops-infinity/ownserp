@@ -47,6 +47,11 @@ pub(crate) fn settings_in(
     pairs: &[(&str, &str)],
     tweak: impl FnOnce(Overrides) -> Overrides,
 ) -> Settings {
+    let open = ("OWNSERP_REQUIRE_TOKEN", "false");
+    let mut pairs = pairs.to_vec();
+    if !pairs.iter().any(|(name, _)| *name == open.0) {
+        pairs.push(open);
+    }
     load_overrides(
         tweak(Overrides {
             profile: Some(scratch.profile()),
@@ -54,7 +59,7 @@ pub(crate) fn settings_in(
             cache_ttl_secs: Some(0),
             ..Overrides::default()
         }),
-        pairs,
+        &pairs,
     )
     .expect("settings load")
 }

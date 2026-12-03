@@ -14,6 +14,7 @@ use super::{HttpState, LogLimiter, full_path, readiness_problem};
 use crate::error::Result;
 use crate::ledger::{BudgetView, Ledger, ReservationState};
 use crate::server::{lock, rest};
+use crate::token_store::TokenStatus;
 
 const BUDGET_VIEW_LOG: Duration = Duration::from_secs(60);
 
@@ -78,6 +79,8 @@ pub(in crate::server) struct HttpMetrics {
     auth_failures: AtomicU64,
     auth_lockouts: AtomicU64,
     auth_locked_refusals: AtomicU64,
+    auth_expired_tokens: AtomicU64,
+    auth_revoked_tokens: AtomicU64,
     rate_limited: AtomicU64,
     callers: Mutex<BTreeMap<String, CallerStats>>,
     budget_view_log: BudgetViewLog,
@@ -131,6 +134,14 @@ impl HttpMetrics {
 
     pub(super) fn count_locked_refusal(&self) {
         self.auth_locked_refusals.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub(super) fn count_store_refusal(&self, status: TokenStatus) {
+        let counter = match status {
+            TokenStatus::Revoked => &self.auth_revoked_tokens,
+            _ => &self.auth_expired_tokens,
+        };
+        counter.fetch_add(1, Ordering::Relaxed);
     }
 
     pub(super) fn count_rate_limited(&self) {
@@ -216,6 +227,8 @@ impl HttpMetrics {
                 "failures": load(&self.auth_failures),
                 "lockouts": load(&self.auth_lockouts),
                 "lockedRefusals": load(&self.auth_locked_refusals),
+                "expiredTokens": load(&self.auth_expired_tokens),
+                "revokedTokens": load(&self.auth_revoked_tokens),
             }),
         );
         body.insert("rateLimited".to_owned(), json!(load(&self.rate_limited)));

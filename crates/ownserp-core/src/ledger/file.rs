@@ -93,7 +93,7 @@ pub(super) fn file_len(file: &File) -> Result<u64> {
         .map_err(io("reading the ledger's metadata"))
 }
 
-fn no_follow(options: &mut OpenOptions) {
+pub(crate) fn no_follow(options: &mut OpenOptions) {
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;

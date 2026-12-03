@@ -26,6 +26,7 @@ COPY --from=builder /tmp/ownserp /usr/local/bin/ownserp
 USER ownserp
 ENV OWNSERP_BIND=0.0.0.0:8777 \
     OWNSERP_LEDGER_DIR=/var/lib/ownserp/ledger \
+    OWNSERP_TOKEN_STORE=/var/lib/ownserp/tokens.json \
     OWNSERP_IN_CONTAINER=1
 VOLUME ["/var/lib/ownserp"]
 EXPOSE 8777

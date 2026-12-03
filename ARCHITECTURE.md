@@ -9,7 +9,7 @@ OwnSERP serves the Serper.dev search API as MCP tools, as REST routes, and as co
 The workspace holds two crates.
 
 - `crates/ownserp-core` is the library. It owns the tool registry, argument checks, the Serper client, the cost table, result shaping, the response cache, the ledger, the audit line, and the stdio, HTTP, and REST servers.
-- `crates/ownserp` is the binary. It owns the command tree, terminal output, exit codes, and the setup commands: `doctor`, `config`, `audit`, `update`, `skill`, `sbom`, `mcp-config`, `completions`, and `man`.
+- `crates/ownserp` is the binary. It owns the command tree, terminal output, exit codes, and the setup commands: `doctor`, `config`, `audit`, `token`, `update`, `skill`, `sbom`, `mcp-config`, `completions`, and `man`.
 
 The boundary is the central rule. Behavior lives in `ownserp-core`. The binary parses arguments, calls the library, and renders the answer. A command that needs behavior the library does not expose adds it to the library first.
 
@@ -45,12 +45,14 @@ The boundary is the central rule. Behavior lives in `ownserp-core`. The binary p
 - `hash_key.rs` creates and checks `args.key` inside the ledger directory. On Unix it refuses a key that the user running ownserp does not own, read through `rustix`. The ledger stores an HMAC of the arguments under that key, never the arguments.
 - `audit.rs` writes the `ownserp::audit` log line for every tool call: surface, caller, tool, outcome, duration, and argument names.
 - `trace.rs` reads a W3C `traceparent` header and carries its trace id into the audit line.
+- `token_store/` owns the managed bearer tokens. `mod.rs` makes a token as `ownserp_<id>_<secret>` from `getrandom`, keeps only its SHA-256 hash, and checks a presented token by id and hash in constant time, comparing against a dummy for an unknown id. `file.rs` reads `tokens.json` through the same private-file checks as the bearer token file, refuses a folder others can write, and writes under a lock file through a synced temporary file and a rename. `live.rs` holds the copy the HTTP server uses and reloads it when the file's identity changes, at most once a second, keeping the last good copy when a reload fails.
+- `utc.rs` formats and parses the RFC 3339 UTC times the token store and `ownserp sbom` write.
 
 ### Serving
 
 - `server/mod.rs` holds `OwnserpHandler`, the MCP handler shared by every transport. At startup it builds the handler on a blocking thread, which opens the ledger, loads the arguments key, and loads the TLS roots, and at shutdown it writes the ledger rows still queued. It lists tools, prompts, and the skill resource, gives each call its deadline, and runs each call in its own task, so a client that drops the connection cancels the call and its ledger row is still written. An unknown or disabled tool is refused before the call starts.
 - `server/stdio.rs` serves MCP over standard input and output.
-- `server/http/` serves Streamable HTTP: connection limits, the header timer, Host and Origin checks, bearer tokens and lockout keyed on the TCP peer address, the in-flight gate, the health routes, `/metrics`, security headers, and graceful shutdown.
+- `server/http/` serves Streamable HTTP: connection limits, the header timer, Host and Origin checks, bearer tokens from the live token store and the static sources, the `require_token` rule, and lockout keyed on the TCP peer address, the in-flight gate, the health routes, `/metrics`, security headers, and graceful shutdown.
 - `server/rest.rs` serves `/v1/<tool>`, `/v1/tools`, and `/v1/openapi.json`, and turns an error into an RFC 9457 problem body through `STATUS_TABLE`.
 - `server/openapi.rs` builds the OpenAPI 3.1.1 document from the enabled tools.
 - `prompts.rs` holds the three MCP prompts: `find_sources`, `local_business_lookup`, and `check_budget`.
@@ -59,16 +61,17 @@ The boundary is the central rule. Behavior lives in `ownserp-core`. The binary p
 ### Configuration and errors
 
 - `config/` resolves every setting from flags, environment variables, the profile file, the OS keychain, and defaults. `KNOBS` in `config/mod.rs` is the list of settings, and `Settings::describe()` reports each value and its source with secrets masked. `config/resolve.rs` reads each setting's environment variable name from its knob, refuses through `config/dirs.rs` an `OWNSERP_*`, `SERPER_API_KEY`, `HOME`, `XDG_CONFIG_HOME`, `XDG_DATA_HOME`, `APPDATA`, or `LOCALAPPDATA` value that is not UTF-8, and holds `REMOVED_VARIABLES`, the old variable names that the startup warning names with their new ones, or as removed when they have none. `config/profile.rs` reads the profile, refuses a removed key by name, and, on Unix, refuses one that the group or other users can write or that another user owns. `config/network.rs` reads the host of a bind and decides whether it is loopback, and `Settings::reach_beyond_this_machine` decides when a loopback server still needs a token and a budget. A keychain read runs on its own thread with a 5 second deadline, and a read that misses it is abandoned so later reads fail at once.
-- `fs_read.rs` reads a file up to a size cap, for the profile, the bearer token file, and the reservation file.
+- `fs_read.rs` reads a file up to a size cap, for the profile, the bearer token file, the token store, and the reservation file.
 - `error.rs` holds the one `Error` type: its `ownserp.*` code, its remedy, whether it is retryable, and its JSON body. `ERROR_CODES` lists every code, and the tests of `STATUS_TABLE` and `exit.rs` check that each one has a REST status and an exit code.
 - `update.rs` asks GitHub for the latest release over a direct connection and names the upgrade command for this install.
 
 ### The binary
 
 - `tool.rs` builds one command per tool from the registry, turns flags or `--args` into arguments, prints the result or the error body, and flushes the ledger before it returns, or for up to 2 seconds after a second Ctrl-C.
-- `doctor.rs` prints every setting, lists every problem `serve` would raise, checks the ledger, the reservation file, and `args.key`, and probes the Serper API.
+- `doctor.rs` prints every setting, lists every problem `serve` would raise, checks the ledger, the reservation file, `args.key`, and the token store, and probes the Serper API.
 - `config.rs` stores, shows, and removes the API key in the OS keychain.
 - `audit.rs` runs `audit verify`, `audit rotate`, `audit remove`, and `audit clear-reservations`.
+- `token.rs` runs `token create`, `token list`, `token revoke`, and `token remove` against the token store, and prints a new token once.
 - `skill.rs` prints the skill or installs it into a skill folder.
 - `sbom.rs` writes a CycloneDX bill of materials from `Cargo.lock`.
 - `mcp_config.rs` prints the client entry for eight MCP clients.

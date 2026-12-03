@@ -268,3 +268,90 @@ async fn spend_cap_a_loopback_bind_without_a_budget_starts() {
     .await;
     assert_eq!(get(server.port, "/healthz", &[]).await.status, 200);
 }
+
+#[tokio::test]
+async fn by_default_the_http_server_refuses_to_start_without_a_token_and_names_the_command() {
+    let scratch = ScratchDir::new("require-default");
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let settings = load(&scratch, &[]).expect("settings load");
+    assert!(settings.require_token());
+    let text = serve_http_on(listener, settings)
+        .await
+        .expect_err("must fail")
+        .to_string();
+    for expected in [
+        "require_token is on by default and no usable bearer token is configured",
+        "ownserp token create <name>",
+        "OWNSERP_REQUIRE_TOKEN=false",
+        "the stdio transport needs no token",
+    ] {
+        assert!(text.contains(expected), "{expected}: {text}");
+    }
+}
+
+#[tokio::test]
+async fn require_token_false_runs_the_server_open_on_purpose() {
+    let server = start(
+        "require-off",
+        false,
+        env_lookup(&[("OWNSERP_REQUIRE_TOKEN", "false".to_owned())]),
+    )
+    .await;
+    assert_eq!(get(server.port, "/v1/usage", &[]).await.status, 200);
+}
+
+fn mcp_list(port: u16, bearer: &str) -> String {
+    let body = r#"{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}"#;
+    format!(
+        "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\nContent-Type: application/json\r\nAccept: application/json, text/event-stream\r\nAuthorization: Bearer {bearer}\r\nContent-Length: {}\r\n\r\n{body}",
+        body.len()
+    )
+}
+
+#[tokio::test]
+async fn a_store_token_opens_the_rest_and_mcp_routes_and_a_revoked_one_does_not() {
+    let store_dir = ScratchDir::new("store-live-server");
+    let store = store_dir.join("config").join("tokens.json");
+    let now = ownserp_core::unix_now();
+    let active = ownserp_core::create_token(&store, "agent", None, now, &[]).expect("create");
+    let revoked = ownserp_core::create_token(&store, "old", None, now, &[]).expect("create");
+    ownserp_core::revoke_token(&store, "old", now).expect("revoke");
+    let active = secrecy_text(active.token());
+    let revoked = secrecy_text(revoked.token());
+    let server = start(
+        "store-live-server",
+        false,
+        env_lookup(&[("OWNSERP_TOKEN_STORE", store.display().to_string())]),
+    )
+    .await;
+    let port = server.port;
+    let bearer = format!("Bearer {active}");
+    assert_eq!(
+        get(port, "/v1/usage", &[("Authorization", &bearer)])
+            .await
+            .status,
+        200
+    );
+    let listed = exchange(port, &mcp_list(port, &active)).await.expect("mcp");
+    assert_eq!(listed.status, 200, "{}", listed.text());
+    assert!(listed.text().contains("\"tools\""), "{}", listed.text());
+    let old = format!("Bearer {revoked}");
+    let refused = get(port, "/v1/usage", &[("Authorization", &old)]).await;
+    assert_eq!(refused.status, 401);
+    assert_eq!(refused.json()["code"], "ownserp.unauthorized");
+    let refused_mcp = exchange(port, &mcp_list(port, &revoked))
+        .await
+        .expect("mcp");
+    assert_eq!(refused_mcp.status, 401);
+    let metrics = get(port, "/metrics", &[("Authorization", &bearer)])
+        .await
+        .json();
+    assert_eq!(metrics["callers"]["agent"]["requests"], 3, "{metrics}");
+    assert_eq!(metrics["auth"]["revokedTokens"], 2, "{metrics}");
+    assert!(!metrics.to_string().contains(&active));
+}
+
+fn secrecy_text(secret: &ownserp_core::SecretString) -> String {
+    use secrecy::ExposeSecret;
+    secret.expose_secret().to_owned()
+}

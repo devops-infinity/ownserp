@@ -3,6 +3,7 @@ use std::path::PathBuf;
 
 use super::resolve::{Resolver, setting_env};
 use crate::error::{Error, Result};
+use crate::token_store::TOKEN_STORE_FILE;
 
 pub fn default_config_dir() -> PathBuf {
     config_dir_from(&process_env).unwrap_or_else(|| PathBuf::from("."))
@@ -122,6 +123,35 @@ pub(super) fn ledger_dir(
         return Ok(default().unwrap_or_default());
     }
     Ok(dir)
+}
+
+pub(super) fn token_store(
+    resolver: &mut Resolver<'_>,
+    flag: Option<PathBuf>,
+    env: &impl Fn(&str) -> Option<String>,
+    profile: Option<PathBuf>,
+) -> Result<Option<PathBuf>> {
+    let default = || config_dir_from(env).map(|dir| dir.join(TOKEN_STORE_FILE));
+    let chosen = resolver.choose(
+        "token_store",
+        flag,
+        setting_env(env, "token_store").map(|(_, path)| PathBuf::from(path)),
+        profile,
+    );
+    let Some(path) = chosen else {
+        return Ok(default());
+    };
+    if path.is_absolute() {
+        return Ok(Some(path));
+    }
+    resolver.refuse(
+        "token_store",
+        Error::Config(format!(
+            "token_store {} must be an absolute path",
+            path.display()
+        )),
+    )?;
+    Ok(default())
 }
 
 #[cfg(test)]

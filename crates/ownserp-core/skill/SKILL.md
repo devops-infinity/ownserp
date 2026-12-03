@@ -111,6 +111,7 @@ Stop and tell the user the code, the message, and the remedy:
 - `ownserp.ledger_fault`: the local call ledger could not be read or written. When the message says the ledger is busy, wait and try once more; otherwise stop. A damaged reservation file needs the operator to run `ownserp audit clear-reservations --yes`.
 - `ownserp.config_error`, `ownserp.keychain_error`, and `ownserp.internal_error`: a local fault you cannot fix. `ownserp doctor` shows each resolved setting and where it came from.
 - Over HTTP the transport can refuse a request with `ownserp.unauthorized`, `ownserp.auth_rate_limited`, `ownserp.host_refused`, `ownserp.origin_refused`, or `ownserp.busy`. Retry `ownserp.busy` after one second; the others need the operator.
+- `ownserp.unauthorized` means the bearer token is missing, wrong, expired, or revoked; the answer does not say which. The HTTP server requires a token by default. The operator creates one with `ownserp token create <name>`, which prints it once, checks its status with `ownserp token list`, and ends it with `ownserp token revoke <id-or-name>`. Never ask the user to paste a token into the conversation; it belongs in the client's `Authorization: Bearer` header or in `OWNSERP_BEARER_TOKEN`. A loopback server runs without a token only when the operator set `OWNSERP_REQUIRE_TOKEN=false`. Stdio needs no token.
 
 ## Examples
 

@@ -205,10 +205,10 @@ impl Secrets {
     fn token_note(self, label: &str) -> String {
         match self {
             Self::Placeholder => format!(
-                "replace \"{TOKEN_PLACEHOLDER}\" with one of the tokens in the server's OWNSERP_BEARER_TOKENS before saving"
+                "replace \"{TOKEN_PLACEHOLDER}\" before saving with a token that ownserp token create <name> printed on the server, or one of the tokens in the server's OWNSERP_BEARER_TOKENS"
             ),
             Self::Inherited | Self::Forwarded | Self::EnvReference => format!(
-                "set {BEARER_TOKEN_VAR} where {label} starts to one of the tokens in the server's OWNSERP_BEARER_TOKENS"
+                "set {BEARER_TOKEN_VAR} where {label} starts to a token that ownserp token create <name> printed on the server, or one of the tokens in the server's OWNSERP_BEARER_TOKENS"
             ),
         }
     }
@@ -854,6 +854,7 @@ mod tests {
             codex.contains("set OWNSERP_BEARER_TOKEN where Codex starts"),
             "{codex}"
         );
+        assert!(codex.contains("ownserp token create <name>"), "{codex}");
         let claude = note(Client::ClaudeCode, &stdio("ownserp"));
         assert!(
             claude.contains("Claude Code passes its own environment to the server"),

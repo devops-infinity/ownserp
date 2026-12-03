@@ -16,7 +16,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::sync::Semaphore;
 
-use super::auth::{FailedAuth, NamedToken, require_bearer};
+use super::auth::{Credentials, FailedAuth, NamedToken, require_bearer};
 use super::gate::assign_request_id;
 use super::metrics::HttpMetrics;
 use super::{
@@ -28,21 +28,33 @@ use crate::server::test_support::test_settings;
 use crate::server::{Metrics, OwnserpHandler, lock};
 
 #[derive(Clone)]
-pub(super) struct ManualClock(Arc<std::sync::Mutex<Instant>>);
+pub(super) struct ManualClock(Arc<std::sync::Mutex<(Instant, u64)>>);
 
 impl ManualClock {
     pub(super) fn new() -> Self {
-        Self(Arc::new(std::sync::Mutex::new(Instant::now())))
+        Self(Arc::new(std::sync::Mutex::new((
+            Instant::now(),
+            crate::utc::unix_now(),
+        ))))
     }
 
     pub(super) fn advance(&self, by: Duration) {
         let mut now = lock(&self.0);
-        *now += by;
+        now.0 += by;
+        now.1 = now.1.saturating_add(by.as_secs());
+    }
+
+    pub(super) fn unix_secs(&self) -> u64 {
+        lock(&self.0).1
     }
 
     pub(super) fn clock(&self) -> Clock {
-        let shared = Arc::clone(&self.0);
-        Clock(Arc::new(move || *lock(&shared)))
+        let instant = Arc::clone(&self.0);
+        let unix = Arc::clone(&self.0);
+        Clock {
+            instant: Arc::new(move || lock(&instant).0),
+            unix: Arc::new(move || lock(&unix).1),
+        }
     }
 }
 
@@ -53,13 +65,22 @@ pub(super) const CLOSING_HEALTHZ: &[u8] =
     b"GET /healthz HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n";
 
 pub(super) fn state(scratch: &ScratchDir, tokens: &[(&str, &str)]) -> HttpState {
-    HttpState {
-        tokens: Arc::new(
+    state_with(
+        scratch,
+        Credentials::new(
             tokens
                 .iter()
                 .map(|(name, token)| NamedToken::new(name, SecretString::from(*token)))
                 .collect(),
+            None,
+            !tokens.is_empty(),
         ),
+    )
+}
+
+pub(super) fn state_with(scratch: &ScratchDir, credentials: Credentials) -> HttpState {
+    HttpState {
+        credentials: Arc::new(credentials),
         metrics: Arc::new(Metrics::default()),
         http_metrics: Arc::new(HttpMetrics::default()),
         failed_auth: Arc::new(FailedAuth::default()),
