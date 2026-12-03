@@ -41,7 +41,7 @@ The boundary is the central rule. Behavior lives in `ownserp-core`. The binary p
 
 ### Ledger, audit, and the arguments key
 
-- `ledger/` writes `calls.jsonl`: one JSON row per call, chained by SHA-256, under a file lock. It reserves credits against the session budget and shares each process's held credits through `calls.reservations.jsonl` under the same lock (`ledger/reservations.rs`). `BudgetView` is the one count that the reservation check, the `usage` tool, and `/metrics` share, and it names the cause of a refusal. `ledger/inner.rs` queues a row when a write fails, writes an expired claim of another process as an `abandoned` row and lost rows as one `rows_lost` marker, and heals itself once a write works again. `ledger/chain.rs` reads the chain again from the start when the file was shortened in place. `ledger/maintenance.rs` rotates, verifies, inspects, and removes ledger files, inspects the reservation file, and clears it under the lock.
+- `ledger/` writes `calls.jsonl`: one JSON row per call, chained by SHA-256, under a file lock. It reserves credits against the session budget and shares each process's held credits through `calls.reservations.jsonl` under the same lock (`ledger/reservations.rs`). `BudgetView` is the one count that the reservation check, the `usage` tool, and `/metrics` share, and it names the cause of a refusal. `ledger/inner.rs` queues a row when a write fails, reads the chain again after a failed write, writes an expired claim of another process once as an `abandoned` row and lost rows as one `rows_lost` marker that carries their credits, and heals itself once a write works again. `ledger/chain.rs` reads the chain again from the start when the file was shortened, or rewritten past the part already read, in place, and leaves `abandoned` and marker rows out of the call count. `ledger/maintenance.rs` rotates, recording expired claims into the archived chain, verifies, inspects, and removes ledger files, inspects the reservation file, and clears it under the lock.
 - `hash_key.rs` creates and checks `args.key` inside the ledger directory. On Unix it refuses a key that the user running ownserp does not own, read through `rustix`. The ledger stores an HMAC of the arguments under that key, never the arguments.
 - `audit.rs` writes the `ownserp::audit` log line for every tool call: surface, caller, tool, outcome, duration, and argument names.
 - `trace.rs` reads a W3C `traceparent` header and carries its trace id into the audit line.
@@ -58,14 +58,14 @@ The boundary is the central rule. Behavior lives in `ownserp-core`. The binary p
 
 ### Configuration and errors
 
-- `config/` resolves every setting from flags, environment variables, the profile file, the OS keychain, and defaults. `KNOBS` in `config/mod.rs` is the list of settings, and `Settings::describe()` reports each value and its source with secrets masked. `config/resolve.rs` reads each setting's environment variable name from its knob, refuses an `OWNSERP_*` or `SERPER_API_KEY` value that is not UTF-8, and holds `REMOVED_VARIABLES`, the old variable names that the startup warning names with their new ones. `config/network.rs` checks binds, allowed hosts, and trusted proxy ranges, and `Settings::reach_beyond_this_machine` decides when a loopback server still needs a token and a budget. A keychain read runs on its own thread with a 5 second deadline, and a read that misses it is abandoned so later reads fail at once.
+- `config/` resolves every setting from flags, environment variables, the profile file, the OS keychain, and defaults. `KNOBS` in `config/mod.rs` is the list of settings, and `Settings::describe()` reports each value and its source with secrets masked. `config/resolve.rs` reads each setting's environment variable name from its knob, refuses through `config/dirs.rs` an `OWNSERP_*`, `SERPER_API_KEY`, `HOME`, `XDG_CONFIG_HOME`, `XDG_DATA_HOME`, `APPDATA`, or `LOCALAPPDATA` value that is not UTF-8, and holds `REMOVED_VARIABLES`, the old variable names that the startup warning names with their new ones. `config/profile.rs` reads the profile and, on Unix, refuses one that the group or other users can write or that another user owns. `config/network.rs` checks binds, allowed hosts, and trusted proxy ranges, `Settings::wide_proxy_warnings` names a wide public trusted range for the startup log and `doctor`, and `Settings::reach_beyond_this_machine` decides when a loopback server still needs a token and a budget. A keychain read runs on its own thread with a 5 second deadline, and a read that misses it is abandoned so later reads fail at once.
 - `fs_read.rs` reads a file up to a size cap, for the profile, the bearer token file, and the reservation file.
 - `error.rs` holds the one `Error` type: its `ownserp.*` code, its remedy, whether it is retryable, and its JSON body. `ERROR_CODES` lists every code, and the tests of `STATUS_TABLE` and `exit.rs` check that each one has a REST status and an exit code.
 - `update.rs` asks GitHub for the latest release and names the upgrade command for this install.
 
 ### The binary
 
-- `tool.rs` builds one command per tool from the registry, turns flags or `--args` into arguments, prints the result or the error body, and flushes the ledger before it returns or after a second Ctrl-C.
+- `tool.rs` builds one command per tool from the registry, turns flags or `--args` into arguments, prints the result or the error body, and flushes the ledger before it returns, or for up to 2 seconds after a second Ctrl-C.
 - `doctor.rs` prints every setting, lists every problem `serve` would raise, checks the ledger, the reservation file, and `args.key`, and probes the Serper API.
 - `config.rs` stores, shows, and removes the API key in the OS keychain.
 - `audit.rs` runs `audit verify`, `audit rotate`, `audit remove`, and `audit clear-reservations`.
@@ -92,7 +92,7 @@ The boundary is the central rule. Behavior lives in `ownserp-core`. The binary p
 
 ### Errors
 
-`Error::to_json()` gives the body every surface shares: `code`, `message`, `remedy`, `isRetryable`, and `retryAfterSecs` when a wait is known. A failed tool call adds `nextCalls` when a next step is known. MCP returns that body as `structuredContent` with `isError: true`. REST wraps it in an RFC 9457 problem body with the status from `STATUS_TABLE`. The command line prints it on standard error and exits with the code from `exit.rs`. Messages pass a path redactor, so a client sees a file name and not a full path.
+`Error::to_json()` gives the body every surface shares: `code`, `message`, `remedy`, `isRetryable`, and `retryAfterSecs` when a wait is known. A failed tool call adds `nextCalls` when a next step is known. MCP returns that body as `structuredContent` with `isError: true`. REST wraps it in an RFC 9457 problem body with the status from `STATUS_TABLE`. The command line prints it on standard error and exits with the code from `exit.rs`. Messages pass a path redactor, so a client sees a file name and not a full path, and ledger and key errors are built with the file name alone.
 
 ### Configuration
 
@@ -107,7 +107,7 @@ The boundary is the central rule. Behavior lives in `ownserp-core`. The binary p
 
 ### Releases
 
-A release is a tag on `main`. Pushing a `v*` tag starts `.github/workflows/release.yml`, which builds every target. `RELEASING.md` holds the steps. `UPGRADING.md` holds the steps a breaking change needs.
+A release is a tag on `main`. Pushing a `v*` tag starts `.github/workflows/release.yml`, which checks that the tag is an annotated tag on a commit on `main`, builds every target, and publishes from the `release` environment after a reviewer approves. `RELEASING.md` holds the steps. `UPGRADING.md` holds the steps a breaking change needs.
 
 ## Where to read next
 

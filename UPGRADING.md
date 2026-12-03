@@ -84,7 +84,7 @@ After: the old names are ignored. A spending cap set through `OWN_SERPER_PER_CAL
 
 `SERPER_API_KEY` keeps its name.
 
-An `OWNSERP_*` variable or `SERPER_API_KEY` that holds bytes that are not UTF-8 was read as unset before. Now every command that reads settings, `doctor` and the `audit` commands included, refuses to run with `ownserp.config_error`: `<name> holds bytes that are not UTF-8, so ownserp cannot read it; set it again as UTF-8 text or unset it`. The message names the variable and never prints its value.
+An `OWNSERP_*` variable or `SERPER_API_KEY` that holds bytes that are not UTF-8 was read as unset before. Now every command that reads settings, `doctor` and the `audit` commands included, refuses to run with `ownserp.config_error`: `<name> holds bytes that are not UTF-8, so ownserp cannot read it; set it again as UTF-8 text or unset it`. The same holds for the folder variables `HOME`, `XDG_CONFIG_HOME`, `XDG_DATA_HOME`, `APPDATA`, and `LOCALAPPDATA`. The message names the variable and never prints its value.
 
 Fix: rename every variable in shell profiles, client env blocks, service units, Compose files, and CI settings, then run `ownserp doctor` and confirm the warnings section names no old variable and the spending caps show the `environment` source.
 
@@ -105,9 +105,9 @@ Fix: change every stored request body, prompt example, and script that sends an 
 
 Before: `OWN_SERPER_BEARER_TOKENS` held bare tokens.
 
-After: every token is a named `name:token` entry, such as `ci:` followed by the output of `openssl rand -base64 48`. The name is 1 to 32 characters of `a-z`, `0-9`, `_`, and `-`, and it labels the caller in the audit log and in `/metrics`. The token is at least 32 printable ASCII characters with at least 10 distinct characters. A bare token, a token shorter than 32 characters, a token with fewer than 10 distinct characters, a repeated name, or one token under two names is refused at start, and the message names the entry: `bearer token <name> has fewer than 10 distinct characters, so it is easy to guess; generate one with openssl rand -base64 48`. The client still sends only the token part, as `Authorization: Bearer <token>`. Tokens can also come from an owner-only file named by `--bearer-token-file` or `OWNSERP_BEARER_TOKEN_FILE`, which replaces the variable.
+After: every token is a named `name:token` entry, such as `ci:` followed by the output of `openssl rand -base64 48`. The name is 1 to 32 characters of `a-z`, `0-9`, `_`, and `-`, and it labels the caller in the audit log and in `/metrics`. The token is at least 32 printable ASCII characters with at least 10 distinct characters. A bare token, a token shorter than 32 characters, a token with fewer than 10 distinct characters, a token that repeats one block, a token with a run of 8 or more consecutive characters such as `abcdefgh` or `87654321`, a repeated name, or one token under two names is refused at start, and the message names the entry, such as `bearer token <name> has fewer than 10 distinct characters, so it is easy to guess; generate one with openssl rand -base64 48`. The client still sends only the token part, as `Authorization: Bearer <token>`. Tokens can also come from an owner-only file named by `--bearer-token-file` or `OWNSERP_BEARER_TOKEN_FILE`, which replaces the variable.
 
-Fix: prefix each existing token with a name, for example `OWNSERP_BEARER_TOKENS="ci:<old token>"`, and leave the clients as they are when the old token passes both rules. Replace a token that is shorter than 32 characters or has fewer than 10 distinct characters with `ci:$(openssl rand -base64 48)`, and give its clients the new token part. Run `ownserp doctor --http --bind <your bind>` to confirm the server would start.
+Fix: prefix each existing token with a name, for example `OWNSERP_BEARER_TOKENS="ci:<old token>"`, and leave the clients as they are when the old token passes every rule. Replace a token that is short, has fewer than 10 distinct characters, repeats one block, or holds such a run with `ci:$(openssl rand -base64 48)`, and give its clients the new token part. Run `ownserp doctor --http --bind <your bind>` to confirm the server would start.
 
 ## Spending cap and token for a reachable server
 
@@ -191,6 +191,14 @@ After: a ledger directory that its group or other users can write is refused at 
 
 Fix: run `chmod go-w` on a custom `ledger_dir` or `OWNSERP_LEDGER_DIR`, or move it to a folder only you can write.
 
+## The profile file
+
+Before: any readable profile file was read.
+
+After: on Linux and macOS the profile is refused at start with `ownserp.config_error` when the group or other users can write it, or when its owner is neither the user that runs ownserp nor root. The message names the file and the fix: `is writable by the group or other users, who could change its budget, token rule, and bind; run chmod 644 or chmod 600 on it`, or `is owned by another user, who could change its budget, token rule, and bind; chown it to the user that runs ownserp`. A symbolic link is followed, and the file it points at is checked.
+
+Fix: run `chmod go-w` on the profile, or `chmod 644` or `chmod 600`, and `chown` it to the user that runs ownserp. A profile mounted into the container must belong to uid 10001 or root. Run `ownserp doctor` to confirm.
+
 ## The ledger
 
 The ledger format did not change. Older rows keep the old tool names, such as `serper_search`, and the new rows use the new names, such as `search`. The hash chain stays valid across the boundary, `ownserp audit verify` passes, and the session budget keeps counting every credit in the chain.
@@ -201,15 +209,16 @@ Optional: run `ownserp audit rotate` before the first start of the new version t
 
 Before: each process counted only its own reserved credits, so several processes on one ledger could each pass the budget check at the same moment and spend past `session_budget_credits`.
 
-After: each process writes the credits it holds to `calls.reservations.jsonl` in the ledger folder, under the ledger lock, and a reservation counts the chain total plus every live claim of the other processes. The budget is stricter: a call that passed before can now be refused with `ownserp.budget_refused` while other processes hold credits.
+After: each process writes the credits it holds to `calls.reservations.jsonl` in the ledger folder, under the ledger lock, and a reservation counts the chain total plus every claim of the other processes, live or expired. The budget is stricter: a call that passed before can now be refused with `ownserp.budget_refused` while other processes hold credits.
 
-- The refusal message names its cause right after `budget refused: `: `per-call ceiling: `, `ledger chain spent: `, `held by this process: `, or `held by other processes: `. It then splits the credits `already spent or reserved in this ledger chain` into recorded credits, credits held in this process, and credits held by other processes, and for the last cause it names the seconds until the soonest claim of another process expires. The remedy says whether the caller can act or only the operator can. The per-call ceiling is checked against the reservation, so a `scrape` is checked at 10 credits although it usually costs 2.
-- A claim not renewed for 600 seconds, or dated that far ahead of the clock, is written into the ledger chain as one row with tool `abandoned` and status `error:ownserp.abandoned` for its credits. The credits of a killed process stay counted until `ownserp audit rotate`; they no longer come back after 10 minutes.
-- A row that could not be written leaves one marker row with tool `ledger`, 0 credits, and status `error:ownserp.rows_lost`.
+- The refusal message names its cause right after `budget refused: `: `per-call ceiling: `, `ledger chain spent: `, `held by this process: `, or `held by other processes: `. It then splits the credits `already spent or reserved in this ledger chain` into `<n> recorded or expired`, credits held in this process, and credits held by other processes, and for the last cause it names the seconds until the soonest claim of another process expires. For a spent chain it also names the credits in abandoned rows, expired claims, and marker rows, and its remedy says that only `ownserp audit rotate` clears abandoned rows. The remedy says whether the caller can act or only the operator can. The per-call ceiling is checked against the reservation, so a `scrape` is checked at 10 credits although it usually costs 2.
+- A claim not renewed for 600 seconds, or dated that far ahead of the clock, is written into the ledger chain as one row with tool `abandoned` and status `error:ownserp.abandoned` for its credits. The credits of a killed process stay counted until `ownserp audit rotate`; they no longer come back after 10 minutes. `ownserp audit rotate` records the expired claims into the chain it archives and keeps the live claims.
+- A row that could not be written leaves one marker row with tool `ledger`, status `error:ownserp.rows_lost`, and the credits of the lost rows. Paid calls are refused and the ledger reads not ready until that marker is written; then they resume with no restart.
+- The `calls` count of `usage` and `/metrics` leaves out `abandoned` and marker rows, while `credits` and `perTool` still include them.
 - `usage` and the `budgetRemaining` field of `/metrics` subtract the claims of other processes, and `/metrics` adds `ledger.reservations`, `ledger.budgetHeldHere`, and `ledger.budgetHeldElsewhere`.
-- A damaged reservation file refuses paid calls with `ownserp.ledger_fault`. `ownserp audit verify` and `ownserp doctor` report it, and `ownserp audit verify` exits 1 for it. The new `ownserp audit clear-reservations --yes` deletes it under the ledger lock. `ownserp audit rotate` leaves the file in place, and `ownserp audit remove --yes` deletes it.
+- A damaged reservation file refuses paid calls with `ownserp.ledger_fault`. `ownserp audit verify` and `ownserp doctor` report it, and `ownserp audit verify` exits 1 for it. The new `ownserp audit clear-reservations --yes` deletes it under the ledger lock. Its `--json` output has one shape with or without `--yes`: `removed`, `wouldRemove`, `note`, and `claims`. `ownserp audit rotate` keeps the live claims in the file, and `ownserp audit remove --yes` deletes it.
 
-Fix: none for a single process. When several servers or commands share one ledger, size `session_budget_credits` for all of them together, or give each its own `OWNSERP_LEDGER_DIR`. Run every process that shares a ledger at this version, because an older process neither writes nor reads the file. A script that lists or backs up the ledger folder sees `calls.reservations.jsonl`, and `calls.reservations.jsonl.tmp` while it is rewritten; neither needs a backup. A script that sums the credits of `calls.jsonl` counts `abandoned` rows as spent, and a script that reads the tool of each row expects the tools `abandoned` and `ledger`. A script that parsed the budget refusal for the text at its end reads the cause after `budget refused: ` instead.
+Fix: none for a single process. When several servers or commands share one ledger, size `session_budget_credits` for all of them together, or give each its own `OWNSERP_LEDGER_DIR`. Run every process that shares a ledger at this version, because an older process neither writes nor reads the file. A script that lists or backs up the ledger folder sees `calls.reservations.jsonl`, and `calls.reservations.jsonl.tmp` while it is rewritten; neither needs a backup. A script that sums the credits of `calls.jsonl` counts `abandoned` and `ledger` marker rows as spent, and a script that reads the tool of each row expects the tools `abandoned` and `ledger`. A script that counts calls from `usage` gets real calls only; it sums `perTool` to include the bookkeeping rows. A script that parsed the budget refusal for the text at its end reads the cause after `budget refused: ` instead, and reads `recorded or expired` for the first figure in the parentheses. A script that reads `clear-reservations --json` reads `removed` and `wouldRemove` as lists in both runs, and `note` as `null` until files are removed.
 
 ## Upstream failures that may have been billed
 
@@ -244,6 +253,22 @@ Before: the public enums could be matched without a wildcard arm, several ledger
 After: the public enums are `#[non_exhaustive]`, `args::BatchKind` included, `Ledger::pending`, `Ledger::path`, and `ResponseCache::get` return plain values, `ScrapeContent`, `Metrics::begin_call`, `Metrics::count_error`, and `Metrics::count_tool_call` are no longer public, and the three `From` impls on `Error` are gone. `Error::ConnectFailed` holds `source`, the transport error, and `Error::connect_failed(error)` builds it. `CHANGELOG.md` lists each item.
 
 Fix: add a `_` arm to every `match` on an `ownserp-core` enum, drop the `?` or `.unwrap()` after the three methods, and build an `Error` variant by hand where `?` used to convert one of the three error types. Replace `Error::ConnectFailed { message }` with `Error::connect_failed(source)`, and match it as `Error::ConnectFailed { .. }`. `OwnserpHandler` counts calls and errors itself, so drop direct calls to the two `Metrics` methods.
+
+## Releasing (maintainers)
+
+This section matters only to a maintainer or a fork that cuts releases. Users of the binary need no step.
+
+Before: the release workflow built any pushed `v*` tag, the release token was set for the whole release job, `MINISIGN_KEY` was a repository secret, the build jobs restored a shared dependency cache, `tools/release.sh --package` signed `sha256.sum` before it built the MCPB bundle, and `tools/publish-npm.sh` published the package that cargo-dist left in `target/distrib`.
+
+After:
+
+- A first job, `verify-tag`, fails the run unless the tag matches `vX.Y.Z`, is an annotated tag, and points at a commit on `main`, and the checkout is that commit. The build and release jobs check that their checkout is the same commit, and `gh release create` runs with `--verify-tag`.
+- Only the step that runs `gh` gets the token that can write the release. The signing step writes the key file under `umask 077`. The build jobs restore no dependency cache.
+- The release job runs in the `release` environment and reads `MINISIGN_KEY` from it, so it waits for a reviewer after the builds.
+- `tools/release.sh --package` builds the MCPB bundle, lists it in `sha256.sum`, and then signs the list, as the workflow does.
+- `tools/publish-npm.sh` takes the package from the signed `dist/ownserp-npm-package.tar.gz`. It verifies `dist/sha256.sum.minisig` against `minisign.pub`, checks the archive's hash against `dist/sha256.sum`, unpacks it into a fresh temp folder, and packs and publishes with `--ignore-scripts`. It needs `minisign` on the machine.
+
+Fix: create the `release` environment with a required reviewer and the tag rule `v*`, move `MINISIGN_KEY` into it, and delete the repository secret, as `RELEASING.md` describes under GitHub settings the release needs. Install `minisign` (`brew install minisign`). Before `tools/publish-npm.sh`, download `ownserp-npm-package.tar.gz`, `sha256.sum`, and `sha256.sum.minisig` from the release into `dist/` with `gh release download vX.Y.Z --pattern ... --dir dist --clobber`. Create tags only with `tools/release.sh --tag`, which makes an annotated tag.
 
 ## Verify the upgrade
 

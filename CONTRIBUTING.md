@@ -43,7 +43,7 @@ cargo nextest run -p ownserp-core --all-features --locked <test-name>
 
 A behavior change needs a test that fails before the change and passes after it.
 
-Property tests feed random input to the readers of untrusted data. They live in `crates/ownserp-core/tests/fuzz_*.rs` and cover ledger files, bearer token lists, trusted proxy lists, `traceparent` values, and error redaction. They run with the normal suite, and one file runs alone with `cargo nextest run -p ownserp-core --test fuzz_ledger`. The project does not use cargo-fuzz, because it needs a nightly toolchain.
+Property tests feed random input to the readers of untrusted data. They live in `crates/ownserp-core/tests/fuzz_*.rs` and cover ledger files, bearer token lists, trusted proxy lists, `traceparent` values, and error redaction. The `traceparent` tests also check fixed tables built on the W3C examples, so the parser is not judged only against a copy of itself. They run with the normal suite, and one file runs alone with `cargo nextest run -p ownserp-core --test fuzz_ledger`. The project does not use cargo-fuzz, because it needs a nightly toolchain.
 
 ## Code style
 

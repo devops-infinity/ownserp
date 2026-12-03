@@ -35,10 +35,11 @@ In scope: the code in this repository. That covers:
 - The Host check, the Origin refusal, the connection, request, and body limits, and the timeouts.
 - The trusted proxy list, its prefix limits, and how the server reads `X-Forwarded-For`.
 - Credential handling for the Serper API key.
+- The profile file and its permission and owner checks.
 - The ledger, the arguments key, and the audit log.
 - The files the commands write or delete: `ownserp skill install`, `ownserp sbom --output`, and `ownserp audit rotate`, `audit remove`, and `audit clear-reservations`.
 - The response shaping that treats upstream text as untrusted data.
-- The release scripts.
+- The release scripts and the release workflow in `.github/workflows/release.yml`.
 
 Out of scope: the Serper.dev service and its own API, the MCP client and its model, the operating system keychain, and vulnerabilities in a third-party dependency, which belong to that dependency's own security process. An API key that leaked through a channel outside this server is handled at https://serper.dev/api-keys by revoking it there.
 

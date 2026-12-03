@@ -92,7 +92,7 @@ The server already retries a connection that fails to open, so add no fast retry
 Fix the call, then send it:
 
 - `ownserp.bad_request`: fix the argument the message names. Common causes are an empty `q`, `num` outside 1 to 100, `page` 0, a `gl` that is not two letters, more or fewer than one of `cid`, `fid`, and `placeId`, an argument the tool does not take (such as `num` on `autocomplete`), and a URL that is not `http` or `https` or that carries a username or password.
-- `ownserp.budget_refused`: the call would pass the per-call ceiling or the session budget. Lower `num`, split a batch, or pick a cheaper tool. Only the operator can raise the limits, so tell the user when nothing cheaper fits. When the message reads `budget refused: held by this process:`, wait for your calls in flight to finish; when it reads `budget refused: held by other processes:`, wait the seconds it names; then send the call again once.
+- `ownserp.budget_refused`: the call would pass the per-call ceiling or the session budget. Lower `num`, split a batch, or pick a cheaper tool. Only the operator can raise the limits, so tell the user when nothing cheaper fits. When the message reads `budget refused: held by this process:`, wait for your calls in flight to finish; when it reads `budget refused: held by other processes:`, wait the seconds it names; then send the call again once. When it reads `budget refused: ledger chain spent:`, waiting does not help, so tell the user that the operator must raise the budget or start a fresh chain.
 - `ownserp.tool_not_found`: use a name from the tool list.
 - `ownserp.tool_disabled`: the tool exists, but a setting keeps it off, such as `enable_batch` for `batch`. Use single calls, or ask the user to turn it on.
 

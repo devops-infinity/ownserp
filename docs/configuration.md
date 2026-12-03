@@ -10,7 +10,7 @@ OwnSERP reads its settings from four places: command line flags, environment var
 - The API key has its own order: `SERPER_API_KEY` wins over the OS keychain. No flag takes the key.
 - The bearer tokens have their own order: a token file (from `--bearer-token-file`, then `OWNSERP_BEARER_TOKEN_FILE`) wins over `OWNSERP_BEARER_TOKENS`. When both are set, the variable is ignored and `config show` adds a note that says so.
 - An environment variable that is set but empty counts as unset.
-- An `OWNSERP_*` variable or `SERPER_API_KEY` that holds bytes that are not UTF-8 is refused with `ownserp.config_error`. The message names each such variable, never its value: `<name> holds bytes that are not UTF-8, so ownserp cannot read it; set it again as UTF-8 text or unset it`. Every command that reads settings refuses it, `doctor` and the `audit` commands included.
+- An `OWNSERP_*` variable, `SERPER_API_KEY`, or one of the location variables `HOME`, `XDG_CONFIG_HOME`, `XDG_DATA_HOME`, `APPDATA`, and `LOCALAPPDATA` that holds bytes that are not UTF-8 is refused with `ownserp.config_error`. The message names each such variable, never its value: `<name> holds bytes that are not UTF-8, so ownserp cannot read it; set it again as UTF-8 text or unset it`. Every command that reads settings refuses it, `doctor` and the `audit` commands included.
 
 `serve`, `config show`, and every tool command refuse a bad value with `ownserp.config_error`, and the message names the setting. `ownserp doctor` reads the same values in tolerant mode: it lists each problem and shows the default in its place, with the source `default, after a problem`.
 
@@ -49,6 +49,7 @@ Each entry lists the environment variable, the profile key, the flag, the defaul
   - Environment variable: `OWNSERP_TRUSTED_PROXIES`, a comma list. Profile key: `trusted_proxies`, a comma string or a list. Flag: none.
   - Default: none, so `X-Forwarded-For` is ignored.
   - Bounds: each entry is an IP address or a CIDR range, such as `10.0.0.0/8` or `fd00::/16`. An IPv4 range needs a prefix of at least `/8`, and an IPv6 range at least `/16`, because a wider range lets any caller choose its own `X-Forwarded-For` address. A wider entry is refused with `ownserp.config_error`, and the message names the setting and the entry.
+  - An accepted entry wider than `/24` for IPv4 or `/48` for IPv6 that does not sit inside `10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`, `127.0.0.0/8`, `169.254.0.0/16`, `fc00::/7`, or `fe80::/10` draws a warning at startup and in `ownserp doctor` that names the setting and the range. The warning does not change the exit code.
   - Any entry makes `serve --http` need a bearer token and `session_budget_credits`, even on a loopback bind, because a proxy brings callers from beyond this machine.
 - rate_limit_per_minute: how many requests one HTTP caller may send a minute.
   - Environment variable: `OWNSERP_RATE_LIMIT_PER_MINUTE`. Profile key: `rate_limit_per_minute`. Flag: none.
@@ -100,6 +101,8 @@ A boolean variable takes exactly `true` or `false`. Any other text, such as `1` 
 
 The profile is TOML. Every key is optional, and an unknown key is refused. `version = 1` is optional; a higher version is refused with a message to upgrade. The file may be at most 64 KiB.
 
+On Linux and macOS the profile sets the budget, the token rule, and the bind, so it is refused with `ownserp.config_error` when the group or other users can write it, or when its owner is neither the user that runs ownserp nor root. Others may read it: mode `644`, `600`, and `444` all pass. A symbolic link is followed, and the file it points at is checked. On Windows these checks do not run.
+
 ```toml
 version = 1
 pack = "standard"
@@ -121,12 +124,12 @@ The API key and the bearer tokens never go in the profile.
 
 - The config folder is `$XDG_CONFIG_HOME/ownserp`. Without `XDG_CONFIG_HOME` it is `$HOME/.config/ownserp`. On Windows with no `HOME`, it is `%APPDATA%\ownserp`. The profile is `profile.toml` in that folder.
 - The data folder is `$XDG_DATA_HOME/ownserp`. Without `XDG_DATA_HOME` it is `$HOME/.local/share/ownserp`. On Windows with no `HOME`, it is `%LOCALAPPDATA%\ownserp`. The default ledger folder is `ledger` inside it.
-- A relative `XDG_*` or `HOME` value is ignored. When no absolute base is left, the ledger folder cannot be resolved; set `OWNSERP_LEDGER_DIR` or pass `--ledger-dir`.
+- A relative `XDG_*` or `HOME` value is ignored. A `HOME`, `XDG_CONFIG_HOME`, `XDG_DATA_HOME`, `APPDATA`, or `LOCALAPPDATA` value that is not UTF-8 is refused by name. When no absolute base is left, the ledger folder cannot be resolved; set `OWNSERP_LEDGER_DIR` or pass `--ledger-dir`.
 - The ledger folder holds:
   - `calls.jsonl`, the live ledger.
   - `calls-<unix seconds>.jsonl`, each archive that `ownserp audit rotate` made.
-  - `calls.reservations.jsonl`, the credits each running process has reserved but not yet recorded, so the session budget holds across processes. `calls.reservations.jsonl.tmp` exists only while it is rewritten. `ownserp audit clear-reservations --yes` and `ownserp audit remove --yes` delete both. `ownserp audit rotate` leaves them, so calls still in flight keep counting against the fresh chain.
-  - `args.key`, the 32 byte key behind the hash of each call's arguments. It is created at mode `0600` on first use. `args.key.*` files are temporary and are swept after 60 seconds. Removing the key does not start a new ledger chain: the chain goes on, and only the argument hashes of older rows stop matching new calls.
+  - `calls.reservations.jsonl`, the credits each running process has reserved but not yet recorded, so the session budget holds across processes. `calls.reservations.jsonl.tmp` exists only while it is rewritten; a link or a folder at that path counts as a damaged reservation file. `ownserp audit clear-reservations --yes` and `ownserp audit remove --yes` delete both. `ownserp audit rotate` records the expired claims in the chain it archives and keeps the live ones, so calls still in flight keep counting against the fresh chain.
+  - `args.key`, the 32 byte key behind the hash of each call's arguments. It is created at mode `0600` on first use. While it is written, a temporary file named `args.key.<pid>-<16 hex digits>` sits beside it, and such a file is swept after 60 seconds. Any other file that starts with `args.key.`, such as `args.key.old`, is left alone. Removing the key does not start a new ledger chain: the chain goes on, and only the argument hashes of older rows stop matching new calls.
 - On Linux and macOS the arguments key is checked before use. The ledger folder must not be writable by its group or by other users. The key must be a regular file of exactly 32 bytes, owned by the user that runs ownserp, that the group and other users cannot read or write. A failed check is refused with `ownserp.config_error`, and the message names the fix.
 - A ledger folder under the default data folder is set to mode `0700` on Linux and macOS.
 - The token file is any path you name. See Bearer tokens.
@@ -138,7 +141,7 @@ The HTTP server checks a bearer token on every route except `/healthz`, `/startu
 
 - `OWNSERP_BEARER_TOKENS` is a comma list of `name:token` entries, such as `ci:<token>,laptop:<token>`.
 - A name is 1 to 32 characters of `a` to `z`, `0` to `9`, `_`, and `-`.
-- A token is at least 32 characters, every one a printable ASCII character from `0x21` to `0x7E`, with at least 10 distinct characters. `openssl rand -base64 48` makes one.
+- A token is at least 32 characters, every one a printable ASCII character from `0x21` to `0x7E`, with at least 10 distinct characters. It may not be one block repeated, such as a 10 character block written four times, and it may not hold a run of 8 or more characters that count up or down by one, such as `abcdefgh` or `87654321`. Each of these is refused as easy to guess. `openssl rand -base64 48` makes a token that passes.
 - Two entries with the same name, or two names with the same token, are refused.
 - A client sends only the token part, as `Authorization: Bearer <token>`.
 - The name shows in the logs, the audit line, and `/metrics`. The token never does.
@@ -172,7 +175,7 @@ By default the client address is the connection peer, and `X-Forwarded-For` is i
 
 With `trusted_proxies` set, a request from a trusted peer takes its client address from `X-Forwarded-For`. The server reads the list from the right, skips each trusted entry, and uses the first entry that is not trusted. A request from any other peer keeps the peer address. A trusted proxy is also exempt from the per-address connection cap.
 
-The client address decides the failed-login lockout and appears in the request log. An IPv4 range wider than `/8` or an IPv6 range wider than `/16` is refused. Because a proxy brings callers from beyond this machine, a server with any trusted proxy needs a bearer token and `session_budget_credits`, even on a loopback bind. `docs/operations.md` has a Caddy example.
+The client address decides the failed-login lockout and appears in the request log. An IPv4 range wider than `/8` or an IPv6 range wider than `/16` is refused. A public range wider than `/24` or `/48`, one outside the private, loopback, link-local, and unique local blocks, is accepted with a warning at startup and in `ownserp doctor`, because every address inside it can choose its own client address and slip past the rate limit and the lockout. Because a proxy brings callers from beyond this machine, a server with any trusted proxy needs a bearer token and `session_budget_credits`, even on a loopback bind. `docs/operations.md` has a Caddy example.
 
 ## Outbound requests
 
