@@ -105,7 +105,7 @@ The call passed its deadline: `request_timeout_secs` times 3 attempts plus 1.25 
 
 ### `ownserp.config_error`
 
-A setting is wrong, and the message names it and the fix. Common causes: a value that does not parse (a boolean variable takes only `true` or `false`), a value out of bounds, a profile key the profile does not know, a relative `ledger_dir`, a bad token list or token file, a short or easily guessed bearer token, a profile file that the group or other users can write or that another user owns, a trusted proxy range wider than `/8` or `/16`, an `OWNSERP_*`, `SERPER_API_KEY`, `HOME`, `XDG_CONFIG_HOME`, `XDG_DATA_HOME`, `APPDATA`, or `LOCALAPPDATA` value that is not UTF-8, a server that callers beyond this machine reach (a bind beyond loopback, a trusted proxy, or an outside allowed host) with no token or no `session_budget_credits`, and a bad `args.key`. When several checks fail at startup, the message names each one, separated by semicolons. Run `ownserp doctor`: it shows each resolved value and where it came from. REST status 500. Not retryable. Exit code 1.
+A setting is wrong, and the message names it and the fix. Common causes: a value that does not parse (a boolean variable takes only `true` or `false`), a value out of bounds, a profile key the profile does not know, a relative `ledger_dir`, a bad token list or token file, a short or easily guessed bearer token, a profile file that the group or other users can write or that another user owns, a removed profile key, an `OWNSERP_*`, `SERPER_API_KEY`, `HOME`, `XDG_CONFIG_HOME`, `XDG_DATA_HOME`, `APPDATA`, or `LOCALAPPDATA` value that is not UTF-8, a server that callers beyond this machine reach (a bind beyond loopback or an outside allowed host) with no token or no `session_budget_credits`, and a bad `args.key`. When several checks fail at startup, the message names each one, separated by semicolons. Run `ownserp doctor`: it shows each resolved value and where it came from. REST status 500. Not retryable. Exit code 1.
 
 ### `ownserp.keychain_error`
 
@@ -147,8 +147,7 @@ A local fault: a file or stream that could not be read or written, an answer tha
 ### The server refuses to start
 
 - `bind ... reaches beyond this machine, so the server needs a bearer token`: set `OWNSERP_BEARER_TOKENS`, `OWNSERP_BEARER_TOKEN_FILE`, or `--bearer-token-file`, or bind to loopback.
-- `bind ... reaches beyond this machine, so the server needs a spending cap`: set `session_budget_credits` (`OWNSERP_SESSION_BUDGET_CREDITS`, or the `session_budget_credits` profile key) to the most credits all callers may spend together. Set `per_call_credit_ceiling` (`OWNSERP_PER_CALL_CREDIT_CEILING`) too, to cap one call. Then run `ownserp doctor --http --bind <your bind>` to confirm. The container image binds `0.0.0.0:8777`, so it needs `-e OWNSERP_SESSION_BUDGET_CREDITS=<credits>`. A loopback bind such as `127.0.0.1:8777` may run uncapped with a warning when no trusted proxy and no outside allowed host is set.
-- `OWNSERP_TRUSTED_PROXIES names the trusted proxy <range>, so callers beyond this machine reach the server through it`, followed by `so the server needs a bearer token` or `so the server needs a spending cap`: a loopback bind behind a proxy is reachable from beyond this machine. Set a bearer token and `session_budget_credits`, as for a bind beyond loopback. The message names the profile key `trusted_proxies` instead when the profile set it.
+- `bind ... reaches beyond this machine, so the server needs a spending cap`: set `session_budget_credits` (`OWNSERP_SESSION_BUDGET_CREDITS`, or the `session_budget_credits` profile key) to the most credits all callers may spend together. Set `per_call_credit_ceiling` (`OWNSERP_PER_CALL_CREDIT_CEILING`) too, to cap one call. Then run `ownserp doctor --http --bind <your bind>` to confirm. The container image binds `0.0.0.0:8777`, so it needs `-e OWNSERP_SESSION_BUDGET_CREDITS=<credits>`. A loopback bind such as `127.0.0.1:8777` may run uncapped with a warning when no outside allowed host is set.
 - `OWNSERP_ALLOWED_HOSTS names the host <host>, so callers beyond this machine reach the server by that name`: an allowed host that is not `localhost`, an address in `127.0.0.0/8`, or `[::1]` means outside callers use the server. Set a bearer token and `session_budget_credits`, or list only loopback names.
 - `... resolved to a non-loopback address`: the bind name resolved to an address beyond this machine. It needs the same bearer token and session budget, or a loopback bind.
 - `... is set and no bearer token is configured`, where the start names `--require-token`, `OWNSERP_REQUIRE_TOKEN`, or `require_token`: add a token, or turn that setting off.
@@ -156,11 +155,11 @@ A local fault: a file or stream that could not be read or written, an answer tha
 - `bearer token <name> has fewer than 10 distinct characters, so it is easy to guess; generate one with openssl rand -base64 48`: a token such as 32 copies of one letter is refused. Replace it with a random value.
 - `bearer token <name> repeats one block of <n> characters, so it is easy to guess; generate one with openssl rand -base64 48`: the token is one short block written over and over, such as one 10 character block written four times. Replace it with a random value.
 - `bearer token <name> has a run of 8 or more consecutive characters, such as abcdefgh or 87654321, so it is easy to guess; generate one with openssl rand -base64 48`: the token holds 8 or more characters in a row that count up or down by one. Replace it with a random value.
-- `OWNSERP_TRUSTED_PROXIES entry "<entry>" trusts /<n> of the address space; a trusted proxy range needs a prefix of at least /8` (or `/16` for IPv6): list the proxy's own address or a narrower range, such as `10.0.0.0/8` or `fd00::/16`.
 - `<name> holds bytes that are not UTF-8, so ownserp cannot read it; set it again as UTF-8 text or unset it`: an `OWNSERP_*` variable, `SERPER_API_KEY`, `HOME`, `XDG_CONFIG_HOME`, `XDG_DATA_HOME`, `APPDATA`, or `LOCALAPPDATA` holds bytes that are not UTF-8. The message names each such variable, never its value. Set it again or unset it. Every command that reads settings refuses this, `ownserp doctor` included.
 - `profile <path> is writable by the group or other users, who could change its budget, token rule, and bind; run chmod 644 or chmod 600 on it`: on Linux and macOS, run one of those commands on the profile file.
 - `profile <path> is owned by another user, who could change its budget, token rule, and bind; chown it to the user that runs ownserp`: on Linux and macOS the profile must belong to the user that runs ownserp or to root. In the container that user is uid 10001. When the profile is a symbolic link, the file it points at is checked.
 - `entry <n> has no name`: write every entry as `name:token`.
+- `profile <path> sets <key>, which is removed because the server reads each client address from its own TCP connection; delete the key`: the profile holds a setting that no longer exists. Delete that line.
 - An unknown profile key or a newer profile `version`: fix the profile, or upgrade ownserp.
 - `ownserp doctor --http` shows each of these without starting a server.
 
@@ -168,7 +167,7 @@ A local fault: a file or stream that could not be read or written, an answer tha
 
 The answer is `403` with `ownserp.host_refused`.
 
-- Behind a reverse proxy, the client sends the public name. Add it with `OWNSERP_ALLOWED_HOSTS=serp.example.com`, or `allowed_hosts` in the profile, and restart.
+- The client sends the name or address it connects to. When that is a hostname, or the bind is `0.0.0.0`, add it with `OWNSERP_ALLOWED_HOSTS=serp.internal.example`, or `allowed_hosts` in the profile, and restart.
 - `allowed_hosts` replaces the list built from the bind address. Add `127.0.0.1` too when you call the server locally, such as with `tools/smoke.sh`.
 - A bind on `0.0.0.0` or `::` refuses every host until `OWNSERP_ALLOWED_HOSTS` is set. The container needs it.
 - An entry with a port matches only that port. Leave the port out to match any port.
@@ -189,10 +188,8 @@ When both the file and `OWNSERP_BEARER_TOKENS` are set, the file wins and the va
 
 ### Lockout
 
-- Five wrong tokens from one address within 60 seconds lock it for 30 seconds. IPv6 addresses in one `/64` count as one.
+- Five wrong tokens from one address within 60 seconds lock it for 30 seconds. The address is the TCP peer address of the connection, and no request header changes it. IPv6 addresses in one `/64` count as one.
 - The answer is `429` with `ownserp.auth_rate_limited` and the seconds left in `Retry-After`. During the lock the server compares at most one token per second from that address, and a correct token on that request still passes. A real caller that shares the address may get a 429 for a second or two; wait one second and send it again.
-- Behind a reverse proxy without `trusted_proxies`, every client shares the proxy's address, so one bad client locks out all of them. Set `OWNSERP_TRUSTED_PROXIES` to the proxy address.
-- A `trusted_proxies` entry wider than `/24` for IPv4 or `/48` for IPv6 that is not a private, loopback, link-local, or unique local range draws a warning at startup and in `ownserp doctor`: `<setting> trusts <range>, a public range wider than /24 for IPv4 or /48 for IPv6, so every address inside it can choose its own client address through X-Forwarded-For and slip past the per-address rate limit and lockout; list only the addresses of your own proxies`. The server still starts. List only your own proxies' addresses.
 - `/metrics` counts `auth.failures`, `auth.lockouts`, and `auth.lockedRefusals`.
 
 ### Readiness answers 503

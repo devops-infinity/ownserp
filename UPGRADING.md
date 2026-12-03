@@ -6,7 +6,7 @@ This page holds the steps to move to this release from 2.4.0 or older. Each chan
 
 - Install the new binary through the channel you used before. `ownserp update` prints the command for this install.
 - Stop every running `ownserp serve` and restart it after the install, because a running process keeps the version it started with.
-- Run `ownserp doctor` once with your usual environment. Its warnings section names every old `OWN_SERPER_*` variable and `SERPER_USD_PER_1K` that is still set, and its problems section names anything `serve` would refuse.
+- Run `ownserp doctor` once with your usual environment. Its warnings section names every old `OWN_SERPER_*` variable, `SERPER_USD_PER_1K`, and every other removed variable that is still set, and its problems section names anything `serve` would refuse.
 - Read the sections below for the surfaces you use: MCP clients and their allowlists, HTTP deployments, scripts that read exit codes, containers, and the ledger.
 
 ## Tool names
@@ -88,6 +88,20 @@ An `OWNSERP_*` variable or `SERPER_API_KEY` that holds bytes that are not UTF-8 
 
 Fix: rename every variable in shell profiles, client env blocks, service units, Compose files, and CI settings, then run `ownserp doctor` and confirm the warnings section names no old variable and the spending caps show the `environment` source.
 
+## Proxies
+
+Before: 2.4.0 sent its calls to Serper and GitHub through the proxy that `HTTPS_PROXY`, `HTTP_PROXY`, `ALL_PROXY`, or the system proxy settings named, except for the hosts in `NO_PROXY`. Builds from this release cycle before this change also read `X-Forwarded-For` from the peers listed in `OWNSERP_TRUSTED_PROXIES` or the `trusted_proxies` profile key.
+
+After: every connection is direct. Outbound calls ignore the proxy variables, their lowercase forms, and the system proxy settings, so a host that reaches the internet only through a proxy can no longer reach Serper. `X-Forwarded-For` is never read, and the client address is always the TCP peer address. `OWNSERP_TRUSTED_PROXIES` is ignored, and `serve`, the tool commands, and `doctor` print a warning that names it: `OWNSERP_TRUSTED_PROXIES is removed with no replacement`. A profile with a `trusted_proxies` key is refused with `ownserp.config_error`: `profile <path> sets trusted_proxies, which is removed because the server reads each client address from its own TCP connection; delete the key`. The removed-variables warning now starts `ignored removed variables:` instead of `ignored renamed variables:`.
+
+Fix:
+
+- Give the host that runs ownserp a direct route to `google.serper.dev`, `scrape.serper.dev`, and `api.serper.dev`, and to `api.github.com` for `ownserp update`, such as a firewall rule that allows outbound HTTPS to them.
+- Unset `OWNSERP_TRUSTED_PROXIES`, and delete the `trusted_proxies` line from the profile.
+- Take the proxy out from in front of the server, and let clients connect straight to its `host:port`. Bind it to loopback, or to a private network address that only trusted clients reach, list any hostname clients use in `OWNSERP_ALLOWED_HOSTS`, and point each client at `http://<address>:8777/mcp`. The server speaks plain HTTP, so keep the port off the public internet.
+- A monitor that matched `ignored renamed variables:` matches `ignored removed variables:`.
+- Run `ownserp doctor --http --bind <your bind>` and confirm that it lists no problem and no removed variable.
+
 ## Arguments
 
 Before: some tool arguments were snake_case.
@@ -111,12 +125,11 @@ Fix: prefix each existing token with a name, for example `OWNSERP_BEARER_TOKENS=
 
 ## Spending cap and token for a reachable server
 
-Before: `serve --http` on a bind beyond loopback, such as `0.0.0.0:8777`, started without a spending cap and only logged the warning `spending is not capped`. A loopback bind behind a reverse proxy, with a public name in the allowed hosts, started without a token and without a cap.
+Before: `serve --http` on a bind beyond loopback, such as `0.0.0.0:8777`, started without a spending cap and only logged the warning `spending is not capped`. A loopback bind with a public name in the allowed hosts started without a token and without a cap.
 
 After: `serve --http` refuses to start with `ownserp.config_error` unless it has a bearer token and `session_budget_credits` whenever callers beyond this machine can reach it:
 
 - a bind beyond loopback, where the message reads `bind <address> reaches beyond this machine, so the server needs a spending cap`;
-- a loopback bind with `trusted_proxies` set, where it reads `OWNSERP_TRUSTED_PROXIES names the trusted proxy <range>, so callers beyond this machine reach the server through it`;
 - a loopback bind with an `allowed_hosts` entry that is not `localhost`, an address in `127.0.0.0/8`, or `[::1]`, where it reads `OWNSERP_ALLOWED_HOSTS names the host <host>, so callers beyond this machine reach the server by that name`.
 
 The message names the profile key instead when the profile set it, and it names both limits. The container image binds `0.0.0.0:8777`, so an image started without `OWNSERP_SESSION_BUDGET_CREDITS` exits at once. `per_call_credit_ceiling` stays optional, and `ownserp doctor --http` warns when it is missing on such a server. When several startup checks fail, the error now names every one, separated by semicolons, instead of the first one only. A plain loopback bind still runs uncapped with the warning.
@@ -128,7 +141,7 @@ Fix: set a bearer token, the most credits all callers may spend together, and a 
 - Environment: `OWNSERP_SESSION_BUDGET_CREDITS=5000` and `OWNSERP_PER_CALL_CREDIT_CEILING=100`.
 - Profile: `session_budget_credits = 5000` and `per_call_credit_ceiling = 100`.
 - Container: add `-e OWNSERP_SESSION_BUDGET_CREDITS=5000` to `docker run`, or the same variable to the Compose `environment` block.
-- Behind a reverse proxy on loopback: add the same budget and a bearer token, even when the server ran without them before.
+- A loopback bind with an outside name in `OWNSERP_ALLOWED_HOSTS`: add the same budget and a bearer token, even when the server ran without them before.
 - A monitor or script that matched the old warning text matches the new one.
 
 Then run `ownserp doctor --http --bind <your bind>` and confirm it prints `problems: none`.
@@ -145,9 +158,9 @@ Fix: drop the Authorization header from readiness probes. A monitor that read th
 
 Before: failed authentication was limited to 5 attempts per second.
 
-After: 5 wrong tokens within 60 seconds lock that client address for 30 seconds, answered with `ownserp.auth_rate_limited` and `Retry-After`. IPv6 clients are counted per /64. While the lock lasts, the server compares at most one bearer token per second from that address. A correct token on that request is still admitted, and every other request in that second gets the same 429 without its token being checked, so a real caller that shares a locked address may wait a second or two. Behind a proxy every client shares the proxy's address unless the proxy is listed in `OWNSERP_TRUSTED_PROXIES`.
+After: 5 wrong tokens within 60 seconds lock that client address for 30 seconds, answered with `ownserp.auth_rate_limited` and `Retry-After`. IPv6 clients are counted per /64. While the lock lasts, the server compares at most one bearer token per second from that address. A correct token on that request is still admitted, and every other request in that second gets the same 429 without its token being checked, so a real caller that shares a locked address may wait a second or two. The client address is always the TCP peer address of the connection.
 
-Fix: list your reverse proxy in `OWNSERP_TRUSTED_PROXIES`, so one client's mistakes do not lock every client. List the proxy's own address or a narrow range: an IPv4 range wider than `/8` or an IPv6 range wider than `/16`, such as `0.0.0.0/0` or `fd00::/8`, is refused at start. A trusted proxy also makes the server need a bearer token and a session budget; see Spending cap and token for a reachable server. A client that retries on a 429 should honor `Retry-After` rather than retry at once.
+Fix: let clients connect straight to the server, so each one is counted by its own address; see Proxies. A client that retries on a 429 should honor `Retry-After` rather than retry at once.
 
 ## Rate limit
 

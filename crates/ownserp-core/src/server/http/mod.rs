@@ -33,7 +33,7 @@ use tower_http::timeout::RequestBodyDeadlineLayer;
 
 use super::{Metrics, OwnserpHandler, lock, rest, shutdown_signal};
 use crate::client::call_deadline;
-use crate::config::{IpNetwork, Settings, bind_is_loopback, spend_cap_problem};
+use crate::config::{Settings, bind_is_loopback, spend_cap_problem};
 use crate::error::{Error, Result, code};
 
 use auth::{FailedAuth, NamedToken};
@@ -79,7 +79,6 @@ pub(super) struct HttpState {
     caller_gate: Option<Arc<CallerGate>>,
     rate_limiter: Option<Arc<RateLimiter>>,
     clock: Clock,
-    trusted_proxies: Arc<Vec<IpNetwork>>,
     request_seq: Arc<AtomicU64>,
     readiness_failure: Option<Arc<Value>>,
     readiness_log: Arc<LogLimiter>,
@@ -257,7 +256,6 @@ fn build_state(settings: &Settings, handler: OwnserpHandler, shared: Shared) -> 
         caller_gate,
         rate_limiter: RateLimiter::new(settings.rate_limit_per_minute()).map(Arc::new),
         clock: Clock::system(),
-        trusted_proxies: Arc::new(settings.trusted_proxies().to_vec()),
         request_seq: Arc::new(AtomicU64::new(0)),
         readiness_failure,
         readiness_log: Arc::new(LogLimiter::new(Duration::from_secs(READINESS_LOG_SECS))),
@@ -395,35 +393,16 @@ fn listener_is_loopback(listener: &TcpListener) -> bool {
         .is_ok_and(|address| bind_is_loopback(&address.to_string()))
 }
 
-fn announce_startup(settings: &Settings) {
-    warn_about_open_spending(settings);
-    announce_trusted_proxies(settings);
-}
-
 fn warn_about_open_spending(settings: &Settings) {
     let bind = settings.bind();
     if settings.bearer_tokens().is_empty() {
         tracing::warn!(
             bind = %bind,
-            "serving HTTP without a bearer token; anything that can reach this port, including a tunnel or proxy, can spend credits"
+            "serving HTTP without a bearer token; anything that can reach this port can spend credits"
         );
     }
     if !settings.spending_is_capped() {
         tracing::warn!(bind = %bind, "{}", Settings::UNCAPPED_SPEND_WARNING);
-    }
-}
-
-fn announce_trusted_proxies(settings: &Settings) {
-    let trusted_proxies = settings.trusted_proxies();
-    if !trusted_proxies.is_empty() {
-        let listed: Vec<String> = trusted_proxies.iter().map(ToString::to_string).collect();
-        tracing::info!(
-            trusted_proxies = %listed.join(","),
-            "X-Forwarded-For is read from these proxies only"
-        );
-    }
-    for warning in settings.wide_proxy_warnings() {
-        tracing::warn!("{warning}");
     }
 }
 
@@ -437,7 +416,7 @@ async fn serve_listener(
     if let Some(refusal) = resolved_refusal(settings, listener_is_loopback(&listener)) {
         return Err(refusal);
     }
-    announce_startup(settings);
+    warn_about_open_spending(settings);
     let cancel = handler.cancellation_token();
     let shared = Shared::new(MAX_CONCURRENT_REQUESTS);
     let in_flight = InFlight {
@@ -452,7 +431,6 @@ async fn serve_listener(
         listener,
         Duration::from_secs(HEADER_READ_SECS),
         ListenerLimits::default(),
-        Arc::new(settings.trusted_proxies().to_vec()),
         Arc::clone(&shared.http_metrics),
     )
     // axum implements Connected for SocketAddr only on TcpListener and TapIo.
@@ -1024,30 +1002,22 @@ mod tests {
     }
 
     #[test]
-    fn a_loopback_listener_behind_a_proxy_or_an_outside_host_needs_a_token_and_a_budget() {
-        for (label, setting, value) in [
-            ("reach-proxy", "OWNSERP_TRUSTED_PROXIES", "10.0.0.0/8"),
-            ("reach-host", "OWNSERP_ALLOWED_HOSTS", "search.example.com"),
-        ] {
-            let scratch = ScratchDir::new(label);
-            let open = test_settings(&scratch, &[(setting, value)], false);
-            let refusal = resolved_refusal(&open, true)
-                .expect("a reachable loopback listener is refused")
-                .to_string();
-            assert!(refusal.contains(setting), "{refusal}");
-            assert!(refusal.contains("OWNSERP_BEARER_TOKENS"), "{refusal}");
-            assert!(
-                refusal.contains("OWNSERP_SESSION_BUDGET_CREDITS"),
-                "{refusal}"
-            );
-            let scratch = ScratchDir::new(&format!("{label}-ready"));
-            let ready = test_settings(
-                &scratch,
-                &[(setting, value), SPEND_CAP_TOKENS, BUDGET_ENV],
-                false,
-            );
-            assert!(resolved_refusal(&ready, true).is_none(), "{label}");
-        }
+    fn a_loopback_listener_with_an_outside_host_needs_a_token_and_a_budget() {
+        let outside = ("OWNSERP_ALLOWED_HOSTS", "search.example.com");
+        let scratch = ScratchDir::new("reach-host");
+        let open = test_settings(&scratch, &[outside], false);
+        let refusal = resolved_refusal(&open, true)
+            .expect("a reachable loopback listener is refused")
+            .to_string();
+        assert!(refusal.contains("OWNSERP_ALLOWED_HOSTS"), "{refusal}");
+        assert!(refusal.contains("OWNSERP_BEARER_TOKENS"), "{refusal}");
+        assert!(
+            refusal.contains("OWNSERP_SESSION_BUDGET_CREDITS"),
+            "{refusal}"
+        );
+        let scratch = ScratchDir::new("reach-host-ready");
+        let ready = test_settings(&scratch, &[outside, SPEND_CAP_TOKENS, BUDGET_ENV], false);
+        assert!(resolved_refusal(&ready, true).is_none());
         let scratch = ScratchDir::new("reach-local-host");
         let local = test_settings(
             &scratch,
@@ -1055,6 +1025,13 @@ mod tests {
             false,
         );
         assert!(resolved_refusal(&local, true).is_none());
+        let scratch = ScratchDir::new("reach-removed-proxies");
+        let removed = test_settings(
+            &scratch,
+            &[("OWNSERP_TRUSTED_PROXIES", "10.0.0.0/8")],
+            false,
+        );
+        assert!(resolved_refusal(&removed, true).is_none());
     }
 
     #[test]

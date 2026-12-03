@@ -5,14 +5,13 @@ use std::time::{Duration, Instant};
 
 use axum::extract::{ConnectInfo, Request, State};
 use axum::http::header::AUTHORIZATION;
-use axum::http::{HeaderMap, HeaderValue, StatusCode};
+use axum::http::{HeaderValue, StatusCode};
 use axum::middleware::Next;
 use axum::response::Response;
 use secrecy::{ExposeSecret, SecretString};
 use sha2::{Digest, Sha256};
 
 use super::{HttpState, refusal, request_id_of};
-use crate::config::IpNetwork;
 use crate::error::{Error, code};
 use crate::server::lock;
 
@@ -174,52 +173,11 @@ pub(super) fn lockout_key(address: IpAddr) -> IpAddr {
     }
 }
 
-pub(super) fn is_trusted(trusted: &[IpNetwork], address: IpAddr) -> bool {
-    trusted.iter().any(|network| network.contains(address))
-}
-
-fn client_address(headers: &HeaderMap, peer: IpAddr, trusted: &[IpNetwork]) -> IpAddr {
-    let peer = peer.to_canonical();
-    if !is_trusted(trusted, peer) {
-        return peer;
-    }
-    let mut hops = Vec::new();
-    for value in headers.get_all("x-forwarded-for") {
-        let Ok(text) = value.to_str() else {
-            return peer;
-        };
-        hops.extend(text.split(','));
-    }
-    for hop in hops.iter().rev() {
-        let Some(address) = parse_hop(hop) else {
-            return peer;
-        };
-        if !is_trusted(trusted, address) {
-            return address;
-        }
-    }
-    peer
-}
-
-fn parse_hop(hop: &str) -> Option<IpAddr> {
-    let hop = hop.trim();
-    hop.parse::<IpAddr>()
-        .ok()
-        .or_else(|| hop.parse::<SocketAddr>().ok().map(|address| address.ip()))
-        .map(|address| address.to_canonical())
-}
-
-pub(super) fn client_ip(state: &HttpState, request: &Request) -> Option<IpAddr> {
-    let peer = request
+pub(super) fn client_ip(request: &Request) -> Option<IpAddr> {
+    request
         .extensions()
-        .get::<ConnectInfo<SocketAddr>>()?
-        .0
-        .ip();
-    Some(client_address(
-        request.headers(),
-        peer,
-        &state.trusted_proxies,
-    ))
+        .get::<ConnectInfo<SocketAddr>>()
+        .map(|connected| connected.0.ip().to_canonical())
 }
 
 fn matching_token<'a>(tokens: &'a [NamedToken], presented: &str) -> Option<&'a NamedToken> {
@@ -238,7 +196,7 @@ pub(super) async fn require_bearer(
         return next.run(request).await;
     }
     let instance = request_id_of(&request);
-    let client = client_ip(&state, &request);
+    let client = client_ip(&request);
     let now = state.clock.now();
     let presents_token = bearer_token(&request).is_some();
     let locked =
@@ -393,7 +351,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn wrong_tokens_lock_the_address_across_source_ports_and_forwarded_headers() {
+    async fn wrong_tokens_lock_the_peer_address_across_source_ports_and_forwarded_headers() {
         let scratch = ScratchDir::new("lockout");
         let clock = ManualClock::new();
         let mut state = state(&scratch, &[("ci", "secret")]);
@@ -662,90 +620,54 @@ mod tests {
         );
     }
 
-    fn networks(entries: &[&str]) -> Vec<IpNetwork> {
-        entries
-            .iter()
-            .map(|entry| IpNetwork::parse(entry).expect("network"))
-            .collect()
-    }
-
-    fn forwarded(values: &[&str]) -> HeaderMap {
-        let mut headers = HeaderMap::new();
-        for value in values {
-            headers.append(
-                "x-forwarded-for",
-                HeaderValue::from_str(value).expect("header"),
-            );
-        }
-        headers
-    }
-
-    #[test]
-    fn an_untrusted_peer_cannot_name_its_own_address() {
-        let peer: IpAddr = "203.0.113.9".parse().expect("ip");
-        let headers = forwarded(&["198.51.100.1"]);
-        assert_eq!(client_address(&headers, peer, &[]), peer);
-        assert_eq!(
-            client_address(&headers, peer, &networks(&["10.0.0.0/8"])),
-            peer
-        );
-    }
-
-    #[test]
-    fn a_trusted_proxy_chain_is_walked_from_the_right() {
-        let trusted = networks(&["10.0.0.0/8", "192.0.2.10"]);
-        let peer: IpAddr = "10.1.1.1".parse().expect("ip");
-        let headers = forwarded(&["198.51.100.66, 203.0.113.5", "192.0.2.10, 10.2.2.2"]);
-        assert_eq!(
-            client_address(&headers, peer, &trusted),
-            "203.0.113.5".parse::<IpAddr>().expect("ip")
-        );
-        let all_trusted = forwarded(&["10.3.3.3"]);
-        assert_eq!(client_address(&all_trusted, peer, &trusted), peer);
-        let broken = forwarded(&["203.0.113.5, not-an-address"]);
-        assert_eq!(client_address(&broken, peer, &trusted), peer);
-        let with_port = forwarded(&["[2001:db8::7]:4431"]);
-        assert_eq!(
-            client_address(&with_port, peer, &trusted),
-            "2001:db8::7".parse::<IpAddr>().expect("ip")
-        );
-        assert_eq!(client_address(&HeaderMap::new(), peer, &trusted), peer);
-    }
-
     #[tokio::test]
-    async fn clients_behind_a_trusted_proxy_are_locked_separately() {
-        let scratch = ScratchDir::new("trusted-proxy");
-        let mut state = state(&scratch, &[("ci", "secret")]);
-        state.trusted_proxies = Arc::new(networks(&["127.0.0.1"]));
-        let router = probe_app(state);
-        let proxy = SocketAddr::from(([127, 0, 0, 1], 7000));
-        let from = |client: &str| {
+    async fn a_forwarded_header_never_changes_the_lockout_key() {
+        let scratch = ScratchDir::new("forwarded-ignored");
+        let router = probe_app(state(&scratch, &[("ci", "secret")]));
+        let address = SocketAddr::from(([198, 51, 100, 50], 4000));
+        let spoofed = |client: &str| {
             let mut request = probe_with_token("wrong");
-            request.headers_mut().insert(
-                "x-forwarded-for",
-                HeaderValue::from_str(client).expect("header"),
-            );
-            peer(request, proxy)
+            for (name, value) in [
+                ("x-forwarded-for", client.to_owned()),
+                ("forwarded", format!("for={client}")),
+                ("x-real-ip", client.to_owned()),
+            ] {
+                request
+                    .headers_mut()
+                    .insert(name, HeaderValue::from_str(&value).expect("header"));
+            }
+            peer(request, address)
         };
-        for _ in 0..FAILED_AUTH_LIMIT {
+        assert_eq!(
+            client_ip(&spoofed("203.0.113.1")),
+            Some(address.ip()),
+            "the TCP peer is the client address"
+        );
+        for index in 0..FAILED_AUTH_LIMIT {
             let response = router
                 .clone()
-                .oneshot(from("198.51.100.20"))
+                .oneshot(spoofed(&format!("203.0.113.{index}")))
                 .await
                 .expect("response");
             assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
         }
         let locked = router
             .clone()
-            .oneshot(from("198.51.100.20"))
+            .oneshot(spoofed("203.0.113.99"))
             .await
             .expect("response");
         assert_eq!(locked.status(), StatusCode::TOO_MANY_REQUESTS);
-        let neighbor = router
-            .oneshot(from("198.51.100.21"))
-            .await
-            .expect("response");
-        assert_eq!(neighbor.status(), StatusCode::UNAUTHORIZED);
+        let mapped = peer(
+            probe(),
+            SocketAddr::from((
+                "::ffff:198.51.100.50"
+                    .parse::<std::net::Ipv6Addr>()
+                    .expect("ip"),
+                4001,
+            )),
+        );
+        assert_eq!(client_ip(&mapped), Some(address.ip()));
+        assert_eq!(client_ip(&probe()), None);
     }
 
     #[tokio::test]

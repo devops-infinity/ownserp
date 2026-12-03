@@ -583,12 +583,11 @@ fn audit_remove_lists_first_and_deletes_only_with_yes() {
 }
 
 #[test]
-fn audit_commands_never_read_tokens_proxies_or_the_key() {
+fn audit_commands_never_read_tokens_or_the_key() {
     let (dir, profile) = scratch_with_profile("journey-ledger-only");
     let output = isolated(&dir)
         .env_remove("SERPER_API_KEY")
         .env("OWNSERP_BEARER_TOKEN_FILE", dir.join("absent-tokens"))
-        .env("OWNSERP_TRUSTED_PROXIES", "proxy.example")
         .args(["audit", "verify"])
         .args(profile_flags(&dir, &profile))
         .output()
@@ -702,11 +701,12 @@ fn each_failure_class_exits_with_its_documented_code() {
 }
 
 #[test]
-fn renamed_variables_draw_one_warning_line_and_change_nothing() {
+fn removed_variables_draw_one_warning_line_and_change_nothing() {
     let (dir, profile) = scratch_with_profile("journey-renamed");
     let tool = isolated(&dir)
         .env("OWN_SERPER_LEDGER_DIR", "/elsewhere")
         .env("OWN_SERPER_BIND", "0.0.0.0:1")
+        .env("OWNSERP_TRUSTED_PROXIES", "10.0.0.0/8")
         .env("OWNSERP_PER_CALL_CREDIT_CEILING", "0")
         .args(["search", "rust"])
         .args(profile_flags(&dir, &profile))
@@ -716,7 +716,7 @@ fn renamed_variables_draw_one_warning_line_and_change_nothing() {
     let stderr = String::from_utf8_lossy(&tool.stderr).to_string();
     let warnings: Vec<&str> = stderr
         .lines()
-        .filter(|line| line.contains("ignored renamed variables"))
+        .filter(|line| line.contains("ignored removed variables"))
         .collect();
     assert_eq!(warnings.len(), 1, "{stderr}");
     assert!(
@@ -727,6 +727,11 @@ fn renamed_variables_draw_one_warning_line_and_change_nothing() {
         warnings[0].contains("OWN_SERPER_LEDGER_DIR is now OWNSERP_LEDGER_DIR"),
         "{stderr}"
     );
+    assert!(
+        warnings[0].contains("OWNSERP_TRUSTED_PROXIES is removed with no replacement"),
+        "{stderr}"
+    );
+    assert!(!warnings[0].contains("10.0.0.0/8"), "{stderr}");
     assert!(!warnings[0].contains("/elsewhere"), "{stderr}");
 
     let serve = isolated(&dir)

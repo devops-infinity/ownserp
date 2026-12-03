@@ -39,7 +39,6 @@ reqwest = { version = "0.13.5", default-features = false, features = [
     "rustls-no-provider",
     "gzip",
     "brotli",
-    "system-proxy",
 ] }
 axum = "0.8.9"
 secrecy = "0.10.3"

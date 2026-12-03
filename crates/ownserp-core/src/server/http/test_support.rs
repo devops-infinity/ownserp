@@ -67,7 +67,6 @@ pub(super) fn state(scratch: &ScratchDir, tokens: &[(&str, &str)]) -> HttpState 
         caller_gate: None,
         rate_limiter: None,
         clock: Clock::system(),
-        trusted_proxies: Arc::new(Vec::new()),
         request_seq: Arc::new(AtomicU64::new(0)),
         readiness_failure: None,
         readiness_log: Arc::new(LogLimiter::new(Duration::from_secs(READINESS_LOG_SECS))),

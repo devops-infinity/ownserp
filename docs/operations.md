@@ -22,8 +22,8 @@ ownserp serve --http --bind 127.0.0.1:9000 --bearer-token-file /etc/ownserp/toke
 - The default bind is `127.0.0.1:8777`.
 - The MCP endpoint answers on `/` and on every other path that is not a health route, `/metrics`, or `/v1`. `/mcp` works.
 - The server keeps no MCP session and answers each request with one JSON body. It speaks the MCP protocol versions `2026-07-28` and `2025-11-25`.
-- A bind beyond loopback needs a bearer token and `session_budget_credits`, or the server refuses to start with `ownserp.config_error`. So does a loopback bind with `trusted_proxies` set or an `allowed_hosts` entry that is not a loopback name, because callers beyond this machine reach it through the proxy or by that name; the message then names the setting that brought them, such as `OWNSERP_TRUSTED_PROXIES names the trusted proxy 127.0.0.1/32`. The message names every missing setting at once. `per_call_credit_ceiling` stays optional, and `ownserp doctor --http` warns when it is missing on such a server.
-- At startup the server logs a warning when it has no bearer token, when `session_budget_credits` is not set, and when the bind is `0.0.0.0` or `::` with no allowed hosts. The first two can only happen on a loopback bind with no trusted proxy and no outside allowed host, because every other server refuses to start without a token and a budget. A `per_call_credit_ceiling` alone does not count as a cap. It logs the trusted proxies when there are any, and warns about each trusted range wider than `/24` for IPv4 or `/48` for IPv6 that is not a private, loopback, link-local, or unique local range, because every address in it can choose its own client address. `ownserp doctor` lists that warning too. `ownserp doctor` lists the same spending warning: `spending is not capped; set session_budget_credits to cap what all callers spend together, because per_call_credit_ceiling alone caps only one call`.
+- A bind beyond loopback needs a bearer token and `session_budget_credits`, or the server refuses to start with `ownserp.config_error`. So does a loopback bind with an `allowed_hosts` entry that is not a loopback name, because callers beyond this machine reach it by that name; the message then names the setting that brought them, such as `OWNSERP_ALLOWED_HOSTS names the host serp.internal.example`. The message names every missing setting at once. `per_call_credit_ceiling` stays optional, and `ownserp doctor --http` warns when it is missing on such a server.
+- At startup the server logs a warning when it has no bearer token, when `session_budget_credits` is not set, and when the bind is `0.0.0.0` or `::` with no allowed hosts. The first two can only happen on a loopback bind with no outside allowed host, because every other server refuses to start without a token and a budget. A `per_call_credit_ceiling` alone does not count as a cap. `ownserp doctor` lists the same spending warning: `spending is not capped; set session_budget_credits to cap what all callers spend together, because per_call_credit_ceiling alone caps only one call`.
 - The startup work that touches files or the OS runs on a blocking thread, outside the async runtime: opening the ledger, loading the arguments key, and loading the TLS roots. This holds for stdio too.
 - `ownserp mcp-config --client <client> --url <URL>` prints a client entry for a running server. The token never appears in it: the entry refers to `OWNSERP_BEARER_TOKEN` in the client's environment, or holds a placeholder where the client cannot read a variable. A plain `http://` URL is accepted only for `127.0.0.1`, `localhost`, or `[::1]`.
 
@@ -37,7 +37,7 @@ The image is `ghcr.io/devops-infinity/ownserp`. It runs `ownserp serve --http` a
 
 `/var/lib/ownserp` is a volume, so the ledger and its key survive a new container. A health check reads `/readyz` every 30 seconds.
 
-The bind reaches beyond the container, so the server needs a bearer token, an allowed host list, and a session budget. Without `OWNSERP_SESSION_BUDGET_CREDITS` the container refuses to start. Add `OWNSERP_PER_CALL_CREDIT_CEILING` to cap one call too:
+The bind reaches beyond the container, so the server needs a bearer token, an allowed host list, and a session budget. The server speaks plain HTTP, so publish the port on loopback, as below, or on a private interface address that only trusted clients reach, such as `-p 10.0.0.5:8777:8777` with `OWNSERP_ALLOWED_HOSTS=10.0.0.5:8777`. Never publish it on a public interface. Without `OWNSERP_SESSION_BUDGET_CREDITS` the container refuses to start. Add `OWNSERP_PER_CALL_CREDIT_CEILING` to cap one call too:
 
 ```sh
 docker volume create ownserp-data
@@ -83,7 +83,7 @@ Every answer carries `X-Content-Type-Options: nosniff`, `Cache-Control: no-store
 
 ## Request limits
 
-- 256 connections at once. A client address may hold 16 of them. IPv6 addresses in one `/64` count as one address. Loopback and the trusted proxies are exempt from the per-address cap.
+- 256 connections at once. A client address may hold 16 of them. IPv6 addresses in one `/64` count as one address. The client address is the TCP peer address of the connection. Loopback peers are exempt from the per-address cap.
 - A connection over a cap is answered `503` with `ownserp.busy` and closed.
 - The request headers must arrive within 10 seconds, and the body within 30 seconds.
 - On a keep-alive connection the 10 second header timer starts again when an answer is flushed. A connection that then sends nothing is closed 10 seconds later.
@@ -95,17 +95,16 @@ Every answer carries `X-Content-Type-Options: nosniff`, `Cache-Control: no-store
 
 ## Lockout
 
-- Five failed tokens from one client address within 60 seconds lock that address for 30 seconds. IPv6 addresses in one `/64` count as one.
+- Five failed tokens from one client address within 60 seconds lock that address for 30 seconds. The client address is the TCP peer address of the connection, and no request header changes it. IPv6 addresses in one `/64` count as one.
 - Only a request that sends an `Authorization` header counts as a failure.
 - A locked address gets `429` with `ownserp.auth_rate_limited` and a `Retry-After` header with the seconds left.
 - While the lock lasts, the server compares at most one bearer token per second from that address. Every other request in that second gets the same `429` and its token is not checked. A correct token on the compared request still passes, so a real caller that shares the address gets in within a second or two, and guessing is held to one try per second.
 - The server tracks at most 1,024 addresses and drops the oldest first.
-- Behind a reverse proxy, set `trusted_proxies`, or every client shares the proxy's address and one bad client locks out the rest.
 
 ## Rate limit
 
 - Every request to a protected route except `/metrics`, REST and MCP alike, takes one token from its caller's bucket. The open probes take none. Stdio has no rate limit.
-- The caller is the bearer token name. Without tokens it is the client address, with IPv6 addresses in one `/64` counted as one.
+- The caller is the bearer token name. Without tokens it is the client address, the TCP peer address of the connection, with IPv6 addresses in one `/64` counted as one.
 - `rate_limit_per_minute` sets the refill rate, 600 by default. A bucket holds one tenth of the rate, at least 10, so a caller may send that many requests at once before the rate applies. `0` turns the limit off.
 - A caller over its rate gets `429` with `ownserp.rate_limited`, `isRetryable: true`, and a `Retry-After` header with the whole seconds until one token refills. The body repeats it as `retryAfterSecs`.
 - The free tools (`status`, `locations`, `resolve`, `usage`) write a ledger row each, so this limit is what keeps one caller from filling the disk with them.
@@ -202,31 +201,25 @@ The bill lists only what ships: the crates reachable from the workspace members 
 
 Every GitHub release attaches the bill for its version as `ownserp-X.Y.Z.cdx.json`. Its checksum is in `sha256.sum`, which the release signs with minisign as `sha256.sum.minisig`, so `minisign -Vm sha256.sum` and `grep "ownserp-X.Y.Z.cdx.json" sha256.sum | sha256sum --check` prove the file. `README.md` holds the public key.
 
-## Caddy in front
+## Direct access
 
-Caddy terminates TLS and keeps the original `Host` header. Run the server on loopback and point Caddy at it:
+Clients reach the server directly at `host:port`, with no other server in between. Outbound, the server also connects straight to Serper, and `ownserp update` straight to GitHub; `HTTPS_PROXY`, `HTTP_PROXY`, `ALL_PROXY`, `NO_PROXY`, and the system proxy settings are ignored.
 
-```text
-serp.example.com {
-	reverse_proxy 127.0.0.1:8777
-}
-```
+The server speaks plain HTTP and has no TLS. Bearer tokens, queries, and results cross the network in clear text, so place it where only trusted clients can reach the port:
 
-Start the server with the public host allowed and Caddy trusted:
+- Bind it to loopback, the default, when every client runs on the same machine.
+- Bind it to a private network address, such as a LAN or VPN interface, when clients run on other machines. Keep the port closed to the public internet with the host firewall.
 
 ```sh
-OWNSERP_ALLOWED_HOSTS=serp.example.com,127.0.0.1 \
-OWNSERP_TRUSTED_PROXIES=127.0.0.1/32 \
 OWNSERP_SESSION_BUDGET_CREDITS=5000 \
 OWNSERP_PER_CALL_CREDIT_CEILING=100 \
-ownserp serve --http --require-token --bearer-token-file /etc/ownserp/tokens
+ownserp serve --http --bind 10.0.0.5:8777 --require-token --bearer-token-file /etc/ownserp/tokens
 ```
 
-- `OWNSERP_ALLOWED_HOSTS` must name the host clients send. `127.0.0.1` keeps local checks such as `tools/smoke.sh` working.
-- `OWNSERP_TRUSTED_PROXIES` lets the server read the client address from the `X-Forwarded-For` header Caddy adds, so the lockout and the logs see the real client.
-- The trusted proxy and the public host bring callers from beyond this machine, so the server needs a bearer token and `OWNSERP_SESSION_BUDGET_CREDITS` even on this loopback bind. `OWNSERP_PER_CALL_CREDIT_CEILING` caps one call.
+- The allowed host list built from that bind accepts `10.0.0.5` and `10.0.0.5:8777`. When clients use a hostname, list it and the address in `OWNSERP_ALLOWED_HOSTS`, such as `serp.internal.example,10.0.0.5`.
+- A bind beyond loopback brings callers from beyond this machine, so the server needs a bearer token and `OWNSERP_SESSION_BUDGET_CREDITS`. `OWNSERP_PER_CALL_CREDIT_CEILING` caps one call.
 - `--require-token` keeps the server from starting without a token, even on a plain loopback bind.
-- A client connects to `https://serp.example.com/mcp` with `Authorization: Bearer <token>`.
+- A client connects to `http://10.0.0.5:8777/mcp` with `Authorization: Bearer <token>`.
 
 ## Checking a deployment
 

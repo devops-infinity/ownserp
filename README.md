@@ -38,7 +38,7 @@ Stable at 2.0. Every release ships from a tagged commit after the full local gat
 
 OwnSERP exposes the Serper.dev search endpoints as MCP (Model Context Protocol) tools, as REST routes, and as commands. A model can search the web, images, news, places, maps, videos, shopping, scholar, patents, reviews, and lens, extract a page, resolve a location name, and read its own spend, all through one local server.
 
-It is built for agents that spend metered credits. Every tool description states its price, every result carries a cost object, and a local ledger records each call. Before a call spends anything, the server can check a per-call ceiling and a session budget and refuse the call when either would be passed. Both are off until you set them, through `per_call_credit_ceiling` and `session_budget_credits` in the profile, or `OWNSERP_PER_CALL_CREDIT_CEILING` and `OWNSERP_SESSION_BUDGET_CREDITS` in the environment. An HTTP server that callers beyond this machine can reach, through a bind beyond loopback, a trusted proxy, or a public allowed host, refuses to start without a session budget. Results are shaped for a model rather than for a browser: invisible characters are stripped, long text is capped and marked, absent fields are omitted, and key order is fixed.
+It is built for agents that spend metered credits. Every tool description states its price, every result carries a cost object, and a local ledger records each call. Before a call spends anything, the server can check a per-call ceiling and a session budget and refuse the call when either would be passed. Both are off until you set them, through `per_call_credit_ceiling` and `session_budget_credits` in the profile, or `OWNSERP_PER_CALL_CREDIT_CEILING` and `OWNSERP_SESSION_BUDGET_CREDITS` in the environment. An HTTP server that callers beyond this machine can reach, through a bind beyond loopback or an allowed host that is not a loopback name, refuses to start without a session budget. Results are shaped for a model rather than for a browser: invisible characters are stripped, long text is capped and marked, absent fields are omitted, and key order is fixed.
 
 The server is one binary and needs no language runtime. It speaks MCP revision 2026-07-28 and answers clients on 2025-11-25. It runs over stdio by default, or over Streamable HTTP with a bearer token gate, where the same port also serves the REST API under `/v1`.
 
@@ -121,7 +121,7 @@ docker run --rm -p 127.0.0.1:8777:8777 \
   ghcr.io/devops-infinity/ownserp:latest
 ```
 
-The image serves Streamable HTTP on `0.0.0.0:8777`. That bind reaches beyond the container, so the server refuses to start without a bearer token and without `OWNSERP_SESSION_BUDGET_CREDITS`, the most credits all callers may spend together. Add `OWNSERP_PER_CALL_CREDIT_CEILING` to cap one call too. It runs as uid 10001 and keeps the ledger at `/var/lib/ownserp/ledger`, inside the `/var/lib/ownserp` volume, so mount a named volume there to keep spend history and the session budget across restarts. A named volume starts with the image's owner and mode; a bind-mounted host folder must be owned by uid 10001 and must not be writable by its group or by other users. `OWNSERP_ALLOWED_HOSTS` must name every Host a client sends, because the allowlist derived from `0.0.0.0` matches no real Host; add the public hostname, or the name the proxy sends, to the same list. The health check calls `/readyz`, which needs no token and answers 503 while the API key is missing, the ledger cannot be written, or the server is shutting down. The package is public, so `docker pull` needs no login.
+The image serves Streamable HTTP on `0.0.0.0:8777`. That bind reaches beyond the container, so the server refuses to start without a bearer token and without `OWNSERP_SESSION_BUDGET_CREDITS`, the most credits all callers may spend together. Add `OWNSERP_PER_CALL_CREDIT_CEILING` to cap one call too. It runs as uid 10001 and keeps the ledger at `/var/lib/ownserp/ledger`, inside the `/var/lib/ownserp` volume, so mount a named volume there to keep spend history and the session budget across restarts. A named volume starts with the image's owner and mode; a bind-mounted host folder must be owned by uid 10001 and must not be writable by its group or by other users. `OWNSERP_ALLOWED_HOSTS` must name every Host a client sends, because the allowlist derived from `0.0.0.0` matches no real Host; list the address or hostname that clients connect to. The server speaks plain HTTP, so publish the port on loopback, as above, or on a private interface that only trusted clients reach, such as `-p 10.0.0.5:8777:8777` with `OWNSERP_ALLOWED_HOSTS=10.0.0.5:8777`. The health check calls `/readyz`, which needs no token and answers 503 while the API key is missing, the ledger cannot be written, or the server is shutting down. The package is public, so `docker pull` needs no login.
 
 ### Windows
 
@@ -137,7 +137,7 @@ Download `ownserp-<version>.mcpb` from the release page and open it in a client 
 
 `ownserp update` asks GitHub for the latest release and prints the command that fits this install: `brew upgrade ownserp`, `cargo install --locked ownserp`, the npm global install, or the container pull. It checks and reports only, so the upgrade runs through the channel you installed with and that channel's own signing and review stay in force. `ownserp update --json` gives `current`, `latest`, `updateAvailable`, and `command` for scripts. The check calls `api.github.com` and nothing else, and the server itself still sends no telemetry. When GitHub declines the lookup, the command reports `ownserp.update_rate_limited`; wait a few minutes and run it again.
 
-[UPGRADING.md](UPGRADING.md) lists every change that needs a step from you: tool names, error codes, environment variables, argument names, bearer tokens, the spending cap and token for a server reached through a proxy or a public name, the readiness probe, exit codes, the arguments key file, and the shared session budget.
+[UPGRADING.md](UPGRADING.md) lists every change that needs a step from you: tool names, error codes, environment variables, argument names, bearer tokens, the spending cap and token for a server reached from beyond this machine, the readiness probe, exit codes, the arguments key file, and the shared session budget.
 
 ## Quick start
 
@@ -399,7 +399,7 @@ Every tool also runs as a command, so `ownserp search "rust async"` makes the sa
 The other commands:
 
 - `ownserp serve` serves MCP over stdio, or over Streamable HTTP and the REST API with `--http`. Its flags are `--http`, `--no-http`, `--bind`, `--profile`, `--ledger-dir`, `--pack`, `--cache-ttl <SECONDS>`, `--enable-batch`, `--no-batch`, `--bearer-token-file`, and `--require-token`. `--pack` takes `starter`, `standard`, `scale`, `ultimate`, or `custom`.
-- `ownserp doctor` prints every resolved setting with its source, lists every problem, lists warnings, and probes api.serper.dev and the account balance. It previews what `serve` would refuse: the HTTP checks run when the profile sets `http = true` or when `--http`, `--bind`, `--bearer-token-file`, or `--require-token` is given, and the ledger directory, the ledger file, the reservation file, and the arguments key are checked every time. A damaged ledger or a damaged reservation file is a problem. The warnings section names any old `OWN_SERPER_*` variable or `SERPER_USD_PER_1K` still set, a ledger file above 64 MiB, a ledger with a partial last line that the next write trims, `spending is not capped; set session_budget_credits to cap what all callers spend together, because per_call_credit_ceiling alone caps only one call` when no session budget is set, and a missing `per_call_credit_ceiling` when an HTTP server that callers beyond this machine reach has a session budget but no ceiling. The warnings also name a trusted proxy range wider than `/24` or `/48` that is not private, and a write probe in the ledger directory that could not be removed. A notes section lists the live claims in the reservation file and the credits held in `abandoned` rows. The same lists appear under `warnings` and `notes` in `--json`, and neither changes the exit code.
+- `ownserp doctor` prints every resolved setting with its source, lists every problem, lists warnings, and probes api.serper.dev and the account balance. It previews what `serve` would refuse: the HTTP checks run when the profile sets `http = true` or when `--http`, `--bind`, `--bearer-token-file`, or `--require-token` is given, and the ledger directory, the ledger file, the reservation file, and the arguments key are checked every time. A damaged ledger or a damaged reservation file is a problem. The warnings section names any old `OWN_SERPER_*` variable, `SERPER_USD_PER_1K`, or other removed variable still set, a ledger file above 64 MiB, a ledger with a partial last line that the next write trims, `spending is not capped; set session_budget_credits to cap what all callers spend together, because per_call_credit_ceiling alone caps only one call` when no session budget is set, and a missing `per_call_credit_ceiling` when an HTTP server that callers beyond this machine reach has a session budget but no ceiling. The warnings also name a write probe in the ledger directory that could not be removed. A notes section lists the live claims in the reservation file and the credits held in `abandoned` rows. The same lists appear under `warnings` and `notes` in `--json`, and neither changes the exit code.
 - `ownserp config set-api-key`, `ownserp config show`, and `ownserp config delete-api-key` store, show, and remove the key. `set-api-key` reads the key from a pipe and exits 2 when standard input is a terminal or the key is empty, longer than 512 characters, holds whitespace or a control character, or is not UTF-8.
 - `ownserp audit verify`, `ownserp audit rotate`, and `ownserp audit remove` check, archive, and delete the ledger. `audit verify` also checks the reservation file. `audit remove` without `--yes` lists the files it would delete and exits 2.
 - `ownserp audit clear-reservations` deletes `calls.reservations.jsonl` and its `.tmp` file under the ledger lock, so paid calls that a damaged reservation file refuses can run again. Without `--yes` it lists the files and the claims they hold and exits 2. It takes `--ledger-file` and `--json`, and the dry run and the real run print one JSON shape: `removed`, `wouldRemove`, `note`, and `claims`.
@@ -455,7 +455,6 @@ Environment variables:
 - `OWNSERP_BEARER_TOKEN_FILE`: an owner-only file of `name:token` entries.
 - `OWNSERP_REQUIRE_TOKEN`: `true` refuses to serve HTTP without a token, even on loopback.
 - `OWNSERP_ALLOWED_HOSTS`: comma-separated Host names HTTP mode accepts.
-- `OWNSERP_TRUSTED_PROXIES`: comma-separated IP addresses or CIDR ranges whose `X-Forwarded-For` is read.
 - `OWNSERP_RATE_LIMIT_PER_MINUTE`: the requests one HTTP caller may send a minute, 0 to 100000, default 600; 0 turns the limit off.
 - `OWNSERP_PACK`: the credit pack tier.
 - `OWNSERP_USD_PER_1K`: the dollar rate per 1,000 credits, for the custom pack.
@@ -471,7 +470,9 @@ Environment variables:
 - `OWNSERP_LOG_FORMAT`: `json` for one JSON object per log line, or `text`.
 - `OWNSERP_IN_CONTAINER`: `1` makes `ownserp update` print the container pull; the image sets it.
 
-`RUST_LOG` sets the log filter and wins over the log flags. Text logs use color when standard error is a terminal. A non-empty `NO_COLOR` turns color off and wins over everything; an empty one counts as unset. `CLICOLOR_FORCE` turns color on off a terminal, unless it is empty or `0`. The older `OWN_SERPER_*` names and `SERPER_USD_PER_1K` are not read, and a warning names each one still set with its new name; see [UPGRADING.md](UPGRADING.md).
+`RUST_LOG` sets the log filter and wins over the log flags. Text logs use color when standard error is a terminal. A non-empty `NO_COLOR` turns color off and wins over everything; an empty one counts as unset. `CLICOLOR_FORCE` turns color on off a terminal, unless it is empty or `0`. The older `OWN_SERPER_*` names, `SERPER_USD_PER_1K`, and every other removed variable are not read, and a warning names each one still set, with its new name when it has one; see [UPGRADING.md](UPGRADING.md).
+
+OwnSERP always connects straight to Serper and, for `ownserp update`, to GitHub. It never uses a proxy: `HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY`, `NO_PROXY`, their lowercase forms, and the system proxy settings are ignored.
 
 Profile file at `$XDG_CONFIG_HOME/ownserp/profile.toml`, or `~/.config/ownserp/profile.toml`. On Windows it is `%APPDATA%\ownserp\profile.toml` when `HOME` is unset:
 
@@ -489,7 +490,6 @@ http = false
 bind = "127.0.0.1:8777"
 require_token = false
 allowed_hosts = ["search.example.com"]
-trusted_proxies = ["127.0.0.1/32", "fd00::/16"]
 rate_limit_per_minute = 600
 request_timeout_secs = 30
 default_freshness = "year"
@@ -500,7 +500,7 @@ auto_resolve_links = true
 
 `ledger_dir` takes an absolute path. The file is a TOML document, so a `~` or a variable is stored literally rather than expanded.
 
-`allowed_hosts` lists the Host names HTTP mode accepts; leave it unset to derive them from the bind address. `trusted_proxies` takes a list or one comma-separated string, and refuses an IPv4 range wider than `/8` or an IPv6 range wider than `/16`. A public range wider than `/24` or `/48` is accepted with a warning at startup and in `ownserp doctor`. A trusted proxy, or an allowed host that is not a loopback name, makes `serve --http` need a bearer token and `session_budget_credits`. The profile above sets the budget; the token comes from the environment or a token file.
+`allowed_hosts` lists the Host names HTTP mode accepts, which are the names and addresses clients use to reach the server directly; leave it unset to derive them from the bind address. An allowed host that is not a loopback name makes `serve --http` need a bearer token and `session_budget_credits`. The profile above sets the budget; the token comes from the environment or a token file.
 
 A custom pack with no `usd_per_1k` reports credits with no dollar figure, because the rate is unknown.
 
@@ -524,7 +524,7 @@ export OWNSERP_SESSION_BUDGET_CREDITS=5000 OWNSERP_PER_CALL_CREDIT_CEILING=100
 ownserp serve --http --bind 0.0.0.0:8777 --bearer-token-file ~/.config/ownserp/tokens
 ```
 
-A bind beyond loopback needs a bearer token and a session budget. So does a loopback bind with `OWNSERP_TRUSTED_PROXIES` set or an `OWNSERP_ALLOWED_HOSTS` entry that is not a loopback name, because callers beyond this machine reach it through the proxy or by that name. Without either, the server refuses to start with `ownserp.config_error`, and the message names the setting that brought outside callers and every missing setting at once. `per_call_credit_ceiling` stays optional there, but set it too, so one call cannot spend the whole budget. `--require-token`, `OWNSERP_REQUIRE_TOKEN=true`, or `require_token = true` refuses a loopback bind without a token too. `ownserp doctor --http --bind 0.0.0.0:8777` lists the same refusals before you start, and warns when that bind has a budget but no per-call ceiling. A plain loopback bind may run without a token and without a session budget; it then logs a warning for each, and a per-call ceiling alone does not silence the second.
+A bind beyond loopback needs a bearer token and a session budget. So does a loopback bind with an `OWNSERP_ALLOWED_HOSTS` entry that is not a loopback name, because callers beyond this machine reach it by that name. Without either, the server refuses to start with `ownserp.config_error`, and the message names the setting that brought outside callers and every missing setting at once. `per_call_credit_ceiling` stays optional there, but set it too, so one call cannot spend the whole budget. `--require-token`, `OWNSERP_REQUIRE_TOKEN=true`, or `require_token = true` refuses a loopback bind without a token too. `ownserp doctor --http --bind 0.0.0.0:8777` lists the same refusals before you start, and warns when that bind has a budget but no per-call ceiling. A plain loopback bind may run without a token and without a session budget; it then logs a warning for each, and a per-call ceiling alone does not silence the second.
 
 Routes:
 
@@ -536,9 +536,10 @@ Routes:
 
 Limits:
 
+- Client address: the TCP peer address of the connection, IPv6 masked to its /64. Request headers never change it, so the lockout, the rate limit, the connection cap, and the audit log all key on the peer that connected.
 - Lockout: 5 failed attempts that send a wrong token within 60 seconds lock that client address for 30 seconds, answered with `ownserp.auth_rate_limited` and `Retry-After`. IPv6 clients are counted per /64. While the lock lasts, at most one token per second from that address is compared; a correct token on that request is still admitted, and every other request in that second gets the same 429 unchecked.
 - Rate: each caller, named by its token or by its client address when no token is set, may send `rate_limit_per_minute` requests a minute (default 600, with a burst of one tenth of that, at least 10) over REST and MCP. A request over it gets 429 with `ownserp.rate_limited` and `Retry-After`. `0` turns it off.
-- Connections: at most 256 open, and 16 per client address, counted per /64 for IPv6. Loopback peers and trusted proxies are exempt from the per-address cap. A refused connection gets 503 with `ownserp.busy`.
+- Connections: at most 256 open, and 16 per client address, counted per /64 for IPv6. Loopback peers are exempt from the per-address cap. A refused connection gets 503 with `ownserp.busy`.
 - Requests: at most 128 in flight, health and metrics routes not counted. With more than one token, each caller may hold at most 112 of them, so one caller cannot take every slot.
 - Time: 10 seconds for the request header, 30 seconds for the body, and 30 seconds for a client that stops reading the response. On a keep-alive connection the header clock starts again when an answer is flushed, so an idle connection closes 10 seconds after its last answer. A call's deadline comes from `request_timeout_secs` and the retry count, and a call past it reports `ownserp.deadline_exceeded`.
 - Size: 1 MiB per request body.
@@ -549,24 +550,16 @@ On SIGTERM, SIGINT, or SIGHUP the server drains: `/readyz` answers `ownserp.shut
 
 Every tool call writes one audit line to standard error at info level, with target `ownserp::audit`: the surface (`stdio`, `http`, `rest`, or `cli`), the caller's token name, the tool, the outcome code, the duration, the argument names but never their values, the request id, and the W3C trace and span ids when the caller sent `traceparent`. `OWNSERP_LOG_FORMAT=json` makes each line one JSON object.
 
-Behind a proxy, bind to loopback, list the public names in `OWNSERP_ALLOWED_HOSTS`, and list the proxy in `OWNSERP_TRUSTED_PROXIES`, so the lockout and the logs see the real client address from `X-Forwarded-For`. The server reads that header only from a trusted peer and takes the last address that is not itself trusted. The proxy brings callers from beyond this machine, so this setup needs a bearer token and `OWNSERP_SESSION_BUDGET_CREDITS` too. With Caddy, which passes the original Host and sets `X-Forwarded-For`:
-
-```caddy
-search.example.com {
-	reverse_proxy 127.0.0.1:8777
-}
-```
+Clients reach the server directly at `host:port`. It speaks plain HTTP and has no TLS, so bearer tokens and results cross the network in clear text. Bind it to loopback when every client runs on the same machine. For clients on other machines, bind it to a private network address that only trusted clients can reach, such as a LAN or VPN interface, and keep the port off the public internet. The allowlist derived from that bind accepts the address itself; add any hostname clients use to `OWNSERP_ALLOWED_HOSTS`.
 
 ```sh
-OWNSERP_ALLOWED_HOSTS=search.example.com \
-OWNSERP_TRUSTED_PROXIES=127.0.0.1/32 \
 OWNSERP_BEARER_TOKEN_FILE=~/.config/ownserp/tokens \
 OWNSERP_SESSION_BUDGET_CREDITS=5000 \
 OWNSERP_PER_CALL_CREDIT_CEILING=100 \
-  ownserp serve --http --bind 127.0.0.1:8777
+  ownserp serve --http --bind 10.0.0.5:8777
 ```
 
-`tools/smoke.sh https://search.example.com` checks a deployed server. [docs/operations.md](docs/operations.md) covers deployment, metrics, and shutdown in more detail.
+`tools/smoke.sh http://127.0.0.1:8777` checks a running server on this machine; it sends a bearer token over plain HTTP to a loopback address only. [docs/operations.md](docs/operations.md) covers deployment, metrics, and shutdown in more detail.
 
 ## REST API
 
@@ -610,7 +603,7 @@ Each error carries a stable code, a message, a remedy, `isRetryable`, and, for a
 - `ownserp.tool_not_found`. The tool is not in this configuration's list. Call `tools/list` and use only the names it returns.
 - `ownserp.tool_disabled`. The tool exists but a setting keeps it off. Set the key the message names, such as `enable_batch`, and restart the server.
 - `ownserp.deadline_exceeded`. The call passed the server's deadline and may already have been billed, so check `usage` before you repeat it. Retry with a narrower request, or raise `request_timeout_secs`.
-- `ownserp.config_error`. A setting is malformed or not UTF-8, `HOME` or an `XDG_*`, `APPDATA`, or `LOCALAPPDATA` folder variable is not UTF-8, the profile file is writable by the group or other users or owned by another user, a bearer token is short, has fewer than 10 distinct characters, repeats one block, or holds a run of 8 consecutive characters, a trusted proxy range is wider than `/8` or `/16`, or a server that callers beyond this machine reach (a bind beyond loopback, a trusted proxy, or an outside allowed host) lacks a bearer token or `session_budget_credits`. `ownserp doctor` shows each resolved value and its source, even when the setting that failed is the one it cannot resolve.
+- `ownserp.config_error`. A setting is malformed or not UTF-8, `HOME` or an `XDG_*`, `APPDATA`, or `LOCALAPPDATA` folder variable is not UTF-8, the profile file is writable by the group or other users or owned by another user, a bearer token is short, has fewer than 10 distinct characters, repeats one block, or holds a run of 8 consecutive characters, the profile sets a removed key, or a server that callers beyond this machine reach (a bind beyond loopback or an outside allowed host) lacks a bearer token or `session_budget_credits`. `ownserp doctor` shows each resolved value and its source, even when the setting that failed is the one it cannot resolve.
 - `ownserp.keychain_error`. The OS keychain is unavailable. Use `SERPER_API_KEY` on a headless host.
 - `ownserp.ledger_fault`. The local call ledger or its reservation file could not be read or written, or another process held it too long. Run `ownserp audit verify` for the state and the next step. A damaged reservation file clears with `ownserp audit clear-reservations --yes`.
 - `ownserp.upstream_failed`. Serper or the network failed. Check https://serper.betteruptime.com.
@@ -633,7 +626,7 @@ cargo install --path crates/ownserp --locked
 tools/verify.sh
 ```
 
-`tools/verify.sh` runs the whole gate locally: shell syntax, ShellCheck, the bats shell tests, shfmt, ruff, formatting, the version stamps, suppression recheck dates, unused dependencies, a secret scan of the tree and of the git history, advisories, dependency policy, check, clippy with warnings denied, tests, the MSRV build, the 80 percent line coverage floor, doc tests, and docs. It stops at once when `cargo`, `jq`, `python3`, `shellcheck`, `shfmt`, `cargo-audit`, `cargo-deny`, `cargo-machete`, or `gitleaks` is missing. It skips a check and says so when `bats`, `ruff`, `cargo-llvm-cov`, or the Rust toolchain named by `rust-version` is missing, and it runs the tests with `cargo-nextest` when installed and with `cargo test` otherwise. `--strict` or `OWNSERP_STRICT_GATE=1` turns any skip into a failure; the release runs that way.
+`tools/verify.sh` runs the whole gate locally: shell syntax, ShellCheck, the bats shell tests, shfmt, ruff, formatting, the version stamps, suppression recheck dates, unused dependencies, a secret scan of the tree and of the git history, advisories, dependency policy, check, clippy with warnings denied, tests, the MSRV build, a semver check of `ownserp-core` against its last crates.io release, the 80 percent line coverage floor, doc tests, and docs. It stops at once when `cargo`, `jq`, `python3`, `shellcheck`, `shfmt`, `cargo-audit`, `cargo-deny`, `cargo-machete`, or `gitleaks` is missing. It skips a check and says so when `bats`, `ruff`, `cargo-llvm-cov`, `cargo-semver-checks`, or the Rust toolchain named by `rust-version` is missing, or when crates.io cannot be reached for the semver baseline, and it runs the tests with `cargo-nextest` when installed and with `cargo test` otherwise. `--strict` or `OWNSERP_STRICT_GATE=1` turns any skip into a failure; the release runs that way.
 
 `tools/smoke.sh [base-url]` probes a running server: `/healthz`, `/startupz`, `/readyz`, `/metrics`, the REST tool list, `usage`, and OpenAPI routes, the MCP handshake, and `tools/list`. It reads the token from `OWNSERP_BEARER_TOKEN_FILE` or `OWNSERP_BEARER_TOKENS` and sends the first entry's token. Plain `http` is allowed for a loopback host only. Run it after a deployment.
 

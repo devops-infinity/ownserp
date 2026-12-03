@@ -35,7 +35,7 @@ The boundary is the central rule. Behavior lives in `ownserp-core`. The binary p
 
 ### Serper client and cost
 
-- `client.rs` is the HTTP client. It attaches `X-API-KEY` only for the three Serper hosts and loopback, retries a failed connection, retries a 5xx answer only on a `GET`, scrubs the key from upstream text, and caps an answer at 4 MiB.
+- `client.rs` is the HTTP client. It connects directly and ignores every proxy setting, attaches `X-API-KEY` only for the three Serper hosts and loopback, retries a failed connection, retries a 5xx answer only on a `GET`, scrubs the key from upstream text, and caps an answer at 4 MiB.
 - `cost.rs` maps each endpoint to its host, path, and price, and turns credits into dollars by pack.
 - `cache.rs` is the in-memory response cache. Identical calls in flight at the same time share one upstream call.
 
@@ -50,7 +50,7 @@ The boundary is the central rule. Behavior lives in `ownserp-core`. The binary p
 
 - `server/mod.rs` holds `OwnserpHandler`, the MCP handler shared by every transport. At startup it builds the handler on a blocking thread, which opens the ledger, loads the arguments key, and loads the TLS roots, and at shutdown it writes the ledger rows still queued. It lists tools, prompts, and the skill resource, gives each call its deadline, and runs each call in its own task, so a client that drops the connection cancels the call and its ledger row is still written. An unknown or disabled tool is refused before the call starts.
 - `server/stdio.rs` serves MCP over standard input and output.
-- `server/http/` serves Streamable HTTP: connection limits, the header timer, Host and Origin checks, bearer tokens and lockout, the in-flight gate, the health routes, `/metrics`, security headers, and graceful shutdown.
+- `server/http/` serves Streamable HTTP: connection limits, the header timer, Host and Origin checks, bearer tokens and lockout keyed on the TCP peer address, the in-flight gate, the health routes, `/metrics`, security headers, and graceful shutdown.
 - `server/rest.rs` serves `/v1/<tool>`, `/v1/tools`, and `/v1/openapi.json`, and turns an error into an RFC 9457 problem body through `STATUS_TABLE`.
 - `server/openapi.rs` builds the OpenAPI 3.1.1 document from the enabled tools.
 - `prompts.rs` holds the three MCP prompts: `find_sources`, `local_business_lookup`, and `check_budget`.
@@ -58,10 +58,10 @@ The boundary is the central rule. Behavior lives in `ownserp-core`. The binary p
 
 ### Configuration and errors
 
-- `config/` resolves every setting from flags, environment variables, the profile file, the OS keychain, and defaults. `KNOBS` in `config/mod.rs` is the list of settings, and `Settings::describe()` reports each value and its source with secrets masked. `config/resolve.rs` reads each setting's environment variable name from its knob, refuses through `config/dirs.rs` an `OWNSERP_*`, `SERPER_API_KEY`, `HOME`, `XDG_CONFIG_HOME`, `XDG_DATA_HOME`, `APPDATA`, or `LOCALAPPDATA` value that is not UTF-8, and holds `REMOVED_VARIABLES`, the old variable names that the startup warning names with their new ones. `config/profile.rs` reads the profile and, on Unix, refuses one that the group or other users can write or that another user owns. `config/network.rs` checks binds, allowed hosts, and trusted proxy ranges, `Settings::wide_proxy_warnings` names a wide public trusted range for the startup log and `doctor`, and `Settings::reach_beyond_this_machine` decides when a loopback server still needs a token and a budget. A keychain read runs on its own thread with a 5 second deadline, and a read that misses it is abandoned so later reads fail at once.
+- `config/` resolves every setting from flags, environment variables, the profile file, the OS keychain, and defaults. `KNOBS` in `config/mod.rs` is the list of settings, and `Settings::describe()` reports each value and its source with secrets masked. `config/resolve.rs` reads each setting's environment variable name from its knob, refuses through `config/dirs.rs` an `OWNSERP_*`, `SERPER_API_KEY`, `HOME`, `XDG_CONFIG_HOME`, `XDG_DATA_HOME`, `APPDATA`, or `LOCALAPPDATA` value that is not UTF-8, and holds `REMOVED_VARIABLES`, the old variable names that the startup warning names with their new ones, or as removed when they have none. `config/profile.rs` reads the profile, refuses a removed key by name, and, on Unix, refuses one that the group or other users can write or that another user owns. `config/network.rs` reads the host of a bind and decides whether it is loopback, and `Settings::reach_beyond_this_machine` decides when a loopback server still needs a token and a budget. A keychain read runs on its own thread with a 5 second deadline, and a read that misses it is abandoned so later reads fail at once.
 - `fs_read.rs` reads a file up to a size cap, for the profile, the bearer token file, and the reservation file.
 - `error.rs` holds the one `Error` type: its `ownserp.*` code, its remedy, whether it is retryable, and its JSON body. `ERROR_CODES` lists every code, and the tests of `STATUS_TABLE` and `exit.rs` check that each one has a REST status and an exit code.
-- `update.rs` asks GitHub for the latest release and names the upgrade command for this install.
+- `update.rs` asks GitHub for the latest release over a direct connection and names the upgrade command for this install.
 
 ### The binary
 

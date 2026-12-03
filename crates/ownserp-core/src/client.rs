@@ -62,6 +62,7 @@ impl SerperClient {
             .redirect(reqwest::redirect::Policy::none())
             .user_agent(format!("ownserp/{}", crate::VERSION))
             .tls_backend_preconfigured(tls_client_config()?)
+            .no_proxy()
             .build()
             .map_err(|error| Error::network("building the HTTP client", error))?;
         let api_key = settings.api_key().cloned();
@@ -500,6 +501,64 @@ pub(crate) fn tls_client_config() -> Result<rustls::ClientConfig> {
 }
 
 #[cfg(test)]
+pub(crate) mod direct_probe {
+    use std::process::{Command, Output};
+
+    const UPSTREAM_VAR: &str = "DIRECT_PROBE_UPSTREAM";
+    const PROXY_VARS: [&str; 6] = [
+        "HTTP_PROXY",
+        "http_proxy",
+        "HTTPS_PROXY",
+        "https_proxy",
+        "ALL_PROXY",
+        "all_proxy",
+    ];
+
+    pub(crate) fn child_upstream() -> Option<String> {
+        std::env::var(UPSTREAM_VAR).ok()
+    }
+
+    fn closed_port_url() -> String {
+        let closed = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let port = closed.local_addr().expect("address").port();
+        drop(closed);
+        format!("http://127.0.0.1:{port}")
+    }
+
+    pub(crate) fn run_child(test_name: &str, upstream: &str) -> Output {
+        let closed = closed_port_url();
+        let mut command = Command::new(std::env::current_exe().expect("test binary"));
+        command
+            .args(["--exact", test_name, "--nocapture", "--test-threads", "1"])
+            .env(UPSTREAM_VAR, upstream)
+            .env_remove("NO_PROXY")
+            .env_remove("no_proxy");
+        for name in PROXY_VARS {
+            command.env(name, &closed);
+        }
+        command.output().expect("the child test runs")
+    }
+
+    pub(crate) fn assert_child_passed(output: &Output) {
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success(), "{stdout}\n{stderr}");
+        assert!(stdout.contains("1 passed"), "{stdout}\n{stderr}");
+    }
+
+    pub(crate) async fn assert_a_proxied_client_fails(url: &str) {
+        let proxied = reqwest::Client::builder()
+            .tls_backend_preconfigured(super::tls_client_config().expect("tls"))
+            .build()
+            .expect("client");
+        assert!(
+            proxied.get(url).send().await.is_err(),
+            "a client that honors the proxy variables must fail through the closed proxy"
+        );
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -710,6 +769,43 @@ mod tests {
         };
         assert_eq!(error.to_string(), "could not reach Serper");
         assert!(!error.causes().is_empty(), "{error:?}");
+    }
+
+    #[tokio::test]
+    async fn the_serper_client_connects_directly_and_ignores_proxy_variables() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        if let Some(upstream) = direct_probe::child_upstream() {
+            let health = format!("{upstream}{HEALTH_PATH}");
+            direct_probe::assert_a_proxied_client_fails(&health).await;
+            let client = SerperClient::with_base_url(&settings(), &upstream).expect("client");
+            let answer = client.health(&CancellationToken::new()).await;
+            assert_eq!(answer, Some(json!({"status": "ok"})));
+            return;
+        }
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path(HEALTH_PATH))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"status": "ok"})))
+            .mount(&server)
+            .await;
+        let upstream = server.uri();
+        let output = tokio::task::spawn_blocking(move || {
+            direct_probe::run_child(
+                "client::tests::the_serper_client_connects_directly_and_ignores_proxy_variables",
+                &upstream,
+            )
+        })
+        .await
+        .expect("join");
+        direct_probe::assert_child_passed(&output);
+        let seen = server.received_requests().await.unwrap_or_default();
+        assert_eq!(
+            seen.len(),
+            1,
+            "only the direct request reaches the upstream"
+        );
     }
 
     #[tokio::test]

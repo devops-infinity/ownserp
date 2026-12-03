@@ -70,6 +70,7 @@ fn update_client() -> Result<reqwest::Client> {
         .connect_timeout(Duration::from_secs(CONNECT_TIMEOUT_SECS))
         .user_agent(format!("ownserp/{}", crate::VERSION))
         .tls_backend_preconfigured(crate::client::tls_client_config()?)
+        .no_proxy()
         .build()
         .map_err(|error| Error::network("building the update client", error))
 }
@@ -253,6 +254,39 @@ mod tests {
     async fn check(template: ResponseTemplate, in_container: bool) -> Result<UpdateStatus> {
         let (_server, url) = release_answering(template).await;
         check_within(&update_client()?, &url, in_container).await
+    }
+
+    #[tokio::test]
+    async fn the_update_client_connects_directly_and_ignores_proxy_variables() {
+        use crate::client::direct_probe;
+
+        if let Some(url) = direct_probe::child_upstream() {
+            direct_probe::assert_a_proxied_client_fails(&url).await;
+            let status = check_within(&update_client().expect("client"), &url, false)
+                .await
+                .expect("the direct lookup succeeds");
+            assert_eq!(status.latest.as_deref(), Some("99.0.0"));
+            return;
+        }
+        let (server, url) = release_answering(
+            ResponseTemplate::new(200).set_body_json(serde_json::json!({"tag_name": "v99.0.0"})),
+        )
+        .await;
+        let output = tokio::task::spawn_blocking(move || {
+            direct_probe::run_child(
+                "update::tests::the_update_client_connects_directly_and_ignores_proxy_variables",
+                &url,
+            )
+        })
+        .await
+        .expect("join");
+        direct_probe::assert_child_passed(&output);
+        let seen = server.received_requests().await.unwrap_or_default();
+        assert_eq!(
+            seen.len(),
+            1,
+            "only the direct request reaches the upstream"
+        );
     }
 
     #[tokio::test]

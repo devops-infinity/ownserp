@@ -12,10 +12,9 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
-use super::auth::{is_trusted, lockout_key};
+use super::auth::lockout_key;
 use super::metrics::{ConnectionRefusal, HttpMetrics};
 use super::{LogLimiter, release_slot, take_slot, unix_nanos};
-use crate::config::IpNetwork;
 use crate::error::{Error, code};
 use crate::server::{lock, rest};
 
@@ -57,7 +56,6 @@ pub(super) struct LimitedListener {
     open_by_address: OpenByAddress,
     header_wait: Duration,
     limits: ListenerLimits,
-    trusted_proxies: Arc<Vec<IpNetwork>>,
     metrics: Arc<HttpMetrics>,
     refusal_log: LogLimiter,
 }
@@ -99,7 +97,6 @@ impl LimitedListener {
         inner: TcpListener,
         header_wait: Duration,
         limits: ListenerLimits,
-        trusted_proxies: Arc<Vec<IpNetwork>>,
         metrics: Arc<HttpMetrics>,
     ) -> Self {
         Self {
@@ -109,15 +106,13 @@ impl LimitedListener {
             open_by_address: Arc::new(Mutex::new(HashMap::new())),
             header_wait,
             limits,
-            trusted_proxies,
             metrics,
             refusal_log: LogLimiter::new(Duration::from_secs(REFUSAL_LOG_SECS)),
         }
     }
 
-    fn exempt_from_address_cap(&self, address: IpAddr) -> bool {
-        (self.limits.exempt_loopback && address.is_loopback())
-            || is_trusted(&self.trusted_proxies, address)
+    const fn exempt_from_address_cap(&self, address: IpAddr) -> bool {
+        self.limits.exempt_loopback && address.is_loopback()
     }
 
     fn hold_client(&self, client: IpAddr) -> Option<AddressHold> {
@@ -509,14 +504,8 @@ mod tests {
         let tcp = TcpListener::bind("127.0.0.1:0").await.expect("bind");
         let address = tcp.local_addr().expect("address");
         let metrics = Arc::new(HttpMetrics::default());
-        let listener = LimitedListener::new(
-            tcp,
-            header_wait,
-            limits,
-            Arc::new(Vec::new()),
-            Arc::clone(&metrics),
-        )
-        .tap_io(|_| {});
+        let listener =
+            LimitedListener::new(tcp, header_wait, limits, Arc::clone(&metrics)).tap_io(|_| {});
         tokio::spawn(async move {
             axum::serve(
                 listener,
@@ -673,7 +662,6 @@ mod tests {
                 exempt_loopback: false,
                 ..ListenerLimits::default()
             },
-            Arc::new(Vec::new()),
             Arc::new(HttpMetrics::default()),
         );
         let first: IpAddr = "2001:db8:1:2::1".parse().expect("ip");

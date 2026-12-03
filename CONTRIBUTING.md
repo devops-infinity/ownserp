@@ -33,7 +33,7 @@ The build needs Rust 1.89 or later. `rust-toolchain.toml` pins the toolchain the
 tools/verify.sh
 ```
 
-That script is the gate. It runs the shell checks, formatting, a workspace check, Clippy at `-D warnings`, the tests, the MSRV check, an 80 percent line coverage floor, the doc tests, rustdoc, `cargo audit`, `cargo deny`, `cargo machete`, and two Gitleaks scans. It needs bash 4.4 or later, `cargo`, `jq`, `python3`, `shellcheck`, `shfmt`, `cargo-audit`, `cargo-deny`, `cargo-machete`, and `gitleaks`. `bats`, `ruff`, `cargo-nextest`, `cargo-llvm-cov`, and the MSRV toolchain are optional; a missing one is reported as skipped.
+That script is the gate. It runs the shell checks, formatting, a workspace check, Clippy at `-D warnings`, the tests, the MSRV check, a semver check of `ownserp-core` against its last crates.io release, an 80 percent line coverage floor, the doc tests, rustdoc, `cargo audit`, `cargo deny`, `cargo machete`, and two Gitleaks scans. It needs bash 4.4 or later, `cargo`, `jq`, `python3`, `shellcheck`, `shfmt`, `cargo-audit`, `cargo-deny`, `cargo-machete`, and `gitleaks`. `bats`, `ruff`, `cargo-nextest`, `cargo-llvm-cov`, `cargo-semver-checks`, and the MSRV toolchain are optional; a missing one is reported as skipped.
 
 One test:
 
@@ -43,7 +43,7 @@ cargo nextest run -p ownserp-core --all-features --locked <test-name>
 
 A behavior change needs a test that fails before the change and passes after it.
 
-Property tests feed random input to the readers of untrusted data. They live in `crates/ownserp-core/tests/fuzz_*.rs` and cover ledger files, bearer token lists, trusted proxy lists, `traceparent` values, and error redaction. The `traceparent` tests also check fixed tables built on the W3C examples, so the parser is not judged only against a copy of itself. They run with the normal suite, and one file runs alone with `cargo nextest run -p ownserp-core --test fuzz_ledger`. The project does not use cargo-fuzz, because it needs a nightly toolchain.
+Property tests feed random input to the readers of untrusted data. They live in `crates/ownserp-core/tests/fuzz_*.rs` and cover ledger files, bearer token lists, `traceparent` values, and error redaction. The `traceparent` tests also check fixed tables built on the W3C examples, so the parser is not judged only against a copy of itself. They run with the normal suite, and one file runs alone with `cargo nextest run -p ownserp-core --test fuzz_ledger`. The project does not use cargo-fuzz, because it needs a nightly toolchain.
 
 ## Code style
 

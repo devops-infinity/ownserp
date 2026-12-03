@@ -8,7 +8,6 @@ use secrecy::SecretString;
 
 use super::dirs::{checked_process_env, ledger_dir, process_env};
 use super::keychain::{KEYCHAIN_DEADLINE, keychain_get, keychain_within};
-use super::network::trusted_proxies;
 use super::profile::{Profile, resolve_profile};
 use super::tokens::bearer_tokens;
 use super::{
@@ -27,29 +26,33 @@ const DEFAULT_RATE_LIMIT_PER_MINUTE: u32 = 600;
 const MAX_RATE_LIMIT_PER_MINUTE: u32 = 100_000;
 const API_KEY_MAX_CHARS: usize = 512;
 
-const REMOVED_VARIABLES: &[(&str, &str)] = &[
-    ("OWN_SERPER_PROFILE", "OWNSERP_PROFILE"),
-    ("OWN_SERPER_BIND", "OWNSERP_BIND"),
-    ("OWN_SERPER_BEARER_TOKENS", "OWNSERP_BEARER_TOKENS"),
-    ("OWN_SERPER_ALLOWED_HOSTS", "OWNSERP_ALLOWED_HOSTS"),
-    ("OWN_SERPER_CACHE_TTL_SECS", "OWNSERP_CACHE_TTL_SECS"),
-    ("OWN_SERPER_LEDGER_DIR", "OWNSERP_LEDGER_DIR"),
+const REMOVED_VARIABLES: &[(&str, Option<&str>)] = &[
+    ("OWN_SERPER_PROFILE", Some("OWNSERP_PROFILE")),
+    ("OWN_SERPER_BIND", Some("OWNSERP_BIND")),
+    ("OWN_SERPER_BEARER_TOKENS", Some("OWNSERP_BEARER_TOKENS")),
+    ("OWN_SERPER_ALLOWED_HOSTS", Some("OWNSERP_ALLOWED_HOSTS")),
+    ("OWN_SERPER_CACHE_TTL_SECS", Some("OWNSERP_CACHE_TTL_SECS")),
+    ("OWN_SERPER_LEDGER_DIR", Some("OWNSERP_LEDGER_DIR")),
     (
         "OWN_SERPER_PER_CALL_CREDIT_CEILING",
-        "OWNSERP_PER_CALL_CREDIT_CEILING",
+        Some("OWNSERP_PER_CALL_CREDIT_CEILING"),
     ),
     (
         "OWN_SERPER_SESSION_BUDGET_CREDITS",
-        "OWNSERP_SESSION_BUDGET_CREDITS",
+        Some("OWNSERP_SESSION_BUDGET_CREDITS"),
     ),
-    ("OWN_SERPER_DEFAULT_FRESHNESS", "OWNSERP_DEFAULT_FRESHNESS"),
+    (
+        "OWN_SERPER_DEFAULT_FRESHNESS",
+        Some("OWNSERP_DEFAULT_FRESHNESS"),
+    ),
     (
         "OWN_SERPER_AUTO_RESOLVE_LINKS",
-        "OWNSERP_AUTO_RESOLVE_LINKS",
+        Some("OWNSERP_AUTO_RESOLVE_LINKS"),
     ),
-    ("OWN_SERPER_LOG_FORMAT", "OWNSERP_LOG_FORMAT"),
-    ("OWN_SERPER_IN_CONTAINER", "OWNSERP_IN_CONTAINER"),
-    ("SERPER_USD_PER_1K", "OWNSERP_USD_PER_1K"),
+    ("OWN_SERPER_LOG_FORMAT", Some("OWNSERP_LOG_FORMAT")),
+    ("OWN_SERPER_IN_CONTAINER", Some("OWNSERP_IN_CONTAINER")),
+    ("SERPER_USD_PER_1K", Some("OWNSERP_USD_PER_1K")),
+    ("OWNSERP_TRUSTED_PROXIES", None),
 ];
 
 type ApiKeyResolution = (Option<SecretString>, ApiKeySource, Option<String>);
@@ -247,7 +250,7 @@ impl Settings {
         let removed_variables = REMOVED_VARIABLES
             .iter()
             .filter(|(old, _)| env(old).is_some())
-            .map(|(old, new)| ((*old).to_owned(), (*new).to_owned()))
+            .map(|(old, new)| ((*old).to_owned(), new.map(str::to_owned)))
             .collect();
         let (profile_path, mut profile) =
             resolve_profile(&mut resolver, overrides.profile.take(), env)?;
@@ -338,7 +341,6 @@ fn resolve_access(
         bearer_token_file,
         require_token: require_token.unwrap_or(false),
         allowed_hosts: resolve_allowed_hosts(resolver, env, profile.allowed_hosts.take())?,
-        trusted_proxies: trusted_proxies(resolver, env, profile.trusted_proxies.take())?,
         rate_limit_per_minute,
     })
 }
@@ -927,9 +929,30 @@ mod tests {
             settings.removed_variables(),
             vec![(
                 "SERPER_USD_PER_1K".to_owned(),
-                "OWNSERP_USD_PER_1K".to_owned()
+                Some("OWNSERP_USD_PER_1K".to_owned())
             )]
         );
         assert_eq!(settings.usd_per_1k(), None);
+    }
+
+    #[test]
+    fn the_removed_trusted_proxies_variable_is_named_with_no_replacement() {
+        let settings = load(
+            "removed-proxies",
+            "",
+            &[("OWNSERP_TRUSTED_PROXIES", "10.0.0.0/8")],
+            base_overrides(),
+        )
+        .expect("settings");
+        assert_eq!(
+            settings.removed_variables(),
+            vec![("OWNSERP_TRUSTED_PROXIES".to_owned(), None)]
+        );
+        assert!(
+            settings
+                .describe()
+                .iter()
+                .all(|row| row.env_var != Some("OWNSERP_TRUSTED_PROXIES"))
+        );
     }
 }

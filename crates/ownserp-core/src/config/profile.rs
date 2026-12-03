@@ -11,6 +11,7 @@ use crate::fs_read::read_capped_text;
 use crate::types::{PackTier, TimeFilter};
 
 const MAX_PROFILE_BYTES: u64 = 64 * 1024;
+const REMOVED_PROFILE_KEYS: &[&str] = &["trusted_proxies"];
 
 #[derive(Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -29,19 +30,11 @@ pub(super) struct Profile {
     pub(super) bind: Option<String>,
     pub(super) require_token: Option<bool>,
     pub(super) allowed_hosts: Option<Vec<String>>,
-    pub(super) trusted_proxies: Option<ProxyList>,
     pub(super) rate_limit_per_minute: Option<u32>,
     pub(super) request_timeout_secs: Option<u64>,
     #[serde(default, deserialize_with = "freshness_from_toml")]
     pub(super) default_freshness: Option<TimeFilter>,
     pub(super) auto_resolve_links: Option<bool>,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(untagged)]
-pub(super) enum ProxyList {
-    Joined(String),
-    Entries(Vec<String>),
 }
 
 const fn profile_version() -> u32 {
@@ -154,6 +147,15 @@ fn read_profile(path: &Path) -> Result<Profile> {
     {
         return Err(Error::Config(format!(
             "{} is version {version}, newer than this binary supports (1); upgrade ownserp or set version = 1",
+            path.display()
+        )));
+    }
+    if let Some(key) = REMOVED_PROFILE_KEYS
+        .iter()
+        .find(|key| table.contains_key(**key))
+    {
+        return Err(Error::Config(format!(
+            "profile {} sets {key}, which is removed because the server reads each client address from its own TCP connection; delete the key",
             path.display()
         )));
     }

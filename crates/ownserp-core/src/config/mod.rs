@@ -21,8 +21,8 @@ pub use keychain::{
     KEYRING_SERVICE, KEYRING_USER, KeychainDeletion, KeychainLookup, keychain_delete, keychain_get,
     keychain_lookup, keychain_set,
 };
+pub(crate) use network::bind_host;
 pub use network::bind_is_loopback;
-pub(crate) use network::{IpNetwork, bind_host};
 
 const MIN_BEARER_TOKEN_CHARS: usize = 32;
 const MIN_BEARER_TOKEN_DISTINCT_CHARS: usize = 10;
@@ -167,13 +167,6 @@ const KNOBS: &[Knob] = &[
         Some("allowed_hosts"),
         None,
         show_allowed_hosts,
-    ),
-    knob(
-        "trusted_proxies",
-        Some("OWNSERP_TRUSTED_PROXIES"),
-        Some("trusted_proxies"),
-        None,
-        show_trusted_proxies,
     ),
     knob(
         "rate_limit_per_minute",
@@ -324,16 +317,6 @@ fn show_allowed_hosts(settings: &Settings) -> String {
     )
 }
 
-fn show_trusted_proxies(settings: &Settings) -> String {
-    listed_or_none(
-        settings
-            .trusted_proxies()
-            .iter()
-            .map(ToString::to_string)
-            .collect(),
-    )
-}
-
 fn show_rate_limit_per_minute(settings: &Settings) -> String {
     settings.access.rate_limit_per_minute.to_string()
 }
@@ -424,7 +407,7 @@ pub struct Settings {
     tools: ToolDefaults,
     in_container: bool,
     profile_path: Option<PathBuf>,
-    removed_variables: Vec<(String, String)>,
+    removed_variables: Vec<(String, Option<String>)>,
     sources: Vec<(&'static str, SettingSource)>,
     failed: Vec<&'static str>,
 }
@@ -438,7 +421,6 @@ struct Access {
     ignored_token_variable: bool,
     require_token: bool,
     allowed_hosts: Option<Vec<String>>,
-    trusted_proxies: Vec<IpNetwork>,
     rate_limit_per_minute: u32,
 }
 
@@ -462,7 +444,7 @@ struct ToolDefaults {
 }
 
 impl Settings {
-    pub fn removed_variables(&self) -> Vec<(String, String)> {
+    pub fn removed_variables(&self) -> Vec<(String, Option<String>)> {
         self.removed_variables.clone()
     }
 
@@ -506,10 +488,6 @@ impl Settings {
 
     pub fn allowed_hosts(&self) -> Option<&[String]> {
         self.access.allowed_hosts.as_deref()
-    }
-
-    pub(crate) fn trusted_proxies(&self) -> &[IpNetwork] {
-        &self.access.trusted_proxies
     }
 
     pub fn rate_limit_per_minute(&self) -> u32 {
@@ -564,31 +542,11 @@ impl Settings {
         })
     }
 
-    pub fn wide_proxy_warnings(&self) -> Vec<String> {
-        self.access
-            .trusted_proxies
-            .iter()
-            .filter(|network| network.is_wide_public())
-            .map(|network| {
-                format!(
-                    "{} trusts {network}, a public range wider than /24 for IPv4 or /48 for IPv6, so every address inside it can choose its own client address through X-Forwarded-For and slip past the per-address rate limit and lockout; list only the addresses of your own proxies",
-                    self.set_by("trusted_proxies")
-                )
-            })
-            .collect()
-    }
-
     pub(crate) fn reach_beyond_this_machine(&self) -> Option<String> {
         if !bind_is_loopback(&self.access.bind) {
             return Some(format!(
                 "bind {} reaches beyond this machine",
                 self.access.bind
-            ));
-        }
-        if let Some(proxy) = self.access.trusted_proxies.first() {
-            return Some(format!(
-                "{} names the trusted proxy {proxy}, so callers beyond this machine reach the server through it",
-                self.set_by("trusted_proxies")
             ));
         }
         let outside_host = self
@@ -803,7 +761,7 @@ fn has_sequential_run(characters: &[char]) -> bool {
 
 pub(crate) fn spend_cap_problem(reason: &str, bind: &str) -> String {
     format!(
-        "{reason}, so the server needs a spending cap; set session_budget_credits ({SESSION_BUDGET_ENV}, or the session_budget_credits profile key) to the most credits all callers may spend together, and per_call_credit_ceiling ({PER_CALL_CEILING_ENV}, or the per_call_credit_ceiling profile key) to cap one call, then check the result with ownserp doctor --http --bind {bind}; a loopback bind such as 127.0.0.1:8777 may run uncapped with a warning when no trusted proxy and no outside allowed host is set"
+        "{reason}, so the server needs a spending cap; set session_budget_credits ({SESSION_BUDGET_ENV}, or the session_budget_credits profile key) to the most credits all callers may spend together, and per_call_credit_ceiling ({PER_CALL_CEILING_ENV}, or the per_call_credit_ceiling profile key) to cap one call, then check the result with ownserp doctor --http --bind {bind}; a loopback bind such as 127.0.0.1:8777 may run uncapped with a warning when no outside allowed host is set"
     )
 }
 
@@ -900,15 +858,6 @@ impl std::fmt::Debug for Settings {
             .field("bearer_token_file", &self.access.bearer_token_file)
             .field("require_token", &self.access.require_token)
             .field("allowed_hosts", &self.access.allowed_hosts)
-            .field(
-                "trusted_proxies",
-                &self
-                    .access
-                    .trusted_proxies
-                    .iter()
-                    .map(ToString::to_string)
-                    .collect::<Vec<_>>(),
-            )
             .field("rate_limit_per_minute", &self.access.rate_limit_per_minute)
             .field("pack", &self.costs.pack)
             .field("usd_per_1k", &self.costs.usd_per_1k)
@@ -999,10 +948,10 @@ mod tests {
     }
 
     #[test]
-    fn a_proxied_loopback_bind_without_a_budget_lists_every_missing_setting_at_once() {
+    fn an_outside_host_on_a_loopback_bind_without_a_budget_lists_every_missing_setting_at_once() {
         let settings = load(
-            "proxied-missing",
-            "trusted_proxies = [\"10.0.0.0/8\"]\n",
+            "outside-host-missing",
+            "allowed_hosts = [\"search.example.com\"]\n",
             &[],
             Overrides {
                 http: Some(true),
@@ -1019,7 +968,7 @@ mod tests {
         assert_eq!(refusals.len(), 2, "{refusals:?}");
         for refusal in &refusals {
             assert!(
-                refusal.contains("trusted_proxies names the trusted proxy 10.0.0.0/8"),
+                refusal.contains("allowed_hosts names the host search.example.com"),
                 "{refusal}"
             );
         }
@@ -1031,18 +980,18 @@ mod tests {
             refusals[1].contains("needs a spending cap; set session_budget_credits"),
             "{refusals:?}"
         );
-        let unproxied = load(
-            "proxied-none",
+        let local = load(
+            "outside-host-none",
             "",
-            &[],
+            &[("OWNSERP_TRUSTED_PROXIES", "10.0.0.0/8")],
             Overrides {
                 http: Some(true),
                 ..base_overrides()
             },
         )
         .expect("settings");
-        assert!(unproxied.serve_refusals().is_empty());
-        assert!(unproxied.reach_beyond_this_machine().is_none());
+        assert!(local.serve_refusals().is_empty());
+        assert!(local.reach_beyond_this_machine().is_none());
     }
 
     #[test]

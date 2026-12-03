@@ -122,11 +122,11 @@ fn whole_seconds(wait: Duration) -> u64 {
     rounded_up.max(1)
 }
 
-fn caller_key(state: &HttpState, request: &Request) -> CallerKey {
+fn caller_key(request: &Request) -> CallerKey {
     if let Some(caller) = request.extensions().get::<Caller>() {
         return CallerKey::Named(caller.shared_name());
     }
-    client_ip(state, request).map_or(CallerKey::Unknown, |address| {
+    client_ip(request).map_or(CallerKey::Unknown, |address| {
         CallerKey::Address(lockout_key(address))
     })
 }
@@ -148,7 +148,7 @@ fn rate_limited(per_minute: u32, retry_after: u64, instance: Option<&str>) -> Re
 fn over_rate(state: &HttpState, request: &Request, instance: Option<&str>) -> Option<Response> {
     let limiter = state.rate_limiter.as_ref()?;
     let retry_after = limiter
-        .try_take(caller_key(state, request), state.clock.now())
+        .try_take(caller_key(request), state.clock.now())
         .err()?;
     state.http_metrics.count_rate_limited();
     Some(rate_limited(limiter.per_minute, retry_after, instance))
@@ -343,7 +343,7 @@ pub(super) async fn assign_request_id(
         client = tracing::field::Empty,
         caller = tracing::field::Empty,
     );
-    if let Some(client) = client_ip(&state, &request) {
+    if let Some(client) = client_ip(&request) {
         span.record("client", tracing::field::display(client));
     }
     request.extensions_mut().insert(RequestId(id.clone()));

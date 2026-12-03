@@ -114,16 +114,19 @@ pub(crate) fn setting_lines(row: &SettingRow) -> Vec<String> {
     lines
 }
 
-pub(crate) fn removed_variables_warning(removed: &[(String, String)]) -> Option<String> {
+pub(crate) fn removed_variables_warning(removed: &[(String, Option<String>)]) -> Option<String> {
     if removed.is_empty() {
         return None;
     }
     let pairs: Vec<String> = removed
         .iter()
-        .map(|(old, new)| format!("{old} is now {new}"))
+        .map(|(old, new)| match new {
+            Some(new) => format!("{old} is now {new}"),
+            None => format!("{old} is removed with no replacement"),
+        })
         .collect();
     Some(format!(
-        "ignored renamed variables: {}; set the new names, the old ones have no effect",
+        "ignored removed variables: {}; set the new names and unset the removed ones, because the old ones have no effect",
         pairs.join(", ")
     ))
 }
@@ -203,11 +206,15 @@ mod tests {
     fn one_line_names_every_renamed_variable() {
         assert!(removed_variables_warning(&[]).is_none());
         let line = removed_variables_warning(&[
-            ("OWN_SERPER_BIND".to_owned(), "OWNSERP_BIND".to_owned()),
+            (
+                "OWN_SERPER_BIND".to_owned(),
+                Some("OWNSERP_BIND".to_owned()),
+            ),
             (
                 "OWN_SERPER_LEDGER_DIR".to_owned(),
-                "OWNSERP_LEDGER_DIR".to_owned(),
+                Some("OWNSERP_LEDGER_DIR".to_owned()),
             ),
+            ("OWNSERP_TRUSTED_PROXIES".to_owned(), None),
         ])
         .expect("warning");
         assert!(!line.contains('\n'));
@@ -217,6 +224,10 @@ mod tests {
         );
         assert!(
             line.contains("OWN_SERPER_LEDGER_DIR is now OWNSERP_LEDGER_DIR"),
+            "{line}"
+        );
+        assert!(
+            line.contains("OWNSERP_TRUSTED_PROXIES is removed with no replacement"),
             "{line}"
         );
         assert!(line.contains("no effect"), "{line}");

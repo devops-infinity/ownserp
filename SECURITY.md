@@ -33,7 +33,7 @@ In scope: the code in this repository. That covers:
 - Tool argument validation, over MCP, the REST API under `/v1`, and the tool commands.
 - The HTTP bearer gate: named `name:token` tokens, the bearer token file and its permission and owner checks, and the lockout after repeated wrong tokens.
 - The Host check, the Origin refusal, the connection, request, and body limits, and the timeouts.
-- The trusted proxy list, its prefix limits, and how the server reads `X-Forwarded-For`.
+- How the server picks the client address, always the TCP peer of the connection, and its direct outbound connections that ignore every proxy setting.
 - Credential handling for the Serper API key.
 - The profile file and its permission and owner checks.
 - The ledger, the arguments key, and the audit log.

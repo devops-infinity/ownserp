@@ -101,10 +101,7 @@ if [[ -n "$TOKEN_ENTRY" ]]; then
 	BEARER="${BEARER//\"/\\\"}"
 fi
 
-CURL_COMMAND=(curl -q --fail-with-body -sS --connect-timeout 3 --max-time 30 --proto '=http,https')
-if [[ $IS_LOOPBACK -eq 1 ]]; then
-	CURL_COMMAND+=(--noproxy '*')
-fi
+CURL_COMMAND=(curl -q --fail-with-body -sS --connect-timeout 3 --max-time 30 --proto '=http,https' --noproxy '*')
 
 curl_public() {
 	"${CURL_COMMAND[@]}" "$@"

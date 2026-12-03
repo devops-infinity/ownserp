@@ -104,7 +104,6 @@ fn resolve(
         warnings.push(UNCAPPED_SPEND_WARNING.to_owned());
     }
     warnings.extend(settings.per_call_ceiling_warning());
-    warnings.extend(settings.wide_proxy_warnings());
     let ledger_dir = settings.ledger_dir();
     let mut notes = Vec::new();
     if !ledger_dir.as_os_str().is_empty() {
@@ -502,7 +501,6 @@ mod tests {
             &[
                 ("SERPER_API_KEY", "abcdefgh-test-key"),
                 ("OWNSERP_BEARER_TOKENS", "ci:short-secret-value"),
-                ("OWNSERP_TRUSTED_PROXIES", "proxy.example"),
             ],
             Overrides {
                 http: Some(true),
@@ -512,7 +510,7 @@ mod tests {
         ));
         let joined = report.problems.join("\n");
         assert!(joined.contains("bearer token ci is shorter"), "{joined}");
-        assert!(joined.contains("OWNSERP_TRUSTED_PROXIES"), "{joined}");
+        assert!(joined.contains("needs a spending cap"), "{joined}");
         assert!(!joined.contains("short-secret-value"), "{joined}");
         let text = report.text_lines().join("\n");
         assert!(text.contains("bearer_tokens: ci (environment"), "{text}");
@@ -800,33 +798,29 @@ mod tests {
     }
 
     #[test]
-    fn a_wide_public_trusted_proxy_range_is_a_warning() {
-        let with_proxies = |label: &str, proxies: &str| {
-            finished(report(
-                label,
-                &[
-                    ("SERPER_API_KEY", "abcdefgh-test-key"),
-                    ("OWNSERP_SESSION_BUDGET_CREDITS", "10"),
-                    ("OWNSERP_TRUSTED_PROXIES", proxies),
-                ],
-                Overrides::default(),
-            ))
-        };
-        let wide = with_proxies("wide-proxy", "203.0.0.0/16,10.0.0.0/8");
-        assert!(wide.problems.is_empty(), "{:?}", wide.problems);
-        assert_eq!(wide.warnings.len(), 1, "{:?}", wide.warnings);
-        let warning = &wide.warnings[0];
+    fn the_removed_trusted_proxies_variable_is_a_warning_and_changes_nothing() {
+        let report = finished(report(
+            "removed-proxies",
+            &[
+                ("SERPER_API_KEY", "abcdefgh-test-key"),
+                ("OWNSERP_SESSION_BUDGET_CREDITS", "10"),
+                ("OWNSERP_TRUSTED_PROXIES", "10.0.0.0/8"),
+            ],
+            Overrides {
+                http: Some(true),
+                ..Overrides::default()
+            },
+        ));
+        assert!(report.problems.is_empty(), "{:?}", report.problems);
+        assert_eq!(report.warnings.len(), 1, "{:?}", report.warnings);
+        let warning = &report.warnings[0];
         assert!(
-            warning.contains("OWNSERP_TRUSTED_PROXIES trusts 203.0.0.0/16"),
+            warning.contains("OWNSERP_TRUSTED_PROXIES is removed with no replacement"),
             "{warning}"
         );
-        assert!(
-            warning.contains("every address inside it can choose its own client address"),
-            "{warning}"
-        );
-        assert!(wide.outcome_code().is_none());
-        let private = with_proxies("private-proxy", "10.0.0.0/8,fd00::/16,198.51.100.0/24");
-        assert!(private.warnings.is_empty(), "{:?}", private.warnings);
+        assert!(!warning.contains("10.0.0.0/8"), "{warning}");
+        let text = report.text_lines().join("\n");
+        assert!(!text.contains("trusted_proxies"), "{text}");
     }
 
     #[test]

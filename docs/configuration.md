@@ -31,7 +31,7 @@ Each entry lists the environment variable, the profile key, the flag, the defaul
 - bind: the listen address in HTTP mode.
   - Environment variable: `OWNSERP_BIND`. Profile key: `bind`. Flag: `--bind`.
   - Default: `127.0.0.1:8777`.
-  - Bounds: a host and a port. A bind that is not loopback needs a bearer token and `session_budget_credits`. So does a loopback bind when `trusted_proxies` is set or an `allowed_hosts` entry is not a loopback name, because callers beyond this machine then reach the server. In stdio mode `--bind` is ignored with a warning.
+  - Bounds: a host and a port. A bind that is not loopback needs a bearer token and `session_budget_credits`. So does a loopback bind when an `allowed_hosts` entry is not a loopback name, because callers beyond this machine then reach the server. In stdio mode `--bind` is ignored with a warning.
 - bearer_token_file: a file that holds the bearer tokens.
   - Environment variable: `OWNSERP_BEARER_TOKEN_FILE`. Profile key: none. Flag: `--bearer-token-file`.
   - Default: none.
@@ -45,12 +45,6 @@ Each entry lists the environment variable, the profile key, the flag, the defaul
   - Environment variable: `OWNSERP_ALLOWED_HOSTS`, a comma list. Profile key: `allowed_hosts`, a list of strings. Flag: none.
   - Default: built from the bind address. See Allowed hosts below.
   - An entry that is not a loopback name (`localhost`, an address in `127.0.0.0/8`, or `[::1]`) makes `serve --http` need a bearer token and `session_budget_credits`, even on a loopback bind.
-- trusted_proxies: the proxies whose `X-Forwarded-For` header is read.
-  - Environment variable: `OWNSERP_TRUSTED_PROXIES`, a comma list. Profile key: `trusted_proxies`, a comma string or a list. Flag: none.
-  - Default: none, so `X-Forwarded-For` is ignored.
-  - Bounds: each entry is an IP address or a CIDR range, such as `10.0.0.0/8` or `fd00::/16`. An IPv4 range needs a prefix of at least `/8`, and an IPv6 range at least `/16`, because a wider range lets any caller choose its own `X-Forwarded-For` address. A wider entry is refused with `ownserp.config_error`, and the message names the setting and the entry.
-  - An accepted entry wider than `/24` for IPv4 or `/48` for IPv6 that does not sit inside `10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`, `127.0.0.0/8`, `169.254.0.0/16`, `fc00::/7`, or `fe80::/10` draws a warning at startup and in `ownserp doctor` that names the setting and the range. The warning does not change the exit code.
-  - Any entry makes `serve --http` need a bearer token and `session_budget_credits`, even on a loopback bind, because a proxy brings callers from beyond this machine.
 - rate_limit_per_minute: how many requests one HTTP caller may send a minute.
   - Environment variable: `OWNSERP_RATE_LIMIT_PER_MINUTE`. Profile key: `rate_limit_per_minute`. Flag: none.
   - Default: `600`. Bounds: 0 to 100000, where `0` turns the limit off.
@@ -76,11 +70,11 @@ Each entry lists the environment variable, the profile key, the flag, the defaul
   - Environment variable: `OWNSERP_PER_CALL_CREDIT_CEILING`. Profile key: `per_call_credit_ceiling`. Flag: none.
   - Default: unset, so there is no ceiling. A call whose reservation is above the ceiling is refused with `ownserp.budget_refused` before anything is sent. The reservation is the worst price, so a `scrape` is checked at 10 credits although it usually costs 2.
   - It caps one call only, so it does not count as a spending cap: with no `session_budget_credits`, the uncapped warning below still appears.
-  - It stays optional on every bind. When `serve --http` would reach beyond this machine (a bind beyond loopback, a trusted proxy, or an outside allowed host) with `session_budget_credits` set and no ceiling, `ownserp doctor --http` lists a warning such as `bind <address> reaches beyond this machine and per_call_credit_ceiling is not set, so one call may spend the whole session budget`. The warning does not change the exit code.
+  - It stays optional on every bind. When `serve --http` would reach beyond this machine (a bind beyond loopback or an outside allowed host) with `session_budget_credits` set and no ceiling, `ownserp doctor --http` lists a warning such as `bind <address> reaches beyond this machine and per_call_credit_ceiling is not set, so one call may spend the whole session budget`. The warning does not change the exit code.
 - session_budget_credits: the most credits the current ledger chain may hold.
   - Environment variable: `OWNSERP_SESSION_BUDGET_CREDITS`. Profile key: `session_budget_credits`. Flag: none.
   - Default: unset, so there is no budget. `docs/tools.md` explains how the budget counts.
-  - Required for `serve --http` on a bind beyond loopback, the container image included, and on a loopback bind with `trusted_proxies` set or an `allowed_hosts` entry that is not a loopback name. Without it the server refuses to start with `ownserp.config_error`, and `ownserp doctor --http` lists the same refusal as a problem and exits 1.
+  - Required for `serve --http` on a bind beyond loopback, the container image included, and on a loopback bind with an `allowed_hosts` entry that is not a loopback name. Without it the server refuses to start with `ownserp.config_error`, and `ownserp doctor --http` lists the same refusal as a problem and exits 1.
   - Elsewhere it stays optional. When it is not set, `ownserp doctor` lists the warning `spending is not capped; set session_budget_credits to cap what all callers spend together, because per_call_credit_ceiling alone caps only one call`, and `serve --http` logs it at startup. A `per_call_credit_ceiling` alone does not silence it. The warning does not change the exit code.
 - enable_batch: turn on the `batch` tool.
   - Environment variable: `OWNSERP_ENABLE_BATCH`. Profile key: `enable_batch`. Flag: `--enable-batch`, or `--no-batch` to turn it off when the profile turns it on.
@@ -99,7 +93,7 @@ A boolean variable takes exactly `true` or `false`. Any other text, such as `1` 
 
 ## The profile file
 
-The profile is TOML. Every key is optional, and an unknown key is refused. `version = 1` is optional; a higher version is refused with a message to upgrade. The file may be at most 64 KiB.
+The profile is TOML. Every key is optional, and an unknown key is refused. A removed key is refused with a message that names it and says to delete it. `version = 1` is optional; a higher version is refused with a message to upgrade. The file may be at most 64 KiB.
 
 On Linux and macOS the profile sets the budget, the token rule, and the bind, so it is refused with `ownserp.config_error` when the group or other users can write it, or when its owner is neither the user that runs ownserp nor root. Others may read it: mode `644`, `600`, and `444` all pass. A symbolic link is followed, and the file it points at is checked. On Windows these checks do not run.
 
@@ -113,7 +107,6 @@ http = true
 bind = "127.0.0.1:8777"
 require_token = true
 allowed_hosts = ["serp.example.com", "127.0.0.1"]
-trusted_proxies = ["127.0.0.1/32"]
 rate_limit_per_minute = 600
 default_freshness = "month"
 ```
@@ -155,7 +148,7 @@ The token file holds the same entries, one per line or separated by commas. A bl
 
 On Windows the permissions and the owner are not checked, and a warning says so. Keep the file in a folder only you can read.
 
-Without any token, `serve --http` runs only on a loopback bind with no `trusted_proxies` and no outside `allowed_hosts` entry, and it logs a warning that anything that can reach the port can spend credits. `require_token` refuses that case too.
+Without any token, `serve --http` runs only on a loopback bind with no outside `allowed_hosts` entry, and it logs a warning that anything that can reach the port can spend credits. `require_token` refuses that case too.
 
 ## Allowed hosts
 
@@ -167,15 +160,11 @@ The HTTP server refuses a request whose `Host` header is not on its list, with `
 - An entry without a port matches any port. An entry with a port matches only that port.
 - Entries are compared in lowercase.
 
-Behind a reverse proxy, name the public host, such as `OWNSERP_ALLOWED_HOSTS=serp.example.com`. Add `127.0.0.1` too when you run `tools/smoke.sh` on the same machine.
+The list guards against DNS rebinding: it names the hosts and addresses clients use to reach the server directly. When clients use a hostname that resolves to a private address, name it, such as `OWNSERP_ALLOWED_HOSTS=serp.internal.example,10.0.0.5`. Add `127.0.0.1` too when you run `tools/smoke.sh` on the same machine.
 
-## Trusted proxies
+## Client address
 
-By default the client address is the connection peer, and `X-Forwarded-For` is ignored.
-
-With `trusted_proxies` set, a request from a trusted peer takes its client address from `X-Forwarded-For`. The server reads the list from the right, skips each trusted entry, and uses the first entry that is not trusted. A request from any other peer keeps the peer address. A trusted proxy is also exempt from the per-address connection cap.
-
-The client address decides the failed-login lockout and appears in the request log. An IPv4 range wider than `/8` or an IPv6 range wider than `/16` is refused. A public range wider than `/24` or `/48`, one outside the private, loopback, link-local, and unique local blocks, is accepted with a warning at startup and in `ownserp doctor`, because every address inside it can choose its own client address and slip past the rate limit and the lockout. Because a proxy brings callers from beyond this machine, a server with any trusted proxy needs a bearer token and `session_budget_credits`, even on a loopback bind. `docs/operations.md` has a Caddy example.
+The client address is always the TCP peer address of the connection, with an IPv6 address masked to its /64. No request header changes it. It keys the failed-login lockout, the rate limit for a caller without a token, and the per-address connection cap, and it appears in the request log.
 
 ## Outbound requests
 
@@ -184,7 +173,7 @@ The client address decides the failed-login lockout and appears in the request l
 - A connection must open within 5 seconds. One attempt may take `request_timeout_secs`.
 - A failed connection is retried, up to 3 attempts. A `5xx` answer is retried only for a `GET`, never for a paid `POST`, because Serper may already have billed it. A `429` is never retried.
 - Redirects are not followed.
-- The HTTP client is built with system proxy support, so the usual `HTTPS_PROXY`, `HTTP_PROXY`, `ALL_PROXY`, and `NO_PROXY` variables apply to outbound calls.
+- Every outbound connection, to Serper and to GitHub for `ownserp update`, is direct. The client never uses a proxy: `HTTPS_PROXY`, `HTTP_PROXY`, `ALL_PROXY`, `NO_PROXY`, their lowercase forms, and the system proxy settings are ignored.
 
 ## Logging
 
@@ -203,7 +192,7 @@ All logs go to standard error.
 
 - `OWNSERP_IN_CONTAINER`, set to `1`, tells `ownserp update` that the binary runs in a container, so it prints the `docker pull` command. A `/.dockerenv` file has the same effect. The image sets it.
 - `OWNSERP_BEARER_TOKEN` is not read by the server. `ownserp mcp-config --url <URL>` writes it into a client entry as the place where the client keeps its token.
-- The old `OWN_SERPER_*` names and `SERPER_USD_PER_1K` are not read. When one is set, `serve`, the tool commands, and `doctor` print one warning that names it and its new `OWNSERP_*` name. `SERPER_USD_PER_1K` is now `OWNSERP_USD_PER_1K`. The other old names are `OWN_SERPER_PROFILE`, `OWN_SERPER_BIND`, `OWN_SERPER_BEARER_TOKENS`, `OWN_SERPER_ALLOWED_HOSTS`, `OWN_SERPER_CACHE_TTL_SECS`, `OWN_SERPER_LEDGER_DIR`, `OWN_SERPER_PER_CALL_CREDIT_CEILING`, `OWN_SERPER_SESSION_BUDGET_CREDITS`, `OWN_SERPER_DEFAULT_FRESHNESS`, `OWN_SERPER_AUTO_RESOLVE_LINKS`, `OWN_SERPER_LOG_FORMAT`, and `OWN_SERPER_IN_CONTAINER`.
+- The old `OWN_SERPER_*` names, `SERPER_USD_PER_1K`, and every other removed variable are not read. When one is set, `serve`, the tool commands, and `doctor` print one warning that names it and its new `OWNSERP_*` name, or says it was removed with no replacement. `SERPER_USD_PER_1K` is now `OWNSERP_USD_PER_1K`. The other old names are `OWN_SERPER_PROFILE`, `OWN_SERPER_BIND`, `OWN_SERPER_BEARER_TOKENS`, `OWN_SERPER_ALLOWED_HOSTS`, `OWN_SERPER_CACHE_TTL_SECS`, `OWN_SERPER_LEDGER_DIR`, `OWN_SERPER_PER_CALL_CREDIT_CEILING`, `OWN_SERPER_SESSION_BUDGET_CREDITS`, `OWN_SERPER_DEFAULT_FRESHNESS`, `OWN_SERPER_AUTO_RESOLVE_LINKS`, `OWN_SERPER_LOG_FORMAT`, and `OWN_SERPER_IN_CONTAINER`.
 - The scripts under `tools/` read their own variables: `OWNSERP_STRICT_GATE` (`tools/verify.sh`), `OWNSERP_INSTALL_DIR` and `OWNSERP_STALE_DAYS` (`tools/reinstall.sh`), `OWNSERP_PROTOCOL_VERSION` (`tools/smoke.sh`), and `OWNSERP_ALLOW_PARTIAL` (`tools/release.sh`).
 
 ## Check the resolved values
@@ -215,4 +204,4 @@ ownserp doctor
 ownserp doctor --http --bind 0.0.0.0:8777 --require-token
 ```
 
-`config show` prints each setting with its value and source. `doctor` adds every problem `serve` would refuse, the ledger state, the reservation file, the arguments key check, and a probe of the Serper API. `doctor --http` checks the settings as `serve --http` would, and `--bind` implies `--http`. For a bind beyond loopback, such as `0.0.0.0:8777` above, or a loopback bind with a trusted proxy or an outside allowed host, it lists a missing bearer token and a missing `session_budget_credits` as problems and exits 1, and it warns when the budget is set but `per_call_credit_ceiling` is not.
+`config show` prints each setting with its value and source. `doctor` adds every problem `serve` would refuse, the ledger state, the reservation file, the arguments key check, and a probe of the Serper API. `doctor --http` checks the settings as `serve --http` would, and `--bind` implies `--http`. For a bind beyond loopback, such as `0.0.0.0:8777` above, or a loopback bind with an outside allowed host, it lists a missing bearer token and a missing `session_budget_credits` as problems and exits 1, and it warns when the budget is set but `per_call_credit_ceiling` is not.

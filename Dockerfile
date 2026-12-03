@@ -30,6 +30,6 @@ ENV OWNSERP_BIND=0.0.0.0:8777 \
 VOLUME ["/var/lib/ownserp"]
 EXPOSE 8777
 HEALTHCHECK --interval=30s --timeout=5s --start-period=5s --retries=3 \
-    CMD host="${OWNSERP_BIND%:*}"; case "$host" in 0.0.0.0|::) host=127.0.0.1 ;; esac; curl -fsS "http://$host:${OWNSERP_BIND##*:}/readyz"
+    CMD host="${OWNSERP_BIND%:*}"; case "$host" in 0.0.0.0|::) host=127.0.0.1 ;; esac; curl -q -fsS --noproxy '*' "http://$host:${OWNSERP_BIND##*:}/readyz"
 ENTRYPOINT ["ownserp"]
 CMD ["serve", "--http"]
