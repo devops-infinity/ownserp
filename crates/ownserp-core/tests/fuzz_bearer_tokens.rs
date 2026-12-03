@@ -168,7 +168,7 @@ fn http_overrides() -> Overrides {
     Overrides {
         http: Some(true),
         bind: Some("0.0.0.0:8777".to_owned()),
-        ..overrides(&SCRATCH)
+        ..SCRATCH.with(overrides)
     }
 }
 
@@ -201,7 +201,7 @@ proptest! {
             .map(|(name, token)| format!("{name}:{token}"))
             .collect::<Vec<_>>()
             .join(separator);
-        let settings = Settings::load_with(overrides(&SCRATCH), environment(TOKENS, raw)).unwrap();
+        let settings = Settings::load_with(SCRATCH.with(overrides), environment(TOKENS, raw)).unwrap();
         assert_round_trip(&settings, &pairs)?;
     }
 
@@ -236,7 +236,7 @@ proptest! {
         }
         write_private(&path, body.as_bytes());
         let settings = Settings::load_with(
-            overrides(&SCRATCH),
+            SCRATCH.with(overrides),
             environment(TOKEN_FILE, path.display().to_string()),
         )
         .unwrap();

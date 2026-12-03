@@ -2,7 +2,8 @@
     clippy::unwrap_used,
     clippy::expect_used,
     clippy::panic,
-    clippy::indexing_slicing
+    clippy::indexing_slicing,
+    reason = "a test fails loudly on any value it did not expect"
 )]
 
 mod common;
@@ -87,168 +88,38 @@ use tokio_util::sync::CancellationToken;
 use wiremock::matchers::{method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
-fn organic(title: &str, link: &str, snippet: &str, position: u32) -> OrganicItem {
-    OrganicItem {
-        title: Some(title.to_owned()),
-        link: Some(link.to_owned()),
-        displayed_link: None,
-        snippet: Some(snippet.to_owned()),
-        position: Some(position),
-        date: None,
-        sitelinks: None,
-        attributes: None,
-        truncated: None,
-    }
-}
+const RECORDED_SEARCH: &str = include_str!("fixtures/search.json");
 
 fn fixture() -> Value {
-    let mut first = organic(
-        "Apple",
-        "https://www.apple.com",
-        "Discover the innovative world of Apple and shop everything iPhone, iPad, Apple Watch, Mac, and Apple TV, plus explore accessories, entertainment, and expert device support.",
-        1,
-    );
-    first.sitelinks = Some(vec![
-        json!({"title": "iPhone", "link": "https://www.apple.com/iphone/"}),
-        json!({"title": "Mac", "link": "https://www.apple.com/mac/"}),
-    ]);
-    first.attributes = Some(json!({"Region": "United States"}));
+    serde_json::from_str(RECORDED_SEARCH).expect("recorded fixture")
+}
 
-    let mut second = organic(
-        "Apple Inc. - Wikipedia",
-        "https://en.wikipedia.org/wiki/Apple_Inc.",
-        "Apple Inc. is an American multinational technology company headquartered in Cupertino, California. Apple is the world's largest technology company by revenue.",
-        2,
-    );
-    second.date = Some("2026-10-20".to_owned());
-
-    let mut fifth = organic(
-        "Apple Inc - Reuters",
-        "https://www.reuters.com/markets/companies/AAPL.OQ/",
-        "Find the latest Apple Inc news, earnings and analyst research.",
-        5,
-    );
-    fifth.date = Some("2 weeks ago".to_owned());
-
-    let organic_items: Vec<OrganicItem> = vec![
-        first,
-        second,
-        organic(
-            "Apple Inc. | History, Products, Headquarters, and Facts",
-            "https://www.britannica.com/topic/Apple-Inc",
-            "Apple Inc., formerly Apple Computer Inc., is an American multinational corporation that is one of the world's leading consumer electronics and software companies.",
-            3,
-        ),
-        organic(
-            "Apple Inc. (AAPL) Company Profile and News",
-            "https://www.bloomberg.com/profile/company/AAPL:US",
-            "Apple Inc. designs, manufactures, and markets smartphones, personal computers, tablets, wearables, and accessories worldwide.",
-            4,
-        ),
-        fifth,
-        organic(
-            "Apple Inc. Company Profile - MarketWatch",
-            "https://www.marketwatch.com/investing/stock/aapl/company-profile",
-            "Apple Inc. engages in the design, manufacture, and sale of smartphones, personal computers, tablets, wearables, and accessories.",
-            6,
-        ),
-        organic(
-            "Apple Inc. | LinkedIn",
-            "https://www.linkedin.com/company/apple",
-            "Apple Inc. | 21,000,000 followers on LinkedIn. Apple revolutionized personal technology with the introduction of the Macintosh in 1984.",
-            7,
-        ),
-        organic(
-            "Apple Inc. Company Profile and News",
-            "https://www.cnbc.com/quotes/AAPL",
-            "Apple Inc. engages in the design, manufacture, and marketing of smartphones, personal computers, and portable digital music players.",
-            8,
-        ),
-    ];
-
-    let graph = KnowledgeGraph {
-            truncated: None,
-        title: Some("Apple".to_owned()),
-        kind: Some("Technology company".to_owned()),
-        website: Some("https://www.apple.com".to_owned()),
-        image_url: Some("https://example.com/apple.png".to_owned()),
-        description: Some("Apple Inc. is an American multinational technology company headquartered in Cupertino, California. Apple is the world's largest technology company by revenue and one of the big five American information technology companies.".to_owned()),
-        description_source: Some("Wikipedia".to_owned()),
-        description_link: Some("https://en.wikipedia.org/wiki/Apple_Inc.".to_owned()),
-        attributes: Some(json!({"Headquarters": "Cupertino, CA", "Founded": "1976"})),
-    };
-
-    let answer = AnswerBox {
-            truncated: None,
-        title: Some("Apple Inc.".to_owned()),
-        answer: Some("Apple Inc. designs, manufactures and markets smartphones, personal computers, tablets, wearables and accessories.".to_owned()),
-        snippet: None,
-        link: Some("https://www.apple.com".to_owned()),
-        list: None,
-    };
-
-    let questions = vec![
-        PeopleAlsoAsk {
-            truncated: None,
-            question: Some("What does Apple Inc do?".to_owned()),
-            snippet: Some("Apple designs and sells consumer electronics and software.".to_owned()),
-            title: Some("Apple Inc. | History, Products, Headquarters and Facts".to_owned()),
-            link: Some("https://www.britannica.com/topic/Apple-Inc".to_owned()),
-        },
-        PeopleAlsoAsk {
-            truncated: None,
-            question: Some("Who founded Apple?".to_owned()),
-            snippet: Some(
-                "Steve Jobs, Steve Wozniak and Ronald Wayne founded Apple in 1976.".to_owned(),
-            ),
-            title: Some("Apple Inc.".to_owned()),
-            link: Some("https://en.wikipedia.org/wiki/Apple_Inc.".to_owned()),
-        },
-        PeopleAlsoAsk {
-            truncated: None,
-            question: Some("Where is Apple headquartered?".to_owned()),
-            snippet: Some("Apple Park, One Apple Park Way, Cupertino, California.".to_owned()),
-            title: Some("Apple Park".to_owned()),
-            link: Some("https://www.apple.com/apple-park/".to_owned()),
-        },
-    ];
-
-    let related: Vec<Value> = [
-        "apple inc stock",
-        "apple inc history",
-        "apple inc revenue",
-        "apple inc headquarters",
-        "apple inc products",
-        "apple inc ceo",
-        "apple inc news",
-        "apple inc careers",
-    ]
-    .iter()
-    .map(|query| json!({"query": query}))
-    .collect();
-
-    json!({
-        "searchParameters": {
-            "q": "apple inc",
-            "gl": "us",
-            "hl": "en",
-            "autocorrect": true,
-            "page": 1,
-            "type": "search"
-        },
-        "knowledgeGraph": graph,
-        "answerBox": answer,
-        "peopleAlsoAsk": questions,
-        "relatedSearches": related,
-        "organic": organic_items
-    })
+fn round_trip<T: serde::de::DeserializeOwned + serde::Serialize>(section: &Value) -> Value {
+    let typed: T = serde_json::from_value(section.clone()).expect("typed section");
+    serde_json::to_value(typed).expect("section serializes")
 }
 
 #[test]
-fn the_typed_builder_reproduces_the_recorded_payload() {
-    let recorded: Value =
-        serde_json::from_str(include_str!("fixtures/search.json")).expect("recorded fixture");
-    assert_eq!(fixture(), recorded);
+fn the_typed_sections_reproduce_the_recorded_payload() {
+    let recorded = fixture();
+    let sections = [
+        (
+            "knowledgeGraph",
+            round_trip::<KnowledgeGraph>(&recorded["knowledgeGraph"]),
+        ),
+        ("answerBox", round_trip::<AnswerBox>(&recorded["answerBox"])),
+        (
+            "peopleAlsoAsk",
+            round_trip::<Vec<PeopleAlsoAsk>>(&recorded["peopleAlsoAsk"]),
+        ),
+        (
+            "organic",
+            round_trip::<Vec<OrganicItem>>(&recorded["organic"]),
+        ),
+    ];
+    for (name, typed) in sections {
+        assert_eq!(typed, recorded[name], "{name}");
+    }
 }
 
 fn arguments(value: Value) -> Map<String, Value> {
@@ -966,7 +837,7 @@ async fn a_recorded_call_survives_a_ledger_lock() {
     )
     .await;
     let ctx = context("locked-ledger", &server.uri(), 0);
-    let releaser = hold_ledger_for(&ctx, 6);
+    let lock = hold_ledger(&ctx);
 
     let value = call(&ctx, "search", json!({"q": "x"})).await;
     assert_eq!(
@@ -982,22 +853,40 @@ async fn a_recorded_call_survives_a_ledger_lock() {
     );
     assert_eq!(ctx.ledger().queued(), 1, "the row waits in the queue");
     assert_eq!(ctx.ledger().queued_credits(), 1);
-    releaser.join().expect("releaser");
+    lock.release();
     assert_written_after_release(&ctx, 1).await;
     assert_eq!(ctx.ledger().totals().expect("totals").credits, 1);
 }
 
-fn hold_ledger_for(ctx: &ToolContext, secs: u64) -> std::thread::JoinHandle<()> {
-    let holder = std::fs::OpenOptions::new()
-        .read(true)
-        .append(true)
-        .open(ctx.ledger().path())
-        .expect("holder");
-    holder.try_lock().expect("exclusive lock");
-    std::thread::spawn(move || {
-        std::thread::sleep(std::time::Duration::from_secs(secs));
-        let _ = holder.unlock();
-    })
+struct HeldLock {
+    release: std::sync::mpsc::Sender<()>,
+    holder: std::thread::JoinHandle<()>,
+}
+
+impl HeldLock {
+    fn release(self) {
+        self.release.send(()).expect("signal the holder");
+        self.holder.join().expect("holder");
+    }
+}
+
+fn hold_ledger(ctx: &ToolContext) -> HeldLock {
+    let path = ctx.ledger().path().to_owned();
+    let (locked, is_locked) = std::sync::mpsc::channel();
+    let (release, released) = std::sync::mpsc::channel::<()>();
+    let holder = std::thread::spawn(move || {
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .append(true)
+            .open(&path)
+            .expect("holder");
+        file.try_lock().expect("exclusive lock");
+        locked.send(()).expect("report the lock");
+        let _ = released.recv();
+        let _ = file.unlock();
+    });
+    is_locked.recv().expect("the holder took the lock");
+    HeldLock { release, holder }
 }
 
 async fn assert_written_after_release(ctx: &ToolContext, rows: u64) {
@@ -1233,7 +1122,7 @@ async fn a_live_usage_call_names_why_the_balance_was_not_read() {
 async fn a_held_ledger_lock_reports_the_last_known_usage_snapshot() {
     let server = MockServer::start().await;
     let ctx = context("usage-locked", &server.uri(), 0);
-    let releaser = hold_ledger_for(&ctx, 7);
+    let lock = hold_ledger(&ctx);
     let value = call(&ctx, "usage", json!({})).await;
     assert_eq!(value.get("isError"), Some(&Value::Bool(false)), "{value}");
     assert_eq!(
@@ -1248,7 +1137,7 @@ async fn a_held_ledger_lock_reports_the_last_known_usage_snapshot() {
         .and_then(Value::as_str)
         .expect("summary text");
     assert!(text.contains("last known snapshot"), "{text}");
-    releaser.join().expect("releaser");
+    lock.release();
     assert_written_after_release(&ctx, 0).await;
     let fresh = call(&ctx, "usage", json!({})).await;
     assert_eq!(
@@ -1640,7 +1529,11 @@ async fn a_gateway_timeout_on_a_paid_search_books_the_estimate_against_the_budge
         "session_budget_credits = 1\n",
     );
     let failed = call(&ctx, "search", json!({"q": "x"})).await;
-    assert_eq!(error_code(&failed), Some("ownserp.upstream_failed"), "{failed}");
+    assert_eq!(
+        error_code(&failed),
+        Some("ownserp.upstream_failed"),
+        "{failed}"
+    );
     assert_eq!(retryable(&failed), Some(false), "{failed}");
     assert!(
         remedy_text(&failed).contains("may already have been billed"),
@@ -1677,7 +1570,11 @@ async fn a_service_unavailable_answer_on_a_paid_search_books_nothing() {
         "session_budget_credits = 1\n",
     );
     let failed = call(&ctx, "search", json!({"q": "x"})).await;
-    assert_eq!(error_code(&failed), Some("ownserp.upstream_failed"), "{failed}");
+    assert_eq!(
+        error_code(&failed),
+        Some("ownserp.upstream_failed"),
+        "{failed}"
+    );
     assert_eq!(retryable(&failed), Some(true), "{failed}");
     assert!(
         !remedy_text(&failed).contains("may already have been billed"),
@@ -1687,7 +1584,11 @@ async fn a_service_unavailable_answer_on_a_paid_search_books_nothing() {
     assert_booked_free_and_counted(&ctx, "a 503").await;
 
     let again = call(&ctx, "search", json!({"q": "y"})).await;
-    assert_eq!(error_code(&again), Some("ownserp.upstream_failed"), "{again}");
+    assert_eq!(
+        error_code(&again),
+        Some("ownserp.upstream_failed"),
+        "{again}"
+    );
     let requests = server.received_requests().await.expect("recording");
     assert_eq!(requests.len(), 2, "a 503 must leave the budget untouched");
 }

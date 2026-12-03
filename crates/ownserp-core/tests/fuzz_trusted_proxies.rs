@@ -163,9 +163,9 @@ proptest! {
     #[test]
     fn any_text_loads_without_panic_and_never_half_applies(raw in "(?s).{0,200}") {
         let (settings, problems) =
-            Settings::load_tolerant_with(overrides(&SCRATCH), environment(raw.clone())).unwrap();
+            Settings::load_tolerant_with(SCRATCH.with(overrides), environment(raw.clone())).unwrap();
         let (shown, source) = proxies_row(&settings);
-        let strict = Settings::load_with(overrides(&SCRATCH), environment(raw.clone()));
+        let strict = Settings::load_with(SCRATCH.with(overrides), environment(raw.clone()));
         match strict {
             Ok(_) => {
                 prop_assert!(problems.is_empty(), "{:?}", problems);
@@ -184,7 +184,7 @@ proptest! {
     #[test]
     fn a_list_of_networks_loads_exactly_its_members((entries, raw) in padded_list()) {
         let (settings, problems) =
-            Settings::load_tolerant_with(overrides(&SCRATCH), environment(raw.clone())).unwrap();
+            Settings::load_tolerant_with(SCRATCH.with(overrides), environment(raw.clone())).unwrap();
         let (shown, source) = proxies_row(&settings);
         let expected: Option<Vec<String>> = entries.iter().map(|entry| entry.shown.clone()).collect();
         match expected {

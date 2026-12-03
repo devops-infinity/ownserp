@@ -385,10 +385,11 @@ async fn closing_stdin_mid_call_records_the_row_before_the_server_returns() {
     assert_eq!(rows.len(), 1, "{text}");
     assert_eq!(rows[0]["tool"], "search", "{text}");
     assert_eq!(rows[0]["credits_estimated"], 1, "{text}");
-    assert!(
-        rows[0]["credits_actual"].is_null() || rows[0]["credits_actual"] == 1,
-        "{text}"
+    assert_eq!(
+        rows[0]["credits_actual"], 1,
+        "the session drains the call, so the reported credits are booked: {text}"
     );
+    assert_eq!(rows[0]["status"], "ok", "{text}");
     assert_eq!(
         ownserp_core::verify(&ledger).expect("the chain verifies"),
         1

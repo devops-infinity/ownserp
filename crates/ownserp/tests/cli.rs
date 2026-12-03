@@ -1,9 +1,9 @@
-// A failed setup step or expectation should panic and fail the test.
 #![allow(
     clippy::unwrap_used,
     clippy::expect_used,
     clippy::panic,
-    clippy::indexing_slicing
+    clippy::indexing_slicing,
+    reason = "a failed setup step or expectation panics and fails the test"
 )]
 
 #[path = "../src/scratch.rs"]
@@ -610,7 +610,12 @@ fn rotating_twice_reports_that_nothing_is_left_to_rotate() {
     let text = text_of(&first);
     assert!(text.contains("next write"), "{text}");
     assert!(text.contains("Windows"), "{text}");
-    assert!(text.contains("budget"), "{text}");
+    assert!(
+        text.contains(
+            "The session budget counts per ledger chain, so the fresh chain starts the budget at zero"
+        ),
+        "{text}"
+    );
     let second = run_in(&dir, &profile, &["audit", "rotate"]);
     assert_eq!(second.status.code(), Some(1), "{}", text_of(&second));
 }
@@ -666,10 +671,13 @@ fn each_failure_class_exits_with_its_documented_code() {
         .expect("run");
     assert_eq!(refused.status.code(), Some(4), "{}", text_of(&refused));
     assert!(refused.stdout.is_empty());
+    let refusal = String::from_utf8_lossy(&refused.stderr);
+    assert!(refusal.contains("ownserp.budget_refused"), "{refusal}");
     assert!(
-        String::from_utf8_lossy(&refused.stderr).contains("ownserp.budget_refused"),
-        "{}",
-        text_of(&refused)
+        refusal.contains(
+            "budget refused: per-call ceiling: 1 credits is above the per-call ceiling of 0"
+        ),
+        "{refusal}"
     );
 
     let plain = ownserp()

@@ -2,26 +2,44 @@
     clippy::unwrap_used,
     clippy::expect_used,
     clippy::panic,
-    clippy::indexing_slicing
-)]
-#![allow(
-    dead_code,
-    reason = "each test binary uses a different part of the shared helpers"
+    clippy::indexing_slicing,
+    reason = "a test helper fails loudly on any setup step that did not work"
 )]
 
+#[allow(dead_code, reason = "some test binaries never call it")]
 #[path = "../../src/scratch_dir.rs"]
 mod scratch_dir;
 
 use std::collections::BTreeMap;
-use std::path::Path;
-use std::sync::LazyLock;
+use std::path::{Path, PathBuf};
 
 use ownserp_core::{CallRecord, Ledger, Overrides, Settings};
 
 pub(crate) use scratch_dir::ScratchDir;
 
-pub(crate) static SCRATCH: LazyLock<ScratchDir> = LazyLock::new(|| ScratchDir::new("shared"));
+#[allow(dead_code, reason = "some test binaries never call it")]
+pub(crate) static SCRATCH: SharedScratch = SharedScratch;
 
+thread_local! {
+    static THREAD_SCRATCH: ScratchDir = ScratchDir::new("shared");
+}
+
+#[allow(dead_code, reason = "some test binaries never call it")]
+#[derive(Debug)]
+pub(crate) struct SharedScratch;
+
+#[allow(dead_code, reason = "some test binaries never call it")]
+impl SharedScratch {
+    pub(crate) fn join(&self, part: impl AsRef<Path>) -> PathBuf {
+        THREAD_SCRATCH.with(|scratch| scratch.join(part))
+    }
+
+    pub(crate) fn with<T>(&self, use_scratch: impl FnOnce(&ScratchDir) -> T) -> T {
+        THREAD_SCRATCH.with(use_scratch)
+    }
+}
+
+#[allow(dead_code, reason = "some test binaries never call it")]
 pub(crate) fn overrides(scratch: &ScratchDir) -> Overrides {
     Overrides {
         profile: Some(scratch.profile()),
@@ -31,6 +49,7 @@ pub(crate) fn overrides(scratch: &ScratchDir) -> Overrides {
     }
 }
 
+#[allow(dead_code, reason = "some test binaries never call it")]
 pub(crate) fn environment(pairs: &[(&str, &str)]) -> BTreeMap<String, String> {
     pairs
         .iter()
@@ -38,10 +57,12 @@ pub(crate) fn environment(pairs: &[(&str, &str)]) -> BTreeMap<String, String> {
         .collect()
 }
 
+#[allow(dead_code, reason = "some test binaries never call it")]
 pub(crate) fn no_env(_: &str) -> Option<String> {
     None
 }
 
+#[allow(dead_code, reason = "some test binaries never call it")]
 pub(crate) fn settings_in<F>(
     scratch: &ScratchDir,
     env: F,
@@ -53,10 +74,12 @@ where
     Settings::load_with_keychain(tweak(overrides(scratch)), env, || Ok(None))
 }
 
+#[allow(dead_code, reason = "some test binaries never call it")]
 pub(crate) fn settings(scratch: &ScratchDir) -> Settings {
     settings_in(scratch, no_env, |overrides| overrides).expect("settings load")
 }
 
+#[allow(dead_code, reason = "some test binaries never call it")]
 pub(crate) fn ledger_record(tool: &str) -> CallRecord {
     CallRecord {
         tool: tool.to_owned(),
@@ -69,6 +92,7 @@ pub(crate) fn ledger_record(tool: &str) -> CallRecord {
     }
 }
 
+#[allow(dead_code, reason = "some test binaries never call it")]
 pub(crate) fn write_rows(path: &Path, count: usize) {
     let ledger = Ledger::open(path).expect("ledger");
     for _ in 0..count {
