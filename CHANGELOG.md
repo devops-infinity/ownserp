@@ -102,6 +102,7 @@ The minimum supported Rust version is 1.89. Raising it is recorded in this file 
   - `utc`: `parse_rfc3339`.
   - The crate root: `APP_NAME`.
   - Methods and fields of the kept types that neither the binary nor the tests use are private too, such as `CallIdentity::new`, `Ledger::budget_view`, `Ledger::committed_credits`, `Ledger::fault_remedy`, `Settings::allowed_hosts`, `Settings::masked_key`, the fields of `ToolSpec` other than `name` and `title`, and the fields of `LedgerRow` other than `seq`. `default_config_dir`, `CallIdentity::stdio`, `Settings::in_container`, `Settings::profile_path`, `LedgerCheck::next_steps`, `Reservation::credits`, and `ApiKeySource::label` had no caller and are deleted.
+- `tools/verify.sh` runs `cargo semver-checks` on `ownserp-core` against its last crates.io release. When that tool fails with `failed to update dependencies`, the gate reports a skipped check, not an API break. The `missing_docs` lint warns, so the gate fails on a public item with no doc comment. `ruff format --check` runs on the Python helpers.
 
 ### Fixed
 

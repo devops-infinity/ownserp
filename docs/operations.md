@@ -74,7 +74,7 @@ ownserp token remove ci --yes
 - `token list` shows the id, name, status, creation time, and expiry of every token, never the token or its hash. The status is `active`, `expired`, or `revoked`.
 - `token revoke <id-or-name>` marks the token revoked and keeps the entry, so `token list` still shows it. `token remove <id-or-name> --yes` deletes the entry; without `--yes` it shows the entry and exits 2.
 - Every `token` command takes `--profile` and `--token-store`. They read and write only the store, so they need no API key and no running server. An unknown id or name, a taken or malformed name, and a bad expiry exit 2.
-- A running server checks the store file at most once a second and loads it again when it changed. A new token works, and a revoked, removed, or expired one stops working, within about one second, with no restart. A store that fails to load keeps the last good copy in use and logs a warning at most once a minute.
+- A running server checks the store file at most once a second and loads it again when it changed. A new token works, and a revoked, removed, or expired one stops working, within about one second, with no restart. A store that fails to load keeps the last good copy in use for up to 60 seconds and logs a warning at most once a minute; after that, every store token is refused until the store loads again, so a revocation cannot be lost to a broken file, and static tokens keep working. `/metrics` shows the state under `auth.tokenStore`. A server that has seen a token keeps requiring one after the store empties.
 - To rotate a token, create the new one, move the client to it, then revoke the old one. `ownserp doctor` warns about each store token that expires within 7 days.
 
 ## Routes and authentication
@@ -103,7 +103,7 @@ Every answer carries `X-Content-Type-Options: nosniff`, `Cache-Control: no-store
 
 ## Request limits
 
-- 256 connections at once. A client address may hold 16 of them. IPv6 addresses in one `/64` count as one address. The client address is the TCP peer address of the connection. Loopback peers are exempt from the per-address cap.
+- 256 connections at once. A client address may hold 16 of them. IPv6 addresses in one `/64` count as one address. The client address is the TCP peer address of the connection. Loopback peers are exempt from the per-address cap. Behind NAT, every client that leaves through one gateway shares one address, and with Docker's default bridge every outside client can arrive from the bridge gateway, so all of them share these 16 connections; publish the port with host networking, or give each heavy client its own address, when that is too few.
 - A connection over a cap is answered `503` with `ownserp.busy` and closed.
 - The request headers must arrive within 10 seconds, and the body within 30 seconds.
 - On a keep-alive connection the 10 second header timer starts again when an answer is flushed. A connection that then sends nothing is closed 10 seconds later.
@@ -117,8 +117,9 @@ Every answer carries `X-Content-Type-Options: nosniff`, `Cache-Control: no-store
 
 - Five failed tokens from one client address within 60 seconds lock that address for 30 seconds. The client address is the TCP peer address of the connection, and no request header changes it. IPv6 addresses in one `/64` count as one.
 - Only a request that sends an `Authorization` header counts as a failure.
+- A token with the store shape, `ownserp_`, 8 lowercase hex characters, `_`, and 43 base64url characters, is always checked against the store, also from a locked address, and a wrong one never counts toward the lock, because its 256-bit secret cannot be guessed. So callers behind one NAT gateway or Docker's bridge gateway that use store tokens are never locked out by a neighbor or an attacker on that address.
 - A locked address gets `429` with `ownserp.auth_rate_limited` and a `Retry-After` header with the seconds left.
-- While the lock lasts, the server compares at most one bearer token per second from that address. Every other request in that second gets the same `429` and its token is not checked. A correct token on the compared request still passes, so a real caller that shares the address gets in within a second or two, and guessing is held to one try per second.
+- While the lock lasts, the server compares at most one other bearer token per second from that address: a static token or a value without the store shape. Every other such request in that second gets the same `429` and its token is not checked. A correct token on the compared request still passes, so a real caller with a static token that shares the address gets in within a second or two, and guessing is held to one try per second.
 - The server tracks at most 1,024 addresses and drops the oldest first.
 
 ## Rate limit
@@ -156,7 +157,7 @@ A refused connection is logged at most once every 10 seconds, and a `503` from `
 - `routes`: per route, `requests`, `latencyMsSum`, and `latencyMsMax`.
 - `statusClasses`: answers counted by `1xx` to `5xx`.
 - `refusedConnections`: `overCap`, `perIpCap`, `headerTimeout`, `unanswered`, and `writeTimeout`.
-- `auth`: `failures`, `lockouts`, `lockedRefusals`, `expiredTokens`, and `revokedTokens`. The last two count requests that sent an expired or revoked store token; the log names the token id of each, never the token.
+- `auth`: `failures`, `lockouts`, `lockedRefusals`, `expiredTokens`, `revokedTokens`, and `tokenStore`. `expiredTokens` and `revokedTokens` count requests that sent an expired or revoked store token; the log names the token id of each, never the token. `tokenStore` is `null` without a token store; otherwise it holds `tokens` (the entries in the copy in use), `reloadFailing` (the last check could not load the store), `storeTokensRefused` (loads have failed for over 60 seconds, so every store token is refused), and `lastGoodAgeSecs` (seconds since the copy in use was last confirmed, or `null` before the first good load). `/readyz` does not change for the token store, because static tokens still work.
 - `rateLimited`: requests refused by the rate limit.
 - `callers`: per token name, `requests`, `refused`, and `toolCalls`. `refused` counts every `429` and `503` the caller got, the rate limit included.
 - `readiness`: `ready`, and `problem` with the full error body when not ready.
@@ -199,7 +200,7 @@ The ledger is `calls.jsonl` in the ledger folder. Each line is one call: the too
 
 The commands:
 
-- `ownserp audit verify` reads the chain and names its state: `absent`, `healthy`, `repairable_tail`, `damaged_chain`, `newer_format`, `foreign`, `not_regular`, or `busy`, each with the next step. It also reads the reservation file: a healthy one adds a line such as `reservation file: 1 live claims hold 10 credits; the soonest expires in 540 seconds unless its process renews it`, and a damaged one adds `reservation file check failed:` with the reason and the next step. When the chain holds `abandoned` rows, it adds a line such as `1 abandoned rows hold 6 credits for calls whose process stopped before they finished`, followed by a note that they count until `ownserp audit rotate` starts a fresh chain. When the checked ledger is not the default one, each `ownserp audit` command in a next step carries `--ledger-file <path>`. It exits 0 when the chain is `absent`, `healthy`, or `repairable_tail` and the reservation file is absent or healthy, and 1 otherwise. `--json` prints `verified`, `state`, `path`, `exists`, `rows`, `reservations` (`state`, `detail`, and `nextStep`), and `error`. `--ledger-file` checks another file, such as an archive.
+- `ownserp audit verify` reads the chain and names its state: `absent`, `healthy`, `repairable_tail`, `damaged_chain`, `newer_format`, `foreign`, `not_regular`, or `busy`, each with the next step. It also reads the reservation file: a healthy one adds a line such as `reservation file: 1 live claims hold 10 credits; the soonest expires in 540 seconds unless its process renews it`, and a damaged one adds `reservation file check failed:` with the reason and the next step. When the chain holds `abandoned` rows, it adds a line such as `1 abandoned rows hold 6 credits for calls whose process stopped before they finished`, followed by a note that they count until `ownserp audit rotate` starts a fresh chain. When the checked ledger is not the default one, each `ownserp audit` command in a next step carries `--ledger-file <path>`. It exits 0 when the chain is `healthy` or `repairable_tail`, or `absent` for the default ledger, and the reservation file is absent or healthy. It exits 1 otherwise, including when `--ledger-file` names a file that does not exist. `--json` prints `verified`, `state`, `path`, `exists`, `rows`, `reservations` (`state`, `detail`, and `nextStep`), and `error`. `--ledger-file` checks another file, such as an archive.
 - A `repairable_tail` needs nothing by hand. The next `serve`, recorded call, or `audit rotate` trims the partial last line and keeps every complete row.
 - `ownserp audit rotate` trims a partial last line first, verifies the chain, records the expired claims in `calls.reservations.jsonl` as `abandoned` rows at the end of that chain, and renames the file to `calls-<unix seconds>.jsonl`. It deletes nothing, and it keeps the live claims in `calls.reservations.jsonl`, so the credits of calls still in flight keep counting against the fresh chain. When the reservation file cannot be read, it leaves the file as it was, and its expired claims are recorded in the fresh chain later. The next write starts a fresh chain, and the session budget starts again at 0. A running server on Linux or macOS picks up the fresh chain on its next write. On Windows, restart it.
 - `ownserp audit rotate --archive-damaged` archives a `damaged_chain` or `foreign` ledger, such as one whose first row was cut short, and counts the good rows before the break. The archive keeps every row for review. It refuses a `newer_format` ledger and leaves the file in place. It also leaves the reservation file in place.
@@ -244,11 +245,12 @@ ownserp serve --http --bind 10.0.0.5:8777
 ## Checking a deployment
 
 ```sh
-OWNSERP_BEARER_TOKEN="$(ownserp token create smoke)" tools/smoke.sh
+OWNSERP_BEARER_TOKEN="$(ownserp token create smoke --expires-in-days 1)" tools/smoke.sh
+ownserp token remove smoke --yes
 OWNSERP_BEARER_TOKEN_FILE=/etc/ownserp/tokens tools/smoke.sh http://127.0.0.1:8777
 ```
 
-`tools/smoke.sh` calls a running server. It starts none.
+`tools/smoke.sh` calls a running server. It starts none. Remove the `smoke` token after the check, because `token create` refuses a name the store already holds, so the next check could not create it again.
 
 - It checks `/healthz`, `/startupz`, `/readyz`, `/metrics`, the MCP `initialize` and `tools/list` calls, `/v1/tools`, `/v1/usage`, and `/v1/openapi.json`.
 - The default base URL is `http://127.0.0.1:8777`. Plain `http` is allowed only for a loopback host.

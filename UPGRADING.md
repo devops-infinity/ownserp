@@ -273,7 +273,7 @@ Before: the image kept the ledger in the container's home folder, so it was lost
 
 After: the image keeps the ledger at `/var/lib/ownserp/ledger` and the token store at `/var/lib/ownserp/tokens.json` inside a `/var/lib/ownserp` volume owned by uid 10001, sets `OWNSERP_BIND`, `OWNSERP_TOKEN_STORE`, and `OWNSERP_IN_CONTAINER`, and its health check calls the open `/readyz`.
 
-Fix: mount a named volume, such as `-v ownserp-data:/var/lib/ownserp`, so spend history and the session budget survive a restart. A bind-mounted host folder must be owned by uid 10001 and must not be writable by its group or by other users. Rename the `OWN_SERPER_*` variables in the run command, give `OWNSERP_BEARER_TOKENS` the `name:token` form, and set `OWNSERP_SESSION_BUDGET_CREDITS`, because the image binds `0.0.0.0:8777` and refuses to start without it. See Spending cap beyond loopback. Instead of `OWNSERP_BEARER_TOKENS`, you can run `token create <name>` in a one-off container that mounts the same volume.
+Fix: mount a named volume, such as `-v ownserp-data:/var/lib/ownserp`, so spend history and the session budget survive a restart. A bind-mounted host folder must be owned by uid 10001 and must not be writable by its group or by other users. Rename the `OWN_SERPER_*` variables in the run command, give `OWNSERP_BEARER_TOKENS` the `name:token` form, and set `OWNSERP_SESSION_BUDGET_CREDITS`, because the image binds `0.0.0.0:8777` and refuses to start without it. See Spending cap and token for a reachable server. Instead of `OWNSERP_BEARER_TOKENS`, you can run `token create <name>` in a one-off container that mounts the same volume.
 
 ## The ownserp-core Rust API
 
@@ -304,7 +304,7 @@ Fix: create the `release` environment with a required reviewer and the tag rule 
 ## Verify the upgrade
 
 1. Run `ownserp --version` and confirm the version you installed.
-2. Run `ownserp doctor` and confirm it prints `problems: none` and names no old variable under warnings. The `spending is not capped` warning stays until you set `session_budget_credits`; a `per_call_credit_ceiling` alone does not clear it. For an HTTP server that callers beyond this machine reach, through its bind, a trusted proxy, or a public allowed host, run `ownserp doctor --http --bind <your bind>`: a missing token or `session_budget_credits` shows as a problem there, not a warning.
+2. Run `ownserp doctor` and confirm it prints `problems: none` and names no old variable under warnings. The `spending is not capped` warning stays until you set `session_budget_credits`; a `per_call_credit_ceiling` alone does not clear it. For an HTTP server that callers beyond this machine reach, through its bind or a public allowed host, run `ownserp doctor --http --bind <your bind>`: a missing token or `session_budget_credits` shows as a problem there, not a warning.
 3. Run `ownserp audit verify` and confirm the chain verifies and no reservation file check failed.
 4. Run one call: `ownserp search "rust async" --summary`.
 5. For an HTTP deployment, run `tools/smoke.sh <base url>` with `OWNSERP_BEARER_TOKEN` set to a token from `ownserp token create`, or with `OWNSERP_BEARER_TOKENS` or `OWNSERP_BEARER_TOKEN_FILE` set to the same static tokens the server uses.

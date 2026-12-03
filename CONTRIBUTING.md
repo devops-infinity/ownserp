@@ -49,8 +49,8 @@ Property tests feed random input to the readers of untrusted data. They live in 
 
 - Run `cargo fmt --all` before you commit. `rustfmt.toml` sets edition 2024 and a 100 column width.
 - Put behavior in `crates/ownserp-core` and keep the binary thin.
-- Write no `unsafe`. The workspace lints forbid it and deny `unwrap`, `expect`, `panic!`, slice indexing, `todo!`, `unimplemented!`, `dbg!`, and printing in the library.
-- Keep comments rare: one line, and only when the code cannot show the reason.
+- Write no `unsafe`. The workspace lints forbid it and deny `unwrap`, `expect`, `panic!`, slice indexing, `todo!`, `unimplemented!`, `dbg!`, and printing in the library. They also warn on `missing_docs`, and the gate turns that warning into a failure.
+- Keep comments rare: one line, and only when the code cannot show the reason. The exception is a public item of `ownserp-core`, where the `missing_docs` lint requires a one-line doc comment.
 - Name tool arguments in camelCase and environment variables `OWNSERP_*`.
 - Keep a published `ownserp.*` error code stable.
 - Leave version numbers alone. The release script stamps them.
@@ -58,7 +58,7 @@ Property tests feed random input to the readers of untrusted data. They live in 
 ## Branches and commits
 
 - Name the branch for the work, in lowercase with hyphens, such as `fix-ledger-lock-wait`.
-- Follow Conventional Commits: a type, an optional scope, and a subject in the imperative, such as `fix(ledger): keep the lock across the write`. A breaking change carries `!` after the type or scope, such as `feat(server)!: remove request rate limiting`.
+- Follow Conventional Commits: a type, an optional scope, and a subject in the imperative, such as `fix(ledger): keep the lock across the write`. A breaking change carries `!` after the type or scope, such as `feat(server)!: require a bearer token on every bind`.
 - Keep one change per commit.
 
 ## Pull requests

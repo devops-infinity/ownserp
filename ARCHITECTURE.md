@@ -24,7 +24,7 @@ The boundary is the central rule. Behavior lives in `ownserp-core`. The binary p
 
 ### Tools and the registry
 
-- `tools/specs.rs` holds `SPECS`, the one list of the 18 tools: name, title, description, kind, Serper endpoint, and an optional longer timeout. `enabled_specs` drops `batch` unless `enable_batch` is on, and `free` marks the tools that cost nothing.
+- `tools/specs.rs` holds `SPECS`, the one list of the 18 tools: name, title, description, kind, an optional Serper endpoint, and the output schema. A longer timeout, such as the 90 seconds of `resolve`, comes from the endpoint. `enabled_specs` drops `batch` unless `enable_batch` is on, and `free` marks the tools that cost nothing.
 - `tools/args.rs` holds one argument struct per tool kind. Each uses camelCase names and refuses unknown fields. Each builds the body Serper receives and checks every bound.
 - `tools/mod.rs` builds the MCP `Tool` list from `SPECS`: input schema, output schema, title, and annotations.
 - `tools/call/` runs one call: it checks the arguments, reserves the budget, reads the cache, calls Serper, resolves redirect links, shapes the result, and records the ledger row. Each ledger read and write runs on a blocking thread, off the async runtime.
@@ -89,7 +89,7 @@ The boundary is the central rule. Behavior lives in `ownserp-core`. The binary p
 - A paid call reserves its credits before it is sent and writes its ledger row after. The ledger keeps the HMAC of the arguments, never the arguments.
 - A setting has one source of truth in `KNOBS`. A value read anywhere else is a defect.
 - No crate in the workspace depends on `libc` directly. Unix calls such as the effective user id and the no-follow open flag go through `rustix`.
-- The workspace lints forbid `unsafe` and deny `unwrap_used`, `expect_used`, `panic`, `indexing_slicing`, `todo`, `unimplemented`, `dbg_macro`, `print_stdout`, and `print_stderr`. Only the binary crate prints.
+- The workspace lints forbid `unsafe`; deny `unreachable_pub`, `unused_must_use`, `unwrap_used`, `expect_used`, `panic`, `indexing_slicing`, `todo`, `unimplemented`, `dbg_macro`, `print_stdout`, `print_stderr`, `cognitive_complexity`, and `self_named_module_files`; and warn on `missing_debug_implementations` and `missing_docs`. The gate runs Clippy with `-D warnings`, so each warning fails it. Only the binary crate prints.
 
 ## Cross-cutting concerns
 
@@ -103,7 +103,7 @@ The boundary is the central rule. Behavior lives in `ownserp-core`. The binary p
 
 ### Testing
 
-- `tools/verify.sh` is the gate. It runs formatting, a workspace check, Clippy at `-D warnings`, the tests, the MSRV check, an 80 percent line coverage floor, the doc tests, rustdoc at `-D warnings`, the shell checks, the Bats tests, `cargo audit`, `cargo deny`, `cargo machete`, and two Gitleaks scans.
+- `tools/verify.sh` is the gate. It runs formatting, a workspace check, Clippy at `-D warnings`, the tests, the MSRV check, a `cargo semver-checks` comparison of `ownserp-core` with its last crates.io release, an 80 percent line coverage floor, the doc tests, rustdoc at `-D warnings`, the shell checks, the Bats tests, `ruff` and `ruff format` on the Python helpers, `cargo audit`, `cargo deny`, `cargo machete`, and two Gitleaks scans.
 - HTTP behavior is tested against `wiremock`. The contract test keeps an `insta` snapshot. `proptest` covers the ledger chain and the text sanitizer.
 - `tests/docs_match_code.rs` checks that the settings, error codes, and tool names in the docs match the code.
 - `tests/skill.rs` checks that the skill names every tool and only codes the server returns.
