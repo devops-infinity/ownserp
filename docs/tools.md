@@ -87,7 +87,7 @@ The price is in Serper credits for one call. `cost.rs` holds the table.
   - Arguments: `kind` (`search`, `images`, `news`, `places`, `videos`, `shopping`, `scholar`, or `patents`), `queries` (1 to 100 objects, each with `q`, `gl`, `hl`, `num`, `page`, `tbs`, `autocorrect`, `location`, and `ll`), `fields`, and `resultText`.
   - It is off until `enable_batch` is set. The ceiling and the budget check the total of all queries.
   - When Serper returns fewer entries than the queries sent, each missing query is listed after the returned entries with an `error`, and it may still have been billed.
-  - When the answer is clipped, entries with an `error` are kept ahead of answered ones.
+  - When the answer is too large, every query stays and each keeps the same number of its top results. A query is left out only when one result each still does not fit, and entries with an `error` are kept ahead of answered ones.
 - `status`: the health of the Serper API, from `api.serper.dev`.
   - Price: free. Arguments: none.
 - `usage`: calls, credits, dollars, tokens served and saved, cache hits, and the budget left, read from the local ledger with no network call.
@@ -95,8 +95,9 @@ The price is in Serper credits for one call. `cost.rs` holds the table.
 
 The common arguments:
 
-- `gl` is a two-letter country code, such as `us`.
-- `hl` is a language code with an optional region, such as `en`, `fil`, or `pt-br`.
+- `gl` is a two-letter country code. It is `us` when a call does not set it.
+- `hl` is a language code with an optional region, such as `fil` or `pt-br`. It is `en` when a call does not set it.
+- Every tool that takes `gl` and `hl` sends US English by default, each query of a `batch` included. Results can still hold text in other languages. When a call names a `location` in another country, Serper takes the country from the location.
 - `tbs` is `qdr:h`, `qdr:d`, `qdr:w`, `qdr:m`, `qdr:y`, or `all`.
 - `location` is up to 256 characters.
 - Every argument name is camelCase. An unknown name, or a snake_case name such as `place_id`, is refused with `ownserp.bad_request`.
@@ -116,7 +117,9 @@ Every result is a JSON object with:
 
 - `minimal` keeps the title, the link, the rank, and the one field that matters most for the kind, such as the price or the date.
 - `standard`, the default, adds the snippet capped at 300 characters, the date, and the search sections.
-- `full` adds every other field Serper sends.
+- `full` adds every other field Serper sends: on each item, in the search sections, and at the top level, such as `scrape` page `metadata` and `jsonld`.
+
+When Google rewrites a query, `searchInformation` says which query the results answer, in `showingResultsFor`. It comes back under `standard` and `full`, and on each `batch` entry.
 
 An image result carries `link`, its source page, under every preset.
 
@@ -128,7 +131,7 @@ A search summary line leaves out a page token longer than 512 characters; `nextP
 
 An answer is capped at 256 KiB. A larger one is clipped and carries `truncated: true`. Lower `num`, narrow the query, or use `fields: minimal`.
 
-Every string from Serper is untrusted data. The server strips control and format characters from it before a client sees it.
+Every string from Serper is untrusted data. The server strips control and format characters from it before a client sees it. A zero-width joiner or non-joiner stays after a letter of a script that uses it, such as an Indic or Arabic script, and a joiner or emoji style selector stays inside an emoji.
 
 ## Time window and link resolving
 

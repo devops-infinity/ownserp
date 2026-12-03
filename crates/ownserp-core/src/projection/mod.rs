@@ -12,7 +12,7 @@ pub(crate) use items::{
 };
 pub(crate) use sections::{ScrapeLists, scrape_content};
 pub(crate) use sections::{SearchSections, search_sections};
-pub(crate) use unmapped::add_unmapped_fields;
+pub(crate) use unmapped::{add_unmapped_fields, add_unmapped_page_fields};
 
 use crate::text::cap;
 
@@ -132,6 +132,17 @@ mod tests {
         assert!(sections.search_parameters.is_none());
         let cleaned = sanitize_value(&json!({"a": null, "b": "c"}));
         assert!(cleaned.get("a").is_none());
+    }
+
+    #[test]
+    fn a_number_from_serper_keeps_every_digit() {
+        let parsed: Value =
+            serde_json::from_str("[23.794159699999998,90.42815759999999]").expect("json");
+        assert_eq!(
+            parsed,
+            json!([23.794_159_699_999_998_f64, 90.428_157_599_999_99_f64])
+        );
+        assert_eq!(parsed.to_string(), "[23.794159699999998,90.42815759999999]");
     }
 
     #[test]

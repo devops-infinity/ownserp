@@ -7,8 +7,9 @@ use super::fields::{array, sanitize_value};
 use super::items::{lens_entries, patent_entries};
 use crate::cost::Endpoint;
 use crate::response::{
-    AnswerBox, ImageItem, KnowledgeGraph, LensItem, NewsItem, OrganicItem, PatentItem,
-    PeopleAlsoAsk, PlaceItem, ReviewItem, ScholarItem, ShoppingItem, VideoItem,
+    AnswerBox, Envelope, ImageItem, KnowledgeGraph, LensItem, ListOutput, NewsItem, OrganicItem,
+    PatentItem, PeopleAlsoAsk, PlaceItem, ReviewItem, ScholarItem, ScrapeOutput, ShoppingItem,
+    VideoItem,
 };
 use crate::text::sanitize;
 
@@ -35,6 +36,56 @@ pub(crate) fn add_unmapped_fields(endpoint: Endpoint, raw: &Value, envelope: &mu
         Endpoint::Reviews => extend_results::<ReviewItem>(envelope, array(raw, "reviews")),
         Endpoint::Lens => extend_results::<LensItem>(envelope, lens_entries(raw)),
         Endpoint::Autocomplete | Endpoint::Locations | Endpoint::Scrape | Endpoint::Resolve => {}
+    }
+    let declared = if endpoint == Endpoint::Search {
+        declared_fields::<Envelope<OrganicItem>>()
+    } else {
+        declared_fields::<ListOutput<Value>>()
+    };
+    extend_top_level(envelope, raw, &declared, list_keys(endpoint));
+}
+
+pub(crate) fn add_unmapped_page_fields(raw: &Value, output: &mut Value) {
+    extend_top_level(output, raw, &declared_fields::<ScrapeOutput>(), &[]);
+}
+
+// The lists already shown as results, which must not appear a second time.
+const fn list_keys(endpoint: Endpoint) -> &'static [&'static str] {
+    match endpoint {
+        Endpoint::Search | Endpoint::Scholar => &["organic"],
+        Endpoint::Images => &["images"],
+        Endpoint::News => &["news"],
+        Endpoint::Places | Endpoint::Maps => &["places"],
+        Endpoint::Videos => &["videos"],
+        Endpoint::Shopping => &["shopping"],
+        Endpoint::Patents => &["patents", "organic"],
+        Endpoint::Reviews => &["reviews"],
+        Endpoint::Lens => &["visualMatches", "organic"],
+        Endpoint::Autocomplete => &["suggestions"],
+        Endpoint::Locations | Endpoint::Scrape | Endpoint::Resolve => &[],
+    }
+}
+
+fn extend_top_level(output: &mut Value, raw: &Value, declared: &BTreeSet<String>, shown: &[&str]) {
+    let (Some(output), Some(raw)) = (output.as_object_mut(), raw.as_object()) else {
+        return;
+    };
+    for (key, value) in raw {
+        let name = sanitize(key);
+        let is_empty = value.is_null()
+            || value.as_str().is_some_and(str::is_empty)
+            || value.as_array().is_some_and(Vec::is_empty)
+            || value.as_object().is_some_and(Map::is_empty);
+        // The credit figure is already reported in the cost object.
+        if is_empty
+            || name == "credits"
+            || shown.contains(&name.as_str())
+            || declared.contains(&name)
+            || output.contains_key(&name)
+        {
+            continue;
+        }
+        output.insert(name, sanitize_value(value));
     }
 }
 
@@ -145,6 +196,46 @@ mod tests {
         assert_eq!(envelope["knowledgeGraph"]["rating"], json!(4));
         assert_eq!(envelope["knowledgeGraph"]["ratingCount"], json!(7));
         assert_eq!(envelope["peopleAlsoAsk"][0]["date"], json!("today"));
+    }
+
+    #[test]
+    fn a_full_answer_gains_the_top_level_sections_without_repeating_the_list() {
+        let raw = json!({
+            "organic": [{"title": "t"}],
+            "places": [{"title": "p\u{200B}"}],
+            "topStories": [],
+            "credits": 1,
+            "relatedSearches": [{"query": "q"}]
+        });
+        let mut envelope = json!({"results": [{"title": "t"}]});
+        add_unmapped_fields(Endpoint::Search, &raw, &mut envelope);
+        assert_eq!(
+            envelope,
+            json!({"results": [{"title": "t"}], "places": [{"title": "p"}]})
+        );
+        let raw = json!({"visualMatches": [], "organic": [{}], "searchParameters": {"url": "u"}});
+        let mut envelope = json!({"results": [{}]});
+        add_unmapped_fields(Endpoint::Lens, &raw, &mut envelope);
+        assert_eq!(
+            envelope,
+            json!({"results": [{}], "searchParameters": {"url": "u"}})
+        );
+    }
+
+    #[test]
+    fn a_full_scrape_gains_the_page_metadata() {
+        let raw = json!({
+            "markdown": "m",
+            "metadata": {"og:title": "o"},
+            "jsonld": {"datePublished": "d"},
+            "credits": 2
+        });
+        let mut output = json!({"markdown": "m"});
+        add_unmapped_page_fields(&raw, &mut output);
+        assert_eq!(
+            output,
+            json!({"markdown": "m", "metadata": {"og:title": "o"}, "jsonld": {"datePublished": "d"}})
+        );
     }
 
     #[test]

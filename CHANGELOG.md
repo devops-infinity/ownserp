@@ -10,6 +10,7 @@ The minimum supported Rust version is 1.89. Raising it is recorded in this file 
 
 ### Added
 
+- When Google rewrites a query, the answer and each `batch` entry carry `searchInformation.showingResultsFor`, under `fields: standard` and `full`.
 - `tools/install-local.sh` builds the `dist` profile from the checkout with `cargo auditable`, installs it into `~/.local/bin` or `--dir`, installs the agent skill, and runs the installed `ownserp doctor`, on macOS and Linux, with no hosted pipeline. It takes `--gate`, `--check` or `--dry-run`, `--prune-only`, `--stale-days <n>`, and `-V`. `tools/reinstall.sh` gains `--dist`, and now builds with the toolchain `rust-toolchain.toml` pins, as the gate does.
 - A REST API on the HTTP port, behind the same token, Host check, and limits: `GET /v1/tools`, `GET /v1/openapi.json`, and `POST /v1/<tool>` with a JSON object of arguments; `status` and `usage` also answer `GET`. A failure answers `application/problem+json` with a status that follows the code, from 400 for `ownserp.bad_request` to 504 for `ownserp.deadline_exceeded`.
 - Every MCP tool runs as a command, such as `ownserp search "rust async"`, with kebab-case flags, `--args` for the whole argument object or `-` for stdin, `--summary` for the one-line text, and `--profile` and `--ledger-dir`. A failed call exits with the code of its error class.
@@ -52,6 +53,7 @@ The minimum supported Rust version is 1.89. Raising it is recorded in this file 
 ### Changed
 
 - The release workflow cancels the other builds when one fails, limits build jobs to 15 minutes and the release job to 10, and keeps build artifacts for 7 days.
+- **Breaking:** every search asks for US English, `gl=us` and `hl=en`, unless the call sets them. Before, neither was sent, so Serper and Google picked.
 - `batch` reserves and estimates the single price of each query, not three times it, because Serper charges the single price: two `search` queries cost 2 credits. The tool description, the skill, and the documents say so.
 - **Breaking:** `serve --http` requires a bearer token by default on every bind, loopback included, because `require_token` now defaults to `true`. With no active store token and no static token it refuses to start and names `ownserp token create <name>`. Set `OWNSERP_REQUIRE_TOKEN=false` or `require_token = false` to run a loopback server open on purpose, with a warning. See UPGRADING.md.
 - **Breaking:** the tools have plain names: `serper_search` is now `search`, `serper_images` is `images`, `serper_news` is `news`, `serper_places` is `places`, `serper_maps` is `maps`, `serper_videos` is `videos`, `serper_shopping` is `shopping`, `serper_scholar` is `scholar`, `serper_patents` is `patents`, `serper_autocomplete` is `autocomplete`, `serper_reviews` is `reviews`, `serper_lens` is `lens`, `serper_scrape` is `scrape`, `serper_locations` is `locations`, `serper_resolve` is `resolve`, `serper_search_batch` is `batch`, `serper_health` is `status`, and `serper_session` is `usage`. A call to an old name is refused with `ownserp.tool_not_found`.
@@ -143,6 +145,10 @@ The minimum supported Rust version is 1.89. Raising it is recorded in this file 
 
 - `sha256.sum` no longer holds an empty line, and the Homebrew formula names a homepage.
 - `scrape` returns the page `title`, which Serper sends under `metadata`.
+- Result text in any script keeps the zero-width joiners that script needs, and joined or styled emoji stay whole. Other invisible characters are still removed.
+- `fields: full` also returns top-level sections it dropped, such as `scrape` `metadata` and `jsonld`.
+- A coordinate or other decimal number keeps every digit Serper sends.
+- A `batch` answer too large for the response keeps every query with its top results. Whole queries, each already billed, were left out from the end.
 - `fields: full` returns every field Serper sends for an item and for the knowledge graph, answer box, and related questions. Fields such as review likes and replies, shopping `originalPrice` and `discount`, `videoUrl`, and a patent `pdfUrl` were dropped.
 - `scholar` returns `versions`, a count, under `fields: full`. It was read as a list and never arrived.
 - A tool command stopped by SIGTERM or SIGHUP keeps its ledger row.

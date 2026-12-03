@@ -127,6 +127,7 @@ expression: contract
           "$ref": "#/$defs/LocationItem"
         }
       },
+      "searchInformation": true,
       "nextPageToken": {
         "type": [
           "string",

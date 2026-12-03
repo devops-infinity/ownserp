@@ -1436,7 +1436,7 @@ expression: document
             "maxLength": 2048
           },
           "gl": {
-            "description": "Two-letter country code the results come from, such as us.",
+            "description": "Two-letter country code the results come from; us when not set.",
             "type": [
               "string",
               "null"
@@ -1446,7 +1446,7 @@ expression: document
             "default": null
           },
           "hl": {
-            "description": "Language code for the results, such as en, fil, or pt-br.",
+            "description": "Language code for the results, such as fil or pt-br; en when not set.",
             "type": [
               "string",
               "null"
@@ -1633,6 +1633,7 @@ expression: document
             }
           },
           "searchParameters": true,
+          "searchInformation": true,
           "nextPageToken": {
             "type": [
               "string",
@@ -1900,7 +1901,7 @@ expression: document
             "maxLength": 2048
           },
           "gl": {
-            "description": "Two-letter country code the results come from, such as us.",
+            "description": "Two-letter country code the results come from; us when not set.",
             "type": [
               "string",
               "null"
@@ -1910,7 +1911,7 @@ expression: document
             "default": null
           },
           "hl": {
-            "description": "Language code for the results, such as en, fil, or pt-br.",
+            "description": "Language code for the results, such as fil or pt-br; en when not set.",
             "type": [
               "string",
               "null"
@@ -2058,6 +2059,7 @@ expression: document
               "$ref": "#/components/schemas/images.output.ImageItem"
             }
           },
+          "searchInformation": true,
           "nextPageToken": {
             "type": [
               "string",
@@ -2228,7 +2230,7 @@ expression: document
             "maxLength": 2048
           },
           "gl": {
-            "description": "Two-letter country code the results come from, such as us.",
+            "description": "Two-letter country code the results come from; us when not set.",
             "type": [
               "string",
               "null"
@@ -2238,7 +2240,7 @@ expression: document
             "default": null
           },
           "hl": {
-            "description": "Language code for the results, such as en, fil, or pt-br.",
+            "description": "Language code for the results, such as fil or pt-br; en when not set.",
             "type": [
               "string",
               "null"
@@ -2386,6 +2388,7 @@ expression: document
               "$ref": "#/components/schemas/news.output.NewsItem"
             }
           },
+          "searchInformation": true,
           "nextPageToken": {
             "type": [
               "string",
@@ -2518,7 +2521,7 @@ expression: document
             "maxLength": 2048
           },
           "gl": {
-            "description": "Two-letter country code the results come from, such as us.",
+            "description": "Two-letter country code the results come from; us when not set.",
             "type": [
               "string",
               "null"
@@ -2528,7 +2531,7 @@ expression: document
             "default": null
           },
           "hl": {
-            "description": "Language code for the results, such as en, fil, or pt-br.",
+            "description": "Language code for the results, such as fil or pt-br; en when not set.",
             "type": [
               "string",
               "null"
@@ -2676,6 +2679,7 @@ expression: document
               "$ref": "#/components/schemas/places.output.PlaceItem"
             }
           },
+          "searchInformation": true,
           "nextPageToken": {
             "type": [
               "string",
@@ -2883,7 +2887,7 @@ expression: document
             "maxLength": 2048
           },
           "gl": {
-            "description": "Two-letter country code the results come from, such as us.",
+            "description": "Two-letter country code the results come from; us when not set.",
             "type": [
               "string",
               "null"
@@ -2893,7 +2897,7 @@ expression: document
             "default": null
           },
           "hl": {
-            "description": "Language code for the results, such as en, fil, or pt-br.",
+            "description": "Language code for the results, such as fil or pt-br; en when not set.",
             "type": [
               "string",
               "null"
@@ -3041,6 +3045,7 @@ expression: document
               "$ref": "#/components/schemas/maps.output.PlaceItem"
             }
           },
+          "searchInformation": true,
           "nextPageToken": {
             "type": [
               "string",
@@ -3248,7 +3253,7 @@ expression: document
             "maxLength": 2048
           },
           "gl": {
-            "description": "Two-letter country code the results come from, such as us.",
+            "description": "Two-letter country code the results come from; us when not set.",
             "type": [
               "string",
               "null"
@@ -3258,7 +3263,7 @@ expression: document
             "default": null
           },
           "hl": {
-            "description": "Language code for the results, such as en, fil, or pt-br.",
+            "description": "Language code for the results, such as fil or pt-br; en when not set.",
             "type": [
               "string",
               "null"
@@ -3406,6 +3411,7 @@ expression: document
               "$ref": "#/components/schemas/videos.output.VideoItem"
             }
           },
+          "searchInformation": true,
           "nextPageToken": {
             "type": [
               "string",
@@ -3556,7 +3562,7 @@ expression: document
             "maxLength": 2048
           },
           "gl": {
-            "description": "Two-letter country code the results come from, such as us.",
+            "description": "Two-letter country code the results come from; us when not set.",
             "type": [
               "string",
               "null"
@@ -3566,7 +3572,7 @@ expression: document
             "default": null
           },
           "hl": {
-            "description": "Language code for the results, such as en, fil, or pt-br.",
+            "description": "Language code for the results, such as fil or pt-br; en when not set.",
             "type": [
               "string",
               "null"
@@ -3714,6 +3720,7 @@ expression: document
               "$ref": "#/components/schemas/shopping.output.ShoppingItem"
             }
           },
+          "searchInformation": true,
           "nextPageToken": {
             "type": [
               "string",
@@ -3867,7 +3874,7 @@ expression: document
             "maxLength": 2048
           },
           "gl": {
-            "description": "Two-letter country code the results come from, such as us.",
+            "description": "Two-letter country code the results come from; us when not set.",
             "type": [
               "string",
               "null"
@@ -3877,7 +3884,7 @@ expression: document
             "default": null
           },
           "hl": {
-            "description": "Language code for the results, such as en, fil, or pt-br.",
+            "description": "Language code for the results, such as fil or pt-br; en when not set.",
             "type": [
               "string",
               "null"
@@ -4025,6 +4032,7 @@ expression: document
               "$ref": "#/components/schemas/scholar.output.ScholarItem"
             }
           },
+          "searchInformation": true,
           "nextPageToken": {
             "type": [
               "string",
@@ -4185,7 +4193,7 @@ expression: document
             "maxLength": 2048
           },
           "gl": {
-            "description": "Two-letter country code the results come from, such as us.",
+            "description": "Two-letter country code the results come from; us when not set.",
             "type": [
               "string",
               "null"
@@ -4195,7 +4203,7 @@ expression: document
             "default": null
           },
           "hl": {
-            "description": "Language code for the results, such as en, fil, or pt-br.",
+            "description": "Language code for the results, such as fil or pt-br; en when not set.",
             "type": [
               "string",
               "null"
@@ -4343,6 +4351,7 @@ expression: document
               "$ref": "#/components/schemas/patents.output.PatentItem"
             }
           },
+          "searchInformation": true,
           "nextPageToken": {
             "type": [
               "string",
@@ -4512,7 +4521,7 @@ expression: document
             "maxLength": 2048
           },
           "gl": {
-            "description": "Two-letter country code the results come from, such as us.",
+            "description": "Two-letter country code the results come from; us when not set.",
             "type": [
               "string",
               "null"
@@ -4522,7 +4531,7 @@ expression: document
             "default": null
           },
           "hl": {
-            "description": "Language code for the results, such as en, fil, or pt-br.",
+            "description": "Language code for the results, such as fil or pt-br; en when not set.",
             "type": [
               "string",
               "null"
@@ -4593,6 +4602,7 @@ expression: document
               "$ref": "#/components/schemas/autocomplete.output.Suggestion"
             }
           },
+          "searchInformation": true,
           "nextPageToken": {
             "type": [
               "string",
@@ -4701,7 +4711,7 @@ expression: document
             "default": null
           },
           "gl": {
-            "description": "Two-letter country code the results come from, such as us.",
+            "description": "Two-letter country code the results come from; us when not set.",
             "type": [
               "string",
               "null"
@@ -4711,7 +4721,7 @@ expression: document
             "default": null
           },
           "hl": {
-            "description": "Language code for the results, such as en, fil, or pt-br.",
+            "description": "Language code for the results, such as fil or pt-br; en when not set.",
             "type": [
               "string",
               "null"
@@ -4816,6 +4826,7 @@ expression: document
               "$ref": "#/components/schemas/reviews.output.ReviewItem"
             }
           },
+          "searchInformation": true,
           "nextPageToken": {
             "type": [
               "string",
@@ -4943,7 +4954,7 @@ expression: document
             "maxLength": 2048
           },
           "gl": {
-            "description": "Two-letter country code the results come from, such as us.",
+            "description": "Two-letter country code the results come from; us when not set.",
             "type": [
               "string",
               "null"
@@ -4953,7 +4964,7 @@ expression: document
             "default": null
           },
           "hl": {
-            "description": "Language code for the results, such as en, fil, or pt-br.",
+            "description": "Language code for the results, such as fil or pt-br; en when not set.",
             "type": [
               "string",
               "null"
@@ -5016,6 +5027,7 @@ expression: document
               "$ref": "#/components/schemas/lens.output.LensItem"
             }
           },
+          "searchInformation": true,
           "nextPageToken": {
             "type": [
               "string",
@@ -5367,6 +5379,7 @@ expression: document
               "$ref": "#/components/schemas/locations.output.LocationItem"
             }
           },
+          "searchInformation": true,
           "nextPageToken": {
             "type": [
               "string",

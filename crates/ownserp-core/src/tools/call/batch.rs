@@ -90,7 +90,8 @@ pub(super) async fn batch(
             .get("entries")
             .and_then(Value::as_array)
             .map_or(total_queries, Vec::len);
-        batch_summary(delivered_queries, total_queries, &cost)
+        let clipped = delivered.get("truncated").and_then(Value::as_bool) == Some(true);
+        batch_summary(delivered_queries, total_queries, clipped, &cost)
     })
 }
 
@@ -120,6 +121,7 @@ fn batch_entries(
     entries.extend(missing.into_iter().map(|query| BatchEntry {
         query: Some(query),
         results: Vec::new(),
+        search_information: None,
         error: Some(NO_ENTRY.to_owned()),
     }));
     entries
@@ -142,7 +144,7 @@ fn batch_entry(query_response: &Value, endpoint: Endpoint, preset: Preset) -> Ba
         .and_then(|params| params.get("q"))
         .and_then(Value::as_str)
         .map(text::sanitize);
-    let (results, error) = match project(endpoint, query_response, preset) {
+    let (results, search_information, error) = match project(endpoint, query_response, preset) {
         Ok(projection) => (
             projection
                 .envelope
@@ -150,10 +152,12 @@ fn batch_entry(query_response: &Value, endpoint: Endpoint, preset: Preset) -> Ba
                 .and_then(Value::as_array)
                 .cloned()
                 .unwrap_or_default(),
+            projection.envelope.get("searchInformation").cloned(),
             None,
         ),
         Err(error) => (
             Vec::new(),
+            None,
             Some(text::cap(&error.to_string(), MESSAGE_CHARS).0),
         ),
     };
@@ -167,11 +171,12 @@ fn batch_entry(query_response: &Value, endpoint: Endpoint, preset: Preset) -> Ba
     BatchEntry {
         query,
         results,
+        search_information,
         error,
     }
 }
 
-fn batch_summary(delivered: usize, total: usize, cost: &CostInfo) -> String {
+fn batch_summary(delivered: usize, total: usize, clipped: bool, cost: &CostInfo) -> String {
     let mut line = format!(
         "{} queries; cost: {} credits ({})",
         delivered,
@@ -183,6 +188,10 @@ fn batch_summary(delivered: usize, total: usize, cost: &CostInfo) -> String {
             "; {} queries were left out to fit the response budget: re-run them in a smaller batch",
             total - delivered
         ));
+    } else if clipped {
+        line.push_str(
+            "; clipped to fit the response budget: each query keeps its top results, so run fewer queries to see them all",
+        );
     }
     line
 }
@@ -259,6 +268,22 @@ mod tests {
     }
 
     #[test]
+    fn a_rewritten_query_is_named_on_its_entry_except_under_minimal() {
+        let response = serde_json::json!({
+            "searchParameters": {"q": "teh"},
+            "searchInformation": {"showingResultsFor": "the"},
+            "organic": []
+        });
+        let entry = batch_entry(&response, Endpoint::Search, Preset::Standard);
+        assert_eq!(
+            entry.search_information,
+            Some(serde_json::json!({"showingResultsFor": "the"}))
+        );
+        let entry = batch_entry(&response, Endpoint::Search, Preset::Minimal);
+        assert_eq!(entry.search_information, None);
+    }
+
+    #[test]
     fn a_failed_query_carries_its_own_error_and_the_rest_keep_their_results() {
         let responses = vec![
             serde_json::json!({"searchParameters": {"q": "a"}, "organic": [{"title": "one", "link": "l", "position": 1}]}),
@@ -311,9 +336,10 @@ mod tests {
             cached_age_secs: None,
         };
         assert_eq!(
-            batch_summary(2, 2, &cost),
+            batch_summary(2, 2, false, &cost),
             "2 queries; cost: 6 credits (usd unknown)"
         );
-        assert!(batch_summary(1, 3, &cost).contains("; 2 queries were left out"));
+        assert!(batch_summary(1, 3, true, &cost).contains("; 2 queries were left out"));
+        assert!(batch_summary(3, 3, true, &cost).contains("each query keeps its top results"));
     }
 }

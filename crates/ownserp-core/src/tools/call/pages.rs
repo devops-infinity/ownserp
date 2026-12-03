@@ -51,7 +51,13 @@ pub(super) async fn scrape(
         credits_estimated: actual.unwrap_or(reserved),
         ..attempt.success(actual, 0)
     };
-    let shaping = shaped(&output).and_then(Payload::fitted);
+    let preset = args.preset();
+    let shaping = shaped(&output).and_then(|mut value| {
+        if preset == Preset::Full {
+            projection::add_unmapped_page_fields(&raw, &mut value);
+        }
+        Payload::fitted(value)
+    });
     let payload = kept_or_recorded(ctx, paid.clone(), &mut reservation, shaping).await?;
     append_call_or_log(
         ctx,
@@ -68,6 +74,7 @@ pub(super) async fn scrape(
         scrape_summary(delivered, &cost)
     })
 }
+use crate::types::Preset;
 
 fn scrape_summary(delivered: &Value, cost: &CostInfo) -> String {
     let markdown_chars = delivered
