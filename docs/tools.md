@@ -108,7 +108,7 @@ Every result is a JSON object with:
 
 - `results`: the list of items. `scrape`, `batch`, `status`, and `usage` have none.
 - `cost`: `credits` for this call, `usd` when the rate is known, `sessionCredits` and `sessionUsd` for the ledger chain so far, and `cacheHit` and `cachedAgeSecs` on a cache hit. Every result except `usage` carries it.
-- `truncated`: `true` when the answer was clipped.
+- `truncated`: `true` when the answer was clipped or long text was shortened. `status` and `usage` have no such field.
 - `nextPageToken`: the cursor for the next page, when Serper sends one.
 
 `search` adds `knowledgeGraph`, `answerBox`, `peopleAlsoAsk`, `relatedSearches`, and `searchParameters` when Serper sends them. `scrape` returns `markdown`, `text`, `title`, `credits`, and the lists it was asked for. `images` and `links` are lists of strings. Each `videos` entry is a string or an object, as Serper sends it. `batch` returns `entries`, each with its `query`, `results`, and `error`. `resolve` returns `results` with `link` and `resolved`, plus `retryAfter`. `usage` returns `calls`, `credits`, `usd`, `tokens`, `tokensSaved`, `cacheHits`, `perTool`, `budgetCredits`, `budgetRemaining`, `liveBalance`, `liveBalanceError`, and a `ledger` object with `healthy`, `queued`, `queuedOldestSecs`, `lost`, `lostCredits`, and `creditsStale`. `calls` leaves out the `abandoned` rows and the `rows_lost` marker rows, whose credits still count in `credits`, and `perTool` lists them under the tools `abandoned` and `ledger`. `creditsStale` is `true` when the totals are the last known snapshot or the other processes' claims could not be read.
@@ -117,7 +117,7 @@ Every result is a JSON object with:
 
 - `minimal` keeps the title, the link, the rank, and the one field that matters most for the kind, such as the price or the date.
 - `standard`, the default, adds the snippet capped at 300 characters, the date, and the search sections.
-- `full` adds every other field Serper sends: on each item, in the search sections, and at the top level, such as `scrape` page `metadata` and `jsonld`.
+- `full` adds every other field Serper sends: on each item, in the search sections, and at the top level, such as `scrape` page `metadata` and `jsonld`. A `batch` entry is the exception: it holds its results and `searchInformation`, with no search sections. When an answer is too large, unmapped top-level sections are the first to go, before results or page text.
 
 When Google rewrites a query, `searchInformation` says which query the results answer, in `showingResultsFor`. It comes back under `standard` and `full`, and on each `batch` entry.
 

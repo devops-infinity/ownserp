@@ -5,6 +5,27 @@ use serde_json::Value;
 use crate::text::cap;
 
 const SHRINK_ITEM_BUDGET: usize = 20;
+// Every other top-level key of a content answer is an unmapped section that fields=full passed on.
+const SHAPED_KEYS: [&str; 18] = [
+    "results",
+    "cost",
+    "truncated",
+    "status",
+    "info",
+    "markdown",
+    "text",
+    "title",
+    "credits",
+    "images",
+    "links",
+    "videos",
+    "nextPageToken",
+    "searchInformation",
+    "peopleAlsoAsk",
+    "relatedSearches",
+    "retryAfter",
+    "entries",
+];
 
 struct ByteCount(usize);
 
@@ -45,6 +66,10 @@ pub(crate) fn fit_to_budget(mut envelope: Value, max_bytes: usize) -> Value {
         return envelope;
     }
     drop_secondary(&mut envelope);
+    if fits_budget(&envelope, max_bytes) {
+        return envelope;
+    }
+    drop_unmapped_sections(&mut envelope);
     cap_videos(&mut envelope, max_bytes);
     let size = byte_len(&envelope);
     if within(size, max_bytes) {
@@ -103,13 +128,29 @@ fn shrink_sections(value: &mut Value, string_budget: usize) {
 
 fn shrink_result_items(value: &mut Value, string_budget: usize) {
     if let Some(map) = value.as_object_mut() {
-        for key in ["results", "entries"] {
-            if let Some(items) = map.get_mut(key).and_then(Value::as_array_mut) {
-                for item in items.iter_mut() {
-                    shrink_nested(item, string_budget, SHRINK_ITEM_BUDGET);
-                }
+        if let Some(items) = map.get_mut("results").and_then(Value::as_array_mut) {
+            for item in items.iter_mut() {
+                shrink_nested(item, string_budget, SHRINK_ITEM_BUDGET);
             }
         }
+        // How many results a batch entry keeps is decided evenly later, so none is capped here.
+        let entries = map.get_mut("entries").and_then(Value::as_array_mut);
+        for entry in entries.into_iter().flatten() {
+            let results = entry.get_mut("results").and_then(Value::as_array_mut);
+            for result in results.into_iter().flatten() {
+                shrink_nested(result, string_budget, SHRINK_ITEM_BUDGET);
+            }
+        }
+    }
+}
+
+fn drop_unmapped_sections(value: &mut Value) {
+    if let Some(map) = value.as_object_mut()
+        && ["results", "markdown", "text"]
+            .iter()
+            .any(|key| map.contains_key(*key))
+    {
+        map.retain(|key, _| SHAPED_KEYS.contains(&key.as_str()));
     }
 }
 
@@ -646,6 +687,44 @@ mod tests {
             one_more + 100 * 600 > MAX_RESULT_BYTES,
             "room for another result was left unused: {share}"
         );
+    }
+
+    #[test]
+    fn a_batch_entry_keeps_as_many_results_as_fit_not_a_fixed_twenty() {
+        let entries: Vec<Value> = (0..2)
+            .map(|index| {
+                let results: Vec<Value> = (0..100)
+                    .map(|rank| serde_json::json!({"position": rank, "snippet": "s".repeat(1600)}))
+                    .collect();
+                serde_json::json!({"query": format!("q{index}"), "results": results})
+            })
+            .collect();
+        let value = serde_json::json!({"entries": entries, "cost": {"credits": 4}});
+        let fitted = fit_to_budget(value, MAX_RESULT_BYTES);
+        let kept = fitted
+            .pointer("/entries/0/results")
+            .and_then(Value::as_array)
+            .map_or(0, Vec::len);
+        assert!(kept > 60, "only {kept} results were kept");
+        assert!(serde_json::to_vec(&fitted).expect("serialize").len() <= MAX_RESULT_BYTES);
+    }
+
+    #[test]
+    fn unmapped_sections_go_before_the_page_text_is_cut() {
+        let rows: Vec<Value> = (0..20)
+            .map(|_| serde_json::json!(["x".repeat(4096), "y".repeat(4096)]))
+            .collect();
+        let value = serde_json::json!({
+            "markdown": "m".repeat(200_000),
+            "jsonld": {"rows": rows},
+            "metadata": {"title": "t"},
+            "cost": {"credits": 2}
+        });
+        let fitted = fit_to_budget(value, MAX_RESULT_BYTES);
+        let markdown = fitted.get("markdown").and_then(Value::as_str);
+        assert_eq!(markdown.map(str::len), Some(200_000));
+        assert!(fitted.get("jsonld").is_none() && fitted.get("metadata").is_none());
+        assert_eq!(fitted.get("truncated"), Some(&Value::Bool(true)));
     }
 
     #[test]

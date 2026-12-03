@@ -1,10 +1,10 @@
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use serde_json::Value;
 
 use crate::capped_body::{CappedBody, read_body_capped};
-use crate::config::process_env;
+use crate::config::{config_dir_from, data_dir_from, process_env};
 use crate::error::{Error, GITHUB_RETRY_REMEDY, Result, code};
 
 const OWNER: &str = "devops-infinity";
@@ -14,6 +14,8 @@ const LATEST_URL: &str = "https://api.github.com/repos/{owner}/{repo}/releases/l
 const TIMEOUT_SECS: u64 = 10;
 const CONNECT_TIMEOUT_SECS: u64 = 5;
 const MAX_BODY_BYTES: usize = 64 * 1024;
+const SHELL_INSTALLER: &str = "curl --proto '=https' --tlsv1.2 -LsSf https://github.com/devops-infinity/ownserp/releases/latest/download/ownserp-installer.sh | sh";
+const WINDOWS_INSTALLER: &str = "powershell -ExecutionPolicy Bypass -c \"irm https://github.com/devops-infinity/ownserp/releases/latest/download/ownserp-installer.ps1 | iex\"";
 const UNUSABLE_ANSWER_REMEDY: &str = "Check https://www.githubstatus.com, or read the latest release at https://github.com/devops-infinity/ownserp/releases.";
 
 /// Result of comparing this build with the latest GitHub release.
@@ -127,6 +129,7 @@ async fn check_within(
         crate::VERSION,
         &current_exe(),
         in_container,
+        installer_prefix(&process_env).as_deref(),
     ))
 }
 
@@ -168,6 +171,7 @@ fn describe(
     current: &str,
     executable: &Path,
     in_container: bool,
+    installer_prefix: Option<&Path>,
 ) -> UpdateStatus {
     let latest = tag.and_then(release_tag);
     let update_available = latest
@@ -177,7 +181,7 @@ fn describe(
         current: current.to_owned(),
         latest,
         update_available,
-        command: upgrade_command(executable, in_container),
+        command: upgrade_command(executable, in_container, installer_prefix),
     }
 }
 
@@ -205,7 +209,32 @@ fn parse_version(text: &str) -> Option<(u64, u64, u64)> {
     Some((major, minor, patch))
 }
 
-fn upgrade_command(executable: &Path, container: bool) -> Option<&'static str> {
+// The shell and PowerShell installers record where they put the binary in this receipt.
+fn installer_prefix(env: &impl Fn(&str) -> Option<String>) -> Option<PathBuf> {
+    let folder = if cfg!(windows) {
+        data_dir_from(env)
+    } else {
+        config_dir_from(env)
+    }?;
+    let receipt = std::fs::read(folder.join("ownserp-receipt.json")).ok()?;
+    let receipt: Value = serde_json::from_slice(&receipt).ok()?;
+    receipt
+        .get("install_prefix")
+        .and_then(Value::as_str)
+        .map(PathBuf::from)
+}
+
+fn put_there_by_installer(executable: &Path, prefix: &Path) -> bool {
+    let folder = executable.parent();
+    folder == Some(prefix)
+        || folder.is_some_and(|folder| folder.ends_with("bin") && folder.parent() == Some(prefix))
+}
+
+fn upgrade_command(
+    executable: &Path,
+    container: bool,
+    installer_prefix: Option<&Path>,
+) -> Option<&'static str> {
     if container {
         return Some(
             "docker pull ghcr.io/devops-infinity/ownserp:latest, then restart the container",
@@ -214,6 +243,13 @@ fn upgrade_command(executable: &Path, container: bool) -> Option<&'static str> {
     let path = executable.to_string_lossy();
     if path.contains("/Cellar/") || path.contains("homebrew") || path.contains("linuxbrew") {
         return Some("brew upgrade ownserp");
+    }
+    if installer_prefix.is_some_and(|prefix| put_there_by_installer(executable, prefix)) {
+        return Some(if cfg!(windows) {
+            WINDOWS_INSTALLER
+        } else {
+            SHELL_INSTALLER
+        });
     }
     if path.contains("/.cargo/bin/") {
         return Some("cargo install --locked ownserp");
@@ -249,6 +285,7 @@ mod tests {
             current,
             Path::new("/usr/local/bin/ownserp"),
             false,
+            None,
         )
     }
 
@@ -385,7 +422,14 @@ mod tests {
                 "command": null,
             })
         );
-        let unread = describe(None, "2.0.0", Path::new("/usr/local/bin/ownserp"), true).to_json();
+        let unread = describe(
+            None,
+            "2.0.0",
+            Path::new("/usr/local/bin/ownserp"),
+            true,
+            None,
+        )
+        .to_json();
         assert_eq!(unread["latest"], Value::Null);
         assert_eq!(unread["updateAvailable"], false);
         assert_eq!(
@@ -471,26 +515,59 @@ mod tests {
         assert_eq!(
             upgrade_command(
                 Path::new("/opt/homebrew/Cellar/ownserp/2.0.0/bin/ownserp"),
-                false
+                false,
+                None
             ),
             Some("brew upgrade ownserp")
         );
         assert_eq!(
-            upgrade_command(Path::new("/home/someone/.cargo/bin/ownserp"), false),
+            upgrade_command(Path::new("/home/someone/.cargo/bin/ownserp"), false, None),
             Some("cargo install --locked ownserp")
         );
         assert_eq!(
-            upgrade_command(Path::new("/usr/lib/node_modules/.bin/ownserp"), false),
+            upgrade_command(Path::new("/usr/lib/node_modules/.bin/ownserp"), false, None),
             Some("npm install -g @devops-infinity/ownserp")
         );
         assert_eq!(
-            upgrade_command(Path::new("/usr/local/bin/ownserp"), false),
+            upgrade_command(Path::new("/usr/local/bin/ownserp"), false, None),
             None
         );
         assert_eq!(
-            upgrade_command(Path::new("/usr/local/bin/ownserp"), true),
+            upgrade_command(Path::new("/usr/local/bin/ownserp"), true, None),
             Some("docker pull ghcr.io/devops-infinity/ownserp:latest, then restart the container")
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_copy_the_installer_put_there_is_upgraded_by_the_installer() {
+        let executable = Path::new("/home/someone/.cargo/bin/ownserp");
+        for prefix in ["/home/someone/.cargo", "/home/someone/.cargo/bin"] {
+            assert_eq!(
+                upgrade_command(executable, false, Some(Path::new(prefix))),
+                Some(SHELL_INSTALLER),
+                "{prefix}"
+            );
+        }
+        assert_eq!(
+            upgrade_command(executable, false, Some(Path::new("/opt/elsewhere"))),
+            Some("cargo install --locked ownserp")
+        );
+        let scratch = crate::scratch_dir::ScratchDir::new("install-receipt");
+        let folder = scratch.path().join("ownserp");
+        std::fs::create_dir_all(&folder).expect("folder");
+        std::fs::write(
+            folder.join("ownserp-receipt.json"),
+            r#"{"install_prefix":"/home/someone/.cargo"}"#,
+        )
+        .expect("receipt");
+        let home = scratch.path().display().to_string();
+        let env = move |name: &str| (name == "XDG_CONFIG_HOME").then(|| home.clone());
+        assert_eq!(
+            installer_prefix(&env),
+            Some(PathBuf::from("/home/someone/.cargo"))
+        );
+        assert_eq!(installer_prefix(&|_| None), None);
     }
 
     #[test]

@@ -15,13 +15,15 @@ use crate::cache::{CachedBody, Joined};
 use crate::cost::Endpoint;
 use crate::error::{Error, Result};
 use crate::ledger::{CallRecord, CallStatus, Reservation};
-use crate::projection::{self, SearchSections};
+use crate::projection::{self, MAX_RESULT_BYTES, SearchSections};
 use crate::response::{Envelope, ListOutput};
 use crate::text;
 use crate::tools::args::{LensArgs, MAX_IDENTIFIER_CHARS, PresentedArgs, ReviewsArgs, SearchArgs};
 use crate::types::{Preset, TextMode};
 
 const CLIPPED_NOTE: &str = "; clipped to fit the response budget: lower num, narrow the query, or use fields=minimal to see the rest";
+const SHORTENED_NOTE: &str =
+    "; long text or related lists are shortened: use fields=full to see them whole";
 // The server's deadline starts before the call's, and the paid answer still has to be recorded.
 const RESOLVE_DEADLINE_MARGIN: Duration = Duration::from_secs(5);
 
@@ -201,6 +203,7 @@ struct SummaryInputs {
     charged: u32,
     usd: Option<f64>,
     cached: bool,
+    over_budget: bool,
 }
 
 async fn search_and_record(
@@ -218,6 +221,7 @@ async fn search_and_record(
     let mut fetched = fetch_or_join(ctx, &plan, &attempt, cancellation).await?;
     let booking = Booking::new(attempt, &fetched);
     let projection = project_or_record_failure(ctx, &plan, &booking, &mut fetched).await?;
+    let whole_bytes = measure(&projection.envelope)?;
     let shaping = Payload::fitted(projection.envelope);
     let fitted =
         kept_or_recorded(ctx, booking.record(0), &mut fetched.reservation, shaping).await?;
@@ -235,6 +239,7 @@ async fn search_and_record(
         charged: booking.charged,
         usd: cost.usd,
         cached: booking.cache_hit,
+        over_budget: whole_bytes.saturating_add(measure(&shaped(&cost)?)?) > MAX_RESULT_BYTES,
     };
     deliver(fitted, &cost, plan.mode, |delivered| {
         render_search(delivered, &inputs)
@@ -321,7 +326,11 @@ fn render_search(delivered: &Value, inputs: &SummaryInputs) -> String {
         .unwrap_or(false);
     let mut line = projection::summary_text(count, top.as_deref(), inputs.charged, inputs.usd);
     if clipped {
-        line.push_str(CLIPPED_NOTE);
+        line.push_str(if inputs.over_budget {
+            CLIPPED_NOTE
+        } else {
+            SHORTENED_NOTE
+        });
     }
     if let Some(token) = inputs.next_token.as_deref().map(text::sanitize)
         && token.chars().count() <= MAX_IDENTIFIER_CHARS
@@ -405,7 +414,12 @@ struct Shaped {
 }
 
 pub(super) fn project(endpoint: Endpoint, raw: &Value, preset: Preset) -> Result<Projection> {
-    let sections = projection::search_sections(raw, preset);
+    // Only a web search shows these, so only a web search may be marked as shortened by them.
+    let sections = if endpoint == Endpoint::Search {
+        projection::search_sections(raw, preset)
+    } else {
+        SearchSections::default()
+    };
     let truncated = sections.truncated;
     let shaped = shape(endpoint, raw, preset, sections)?;
     let next_token = raw
@@ -574,6 +588,7 @@ mod tests {
                 charged: 1,
                 usd: None,
                 cached: false,
+                over_budget: false,
             };
             render_search(&serde_json::json!({}), &inputs)
         };
@@ -600,6 +615,31 @@ mod tests {
     }
 
     #[test]
+    fn a_shortened_answer_is_not_called_clipped_and_other_tools_ignore_search_sections() {
+        let inputs = SummaryInputs {
+            result_count: 1,
+            top_title: None,
+            next_token: None,
+            charged: 1,
+            usd: None,
+            cached: false,
+            over_budget: false,
+        };
+        let line = render_search(&serde_json::json!({"truncated": true}), &inputs);
+        assert!(line.contains(SHORTENED_NOTE), "{line}");
+        assert!(!line.contains(CLIPPED_NOTE), "{line}");
+        let raw = serde_json::json!({
+            "news": [{"title": "n", "link": "l"}],
+            "relatedSearches": (0..9).map(|i| serde_json::json!({"query": i.to_string()})).collect::<Vec<_>>()
+        });
+        let projected = project(Endpoint::News, &raw, Preset::Standard).expect("news");
+        assert_eq!(
+            projected.envelope.get("truncated"),
+            Some(&Value::Bool(false))
+        );
+    }
+
+    #[test]
     fn reviews_and_lens_share_one_uncached_plan_at_the_base_price() {
         let plan = bypass_plan(
             Endpoint::Lens,
@@ -622,6 +662,7 @@ mod tests {
             charged: 0,
             usd: Some(0.0),
             cached: true,
+            over_budget: true,
         };
         let delivered = serde_json::json!({"results": [{"title": "kept"}], "truncated": true});
         let line = render_search(&delivered, &inputs);

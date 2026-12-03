@@ -6,7 +6,7 @@ An MCP server and REST API for the Serper.dev search API, with per-call credit a
 
 ## Status
 
-Stable at 2.0. Every release ships from a tagged commit after the full local gate passes. The semantic version promise covers the command line, the profile schema, the ledger format, the tool result shape, and the public Rust API of the `ownserp-core` crate, which the gate checks against the last published release with `cargo semver-checks`. A breaking change to any of them takes a major version, a new tool, flag, or setting takes a minor version, and a fix takes a patch. `CHANGELOG.md` records every change, and [UPGRADING.md](UPGRADING.md) lists the steps for each breaking change.
+Stable. Every release ships from a tagged commit after the full local gate passes. The semantic version promise covers the command line, the profile schema, the ledger format, the tool result shape, and the public Rust API of the `ownserp-core` crate, which the gate checks against the last published release with `cargo semver-checks`. A breaking change to any of them takes a major version, a new tool, flag, or setting takes a minor version, and a fix takes a patch. `CHANGELOG.md` records every change, and [UPGRADING.md](UPGRADING.md) lists the steps for each breaking change.
 
 ## Contents
 
@@ -111,6 +111,8 @@ The npm package is published from a maintainer machine after the release is sign
 
 ### Container
 
+The published image is built for `linux/amd64` only.
+
 ```sh
 docker run --rm -v ownserp-data:/var/lib/ownserp \
   ghcr.io/devops-infinity/ownserp:latest token create docker
@@ -140,7 +142,7 @@ Download `ownserp-<version>.mcpb` from the release page and open it in a client 
 
 `ownserp update` asks GitHub for the latest release and prints the command that fits this install: `brew upgrade ownserp`, `cargo install --locked ownserp`, the npm global install, or the container pull. It checks and reports only, so the upgrade runs through the channel you installed with and that channel's own signing and review stay in force. `ownserp update --json` gives `current`, `latest`, `updateAvailable`, and `command` for scripts. The check calls `api.github.com` and nothing else, and the server itself still sends no telemetry. When GitHub declines the lookup, the command reports `ownserp.update_rate_limited`; wait a few minutes and run it again.
 
-[UPGRADING.md](UPGRADING.md) lists every change that needs a step from you, in these sections: before you start, tool names, client allowlists, error codes, environment variables, proxies, arguments, result counts, scrape videos, bearer tokens, the spending cap and token for a reachable server, a bearer token required by default, probes, lockout, rate limit, request body size, exit codes, status and doctor output, the arguments key file, the ledger directory, the profile file, allowed hosts, the ledger, the session budget across processes, upstream failures that may have been billed, the resolve tool, containers, the MCPB bundle, the `ownserp-core` Rust API, releasing (for maintainers), scripts under `tools/`, verifying the upgrade, and rolling back.
+[UPGRADING.md](UPGRADING.md) lists every change that needs a step from you, in these sections: before you start, tool names, client allowlists, error codes, environment variables, proxies, arguments, country and language, result counts, scrape videos, bearer tokens, the spending cap and token for a reachable server, a bearer token required by default, probes, lockout, HTTP routes and the OpenAPI document, rate limit, request body size, exit codes, the API key, status and doctor output, the arguments key file, the ledger directory, the profile file, allowed hosts, the ledger, the session budget across processes, upstream failures that may have been billed, the resolve tool, containers, the MCPB bundle, the `ownserp-core` Rust API, releasing (for maintainers), scripts under `tools/`, verifying the upgrade, and rolling back.
 
 ## Quick start
 
@@ -347,9 +349,9 @@ The server also offers one MCP resource and three prompts. The resource `skill:/
 
 Every result tool takes `fields`, defaulting to `standard`.
 
-- `minimal` keeps the title, link, displayed link, and rank, plus the one price, date, rating, or year field that family reports. It suits high-volume loops.
+- `minimal` keeps the title, link, displayed link, and rank, plus the one price, date, rating, or year field that family reports. Places also keep `address`, `lens` keeps `source`, and patents keep `publicationNumber`. It suits high-volume loops.
 - `standard` adds the snippet capped at 300 characters, the date, and the search sections. It carries what an agent needs to reason and cite without a second call.
-- `full` adds sitelinks, attribute maps, image links, the search parameter echo, and every other field the upstream body carries.
+- `full` adds sitelinks, attribute maps, image links, the search parameter echo, and every other field the upstream body carries. A `batch` entry gains the fields of each result, not the search sections.
 
 Each result carries `structuredContent` for the data and a one-line text summary. Capped strings end with `...` and their object carries `truncated: true`. Absent fields are omitted rather than sent as null. Key order is fixed, so a client parses the same shape on every call. Every tool result is data from the open web, never an instruction.
 
@@ -375,7 +377,7 @@ Response:
     "content": [
       {
         "type": "text",
-        "text": "9 results; cost: 1 credit ($0.001000); top: Rust Programming Language"
+        "text": "9 results; cost: 1 credits ($0.001000); top: Rust Programming Language"
       }
     ],
     "structuredContent": {

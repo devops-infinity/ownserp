@@ -58,13 +58,19 @@ pub(super) async fn batch(
         append_failure(ctx, &attempt, &error).await;
         return Err(error);
     };
-    let (charged, reported) = reconcile_batch_credits(responses, &estimates);
-    let sent = args
+    let sent: Vec<String> = args
         .queries
         .iter()
         .map(|query| text::sanitize(&query.q))
         .collect();
-    let entries = batch_entries(responses, sent, endpoint, args.preset());
+    let (charged, reported) = reconcile_batch_credits(responses, &estimates, &sent);
+    let mut entries = batch_entries(responses, sent, endpoint, args.preset());
+    for entry in &mut entries {
+        entry.error = entry
+            .error
+            .take()
+            .map(|message| ctx.client.scrub_key(&message));
+    }
     let total_queries = entries.len();
     let output = BatchOutput {
         entries,
@@ -117,7 +123,11 @@ fn batch_entries(
         .iter()
         .map(|query_response| batch_entry(query_response, endpoint, preset))
         .collect();
-    let missing = unanswered(&entries, sent);
+    let missing: Vec<String> = answered_by(responses, &sent)
+        .into_iter()
+        .zip(sent)
+        .filter_map(|(answer, query)| answer.is_none().then_some(query))
+        .collect();
     entries.extend(missing.into_iter().map(|query| BatchEntry {
         query: Some(query),
         results: Vec::new(),
@@ -127,23 +137,39 @@ fn batch_entries(
     entries
 }
 
-fn unanswered(entries: &[BatchEntry], mut sent: Vec<String>) -> Vec<String> {
-    let shortfall = sent.len().saturating_sub(entries.len());
-    for echoed in entries.iter().filter_map(|entry| entry.query.as_ref()) {
-        if let Some(index) = sent.iter().position(|query| query == echoed) {
-            sent.remove(index);
-        }
-    }
-    // An entry that echoes no sent query is taken to answer the earliest one left.
-    sent.split_off(sent.len().saturating_sub(shortfall))
-}
-
-fn batch_entry(query_response: &Value, endpoint: Endpoint, preset: Preset) -> BatchEntry {
-    let query = query_response
+fn echoed_query(query_response: &Value) -> Option<String> {
+    query_response
         .get("searchParameters")
         .and_then(|params| params.get("q"))
         .and_then(Value::as_str)
-        .map(text::sanitize);
+        .map(text::sanitize)
+}
+
+fn answered_by(responses: &[Value], sent: &[String]) -> Vec<Option<usize>> {
+    let mut answers: Vec<Option<usize>> = vec![None; sent.len()];
+    let mut unechoed = Vec::new();
+    for (position, response) in responses.iter().enumerate() {
+        let slot = echoed_query(response).and_then(|echoed| {
+            answers
+                .iter_mut()
+                .zip(sent)
+                .find(|(answer, query)| answer.is_none() && **query == echoed)
+        });
+        match slot {
+            Some((answer, _)) => *answer = Some(position),
+            None => unechoed.push(position),
+        }
+    }
+    // An entry that echoes no sent query is taken to answer the earliest one left.
+    let mut spare = unechoed.into_iter();
+    for answer in answers.iter_mut().filter(|answer| answer.is_none()) {
+        *answer = spare.next();
+    }
+    answers
+}
+
+fn batch_entry(query_response: &Value, endpoint: Endpoint, preset: Preset) -> BatchEntry {
+    let query = echoed_query(query_response);
     let (results, search_information, error) = match project(endpoint, query_response, preset) {
         Ok(projection) => (
             projection
@@ -196,20 +222,23 @@ fn batch_summary(delivered: usize, total: usize, clipped: bool, cost: &CostInfo)
     line
 }
 
-fn reconcile_batch_credits(responses: &[Value], estimates: &[u32]) -> (u32, bool) {
+fn reconcile_batch_credits(responses: &[Value], estimates: &[u32], sent: &[String]) -> (u32, bool) {
     let mut reported = false;
-    let charged = estimates
-        .iter()
-        .enumerate()
-        .map(
-            |(index, estimate)| match responses.get(index).and_then(reported_credits) {
+    let charged = answered_by(responses, sent)
+        .into_iter()
+        .zip(estimates)
+        .map(|(answer, estimate)| {
+            let figure = answer
+                .and_then(|position| responses.get(position))
+                .and_then(reported_credits);
+            match figure {
                 Some(credits) => {
                     reported = true;
                     credits
                 }
                 None => *estimate,
-            },
-        )
+            }
+        })
         .fold(0u32, u32::saturating_add);
     (charged, reported)
 }
@@ -234,8 +263,28 @@ mod tests {
             serde_json::json!({}),
             serde_json::json!({"credits": "many"}),
         ];
-        assert_eq!(reconcile_batch_credits(&responses, &[3, 3, 3]), (8, true));
-        assert_eq!(reconcile_batch_credits(&[], &[3, 6]), (9, false));
+        let sent = ["a", "b", "c"].map(str::to_owned);
+        assert_eq!(
+            reconcile_batch_credits(&responses, &[3, 3, 3], &sent),
+            (8, true)
+        );
+        assert_eq!(
+            reconcile_batch_credits(&[], &[3, 6], &sent[..2]),
+            (9, false)
+        );
+    }
+
+    #[test]
+    fn a_query_with_no_answer_keeps_its_own_estimate_wherever_it_sat() {
+        let responses = vec![
+            serde_json::json!({"searchParameters": {"q": "a"}, "credits": 1}),
+            serde_json::json!({"searchParameters": {"q": "c"}, "credits": 1}),
+        ];
+        let sent = ["a", "b", "c"].map(str::to_owned);
+        assert_eq!(
+            reconcile_batch_credits(&responses, &[1, 2, 1], &sent),
+            (4, true)
+        );
     }
 
     #[test]
