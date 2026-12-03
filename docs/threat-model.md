@@ -126,7 +126,7 @@ Control: errors carry a stable code, a short message, and a remedy. An upstream 
 - No spending cap is set by default on stdio or a plain loopback bind, and every token on one server shares one budget. A server that callers beyond this machine reach (a bind beyond loopback or an outside allowed host) must have a session budget, but its per-call ceiling stays optional.
 - The ledger chain is not keyed, so a local writer can rewrite it without detection.
 - Any valid token can read every caller's counts in `/metrics`.
-- The server has no TLS. Bearer tokens, queries, and results cross the network in clear text, so it must be bound to loopback or to a private network that only trusted clients reach.
+- The server has no TLS. Bearer tokens, queries, and results cross the network in clear text, so it must be bound to loopback or to a private network that only trusted clients reach. `ownserp mcp-config --url` and `tools/smoke.sh` send a token over plain `http://` only to a loopback address or a private IP literal (`10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`, `169.254.0.0/16`, `fc00::/7`, `fe80::/10`) and refuse every hostname, but they cannot tell whether that private network admits only trusted clients.
 - Clients behind one shared address, such as a NAT, share one lockout and one connection cap.
 - The open probes reveal that the server runs and its readiness code.
 - Token file, token store, and profile file permission and owner checks do not run on Windows.

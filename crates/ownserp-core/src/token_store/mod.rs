@@ -4,6 +4,7 @@ mod live;
 use std::path::Path;
 use std::sync::Arc;
 
+use secrecy::zeroize::Zeroizing;
 use secrecy::{ExposeSecret, SecretString};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
@@ -351,8 +352,8 @@ pub(crate) fn looks_like_store_token(presented: &str) -> bool {
 }
 
 fn generate(taken: impl Fn(&str) -> bool) -> Result<(String, SecretString)> {
-    let mut secret = [0_u8; SECRET_BYTES];
-    getrandom::fill(&mut secret)
+    let mut secret = Zeroizing::new([0_u8; SECRET_BYTES]);
+    getrandom::fill(secret.as_mut_slice())
         .map_err(|error| Error::Config(format!("the OS random source failed: {error}")))?;
     loop {
         let mut id_bytes = [0_u8; ID_BYTES];
@@ -360,10 +361,20 @@ fn generate(taken: impl Fn(&str) -> bool) -> Result<(String, SecretString)> {
             .map_err(|error| Error::Config(format!("the OS random source failed: {error}")))?;
         let id = hex::encode(id_bytes);
         if !taken(&id) {
-            let token = format!("{TOKEN_PREFIX}{id}_{}", base64url(&secret));
-            return Ok((id, SecretString::from(token)));
+            let token = token_text(&id, secret.as_slice());
+            return Ok((id, token));
         }
     }
+}
+
+fn token_text(id: &str, secret: &[u8]) -> SecretString {
+    let encoded = Zeroizing::new(base64url(secret));
+    let mut token = String::with_capacity(TOKEN_PREFIX.len() + id.len() + 1 + encoded.len());
+    token.push_str(TOKEN_PREFIX);
+    token.push_str(id);
+    token.push('_');
+    token.push_str(&encoded);
+    SecretString::from(token)
 }
 
 fn token_id(presented: &str) -> Option<&str> {

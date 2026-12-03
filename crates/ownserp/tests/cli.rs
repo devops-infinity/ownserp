@@ -1213,6 +1213,59 @@ fn mcp_config_for_cursor_prints_json_and_a_note() {
 }
 
 #[test]
+fn mcp_config_accepts_plain_http_only_for_loopback_and_private_ip_literals() {
+    let dir = scratch_folder("cli", "mcp-config-private-http");
+    let run = |url: &str| {
+        isolated(&dir)
+            .args(["mcp-config", "--client", "cursor", "--url", url])
+            .output()
+            .expect("run")
+    };
+    for url in [
+        "http://127.0.0.1:8777/mcp",
+        "http://[::1]:8777/mcp",
+        "http://10.0.0.5:8777",
+        "http://10.0.0.5:8777/mcp",
+        "http://192.168.1.2",
+        "http://172.16.0.1",
+        "http://172.31.0.1:8777/mcp",
+        "http://169.254.1.1",
+        "http://[fd00::1]:8777",
+        "http://[fc00::1]/mcp",
+        "http://[fe80::1]:8777/mcp",
+        "https://search.example.com/mcp",
+    ] {
+        let output = run(url);
+        assert_eq!(output.status.code(), Some(0), "{url}: {}", text_of(&output));
+        let value: ownserp_core::serde_json::Value =
+            ownserp_core::serde_json::from_slice(&output.stdout).expect("json");
+        assert_eq!(value["mcpServers"]["ownserp"]["url"], url, "{url}");
+    }
+    for url in [
+        "http://172.32.0.1",
+        "http://172.15.0.1",
+        "http://[2001:db8::1]",
+        "http://example.com",
+        "http://10.0.0.1.evil.com",
+        "http://0x0a000001",
+        "http://010.0.0.1",
+        "http://10.1",
+        "http://8.8.8.8:8777/mcp",
+        "http://localhost.localdomain:8777/mcp",
+        "http://ownserp.local:8777/mcp",
+        "http://[fe80::1%25en0]:8777/mcp",
+        "http://[fd00::10.0.0.1]:8777/mcp",
+        "http://user@10.0.0.5:8777/mcp",
+    ] {
+        let output = run(url);
+        assert_eq!(output.status.code(), Some(2), "{url}: {}", text_of(&output));
+        assert!(output.stdout.is_empty(), "{url}");
+        let text = String::from_utf8_lossy(&output.stderr).to_string();
+        assert!(text.contains("private IP literal"), "{url}: {text}");
+    }
+}
+
+#[test]
 fn audit_verify_with_a_relative_ledger_dir_fails_with_a_message() {
     let (dir, profile) = scratch_with_profile("audit-relative-ledger");
     let output = isolated(&dir)

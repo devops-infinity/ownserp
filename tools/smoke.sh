@@ -16,9 +16,12 @@ document, the MCP handshake, and tools/list. It starts no server. When a probe
 fails, the first 400 bytes of the answer are printed, because the server puts
 its remedy there.
 
-Plain http is allowed for a loopback host only, so a bearer token never crosses
-a network in clear text. Proxy settings and ~/.curlrc are ignored, and the
-token is handed to curl through a file descriptor, never on its command line.
+A bearer token goes over plain http only to a loopback host or a private IP
+literal (10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 169.254.0.0/16, fc00::/7,
+fe80::/10); every other host needs https. A hostname other than localhost
+needs https too, because a name can resolve anywhere. Proxy settings and
+~/.curlrc are ignored, redirects are not followed, and the token is handed to
+curl through a file descriptor, never on its command line.
 
 Environment:
   OWNSERP_BEARER_TOKEN      one bare token, such as the one ownserp token create
@@ -68,9 +71,69 @@ PROTOCOL_VERSION="${OWNSERP_PROTOCOL_VERSION:-2025-11-25}"
 require_tool curl "install curl to run the smoke test"
 require_tool python3 "install python3 to run the smoke test"
 
-IS_LOOPBACK=0
-if [[ "$BASE" =~ ^https?://(127\.0\.0\.1|localhost|\[::1\])(:[0-9]+)?$ ]]; then
-	IS_LOOPBACK=1
+is_private_ipv4() {
+	local octet='(0|[1-9][0-9]{0,2})'
+	[[ "$1" =~ ^$octet\.$octet\.$octet\.$octet$ ]] || return 1
+	local a="${BASH_REMATCH[1]}" b="${BASH_REMATCH[2]}" c="${BASH_REMATCH[3]}" d="${BASH_REMATCH[4]}"
+	((a <= 255 && b <= 255 && c <= 255 && d <= 255)) || return 1
+	((a == 10 || (a == 172 && b >= 16 && b <= 31) || (a == 192 && b == 168) || (a == 169 && b == 254)))
+}
+
+is_ipv6_groups() {
+	[[ -z "$1" || "$1" =~ ^[0-9A-Fa-f]{1,4}(:[0-9A-Fa-f]{1,4})*$ ]]
+}
+
+ipv6_group_count() {
+	local colons="${1//[^:]/}"
+	if [[ -z "$1" ]]; then
+		printf '0'
+	else
+		printf '%d' "$((${#colons} + 1))"
+	fi
+}
+
+is_private_ipv6() {
+	local address="$1" head tail count first
+	[[ "$address" =~ ^[0-9A-Fa-f:]+$ ]] || return 1
+	if [[ "$address" == *::* ]]; then
+		head="${address%%::*}"
+		tail="${address#*::}"
+		[[ "$tail" != *::* ]] || return 1
+		is_ipv6_groups "$head" || return 1
+		is_ipv6_groups "$tail" || return 1
+		count=$(($(ipv6_group_count "$head") + $(ipv6_group_count "$tail")))
+		((count <= 7)) || return 1
+	else
+		is_ipv6_groups "$address" || return 1
+		(($(ipv6_group_count "$address") == 8)) || return 1
+	fi
+	[[ "$address" != ::* ]] || return 1
+	first=$((16#${address%%:*}))
+	(((first & 0xfe00) == 0xfc00 || (first & 0xffc0) == 0xfe80))
+}
+
+is_plain_http_origin() {
+	local authority="${1#http://}" host port
+	if [[ "$authority" == \[* ]]; then
+		[[ "$authority" == *\]* ]] || return 1
+		host="${authority%%\]*}"
+		host="${host#\[}"
+		port="${authority#*\]}"
+	else
+		host="${authority%%:*}"
+		port="${authority#"$host"}"
+	fi
+	[[ "$port" =~ ^(:[0-9]{1,5})?$ ]] || return 1
+	if [[ "$authority" == \[* ]]; then
+		[[ "$host" == "::1" ]] || is_private_ipv6 "$host"
+	else
+		[[ "${host,,}" == "localhost" || "$host" == "127.0.0.1" ]] || is_private_ipv4 "$host"
+	fi
+}
+
+PLAIN_HTTP_ALLOWED=0
+if is_plain_http_origin "$BASE"; then
+	PLAIN_HTTP_ALLOWED=1
 fi
 
 BEARER=""
@@ -99,8 +162,8 @@ if [[ -n "$TOKEN_ENTRY" ]]; then
 	[[ "$BEARER" == *:* ]] || die "$TOKEN_SOURCE must hold name:token entries"
 	BEARER="${BEARER#*:}"
 	[[ "$BEARER" != *[[:cntrl:]]* ]] || die "$TOKEN_SOURCE holds a control character"
-	if [[ "$BASE" == http://* && $IS_LOOPBACK -eq 0 ]]; then
-		die "refusing to send a bearer token over plain http to $BASE; use https or a loopback address"
+	if [[ "$BASE" == http://* && $PLAIN_HTTP_ALLOWED -eq 0 ]]; then
+		die "refusing to send a bearer token over plain http to $BASE; use https://, a loopback address, or a private IP literal such as 10.0.0.5 or [fd00::1]"
 	fi
 	BEARER="${BEARER//\\/\\\\}"
 	BEARER="${BEARER//\"/\\\"}"

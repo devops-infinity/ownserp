@@ -165,7 +165,7 @@ npx @devops-infinity/ownserp serve --http
 
 Every client runs `ownserp serve` as a stdio process and passes `SERPER_API_KEY` in the environment. When a desktop client cannot resolve `ownserp` on its PATH, use the absolute path printed by `command -v ownserp`.
 
-`ownserp mcp-config --client <client>` prints the entry below for one client, in that client's format, with the key left as an environment reference or a placeholder. The clients are `claude-code`, `claude-desktop`, `codex`, `cursor`, `vscode`, `windsurf`, `zed`, and `command-code`. `--url <url>` prints a Streamable HTTP entry instead, with an `Authorization: Bearer` header that reads `OWNSERP_BEARER_TOKEN` where the client starts; set that variable to a token from `ownserp token create <name>`. It takes `https://`, or `http://` only for `127.0.0.1`, `localhost`, or `[::1]`, so a token never crosses a network in clear text. `--name <NAME>` sets the server name in the entry, `ownserp` by default. `--command <PATH>` sets the command the client starts and cannot be combined with `--url`.
+`ownserp mcp-config --client <client>` prints the entry below for one client, in that client's format, with the key left as an environment reference or a placeholder. The clients are `claude-code`, `claude-desktop`, `codex`, `cursor`, `vscode`, `windsurf`, `zed`, and `command-code`. `--url <url>` prints a Streamable HTTP entry instead, with an `Authorization: Bearer` header that reads `OWNSERP_BEARER_TOKEN` where the client starts; set that variable to a token from `ownserp token create <name>`. It takes `https://`, or `http://` only for a loopback address (`127.0.0.1`, `localhost`, or `[::1]`) or a private IP literal: `10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`, `169.254.0.0/16`, `fc00::/7`, or `fe80::/10`, such as `http://10.0.0.5:8777/mcp` or `http://[fd00::1]:8777/mcp`. Any other host over `http://`, a hostname included, is refused, because a name can resolve to a public address. `--name <NAME>` sets the server name in the entry, `ownserp` by default. `--command <PATH>` sets the command the client starts and cannot be combined with `--url`.
 
 ### Claude Code
 
@@ -585,7 +585,7 @@ OWNSERP_PER_CALL_CREDIT_CEILING=100 \
   ownserp serve --http --bind 10.0.0.5:8777
 ```
 
-`tools/smoke.sh http://127.0.0.1:8777` checks a running server on this machine; it sends a bearer token over plain HTTP to a loopback address only. [docs/operations.md](docs/operations.md) covers deployment, metrics, and shutdown in more detail.
+`tools/smoke.sh http://127.0.0.1:8777` checks a running server on this machine; it sends a bearer token over plain HTTP to a loopback address or a private IP literal, such as `http://10.0.0.5:8777`, and to no other host. [docs/operations.md](docs/operations.md) covers deployment, metrics, and shutdown in more detail.
 
 ## REST API
 
@@ -654,7 +654,7 @@ tools/verify.sh
 
 `tools/verify.sh` runs the whole gate locally: shell syntax, ShellCheck, the bats shell tests, shfmt, ruff, formatting, the version stamps, suppression recheck dates, unused dependencies, a secret scan of the tree and of the git history, advisories, dependency policy, check, clippy with warnings denied, tests, the MSRV build, a semver check of `ownserp-core` against its last crates.io release, the 80 percent line coverage floor, doc tests, and docs. It stops at once when `cargo`, `jq`, `python3`, `shellcheck`, `shfmt`, `cargo-audit`, `cargo-deny`, `cargo-machete`, or `gitleaks` is missing. It skips a check and says so when `bats`, `ruff`, `cargo-llvm-cov`, `cargo-semver-checks`, or the Rust toolchain named by `rust-version` is missing, and it skips the semver check when crates.io cannot be reached, when there is neither a crates.io release nor a `v*` tag to compare against, or when `cargo semver-checks` fails with `failed to update dependencies`, a resolution failure that usually means a release newer than the min-publish-age rule in `.cargo/config.toml` and not an API break. While the manifest version equals the baseline, the semver check passes `--release-type major`. It runs the tests with `cargo-nextest` when installed and with `cargo test` otherwise. `--strict` or `OWNSERP_STRICT_GATE=1` turns any skip into a failure; the release runs that way.
 
-`tools/smoke.sh [base-url]` probes a running server: `/healthz`, `/startupz`, `/readyz`, `/metrics`, the REST tool list, `usage`, and OpenAPI routes, the MCP handshake, and `tools/list`. It sends the bare token in `OWNSERP_BEARER_TOKEN`, such as one that `ownserp token create` printed, or else the first entry's token from `OWNSERP_BEARER_TOKEN_FILE` or `OWNSERP_BEARER_TOKENS`. Plain `http` is allowed for a loopback host only. Run it after a deployment.
+`tools/smoke.sh [base-url]` probes a running server: `/healthz`, `/startupz`, `/readyz`, `/metrics`, the REST tool list, `usage`, and OpenAPI routes, the MCP handshake, and `tools/list`. It sends the bare token in `OWNSERP_BEARER_TOKEN`, such as one that `ownserp token create` printed, or else the first entry's token from `OWNSERP_BEARER_TOKEN_FILE` or `OWNSERP_BEARER_TOKENS`. Plain `http` is allowed for a loopback host or a private IP literal only. Run it after a deployment.
 
 The release build itself runs in `.github/workflows/release.yml` on a matrix of native runners when a `v*` tag is pushed.
 

@@ -98,7 +98,7 @@ Fix:
 
 - Give the host that runs ownserp a direct route to `google.serper.dev`, `scrape.serper.dev`, and `api.serper.dev`, and to `api.github.com` for `ownserp update`, such as a firewall rule that allows outbound HTTPS to them.
 - Unset `OWNSERP_TRUSTED_PROXIES`, and delete the `trusted_proxies` line from the profile.
-- Take the proxy out from in front of the server, and let clients connect straight to its `host:port`. Bind it to loopback, or to a private network address that only trusted clients reach, list any hostname clients use in `OWNSERP_ALLOWED_HOSTS`, and point each client at `http://<address>:8777/mcp`. The server speaks plain HTTP, so keep the port off the public internet.
+- Take the proxy out from in front of the server, and let clients connect straight to its `host:port`. Bind it to loopback, or to a private network address that only trusted clients reach, list any hostname clients use in `OWNSERP_ALLOWED_HOSTS`, and point each client at `http://<address>:8777/mcp`. Use the private IP address itself in that URL: `ownserp mcp-config --url` and `tools/smoke.sh` send a token over plain `http://` only to a loopback address or a private IP literal, never to a hostname. The server speaks plain HTTP, so keep the port off the public internet.
 - A monitor that matched `ignored renamed variables:` matches `ignored removed variables:`.
 - Run `ownserp doctor --http --bind <your bind>` and confirm that it lists no problem and no removed variable.
 

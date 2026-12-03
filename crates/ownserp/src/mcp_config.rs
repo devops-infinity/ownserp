@@ -1,4 +1,5 @@
 use std::io;
+use std::net::{Ipv4Addr, Ipv6Addr};
 use std::path::{Path, PathBuf};
 
 use anyhow::Context;
@@ -284,34 +285,67 @@ fn validate_url(url: &str) -> anyhow::Result<()> {
         )));
     }
     if let Some(rest) = plain
-        && !is_loopback_authority(rest)
+        && !is_plain_http_authority(rest)
     {
         return Err(CommandExit::usage(format!(
-            "--url sends the bearer token in plain text to {url}; use https:// for a host beyond this machine, or http:// only with 127.0.0.1, localhost, or [::1]"
+            "--url sends the bearer token in plain text to {url}; use https://, or http:// only with a loopback address (127.0.0.1, localhost, [::1]) or a private IP literal such as 10.0.0.5, 192.168.1.2, or [fd00::1]"
         )));
     }
     Ok(())
 }
 
-fn is_loopback_authority(rest: &str) -> bool {
+fn is_plain_http_authority(rest: &str) -> bool {
     let authority = rest.split(['/', '?', '#']).next().unwrap_or(rest);
     if authority.contains('@') {
         return false;
     }
-    let host = match authority.strip_prefix('[') {
+    let (host, port) = match authority.strip_prefix('[') {
         Some(inner) => match inner.split_once(']') {
-            Some((host, _)) => format!("[{host}]"),
+            Some((host, port)) => (HostLiteral::Ipv6(host), port),
             None => return false,
         },
-        None => authority
-            .split_once(':')
-            .map_or(authority, |(host, _)| host)
-            .to_owned(),
+        None => {
+            let host = authority.split(':').next().unwrap_or(authority);
+            let port = authority.strip_prefix(host).unwrap_or(authority);
+            (HostLiteral::Name(host), port)
+        }
     };
-    matches!(
-        host.to_ascii_lowercase().as_str(),
-        "127.0.0.1" | "localhost" | "[::1]"
-    )
+    is_port_suffix(port) && host.is_loopback_or_private()
+}
+
+fn is_port_suffix(port: &str) -> bool {
+    port.is_empty()
+        || port.strip_prefix(':').is_some_and(|digits| {
+            (1..=5).contains(&digits.len()) && digits.bytes().all(|byte| byte.is_ascii_digit())
+        })
+}
+
+#[derive(Debug, Clone, Copy)]
+enum HostLiteral<'a> {
+    Name(&'a str),
+    Ipv6(&'a str),
+}
+
+impl HostLiteral<'_> {
+    fn is_loopback_or_private(self) -> bool {
+        match self {
+            Self::Name(host) => {
+                host.eq_ignore_ascii_case("localhost")
+                    || host == "127.0.0.1"
+                    || host
+                        .parse::<Ipv4Addr>()
+                        .is_ok_and(|address| address.is_private() || address.is_link_local())
+            }
+            Self::Ipv6(host) => {
+                host == "::1"
+                    || (!host.contains(['.', '%'])
+                        && host.parse::<Ipv6Addr>().is_ok_and(|address| {
+                            let [first, ..] = address.segments();
+                            first & 0xfe00 == 0xfc00 || first & 0xffc0 == 0xfe80
+                        }))
+            }
+        }
+    }
 }
 
 fn validate_name(name: &str) -> anyhow::Result<()> {
@@ -719,7 +753,37 @@ mod tests {
             "http://localhost.example.com/mcp",
             "http://127.0.0.1.example.com/mcp",
             "http://user@127.0.0.1:8777/mcp",
-            "http://10.0.0.5:8777/mcp",
+            "http://172.32.0.1/mcp",
+            "http://172.15.255.255/mcp",
+            "http://192.169.1.2/mcp",
+            "http://11.0.0.1/mcp",
+            "http://8.8.8.8/mcp",
+            "http://0.0.0.0:8777/mcp",
+            "http://10.0.0.1.evil.com/mcp",
+            "http://0x0a000001/mcp",
+            "http://010.0.0.1/mcp",
+            "http://10.0.0.01/mcp",
+            "http://10.1/mcp",
+            "http://10.0.0.256/mcp",
+            "http://10.0.0.5:8777:1/mcp",
+            "http://10.0.0.5:/mcp",
+            "http://10.0.0.5:123456/mcp",
+            "http://10.0.0.5:80a/mcp",
+            "http://[2001:db8::1]/mcp",
+            "http://[::ffff:10.0.0.1]/mcp",
+            "http://[fd00::10.0.0.1]/mcp",
+            "http://[fe80::1%25en0]:8777/mcp",
+            "http://[fe80::1%en0]/mcp",
+            "http://[0fd00::1]/mcp",
+            "http://[fd00::1/mcp",
+            "http://[fd00::1]evil.com/mcp",
+            "http://[::1]evil.com/mcp",
+            "http://[fec0::1]/mcp",
+            "http://example.com",
+            "http://localhost.localdomain/mcp",
+            "http://ownserp.local/mcp",
+            "http://ownserp.internal:8777/mcp",
+            "http://user@10.0.0.5:8777/mcp",
         ] {
             let error = transport_of(Client::Cursor, None, Some(url.to_owned()), || {
                 Ok(PathBuf::new())
@@ -733,6 +797,21 @@ mod tests {
             "http://LOCALHOST/mcp",
             "http://[::1]:8777/mcp",
             "https://search.example.com/mcp",
+            "https://10.0.0.1.evil.com/mcp",
+            "http://10.0.0.5:8777",
+            "http://10.0.0.5:8777/mcp",
+            "http://10.255.255.255/mcp",
+            "http://192.168.1.2",
+            "http://192.168.0.1:8777/mcp?x=1",
+            "http://172.16.0.1",
+            "http://172.31.255.254:8777/mcp",
+            "http://169.254.1.1",
+            "http://[fd00::1]:8777",
+            "http://[FD00::1]:8777/mcp",
+            "http://[fc00::1]/mcp",
+            "http://[fdff:ffff:ffff:ffff:ffff:ffff:ffff:ffff]/mcp",
+            "http://[fe80::1]:8777/mcp",
+            "http://[febf::1]/mcp",
         ] {
             assert!(
                 transport_of(Client::Cursor, None, Some(url.to_owned()), || Ok(
@@ -751,6 +830,15 @@ mod tests {
             transport_of(Client::Cursor, None, None, || Ok(PathBuf::new())).expect("default"),
             stdio("ownserp")
         );
+    }
+
+    #[test]
+    fn the_plain_http_refusal_names_every_accepted_form() {
+        let error = validate_url("http://example.com/mcp").expect_err("refused");
+        let message = format!("{error:#}");
+        for part in ["https://", "loopback address", "private IP literal"] {
+            assert!(message.contains(part), "{message}");
+        }
     }
 
     #[test]

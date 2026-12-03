@@ -1,3 +1,4 @@
+use std::io;
 use std::path::Path;
 
 use anyhow::Context;
@@ -9,7 +10,7 @@ use ownserp_core::{
 
 use crate::cli::{StoreArgs, TokenAction, TokenArgs};
 use crate::exit::{self, CommandExit};
-use crate::output::{emit_lines, print, report};
+use crate::output::{emit_lines, print, report, write_output};
 
 const SHOWN_ONCE: &str = "this is the only time the token is shown, because the store keeps only its hash; copy it now into the client's secret store, such as OWNSERP_BEARER_TOKEN";
 const REFUSED_SOON: &str = "a running server refuses it within about one second once it can read the store; ownserp doctor and /metrics show when it cannot";
@@ -66,8 +67,6 @@ fn create(
             .context(format!("creating a token in {}", sources.store.display())),
     })?;
     let entry = created.entry();
-    let value = with_token(entry_json(entry, now), created.token());
-    let lines = vec![created.token().expose_secret().to_owned()];
     report(&format!(
         "created token {} (id {}), {}, in {}; {SHOWN_ONCE}",
         entry.name(),
@@ -75,7 +74,8 @@ fn create(
         expiry_text(entry),
         sources.store.display()
     ));
-    print(json, &value, &lines).map_err(|error| {
+    let output = created_output(json, &entry_json(entry, now), created.token());
+    write_output(io::stdout().lock(), output.expose_secret().as_bytes()).map_err(|error| {
         CommandExit::error(
             exit::FAILURE,
             format!(
@@ -85,11 +85,32 @@ fn create(
     })
 }
 
-fn with_token(mut value: Value, token: &SecretString) -> Value {
-    if let Value::Object(members) = &mut value {
-        members.insert("token".to_owned(), json!(token.expose_secret()));
+fn created_output(json: bool, entry: &Value, token: &SecretString) -> SecretString {
+    const TOKEN_KEY: &str = ",\"token\":\"";
+    const CLOSING: &str = "\"}\n";
+    let token = token.expose_secret();
+    let head = if json {
+        entry.to_string()
+    } else {
+        String::new()
+    };
+    let fields = head.strip_suffix('}').unwrap_or(&head);
+    let framing = if json {
+        TOKEN_KEY.len() + CLOSING.len()
+    } else {
+        1
+    };
+    let mut text = String::with_capacity(fields.len() + token.len() + framing);
+    if json {
+        text.push_str(fields);
+        text.push_str(TOKEN_KEY);
+        text.push_str(token);
+        text.push_str(CLOSING);
+    } else {
+        text.push_str(token);
+        text.push('\n');
     }
-    value
+    SecretString::from(text)
 }
 
 fn list(store_path: &Path, now: u64, json: bool) -> anyhow::Result<()> {
@@ -274,7 +295,19 @@ mod tests {
             ]
         );
         assert_eq!(value["status"], "active");
-        let with_secret = with_token(value, created.token());
-        assert_eq!(with_secret["token"], created.token().expose_secret());
+        let secret = created.token().expose_secret();
+        let json_output = created_output(true, &value, created.token());
+        let json_text = json_output.expose_secret();
+        assert!(json_text.ends_with("\"}\n"), "{json_text:?}");
+        let parsed: Value = ownserp_core::serde_json::from_str(json_text).expect("json");
+        assert_eq!(parsed["token"], secret);
+        let mut expected = value.clone();
+        if let Value::Object(members) = &mut expected {
+            members.insert("token".to_owned(), json!(secret));
+        }
+        assert_eq!(parsed, expected);
+        assert_eq!(json_text.trim_end(), expected.to_string());
+        let plain = created_output(false, &value, created.token());
+        assert_eq!(plain.expose_secret(), format!("{secret}\n"));
     }
 }
