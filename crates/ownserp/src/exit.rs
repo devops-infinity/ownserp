@@ -80,6 +80,7 @@ mod tests {
         "ownserp.ledger_fault",
         "ownserp.origin_refused",
         "ownserp.shutting_down",
+        "ownserp.token_store_unreadable",
         "ownserp.unauthorized",
     ];
 

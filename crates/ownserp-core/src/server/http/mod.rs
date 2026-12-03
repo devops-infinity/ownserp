@@ -55,6 +55,8 @@ const SHUTDOWN_GRACE_SECS: u64 = 10;
 const SHUTDOWN_CLOSE_SECS: u64 = 3;
 const IDLE_POLL_MS: u64 = 50;
 const READINESS_LOG_SECS: u64 = 60;
+const TOKEN_STORE_UNREADABLE_MESSAGE: &str = "the token store has not been read for over 60 seconds, so store tokens are refused; static tokens still work";
+const TOKEN_STORE_UNREADABLE_REMEDY: &str = "The operator runs `ownserp doctor` on the server host: it names why the token store does not read. Check that the store file is owner-only (chmod 600), owned by the user that runs the server, in a folder only that user can write (chmod 700), and holds valid token store JSON, and that no store token has the name of a static token in OWNSERP_BEARER_TOKENS or the bearer token file. The server rereads the store every second, and /readyz answers 200 again once it reads; static tokens keep working meanwhile.";
 
 type McpService = StreamableHttpService<OwnserpHandler, NeverSessionManager>;
 
@@ -571,6 +573,13 @@ async fn readiness_problem(state: &HttpState) -> Option<Value> {
     if let Some(body) = &state.readiness_failure {
         return Some(body.as_ref().clone());
     }
+    if let Some(problem) = ledger_problem(state).await {
+        return Some(problem);
+    }
+    token_store_problem(state).await
+}
+
+async fn ledger_problem(state: &HttpState) -> Option<Value> {
     if state.handler.context.ledger.healthy() {
         return None;
     }
@@ -597,6 +606,32 @@ async fn readiness_problem(state: &HttpState) -> Option<Value> {
             code: code::LEDGER_FAULT,
             message,
             remedy: ledger.fault_remedy(),
+        }
+        .to_json()
+    })
+}
+
+async fn token_store_problem(state: &HttpState) -> Option<Value> {
+    if !state.credentials.store_refusing() {
+        return None;
+    }
+    let credentials = Arc::clone(&state.credentials);
+    let now = state.clock.now();
+    let reread = tokio::task::spawn_blocking(move || {
+        credentials
+            .store_view(now)
+            .is_some_and(|view| view.refuse_store_tokens)
+    })
+    .await;
+    let refusing = reread.unwrap_or_else(|error| {
+        tracing::warn!(%error, "the token store reload task failed; readiness stays off");
+        true
+    });
+    refusing.then(|| {
+        Error::Refused {
+            code: code::TOKEN_STORE_UNREADABLE,
+            message: TOKEN_STORE_UNREADABLE_MESSAGE.to_owned(),
+            remedy: TOKEN_STORE_UNREADABLE_REMEDY,
         }
         .to_json()
     })
@@ -637,8 +672,8 @@ fn longest_call_deadline(settings: &Settings) -> Duration {
 #[cfg(test)]
 mod tests {
     use super::test_support::{
-        ALPHA, KEY_ENV, answer_to, full_app, get_with, handler_against, json_of, ledger_rows,
-        upstream_count, wait_until,
+        ALPHA, KEY_ENV, ManualClock, answer_to, full_app, get_with, handler_against, json_of,
+        ledger_rows, upstream_count, wait_until,
     };
     use super::*;
     use crate::scratch_dir::ScratchDir;
@@ -720,7 +755,13 @@ mod tests {
             .collect();
         keys.sort_unstable();
         assert_eq!(keys, MINIMAL_PROBLEM_KEYS, "{body}");
-        let lowered = answer.body.to_lowercase();
+        let title = body["title"].as_str().unwrap_or_default();
+        let name = code.trim_start_matches("ownserp.");
+        let lowered = answer
+            .body
+            .replace(name, "")
+            .replace(title, "")
+            .to_lowercase();
         for text in hidden
             .iter()
             .chain(&["keychain", "hash chain", "unreadable"])
@@ -1227,6 +1268,97 @@ mod tests {
                 }
             }
         }
+    }
+
+    fn clocked_state(env: &[(&str, &str)], scratch: &ScratchDir, clock: &ManualClock) -> HttpState {
+        let settings = test_settings(scratch, env, false);
+        let handler = OwnserpHandler::new(settings.clone()).expect("handler");
+        let mut state = build_state(&settings, handler, Shared::new(MAX_CONCURRENT_REQUESTS));
+        state.clock = clock.clock();
+        state
+    }
+
+    fn readyz_only(state: HttpState) -> Router {
+        Router::new()
+            .route("/readyz", get(readyz))
+            .with_state(state)
+    }
+
+    #[tokio::test]
+    async fn readiness_drops_while_store_tokens_are_refused_and_returns_once_the_store_reads() {
+        let scratch = ScratchDir::new("ready-token-store");
+        let clock = ManualClock::new();
+        let path = scratch.join("config").join("tokens.json");
+        crate::token_store::create_token(&path, "ci", None, clock.unix_secs(), &[])
+            .expect("create");
+        let good = std::fs::read(&path).expect("read the store");
+        let store = path.display().to_string();
+        let state = clocked_state(
+            &[KEY_ENV, ("OWNSERP_TOKEN_STORE", &store)],
+            &scratch,
+            &clock,
+        );
+        let router = readyz_only(state.clone());
+        let healthy = ask(&router, "/readyz").await;
+        assert_eq!(healthy.status, 200, "{}", healthy.body);
+        assert_eq!(healthy.body, "ready");
+
+        std::fs::write(&path, "{broken").expect("damage");
+        clock.advance(Duration::from_secs(1));
+        let failing = state
+            .credentials
+            .store_view(state.clock.now())
+            .expect("store");
+        assert!(failing.reload_failing && !failing.refuse_store_tokens);
+        let grace = ask(&router, "/readyz").await;
+        assert_eq!(
+            grace.status, 200,
+            "the last good copy still serves: {}",
+            grace.body
+        );
+
+        clock.advance(Duration::from_secs(61));
+        let refused = state
+            .credentials
+            .store_view(state.clock.now())
+            .expect("store");
+        assert!(refused.refuse_store_tokens);
+        let unready = ask(&router, "/readyz").await;
+        assert_minimal_problem(
+            &unready,
+            code::TOKEN_STORE_UNREADABLE,
+            &[store.as_str(), "tokens.json", "chmod"],
+        );
+        let problem = readiness_problem(&state).await.expect("a problem");
+        assert_eq!(problem["code"], code::TOKEN_STORE_UNREADABLE);
+        assert_eq!(problem["isRetryable"], true);
+        let remedy = problem["remedy"].as_str().expect("remedy");
+        assert!(remedy.contains("ownserp doctor"), "{remedy}");
+        assert!(!problem.to_string().contains("tokens.json"), "{problem}");
+
+        std::fs::write(&path, &good).expect("repair");
+        clock.advance(Duration::from_secs(1));
+        let healed = ask(&router, "/readyz").await;
+        assert_eq!(
+            healed.status, 200,
+            "no heal without traffic: {}",
+            healed.body
+        );
+        assert_eq!(healed.body, "ready");
+        assert!(!state.credentials.store_refusing());
+    }
+
+    #[tokio::test]
+    async fn readiness_ignores_the_token_store_when_none_is_configured() {
+        let scratch = ScratchDir::new("ready-no-store");
+        let clock = ManualClock::new();
+        let state = clocked_state(&[KEY_ENV, SPEND_CAP_TOKENS], &scratch, &clock);
+        assert!(state.credentials.store_view(state.clock.now()).is_none());
+        clock.advance(Duration::from_secs(120));
+        assert!(!state.credentials.store_refusing());
+        let ready = ask(&readyz_only(state), "/readyz").await;
+        assert_eq!(ready.status, 200, "{}", ready.body);
+        assert_eq!(ready.body, "ready");
     }
 
     #[tokio::test]

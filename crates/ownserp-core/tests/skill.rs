@@ -59,8 +59,11 @@ fn the_skill_uses_no_old_tool_names_and_no_em_dash() {
     assert!(!text.contains('\u{2014}'), "the skill holds an em dash");
 }
 
-const CODES_A_MODEL_CANNOT_ACT_ON: &[&str] =
-    &["ownserp.shutting_down", "ownserp.update_rate_limited"];
+const CODES_A_MODEL_CANNOT_ACT_ON: &[&str] = &[
+    "ownserp.shutting_down",
+    "ownserp.token_store_unreadable",
+    "ownserp.update_rate_limited",
+];
 
 #[test]
 fn the_skill_names_only_error_codes_the_server_can_return() {

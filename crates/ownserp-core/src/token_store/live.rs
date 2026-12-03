@@ -78,6 +78,10 @@ impl LiveTokens {
         live
     }
 
+    pub(crate) fn refusing(&self) -> bool {
+        lock(&self.state).fail_closed
+    }
+
     pub(crate) fn current(&self, now: Instant) -> StoreView {
         let (known_stamp, failing) = {
             let mut state = lock(&self.state);

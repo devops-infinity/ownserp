@@ -27,6 +27,7 @@ pub(crate) mod code {
     pub(crate) const ORIGIN_REFUSED: &str = "ownserp.origin_refused";
     pub(crate) const RATE_LIMITED: &str = "ownserp.rate_limited";
     pub(crate) const SHUTTING_DOWN: &str = "ownserp.shutting_down";
+    pub(crate) const TOKEN_STORE_UNREADABLE: &str = "ownserp.token_store_unreadable";
     pub(crate) const TOOL_DISABLED: &str = "ownserp.tool_disabled";
     pub(crate) const TOOL_NOT_FOUND: &str = "ownserp.tool_not_found";
     pub(crate) const UNAUTHORIZED: &str = "ownserp.unauthorized";
@@ -51,6 +52,7 @@ pub(crate) mod code {
         ORIGIN_REFUSED,
         RATE_LIMITED,
         SHUTTING_DOWN,
+        TOKEN_STORE_UNREADABLE,
         TOOL_DISABLED,
         TOOL_NOT_FOUND,
         UNAUTHORIZED,
@@ -327,7 +329,10 @@ impl Error {
             Self::RateLimited { .. } | Self::LedgerBusy(_) | Self::ConnectFailed { .. } => true,
             Self::Refused { code, .. } => matches!(
                 *code,
-                code::BUSY | code::AUTH_RATE_LIMITED | code::UPDATE_RATE_LIMITED
+                code::BUSY
+                    | code::AUTH_RATE_LIMITED
+                    | code::UPDATE_RATE_LIMITED
+                    | code::TOKEN_STORE_UNREADABLE
             ),
             Self::MissingApiKey { .. }
             | Self::InvalidArgs(_)
@@ -766,6 +771,7 @@ mod tests {
             (refused("ownserp.busy"), true),
             (refused("ownserp.auth_rate_limited"), true),
             (refused("ownserp.update_rate_limited"), true),
+            (refused("ownserp.token_store_unreadable"), true),
             (refused("ownserp.unauthorized"), false),
             (refused("ownserp.origin_refused"), false),
         ]
@@ -1303,7 +1309,7 @@ mod tests {
 
     #[test]
     fn the_public_code_registry_holds_every_code_once() {
-        assert_eq!(ERROR_CODES.len(), 22);
+        assert_eq!(ERROR_CODES.len(), 23);
         let unique: std::collections::BTreeSet<&str> = ERROR_CODES.iter().copied().collect();
         assert_eq!(unique.len(), ERROR_CODES.len());
         assert!(ERROR_CODES.iter().all(|code| code.starts_with("ownserp.")));

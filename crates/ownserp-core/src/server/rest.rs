@@ -72,6 +72,11 @@ pub(super) const STATUS_TABLE: &[(&str, StatusCode, &str)] = &[
         "Ledger fault",
     ),
     (
+        code::TOKEN_STORE_UNREADABLE,
+        StatusCode::SERVICE_UNAVAILABLE,
+        "Token store unreadable",
+    ),
+    (
         code::CANCELLED,
         StatusCode::SERVICE_UNAVAILABLE,
         "Call cancelled",
@@ -620,6 +625,7 @@ mod tests {
             ("ownserp.shutting_down", 503),
             ("ownserp.auth_missing", 503),
             ("ownserp.ledger_fault", 503),
+            ("ownserp.token_store_unreadable", 503),
             ("ownserp.cancelled", 503),
             ("ownserp.auth_failed", 502),
             ("ownserp.credits_exhausted", 502),

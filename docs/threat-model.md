@@ -55,7 +55,7 @@ Control: the client address is always the TCP peer address of the connection; no
 
 ### Open routes and the Host check
 
-Control: `/healthz`, `/startupz`, and `/readyz` need no token and skip the Host and Origin checks, so a load balancer can probe them. `/healthz` and `/startupz` answer `ok`. `/readyz` answers `ready`, or 503 with a minimal problem body that carries only the code `ownserp.auth_missing`, `ownserp.ledger_fault`, or `ownserp.shutting_down`; the detail goes to the log, at most once a minute, and to `/metrics`. Residual risk: an unauthenticated caller learns that the server runs and which of those three states it is in.
+Control: `/healthz`, `/startupz`, and `/readyz` need no token and skip the Host and Origin checks, so a load balancer can probe them. `/healthz` and `/startupz` answer `ok`. `/readyz` answers `ready`, or 503 with a minimal problem body that carries only the code `ownserp.auth_missing`, `ownserp.ledger_fault`, `ownserp.token_store_unreadable`, or `ownserp.shutting_down`; the detail goes to the log, at most once a minute, and to `/metrics`. Residual risk: an unauthenticated caller learns that the server runs and which of those four states it is in.
 
 ### Direct connections
 

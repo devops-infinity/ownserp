@@ -51,7 +51,7 @@ Fix: rewrite every allow or deny entry in the client's settings, for example in 
 
 Before: every error code started with `serper.`, such as `serper.budget_refused`.
 
-After: every code starts with `ownserp.`, such as `ownserp.budget_refused`, and the part after the dot is unchanged. New codes: `ownserp.unauthorized`, `ownserp.auth_rate_limited`, `ownserp.host_refused`, `ownserp.origin_refused`, `ownserp.busy`, `ownserp.shutting_down`, and `ownserp.update_rate_limited`. A file system failure on the ledger or the reservation file during a call, such as a full disk or a refused permission, now reports `ownserp.ledger_fault` (REST status 503) where it reported `serper.internal_error`, and the message names the step that failed.
+After: every code starts with `ownserp.`, such as `ownserp.budget_refused`, and the part after the dot is unchanged. New codes: `ownserp.unauthorized`, `ownserp.auth_rate_limited`, `ownserp.host_refused`, `ownserp.origin_refused`, `ownserp.busy`, `ownserp.shutting_down`, `ownserp.token_store_unreadable`, and `ownserp.update_rate_limited`. A file system failure on the ledger or the reservation file during a call, such as a full disk or a refused permission, now reports `ownserp.ledger_fault` (REST status 503) where it reported `serper.internal_error`, and the message names the step that failed.
 
 Fix: change every script, retry rule, and parser that matches a code. An alert that watched `internal_error` for a full disk under the ledger watches `ownserp.ledger_fault` instead.
 
@@ -168,9 +168,9 @@ To keep a loopback server open on purpose, set `OWNSERP_REQUIRE_TOKEN=false` or 
 
 Before: `/readyz` needed the bearer token whenever one was set, and its 503 body carried the full error.
 
-After: `/readyz` and the new `/startupz` need no token. `/readyz` answers `ready`, or 503 with a minimal problem body that carries only the code: `ownserp.auth_missing`, `ownserp.ledger_fault`, or `ownserp.shutting_down`. The detail goes to the log and to `/metrics`, which still needs a token. During a shutdown `/readyz` answers 503 for about 3 seconds before the server stops accepting connections.
+After: `/readyz` and the new `/startupz` need no token. `/readyz` answers `ready`, or 503 with a minimal problem body that carries only the code: `ownserp.auth_missing`, `ownserp.ledger_fault`, `ownserp.token_store_unreadable`, or `ownserp.shutting_down`. The detail goes to the log and to `/metrics`, which still needs a token. During a shutdown `/readyz` answers 503 for about 3 seconds before the server stops accepting connections.
 
-Fix: drop the Authorization header from readiness probes. A monitor that read the cause from the `/readyz` body reads `readiness.problem` from `/metrics` instead.
+Fix: drop the Authorization header from readiness probes. A monitor that read the cause from the `/readyz` body reads `readiness.problem` from `/metrics` instead, and a monitor that matches a fixed list of readiness codes adds `ownserp.token_store_unreadable`.
 
 ## Lockout
 

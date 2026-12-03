@@ -84,6 +84,10 @@ impl Credentials {
         self.store.as_ref().map(|live| live.current(now))
     }
 
+    pub(super) fn store_refusing(&self) -> bool {
+        self.store.as_ref().is_some_and(LiveTokens::refusing)
+    }
+
     fn enforced(&self, view: Option<&StoreView>) -> bool {
         self.always_enforced || view.is_some_and(|view| view.seen_tokens)
     }

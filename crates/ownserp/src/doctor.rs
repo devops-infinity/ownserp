@@ -98,6 +98,7 @@ fn resolve(
         }
     };
     problems.extend(settings.serve_refusals().iter().map(ToString::to_string));
+    name_store_consequence(&mut problems, &settings);
     problems.extend(bind_problem(&settings));
     let mut warnings: Vec<String> = removed_variables_warning(&settings.removed_variables())
         .into_iter()
@@ -158,7 +159,7 @@ pub(crate) fn token_findings(settings: &Settings, now: u64) -> Findings {
             Err(_) if settings.http() => Err(()),
             Err(error) => {
                 findings.warnings.push(format!(
-                    "{error}; serve --http refuses to start until it is fixed"
+                    "{error}; serve --http refuses to start until it is fixed; {STORE_UNREADABLE_CONSEQUENCE}"
                 ));
                 Err(())
             }
@@ -172,6 +173,19 @@ pub(crate) fn token_findings(settings: &Settings, now: u64) -> Findings {
         );
     }
     findings
+}
+
+const STORE_UNREADABLE_CONSEQUENCE: &str = "a server already running on this store keeps its last good copy for 60 seconds, then refuses store tokens and its /readyz answers 503 with ownserp.token_store_unreadable until the store reads again";
+
+fn name_store_consequence(problems: &mut [String], settings: &Settings) {
+    let Some(path) = settings.token_store() else {
+        return;
+    };
+    let marker = format!("token store {}", path.display());
+    for problem in problems.iter_mut().filter(|line| line.contains(&marker)) {
+        problem.push_str("; ");
+        problem.push_str(STORE_UNREADABLE_CONSEQUENCE);
+    }
 }
 
 fn store_note(path: &Path, store: &TokenStore, now: u64) -> String {
@@ -1201,6 +1215,48 @@ mod tests {
         );
         let stdio = finished(report_stdio(&store));
         assert!(stdio.problems.is_empty(), "{:?}", stdio.problems);
+    }
+
+    #[test]
+    fn an_unreadable_store_names_the_readiness_code_it_causes() {
+        let folder = scratch_folder("doctor", "store-unreadable");
+        let store = folder.join("config").join("tokens.json");
+        ownserp_core::create_token(&store, "ci", None, unix_now(), &[]).expect("create");
+        std::fs::write(&store, "{broken").expect("damage");
+        let http = finished(report(
+            "store-unreadable-http",
+            &[("SERPER_API_KEY", "abcdefgh-test-key")],
+            Overrides {
+                http: Some(true),
+                token_store: Some(store.clone()),
+                ..Overrides::default()
+            },
+        ));
+        let problem = http
+            .problems
+            .iter()
+            .find(|line| line.contains("is not valid token store JSON"))
+            .expect("the store problem");
+        assert!(
+            problem.contains("ownserp.token_store_unreadable"),
+            "{problem}"
+        );
+        assert!(problem.contains("/readyz answers 503"), "{problem}");
+        let stdio = finished(report_stdio(&store));
+        let warning = stdio
+            .warnings
+            .iter()
+            .find(|line| line.contains("is not valid token store JSON"))
+            .expect("the store warning");
+        assert!(
+            warning.contains("ownserp.token_store_unreadable"),
+            "{warning}"
+        );
+        let healthy = folder.join("healthy").join("tokens.json");
+        ownserp_core::create_token(&healthy, "ci", None, unix_now(), &[]).expect("create");
+        let fine = finished(report_stdio(&healthy));
+        let all = format!("{:?}{:?}", fine.problems, fine.warnings);
+        assert!(!all.contains("token_store_unreadable"), "{all}");
     }
 
     fn report_stdio(store: &Path) -> Resolved {

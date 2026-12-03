@@ -74,7 +74,7 @@ ownserp token remove ci --yes
 - `token list` shows the id, name, status, creation time, and expiry of every token, never the token or its hash. The status is `active`, `expired`, or `revoked`.
 - `token revoke <id-or-name>` marks the token revoked and keeps the entry, so `token list` still shows it. `token remove <id-or-name> --yes` deletes the entry; without `--yes` it shows the entry and exits 2.
 - Every `token` command takes `--profile` and `--token-store`. They read and write only the store, so they need no API key and no running server. An unknown id or name, a taken or malformed name, and a bad expiry exit 2.
-- A running server checks the store file at most once a second and loads it again when it changed. A new token works, and a revoked, removed, or expired one stops working, within about one second, with no restart. A store that fails to load keeps the last good copy in use for up to 60 seconds and logs a warning at most once a minute; after that, every store token is refused until the store loads again, so a revocation cannot be lost to a broken file, and static tokens keep working. `/metrics` shows the state under `auth.tokenStore`. A server that has seen a token keeps requiring one after the store empties.
+- A running server checks the store file at most once a second and loads it again when it changed. A new token works, and a revoked, removed, or expired one stops working, within about one second, with no restart. A store that fails to load keeps the last good copy in use for up to 60 seconds and logs a warning at most once a minute; after that, every store token is refused until the store loads again, so a revocation cannot be lost to a broken file, and static tokens keep working. `/metrics` shows the state under `auth.tokenStore`, and `/readyz` answers `503` with `ownserp.token_store_unreadable` while store tokens are refused. A server that has seen a token keeps requiring one after the store empties.
 - To rotate a token, create the new one, move the client to it, then revoke the old one. `ownserp doctor` warns about each store token that expires within 7 days.
 
 ## Routes and authentication
@@ -157,7 +157,7 @@ A refused connection is logged at most once every 10 seconds, and a `503` from `
 - `routes`: per route, `requests`, `latencyMsSum`, and `latencyMsMax`.
 - `statusClasses`: answers counted by `1xx` to `5xx`.
 - `refusedConnections`: `overCap`, `perIpCap`, `headerTimeout`, `unanswered`, and `writeTimeout`.
-- `auth`: `failures`, `lockouts`, `lockedRefusals`, `expiredTokens`, `revokedTokens`, and `tokenStore`. `expiredTokens` and `revokedTokens` count requests that sent an expired or revoked store token; the log names the token id of each, never the token. `tokenStore` is `null` without a token store; otherwise it holds `tokens` (the entries in the copy in use), `reloadFailing` (the last check could not load the store), `storeTokensRefused` (loads have failed for over 60 seconds, so every store token is refused), and `lastGoodAgeSecs` (seconds since the copy in use was last confirmed, or `null` before the first good load). `/readyz` does not change for the token store, because static tokens still work.
+- `auth`: `failures`, `lockouts`, `lockedRefusals`, `expiredTokens`, `revokedTokens`, and `tokenStore`. `expiredTokens` and `revokedTokens` count requests that sent an expired or revoked store token; the log names the token id of each, never the token. `tokenStore` is `null` without a token store; otherwise it holds `tokens` (the entries in the copy in use), `reloadFailing` (the last check could not load the store), `storeTokensRefused` (loads have failed for over 60 seconds, so every store token is refused), and `lastGoodAgeSecs` (seconds since the copy in use was last confirmed, or `null` before the first good load). While `storeTokensRefused` is `true`, `/readyz` answers `503` with `ownserp.token_store_unreadable`, though static tokens still work.
 - `rateLimited`: requests refused by the rate limit.
 - `callers`: per token name, `requests`, `refused`, and `toolCalls`. `refused` counts every `429` and `503` the caller got, the rate limit included.
 - `readiness`: `ready`, and `problem` with the full error body when not ready.
@@ -168,13 +168,14 @@ Any valid token can read `/metrics`, so every caller sees the counts of every ot
 
 ## Readiness and shutdown
 
-`/readyz` answers `503` in three cases:
+`/readyz` answers `503` in four cases:
 
 - `ownserp.shutting_down`: the server is draining.
 - `ownserp.auth_missing`: no API key was found at startup.
 - `ownserp.ledger_fault`: the ledger failed its last write, or the reservation file could not be read or written. A readiness check on an unhealthy ledger tries to recover, at most once every 2 seconds, and readiness returns once a write succeeds. A check on a healthy ledger skips that step.
+- `ownserp.token_store_unreadable`: the token store has not loaded for over 60 seconds, so every store token is refused. A deployment with no token store never answers it. A readiness check while store tokens are refused loads the store again, at most once a second, and readiness returns once it loads, with no restart. A check while the store is fine reads no file.
 
-The `503` body holds only the code. The detail goes to the log and to `readiness.problem` in `/metrics`. Its remedy follows the fault: for the reservation file it names `ownserp audit clear-reservations --yes`, and for the ledger file it names `ownserp audit verify`.
+The `503` body holds only the code. The detail goes to the log and to `readiness.problem` in `/metrics`. Its remedy follows the fault: for the reservation file it names `ownserp audit clear-reservations --yes`, for the ledger file it names `ownserp audit verify`, and for the token store it names `ownserp doctor`.
 
 On `SIGTERM`, `SIGHUP`, or Ctrl-C the server shuts down in steps:
 

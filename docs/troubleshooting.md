@@ -83,6 +83,17 @@ No Serper API key was found. Set `SERPER_API_KEY` in the server's environment, o
 
 The call ledger or its reservation file could not be read or written, or it is held by another process past the wait. A file system failure on either file during a call, such as a full disk or a refused permission, uses this code and names the step, such as `input or output failure while writing the reservation file (permission denied)`. Run `ownserp audit verify`: it names the state of the ledger and of the reservation file, and the next step for each. Common causes are folder permissions, a full disk, a damaged chain, and a damaged reservation file, which `ownserp audit clear-reservations --yes` removes. When the message starts with `ledger busy`, another process held the lock for the whole wait; wait and retry. That case is retryable, and every other case is not. REST status 503. Exit code 1. See The ledger is unhealthy, below.
 
+### `ownserp.token_store_unreadable`
+
+`/readyz` answers this while the server refuses every store token, because the token store has not loaded for over 60 seconds. The message, in `readiness.problem` in `/metrics`, is `the token store has not been read for over 60 seconds, so store tokens are refused; static tokens still work`. A client cannot clear it; the operator does:
+
+1. Run `ownserp doctor` on the server host with the server's settings. It names why the store does not load.
+2. Check that the store file is owner-only (`chmod 600`) and owned by the user that runs the server, and that its folder is writable only by that user (`chmod 700`).
+3. Check that the file holds valid token store JSON. Restore it from a backup, or remove it and create the tokens again.
+4. Check that no store token has the name of a static token in `OWNSERP_BEARER_TOKENS` or the bearer token file. Rename the static token, or run `ownserp token remove <name> --yes` and create the store token again under another name.
+
+Each `/readyz` check while store tokens are refused loads the store again, at most once a second, so readiness returns within about one second of the fix, with no restart and no other traffic. Static tokens keep working meanwhile. See The token store is refused, below. REST status 503. Retryable. Exit code 1.
+
 ### `ownserp.cancelled`
 
 The call was cancelled: the client went away, the server shut down, or you pressed Ctrl-C. Send it again only when the work is still needed. A paid call may already have been billed, and it is recorded at its estimate. REST status 503. Not retryable. Exit code 130.
@@ -119,7 +130,7 @@ A local fault: a file or stream that could not be read or written, an answer tha
 
 - 0: success. A closed output pipe, such as `ownserp search q | head -1`, also exits 0.
 - 1: a failure with no code of its own.
-  - `ownserp.config_error`, `ownserp.keychain_error`, `ownserp.ledger_fault`, `ownserp.internal_error`, and every other code not listed below.
+  - `ownserp.config_error`, `ownserp.keychain_error`, `ownserp.ledger_fault`, `ownserp.token_store_unreadable`, `ownserp.internal_error`, and every other code not listed below.
   - `ownserp doctor` found a problem, such as a damaged ledger or a damaged reservation file.
   - `ownserp audit verify` found a ledger that is not usable, or a damaged reservation file.
   - `ownserp audit remove` without `--yes` could not list the files it would delete. The message names the folder.
@@ -190,7 +201,7 @@ The answer is `403` with `ownserp.host_refused`.
 - `is not valid token store JSON`, `is version <n>`, `holds the id <id> twice`, `holds the name <name> twice`, or `entry <n> has ...`: the file was edited by hand or damaged. Restore it from a backup, or remove it and create the tokens again.
 - `is locked by another ownserp token command; wait for it to finish and run the command again`: another `token` command holds `tokens.json.lock`. Run the command again when it ends.
 
-A running server that finds the store changed and broken keeps its last good copy and logs `the token store could not be reloaded; the last good copy stays in use for up to 60 seconds, then store tokens are refused until the store reads again; this warning repeats at most once a minute`. After 60 seconds it logs `the token store has not read for over 60 seconds; store tokens are refused until it reads again, and static tokens still work`, and every store token gets `401`, so a token revoked in the broken file cannot stay in use. `/metrics` shows `auth.tokenStore.reloadFailing` and `auth.tokenStore.storeTokensRefused`. Fix the file; the next good copy loads within about one second, and the server logs `the token store reads again; store tokens are accepted again`.
+A running server that finds the store changed and broken keeps its last good copy and logs `the token store could not be reloaded; the last good copy stays in use for up to 60 seconds, then store tokens are refused until the store reads again; this warning repeats at most once a minute`. After 60 seconds it logs `the token store has not read for over 60 seconds; store tokens are refused until it reads again, and static tokens still work`, and every store token gets `401`, so a token revoked in the broken file cannot stay in use. `/metrics` shows `auth.tokenStore.reloadFailing` and `auth.tokenStore.storeTokensRefused`, and `/readyz` answers `503` with `ownserp.token_store_unreadable`, so a supervisor sees it. Fix the file; the next good copy loads within about one second, and the server logs `the token store reads again; store tokens are accepted again`.
 
 `ownserp token create` refuses with exit code 2 when the name is not 1 to 32 characters of `a-z`, `0-9`, `_`, and `-`, when `the token store already holds a token named <name>`, when `the name <name> is already taken by a token in OWNSERP_BEARER_TOKENS or the bearer token file`, when the name has the shape of a token id (8 characters of `0-9` and `a-f`), when `--expires-in-days` is outside 1 to 3650, or when the expiry would fall after `9999-12-31T23:59:59Z`. A malformed `OWNSERP_BEARER_TOKENS` or bearer token file does not stop a `token` command: `create` prints the problem as a warning and checks the name against the static names it could read, and `list`, `revoke`, and `remove` read only the store. When `create` stores a token but cannot print it, such as when the reader closed standard output, it exits 1 and names `ownserp token remove <name> --yes`, because the token cannot be shown again. `ownserp token revoke` and `ownserp token remove` exit 2 with `the token store <path> holds no token with the id or name <id-or-name>; run ownserp token list to see them`. Without a config folder and no `OWNSERP_TOKEN_STORE`, every `token` command stops with `no absolute base directory for the token store; set HOME or XDG_CONFIG_HOME, or set OWNSERP_TOKEN_STORE or --token-store to an absolute path`.
 
@@ -220,6 +231,7 @@ The body holds only the code. The detail is in the log, at most once a minute, a
 - `ownserp.shutting_down`: the server is draining after a stop signal. This is expected.
 - `ownserp.auth_missing`: the server started with no API key. Set `SERPER_API_KEY` and restart.
 - `ownserp.ledger_fault`: the ledger failed its last write. See the next entry.
+- `ownserp.token_store_unreadable`: the token store has not loaded for over 60 seconds, so store tokens are refused. Run `ownserp doctor`, and see `ownserp.token_store_unreadable` above.
 
 ### The ledger is unhealthy
 
