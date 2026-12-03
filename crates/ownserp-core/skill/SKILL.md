@@ -61,7 +61,7 @@ Size the work to the question:
 
 - `fields` sets how much each result carries. `minimal` keeps the title, link, displayed link, rank, and the one price, date, rating, or year field. `standard`, the default, adds the snippet capped at 300 characters, the date, and the search sections. `full` adds every other upstream field. Use `minimal` in loops and `full` only when a field you need is missing.
 - `resultText` sets the text part of the answer: `summary`, the default one line, or `full`, the whole JSON. The data is always in `structuredContent`.
-- `num` asks for 1 to 100 results. `search` sends 10 when you leave it out; the other tools send it only when you set it. `page` starts at 1; keep it in step with `num`.
+- `num` asks for 1 to 100 results. A count below 10 is raised to 10, because Serper charges the same for any count up to 10. `search` sends 10 when you leave it out; the other tools send it only when you set it. `page` starts at 1; keep it in step with `num`.
 - `gl` takes a two-letter country code. `hl` takes a language code with an optional region, such as `en` or `pt-br`.
 - `search`, `images`, and `videos` ask Google for the last year unless you say otherwise. Set `tbs` to `qdr:h`, `qdr:d`, `qdr:w`, `qdr:m`, or `qdr:y` for another window, or to `all` for every year. The operator can change the default with `default_freshness`.
 - Search tools resolve `google.com/goto` redirect links before they answer, so `link` holds the destination. That waits on Google, up to about 30 seconds right after a search. Pass `resolveLinks: false` when speed matters more than clean links.
@@ -118,7 +118,7 @@ Stop and tell the user the code, the message, and the remedy:
 A short web search for a loop, cheapest shape:
 
 ```json
-{"name": "search", "arguments": {"q": "rust 2024 edition", "num": 5, "fields": "minimal", "resolveLinks": false}}
+{"name": "search", "arguments": {"q": "rust 2024 edition", "num": 10, "fields": "minimal", "resolveLinks": false}}
 ```
 
 News from the last week:

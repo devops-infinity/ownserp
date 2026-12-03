@@ -44,7 +44,7 @@ The price is in Serper credits for one call. `cost.rs` holds the table.
 
 - `search`: Google web results with the knowledge graph, answer box, people also ask, and related searches.
   - Price: 1 credit.
-  - Arguments: `q` (required, 1 to 2048 characters), `gl`, `hl`, `num` (1 to 100, default 10), `page` (from 1), `tbs`, `autocorrect`, `resolveLinks`, `location`, `ll`, `fields`, and `resultText`.
+  - Arguments: `q` (required, 1 to 2048 characters), `gl`, `hl`, `num` (1 to 100, default 10; a count below 10 is raised to 10 because Serper charges the same for any count up to 10), `page` (from 1), `tbs`, `autocorrect`, `resolveLinks`, `location`, `ll`, `fields`, and `resultText`.
   - Batch: yes.
 - `images`: image results with size, source, and thumbnail.
   - Price: 1 credit, or 2 when `num` is above 10.

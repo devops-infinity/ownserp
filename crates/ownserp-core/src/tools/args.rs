@@ -13,12 +13,13 @@ pub(crate) const DEFAULT_RESULT_COUNT: u8 = 10;
 pub(crate) const MAX_QUERY_CHARS: usize = 2048;
 pub(crate) const MAX_URL_CHARS: usize = 2048;
 pub(crate) const MAX_RESULT_NUM: u8 = 100;
+pub(crate) const MIN_RESULT_NUM: u8 = 10;
 pub(crate) const MAX_IDENTIFIER_CHARS: usize = 512;
 
 const QUERY: &str = "Search query, 1 to 2048 characters.";
 const COUNTRY: &str = "Two-letter country code the results come from, such as us.";
 const LANGUAGE: &str = "Language code for the results, such as en, fil, or pt-br.";
-const RESULT_COUNT: &str = "Number of results to ask for, 1 to 100; web search defaults to 10.";
+const RESULT_COUNT: &str = "Number of results to ask for, 1 to 100; a count below 10 is raised to 10 because the price is the same; web search defaults to 10.";
 const PAGE: &str = "Result page to return, starting at 1.";
 const TIME_WINDOW: &str = "Time window for the results; all lifts the server's default window.";
 const AUTOCORRECT: &str = "Set false to stop Google from correcting the query's spelling.";
@@ -146,7 +147,7 @@ fn search_body(
     insert_text(&mut body, "gl", fields.gl, validate_code)?;
     insert_text(&mut body, "hl", fields.hl, validate_language)?;
     if let Some(num) = fields.num.or(default_result_count(endpoint)) {
-        body.insert("num".to_owned(), json!(within_hundred(num, "num")?));
+        body.insert("num".to_owned(), json!(result_count(num)?));
     }
     if let Some(page) = fields.page {
         if page == 0 {
@@ -208,6 +209,10 @@ fn insert_text(
         body.insert(key.to_owned(), Value::String(normalize(raw, key)?));
     }
     Ok(())
+}
+
+fn result_count(value: u8) -> Result<u8> {
+    within_hundred(value, "num").map(|count| count.max(MIN_RESULT_NUM))
 }
 
 fn within_hundred(value: u8, field: &str) -> Result<u8> {
@@ -710,6 +715,25 @@ mod tests {
     }
 
     #[test]
+    fn a_result_count_below_ten_is_raised_to_ten_because_the_price_is_the_same() {
+        for endpoint in [Endpoint::Search, Endpoint::News, Endpoint::Images] {
+            for asked in [1_u64, 5, 9] {
+                let args = parse_search_args(serde_json::json!({"q": "apple", "num": asked}));
+                let body = args.body(endpoint, None).expect("body");
+                assert_eq!(
+                    body.get("num").and_then(Value::as_u64),
+                    Some(u64::from(MIN_RESULT_NUM)),
+                    "{} num {asked}",
+                    endpoint.tool_name()
+                );
+            }
+            let args = parse_search_args(serde_json::json!({"q": "apple", "num": 10}));
+            let body = args.body(endpoint, None).expect("body");
+            assert_eq!(body.get("num").and_then(Value::as_u64), Some(10));
+        }
+    }
+
+    #[test]
     fn a_result_count_outside_web_search_is_sent_only_when_asked() {
         let args = parse_search_args(serde_json::json!({"q": "apple"}));
         for endpoint in [Endpoint::News, Endpoint::Images, Endpoint::Videos] {
@@ -727,10 +751,10 @@ mod tests {
 
     #[test]
     fn a_search_body_carries_only_what_was_set() {
-        let args = parse_search_args(serde_json::json!({"q": "apple inc", "gl": "US", "num": 5}));
+        let args = parse_search_args(serde_json::json!({"q": "apple inc", "gl": "US", "num": 25}));
         let body = args.body(Endpoint::Search, None).expect("body");
         assert_eq!(body.get("gl").and_then(Value::as_str), Some("us"));
-        assert_eq!(body.get("num").and_then(Value::as_u64), Some(5));
+        assert_eq!(body.get("num").and_then(Value::as_u64), Some(25));
         assert!(body.get("hl").is_none());
         assert!(body.get("tbs").is_none());
     }
@@ -1088,7 +1112,7 @@ mod tests {
             .first()
             .and_then(|body| body.get("num"))
             .and_then(Value::as_u64);
-        assert_eq!(num, Some(5));
+        assert_eq!(num, Some(u64::from(MIN_RESULT_NUM)));
     }
 
     #[test]

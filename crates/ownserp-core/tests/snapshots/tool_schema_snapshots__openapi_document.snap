@@ -1423,7 +1423,7 @@ expression: document
             "default": null
           },
           "num": {
-            "description": "Number of results to ask for, 1 to 100; web search defaults to 10.",
+            "description": "Number of results to ask for, 1 to 100; a count below 10 is raised to 10 because the price is the same; web search defaults to 10.",
             "type": [
               "integer",
               "null"
@@ -1887,7 +1887,7 @@ expression: document
             "default": null
           },
           "num": {
-            "description": "Number of results to ask for, 1 to 100; web search defaults to 10.",
+            "description": "Number of results to ask for, 1 to 100; a count below 10 is raised to 10 because the price is the same; web search defaults to 10.",
             "type": [
               "integer",
               "null"
@@ -2215,7 +2215,7 @@ expression: document
             "default": null
           },
           "num": {
-            "description": "Number of results to ask for, 1 to 100; web search defaults to 10.",
+            "description": "Number of results to ask for, 1 to 100; a count below 10 is raised to 10 because the price is the same; web search defaults to 10.",
             "type": [
               "integer",
               "null"
@@ -2505,7 +2505,7 @@ expression: document
             "default": null
           },
           "num": {
-            "description": "Number of results to ask for, 1 to 100; web search defaults to 10.",
+            "description": "Number of results to ask for, 1 to 100; a count below 10 is raised to 10 because the price is the same; web search defaults to 10.",
             "type": [
               "integer",
               "null"
@@ -2870,7 +2870,7 @@ expression: document
             "default": null
           },
           "num": {
-            "description": "Number of results to ask for, 1 to 100; web search defaults to 10.",
+            "description": "Number of results to ask for, 1 to 100; a count below 10 is raised to 10 because the price is the same; web search defaults to 10.",
             "type": [
               "integer",
               "null"
@@ -3235,7 +3235,7 @@ expression: document
             "default": null
           },
           "num": {
-            "description": "Number of results to ask for, 1 to 100; web search defaults to 10.",
+            "description": "Number of results to ask for, 1 to 100; a count below 10 is raised to 10 because the price is the same; web search defaults to 10.",
             "type": [
               "integer",
               "null"
@@ -3543,7 +3543,7 @@ expression: document
             "default": null
           },
           "num": {
-            "description": "Number of results to ask for, 1 to 100; web search defaults to 10.",
+            "description": "Number of results to ask for, 1 to 100; a count below 10 is raised to 10 because the price is the same; web search defaults to 10.",
             "type": [
               "integer",
               "null"
@@ -3854,7 +3854,7 @@ expression: document
             "default": null
           },
           "num": {
-            "description": "Number of results to ask for, 1 to 100; web search defaults to 10.",
+            "description": "Number of results to ask for, 1 to 100; a count below 10 is raised to 10 because the price is the same; web search defaults to 10.",
             "type": [
               "integer",
               "null"
@@ -4171,7 +4171,7 @@ expression: document
             "default": null
           },
           "num": {
-            "description": "Number of results to ask for, 1 to 100; web search defaults to 10.",
+            "description": "Number of results to ask for, 1 to 100; a count below 10 is raised to 10 because the price is the same; web search defaults to 10.",
             "type": [
               "integer",
               "null"
@@ -4498,7 +4498,7 @@ expression: document
             "default": null
           },
           "num": {
-            "description": "Number of results to ask for, 1 to 100; web search defaults to 10.",
+            "description": "Number of results to ask for, 1 to 100; a count below 10 is raised to 10 because the price is the same; web search defaults to 10.",
             "type": [
               "integer",
               "null"
