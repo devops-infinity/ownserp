@@ -19,6 +19,7 @@ use crate::server::lock;
 const FAILED_AUTH_LIMIT: u32 = 5;
 const FAILED_AUTH_WINDOW_SECS: u64 = 60;
 const LOCKOUT_SECS: u64 = 30;
+const LOCKED_GUESS_INTERVAL: Duration = Duration::from_secs(1);
 const MAX_FAILED_AUTH_ENTRIES: usize = 1024;
 const LOCKOUT_REMEDY: &str = "Wait the number of seconds in Retry-After, then send the token part of an entry in OWNSERP_BEARER_TOKENS, or in the file named by --bearer-token-file or OWNSERP_BEARER_TOKEN_FILE, as an Authorization: Bearer header.";
 const UNAUTHORIZED_REMEDY: &str = "Send the token part of an entry in OWNSERP_BEARER_TOKENS, or in the file named by --bearer-token-file or OWNSERP_BEARER_TOKEN_FILE, as an Authorization: Bearer header.";
@@ -44,6 +45,10 @@ impl Caller {
     pub(in crate::server) fn name(&self) -> &str {
         &self.0
     }
+
+    pub(super) fn shared_name(&self) -> Arc<str> {
+        Arc::clone(&self.0)
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -51,9 +56,35 @@ struct Attempts {
     count: u32,
     first: Instant,
     last: Instant,
+    last_locked_guess: Option<Instant>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Lock {
+    remaining: u64,
+    may_guess: bool,
 }
 
 impl Attempts {
+    fn new(now: Instant) -> Self {
+        Self {
+            count: 0,
+            first: now,
+            last: now,
+            last_locked_guess: None,
+        }
+    }
+
+    fn claim_locked_guess(&mut self, now: Instant) -> bool {
+        let open = self
+            .last_locked_guess
+            .is_none_or(|last| now.saturating_duration_since(last) >= LOCKED_GUESS_INTERVAL);
+        if open {
+            self.last_locked_guess = Some(now);
+        }
+        open
+    }
+
     fn kept_for(&self) -> Duration {
         Duration::from_secs(if self.count >= FAILED_AUTH_LIMIT {
             LOCKOUT_SECS
@@ -82,12 +113,21 @@ pub(super) struct FailedAuth {
 }
 
 impl FailedAuth {
-    fn locked_for(&self, address: IpAddr, now: Instant) -> Option<u64> {
+    fn lock_state(&self, address: IpAddr, now: Instant, presents_token: bool) -> Option<Lock> {
         let mut entries = lock(&self.entries);
         entries.retain(|_, attempts| attempts.is_live(now));
-        entries
-            .get(&lockout_key(address))
-            .and_then(|attempts| attempts.lock_remaining(now))
+        let attempts = entries.get_mut(&lockout_key(address))?;
+        let remaining = attempts.lock_remaining(now)?;
+        Some(Lock {
+            remaining,
+            may_guess: presents_token && attempts.claim_locked_guess(now),
+        })
+    }
+
+    #[cfg(test)]
+    fn locked_for(&self, address: IpAddr, now: Instant) -> Option<u64> {
+        self.lock_state(address, now, false)
+            .map(|state| state.remaining)
     }
 
     fn note_failure(&self, address: IpAddr, now: Instant) -> bool {
@@ -106,18 +146,13 @@ impl FailedAuth {
                 entries.remove(&oldest);
             }
         }
-        let attempts = entries.entry(key).or_insert(Attempts {
-            count: 0,
-            first: now,
-            last: now,
-        });
+        let attempts = entries.entry(key).or_insert_with(|| Attempts::new(now));
         if now.saturating_duration_since(attempts.first)
             > Duration::from_secs(FAILED_AUTH_WINDOW_SECS)
         {
             *attempts = Attempts {
                 count: 1,
-                first: now,
-                last: now,
+                ..Attempts::new(now)
             };
         } else {
             attempts.count = attempts.count.saturating_add(1);
@@ -202,30 +237,43 @@ pub(super) async fn require_bearer(
     if state.tokens.is_empty() {
         return next.run(request).await;
     }
+    let instance = request_id_of(&request);
+    let client = client_ip(&state, &request);
+    let now = state.clock.now();
+    let presents_token = bearer_token(&request).is_some();
+    let locked = client.and_then(|address| state.failed_auth.lock_state(address, now, presents_token));
+    if let Some(Lock {
+        remaining,
+        may_guess: false,
+    }) = locked
+    {
+        return refuse_locked(&state, instance.as_deref(), remaining);
+    }
     let caller = bearer_token(&request)
         .and_then(|token| matching_token(&state.tokens, token))
         .map(|token| Caller(Arc::clone(&token.name)));
     if let Some(caller) = caller {
-        tracing::Span::current().record("caller", caller.name());
-        state.http_metrics.count_caller_request(caller.name());
         request.extensions_mut().insert(caller.clone());
-        let response = next.run(request).await;
-        if matches!(
-            response.status(),
-            StatusCode::TOO_MANY_REQUESTS | StatusCode::SERVICE_UNAVAILABLE
-        ) {
-            state.http_metrics.count_caller_refused(caller.name());
-        }
-        return response;
+        return admit(&state, request, next, &caller).await;
     }
-    let instance = request_id_of(&request);
-    let client = client_ip(&state, &request);
-    let now = Instant::now();
-    if let Some(remaining) = client.and_then(|address| state.failed_auth.locked_for(address, now)) {
+    if let Some(Lock { remaining, .. }) = locked {
         return refuse_locked(&state, instance.as_deref(), remaining);
     }
     note_bad_credentials(&state, &request, client, now);
     unauthorized(instance.as_deref())
+}
+
+async fn admit(state: &HttpState, request: Request, next: Next, caller: &Caller) -> Response {
+    tracing::Span::current().record("caller", caller.name());
+    state.http_metrics.count_caller_request(caller.name());
+    let response = next.run(request).await;
+    if matches!(
+        response.status(),
+        StatusCode::TOO_MANY_REQUESTS | StatusCode::SERVICE_UNAVAILABLE
+    ) {
+        state.http_metrics.count_caller_refused(caller.name());
+    }
+    response
 }
 
 fn refuse_locked(state: &HttpState, instance: Option<&str>, remaining: u64) -> Response {
@@ -303,9 +351,12 @@ fn constant_time_eq(left: &[u8], right: &[u8]) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::super::test_support::{json_of, peer, probe, probe_app, probe_with_token, state};
+    use super::super::test_support::{
+        ManualClock, json_of, peer, probe, probe_app, probe_with_token, state,
+    };
     use super::*;
     use crate::scratch_dir::ScratchDir;
+    use axum::Router;
     use axum::body::Body;
     use axum::http::Request as HttpRequest;
     use axum::http::header::RETRY_AFTER;
@@ -343,7 +394,9 @@ mod tests {
     #[tokio::test]
     async fn wrong_tokens_lock_the_address_across_source_ports_and_forwarded_headers() {
         let scratch = ScratchDir::new("lockout");
-        let state = state(&scratch, &[("ci", "secret")]);
+        let clock = ManualClock::new();
+        let mut state = state(&scratch, &[("ci", "secret")]);
+        state.clock = clock.clock();
         let http_metrics = Arc::clone(&state.http_metrics);
         let router = probe_app(state);
         for port in 0..FAILED_AUTH_LIMIT {
@@ -392,18 +445,155 @@ mod tests {
             .await
             .expect("response");
         assert_eq!(other_address.status(), StatusCode::UNAUTHORIZED);
-        let admitted = router
+        let unevaluated = router
+            .clone()
             .oneshot(peer(
                 probe_with_token("secret"),
                 SocketAddr::from(([127, 0, 0, 1], 6001)),
             ))
             .await
             .expect("response");
+        assert_eq!(
+            unevaluated.status(),
+            StatusCode::TOO_MANY_REQUESTS,
+            "the second guess in one second is not compared"
+        );
+        clock.advance(LOCKED_GUESS_INTERVAL);
+        let admitted = router
+            .oneshot(peer(
+                probe_with_token("secret"),
+                SocketAddr::from(([127, 0, 0, 1], 6002)),
+            ))
+            .await
+            .expect("response");
         assert_eq!(admitted.status(), StatusCode::OK);
         let counts = http_metrics.to_json();
         assert_eq!(counts["auth"]["lockouts"], 1);
-        assert_eq!(counts["auth"]["lockedRefusals"], 2);
+        assert_eq!(counts["auth"]["lockedRefusals"], 3);
         assert_eq!(counts["auth"]["failures"], 6);
+    }
+
+    async fn locked_router(scratch: &ScratchDir) -> (Router, ManualClock, SocketAddr) {
+        let clock = ManualClock::new();
+        let mut state = state(scratch, &[("ci", "secret")]);
+        state.clock = clock.clock();
+        let router = probe_app(state);
+        let address = SocketAddr::from(([198, 51, 100, 30], 4000));
+        for _ in 0..FAILED_AUTH_LIMIT {
+            let response = router
+                .clone()
+                .oneshot(peer(probe_with_token("wrong"), address))
+                .await
+                .expect("response");
+            assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+        }
+        (router, clock, address)
+    }
+
+    async fn status_of(router: &Router, token: &str, address: SocketAddr) -> StatusCode {
+        router
+            .clone()
+            .oneshot(peer(probe_with_token(token), address))
+            .await
+            .expect("response")
+            .status()
+    }
+
+    #[tokio::test]
+    async fn a_locked_address_has_one_guess_evaluated_per_second() {
+        let scratch = ScratchDir::new("locked-guesses");
+        let (router, clock, address) = locked_router(&scratch).await;
+        for _ in 0..50 {
+            assert_eq!(
+                status_of(&router, "wrong", address).await,
+                StatusCode::TOO_MANY_REQUESTS
+            );
+        }
+        assert_eq!(
+            status_of(&router, "secret", address).await,
+            StatusCode::TOO_MANY_REQUESTS,
+            "the one guess of this second was spent on the first wrong token"
+        );
+        clock.advance(Duration::from_millis(999));
+        assert_eq!(
+            status_of(&router, "secret", address).await,
+            StatusCode::TOO_MANY_REQUESTS
+        );
+        clock.advance(Duration::from_millis(1));
+        assert_eq!(
+            status_of(&router, "secret", address).await,
+            StatusCode::OK,
+            "the correct token passes on the next evaluated guess"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_correct_first_guess_during_a_lock_still_passes() {
+        let scratch = ScratchDir::new("locked-first-guess");
+        let (router, clock, address) = locked_router(&scratch).await;
+        clock.advance(Duration::from_secs(5));
+        assert_eq!(
+            status_of(&router, "secret", address).await,
+            StatusCode::OK
+        );
+        assert_eq!(
+            status_of(&router, "secret", address).await,
+            StatusCode::TOO_MANY_REQUESTS
+        );
+    }
+
+    #[test]
+    fn many_guesses_in_one_second_during_a_lock_evaluate_exactly_one() {
+        let failed = FailedAuth::default();
+        let address: IpAddr = "198.51.100.40".parse().expect("ip");
+        let start = Instant::now();
+        for _ in 0..FAILED_AUTH_LIMIT {
+            failed.note_failure(address, start);
+        }
+        let mut evaluated = 0;
+        for step in 0..100u64 {
+            let now = start + Duration::from_millis(step * 9);
+            let state = failed.lock_state(address, now, true).expect("locked");
+            evaluated += u32::from(state.may_guess);
+        }
+        assert_eq!(evaluated, 1);
+        let unclaimed = failed
+            .lock_state(address, start + Duration::from_millis(999), false)
+            .expect("locked");
+        assert!(!unclaimed.may_guess, "a request without a token takes no guess");
+        let next = failed
+            .lock_state(address, start + LOCKED_GUESS_INTERVAL, true)
+            .expect("locked");
+        assert!(next.may_guess);
+    }
+
+    #[test]
+    fn the_failure_count_stays_bounded_through_a_whole_lock() {
+        let failed = FailedAuth::default();
+        let address: IpAddr = "2001:db8:5::1".parse().expect("ip");
+        let start = Instant::now();
+        for _ in 0..FAILED_AUTH_LIMIT {
+            failed.note_failure(address, start);
+        }
+        let mut evaluated = 0;
+        for second in 0..LOCKOUT_SECS {
+            for step in 0..20u64 {
+                let now = start + Duration::from_secs(second) + Duration::from_millis(step * 40);
+                if let Some(state) = failed.lock_state(address, now, true) {
+                    evaluated += u64::from(state.may_guess);
+                }
+            }
+        }
+        assert_eq!(evaluated, LOCKOUT_SECS);
+        assert_eq!(failed.len(), 1);
+        let attempts = lock(&failed.entries)
+            .get(&lockout_key(address))
+            .copied()
+            .expect("entry");
+        assert_eq!(attempts.count, FAILED_AUTH_LIMIT);
+        let after = start + Duration::from_secs(LOCKOUT_SECS + 1);
+        assert!(failed.lock_state(address, after, true).is_none());
+        assert_eq!(failed.len(), 0);
     }
 
     #[test]

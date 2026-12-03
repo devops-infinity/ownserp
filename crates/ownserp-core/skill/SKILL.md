@@ -98,7 +98,7 @@ Fix the call, then send it:
 
 Wait, then send it again:
 
-- `ownserp.rate_limited`: wait, then send fewer calls. Serper publishes no retry-after header, and the server does not retry a 429.
+- `ownserp.rate_limited`: wait, then send fewer calls. From Serper it carries no retry-after and the server does not retry it. From this server's own HTTP rate limit it carries `retryAfterSecs`; wait that many seconds.
 - `ownserp.upstream_failed`: Serper or the network failed. Call `status`, wait, and try once more. When it repeats, tell the user and point at https://serper.betteruptime.com.
 - `ownserp.deadline_exceeded`: the call passed the server's deadline and may already have been billed. Call `usage`, then retry once with a narrower request.
 - `ownserp.cancelled`: send it again only when the work is still needed. It may already have been billed.

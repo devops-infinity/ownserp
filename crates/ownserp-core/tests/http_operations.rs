@@ -79,11 +79,13 @@ async fn metrics_report_routes_status_classes_and_the_ledger() {
         "statusClasses",
         "refusedConnections",
         "auth",
+        "rateLimited",
         "callers",
         "ledger",
     ] {
         assert!(body.get(member).is_some(), "{member} is missing");
     }
+    assert_eq!(body["rateLimited"], 0);
     assert_eq!(body["routes"]["/v1/usage"]["requests"], 1);
     assert!(
         body["routes"]["/healthz"]["requests"]
@@ -99,6 +101,39 @@ async fn metrics_report_routes_status_classes_and_the_ledger() {
     assert_eq!(body["ledger"]["healthy"], true);
     assert!(body["ledger"]["creditsSpent"].is_u64());
     assert!(!reply.text().contains(OTHER_TOKEN));
+}
+
+#[tokio::test]
+async fn a_caller_past_its_rate_limit_gets_429_with_retry_after() {
+    let server = start(
+        "rate-limit",
+        false,
+        env_lookup(&[
+            named_tokens(),
+            ("OWNSERP_RATE_LIMIT_PER_MINUTE", "1".to_owned()),
+        ]),
+    )
+    .await;
+    let port = server.port;
+    let ci = format!("Bearer {TOKEN}");
+    let ops = format!("Bearer {OTHER_TOKEN}");
+    for _ in 0..10 {
+        let reply = get(port, "/v1/usage", &[("Authorization", &ci)]).await;
+        assert_eq!(reply.status, 200, "{}", reply.text());
+    }
+    let refused = get(port, "/v1/usage", &[("Authorization", &ci)]).await;
+    assert_eq!(refused.status, 429, "{}", refused.text());
+    let retry_after: u64 = refused
+        .header("retry-after")
+        .and_then(|value| value.parse().ok())
+        .expect("retry-after");
+    assert!((1..=60).contains(&retry_after), "{retry_after}");
+    assert_eq!(refused.json()["code"], "ownserp.rate_limited");
+    assert_eq!(get(port, "/healthz", &[]).await.status, 200);
+    let metrics = get(port, "/metrics", &[("Authorization", &ops)]).await;
+    let body = metrics.json();
+    assert_eq!(body["rateLimited"], 1);
+    assert_eq!(body["callers"]["ci"]["refused"], 1);
 }
 
 #[test]

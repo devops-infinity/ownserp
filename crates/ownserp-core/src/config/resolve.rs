@@ -23,6 +23,8 @@ const DEFAULT_CACHE_MAX_BYTES: usize = 16 * 1024 * 1024;
 const DEFAULT_REQUEST_TIMEOUT_SECS: u64 = 30;
 const MAX_CACHE_BYTES: usize = 1024 * 1024 * 1024;
 const MAX_REQUEST_TIMEOUT_SECS: u64 = 600;
+const DEFAULT_RATE_LIMIT_PER_MINUTE: u32 = 600;
+const MAX_RATE_LIMIT_PER_MINUTE: u32 = 100_000;
 const API_KEY_MAX_CHARS: usize = 512;
 
 const REMOVED_VARIABLES: &[(&str, &str)] = &[
@@ -319,6 +321,14 @@ fn resolve_access(
         overrides.require_token,
         profile.require_token,
     )?;
+    let rate_limit_per_minute = resolver.pick_bounded(
+        env,
+        "rate_limit_per_minute",
+        profile.rate_limit_per_minute,
+        DEFAULT_RATE_LIMIT_PER_MINUTE,
+        0..=MAX_RATE_LIMIT_PER_MINUTE,
+        &format!("use 0 to {MAX_RATE_LIMIT_PER_MINUTE}, where 0 turns the limit off"),
+    )?;
     Ok(Access {
         http: http.unwrap_or(false),
         bind: bind.unwrap_or_else(|| DEFAULT_BIND.to_owned()),
@@ -329,6 +339,7 @@ fn resolve_access(
         require_token: require_token.unwrap_or(false),
         allowed_hosts: resolve_allowed_hosts(resolver, env, profile.allowed_hosts.take())?,
         trusted_proxies: trusted_proxies(resolver, env, profile.trusted_proxies.take())?,
+        rate_limit_per_minute,
     })
 }
 
@@ -579,6 +590,7 @@ mod tests {
             "bind",
             "require_token",
             "allowed_hosts",
+            "rate_limit_per_minute",
             "pack",
             "usd_per_1k",
             "cache_ttl_secs",

@@ -132,6 +132,7 @@ fn every_knob_has_one_row() {
         "require_token",
         "allowed_hosts",
         "trusted_proxies",
+        "rate_limit_per_minute",
         "pack",
         "usd_per_1k",
         "cache_ttl_secs",
@@ -150,6 +151,74 @@ fn every_knob_has_one_row() {
             "{name}"
         );
     }
+}
+
+#[test]
+fn the_rate_limit_defaults_to_600_and_reads_the_variable_and_the_profile() {
+    let dir = ScratchDir::new("rate-limit");
+    let default = strict(overrides(&dir, ""), &[]).expect("settings");
+    assert_eq!(default.rate_limit_per_minute(), 600);
+    assert_eq!(
+        default.source("rate_limit_per_minute"),
+        SettingSource::Default
+    );
+    let rows = default.describe();
+    let rate = row(&rows, "rate_limit_per_minute");
+    assert_eq!(rate.value, "600");
+    assert_eq!(rate.env_var, Some("OWNSERP_RATE_LIMIT_PER_MINUTE"));
+    assert_eq!(rate.profile_key, Some("rate_limit_per_minute"));
+    assert_eq!(rate.flag, None);
+
+    let body = "rate_limit_per_minute = 1200\n";
+    let profiled = strict(overrides(&dir, body), &[]).expect("settings");
+    assert_eq!(profiled.rate_limit_per_minute(), 1200);
+    assert_eq!(
+        profiled.source("rate_limit_per_minute"),
+        SettingSource::Profile
+    );
+    let from_env = strict(
+        overrides(&dir, body),
+        &[("OWNSERP_RATE_LIMIT_PER_MINUTE", "0")],
+    )
+    .expect("settings");
+    assert_eq!(from_env.rate_limit_per_minute(), 0, "0 turns the limit off");
+    assert_eq!(
+        from_env.source("rate_limit_per_minute"),
+        SettingSource::Environment
+    );
+    let ceiling = strict(
+        overrides(&dir, ""),
+        &[("OWNSERP_RATE_LIMIT_PER_MINUTE", "100000")],
+    )
+    .expect("settings");
+    assert_eq!(ceiling.rate_limit_per_minute(), 100_000);
+}
+
+#[test]
+fn a_rate_limit_outside_its_bounds_is_refused() {
+    let dir = ScratchDir::new("rate-limit-bounds");
+    let error = strict(
+        overrides(&dir, ""),
+        &[("OWNSERP_RATE_LIMIT_PER_MINUTE", "100001")],
+    )
+    .expect_err("too high");
+    assert_eq!(
+        error.to_string(),
+        "configuration: OWNSERP_RATE_LIMIT_PER_MINUTE is 100001; use 0 to 100000, where 0 turns the limit off"
+    );
+    let error = strict(overrides(&dir, "rate_limit_per_minute = -1\n"), &[]).expect_err("negative");
+    assert!(error.to_string().contains("rate_limit_per_minute"), "{error}");
+    let (settings, problems) = tolerant(
+        overrides(&dir, ""),
+        &[("OWNSERP_RATE_LIMIT_PER_MINUTE", "often")],
+    );
+    assert_eq!(problems.len(), 1, "{problems:?}");
+    assert!(problems[0].contains("OWNSERP_RATE_LIMIT_PER_MINUTE"), "{problems:?}");
+    assert_eq!(settings.rate_limit_per_minute(), 600);
+    assert_eq!(
+        settings.source("rate_limit_per_minute"),
+        SettingSource::Fallback
+    );
 }
 
 #[test]

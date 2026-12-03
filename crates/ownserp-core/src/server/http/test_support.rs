@@ -20,12 +20,31 @@ use super::auth::{FailedAuth, NamedToken, require_bearer};
 use super::gate::assign_request_id;
 use super::metrics::HttpMetrics;
 use super::{
-    HttpState, LogLimiter, MAX_CONCURRENT_REQUESTS, READINESS_LOG_SECS, Shared, build_app,
+    Clock, HttpState, LogLimiter, MAX_CONCURRENT_REQUESTS, READINESS_LOG_SECS, Shared, build_app,
 };
 use crate::config::Settings;
 use crate::scratch_dir::ScratchDir;
 use crate::server::test_support::test_settings;
-use crate::server::{Metrics, OwnserpHandler};
+use crate::server::{Metrics, OwnserpHandler, lock};
+
+#[derive(Clone)]
+pub(super) struct ManualClock(Arc<std::sync::Mutex<Instant>>);
+
+impl ManualClock {
+    pub(super) fn new() -> Self {
+        Self(Arc::new(std::sync::Mutex::new(Instant::now())))
+    }
+
+    pub(super) fn advance(&self, by: Duration) {
+        let mut now = lock(&self.0);
+        *now += by;
+    }
+
+    pub(super) fn clock(&self) -> Clock {
+        let shared = Arc::clone(&self.0);
+        Clock(Arc::new(move || *lock(&shared)))
+    }
+}
 
 pub(super) const ALPHA: &str = "alpha-token-0123456789abcdefghijklmnop";
 pub(super) const BETA: &str = "beta-token-0123456789abcdefghijklmnopq";
@@ -46,6 +65,8 @@ pub(super) fn state(scratch: &ScratchDir, tokens: &[(&str, &str)]) -> HttpState 
         failed_auth: Arc::new(FailedAuth::default()),
         gate: Arc::new(Semaphore::new(MAX_CONCURRENT_REQUESTS)),
         caller_gate: None,
+        rate_limiter: None,
+        clock: Clock::system(),
         trusted_proxies: Arc::new(Vec::new()),
         request_seq: Arc::new(AtomicU64::new(0)),
         readiness_failure: None,

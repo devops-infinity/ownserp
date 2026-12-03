@@ -37,7 +37,7 @@ use crate::config::{IpNetwork, Settings, bind_is_loopback, spend_cap_problem};
 use crate::error::{Error, Result, code};
 
 use auth::{FailedAuth, NamedToken};
-use gate::CallerGate;
+use gate::{CallerGate, RateLimiter};
 use listener::{LimitedListener, ListenerLimits};
 use metrics::HttpMetrics;
 
@@ -57,6 +57,19 @@ const READINESS_LOG_SECS: u64 = 60;
 type McpService = StreamableHttpService<OwnserpHandler, NeverSessionManager>;
 
 #[derive(Clone)]
+struct Clock(Arc<dyn Fn() -> Instant + Send + Sync>);
+
+impl Clock {
+    fn system() -> Self {
+        Self(Arc::new(Instant::now))
+    }
+
+    fn now(&self) -> Instant {
+        (self.0)()
+    }
+}
+
+#[derive(Clone)]
 pub(super) struct HttpState {
     tokens: Arc<Vec<NamedToken>>,
     metrics: Arc<Metrics>,
@@ -64,6 +77,8 @@ pub(super) struct HttpState {
     failed_auth: Arc<FailedAuth>,
     gate: Arc<Semaphore>,
     caller_gate: Option<Arc<CallerGate>>,
+    rate_limiter: Option<Arc<RateLimiter>>,
+    clock: Clock,
     trusted_proxies: Arc<Vec<IpNetwork>>,
     request_seq: Arc<AtomicU64>,
     readiness_failure: Option<Arc<Value>>,
@@ -240,6 +255,8 @@ fn build_state(settings: &Settings, handler: OwnserpHandler, shared: Shared) -> 
         failed_auth: Arc::new(FailedAuth::default()),
         gate: shared.gate,
         caller_gate,
+        rate_limiter: RateLimiter::new(settings.rate_limit_per_minute()).map(Arc::new),
+        clock: Clock::system(),
         trusted_proxies: Arc::new(settings.trusted_proxies().to_vec()),
         request_seq: Arc::new(AtomicU64::new(0)),
         readiness_failure,

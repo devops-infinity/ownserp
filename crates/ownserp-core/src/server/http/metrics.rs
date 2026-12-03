@@ -66,6 +66,7 @@ pub(in crate::server) struct HttpMetrics {
     auth_failures: AtomicU64,
     auth_lockouts: AtomicU64,
     auth_locked_refusals: AtomicU64,
+    rate_limited: AtomicU64,
     callers: Mutex<BTreeMap<String, CallerStats>>,
 }
 
@@ -117,6 +118,10 @@ impl HttpMetrics {
 
     pub(super) fn count_locked_refusal(&self) {
         self.auth_locked_refusals.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub(super) fn count_rate_limited(&self) {
+        self.rate_limited.fetch_add(1, Ordering::Relaxed);
     }
 
     fn update_caller(&self, name: &str, update: impl FnOnce(&mut CallerStats)) {
@@ -200,6 +205,7 @@ impl HttpMetrics {
                 "lockedRefusals": load(&self.auth_locked_refusals),
             }),
         );
+        body.insert("rateLimited".to_owned(), json!(load(&self.rate_limited)));
         body.insert("callers".to_owned(), Value::Object(callers));
         body
     }

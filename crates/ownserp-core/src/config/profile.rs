@@ -28,6 +28,7 @@ pub(super) struct Profile {
     pub(super) require_token: Option<bool>,
     pub(super) allowed_hosts: Option<Vec<String>>,
     pub(super) trusted_proxies: Option<ProxyList>,
+    pub(super) rate_limit_per_minute: Option<u32>,
     pub(super) request_timeout_secs: Option<u64>,
     #[serde(default, deserialize_with = "freshness_from_toml")]
     pub(super) default_freshness: Option<TimeFilter>,

@@ -175,6 +175,13 @@ const KNOBS: &[Knob] = &[
         show_trusted_proxies,
     ),
     knob(
+        "rate_limit_per_minute",
+        Some("OWNSERP_RATE_LIMIT_PER_MINUTE"),
+        Some("rate_limit_per_minute"),
+        None,
+        show_rate_limit_per_minute,
+    ),
+    knob(
         "pack",
         Some("OWNSERP_PACK"),
         Some("pack"),
@@ -326,6 +333,10 @@ fn show_trusted_proxies(settings: &Settings) -> String {
     )
 }
 
+fn show_rate_limit_per_minute(settings: &Settings) -> String {
+    settings.access.rate_limit_per_minute.to_string()
+}
+
 fn show_pack(settings: &Settings) -> String {
     pack_name(settings.costs.pack).to_owned()
 }
@@ -427,6 +438,7 @@ struct Access {
     require_token: bool,
     allowed_hosts: Option<Vec<String>>,
     trusted_proxies: Vec<IpNetwork>,
+    rate_limit_per_minute: u32,
 }
 
 #[derive(Clone)]
@@ -497,6 +509,10 @@ impl Settings {
 
     pub(crate) fn trusted_proxies(&self) -> &[IpNetwork] {
         &self.access.trusted_proxies
+    }
+
+    pub fn rate_limit_per_minute(&self) -> u32 {
+        self.access.rate_limit_per_minute
     }
 
     pub fn pack(&self) -> PackTier {
@@ -829,6 +845,7 @@ impl std::fmt::Debug for Settings {
                     .map(ToString::to_string)
                     .collect::<Vec<_>>(),
             )
+            .field("rate_limit_per_minute", &self.access.rate_limit_per_minute)
             .field("pack", &self.costs.pack)
             .field("usd_per_1k", &self.costs.usd_per_1k)
             .field("cache_ttl_secs", &self.costs.cache_ttl_secs)
