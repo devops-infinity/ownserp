@@ -1,14 +1,15 @@
 use crate::types::{CreditCost, PackTier};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Host {
+#[non_exhaustive]
+pub(crate) enum Host {
     Google,
     Scrape,
     Api,
 }
 
 impl Host {
-    pub const fn base_url(self) -> &'static str {
+    pub(crate) const fn base_url(self) -> &'static str {
         match self {
             Self::Google => "https://google.serper.dev",
             Self::Scrape => "https://scrape.serper.dev",
@@ -18,7 +19,8 @@ impl Host {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Endpoint {
+#[non_exhaustive]
+pub(crate) enum Endpoint {
     Search,
     Images,
     News,
@@ -36,11 +38,11 @@ pub enum Endpoint {
     Resolve,
 }
 
-pub const BATCH_MULTIPLIER: u32 = 3;
 pub(crate) const SCRAPE_RESERVATION_CREDITS: u32 = 10;
+const RESOLVE_TIMEOUT_SECS: u64 = 90;
 
 impl Endpoint {
-    pub const fn path(self) -> &'static str {
+    pub(crate) const fn path(self) -> &'static str {
         match self {
             Self::Search => "/search",
             Self::Images => "/images",
@@ -60,7 +62,7 @@ impl Endpoint {
         }
     }
 
-    pub const fn host(self) -> Host {
+    pub(crate) const fn host(self) -> Host {
         match self {
             Self::Scrape => Host::Scrape,
             Self::Locations => Host::Api,
@@ -68,7 +70,7 @@ impl Endpoint {
         }
     }
 
-    pub const fn base_cost(self) -> CreditCost {
+    pub(crate) const fn base_cost(self) -> CreditCost {
         match self {
             Self::Maps | Self::Lens => CreditCost::new(3),
             Self::Shopping => CreditCost::new(2),
@@ -78,35 +80,49 @@ impl Endpoint {
         }
     }
 
-    pub const fn tool_name(self) -> &'static str {
+    pub(crate) const fn timeout_override_secs(self) -> Option<u64> {
         match self {
-            Self::Search => "serper_search",
-            Self::Images => "serper_images",
-            Self::News => "serper_news",
-            Self::Places => "serper_places",
-            Self::Maps => "serper_maps",
-            Self::Videos => "serper_videos",
-            Self::Shopping => "serper_shopping",
-            Self::Scholar => "serper_scholar",
-            Self::Patents => "serper_patents",
-            Self::Autocomplete => "serper_autocomplete",
-            Self::Reviews => "serper_reviews",
-            Self::Lens => "serper_lens",
-            Self::Scrape => "serper_scrape",
-            Self::Locations => "serper_locations",
-            Self::Resolve => "serper_resolve",
+            Self::Resolve => Some(RESOLVE_TIMEOUT_SECS),
+            _ => None,
         }
     }
 
-    pub const fn requires_key(self) -> bool {
+    pub(crate) const fn request_timeout_secs(self, profile_secs: u64) -> u64 {
+        match self.timeout_override_secs() {
+            Some(secs) if secs > profile_secs => secs,
+            _ => profile_secs,
+        }
+    }
+
+    pub(crate) const fn tool_name(self) -> &'static str {
+        match self {
+            Self::Search => "search",
+            Self::Images => "images",
+            Self::News => "news",
+            Self::Places => "places",
+            Self::Maps => "maps",
+            Self::Videos => "videos",
+            Self::Shopping => "shopping",
+            Self::Scholar => "scholar",
+            Self::Patents => "patents",
+            Self::Autocomplete => "autocomplete",
+            Self::Reviews => "reviews",
+            Self::Lens => "lens",
+            Self::Scrape => "scrape",
+            Self::Locations => "locations",
+            Self::Resolve => "resolve",
+        }
+    }
+
+    pub(crate) const fn requires_key(self) -> bool {
         !matches!(self, Self::Locations)
     }
 
-    pub const fn accepts_freshness(self) -> bool {
+    pub(crate) const fn accepts_freshness(self) -> bool {
         matches!(self, Self::Search | Self::Images | Self::Videos)
     }
 
-    pub fn estimated_cost(self, num_results: Option<u8>) -> CreditCost {
+    pub(crate) fn estimated_cost(self, num_results: Option<u8>) -> CreditCost {
         let base = self.base_cost();
         if self == Self::Images && num_results.is_some_and(|count| count > 10) {
             CreditCost::new(base.get().saturating_mul(2))
@@ -116,13 +132,21 @@ impl Endpoint {
     }
 }
 
-pub fn usd_for_call(credits: u32, pack: PackTier, override_rate: Option<f64>) -> Option<f64> {
+pub(crate) fn usd_for_call(
+    credits: u32,
+    pack: PackTier,
+    override_rate: Option<f64>,
+) -> Option<f64> {
     let usd_per_1k = override_rate.or_else(|| pack.usd_per_1k())?;
     let raw = f64::from(credits) * usd_per_1k / 1000.0;
     Some(round_micros(raw))
 }
 
-pub fn usd_for_credits(credits: u64, pack: PackTier, override_rate: Option<f64>) -> Option<f64> {
+pub(crate) fn usd_for_credits(
+    credits: u64,
+    pack: PackTier,
+    override_rate: Option<f64>,
+) -> Option<f64> {
     let usd_per_1k = override_rate.or_else(|| pack.usd_per_1k())?;
     let raw = credits as f64 * usd_per_1k / 1000.0;
     Some(round_micros(raw))
@@ -163,6 +187,14 @@ mod tests {
     fn an_unset_custom_rate_stays_unknown() {
         assert_eq!(usd_for_call(1, PackTier::Custom, None), None);
         assert_eq!(usd_for_credits(500, PackTier::Custom, None), None);
+    }
+
+    #[test]
+    fn resolve_waits_longer_than_the_default_and_never_less_than_the_profile() {
+        assert_eq!(Endpoint::Resolve.request_timeout_secs(30), 90);
+        assert_eq!(Endpoint::Resolve.request_timeout_secs(300), 300);
+        assert_eq!(Endpoint::Search.request_timeout_secs(45), 45);
+        assert_eq!(Endpoint::Search.timeout_override_secs(), None);
     }
 
     #[test]

@@ -1,9 +1,9 @@
 # syntax=docker/dockerfile:1
 
-FROM rust:1.99.1-trixie@sha256:931c2c0531a8b143e044f0f3914dfe802f15bb3d1955f0b657e9359327ac2ffc AS builder
+FROM rust:1.100.1-trixie@sha256:a3bc561ec852be20425a44271bb91b77669b42e6a46e6798b3e1d4d7f4666674 AS builder
 WORKDIR /src
 COPY .cargo/config.toml ./.cargo/config.toml
-COPY Cargo.toml Cargo.lock rust-toolchain.toml rustfmt.toml ./
+COPY Cargo.toml Cargo.lock rust-toolchain.toml ./
 COPY crates ./crates
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
     --mount=type=cache,target=/usr/local/cargo/git \
@@ -13,19 +13,24 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
 
 FROM debian:trixie-slim@sha256:62bd423aeee912639ca8ee681c2b762cb3e25137e0a92b20be455898a9f034ad
 LABEL org.opencontainers.image.title="OwnSERP" \
-      org.opencontainers.image.description="OwnSERP, an MCP server for the Serper.dev search API" \
+      org.opencontainers.image.description="OwnSERP, an MCP server and REST API for the Serper.dev search API" \
       org.opencontainers.image.source="https://github.com/devops-infinity/ownserp" \
       org.opencontainers.image.version="2.4.0" \
       org.opencontainers.image.licenses="MIT OR Apache-2.0"
 RUN apt-get update \
     && apt-get install -y --no-install-recommends ca-certificates curl \
     && rm -rf /var/lib/apt/lists/* \
-    && useradd --system --uid 10001 --create-home ownserp
+    && useradd --system --uid 10001 --create-home ownserp \
+    && install -d -o 10001 -g 10001 -m 0700 /var/lib/ownserp
 COPY --from=builder /tmp/ownserp /usr/local/bin/ownserp
 USER ownserp
-ENV OWN_SERPER_BIND=0.0.0.0:8777
+ENV OWNSERP_BIND=0.0.0.0:8777 \
+    OWNSERP_LEDGER_DIR=/var/lib/ownserp/ledger \
+    OWNSERP_TOKEN_STORE=/var/lib/ownserp/tokens.json \
+    OWNSERP_IN_CONTAINER=1
+VOLUME ["/var/lib/ownserp"]
 EXPOSE 8777
 HEALTHCHECK --interval=30s --timeout=5s --start-period=5s --retries=3 \
-    CMD host="${OWN_SERPER_BIND%:*}"; case "$host" in 0.0.0.0|::) host=127.0.0.1 ;; esac; curl -fsS "http://$host:${OWN_SERPER_BIND##*:}/healthz"
+    CMD host="${OWNSERP_BIND%:*}"; case "$host" in 0.0.0.0|::) host=127.0.0.1 ;; esac; curl -q -fsS --noproxy '*' "http://$host:${OWNSERP_BIND##*:}/readyz"
 ENTRYPOINT ["ownserp"]
 CMD ["serve", "--http"]

@@ -1,0 +1,121 @@
+---
+source: crates/ownserp-core/tests/tool_schema_snapshots.rs
+expression: contract
+---
+{
+  "inputSchema": {
+    "additionalProperties": false,
+    "required": [
+      "links"
+    ],
+    "type": "object",
+    "properties": {
+      "links": {
+        "description": "Google redirect links from a recent search, 1 to 100 links of the form https://www.google.com/goto?...",
+        "type": "array",
+        "items": {
+          "type": "string"
+        },
+        "minItems": 1,
+        "maxItems": 100
+      }
+    }
+  },
+  "outputSchema": {
+    "required": [
+      "results",
+      "cost",
+      "truncated"
+    ],
+    "$defs": {
+      "ResolvedLink": {
+        "type": "object",
+        "properties": {
+          "link": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "resolved": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        }
+      },
+      "CostInfo": {
+        "type": "object",
+        "properties": {
+          "credits": {
+            "type": "integer",
+            "format": "uint32",
+            "minimum": 0
+          },
+          "usd": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "format": "double"
+          },
+          "sessionCredits": {
+            "type": "integer",
+            "format": "uint64",
+            "minimum": 0
+          },
+          "sessionUsd": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "format": "double"
+          },
+          "cacheHit": {
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "cachedAgeSecs": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "uint64",
+            "minimum": 0
+          }
+        },
+        "required": [
+          "credits",
+          "sessionCredits"
+        ]
+      }
+    },
+    "type": "object",
+    "properties": {
+      "results": {
+        "type": "array",
+        "items": {
+          "$ref": "#/$defs/ResolvedLink"
+        }
+      },
+      "retryAfter": {
+        "type": [
+          "integer",
+          "null"
+        ],
+        "format": "uint64",
+        "minimum": 0
+      },
+      "cost": {
+        "$ref": "#/$defs/CostInfo"
+      },
+      "truncated": {
+        "type": "boolean",
+        "default": false
+      }
+    }
+  }
+}

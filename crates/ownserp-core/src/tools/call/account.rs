@@ -1,0 +1,363 @@
+use rmcp::model::CallToolResult;
+use serde_json::{Map, Value};
+use tokio_util::sync::CancellationToken;
+
+use super::ToolContext;
+use super::record::{
+    Attempt, Payload, args_hash, finish_free, measure, placeholder_cost, recorded, shaped,
+    tool_result, usd_text,
+};
+use crate::client::{AccountProbe, HEALTH_PATH, HealthProbe};
+use crate::cost::usd_for_credits;
+use crate::error::{Error, HEALTH_RETRY_REMEDY, Result, code};
+use crate::ledger::{BudgetView, Totals};
+use crate::response::{LedgerHealth, StatusOutput, ToolUsage, UsageOutput};
+use crate::text::{self, LABEL_CHARS};
+use crate::tools::args::{StatusArgs, UsageArgs};
+use crate::tools::specs::STATUS_TOOL;
+
+pub(super) async fn status(
+    ctx: &ToolContext,
+    _args: StatusArgs,
+    cancellation: &CancellationToken,
+) -> Result<CallToolResult> {
+    let hashed = args_hash(ctx, &Value::Object(Map::new()))?;
+    let attempt = Attempt::new(STATUS_TOOL, HEALTH_PATH, &hashed, 0);
+    let outcome = match ctx.client.health(cancellation).await {
+        HealthProbe::Answered(answer) => Ok(answer),
+        HealthProbe::Cancelled => Err(Error::Cancelled),
+        HealthProbe::Rejected { status } => Err(health_failure(format!(
+            "api.serper.dev/health answered {status}"
+        ))),
+        HealthProbe::Failed { reason } => Err(health_failure(format!(
+            "api.serper.dev/health did not answer: {reason}"
+        ))),
+    };
+    let health = recorded(ctx, &attempt, outcome).await?;
+    let service_status = health
+        .get("status")
+        .and_then(Value::as_str)
+        .map(|raw| text::clean(raw, LABEL_CHARS));
+    let info = health.get("info").cloned();
+    let response_bytes = measure(&health)?;
+    let output = StatusOutput {
+        status: service_status.clone(),
+        info,
+        cost: placeholder_cost(),
+    };
+    let payload = Payload::measured(shaped(&output)?)?;
+    finish_free(ctx, &attempt, response_bytes as u64, payload, |_| {
+        format!(
+            "service status: {}",
+            service_status.as_deref().unwrap_or("unknown")
+        )
+    })
+    .await
+}
+
+fn health_failure(message: String) -> Error {
+    Error::Refused {
+        code: code::UPSTREAM_FAILED,
+        message,
+        remedy: HEALTH_RETRY_REMEDY,
+    }
+}
+
+pub(super) async fn usage(
+    ctx: &ToolContext,
+    args: UsageArgs,
+    cancellation: &CancellationToken,
+) -> Result<CallToolResult> {
+    let budget = ctx.settings.session_budget_credits();
+    let reads = read_totals(ctx, budget).await;
+    let per_tool = tool_usage(&reads.totals);
+    let (live_balance, live_balance_error) = if args.live.unwrap_or(false) {
+        live_balance(ctx, cancellation).await
+    } else {
+        (None, None)
+    };
+    let ledger = ledger_health(ctx, reads.is_stale());
+    let lost = ledger.lost;
+    let totals = &reads.totals;
+    let output = UsageOutput {
+        calls: totals.calls,
+        credits: totals.credits,
+        usd: usd_for_credits(
+            totals.credits,
+            ctx.settings.pack(),
+            ctx.settings.usd_per_1k(),
+        ),
+        tokens: totals.tokens,
+        tokens_saved: totals.tokens_saved,
+        cache_hits: totals.cache_hits,
+        per_tool,
+        budget_credits: budget,
+        budget_remaining: reads.view.remaining,
+        live_balance,
+        live_balance_error,
+        ledger: Some(ledger),
+    };
+    let payload = shaped(&output)?;
+    Ok(tool_result(payload, usage_text(&output, &reads, lost)))
+}
+
+fn tool_usage(totals: &Totals) -> Vec<ToolUsage> {
+    totals
+        .per_tool
+        .iter()
+        .map(|(tool, entry)| ToolUsage {
+            tool: text::clean(tool, LABEL_CHARS),
+            calls: entry.calls,
+            credits: entry.credits,
+            tokens: entry.tokens,
+            cache_hits: entry.cache_hits,
+        })
+        .collect()
+}
+
+#[derive(Debug)]
+struct Reads {
+    totals: Totals,
+    view: BudgetView,
+    totals_stale: bool,
+    claims_unread: Option<String>,
+}
+
+impl Reads {
+    const fn is_stale(&self) -> bool {
+        self.totals_stale || self.claims_unread.is_some()
+    }
+}
+
+fn usage_text(output: &UsageOutput, reads: &Reads, lost: u64) -> String {
+    let mut line = format!(
+        "{} calls; {} credits ({}); {} tokens, {} saved",
+        output.calls,
+        output.credits,
+        usd_text(output.usd),
+        output.tokens,
+        output.tokens_saved
+    );
+    line.push_str(&budget_text(reads));
+    if reads.totals_stale {
+        line.push_str("; the ledger totals are the last known snapshot");
+    }
+    if lost > 0 {
+        line.push_str(&format!("; {lost} earlier calls could not be recorded"));
+    }
+    line
+}
+
+fn budget_text(reads: &Reads) -> String {
+    let view = &reads.view;
+    let mut text = String::new();
+    if let Some(remaining) = view.remaining {
+        text.push_str(&format!("; {remaining} credits left in the budget"));
+        if reads.claims_unread.is_some() {
+            text.push_str(" by this process's count alone");
+        }
+    }
+    if let Some(reason) = &reads.claims_unread {
+        text.push_str(&format!(
+            "; other processes' claims could not be read: {reason}"
+        ));
+    }
+    if view.held_elsewhere > 0 {
+        text.push_str(&format!(
+            "; {} credits held by other processes",
+            view.held_elsewhere
+        ));
+    }
+    if view.expired_elsewhere > 0 {
+        text.push_str(&format!(
+            "; {} credits in expired claims of stopped processes count too and become abandoned rows at the next reservation",
+            view.expired_elsewhere
+        ));
+    }
+    if view.abandoned > 0 {
+        text.push_str(&format!(
+            "; {} of the recorded credits are abandoned rows from calls that never finished, cleared only by `ownserp audit rotate`",
+            view.abandoned
+        ));
+    }
+    text
+}
+
+async fn read_totals(ctx: &ToolContext, budget: Option<u64>) -> Reads {
+    let ledger = ctx.ledger.clone();
+    let read = tokio::task::spawn_blocking(move || {
+        let totals = ledger.totals();
+        let view = ledger.budget_view(budget);
+        (totals, view)
+    })
+    .await;
+    match read {
+        Ok((totals, view)) => settle_reads(ctx, budget, totals, view),
+        Err(join_error) => {
+            tracing::warn!(
+                %join_error,
+                "the ledger task failed; reporting the last known snapshot"
+            );
+            Reads {
+                totals: ctx.ledger.snapshot(),
+                view: ctx.ledger.last_known_budget_view(budget),
+                totals_stale: true,
+                claims_unread: Some("the ledger task failed".to_owned()),
+            }
+        }
+    }
+}
+
+fn settle_reads(
+    ctx: &ToolContext,
+    budget: Option<u64>,
+    totals: Result<Totals>,
+    view: Result<BudgetView>,
+) -> Reads {
+    if let Err(error) = &totals {
+        tracing::warn!(
+            %error,
+            "the ledger totals could not be caught up; reporting the last known snapshot"
+        );
+    }
+    let (view, claims_unread) = match view {
+        Ok(view) => (view, None),
+        Err(error) => {
+            tracing::warn!(
+                %error,
+                "the budget could not be read with the other processes' claims; reporting this process's share only"
+            );
+            (
+                ctx.ledger.last_known_budget_view(budget),
+                Some(error.to_string()),
+            )
+        }
+    };
+    Reads {
+        totals_stale: totals.is_err(),
+        totals: totals.unwrap_or_else(|_| ctx.ledger.snapshot()),
+        view,
+        claims_unread,
+    }
+}
+
+async fn live_balance(
+    ctx: &ToolContext,
+    cancellation: &CancellationToken,
+) -> (Option<u64>, Option<String>) {
+    let unread = match ctx.client.account_probe(cancellation).await {
+        AccountProbe::Answered {
+            credits: Some(credits),
+            ..
+        } => return (Some(credits), None),
+        AccountProbe::NoKey => "no API key is attached to this client".to_owned(),
+        AccountProbe::Cancelled => "the account probe was cancelled".to_owned(),
+        AccountProbe::Failed { reason } => format!("the account probe failed: {reason}"),
+        AccountProbe::Answered { status, .. } if !(200..300).contains(&status) => {
+            format!("the account probe answered {status}")
+        }
+        AccountProbe::Answered { .. } => "the account probe carried no credit balance".to_owned(),
+    };
+    (None, Some(format!("not read: {unread}")))
+}
+
+fn ledger_health(ctx: &ToolContext, stale: bool) -> LedgerHealth {
+    LedgerHealth {
+        healthy: ctx.ledger.healthy(),
+        queued: ctx.ledger.queued(),
+        queued_oldest_secs: ctx.ledger.queued_oldest_secs(),
+        lost: ctx.ledger.lost(),
+        lost_credits: ctx.ledger.lost_credits(),
+        credits_stale: stale,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::test_support::settings_in;
+    use crate::scratch_dir::ScratchDir;
+
+    async fn usage_of(ctx: &ToolContext) -> (String, Value) {
+        let args: UsageArgs = serde_json::from_value(serde_json::json!({})).expect("args");
+        let result = usage(ctx, args, &CancellationToken::new())
+            .await
+            .expect("usage");
+        let body = serde_json::to_value(&result).expect("json");
+        let text = body["content"][0]["text"]
+            .as_str()
+            .expect("text")
+            .to_owned();
+        (text, body["structuredContent"].clone())
+    }
+
+    fn budgeted(label: &str) -> (ScratchDir, ToolContext) {
+        let scratch = ScratchDir::new(label);
+        std::fs::write(scratch.profile(), "session_budget_credits = 10\n").expect("profile");
+        let ctx =
+            ToolContext::new(settings_in(&scratch, &[], |overrides| overrides)).expect("context");
+        (scratch, ctx)
+    }
+
+    #[tokio::test]
+    async fn usage_names_the_unread_claims_instead_of_a_silent_budget() {
+        let (scratch, ctx) = budgeted("usage-claims-unread");
+        let board = scratch.path().join("calls.reservations.jsonl");
+        std::fs::write(&board, b"{not a record}\n").expect("damage");
+        let (text, body) = usage_of(&ctx).await;
+        assert!(
+            text.contains("10 credits left in the budget by this process's count alone"),
+            "{text}"
+        );
+        assert!(
+            text.contains("other processes' claims could not be read: ")
+                && text.contains("calls.reservations.jsonl is damaged"),
+            "{text}"
+        );
+        assert!(
+            !text.contains(&scratch.path().display().to_string()),
+            "{text}"
+        );
+        assert_eq!(body["ledger"]["creditsStale"], true, "{body}");
+        std::fs::remove_file(&board).expect("repair");
+        let (text, body) = usage_of(&ctx).await;
+        assert!(!text.contains("could not be read"), "{text}");
+        assert_eq!(body["ledger"]["creditsStale"], false, "{body}");
+    }
+
+    #[tokio::test]
+    async fn usage_names_abandoned_credits_and_counts_only_real_calls() {
+        let (scratch, ctx) = budgeted("usage-abandoned");
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("clock")
+            .as_millis();
+        let stamp = now - 700_000;
+        std::fs::write(
+            scratch.path().join("calls.reservations.jsonl"),
+            format!("{{\"owner\":\"killed\",\"credits\":4,\"ts_unix_ms\":{stamp}}}\n"),
+        )
+        .expect("plant an expired claim");
+        let (text, _) = usage_of(&ctx).await;
+        assert!(
+            text.contains("4 credits in expired claims of stopped processes"),
+            "{text}"
+        );
+        drop(
+            ctx.ledger
+                .reserve(1, 10)
+                .expect("the reservation records the claim"),
+        );
+        let (text, body) = usage_of(&ctx).await;
+        assert!(
+            text.starts_with("0 calls; 4 credits"),
+            "an abandoned row is not a call: {text}"
+        );
+        assert!(
+            text.contains("4 of the recorded credits are abandoned rows"),
+            "{text}"
+        );
+        assert!(text.contains("`ownserp audit rotate`"), "{text}");
+        assert_eq!(body["budgetRemaining"], 6, "{body}");
+    }
+}

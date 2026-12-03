@@ -4,6 +4,8 @@
 
 Security fixes ship in the latest release published on crates.io as `ownserp`, on npm as `@devops-infinity/ownserp`, and on the GitHub releases page. Upgrade to that release before reporting an issue that may already be fixed. Pre-release versions receive no separate support.
 
+Every GitHub release signs `sha256.sum` with minisign as `sha256.sum.minisig`. That file lists every archive, the shell and PowerShell installers, the Homebrew formula `ownserp.rb`, the npm package archive `ownserp-npm-package.tar.gz`, the CycloneDX SBOM `ownserp-X.Y.Z.cdx.json`, and the MCPB bundle. The README section "Release archive" shows how to check a download against the public key in `minisign.pub`.
+
 ## Report a vulnerability
 
 Use GitHub private vulnerability reporting: open the repository's Security tab and choose "Report a vulnerability". That channel is private between you and the maintainer.
@@ -26,12 +28,23 @@ The report gets a reply on its private thread. No fixed acknowledgement or discl
 
 ## Scope
 
-In scope: the code in this repository. That covers tool argument validation, the HTTP bearer gate, Host and body limits, credential handling, the ledger, the response shaping that treats upstream text as untrusted data, and the release scripts.
+In scope: the code in this repository. That covers:
+
+- Tool argument validation, over MCP, the REST API under `/v1`, and the tool commands.
+- The HTTP bearer gate: the token store that `ownserp token create` fills, which keeps only token hashes, its permission, owner, and folder checks, token expiry and revocation, the default that requires a token on every bind, named `name:token` static tokens, the bearer token file and its permission and owner checks, and the lockout after repeated wrong tokens.
+- The Host check, the Origin refusal, the connection, request, and body limits, and the timeouts.
+- How the server picks the client address, always the TCP peer of the connection, and its direct outbound connections that ignore every proxy setting.
+- Credential handling for the Serper API key.
+- The profile file and its permission and owner checks.
+- The ledger, the arguments key, and the audit log.
+- The files the commands write or delete: `ownserp skill install`, `ownserp sbom --output`, and `ownserp audit rotate`, `audit remove`, and `audit clear-reservations`.
+- The response shaping that treats upstream text as untrusted data.
+- The release scripts and the release workflow in `.github/workflows/release.yml`.
 
 Out of scope: the Serper.dev service and its own API, the MCP client and its model, the operating system keychain, and vulnerabilities in a third-party dependency, which belong to that dependency's own security process. An API key that leaked through a channel outside this server is handled at https://serper.dev/api-keys by revoking it there.
 
 ## Data the server handles
 
-The server reads `SERPER_API_KEY` from the environment or the OS keychain, keeps it in memory, and masks it in every display. It sends the query arguments to the Serper API over TLS. It writes one row per call to a local ledger with a keyed hash of the arguments and never the query text. It sends no telemetry.
+The server reads `SERPER_API_KEY` from the environment or the OS keychain, keeps it in memory, and masks it in every display. It sends the query arguments to the Serper API over TLS. It writes one row per call to a local ledger with a keyed hash of the arguments and never the query text. It writes one audit line per call to standard error with the caller's token name, the tool, the outcome, and the argument names, never their values. It sends no telemetry.
 
 `docs/threat-model.md` states the assets, the trust boundaries, the controls, and the residual risks.

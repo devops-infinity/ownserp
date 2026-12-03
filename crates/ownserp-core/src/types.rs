@@ -1,27 +1,29 @@
-use schemars::JsonSchema;
+use std::borrow::Cow;
+
+use schemars::{JsonSchema, Schema, SchemaGenerator, json_schema};
 use serde::{Deserialize, Serialize};
 
 use crate::error::Error;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-pub struct CreditCost(u32);
+pub(crate) struct CreditCost(u32);
 
 impl CreditCost {
-    pub const fn new(credits: u32) -> Self {
+    pub(crate) const fn new(credits: u32) -> Self {
         Self(credits)
     }
 
-    pub const fn get(self) -> u32 {
+    pub(crate) const fn get(self) -> u32 {
         self.0
     }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(try_from = "String", into = "String")]
-pub struct MapViewport(String);
+pub(crate) struct MapViewport(String);
 
 impl MapViewport {
-    pub fn as_str(&self) -> &str {
+    pub(crate) fn as_str(&self) -> &str {
         &self.0
     }
 }
@@ -90,13 +92,7 @@ impl From<MapViewport> for String {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(try_from = "String", into = "String")]
-pub struct LocationQuery(String);
-
-impl LocationQuery {
-    pub fn as_str(&self) -> &str {
-        &self.0
-    }
-}
+pub(crate) struct LocationQuery(String);
 
 impl TryFrom<String> for LocationQuery {
     type Error = Error;
@@ -126,24 +122,50 @@ impl From<LocationQuery> for String {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+/// How recent search results must be.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
 pub enum TimeFilter {
+    /// Results from the past hour.
     #[serde(rename = "qdr:h")]
     Hour,
+    /// Results from the past day.
     #[serde(rename = "qdr:d")]
     Day,
+    /// Results from the past week.
     #[serde(rename = "qdr:w")]
     Week,
+    /// Results from the past month.
     #[serde(rename = "qdr:m")]
     Month,
+    /// Results from the past year.
     #[serde(rename = "qdr:y")]
     Year,
+    /// Results from any time.
     #[serde(rename = "all")]
     All,
 }
 
+// Hand-written so the variant docs stay out of the served schema.
+impl JsonSchema for TimeFilter {
+    fn schema_name() -> Cow<'static, str> {
+        Cow::Borrowed("TimeFilter")
+    }
+
+    fn schema_id() -> Cow<'static, str> {
+        Cow::Borrowed(concat!(module_path!(), "::TimeFilter"))
+    }
+
+    fn json_schema(_generator: &mut SchemaGenerator) -> Schema {
+        json_schema!({
+            "type": "string",
+            "enum": ["qdr:h", "qdr:d", "qdr:w", "qdr:m", "qdr:y", "all"]
+        })
+    }
+}
+
 impl TimeFilter {
-    pub const fn as_str(self) -> Option<&'static str> {
+    pub(crate) const fn as_str(self) -> Option<&'static str> {
         match self {
             Self::Hour => Some("qdr:h"),
             Self::Day => Some("qdr:d"),
@@ -154,7 +176,7 @@ impl TimeFilter {
         }
     }
 
-    pub fn from_name(name: &str) -> Option<Self> {
+    pub(crate) fn from_name(name: &str) -> Option<Self> {
         match name.trim().to_ascii_lowercase().as_str() {
             "hour" => Some(Self::Hour),
             "day" => Some(Self::Day),
@@ -166,7 +188,7 @@ impl TimeFilter {
         }
     }
 
-    pub const fn name(self) -> &'static str {
+    pub(crate) const fn name(self) -> &'static str {
         match self {
             Self::Hour => "hour",
             Self::Day => "day",
@@ -180,7 +202,8 @@ impl TimeFilter {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema, Default)]
 #[serde(rename_all = "lowercase")]
-pub enum Preset {
+#[non_exhaustive]
+pub(crate) enum Preset {
     Minimal,
     #[default]
     Standard,
@@ -189,25 +212,33 @@ pub enum Preset {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema, Default)]
 #[serde(rename_all = "lowercase")]
-pub enum TextMode {
+#[non_exhaustive]
+pub(crate) enum TextMode {
     #[default]
     Summary,
     Full,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema, Default)]
+/// Serper credit pack, which sets the price per 1,000 credits.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "lowercase")]
+#[non_exhaustive]
 pub enum PackTier {
+    /// 1.00 US dollars per 1,000 credits.
     #[default]
     Starter,
+    /// 0.75 US dollars per 1,000 credits.
     Standard,
+    /// 0.50 US dollars per 1,000 credits.
     Scale,
+    /// 0.30 US dollars per 1,000 credits.
     Ultimate,
+    /// Price set by the usd_per_1k setting.
     Custom,
 }
 
 impl PackTier {
-    pub const fn usd_per_1k(self) -> Option<f64> {
+    pub(crate) const fn usd_per_1k(self) -> Option<f64> {
         match self {
             Self::Starter => Some(1.00),
             Self::Standard => Some(0.75),
@@ -218,21 +249,16 @@ impl PackTier {
     }
 }
 
+/// Where the Serper API key came from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum ApiKeySource {
+    /// The SERPER_API_KEY environment variable.
     Environment,
+    /// The OS keychain.
     Keychain,
+    /// No key was found.
     Missing,
-}
-
-impl ApiKeySource {
-    pub const fn label(self) -> &'static str {
-        match self {
-            Self::Environment => "environment",
-            Self::Keychain => "keychain",
-            Self::Missing => "missing",
-        }
-    }
 }
 
 #[cfg(test)]
@@ -271,6 +297,48 @@ mod tests {
         );
         assert_eq!(TimeFilter::Week.as_str(), Some("qdr:w"));
         assert_eq!(TimeFilter::All.as_str(), None);
+    }
+
+    #[test]
+    fn the_time_filter_schema_lists_exactly_the_serialized_values() {
+        let every = [
+            TimeFilter::Hour,
+            TimeFilter::Day,
+            TimeFilter::Week,
+            TimeFilter::Month,
+            TimeFilter::Year,
+            TimeFilter::All,
+        ];
+        for filter in every {
+            match filter {
+                TimeFilter::Hour
+                | TimeFilter::Day
+                | TimeFilter::Week
+                | TimeFilter::Month
+                | TimeFilter::Year
+                | TimeFilter::All => {}
+            }
+        }
+        let mut serialized: Vec<String> = every
+            .iter()
+            .map(|filter| {
+                serde_json::to_value(filter)
+                    .expect("serialize")
+                    .as_str()
+                    .expect("string")
+                    .to_owned()
+            })
+            .collect();
+        let schema = serde_json::to_value(schemars::schema_for!(TimeFilter)).expect("schema");
+        let mut listed: Vec<String> = schema["enum"]
+            .as_array()
+            .expect("enum list")
+            .iter()
+            .map(|value| value.as_str().expect("string").to_owned())
+            .collect();
+        serialized.sort_unstable();
+        listed.sort_unstable();
+        assert_eq!(serialized, listed);
     }
 
     #[test]

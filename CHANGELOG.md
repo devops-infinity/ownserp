@@ -6,6 +6,210 @@ The minimum supported Rust version is 1.89. Raising it is recorded in this file 
 
 ## [Unreleased]
 
+### Added
+
+- `tools/install-local.sh` builds the `dist` profile from the checkout with `cargo auditable`, installs it into `~/.local/bin` or `--dir`, installs the agent skill, and runs the installed `ownserp doctor`, on macOS and Linux, with no hosted pipeline. It takes `--gate`, `--check` or `--dry-run`, `--prune-only`, `--stale-days <n>`, and `-V`. `tools/reinstall.sh` gains `--dist`, and now builds with the toolchain `rust-toolchain.toml` pins, as the gate does.
+- A REST API on the HTTP port, behind the same token, Host check, and limits: `GET /v1/tools`, `GET /v1/openapi.json`, and `POST /v1/<tool>` with a JSON object of arguments; `status` and `usage` also answer `GET`. A failure answers `application/problem+json` with a status that follows the code, from 400 for `ownserp.bad_request` to 504 for `ownserp.deadline_exceeded`.
+- Every MCP tool runs as a command, such as `ownserp search "rust async"`, with kebab-case flags, `--args` for the whole argument object or `-` for stdin, `--summary` for the one-line text, and `--profile` and `--ledger-dir`. A failed call exits with the code of its error class.
+- `ownserp skill show` prints the built-in agent skill, and `ownserp skill install` writes it to `~/.claude/skills/ownserp/SKILL.md` or to `--dir`, replacing a different file only with `--force`. It exits 2 when `HOME` (or `USERPROFILE` on Windows) is missing or relative and no `--dir` is given, when the target is a symbolic link or not a regular file, and when it holds other content and `--force` is not given. The server serves the same file as the MCP resource `skill://ownserp/SKILL.md`, and its instructions point the client at it.
+- Three MCP prompts: `find_sources`, `local_business_lookup`, and `check_budget`.
+- `ownserp sbom` writes a CycloneDX 1.6 bill of materials from the `Cargo.lock` of the matching ownserp source. It lists the crates reachable through normal and build dependencies only, so dev-dependencies such as `wiremock` are absent. It refuses a lockfile from another project or version, and it replaces an existing `--output` file only with `--force`. Its refusals, an unsupported workspace member pattern and a bad `SOURCE_DATE_EPOCH` included, exit 2. `tools/release.sh --package` writes `ownserp-X.Y.Z.cdx.json` and lists it in `sha256.sum`, and the release workflow builds the same file and attaches it to every GitHub release.
+- `ownserp sbom` carries a content-derived `serialNumber`, the `pre-build` lifecycle, workspace authors, and explicit `unknown` properties.
+- `ownserp mcp-config --client <client>` prints the server entry for Claude Code, Claude Desktop, Codex, Cursor, VS Code, Windsurf, Zed, or Command Code, and `--url <url>` prints a Streamable HTTP entry. A plain `http://` URL is accepted only for a loopback host or a private IP literal (`10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`, `169.254.0.0/16`, `fc00::/7`, `fe80::/10`); `tools/smoke.sh` applies the same rule before it sends a token. Any other hostname over `http://` is refused.
+- `--json` on `ownserp doctor`, `ownserp config show`, `ownserp audit verify`, and `ownserp audit clear-reservations`.
+- `ownserp doctor --http`, `--bind`, `--bearer-token-file`, and `--token-store` preview every refusal `serve --http` would raise. Doctor also checks the bind address, that the ledger directory can be written, the ledger file's state, the reservation file, and the arguments key. A damaged ledger or reservation file is a problem. A new warnings section names old `OWN_SERPER_*` variables, `SERPER_USD_PER_1K`, and other removed variables when still set, a ledger file above 64 MiB, a ledger with a partial last line that the next write trims, `spending is not capped; set session_budget_credits to cap what all callers spend together, because per_call_credit_ceiling alone caps only one call` when no session budget is set, and a missing `per_call_credit_ceiling` when an HTTP server that callers beyond this machine reach has a session budget but no ceiling. The warnings also name a write probe in the ledger directory that could not be removed. A new notes section lists the live claims in the reservation file and the credits held in `abandoned` rows. The warnings and notes also appear in `--json`, and none of them changes the exit code.
+- `ownserp audit clear-reservations [--ledger-file <path>] [--json] [--yes]` deletes `calls.reservations.jsonl` and its `.tmp` path, a link or a folder there included, under the ledger lock, so paid calls that a damaged reservation file refuses can run again. Without `--yes` it lists the files and the live and expired claims with their credits, and exits 2. The dry run and the real run print one JSON shape: `removed`, `wouldRemove`, `note`, and `claims`. While a running process holds the lock for the whole 1 second wait, it removes nothing and exits 1 with `ownserp.ledger_fault`. It runs without the lock only when `calls.jsonl` does not exist. Each running process writes its claim again at its next heartbeat, within 60 seconds.
+- `ownserp audit verify` also inspects the reservation file. It prints a `reservation file:` line with the live claims, their credits, and the seconds until the soonest expires, or a `reservation file check failed:` line with the next step, and it exits 1 when the file is damaged. It names the credits held in `abandoned` rows. `--json` gains `reservations` with `state`, `detail`, and `nextStep`.
+- When `audit verify` or `audit clear-reservations` checks a ledger that is not the default one, each `ownserp audit` command in its next step carries `--ledger-file <path>`.
+- Bearer token files: `--bearer-token-file` and `OWNSERP_BEARER_TOKEN_FILE` read `name:token` entries from an owner-only file, which replaces `OWNSERP_BEARER_TOKENS`.
+- Managed bearer tokens: `ownserp token create <name> [--expires-in-days <DAYS>] [--json]` makes a token of the form `ownserp_<id>_<secret>` from the OS random source and prints it once; `ownserp token list` shows each token's id, name, status (`active`, `expired`, or `revoked`), creation time, and expiry, never the token or its hash; `ownserp token revoke <id-or-name>` revokes one; and `ownserp token remove <id-or-name> --yes` deletes it. Each takes `--profile` and `--token-store`.
+- `ownserp token create --bearer-token-file <PATH>` checks the new name against the static token names in that file. Give it the same file as the server's `serve --bearer-token-file`.
+- A token store, `tokens.json` in the config folder, set by `OWNSERP_TOKEN_STORE`, the `token_store` profile key, or `--token-store`. It keeps only the SHA-256 hash of each token, at mode 0600 in a 0700 folder, and refuses a link, a shared file, or a folder others can write. Writes go through a lock file, a synced temporary file, and a rename.
+- Store tokens can expire. A running server checks the store at most once a second and reloads it when it changed, so a new token works and a revoked one stops working within about one second, with no restart. An expired or revoked token gets the same 401 as a wrong one; `/metrics` counts them as `auth.expiredTokens` and `auth.revokedTokens`, and the log names the token id.
+- `OWNSERP_REQUIRE_TOKEN` and the `require_token` profile key; see Changed for the default.
+- `ownserp doctor` counts the active, expired, and revoked store tokens, warns about a store token that expires within 7 days, and warns when `require_token` is off and no token is configured.
+- `tools/smoke.sh` sends the bare token in `OWNSERP_BEARER_TOKEN`, such as one from `ownserp token create`, before the static sources.
+- The container image sets `OWNSERP_TOKEN_STORE=/var/lib/ownserp/tokens.json`, so the token store lives on the data volume.
+- `ownserp-core` uses `getrandom` for the token secret and id; the crate was already a direct dependency, so no new crate enters the build.
+- One audit line per tool call on standard error, with target `ownserp::audit`: the surface, the caller's token name, the tool, the outcome code, the duration, the argument names without their values, the request id, and the trace and span ids from a W3C `traceparent`.
+- `/startupz`, which answers `ok` like `/healthz`.
+- The error code `ownserp.token_store_unreadable` (REST status 503, retryable, exit code 1). `/readyz` answers it while store tokens are refused because the token store has not loaded for over 60 seconds, and answers `ready` again within about one second of the fix, so a supervisor sees the outage. `ownserp doctor` names this consequence when it cannot read the store. A deployment with no token store is unaffected.
+- `CLICOLOR_FORCE` turns log color on when standard error is not a terminal, unless it is empty or `0`.
+- Clearer `--help`: a tool flag names its value after itself, such as `--place-id <PLACE_ID>`; `--cache-ttl` shows `<SECONDS>`; `--pack` lists `starter`, `standard`, `scale`, `ultimate`, and `custom` as its possible values; and the root help names the REST API.
+- HTTP limits: at most 16 connections per client address, counted per /64 for IPv6, with loopback peers exempt; with a token store or more than one static token, each caller holds at most 112 of the 128 in-flight requests; and a client that stops reading a response for 30 seconds is dropped.
+- A connection older than 10 minutes is closed after its next answer, which carries `Connection: close`.
+- `x-frame-options: DENY` and `referrer-policy: no-referrer` on every HTTP response.
+- Error bodies carry `isRetryable`, `retryAfterSecs` when a wait helps, and `nextCalls`, up to three typed calls that may work instead, such as a free `usage` or `status` check or the same search with a smaller `num`.
+- `/metrics` reports per-caller requests, refusals, and tool calls, refused connections by reason, authentication failures and lockouts, readiness with its detail, and a ledger block with `queued`, `queuedOldestSecs`, `lost`, `lostCredits`, `reservations` (the reservation file's state, live and expired claims, and the seconds until the soonest expires, or the reason it is damaged), and, with a budget set, `budgetRemaining`, `budgetHeldHere`, and `budgetHeldElsewhere`. `usage` reports `queuedOldestSecs` and `lostCredits` too. In both, the budget left subtracts the credits that other processes on the same ledger hold, live or expired, and the `usage` summary line names the credits left, the credits other processes hold, the credits in expired claims, and the recorded credits that are `abandoned` rows. When the other processes' claims cannot be read, the `usage` line says so and `creditsStale` is `true`, and `/metrics` sets `ledger.stale` and logs it at most once a minute. `calls` in `usage` and `ledger.calls` in `/metrics` leave out `abandoned` and `rows_lost` marker rows.
+- `/metrics` reuses ledger file figures for one second.
+- `OWNSERP_PACK`, `OWNSERP_CACHE_MAX_BYTES`, `OWNSERP_ENABLE_BATCH`, and `OWNSERP_REQUEST_TIMEOUT_SECS` set those settings from the environment.
+- A per-caller HTTP rate limit: `rate_limit_per_minute`, set by `OWNSERP_RATE_LIMIT_PER_MINUTE` or the `rate_limit_per_minute` profile key, from 0 to 100000, default 600, where 0 turns it off. Each caller, named by its bearer token or by its client address when no token is set, gets a bucket that holds one tenth of the rate, at least 10, for every REST and MCP request; the open probes, `/metrics`, and stdio are not limited. A request over the rate gets 429 with `ownserp.rate_limited`, `isRetryable: true`, `retryAfterSecs`, and a `Retry-After` header with the seconds until one token refills, and `/metrics` counts it as `rateLimited` and in the caller's `refused`. The free tools `status`, `locations`, and `resolve` each write a ledger row, so the limit stops one caller from filling the disk or keeping the ledger lock busy with them. The 600 a minute default can refuse a client that sends more than 10 requests a second, such as a tight polling loop; raise `rate_limit_per_minute` for it, or set 0 to turn the limit off.
+- The container image keeps the ledger at `/var/lib/ownserp/ledger` in a `/var/lib/ownserp` volume owned by uid 10001, and its health check calls `/readyz`.
+- `ownserp config show` notes when `SERPER_API_KEY` shadows a key stored in the keychain, and `ownserp config delete-api-key` says when no key was stored.
+
+### Changed
+
+- The release workflow cancels the other builds when one fails, limits build jobs to 15 minutes and the release job to 10, and keeps build artifacts for 7 days.
+- `batch` reserves and estimates the single price of each query, not three times it, because Serper charges the single price: two `search` queries cost 2 credits. The tool description, the skill, and the documents say so.
+- **Breaking:** `serve --http` requires a bearer token by default on every bind, loopback included, because `require_token` now defaults to `true`. With no active store token and no static token it refuses to start and names `ownserp token create <name>`. Set `OWNSERP_REQUIRE_TOKEN=false` or `require_token = false` to run a loopback server open on purpose, with a warning. See UPGRADING.md.
+- **Breaking:** the tools have plain names: `serper_search` is now `search`, `serper_images` is `images`, `serper_news` is `news`, `serper_places` is `places`, `serper_maps` is `maps`, `serper_videos` is `videos`, `serper_shopping` is `shopping`, `serper_scholar` is `scholar`, `serper_patents` is `patents`, `serper_autocomplete` is `autocomplete`, `serper_reviews` is `reviews`, `serper_lens` is `lens`, `serper_scrape` is `scrape`, `serper_locations` is `locations`, `serper_resolve` is `resolve`, `serper_search_batch` is `batch`, `serper_health` is `status`, and `serper_session` is `usage`. A call to an old name is refused with `ownserp.tool_not_found`.
+- **Breaking:** every error code moved from `serper.*` to `ownserp.*`, such as `serper.budget_refused` to `ownserp.budget_refused`.
+- **Breaking:** every `OWN_SERPER_*` environment variable is now `OWNSERP_*`, and `SERPER_USD_PER_1K` is now `OWNSERP_USD_PER_1K`. The old names are ignored, spending caps set through them included. `serve`, the tool commands, and `doctor` print one warning line that names each old variable still set, `SERPER_USD_PER_1K` included, and its new name. The script variables moved the same way: `OWNSERP_STRICT_GATE`, `OWNSERP_INSTALL_DIR`, `OWNSERP_ALLOW_PARTIAL`, `OWNSERP_STALE_DAYS`, and `OWNSERP_PROTOCOL_VERSION`.
+- **Breaking:** tool arguments are camelCase: `resolve_links` is now `resolveLinks`, `result_text` is `resultText`, `next_page_token` is `nextPageToken`, `sort_by` is `sortBy`, `topic_id` is `topicId`, `include_markdown` is `includeMarkdown`, `include_images` is `includeImages`, `include_links` is `includeLinks`, and `include_videos` is `includeVideos`. `placeId` keeps its name. An old name is refused as an unknown field.
+- **Breaking:** every bearer token is a named `name:token` entry. The name is 1 to 32 characters of `a-z`, `0-9`, `_`, and `-`. The token is at least 32 printable ASCII characters with at least 10 distinct characters, does not repeat one block, and holds no run of 8 or more consecutive characters such as `abcdefgh` or `87654321`, and the refusal of a short or easily guessed token suggests `openssl rand -base64 48`. A bare token, a repeated name, or two names with one token is refused. The client still sends only the token part.
+- **Breaking:** exit codes follow the error class: 2 for a usage error, a bad argument, or an unknown or disabled tool; 3 for a missing or rejected key; 4 for a budget, credit, or rate refusal, `ownserp.auth_rate_limited` and `ownserp.update_rate_limited` included; 5 for an upstream failure or a deadline; 130 for a cancel, or 143 or 129 when SIGTERM or SIGHUP stopped a tool command; 1 for other failures. `ownserp doctor` exits 3 with no key or a rejected key and 5 when api.serper.dev/health does not answer or answers with a status that is not a success, where it exited 1 before. A refused `ownserp config set-api-key` (standard input is a terminal, or the key is empty, longer than 512 characters, holds whitespace or a control character, or is not UTF-8) exits 2, where it exited 1 before.
+- **Breaking:** `/readyz` needs no token and answers a minimal body: `ready`, or 503 with only the code `ownserp.auth_missing`, `ownserp.ledger_fault`, `ownserp.token_store_unreadable`, or `ownserp.shutting_down`. The detail goes to the log and to `/metrics`, which still needs a token.
+- **Breaking:** the bearer lockout counts per client address instead of per second: 5 wrong tokens within 60 seconds lock the address for 30 seconds with `ownserp.auth_rate_limited` and `Retry-After`. IPv6 clients are counted per /64. While the lock lasts, a correct token is admitted at once; only a wrong or missing token gets the 429. Wrong guesses are counted, logged at most once a minute, and do not extend the lock.
+- **Breaking:** the arguments key moved from beside the ledger directory to `<ledger dir>/args.key`. The old file is not read, so the first start writes a new key and new argument hashes no longer match older rows. `ownserp audit remove` deletes the new key with the ledger.
+- **Breaking:** a ledger directory that its group or other users can write is refused at start, with the `chmod go-w` fix in the message.
+- **Breaking:** a lockout answer's `retryAfterSecs` is the real wait, the same number as `Retry-After`, not `1`.
+- **Breaking:** `/v1/` answers 404 with `ownserp.tool_not_found` and no longer reaches the MCP endpoint.
+- **Breaking:** in `/v1/openapi.json`, `isRetryable` is a required member of a problem body, and the 401, 405, 429, and 503 answers point to new response components.
+- **Breaking:** a 405 on `/healthz`, `/startupz`, `/readyz`, or `/metrics` now has a problem body with `ownserp.bad_request`.
+- **Breaking:** a tool command stopped by SIGTERM or SIGHUP now exits with 143 or 129 and an `ownserp.cancelled` error body, where the signal killed it before.
+- **Breaking:** `nohup ownserp <tool>` now cancels the call on SIGHUP.
+- **Breaking:** a malformed API key in the OS keychain fails settings load with `ownserp.config_error`.
+- **Breaking:** an API key with a non-ASCII character is refused when settings load.
+- **Breaking:** `ownserp audit remove` also deletes `args.key.lock`.
+- **Breaking:** `resolve` accepts only `https://www.google.com/goto?...` links and refuses any other URL with `ownserp.bad_request`.
+- **Breaking:** `autocomplete` takes only `q`, `gl`, `hl`, `resolveLinks`, `fields`, and `resultText`. Any other argument is refused with `ownserp.bad_request`, `tbs` included, even `all`.
+- **Breaking:** on `search`, `images`, `news`, `videos`, `places`, `maps`, `shopping`, `scholar`, `patents`, and `batch`, a result count below 10 is sent as 10, because the price is the same. `page` then counts in steps of 10, and a caller that wants fewer results slices the answer. `reviews` is not raised.
+- **Breaking:** a `batch` call with no API key answers `ownserp.auth_missing`, where it answered `ownserp.auth_failed`.
+- **Breaking:** a request body over 1 MiB that carries no `Content-Length` answers 413 on the MCP endpoint and the REST API, where it answered 400.
+- **Breaking:** the MCPB bundle's `user_config` key `serper_api_key` is now `api_key`, so a bundle user enters the API key again.
+- **Breaking:** an `allowed_hosts` entry that carries a scheme, a path, a wildcard, a user name, or a bad port, or that is an IPv6 address without brackets, stops startup with `ownserp.config_error`.
+- **Breaking:** a loopback server with `require_token = false` requires a token once a token store file exists but cannot be read, until it restarts.
+- **Breaking:** `scrape` `videos` entries are strings or objects; objects were dropped before.
+- A profile parse error gives the line, the column, and the parser's message, with long words hidden and no source text, so a pasted key is not echoed.
+- **Breaking:** a failed `ownserp update` lookup that GitHub answered is returned as `Error::Refused`. A GitHub 400, 401, or 422 reports `ownserp.upstream_failed` and exits 5, and a 5xx is retryable.
+- **Breaking:** the failure messages of `status` and some text lines of `ownserp doctor` changed. The `--json` keys of `doctor` did not.
+- **Breaking:** the gate fails on any `deny.toml` ignore with no `by YYYY-MM-DD` recheck date, a plain string entry included.
+- **Breaking:** the release workflow and `tools/release.sh --package` fail when an installer file, `ownserp.rb`, or the npm package archive is missing.
+- **Breaking:** `tools/reinstall.sh` and `tools/release.sh --package` fail when the new binary cannot run, and leave the installed copy in place.
+- **Breaking:** a script that requires a clean tree fails when `git status` fails, and `tools/install-hooks.sh --remove` fails when git cannot unset the hooks path. Both passed silently before.
+- A paid call is sent again only when the connection could not be made, never after a 5xx, so one call cannot be billed twice. The free `GET` lookups still retry a 5xx.
+- **Breaking:** only an upstream status that shows Serper refused the request before processing it is recorded at 0 credits: a redirect, 400, 401, 403, 404, 422, 429, 500, or 503. Any other status, such as a 408, a 502 or 504 from a gateway in front of Serper, or another 4xx or 5xx, is recorded at the estimate and counts against `session_budget_credits`, because the request may have been processed and billed. Those errors answer `isRetryable: false`, where a 502, a 504, and every other 5xx but 501 answered `true` before, and their remedy says the call may already have been billed and to call `usage` before repeating it.
+- **Breaking:** `ownserp audit remove` without `--yes` lists each path it would delete, then exits 2 with nothing removed, where it exited 1 before. When it cannot list the folder, it exits 1 with a message that names the folder.
+- `ownserp audit verify`, `rotate`, and `remove` resolve only the ledger directory, so a bad token file or an unreadable keychain no longer stops them. `audit verify` names the ledger's state and the next step for that state.
+- A keychain that does not answer within 5 seconds is reported as unreadable instead of hanging the command. The stuck read is abandoned, and later reads in the same process fail at once with the same timeout text.
+- A server that starts HTTP on a plain loopback bind with no session budget logs the warning `spending is not capped; set session_budget_credits to cap what all callers spend together, because per_call_credit_ceiling alone caps only one call`, and `ownserp doctor` lists the same warning. A `per_call_credit_ceiling` alone does not count as a cap. A server that callers beyond this machine reach refuses to start without a session budget instead.
+- **Breaking:** `serve --http` refuses to start with `ownserp.config_error` unless it has a bearer token and `session_budget_credits` whenever callers beyond this machine can reach it: on a bind beyond loopback, and on a loopback bind with an `allowed_hosts` entry that is not `localhost`, an address in `127.0.0.0/8`, or `[::1]`. A leaked bearer token cannot drain the account. The message names the setting that brought outside callers, both limits, their environment variables and profile keys, and `ownserp doctor --http --bind <address>`. The container image binds `0.0.0.0:8777`, so it needs `OWNSERP_SESSION_BUDGET_CREDITS`. `per_call_credit_ceiling` stays optional. A plain loopback bind still runs uncapped with the warning.
+- **Breaking:** OwnSERP never uses a proxy, in either direction. Outbound connections to Serper and to GitHub for `ownserp update` are always direct and ignore `HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY`, `NO_PROXY`, their lowercase forms, and the system proxy settings, where 2.4.0 sent them through the proxy those settings named. Inbound, `X-Forwarded-For` is never read: the client address for the lockout, the rate limit, the connection cap, and the audit log is always the TCP peer address. `OWNSERP_TRUSTED_PROXIES` and the `trusted_proxies` profile key, added earlier in this release cycle, are removed. A set `OWNSERP_TRUSTED_PROXIES` draws the removed-variables warning, which now starts `ignored removed variables:` and names it as `OWNSERP_TRUSTED_PROXIES is removed with no replacement`; a profile that sets `trusted_proxies` is refused with `ownserp.config_error`. Clients reach the server directly, so bind it to loopback or to a private network address that only trusted clients reach, because it speaks plain HTTP.
+- **Breaking:** an `OWNSERP_*` variable, `SERPER_API_KEY`, `HOME`, `XDG_CONFIG_HOME`, `XDG_DATA_HOME`, `APPDATA`, or `LOCALAPPDATA` that holds bytes that are not UTF-8 is refused with `ownserp.config_error` by every command that reads settings, where an `OWNSERP_*` variable or `SERPER_API_KEY` was read as unset before. The message names each such variable and never its value.
+- **Breaking:** on Linux and macOS the profile file is refused with `ownserp.config_error` when the group or other users can write it, or when its owner is neither the user that runs ownserp nor root. A symbolic link is judged by the file it points at. The message names the `chmod` or `chown` fix.
+- **Breaking:** a file system failure on the ledger or the reservation file during a call reports `ownserp.ledger_fault` (REST status 503) instead of `ownserp.internal_error`, and the message names the step that failed and the error kind.
+- A budget refusal names its cause right after `budget refused: `: `per-call ceiling: `, `ledger chain spent: `, `held by this process: `, or `held by other processes: `. It splits the credits already spent or reserved into credits `recorded or expired`, credits held by calls in flight in this process, and credits held by other processes, and for the last cause it adds the seconds until the soonest claim of another process expires. For a spent chain it names the credits in `abandoned` rows, in expired claims, and in `rows_lost` marker rows. The remedy follows the cause and says whether the caller can act or only the operator can, and for a spent chain it says that abandoned rows count like any other row and that only `ownserp audit rotate` clears them, because it starts the whole count again at zero. A per-call ceiling refusal of a call checked above its usual price, such as a `scrape` at its 10 credit reservation that usually costs 2, says so.
+- `ownserp audit remove --yes` takes the ledger lock first and removes nothing while a running process holds it for the whole 1 second wait, with `ownserp.ledger_fault` and exit code 1.
+- The release workflow takes the release notes from the version's `## [X.Y.Z]` section of `CHANGELOG.md` and fails when that section is missing or empty.
+- The release job runs in the `release` environment and reads `MINISIGN_KEY` from it, so it waits for a reviewer after the builds. The environment and its secret are set by hand in the GitHub settings, as `RELEASING.md` lists.
+- `tools/release.sh --package` builds the MCPB bundle before it signs `sha256.sum`, as the workflow does, so the local signed list covers the bundle.
+- `tools/publish-npm.sh` needs `minisign` and publishes from the signed `dist/ownserp-npm-package.tar.gz` instead of `target/distrib`.
+- When several startup checks of `serve --http` fail, the error names every one, separated by semicolons, instead of the first one only.
+- The session budget holds across processes that share one ledger directory. Each process writes the credits it has reserved but not yet recorded to `calls.reservations.jsonl`, under the ledger lock, and a reservation counts the chain total plus every record of the other processes, live or expired, so two processes can no longer both pass the check. The budget is stricter: a call that passed before can be refused with `ownserp.budget_refused` while other processes hold credits. A claim holds `owner`, `credits`, and `ts_unix_ms`, and a process renews it every 60 seconds while it holds credits or queued rows. A claim not renewed for 600 seconds, or dated that far ahead, is written into the chain once, as one row with tool `abandoned` and status `error:ownserp.abandoned` for its credits, so a killed process cannot lower the count, and the call that records it counts it once. A damaged reservation file refuses paid calls with `ownserp.ledger_fault` until `ownserp audit clear-reservations --yes` removes it, and the refusal, the `/readyz` remedy, `audit verify`, and `doctor` name that command. `ownserp audit rotate` records the expired claims as `abandoned` rows in the chain it archives and keeps the live claims in the file, so calls still in flight count against the fresh chain, and `ownserp audit remove --yes` deletes it and its `.tmp` sibling. A link or a folder at the `.tmp` path counts as a damaged reservation file.
+- A ledger row that could not be written leaves one marker row with tool `ledger`, status `error:ownserp.rows_lost`, and the credits of the lost rows, so the chain shows that rows are missing and keeps counting their credits after a restart. Until the marker is written, the ledger reads not ready and paid calls are refused; the retry writes it, and paid calls then resume with no restart.
+- The ledger retry logs a warning when a queued row has waited 60 seconds, at most once a minute, and keeps trying.
+- An empty `NO_COLOR` counts as unset and no longer turns log color off. A non-empty `NO_COLOR` still turns color off and wins over `CLICOLOR_FORCE`.
+- A second Ctrl-C during a tool command cancels the call, gives it 2 seconds to finish, then writes the queued ledger rows for up to 2 more seconds and exits 130. When rows stay queued, it prints a warning line that names the rows that may be lost and the abandoned row the held credits become. The first one still cancels the call. A tool command writes its queued rows and its reservation record before it returns.
+- A refused connection is logged at most once every 10 seconds; the rest are counted in `/metrics`.
+- Dependencies: `governor` is gone, the tokio `fs` feature and the reqwest `json` feature are off, and `rustix` (features `fs` and `process`, Unix only) supplies the user id check and the no-follow open flag. No direct `libc` dependency is added.
+- **Breaking (library users only):** the `ownserp-core` Rust API changed. The command line, the tools, and the ledger are not affected.
+  - These public enums are `#[non_exhaustive]`, so a `match` on one needs a `_` arm: `PackTier`, `LedgerState`, `SettingSource`, `KeychainLookup`, `KeychainDeletion`, `ApiKeySource`, and `TimeFilter`.
+  - `LedgerState::ALL` is a slice.
+  - `Ledger::pending` and `Ledger::path` return plain values instead of a `Result`.
+  - `ScrapeContent`, `Metrics::begin_call`, `Metrics::count_error`, and `Metrics::count_tool_call` are no longer public.
+  - `Error` no longer converts from `std::io::Error`, `serde_json::Error`, or `url::ParseError` through `From`.
+  - `Error::ConnectFailed` holds `source`, the boxed transport error, instead of `message: String`, and keeps it as a cause in the error body. Build it with `Error::connect_failed(error)`.
+  - New public items: `ERROR_CODES`, the list of every `ownserp.*` code; `Error::connect_failed`; `Settings::UNCAPPED_SPEND_WARNING`, `Settings::spending_is_capped` (true only when `session_budget_credits` is set), `Settings::per_call_ceiling_warning`, `Settings::removed_variables` (each old variable with its replacement, or `None` when it has none), `Settings::rate_limit_per_minute`; `Ledger::inspect`, `Ledger::inspect_reservations`, `Ledger::check`, `Ledger::recover_if_unhealthy`, `Ledger::pending_row`, `Ledger::flush`; `args_key_path`, `ledger_file_path`, `removable_files`, `reservation_files`, `clear_reservations`; and the types `LedgerState`, `LedgerInspection`, `LedgerCheck`, `ReservationState`, and `PendingRow`. `SerperClient`, `ToolContext`, and `OwnserpHandler` implement `Debug`.
+- **Breaking (library users only):** `SerperClient::health` returns `HealthProbe` and `SerperClient::account_probe` returns `AccountProbe`. `HealthProbe`, `AccountProbe`, and `args_key_refusal` are public.
+- **Breaking (library users only):** the `ownserp-core` public API is now only what the `ownserp` binary and the crate's own integration tests use. Every other item is private to the crate, and no re-export of a removed name is kept. These names are gone from the crate root:
+  - `audit`: `Surface`.
+  - `cache`: `CachedBody` and `ResponseCache`.
+  - `config`: `KEYRING_SERVICE`, `KEYRING_USER`, `bind_is_loopback`, `default_config_dir`, `default_data_dir`, `keychain_get`, and `mask`.
+  - `cost`: `BATCH_MULTIPLIER`, `Endpoint`, `Host`, `usd_for_call`, and `usd_for_credits`.
+  - `ledger`: `BudgetView` and `CallStatus`.
+  - `projection`: `SearchSections`, `fit_to_budget`, `search_sections`, and `summary_text`.
+  - `response`: `BatchEntry`, `BatchOutput`, `CostInfo`, `Envelope`, `ImageItem`, `LedgerHealth`, `LensItem`, `ListOutput`, `LocationItem`, `NewsItem`, `PatentItem`, `PlaceItem`, `ResolveOutput`, `ResolvedLink`, `ReviewItem`, `ScholarItem`, `ScrapeOutput`, `ShoppingItem`, `StatusOutput`, `Suggestion`, `ToolUsage`, `UsageOutput`, and `VideoItem`.
+  - `token_store`: `TOKEN_PREFIX` and `TOKEN_STORE_FILE`.
+  - `tools`: the `args` module with every argument struct, and `ToolKind`.
+  - `types`: `CreditCost`, `LocationQuery`, `MapViewport`, `Preset`, and `TextMode`.
+  - `utc`: `parse_rfc3339`.
+  - The crate root: `APP_NAME`.
+  - Methods and fields of the kept types that neither the binary nor the tests use are private too, such as `CallIdentity::new`, `Ledger::budget_view`, `Ledger::committed_credits`, `Ledger::fault_remedy`, `Settings::allowed_hosts`, `Settings::masked_key`, the fields of `ToolSpec` other than `name` and `title`, and the fields of `LedgerRow` other than `seq`. `default_config_dir`, `CallIdentity::stdio`, `Settings::in_container`, `Settings::profile_path`, `LedgerCheck::next_steps`, `Reservation::credits`, and `ApiKeySource::label` had no caller and are deleted.
+- `tools/verify.sh` runs `cargo semver-checks` on `ownserp-core` against its last crates.io release. When that tool fails with `failed to update dependencies`, the gate reports a skipped check, not an API break. The `missing_docs` lint warns, so the gate fails on a public item with no doc comment. `ruff format --check` runs on the Python helpers.
+
+### Fixed
+
+- `sha256.sum` no longer holds an empty line, and the Homebrew formula names a homepage.
+- `scrape` returns the page `title`, which Serper sends under `metadata`.
+- `fields: full` returns every field Serper sends for an item and for the knowledge graph, answer box, and related questions. Fields such as review likes and replies, shopping `originalPrice` and `discount`, `videoUrl`, and a patent `pdfUrl` were dropped.
+- `scholar` returns `versions`, a count, under `fields: full`. It was read as a list and never arrived.
+- A tool command stopped by SIGTERM or SIGHUP keeps its ledger row.
+- `/readyz` stays unready while reservations cannot be written.
+- A stop during a connect retry is not billed.
+- The shutdown flush waits for ledger rows that are being written.
+- An HTTP or REST client that hangs up mid-call no longer loses a paid call's ledger row: the call is cancelled and recorded at its estimate.
+- A call that passes the server's deadline reports `ownserp.deadline_exceeded`, answered with 504 over REST, instead of `ownserp.cancelled`.
+- Shutdown drains: `/readyz` answers `ownserp.shutting_down`, new connections are accepted for 3 seconds, and running calls get up to 10 seconds to finish before they are cancelled.
+- A ledger write whose sync failed no longer leaves duplicate rows on the next retry.
+- A ledger row that could not be written is counted as lost, and paid calls are refused until its `rows_lost` marker row carries the lost credits into the chain, because the budget cannot be checked before that.
+- A reservation whose claim cannot be written to the reservation file gives its held credits back and fails, instead of holding them with no claim.
+- After a failed ledger write, the chain is read again before the reservation file is updated or an expired claim is recorded.
+- An expired claim is recorded once while the reservation file cannot be rewritten, and the call that records it counts it once, not twice.
+- `ownserp audit rotate` records the expired claims of stopped processes into the chain it archives, so the fresh chain does not record them again.
+- A ledger opened over a damaged reservation file reads not ready from the start.
+- Only temporary key files named exactly `args.key.<pid>-<16 hex digits>` are swept or removed, so a file such as `args.key.old` is kept.
+- `ownserp audit remove --yes` and `ownserp audit clear-reservations --yes` run without the ledger lock only when `calls.jsonl` does not exist, and remove nothing when the ledger path exists but cannot be locked.
+- A system clock that reads before 1970 records no `abandoned` row and counts every claim as live.
+- An unhealthy ledger heals itself: the write is retried at most every 2 seconds, and paid calls and `/readyz` recover once it succeeds.
+- A server that stops no longer forks the ledger chain: the final flush keeps the file lock for the whole write.
+- `ownserp audit rotate --archive-damaged` refuses a ledger written by a newer ownserp and leaves it in place.
+- `batch` no longer carries the read-only and repeat-safe tool hints, because every query spends credits.
+- `127.0.0.2` and the rest of `127.0.0.0/8`, `::1`, and IPv4-mapped loopback addresses count as loopback binds.
+- Blank lines sent before a request line no longer stop the 10 second header timer.
+- On a keep-alive connection the header timer starts again when an answer is flushed, so a connection that then sends nothing closes after the 10 second header window instead of staying open.
+- Startup work that touches files or the OS (opening the ledger, loading the arguments key, and loading the TLS roots) runs on a blocking thread instead of the async runtime, and ledger rows still queued at shutdown are written before the process exits, over stdio and HTTP.
+- `/readyz` skips the ledger recovery step when the ledger is healthy.
+- A reader that closes the output early no longer turns a failed `doctor` or `audit verify` into exit 0.
+- Opening a ledger whose first line is blank no longer truncates the line after it. Such a file is refused and left untouched.
+- A ledger file shortened in place is read again from the start, where the running process latched a fault that never cleared. A file rewritten in place past the part a process had read is read again from the start too. A shorter file whose chain breaks is refused by name.
+- `ownserp audit rotate` trims a partial last line before it verifies and counts the rows, as the next write would.
+- `ownserp doctor` lists a ledger with a repairable partial last line as a warning, not a problem, as `audit verify` does.
+- For a ledger whose first row was cut short (state `foreign`), `ownserp audit verify` and `ownserp doctor` name `ownserp audit rotate --archive-damaged` as the next step, and that command archives it.
+- A paid call whose answer cannot be shaped is recorded at its cost before the error returns, and a ledger write task that is dropped before it runs leaves its row in the queue instead of losing it.
+- The heartbeat keeps a process's reservation claim fresh while its queued rows wait to be written, and a flush also removes the claims of calls that have settled.
+- The `/readyz` remedy in `/metrics` follows the fault: it names `ownserp audit clear-reservations --yes` for the reservation file and `ownserp audit verify` for the ledger file.
+- A refused `args.key` no longer says that removing it starts a new ledger chain: the chain goes on, and only the argument hashes of older rows stop matching new calls.
+- A connection to Serper that never opened keeps its transport error, so the error body's `causes` names the DNS, TLS, or connection problem.
+- The header timer no longer applies while a request is in flight, so a slow pipelined request is not cut off.
+- On Windows the ledger opens for write and seeks to the end before each append, so a partial final line can be trimmed. Not verified on Windows.
+- The server now starts when the ledger folder's file system has no hard links.
+- Image results carry the source page `link` under every `fields` preset.
+- A `batch` query that Serper returns no entry for is listed with an error.
+- Tool names in logs and errors drop invisible, bidirectional, and line separator characters.
+- The gate now builds the minimum Rust version with that toolchain, where a cargo installed outside rustup was used before.
+
+### Security
+
+- The `X-API-KEY` header is marked sensitive, and an upstream error message that echoes the key has it replaced with `[redacted]`.
+- A bearer token file must be a regular file, not a link, owned by the running user, owner-only, and at most 64 KiB.
+- The arguments key file `args.key` must be owned by the user that runs ownserp. Both owner checks read the effective user id through `rustix`, so on Unix the check always runs.
+- Error messages keep only the last part of a file path, Windows and quoted paths included.
+- An error body sent to a client cleans `message` and `causes` the same way: control and invisible characters are stripped, URL query strings are dropped, and every absolute path is cut to its file name. A message no longer keeps a query string, a cause no longer keeps a path, and a path after a newline or an invisible character no longer escapes the cut. An unquoted path that holds spaces, such as `/Users/Jane Doe/.local/share/ownserp/ledger/calls.jsonl` or `C:\Program Files (x86)\ownserp\calls.jsonl`, is cut to its file name too. A path is found after any separator character, such as `:`, `,`, `;`, `{`, or a backtick, and a folder name with an apostrophe, a comma, a colon, or an unbalanced bracket no longer keeps part of the path. The cleaner strips hidden characters before it drops URL queries, so a hidden character inside a URL cannot shield its query.
+- Ledger and `args.key` errors sent to a client name only the file, such as `calls.jsonl`, not its full path.
+- A loopback server that allows a Host that is not a loopback name needs a bearer token and a session budget, because callers beyond this machine reach it.
+- `ownserp token create` wipes the random secret bytes, their encoded text, and the printed token text from memory once the token is written to standard output.
+- A bearer token with fewer than 10 distinct characters, one that repeats one block, or one with a run of 8 or more consecutive characters is refused as easy to guess.
+- The profile file is refused on Unix when the group or other users can write it or another user owns it, because it sets the budget, the token rule, and the bind.
+- Every release signs `sha256.sum` with minisign as `sha256.sum.minisig`. The release workflow fails when the `MINISIGN_KEY` secret is missing or does not match `minisign.pub`, so no release ships unsigned checksums.
+- The release workflow builds the CycloneDX SBOM before it signs, so `sha256.sum` covers the SBOM and the MCPB bundle. It also lists the shell and PowerShell installers, `ownserp.rb`, and `ownserp-npm-package.tar.gz`, which cargo-dist leaves out.
+- The SBOM is built in the x86_64 Linux build leg. The release job, which holds the signing key, runs no built binary: it checks the SBOM's shape and hashes it.
+- The release workflow uploads into a draft and refuses a release that is already published, so the files of a published release are never replaced.
+- A new `verify-tag` job fails the release unless the tag is an annotated `vX.Y.Z` tag on a commit that is on `main` and the checkout is that commit. The build and release jobs check that their checkout is the same commit, and `gh release create` runs with `--verify-tag`.
+- The token that can write the release reaches only the step that runs `gh`, the signing key file is written under `umask 077`, and the release builds restore no shared dependency cache.
+- Release binaries are built with `cargo auditable`, so `cargo audit bin` reads the dependency list inside each one. The release build uses cargo-dist 0.34.0.
+- The npm tarball is published after the release is signed, so it is not in `sha256.sum`. Its SHA-256 line is attached to the release as `ownserp-npm.sha256`. `tools/publish-npm.sh` prints the line before it publishes and writes it to `dist/ownserp-npm.sha256` before it polls the registry, and it keeps the packed tarball when the registry never shows the new version, so a failed poll cannot lose the only hash.
+- `tools/publish-npm.sh` takes the package from the signed `ownserp-npm-package.tar.gz`: it verifies `sha256.sum.minisig` against `minisign.pub`, checks the archive's hash against its line in `sha256.sum`, unpacks it into a fresh temp folder, and packs and publishes with `--ignore-scripts`, so no package script runs while the npm token is in reach.
+
 ## [2.4.0] - 2026-10-30
 
 ### Added
@@ -59,7 +263,7 @@ The minimum supported Rust version is 1.89. Raising it is recorded in this file 
 - Every HTTP refusal carries the `code`, `message`, and `remedy` object instead of a bare sentence.
 - A disabled batch tool reports `serper.tool_disabled` and names `enable_batch`.
 - Ledger faults report `serper.ledger_fault`, and the remedy names the repair command.
-- Paid tools no longer advertise the read-only hint, and only free tools report idempotent.
+- Paid tools no longer advertise the read-only hint, and only free tools set `idempotentHint`.
 - `ownserp doctor` prints the cause and the fix when a setting cannot be resolved, and reports the credit ceilings, session budget, request timeout, bearer count, and bind.
 - The CLI prints an error's remedy after its cause chain.
 - `ownserp config set-api-key` says when `SERPER_API_KEY` will take precedence over the key it just stored.
@@ -341,7 +545,12 @@ The minimum supported Rust version is 1.89. Raising it is recorded in this file 
 - The workspace README in both packages, so crates.io renders it.
 - A registry manifest, a bundle manifest, and a Dockerfile.
 
-[Unreleased]: https://github.com/devops-infinity/ownserp/compare/v1.3.1...HEAD
+[Unreleased]: https://github.com/devops-infinity/ownserp/compare/v2.4.0...HEAD
+[2.4.0]: https://github.com/devops-infinity/ownserp/compare/v2.3.0...v2.4.0
+[2.3.0]: https://github.com/devops-infinity/ownserp/compare/v2.2.0...v2.3.0
+[2.2.0]: https://github.com/devops-infinity/ownserp/compare/v2.1.0...v2.2.0
+[2.1.0]: https://github.com/devops-infinity/ownserp/compare/v2.0.0...v2.1.0
+[2.0.0]: https://github.com/devops-infinity/ownserp/compare/v1.3.1...v2.0.0
 [1.3.1]: https://github.com/devops-infinity/ownserp/compare/v1.3.0...v1.3.1
 [1.3.0]: https://github.com/devops-infinity/ownserp/compare/v1.2.1...v1.3.0
 [1.2.1]: https://github.com/devops-infinity/ownserp/compare/v1.2.0...v1.2.1
@@ -354,13 +563,3 @@ The minimum supported Rust version is 1.89. Raising it is recorded in this file 
 [0.1.2]: https://github.com/devops-infinity/ownserp/compare/v0.1.1...v0.1.2
 [0.1.1]: https://github.com/devops-infinity/ownserp/compare/v0.1.0...v0.1.1
 [0.1.0]: https://github.com/devops-infinity/ownserp/releases/tag/v0.1.0
-
-[2.0.0]: https://github.com/devops-infinity/ownserp/compare/v1.3.1...v2.0.0
-
-[2.1.0]: https://github.com/devops-infinity/ownserp/compare/v2.0.0...v2.1.0
-
-[2.2.0]: https://github.com/devops-infinity/ownserp/compare/v2.1.0...v2.2.0
-
-[2.3.0]: https://github.com/devops-infinity/ownserp/compare/v2.2.0...v2.3.0
-
-[2.4.0]: https://github.com/devops-infinity/ownserp/compare/v2.3.0...v2.4.0

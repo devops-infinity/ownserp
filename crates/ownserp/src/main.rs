@@ -1,220 +1,118 @@
-#![allow(clippy::print_stdout, clippy::print_stderr)]
-#![cfg_attr(
-    test,
-    allow(
-        clippy::unwrap_used,
-        clippy::expect_used,
-        clippy::panic,
-        clippy::indexing_slicing
-    )
-)]
+//! Command-line entry point for the OwnSERP MCP server.
 
-use std::io::{IsTerminal, Write};
 use std::process::ExitCode;
 
-use clap::{CommandFactory, Parser};
-
+mod atomic_file;
 mod audit;
 mod cli;
 mod config;
 mod doctor;
+mod exit;
+mod logging;
+mod man;
+mod mcp_config;
 mod output;
+mod runtime;
+mod sbom;
+#[cfg(test)]
+mod scratch;
 mod serve;
+mod skill;
+mod token;
+mod tool;
 mod update;
 
 fn main() -> ExitCode {
-    init_tracing();
-    install_panic_hook();
-    let parsed = cli::Cli::parse();
-    match run(parsed) {
-        Ok(()) => ExitCode::SUCCESS,
-        Err(error)
-            if error
-                .downcast_ref::<output::PrintError>()
-                .is_some_and(output::PrintError::is_broken_pipe) =>
-        {
-            ExitCode::SUCCESS
+    logging::install_panic_hook();
+    let invocation = match cli::parse() {
+        Ok(invocation) => invocation,
+        Err(error) => return exit_code(Err(error)),
+    };
+    logging::init_tracing(invocation.global_args().default_filter());
+    exit_code(run(invocation))
+}
+
+fn exit_code(result: anyhow::Result<()>) -> ExitCode {
+    let Err(error) = result else {
+        return ExitCode::SUCCESS;
+    };
+    if error
+        .downcast_ref::<output::PrintError>()
+        .is_some_and(output::PrintError::is_broken_pipe)
+    {
+        return ExitCode::SUCCESS;
+    }
+    if let Some(command_exit) = error.downcast_ref::<exit::CommandExit>() {
+        if let Some(message) = &command_exit.message {
+            output::report(message);
         }
-        Err(error) => {
-            eprintln!("ownserp: {error:#}");
-            if let Some(remedy) = error
-                .downcast_ref::<ownserp_core::Error>()
-                .map(ownserp_core::Error::remedy)
-            {
-                eprintln!("ownserp: {remedy}");
-            }
-            ExitCode::FAILURE
+        return ExitCode::from(command_exit.code);
+    }
+    output::report(&format!("{error:#}"));
+    match error.downcast_ref::<ownserp_core::Error>() {
+        Some(core_error) => {
+            output::report(core_error.remedy());
+            ExitCode::from(exit::code_for_error(core_error))
         }
+        None => ExitCode::FAILURE,
     }
 }
 
-fn run(parsed: cli::Cli) -> anyhow::Result<()> {
+fn run(invocation: cli::Invocation) -> anyhow::Result<()> {
+    let parsed = match invocation {
+        cli::Invocation::Tool { name, matches, .. } => return tool::run(&name, &matches),
+        cli::Invocation::Builtin(parsed) => parsed,
+    };
     match parsed.command {
         cli::Command::Serve(args) => serve::run(args),
         cli::Command::Doctor(args) => doctor::run(args),
         cli::Command::Config(args) => config::run(args),
         cli::Command::Audit(args) => audit::run(args),
+        cli::Command::Token(args) => token::run(args),
         cli::Command::Update { json } => update::run(json),
-        cli::Command::Completions { shell } => {
-            let mut command = cli::Cli::command();
-            let mut buffer = Vec::new();
-            clap_complete::generate(shell, &mut command, "ownserp", &mut buffer);
-            write_output(std::io::stdout().lock(), &buffer)
-        }
-        cli::Command::Man => {
-            let mut buffer = Vec::new();
-            render_man(&mut buffer)?;
-            write_output(std::io::stdout().lock(), &buffer)
-        }
+        cli::Command::Completions { shell } => man::completions(std::io::stdout().lock(), shell),
+        cli::Command::Skill(args) => skill::run(args),
+        cli::Command::Sbom(args) => sbom::run(args),
+        cli::Command::McpConfig(args) => mcp_config::run(args),
+        cli::Command::Man { command } => man::print_man(std::io::stdout().lock(), &command),
     }
-}
-
-fn write_output(mut writer: impl Write, bytes: &[u8]) -> anyhow::Result<()> {
-    match writer.write_all(bytes).and_then(|()| writer.flush()) {
-        Ok(()) => Ok(()),
-        Err(error) if error.kind() == std::io::ErrorKind::BrokenPipe => {
-            Err(anyhow::Error::from(output::PrintError::BrokenPipe))
-        }
-        Err(error) => Err(anyhow::Error::from(output::PrintError::Io(error))),
-    }
-}
-
-fn render_man(mut writer: impl Write) -> anyhow::Result<()> {
-    clap_mangen::Man::new(cli::Cli::command())
-        .render(&mut writer)
-        .map_err(|error| match error.kind() {
-            std::io::ErrorKind::BrokenPipe => anyhow::Error::from(output::PrintError::BrokenPipe),
-            _ => anyhow::Error::from(output::PrintError::Io(error))
-                .context("rendering the manual page"),
-        })
-}
-
-fn init_tracing() {
-    let filter = match tracing_subscriber::EnvFilter::try_from_default_env() {
-        Ok(filter) => filter,
-        Err(error) => {
-            if std::env::var_os("RUST_LOG").is_some() {
-                eprintln!("ownserp: RUST_LOG is not a valid filter ({error}); using info");
-            }
-            tracing_subscriber::EnvFilter::new("info")
-        }
-    };
-    let raw_format = std::env::var("OWN_SERPER_LOG_FORMAT").ok();
-    let (format, warning) = parse_log_format(raw_format.as_deref());
-    if let Some(warning) = warning {
-        eprintln!("ownserp: {warning}");
-    }
-    if format == LogFormat::Json {
-        tracing_subscriber::fmt()
-            .with_env_filter(filter)
-            .with_writer(std::io::stderr)
-            .json()
-            .init();
-    } else {
-        let ansi = std::io::stderr().is_terminal() && std::env::var_os("NO_COLOR").is_none();
-        tracing_subscriber::fmt()
-            .with_env_filter(filter)
-            .with_writer(std::io::stderr)
-            .with_ansi(ansi)
-            .init();
-    }
-}
-
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum LogFormat {
-    Json,
-    Text,
-}
-
-fn parse_log_format(raw: Option<&str>) -> (LogFormat, Option<String>) {
-    match raw.map(str::trim).filter(|value| !value.is_empty()) {
-        None => (LogFormat::Text, None),
-        Some(value) if value.eq_ignore_ascii_case("json") => (LogFormat::Json, None),
-        Some(value) if value.eq_ignore_ascii_case("text") => (LogFormat::Text, None),
-        Some(value) => (
-            LogFormat::Text,
-            Some(format!(
-                "OWN_SERPER_LOG_FORMAT is {value:?}; use json or text. Using text."
-            )),
-        ),
-    }
-}
-
-fn install_panic_hook() {
-    let previous = std::panic::take_hook();
-    std::panic::set_hook(Box::new(move |panic_info| {
-        tracing::error!(panic = %panic_info, "process panicked");
-        previous(panic_info);
-    }));
 }
 
 #[cfg(test)]
 mod tests {
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use anyhow::Context;
 
     use super::*;
 
-    static PANIC_HOOK_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    #[test]
+    fn a_command_failure_keeps_its_exit_code() {
+        let failure = exit::CommandExit::silent(4);
+        assert_eq!(exit_code(Err(failure)), ExitCode::from(4));
+        let closed = anyhow::Error::from(output::PrintError::BrokenPipe);
+        assert_eq!(exit_code(Err(closed)), ExitCode::SUCCESS);
+        let wrapped: anyhow::Result<()> =
+            Err(output::PrintError::BrokenPipe).context("rendering the manual page");
+        assert_eq!(exit_code(wrapped), ExitCode::SUCCESS);
+        assert_eq!(exit_code(Ok(())), ExitCode::SUCCESS);
+    }
 
-    struct ClosedPipe;
-
-    impl Write for ClosedPipe {
-        fn write(&mut self, _buffer: &[u8]) -> std::io::Result<usize> {
-            Err(std::io::Error::new(
-                std::io::ErrorKind::BrokenPipe,
-                "closed",
-            ))
+    #[test]
+    fn a_core_error_on_any_command_exits_with_its_mapped_code() {
+        let cases: Vec<(ownserp_core::Error, u8)> = vec![
+            (ownserp_core::Error::Config("bad".to_owned()), 1),
+            (ownserp_core::Error::Ledger("broken".to_owned()), 1),
+            (ownserp_core::Error::InvalidArgs("num".to_owned()), 2),
+            (ownserp_core::Error::MissingApiKey { cause: None }, 3),
+            (ownserp_core::Error::BudgetRefused("10".to_owned()), 4),
+            (ownserp_core::Error::DeadlineExceeded, 5),
+            (ownserp_core::Error::Cancelled, 130),
+        ];
+        for (error, expected) in cases {
+            let code = error.code();
+            let wrapped: anyhow::Result<()> = Err(error).context("resolving settings");
+            assert_eq!(exit_code(wrapped), ExitCode::from(expected), "{code}");
         }
-
-        fn flush(&mut self) -> std::io::Result<()> {
-            Ok(())
-        }
-    }
-
-    #[test]
-    fn a_closed_pipe_from_completions_reads_as_success() {
-        let error = write_output(ClosedPipe, b"completion").expect_err("closed pipe");
-        assert!(
-            error
-                .downcast_ref::<output::PrintError>()
-                .is_some_and(output::PrintError::is_broken_pipe)
-        );
-    }
-
-    #[test]
-    fn a_closed_pipe_from_the_manual_page_reads_as_success() {
-        let error = render_man(ClosedPipe).expect_err("closed pipe");
-        assert!(
-            error
-                .downcast_ref::<output::PrintError>()
-                .is_some_and(output::PrintError::is_broken_pipe)
-        );
-    }
-
-    #[test]
-    fn a_case_insensitive_json_format_is_read() {
-        assert_eq!(parse_log_format(Some("JSON")).0, LogFormat::Json);
-        assert_eq!(parse_log_format(Some("json")).0, LogFormat::Json);
-        assert_eq!(parse_log_format(Some("text")).0, LogFormat::Text);
-        assert_eq!(parse_log_format(None).0, LogFormat::Text);
-    }
-
-    #[test]
-    fn an_unknown_log_format_falls_back_to_text_with_a_warning() {
-        let (format, warning) = parse_log_format(Some("yaml"));
-        assert_eq!(format, LogFormat::Text);
-        assert!(warning.is_some_and(|warning| warning.contains("json or text")));
-    }
-
-    #[test]
-    fn the_panic_hook_keeps_the_previous_one() {
-        static CALLED: AtomicBool = AtomicBool::new(false);
-        let _guard = PANIC_HOOK_LOCK.lock().expect("lock");
-        let previous = std::panic::take_hook();
-        std::panic::set_hook(Box::new(|_| CALLED.store(true, Ordering::SeqCst)));
-        install_panic_hook();
-        let _ = std::panic::catch_unwind(|| panic!("hook test"));
-        std::panic::set_hook(previous);
-        assert!(CALLED.load(Ordering::SeqCst));
+        let plain: anyhow::Result<()> = Err(anyhow::anyhow!("not a core error"));
+        assert_eq!(exit_code(plain), ExitCode::FAILURE);
     }
 }

@@ -1,0 +1,319 @@
+use rmcp::model::CallToolResult;
+use serde_json::{Map, Value};
+use tokio_util::sync::CancellationToken;
+
+use super::ToolContext;
+use super::record::{
+    Attempt, Payload, append_call_or_log, append_failure, args_hash, cost_info, deliver,
+    kept_or_recorded, placeholder_cost, recorded, reported_credits, reserve_budget, shaped,
+    usd_text,
+};
+use super::search::project;
+use crate::cost::Endpoint;
+use crate::error::{Error, Result};
+use crate::ledger::CallRecord;
+use crate::response::{BatchEntry, BatchOutput, CostInfo};
+use crate::text::{self, LABEL_CHARS, MESSAGE_CHARS};
+use crate::tools::args::{BatchArgs, MAX_BATCH_QUERIES, PresentedArgs};
+use crate::tools::specs::BATCH_TOOL;
+use crate::types::Preset;
+
+const NO_ENTRY: &str = "Serper returned no entry for this query, and it may still have been billed";
+
+pub(super) fn reject_oversized_queries(arguments: Option<&Map<String, Value>>) -> Result<()> {
+    let Some(queries) = arguments
+        .and_then(|map| map.get("queries"))
+        .and_then(Value::as_array)
+    else {
+        return Ok(());
+    };
+    if queries.len() > MAX_BATCH_QUERIES {
+        return Err(Error::InvalidArgs(format!(
+            "queries holds {} items, above the {MAX_BATCH_QUERIES} limit",
+            queries.len()
+        )));
+    }
+    Ok(())
+}
+
+pub(super) async fn batch(
+    ctx: &ToolContext,
+    args: BatchArgs,
+    cancellation: &CancellationToken,
+) -> Result<CallToolResult> {
+    let endpoint = args.kind.endpoint();
+    let bodies = args.bodies(ctx.settings.default_freshness())?;
+    let (estimates, total) = batch_estimates(&args, endpoint);
+    let mut reservation = reserve_budget(ctx, total).await?;
+    let body = Value::Array(bodies);
+    let hashed = args_hash(ctx, &body)?;
+    let attempt = Attempt::new(BATCH_TOOL, endpoint.path(), &hashed, total);
+    let outcome = ctx.client.post(endpoint, &body, cancellation).await;
+    let raw = recorded(ctx, &attempt, outcome).await?;
+    let Some(responses) = raw.as_array() else {
+        let error = Error::Upstream {
+            status: 200,
+            message: "the batch response was not an array".to_owned(),
+        };
+        append_failure(ctx, &attempt, &error).await;
+        return Err(error);
+    };
+    let (charged, reported) = reconcile_batch_credits(responses, &estimates);
+    let sent = args
+        .queries
+        .iter()
+        .map(|query| text::sanitize(&query.q))
+        .collect();
+    let entries = batch_entries(responses, sent, endpoint, args.preset());
+    let total_queries = entries.len();
+    let output = BatchOutput {
+        entries,
+        cost: placeholder_cost(),
+        truncated: false,
+    };
+    let paid = attempt.success(reported.then_some(charged), 0);
+    let shaping = shaped(&output).and_then(Payload::fitted);
+    let payload = kept_or_recorded(ctx, paid.clone(), &mut reservation, shaping).await?;
+    append_call_or_log(
+        ctx,
+        CallRecord {
+            tokens: (payload.bytes / 4) as u64,
+            response_bytes: payload.bytes as u64,
+            ..paid
+        },
+        reservation.take(),
+    )
+    .await;
+    let cost = cost_info(ctx, charged, None);
+    deliver(payload, &cost, args.text_mode(), |delivered| {
+        let delivered_queries = delivered
+            .get("entries")
+            .and_then(Value::as_array)
+            .map_or(total_queries, Vec::len);
+        batch_summary(delivered_queries, total_queries, &cost)
+    })
+}
+
+fn batch_estimates(args: &BatchArgs, endpoint: Endpoint) -> (Vec<u32>, u32) {
+    let estimates: Vec<u32> = args
+        .queries
+        .iter()
+        .map(|query| endpoint.estimated_cost(query.num).get())
+        .collect();
+    let total = estimates
+        .iter()
+        .fold(0u32, |sum, credits| sum.saturating_add(*credits));
+    (estimates, total)
+}
+
+fn batch_entries(
+    responses: &[Value],
+    sent: Vec<String>,
+    endpoint: Endpoint,
+    preset: Preset,
+) -> Vec<BatchEntry> {
+    let mut entries: Vec<BatchEntry> = responses
+        .iter()
+        .map(|query_response| batch_entry(query_response, endpoint, preset))
+        .collect();
+    let missing = unanswered(&entries, sent);
+    entries.extend(missing.into_iter().map(|query| BatchEntry {
+        query: Some(query),
+        results: Vec::new(),
+        error: Some(NO_ENTRY.to_owned()),
+    }));
+    entries
+}
+
+fn unanswered(entries: &[BatchEntry], mut sent: Vec<String>) -> Vec<String> {
+    let shortfall = sent.len().saturating_sub(entries.len());
+    for echoed in entries.iter().filter_map(|entry| entry.query.as_ref()) {
+        if let Some(index) = sent.iter().position(|query| query == echoed) {
+            sent.remove(index);
+        }
+    }
+    // An entry that echoes no sent query is taken to answer the earliest one left.
+    sent.split_off(sent.len().saturating_sub(shortfall))
+}
+
+fn batch_entry(query_response: &Value, endpoint: Endpoint, preset: Preset) -> BatchEntry {
+    let query = query_response
+        .get("searchParameters")
+        .and_then(|params| params.get("q"))
+        .and_then(Value::as_str)
+        .map(text::sanitize);
+    let (results, error) = match project(endpoint, query_response, preset) {
+        Ok(projection) => (
+            projection
+                .envelope
+                .get("results")
+                .and_then(Value::as_array)
+                .cloned()
+                .unwrap_or_default(),
+            None,
+        ),
+        Err(error) => (
+            Vec::new(),
+            Some(text::cap(&error.to_string(), MESSAGE_CHARS).0),
+        ),
+    };
+    let error = error.or_else(|| {
+        query_response
+            .get("message")
+            .and_then(Value::as_str)
+            .map(|message| text::clean(message, MESSAGE_CHARS))
+            .or_else(|| query_response.get("statusCode").map(upstream_code_text))
+    });
+    BatchEntry {
+        query,
+        results,
+        error,
+    }
+}
+
+fn batch_summary(delivered: usize, total: usize, cost: &CostInfo) -> String {
+    let mut line = format!(
+        "{} queries; cost: {} credits ({})",
+        delivered,
+        cost.credits,
+        usd_text(cost.usd)
+    );
+    if delivered < total {
+        line.push_str(&format!(
+            "; {} queries were left out to fit the response budget: re-run them in a smaller batch",
+            total - delivered
+        ));
+    }
+    line
+}
+
+fn reconcile_batch_credits(responses: &[Value], estimates: &[u32]) -> (u32, bool) {
+    let mut reported = false;
+    let charged = estimates
+        .iter()
+        .enumerate()
+        .map(
+            |(index, estimate)| match responses.get(index).and_then(reported_credits) {
+                Some(credits) => {
+                    reported = true;
+                    credits
+                }
+                None => *estimate,
+            },
+        )
+        .fold(0u32, u32::saturating_add);
+    (charged, reported)
+}
+
+fn upstream_code_text(code: &Value) -> String {
+    let shown = match code {
+        Value::Number(number) => number.to_string(),
+        Value::String(code) => text::sanitize(code),
+        _ => "an unreadable status".to_owned(),
+    };
+    format!("upstream answered {}", text::cap(&shown, LABEL_CHARS).0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn batch_credits_follow_each_reported_figure_and_fall_back_to_the_estimate() {
+        let responses = vec![
+            serde_json::json!({"credits": 2}),
+            serde_json::json!({}),
+            serde_json::json!({"credits": "many"}),
+        ];
+        assert_eq!(reconcile_batch_credits(&responses, &[3, 3, 3]), (8, true));
+        assert_eq!(reconcile_batch_credits(&[], &[3, 6]), (9, false));
+    }
+
+    #[test]
+    fn a_batch_status_code_is_a_number_or_short_clean_text() {
+        assert_eq!(
+            upstream_code_text(&serde_json::json!(502)),
+            "upstream answered 502"
+        );
+        let noisy = format!("bad\u{200B}{}", "x".repeat(500));
+        let shown = upstream_code_text(&serde_json::json!(noisy));
+        assert!(!shown.contains('\u{200B}'), "{shown}");
+        assert!(
+            shown.chars().count() <= "upstream answered ".len() + 64 + 1,
+            "{shown}"
+        );
+        assert_eq!(
+            upstream_code_text(&serde_json::json!({"nested": true})),
+            "upstream answered an unreadable status"
+        );
+    }
+
+    #[test]
+    fn every_query_is_estimated_at_its_single_price() {
+        let args: BatchArgs = serde_json::from_value(serde_json::json!({
+            "kind": "images",
+            "queries": [{"q": "a"}, {"q": "b", "num": 20}]
+        }))
+        .expect("parse");
+        assert_eq!(batch_estimates(&args, Endpoint::Images), (vec![1, 2], 3));
+    }
+
+    #[test]
+    fn a_failed_query_carries_its_own_error_and_the_rest_keep_their_results() {
+        let responses = vec![
+            serde_json::json!({"searchParameters": {"q": "a"}, "organic": [{"title": "one", "link": "l", "position": 1}]}),
+            serde_json::json!({"statusCode": 502}),
+        ];
+        let sent = vec!["a".to_owned(), "b".to_owned()];
+        let entries = batch_entries(&responses, sent, Endpoint::Search, Preset::default());
+        assert_eq!(entries.len(), 2);
+        let first = entries.first().expect("first");
+        assert_eq!(first.query.as_deref(), Some("a"));
+        assert_eq!(first.results.len(), 1);
+        assert!(first.error.is_none());
+        let second = entries.get(1).expect("second");
+        assert_eq!(second.error.as_deref(), Some("upstream answered 502"));
+    }
+
+    #[test]
+    fn a_query_dropped_from_the_middle_is_the_one_reported_missing() {
+        let responses = vec![
+            serde_json::json!({"searchParameters": {"q": "a"}}),
+            serde_json::json!({"searchParameters": {"q": "c"}}),
+        ];
+        let sent = vec!["a".to_owned(), "b".to_owned(), "c".to_owned()];
+        let entries = batch_entries(&responses, sent, Endpoint::Search, Preset::default());
+        assert_eq!(entries.len(), 3);
+        let missing = entries.get(2).expect("missing");
+        assert_eq!(missing.query.as_deref(), Some("b"));
+        assert!(missing.results.is_empty());
+        assert_eq!(missing.error.as_deref(), Some(NO_ENTRY));
+    }
+
+    #[test]
+    fn entries_without_an_echo_answer_the_earliest_queries() {
+        let responses = vec![serde_json::json!({"statusCode": 502})];
+        let sent = vec!["a".to_owned(), "a".to_owned(), "b".to_owned()];
+        let entries = batch_entries(&responses, sent, Endpoint::Search, Preset::default());
+        let queries: Vec<Option<&str>> =
+            entries.iter().map(|entry| entry.query.as_deref()).collect();
+        assert_eq!(queries, [None, Some("a"), Some("b")]);
+    }
+
+    #[test]
+    fn the_batch_summary_names_the_queries_left_out() {
+        let cost = CostInfo {
+            credits: 6,
+            usd: None,
+            session_credits: 6,
+            session_usd: None,
+            cache_hit: None,
+            cached_age_secs: None,
+        };
+        assert_eq!(
+            batch_summary(2, 2, &cost),
+            "2 queries; cost: 6 credits (usd unknown)"
+        );
+        assert!(batch_summary(1, 3, &cost).contains("; 2 queries were left out"));
+    }
+}

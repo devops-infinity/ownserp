@@ -1,0 +1,190 @@
+---
+source: crates/ownserp-core/tests/tool_schema_snapshots.rs
+expression: contract
+---
+{
+  "inputSchema": {
+    "properties": {
+      "live": {
+        "description": "Set true to also ask Serper for the account balance, a network call.",
+        "type": [
+          "boolean",
+          "null"
+        ],
+        "default": null
+      }
+    },
+    "additionalProperties": false,
+    "type": "object"
+  },
+  "outputSchema": {
+    "required": [
+      "calls",
+      "credits",
+      "tokens",
+      "tokensSaved",
+      "cacheHits",
+      "perTool"
+    ],
+    "$defs": {
+      "ToolUsage": {
+        "type": "object",
+        "properties": {
+          "tool": {
+            "type": "string"
+          },
+          "calls": {
+            "type": "integer",
+            "format": "uint64",
+            "minimum": 0
+          },
+          "credits": {
+            "type": "integer",
+            "format": "uint64",
+            "minimum": 0
+          },
+          "tokens": {
+            "type": "integer",
+            "format": "uint64",
+            "minimum": 0
+          },
+          "cacheHits": {
+            "type": "integer",
+            "format": "uint64",
+            "minimum": 0
+          }
+        },
+        "required": [
+          "tool",
+          "calls",
+          "credits",
+          "tokens",
+          "cacheHits"
+        ]
+      },
+      "LedgerHealth": {
+        "type": "object",
+        "properties": {
+          "healthy": {
+            "type": "boolean"
+          },
+          "queued": {
+            "type": "integer",
+            "format": "uint64",
+            "minimum": 0
+          },
+          "queuedOldestSecs": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "uint64",
+            "minimum": 0
+          },
+          "lost": {
+            "type": "integer",
+            "format": "uint64",
+            "minimum": 0
+          },
+          "lostCredits": {
+            "type": "integer",
+            "format": "uint64",
+            "minimum": 0,
+            "default": 0
+          },
+          "creditsStale": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "healthy",
+          "queued",
+          "lost",
+          "lostCredits",
+          "creditsStale"
+        ]
+      }
+    },
+    "type": "object",
+    "properties": {
+      "calls": {
+        "type": "integer",
+        "format": "uint64",
+        "minimum": 0
+      },
+      "credits": {
+        "type": "integer",
+        "format": "uint64",
+        "minimum": 0
+      },
+      "usd": {
+        "type": [
+          "number",
+          "null"
+        ],
+        "format": "double"
+      },
+      "tokens": {
+        "type": "integer",
+        "format": "uint64",
+        "minimum": 0
+      },
+      "tokensSaved": {
+        "type": "integer",
+        "format": "uint64",
+        "minimum": 0
+      },
+      "cacheHits": {
+        "type": "integer",
+        "format": "uint64",
+        "minimum": 0
+      },
+      "perTool": {
+        "type": "array",
+        "items": {
+          "$ref": "#/$defs/ToolUsage"
+        }
+      },
+      "budgetCredits": {
+        "type": [
+          "integer",
+          "null"
+        ],
+        "format": "uint64",
+        "minimum": 0
+      },
+      "budgetRemaining": {
+        "type": [
+          "integer",
+          "null"
+        ],
+        "format": "uint64",
+        "minimum": 0
+      },
+      "liveBalance": {
+        "type": [
+          "integer",
+          "null"
+        ],
+        "format": "uint64",
+        "minimum": 0
+      },
+      "liveBalanceError": {
+        "type": [
+          "string",
+          "null"
+        ]
+      },
+      "ledger": {
+        "anyOf": [
+          {
+            "$ref": "#/$defs/LedgerHealth"
+          },
+          {
+            "type": "null"
+          }
+        ]
+      }
+    }
+  }
+}

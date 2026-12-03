@@ -1,0 +1,194 @@
+//! Tests for the REST routes and their problem responses.
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::indexing_slicing,
+    reason = "a test fails loudly on any value it did not expect"
+)]
+
+mod common;
+mod live_server;
+
+use live_server::{Reply, TOKEN, exchange, start};
+
+const PROBLEM: &str = "application/problem+json";
+
+async fn serve(label: &str, tokens: bool) -> live_server::LiveServer {
+    start(label, false, move |name| match name {
+        "OWNSERP_BEARER_TOKENS" if tokens => Some(format!("rest:{TOKEN}")),
+        "OWNSERP_REQUIRE_TOKEN" if !tokens => Some("false".to_owned()),
+        _ => None,
+    })
+    .await
+}
+
+async fn send(port: u16, method: &str, path: &str, headers: &[(&str, &str)], body: &str) -> Reply {
+    let mut request = format!(
+        "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\nContent-Length: {}\r\n",
+        body.len()
+    );
+    for (name, value) in headers {
+        request.push_str(&format!("{name}: {value}\r\n"));
+    }
+    request.push_str("\r\n");
+    request.push_str(body);
+    exchange(port, &request).await.expect("http exchange")
+}
+
+async fn authorized(port: u16, method: &str, path: &str, body: &str) -> Reply {
+    let bearer = format!("Bearer {TOKEN}");
+    send(
+        port,
+        method,
+        path,
+        &[
+            ("Authorization", bearer.as_str()),
+            ("Content-Type", "application/json"),
+        ],
+        body,
+    )
+    .await
+}
+
+fn assert_problem(reply: &Reply, status: u16, code: &str) {
+    assert_eq!(reply.status, status, "{}", reply.text());
+    assert_eq!(reply.header("content-type"), Some(PROBLEM));
+    let body = reply.json();
+    assert_eq!(body["status"], status);
+    assert_eq!(body["code"], code);
+    let short = code.strip_prefix("ownserp.").expect("ownserp code");
+    assert_eq!(body["type"], format!("tag:DevOps,2026:ownserp:{short}"));
+    assert!(
+        body["title"]
+            .as_str()
+            .is_some_and(|title| !title.is_empty())
+    );
+    assert!(body["detail"].is_string());
+    assert!(body["message"].is_string());
+    assert!(body["remedy"].is_string());
+    assert_eq!(
+        body["instance"].as_str(),
+        reply.header("x-request-id"),
+        "the instance names the request id"
+    );
+}
+
+#[tokio::test]
+async fn startupz_and_healthz_need_no_token() {
+    let server = serve("startupz", true).await;
+    for path in ["/startupz", "/healthz"] {
+        let reply = send(server.port, "GET", path, &[], "").await;
+        assert_eq!(reply.status, 200, "{path}");
+        assert_eq!(reply.text(), "ok", "{path}");
+    }
+}
+
+#[tokio::test]
+async fn readyz_is_open_but_metrics_need_the_token() {
+    let server = serve("readyz", true).await;
+    let port = server.port;
+    let ready = send(port, "GET", "/readyz", &[], "").await;
+    assert_eq!(ready.header("content-type"), Some(PROBLEM));
+    assert_eq!(ready.status, 503, "{}", ready.text());
+    let ready_body = ready.json();
+    assert_eq!(ready_body["code"], "ownserp.auth_missing");
+    for hidden in ["causes", "message", "remedy"] {
+        assert!(
+            ready_body.get(hidden).is_none(),
+            "{hidden} leaked: {ready_body}"
+        );
+    }
+    let metrics = send(port, "GET", "/metrics", &[], "").await;
+    assert_problem(&metrics, 401, "ownserp.unauthorized");
+    let authorized_metrics = authorized(port, "GET", "/metrics", "").await;
+    assert_eq!(
+        authorized_metrics.status,
+        200,
+        "{}",
+        authorized_metrics.text()
+    );
+    let detail = authorized_metrics.json();
+    assert!(detail["callers"]["rest"]["requests"].is_u64());
+    assert_eq!(
+        detail["readiness"]["problem"]["code"],
+        "ownserp.auth_missing"
+    );
+    assert!(detail["readiness"]["problem"]["remedy"].is_string());
+}
+
+#[tokio::test]
+async fn the_health_routes_name_a_request_id_and_refuse_other_methods_with_a_problem() {
+    let server = serve("health-method", true).await;
+    let port = server.port;
+    for path in ["/healthz", "/startupz", "/readyz"] {
+        let read = send(port, "GET", path, &[], "").await;
+        assert!(read.header("x-request-id").is_some(), "{path}");
+        let refused = send(port, "POST", path, &[], "").await;
+        assert_problem(&refused, 405, "ownserp.bad_request");
+        assert_eq!(refused.header("allow"), Some("GET, HEAD"), "{path}");
+    }
+    let metrics = authorized(port, "POST", "/metrics", "").await;
+    assert_problem(&metrics, 405, "ownserp.bad_request");
+    assert_eq!(metrics.header("allow"), Some("GET, HEAD"));
+}
+
+#[tokio::test]
+async fn the_bare_rest_prefix_is_a_not_found_problem() {
+    let server = serve("bare-prefix", true).await;
+    for method in ["GET", "POST"] {
+        for path in ["/v1", "/v1/"] {
+            let reply = authorized(server.port, method, path, "").await;
+            assert_problem(&reply, 404, "ownserp.tool_not_found");
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_missing_bearer_token_is_an_unauthorized_problem() {
+    let server = serve("unauthorized", true).await;
+    let reply = send(server.port, "POST", "/v1/search", &[], r#"{"q": "apple"}"#).await;
+    assert_problem(&reply, 401, "ownserp.unauthorized");
+    assert_eq!(reply.header("www-authenticate"), Some("Bearer"));
+}
+
+#[tokio::test]
+async fn an_unknown_tool_is_a_not_found_problem() {
+    let server = serve("unknown", true).await;
+    let reply = authorized(server.port, "POST", "/v1/no_such_tool", "{}").await;
+    assert_problem(&reply, 404, "ownserp.tool_not_found");
+}
+
+#[tokio::test]
+async fn a_paid_call_without_an_api_key_is_a_service_unavailable_problem() {
+    let server = serve("keyless", true).await;
+    let reply = authorized(server.port, "POST", "/v1/search", r#"{"q": "apple"}"#).await;
+    assert_problem(&reply, 503, "ownserp.auth_missing");
+}
+
+#[tokio::test]
+async fn a_chunked_body_over_the_limit_is_a_payload_too_large_problem() {
+    let server = serve("chunked", true).await;
+    let port = server.port;
+    let size = 1024 * 1024 + 1;
+    // The chunk stays open, so the server has no unread bytes left when it answers and closes.
+    let request = format!(
+        "POST /v1/search HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\nAuthorization: Bearer {TOKEN}\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\n\r\n{size:x}\r\n{}",
+        "x".repeat(size)
+    );
+    let reply = exchange(port, &request).await.expect("http exchange");
+    assert_problem(&reply, 413, "ownserp.bad_request");
+    assert_eq!(reply.json()["title"], "Payload too large");
+}
+
+#[tokio::test]
+async fn usage_answers_over_get_and_post_without_a_key() {
+    let server = serve("usage", false).await;
+    for method in ["GET", "POST"] {
+        let reply = send(server.port, method, "/v1/usage", &[], "").await;
+        assert_eq!(reply.status, 200, "{method}: {}", reply.text());
+        assert!(reply.json().is_object(), "{method}");
+    }
+    let metrics = send(server.port, "GET", "/metrics", &[], "").await;
+    assert_eq!(metrics.json()["byTool"]["usage"], 2);
+}

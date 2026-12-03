@@ -1,0 +1,77 @@
+---
+source: crates/ownserp-core/tests/tool_schema_snapshots.rs
+expression: contract
+---
+{
+  "inputSchema": {
+    "type": "object",
+    "additionalProperties": false
+  },
+  "outputSchema": {
+    "required": [
+      "cost"
+    ],
+    "$defs": {
+      "CostInfo": {
+        "type": "object",
+        "properties": {
+          "credits": {
+            "type": "integer",
+            "format": "uint32",
+            "minimum": 0
+          },
+          "usd": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "format": "double"
+          },
+          "sessionCredits": {
+            "type": "integer",
+            "format": "uint64",
+            "minimum": 0
+          },
+          "sessionUsd": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "format": "double"
+          },
+          "cacheHit": {
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "cachedAgeSecs": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "uint64",
+            "minimum": 0
+          }
+        },
+        "required": [
+          "credits",
+          "sessionCredits"
+        ]
+      }
+    },
+    "type": "object",
+    "properties": {
+      "status": {
+        "type": [
+          "string",
+          "null"
+        ]
+      },
+      "info": true,
+      "cost": {
+        "$ref": "#/$defs/CostInfo"
+      }
+    }
+  }
+}

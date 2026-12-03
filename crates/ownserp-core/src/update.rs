@@ -3,22 +3,34 @@ use std::time::Duration;
 
 use serde_json::Value;
 
-use crate::error::{Error, Result};
+use crate::capped_body::{CappedBody, read_body_capped};
+use crate::config::process_env;
+use crate::error::{Error, GITHUB_RETRY_REMEDY, Result, code};
 
 const OWNER: &str = "devops-infinity";
 const REPO: &str = "ownserp";
+const IN_CONTAINER_ENV: &str = "OWNSERP_IN_CONTAINER";
 const LATEST_URL: &str = "https://api.github.com/repos/{owner}/{repo}/releases/latest";
 const TIMEOUT_SECS: u64 = 10;
+const CONNECT_TIMEOUT_SECS: u64 = 5;
+const MAX_BODY_BYTES: usize = 64 * 1024;
+const UNUSABLE_ANSWER_REMEDY: &str = "Check https://www.githubstatus.com, or read the latest release at https://github.com/devops-infinity/ownserp/releases.";
 
+/// Result of comparing this build with the latest GitHub release.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UpdateStatus {
+    /// Version of this build.
     pub current: String,
+    /// Latest released version, when it could be read.
     pub latest: Option<String>,
+    /// Whether the latest release is newer than this build.
     pub update_available: bool,
+    /// Command that upgrades this install, when the install method is known.
     pub command: Option<&'static str>,
 }
 
 impl UpdateStatus {
+    /// Status as a JSON object with camelCase keys.
     pub fn to_json(&self) -> Value {
         serde_json::json!({
             "current": self.current,
@@ -28,6 +40,7 @@ impl UpdateStatus {
         })
     }
 
+    /// One-line summary for the terminal.
     pub fn summary(&self) -> String {
         match (&self.latest, self.update_available) {
             (Some(latest), true) => match self.command {
@@ -40,6 +53,10 @@ impl UpdateStatus {
                     self.current, latest
                 ),
             },
+            (Some(latest), false) if is_newer(&self.current, latest) => format!(
+                "ownserp {} is newer than the latest release ({latest})",
+                self.current
+            ),
             (Some(latest), false) => {
                 format!("ownserp {} is the latest release ({latest})", self.current)
             }
@@ -51,17 +68,31 @@ impl UpdateStatus {
     }
 }
 
+/// Asks GitHub for the latest release and compares it with this build.
 pub async fn check_for_update() -> Result<UpdateStatus> {
-    let client = reqwest::Client::builder()
+    let url = LATEST_URL.replace("{owner}", OWNER).replace("{repo}", REPO);
+    let in_container = in_container_from(&process_env) || container_marker_present();
+    check_within(&update_client()?, &url, in_container).await
+}
+
+fn update_client() -> Result<reqwest::Client> {
+    reqwest::Client::builder()
         .timeout(Duration::from_secs(TIMEOUT_SECS))
-        .connect_timeout(Duration::from_secs(5))
+        .connect_timeout(Duration::from_secs(CONNECT_TIMEOUT_SECS))
         .user_agent(format!("ownserp/{}", crate::VERSION))
         .tls_backend_preconfigured(crate::client::tls_client_config()?)
+        .no_proxy()
         .build()
-        .map_err(|error| Error::network("building the update client", error))?;
-    let url = LATEST_URL.replace("{owner}", OWNER).replace("{repo}", REPO);
+        .map_err(|error| Error::network("building the update client", error))
+}
+
+async fn check_within(
+    client: &reqwest::Client,
+    url: &str,
+    in_container: bool,
+) -> Result<UpdateStatus> {
     let response = client
-        .get(&url)
+        .get(url)
         .header("accept", "application/vnd.github+json")
         .send()
         .await
@@ -69,30 +100,76 @@ pub async fn check_for_update() -> Result<UpdateStatus> {
     let status = response.status().as_u16();
     if status == 403 || status == 429 {
         return Err(Error::Refused {
-            code: "serper.update_rate_limited",
+            code: code::UPDATE_RATE_LIMITED,
             message: "GitHub declined the release lookup, usually a rate limit".to_owned(),
             remedy: "Wait a few minutes and run the command again.",
         });
     }
     if !(200..300).contains(&status) {
-        return Err(Error::Upstream {
+        return Err(lookup_failure(
             status,
-            message: "the GitHub release lookup failed".to_owned(),
-        });
+            format!("the GitHub release lookup failed with HTTP {status}"),
+        ));
     }
-    let body: Value = response
-        .json()
-        .await
-        .map_err(|error| Error::network("reading the GitHub release", error))?;
+    let body = read_capped(response, status).await?;
+    let body: Value = serde_json::from_slice(&body).map_err(|_| {
+        lookup_failure(
+            status,
+            format!("the GitHub release lookup answered {status} with a body that is not JSON"),
+        )
+    })?;
     let tag = body
         .get("tag_name")
         .and_then(Value::as_str)
         .map(str::to_owned);
-    Ok(describe(tag.as_deref(), crate::VERSION, &current_exe()))
+    Ok(describe(
+        tag.as_deref(),
+        crate::VERSION,
+        &current_exe(),
+        in_container,
+    ))
 }
 
-fn describe(tag: Option<&str>, current: &str, executable: &Path) -> UpdateStatus {
-    let latest = tag.map(normalize_version).filter(|tag| !tag.is_empty());
+fn lookup_failure(status: u16, message: String) -> Error {
+    Error::Refused {
+        code: code::UPSTREAM_FAILED,
+        message,
+        remedy: if (500..600).contains(&status) {
+            GITHUB_RETRY_REMEDY
+        } else {
+            UNUSABLE_ANSWER_REMEDY
+        },
+    }
+}
+
+async fn read_capped(response: reqwest::Response, status: u16) -> Result<Vec<u8>> {
+    match read_body_capped(response, MAX_BODY_BYTES)
+        .await
+        .map_err(|error| Error::network("reading the GitHub release", error))?
+    {
+        CappedBody::Whole(body) => Ok(body),
+        CappedBody::Announced(_) | CappedBody::Overran => Err(lookup_failure(
+            status,
+            format!(
+                "the GitHub release answer (HTTP {status}) is larger than {MAX_BODY_BYTES} bytes"
+            ),
+        )),
+    }
+}
+
+fn release_tag(tag: &str) -> Option<String> {
+    let version = normalize_version(tag);
+    let numeric = |part: &str| !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_digit());
+    (version.split('.').count() == 3 && version.split('.').all(numeric)).then_some(version)
+}
+
+fn describe(
+    tag: Option<&str>,
+    current: &str,
+    executable: &Path,
+    in_container: bool,
+) -> UpdateStatus {
+    let latest = tag.and_then(release_tag);
     let update_available = latest
         .as_deref()
         .is_some_and(|latest| is_newer(latest, current));
@@ -100,7 +177,7 @@ fn describe(tag: Option<&str>, current: &str, executable: &Path) -> UpdateStatus
         current: current.to_owned(),
         latest,
         update_available,
-        command: upgrade_command(executable),
+        command: upgrade_command(executable, in_container),
     }
 }
 
@@ -113,7 +190,7 @@ fn normalize_version(tag: &str) -> String {
 fn is_newer(candidate: &str, current: &str) -> bool {
     match (parse_version(candidate), parse_version(current)) {
         (Some(candidate), Some(current)) => candidate > current,
-        _ => candidate != current,
+        _ => false,
     }
 }
 
@@ -128,11 +205,7 @@ fn parse_version(text: &str) -> Option<(u64, u64, u64)> {
     Some((major, minor, patch))
 }
 
-fn upgrade_command(executable: &Path) -> Option<&'static str> {
-    upgrade_command_for(executable, in_container())
-}
-
-fn upgrade_command_for(executable: &Path, container: bool) -> Option<&'static str> {
+fn upgrade_command(executable: &Path, container: bool) -> Option<&'static str> {
     if container {
         return Some(
             "docker pull ghcr.io/devops-infinity/ownserp:latest, then restart the container",
@@ -151,10 +224,12 @@ fn upgrade_command_for(executable: &Path, container: bool) -> Option<&'static st
     None
 }
 
-fn in_container() -> bool {
-    std::env::var("OWN_SERPER_IN_CONTAINER").as_deref() == Ok("1")
-        || Path::new("/.dockerenv").exists()
-        || Path::new("/run/.containerenv").exists()
+fn in_container_from(env: &impl Fn(&str) -> Option<String>) -> bool {
+    env(IN_CONTAINER_ENV).as_deref() == Some("1")
+}
+
+fn container_marker_present() -> bool {
+    Path::new("/.dockerenv").exists() || Path::new("/run/.containerenv").exists()
 }
 
 fn current_exe() -> std::path::PathBuf {
@@ -163,7 +238,161 @@ fn current_exe() -> std::path::PathBuf {
 
 #[cfg(test)]
 mod tests {
+    use wiremock::matchers::{header, method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
     use super::*;
+
+    fn status_for(tag: &str, current: &str) -> UpdateStatus {
+        describe(
+            Some(tag),
+            current,
+            Path::new("/usr/local/bin/ownserp"),
+            false,
+        )
+    }
+
+    async fn release_answering(template: ResponseTemplate) -> (MockServer, String) {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/releases/latest"))
+            .and(header("accept", "application/vnd.github+json"))
+            .respond_with(template)
+            .mount(&server)
+            .await;
+        let url = format!("{}/releases/latest", server.uri());
+        (server, url)
+    }
+
+    async fn check(template: ResponseTemplate, in_container: bool) -> Result<UpdateStatus> {
+        let (_server, url) = release_answering(template).await;
+        check_within(&update_client()?, &url, in_container).await
+    }
+
+    #[tokio::test]
+    async fn the_update_client_connects_directly_and_ignores_proxy_variables() {
+        use crate::client::direct_probe;
+
+        if let Some(url) = direct_probe::child_upstream() {
+            direct_probe::assert_a_proxied_client_fails(&url).await;
+            let status = check_within(&update_client().expect("client"), &url, false)
+                .await
+                .expect("the direct lookup succeeds");
+            assert_eq!(status.latest.as_deref(), Some("99.0.0"));
+            return;
+        }
+        let (server, url) = release_answering(
+            ResponseTemplate::new(200).set_body_json(serde_json::json!({"tag_name": "v99.0.0"})),
+        )
+        .await;
+        let output = tokio::task::spawn_blocking(move || {
+            direct_probe::run_child(
+                "update::tests::the_update_client_connects_directly_and_ignores_proxy_variables",
+                &url,
+            )
+        })
+        .await
+        .expect("join");
+        direct_probe::assert_child_passed(&output);
+        let seen = server.received_requests().await.unwrap_or_default();
+        assert_eq!(
+            seen.len(),
+            1,
+            "only the direct request reaches the upstream"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_refused_or_throttled_lookup_is_a_rate_limit() {
+        for status in [403, 429] {
+            let error = check(ResponseTemplate::new(status), false)
+                .await
+                .expect_err("refused");
+            assert_eq!(error.code(), code::UPDATE_RATE_LIMITED, "{status}");
+        }
+    }
+
+    #[tokio::test]
+    async fn another_failed_status_is_an_upstream_failure() {
+        for (status, retryable) in [(500, true), (503, true), (404, false)] {
+            let error = check(ResponseTemplate::new(status), false)
+                .await
+                .expect_err("failed");
+            assert_eq!(error.code(), code::UPSTREAM_FAILED, "{status}");
+            assert_eq!(
+                error.to_string(),
+                format!("the GitHub release lookup failed with HTTP {status}")
+            );
+            assert_eq!(error.is_retryable(), retryable, "{status}");
+            assert!(
+                error.remedy().contains("githubstatus.com"),
+                "{}",
+                error.remedy()
+            );
+            assert!(!error.remedy().contains("API key"), "{}", error.remedy());
+        }
+    }
+
+    #[tokio::test]
+    async fn an_answer_past_the_size_cap_is_refused() {
+        let body = format!("{{\"tag_name\":\"{}\"}}", "9".repeat(MAX_BODY_BYTES));
+        let error = check(ResponseTemplate::new(200).set_body_string(body), false)
+            .await
+            .expect_err("too large");
+        assert!(error.to_string().contains("larger than"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn an_answer_that_is_not_json_is_refused() {
+        let error = check(ResponseTemplate::new(200).set_body_string("<html>"), false)
+            .await
+            .expect_err("not json");
+        assert!(error.to_string().contains("not JSON"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn a_release_answer_names_the_latest_version() {
+        let answer = serde_json::json!({ "tag_name": "v999.0.0" });
+        let status = check(ResponseTemplate::new(200).set_body_json(answer), true)
+            .await
+            .expect("status");
+        assert_eq!(status.current, crate::VERSION);
+        assert_eq!(status.latest.as_deref(), Some("999.0.0"));
+        assert!(status.update_available);
+        assert_eq!(
+            status.command,
+            Some("docker pull ghcr.io/devops-infinity/ownserp:latest, then restart the container")
+        );
+        let untagged = check(
+            ResponseTemplate::new(200).set_body_json(serde_json::json!({})),
+            false,
+        )
+        .await
+        .expect("status");
+        assert!(untagged.latest.is_none());
+        assert!(!untagged.update_available);
+    }
+
+    #[test]
+    fn the_json_status_carries_every_field() {
+        let json = status_for("v2.0.1", "2.0.0").to_json();
+        assert_eq!(
+            json,
+            serde_json::json!({
+                "current": "2.0.0",
+                "latest": "2.0.1",
+                "updateAvailable": true,
+                "command": null,
+            })
+        );
+        let unread = describe(None, "2.0.0", Path::new("/usr/local/bin/ownserp"), true).to_json();
+        assert_eq!(unread["latest"], Value::Null);
+        assert_eq!(unread["updateAvailable"], false);
+        assert_eq!(
+            unread["command"],
+            "docker pull ghcr.io/devops-infinity/ownserp:latest, then restart the container"
+        );
+    }
 
     #[test]
     fn a_tag_is_read_without_its_prefix_or_suffix() {
@@ -183,48 +412,97 @@ mod tests {
     }
 
     #[test]
-    fn an_unreadable_tag_compares_by_text() {
-        assert!(is_newer("nightly", "2.0.0"));
-        assert!(!is_newer("nightly", "nightly"));
+    fn only_a_version_tag_counts_as_a_release() {
+        assert_eq!(release_tag("v2.1.0").as_deref(), Some("2.1.0"));
+        assert_eq!(release_tag("2.1.0").as_deref(), Some("2.1.0"));
+        assert_eq!(release_tag("v2.1.0-rc.1").as_deref(), Some("2.1.0"));
+        for bad in [
+            "nightly",
+            "v2.1",
+            "v.2.1.0",
+            "2.x.0",
+            "v2.1.x",
+            "\u{1b}[31mv9.9.9",
+            "999.0.0\u{1b}[31m",
+            "999.0.0\u{9b}31m",
+            "v999.0.0.1",
+            "999.0.0rc1",
+            "release-2.1.0",
+            "",
+        ] {
+            assert_eq!(release_tag(bad), None, "{bad:?}");
+        }
+        let status = status_for("nightly", "2.0.0");
+        assert!(status.latest.is_none());
+        assert!(!status.update_available);
+        assert!(status.summary().contains("could not be read"));
+        assert!(!is_newer("nightly", "2.0.0"));
+    }
+
+    #[test]
+    fn a_build_ahead_of_the_release_says_so() {
+        let status = status_for("v2.0.0", "2.1.0");
+        assert!(!status.update_available);
+        assert_eq!(
+            status.summary(),
+            "ownserp 2.1.0 is newer than the latest release (2.0.0)"
+        );
+    }
+
+    #[test]
+    fn the_container_variable_counts_only_with_the_value_one() {
+        for (value, expected) in [
+            (Some("1"), true),
+            (Some("true"), false),
+            (Some(" 1"), false),
+            (None, false),
+        ] {
+            let env = |name: &str| {
+                value
+                    .filter(|_| name == IN_CONTAINER_ENV)
+                    .map(str::to_owned)
+            };
+            assert_eq!(in_container_from(&env), expected, "{value:?}");
+        }
     }
 
     #[test]
     fn the_channel_decides_the_upgrade_command() {
         assert_eq!(
-            upgrade_command_for(
+            upgrade_command(
                 Path::new("/opt/homebrew/Cellar/ownserp/2.0.0/bin/ownserp"),
                 false
             ),
             Some("brew upgrade ownserp")
         );
         assert_eq!(
-            upgrade_command_for(Path::new("/home/someone/.cargo/bin/ownserp"), false),
+            upgrade_command(Path::new("/home/someone/.cargo/bin/ownserp"), false),
             Some("cargo install --locked ownserp")
         );
         assert_eq!(
-            upgrade_command_for(Path::new("/usr/lib/node_modules/.bin/ownserp"), false),
+            upgrade_command(Path::new("/usr/lib/node_modules/.bin/ownserp"), false),
             Some("npm install -g @devops-infinity/ownserp")
         );
         assert_eq!(
-            upgrade_command_for(Path::new("/usr/local/bin/ownserp"), false),
+            upgrade_command(Path::new("/usr/local/bin/ownserp"), false),
             None
         );
         assert_eq!(
-            upgrade_command_for(Path::new("/usr/local/bin/ownserp"), true),
+            upgrade_command(Path::new("/usr/local/bin/ownserp"), true),
             Some("docker pull ghcr.io/devops-infinity/ownserp:latest, then restart the container")
         );
     }
 
     #[test]
     fn an_up_to_date_status_says_so() {
-        let status = describe(Some("v2.0.0"), "2.0.0", Path::new("/usr/local/bin/ownserp"));
+        let status = status_for("v2.0.0", "2.0.0");
         assert!(!status.update_available);
         assert!(status.summary().contains("is the latest release"));
     }
 
     #[test]
     fn a_newer_release_names_the_command() {
-        let status = describe(Some("v2.0.1"), "2.0.0", Path::new("/usr/local/bin/ownserp"));
+        let status = status_for("v2.0.1", "2.0.0");
         assert!(status.update_available);
         assert!(status.summary().contains("releases"));
     }

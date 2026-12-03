@@ -29,14 +29,17 @@ while [[ $# -gt 0 ]]; do
 		exit 0
 		;;
 	*)
-		usage
-		die "unknown option: $1"
+		usage_error "unknown option: $1"
 		;;
 	esac
 done
 
 if [[ "$REMOVE" -eq 1 ]]; then
-	git config --unset core.hooksPath || true
+	unset_status=0
+	git config --unset core.hooksPath || unset_status=$?
+	# git config exits 5 when the key was never set
+	((unset_status == 0 || unset_status == 5)) ||
+		die "could not unset core.hooksPath (git config exit $unset_status), so the repository hooks may still run"
 	log_line SUCCESS "repository hooks removed"
 	exit 0
 fi

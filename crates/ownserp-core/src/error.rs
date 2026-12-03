@@ -2,74 +2,269 @@ use std::error::Error as StdError;
 
 use serde_json::{Value, json};
 
+use crate::text;
+
+const ERROR_MESSAGE_CHARS: usize = 500;
+pub(crate) const CALLING_SERPER: &str = "calling Serper";
+pub(crate) const READING_SERPER: &str = "reading the Serper response";
+pub(crate) const HEALTH_RETRY_REMEDY: &str = "The health route is free, so nothing was billed. Wait, call `status` again, and check https://serper.betteruptime.com if it repeats.";
+pub(crate) const GITHUB_RETRY_REMEDY: &str = "The lookup is free and nothing was changed. Wait a minute and run the command again, and check https://www.githubstatus.com if it repeats.";
+
+/// Result type whose error defaults to this crate's Error.
 pub type Result<T, E = Error> = std::result::Result<T, E>;
 
+pub(crate) mod code {
+    pub(crate) const AUTH_MISSING: &str = "ownserp.auth_missing";
+    pub(crate) const AUTH_FAILED: &str = "ownserp.auth_failed";
+    pub(crate) const AUTH_RATE_LIMITED: &str = "ownserp.auth_rate_limited";
+    pub(crate) const BAD_REQUEST: &str = "ownserp.bad_request";
+    pub(crate) const BUDGET_REFUSED: &str = "ownserp.budget_refused";
+    pub(crate) const BUSY: &str = "ownserp.busy";
+    pub(crate) const CANCELLED: &str = "ownserp.cancelled";
+    pub(crate) const CONFIG_ERROR: &str = "ownserp.config_error";
+    pub(crate) const CREDITS_EXHAUSTED: &str = "ownserp.credits_exhausted";
+    pub(crate) const DEADLINE_EXCEEDED: &str = "ownserp.deadline_exceeded";
+    pub(crate) const HOST_REFUSED: &str = "ownserp.host_refused";
+    pub(crate) const INTERNAL_ERROR: &str = "ownserp.internal_error";
+    pub(crate) const KEYCHAIN_ERROR: &str = "ownserp.keychain_error";
+    pub(crate) const LEDGER_FAULT: &str = "ownserp.ledger_fault";
+    pub(crate) const ORIGIN_REFUSED: &str = "ownserp.origin_refused";
+    pub(crate) const RATE_LIMITED: &str = "ownserp.rate_limited";
+    pub(crate) const SHUTTING_DOWN: &str = "ownserp.shutting_down";
+    pub(crate) const TOKEN_STORE_UNREADABLE: &str = "ownserp.token_store_unreadable";
+    pub(crate) const TOOL_DISABLED: &str = "ownserp.tool_disabled";
+    pub(crate) const TOOL_NOT_FOUND: &str = "ownserp.tool_not_found";
+    pub(crate) const UNAUTHORIZED: &str = "ownserp.unauthorized";
+    pub(crate) const UPDATE_RATE_LIMITED: &str = "ownserp.update_rate_limited";
+    pub(crate) const UPSTREAM_FAILED: &str = "ownserp.upstream_failed";
+
+    pub(crate) const ALL: &[&str] = &[
+        AUTH_MISSING,
+        AUTH_FAILED,
+        AUTH_RATE_LIMITED,
+        BAD_REQUEST,
+        BUDGET_REFUSED,
+        BUSY,
+        CANCELLED,
+        CONFIG_ERROR,
+        CREDITS_EXHAUSTED,
+        DEADLINE_EXCEEDED,
+        HOST_REFUSED,
+        INTERNAL_ERROR,
+        KEYCHAIN_ERROR,
+        LEDGER_FAULT,
+        ORIGIN_REFUSED,
+        RATE_LIMITED,
+        SHUTTING_DOWN,
+        TOKEN_STORE_UNREADABLE,
+        TOOL_DISABLED,
+        TOOL_NOT_FOUND,
+        UNAUTHORIZED,
+        UPDATE_RATE_LIMITED,
+        UPSTREAM_FAILED,
+    ];
+}
+
+/// Every stable ownserp.* error code the crate can return.
+pub const ERROR_CODES: &[&str] = code::ALL;
+
+pub(crate) fn io(context: &'static str) -> impl FnOnce(std::io::Error) -> Error {
+    move |source| Error::Io { context, source }
+}
+
+pub(crate) fn json(context: &'static str) -> impl FnOnce(serde_json::Error) -> Error {
+    move |source| Error::Json { context, source }
+}
+
+pub(crate) fn file_label(path: &std::path::Path) -> String {
+    path.file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("the ledger")
+        .to_owned()
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum BudgetCause {
+    Ceiling,
+    Spent,
+    HeldHere,
+    HeldElsewhere,
+}
+
+impl BudgetCause {
+    const ALL: [Self; 4] = [
+        Self::Ceiling,
+        Self::Spent,
+        Self::HeldHere,
+        Self::HeldElsewhere,
+    ];
+
+    const fn lead(self) -> &'static str {
+        match self {
+            Self::Ceiling => "per-call ceiling: ",
+            Self::Spent => "ledger chain spent: ",
+            Self::HeldHere => "held by this process: ",
+            Self::HeldElsewhere => "held by other processes: ",
+        }
+    }
+
+    const fn remedy(self) -> &'static str {
+        match self {
+            Self::Ceiling => {
+                "The call's reserved price is above per_call_credit_ceiling, so nothing was sent. The ceiling is compared with the reservation, which is the worst price: a scrape reserves 10 credits although it usually costs 2. The caller can lower num, split the batch, or pick a cheaper tool. Only the operator can raise per_call_credit_ceiling in the profile or the server's environment and restart the server; a caller that cannot change the settings tells the operator."
+            }
+            Self::Spent => {
+                "The credits recorded in the current ledger chain use up session_budget_credits, and waiting does not free them. The caller cannot act on this beyond a cheaper call: tell the operator. The operator raises session_budget_credits in the profile or the server's environment and restarts the server. Abandoned rows, written for calls whose process stopped before they finished, count like any other row: only `ownserp audit rotate` clears them, and it archives the chain and starts the whole count again at zero, so the operator runs it only when a fresh budget is intended."
+            }
+            Self::HeldHere => {
+                "Calls still in flight in this process hold the rest of the budget. Wait for them to finish, then call again; a held credit is freed or recorded when its call ends."
+            }
+            Self::HeldElsewhere => {
+                "Another ownserp process on the same ledger holds the rest of the budget for its calls in flight. Wait the seconds the message names and call again: the credits come back when those calls end, or when the claim expires if that process died. Only the operator can stop the other process or give each server its own ledger directory."
+            }
+        }
+    }
+}
+
+pub(crate) fn budget_refused(cause: BudgetCause, detail: &str) -> Error {
+    Error::BudgetRefused(format!("{}{detail}", cause.lead()))
+}
+
+fn budget_remedy(message: &str) -> &'static str {
+    BudgetCause::ALL
+        .into_iter()
+        .find(|cause| message.starts_with(cause.lead()))
+        .map_or(
+            "The call would pass per_call_credit_ceiling or session_budget_credits, which count every credit recorded in the current ledger chain plus the credits running processes hold. The caller can lower num, split the batch, or pick a cheaper tool. Only the operator can raise the limits and restart the server, or run `ownserp audit rotate`, which archives the chain and starts the count again at zero.",
+            BudgetCause::remedy,
+        )
+}
+
+/// Every failure in the crate; each maps to a stable ownserp.* code and a remedy.
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum Error {
+    /// No Serper API key was found.
     #[error("missing Serper API key")]
-    MissingApiKey { cause: Option<String> },
+    MissingApiKey {
+        /// Why the keychain lookup failed, when it did.
+        cause: Option<String>,
+    },
+    /// The caller's arguments were refused.
     #[error("invalid arguments: {0}")]
     InvalidArgs(String),
+    /// Serper answered with an error status, or with a 2xx body that cannot be used.
     #[error("upstream returned {status}: {message}")]
-    Upstream { status: u16, message: String },
+    Upstream {
+        /// HTTP status from Serper.
+        status: u16,
+        /// Error text from Serper.
+        message: String,
+    },
+    /// Serper refused the call for its rate limit.
     #[error("upstream rate limit: {message}")]
-    RateLimited { message: String },
+    RateLimited {
+        /// Error text from Serper.
+        message: String,
+    },
+    /// The Serper account has no credits left.
     #[error("Serper credits exhausted: {message}")]
-    CreditsExhausted { message: String },
+    CreditsExhausted {
+        /// Error text from Serper.
+        message: String,
+    },
+    /// The call would pass the per-call ceiling or the session budget.
     #[error("budget refused: {0}")]
     BudgetRefused(String),
+    /// A request failed in transit to Serper or in the GitHub release lookup, or an HTTP client could not be built.
     #[error("network failure while {context}")]
     Network {
+        /// What the request was doing.
         context: &'static str,
+        /// Underlying error.
         #[source]
         source: Box<dyn StdError + Send + Sync + 'static>,
     },
+    /// A setting is invalid or missing.
     #[error("configuration: {0}")]
     Config(String),
+    /// The OS keychain failed.
     #[error("keychain failure while {context}")]
     Keychain {
+        /// What the keychain call was doing.
         context: &'static str,
+        /// Underlying error.
         #[source]
         source: Box<dyn StdError + Send + Sync + 'static>,
     },
+    /// The cost ledger could not be read or written.
     #[error("ledger: {0}")]
     Ledger(String),
+    /// Another process held the ledger lock too long.
     #[error("ledger busy: {0}")]
     LedgerBusy(String),
+    /// A file or stream operation failed.
     #[error("input or output failure while {context}")]
     Io {
+        /// What the operation was doing.
         context: &'static str,
+        /// Underlying error.
         #[source]
         source: std::io::Error,
     },
+    /// JSON could not be read or written.
     #[error("json failure while {context}")]
     Json {
+        /// What the operation was doing.
         context: &'static str,
+        /// Underlying error.
         #[source]
         source: serde_json::Error,
     },
+    /// A result could not be shaped for the caller.
     #[error("result shaping failed: {0}")]
     Projection(String),
+    /// No tool has the requested name.
     #[error("tool {name} is not available in this configuration")]
-    UnknownTool { name: String },
+    UnknownTool {
+        /// Requested tool name, cleaned for display.
+        name: String,
+    },
+    /// The tool exists but the setting that turns it on is off.
     #[error("tool {name} is disabled until {switch} is set")]
-    ToolDisabled { name: String, switch: &'static str },
+    ToolDisabled {
+        /// Disabled tool.
+        name: String,
+        /// Setting that turns the tool on.
+        switch: &'static str,
+    },
+    /// The caller cancelled the request.
     #[error("request cancelled")]
     Cancelled,
+    /// The call ran past the server's deadline.
     #[error("the call passed the server's deadline")]
     DeadlineExceeded,
+    /// Serper could not be reached.
     #[error("could not reach Serper")]
-    ConnectFailed { message: String },
+    ConnectFailed {
+        /// Underlying error.
+        #[source]
+        source: Box<dyn StdError + Send + Sync + 'static>,
+    },
+    /// A request was refused with its own code and remedy.
     #[error("{message}")]
     Refused {
+        /// Stable ownserp.* error code.
         code: &'static str,
+        /// What was refused and why.
         message: String,
+        /// Step that clears the error.
         remedy: &'static str,
     },
 }
 
 impl Error {
+    /// Wraps a transport error with what the request was doing.
     pub fn network(context: &'static str, source: impl StdError + Send + Sync + 'static) -> Self {
         Self::Network {
             context,
@@ -77,6 +272,14 @@ impl Error {
         }
     }
 
+    /// Wraps the error from a failed connection to Serper.
+    pub fn connect_failed(source: impl StdError + Send + Sync + 'static) -> Self {
+        Self::ConnectFailed {
+            source: Box::new(source),
+        }
+    }
+
+    /// Wraps a keychain error with what the call was doing.
     pub fn keychain(context: &'static str, source: impl StdError + Send + Sync + 'static) -> Self {
         Self::Keychain {
             context,
@@ -84,51 +287,100 @@ impl Error {
         }
     }
 
+    /// Stable ownserp.* code for this error.
     pub const fn code(&self) -> &'static str {
         match self {
-            Self::MissingApiKey { .. } => "serper.auth_missing",
-            Self::InvalidArgs(_) => "serper.bad_request",
+            Self::MissingApiKey { .. } => code::AUTH_MISSING,
+            Self::InvalidArgs(_) => code::BAD_REQUEST,
             Self::Upstream { status, .. } => match status {
-                400 | 422 => "serper.bad_request",
-                401 | 403 => "serper.auth_failed",
-                429 => "serper.rate_limited",
-                _ => "serper.upstream_failed",
+                400 | 422 => code::BAD_REQUEST,
+                401 | 403 => code::AUTH_FAILED,
+                429 => code::RATE_LIMITED,
+                _ => code::UPSTREAM_FAILED,
             },
-            Self::RateLimited { .. } => "serper.rate_limited",
-            Self::CreditsExhausted { .. } => "serper.credits_exhausted",
-            Self::BudgetRefused(_) => "serper.budget_refused",
-            Self::Network { .. } => "serper.upstream_failed",
-            Self::Config(_) => "serper.config_error",
-            Self::Keychain { .. } => "serper.keychain_error",
-            Self::Ledger(_) | Self::LedgerBusy(_) => "serper.ledger_fault",
-            Self::Io { .. } => "serper.internal_error",
-            Self::Json { .. } | Self::Projection(_) => "serper.internal_error",
-            Self::UnknownTool { .. } => "serper.tool_not_found",
-            Self::ToolDisabled { .. } => "serper.tool_disabled",
-            Self::Cancelled => "serper.cancelled",
-            Self::DeadlineExceeded => "serper.deadline_exceeded",
-            Self::ConnectFailed { .. } => "serper.upstream_failed",
+            Self::RateLimited { .. } => code::RATE_LIMITED,
+            Self::CreditsExhausted { .. } => code::CREDITS_EXHAUSTED,
+            Self::BudgetRefused(_) => code::BUDGET_REFUSED,
+            Self::Network { .. } => code::UPSTREAM_FAILED,
+            Self::Config(_) => code::CONFIG_ERROR,
+            Self::Keychain { .. } => code::KEYCHAIN_ERROR,
+            Self::Ledger(_) | Self::LedgerBusy(_) => code::LEDGER_FAULT,
+            Self::Io { .. } => code::INTERNAL_ERROR,
+            Self::Json { .. } | Self::Projection(_) => code::INTERNAL_ERROR,
+            Self::UnknownTool { .. } => code::TOOL_NOT_FOUND,
+            Self::ToolDisabled { .. } => code::TOOL_DISABLED,
+            Self::Cancelled => code::CANCELLED,
+            Self::DeadlineExceeded => code::DEADLINE_EXCEEDED,
+            Self::ConnectFailed { .. } => code::UPSTREAM_FAILED,
             Self::Refused { code, .. } => code,
         }
     }
 
-    pub fn is_unbilled(&self) -> bool {
+    pub(crate) fn is_unbilled(&self) -> bool {
         match self {
-            Self::Upstream { status, .. } => *status >= 300,
+            Self::Upstream { status, .. } => refused_before_processing(*status),
             Self::RateLimited { .. } => true,
             Self::CreditsExhausted { .. } => true,
             Self::ConnectFailed { .. } => true,
+            Self::Refused {
+                remedy: HEALTH_RETRY_REMEDY,
+                ..
+            } => true,
             _ => false,
         }
     }
 
-    pub const fn remedy(&self) -> &'static str {
+    /// Whether sending the same request again is safe and may succeed.
+    pub fn is_retryable(&self) -> bool {
+        match self {
+            Self::Upstream { status, .. } => matches!(status, 429 | 500 | 503),
+            Self::RateLimited { .. } | Self::LedgerBusy(_) | Self::ConnectFailed { .. } => true,
+            Self::Refused { code, remedy, .. } => {
+                matches!(
+                    *code,
+                    code::BUSY
+                        | code::AUTH_RATE_LIMITED
+                        | code::UPDATE_RATE_LIMITED
+                        | code::TOKEN_STORE_UNREADABLE
+                ) || matches!(*remedy, HEALTH_RETRY_REMEDY | GITHUB_RETRY_REMEDY)
+            }
+            Self::MissingApiKey { .. }
+            | Self::InvalidArgs(_)
+            | Self::CreditsExhausted { .. }
+            | Self::BudgetRefused(_)
+            | Self::Network { .. }
+            | Self::Config(_)
+            | Self::Keychain { .. }
+            | Self::Ledger(_)
+            | Self::Io { .. }
+            | Self::Json { .. }
+            | Self::Projection(_)
+            | Self::UnknownTool { .. }
+            | Self::ToolDisabled { .. }
+            | Self::Cancelled
+            | Self::DeadlineExceeded => false,
+        }
+    }
+
+    pub(crate) fn retry_after_secs(&self) -> Option<u64> {
+        matches!(
+            self,
+            Self::Refused {
+                code: code::BUSY,
+                ..
+            }
+        )
+        .then_some(1)
+    }
+
+    /// Step that clears this error.
+    pub fn remedy(&self) -> &'static str {
         match self {
             Self::MissingApiKey { cause: None } => {
-                "Set SERPER_API_KEY in the server's environment, or run `ownserp config set-api-key`, then restart the server."
+                "Set SERPER_API_KEY in the server's environment, or run `ownserp config set-api-key`, then restart the server; a CLI command reads the key on its next run."
             }
             Self::MissingApiKey { cause: Some(_) } => {
-                "The OS keychain could not be read. Set SERPER_API_KEY in the server's environment, or start a keyring service and run `ownserp config set-api-key`, then restart the server."
+                "The OS keychain could not be read. Set SERPER_API_KEY in the server's environment, or start a keyring service and run `ownserp config set-api-key`, then restart the server; a CLI command reads the key on its next run."
             }
             Self::InvalidArgs(_) => {
                 "Fix the argument the message describes and call the tool again."
@@ -136,12 +388,17 @@ impl Error {
             Self::Upstream { status, .. } => match status {
                 400 | 422 => "Fix the request the message names, then try again.",
                 401 | 403 => {
-                    "Check the API key at https://serper.dev/api-keys and set a valid one."
+                    "Check the API key at https://serper.dev/api-keys and set a valid one. The server reads the key when it starts, so restart it after changing the key."
                 }
                 429 => {
                     "Wait for the rate window to pass, or check the credit balance on the dashboard."
                 }
-                _ => "Retry later; if it repeats, check https://serper.betteruptime.com.",
+                status if refused_before_processing(*status) => {
+                    "Retry later; if it repeats, check https://serper.betteruptime.com."
+                }
+                _ => {
+                    "The answer does not prove Serper refused the request before processing it, so the call may already have been billed and counts against the budget. Do not repeat it unchanged: call `usage` first, then retry later, and check https://serper.betteruptime.com if it repeats."
+                }
             },
             Self::RateLimited { .. } => {
                 "Lower the call rate or wait; Serper publishes no retry-after header."
@@ -149,10 +406,13 @@ impl Error {
             Self::CreditsExhausted { .. } => {
                 "Top up the account at https://serper.dev/dashboard, then call the tool again."
             }
-            Self::BudgetRefused(_) => {
-                "Raise the per-call ceiling or the session budget in the profile or the server's environment, then restart the server; or lower num or split the batch to fit the current limit."
-            }
-            Self::Network { .. } => "Check network reachability, then retry.",
+            Self::BudgetRefused(message) => budget_remedy(message),
+            Self::Network { context, .. } => match *context {
+                CALLING_SERPER | READING_SERPER => {
+                    "The request had already left for Serper, so the call may already have been billed. Do not repeat it unchanged: call `usage` first, then check network reachability and retry."
+                }
+                _ => "Check network reachability, then retry.",
+            },
             Self::Config(_) => {
                 "Fix the setting the message names in the profile or the server's environment; `ownserp doctor` shows each resolved value and where it came from."
             }
@@ -160,7 +420,7 @@ impl Error {
                 "Use SERPER_API_KEY instead, or start a session bus with a keyring service."
             }
             Self::LedgerBusy(_) => {
-                "Another ownserp process holds the ledger. Stop the older copy, or wait and retry."
+                "Another ownserp process or call held the ledger lock for the whole wait. Several servers and commands may share one ledger and each holds the lock only while it reads or writes, so wait and retry. If it stays busy, find the holder with `lsof` on the ledger file (Resource Monitor on Windows)."
             }
             Self::Json { .. } => {
                 "The answer could not be read as JSON. Retry, and check https://serper.betteruptime.com if it repeats."
@@ -168,40 +428,49 @@ impl Error {
             Self::Projection(_) => {
                 "The answer was read but could not be shaped. Report the tool and the arguments."
             }
-            Self::Ledger(_) | Self::Io { .. } => {
-                "Check the ledger directory permissions and free space, then restart the server; if the chain is damaged, run `ownserp audit rotate --archive-damaged`."
+            Self::Ledger(_) => {
+                "Run `ownserp audit verify`: it names the ledger's state and the exact next step. Common causes are directory permissions, a full disk, or a damaged hash chain."
             }
+            Self::Io { context, .. } => io_remedy(context),
             Self::UnknownTool { .. } => {
                 "Call tools/list and use only the names it returns for this configuration."
             }
             Self::ToolDisabled { .. } => {
-                "Set the named profile key or environment variable and restart the server."
+                "Set the named profile key or environment variable, then restart the server or run the command again."
             }
-            Self::Cancelled => "Call the tool again if the work is still needed.",
+            Self::Cancelled => {
+                "The call may already have been billed. Check `usage` first, and call the tool again only if the work is still needed."
+            }
             Self::DeadlineExceeded => {
-                "The call may already have been billed. Retry with a narrower request, or raise request_timeout_secs and restart the server."
+                "The call may already have been billed, so do not repeat it unchanged. Check `usage` first, then retry with a narrower request, or raise request_timeout_secs and restart the server or run the command again."
             }
             Self::ConnectFailed { .. } => "Check network reachability, then retry.",
             Self::Refused { remedy, .. } => remedy,
         }
     }
 
+    /// Error body for clients: code, message, remedy, retry hints, and for some errors the causes.
     pub fn to_json(&self) -> Value {
-        let redacted = redact_paths(&self.to_string());
-        let message = crate::projection::cap(&crate::projection::sanitize(&redacted), 500).0;
+        let message = client_text(&self.to_string(), ERROR_MESSAGE_CHARS);
         let mut body = serde_json::Map::new();
         body.insert("code".to_owned(), json!(self.code()));
         body.insert("message".to_owned(), json!(message));
         body.insert("remedy".to_owned(), json!(self.remedy()));
+        body.insert("isRetryable".to_owned(), json!(self.is_retryable()));
+        if let Some(seconds) = self.retry_after_secs() {
+            body.insert("retryAfterSecs".to_owned(), json!(seconds));
+        }
         if matches!(
             self,
-            Self::Network { .. } | Self::MissingApiKey { cause: Some(_) }
+            Self::Network { .. }
+                | Self::ConnectFailed { .. }
+                | Self::MissingApiKey { cause: Some(_) }
         ) {
             let causes: Vec<String> = self
                 .causes()
                 .into_iter()
                 .take(3)
-                .map(|cause| crate::projection::cap(&crate::projection::sanitize(&cause), 300).0)
+                .map(|cause| client_text(&cause, text::MESSAGE_CHARS))
                 .collect();
             if !causes.is_empty() {
                 body.insert("causes".to_owned(), json!(causes));
@@ -210,57 +479,146 @@ impl Error {
         Value::Object(body)
     }
 
-    pub fn causes(&self) -> Vec<String> {
+    pub(crate) fn causes(&self) -> Vec<String> {
         let mut chain = Vec::new();
         if let Self::MissingApiKey { cause: Some(cause) } = self {
-            chain.push(redact_url_queries(cause));
+            chain.push(redact_url_queries(&text::sanitize(cause)));
         }
         let mut current: Option<&(dyn StdError + 'static)> = self.source();
         while let Some(error) = current {
-            chain.push(redact_url_queries(&error.to_string()));
+            chain.push(redact_url_queries(&text::sanitize(&error.to_string())));
             current = error.source();
         }
         chain
     }
 }
 
-impl From<std::io::Error> for Error {
-    fn from(source: std::io::Error) -> Self {
-        Self::Io {
-            context: "file access",
-            source,
-        }
+const fn refused_before_processing(status: u16) -> bool {
+    matches!(
+        status,
+        300..=399 | 400 | 401 | 403 | 404 | 422 | 429 | 500 | 503
+    )
+}
+
+fn io_remedy(context: &str) -> &'static str {
+    if context.contains("listener") || context.starts_with("binding") {
+        "The listen address could not be opened: another program may already use the port, the address may not belong to this host, or a port below 1024 may need privileges. Choose another --bind address or stop the other program, then start the server again."
+    } else if context.contains("stdio") {
+        "The MCP client closed or broke the stdio session. Reconnect the client to ownserp; nothing on disk needs fixing."
+    } else if context.contains("HTTP") {
+        "The HTTP server stopped unexpectedly. Check the server log for the cause, then start the server again."
+    } else if context.contains("reservation file") {
+        "The reservation file calls.reservations.jsonl, which shares held credits between ownserp processes, could not be read or written. Check the ledger directory's permissions and free space. If the file is damaged, run `ownserp audit clear-reservations --yes`, which deletes it under the ledger lock, or stop the other ownserp processes on that ledger and delete calls.reservations.jsonl by hand."
+    } else if context.contains("arguments key") {
+        "The ledger's arguments key args.key could not be created or read. Check the ledger directory's permissions and free space, and keep args.key owner-only. Remove it only on purpose: the ledger chain goes on, but a new key makes the argument hashes of older rows stop matching new calls."
+    } else if context.contains("locking the ledger") {
+        "The file system under the ledger directory refused a file lock. Put the ledger on a local disk that supports locks with --ledger-dir or OWNSERP_LEDGER_DIR, then start ownserp again."
+    } else if context.contains("ledger") {
+        "The ledger file could not be read or written. Check the ledger directory's permissions and free space, then run `ownserp audit verify` for the ledger's state and the next step."
+    } else {
+        "A file or stream could not be read or written. Check the path, its permissions, and free space, then retry."
     }
 }
 
-impl From<serde_json::Error> for Error {
-    fn from(source: serde_json::Error) -> Self {
-        Self::Json {
-            context: "serializing protocol data",
-            source,
-        }
-    }
+fn client_text(raw: &str, max_chars: usize) -> String {
+    let visible = redact_url_queries(&text::sanitize(raw));
+    text::clean(&redact_paths(&visible), max_chars)
 }
 
-impl From<url::ParseError> for Error {
-    fn from(source: url::ParseError) -> Self {
-        Self::InvalidArgs(format!("url: {source}"))
-    }
-}
+const PATH_OPENERS: [char; 12] = ['"', '\'', '`', '(', '[', '{', '<', '=', ':', ',', ';', '|'];
 
 fn redact_paths(text: &str) -> String {
-    text.split(' ')
-        .map(|token| {
-            if token.starts_with('/') || token.starts_with("~/") {
-                let trimmed = token.trim_end_matches([':', ')', ',', '.']);
-                let name = trimmed.rsplit('/').next().unwrap_or(trimmed);
-                token.replace(trimmed, name)
-            } else {
-                token.to_owned()
-            }
-        })
-        .collect::<Vec<_>>()
-        .join(" ")
+    let mut redacted = String::with_capacity(text.len());
+    let mut position = 0usize;
+    let mut previous: Option<char> = None;
+    while let Some(rest) = text.get(position..) {
+        let Some(character) = rest.chars().next() else {
+            break;
+        };
+        if at_path_boundary(previous, rest)
+            && looks_like_path(rest)
+            && let Some(directory) = directory_prefix_len(rest)
+        {
+            previous = rest
+                .get(..directory)
+                .and_then(|prefix| prefix.chars().next_back());
+            position = position.saturating_add(directory);
+            continue;
+        }
+        redacted.push(character);
+        previous = Some(character);
+        position = position.saturating_add(character.len_utf8());
+    }
+    redacted
+}
+
+fn at_path_boundary(previous: Option<char>, rest: &str) -> bool {
+    previous.is_none_or(|before| {
+        before.is_whitespace()
+            || (PATH_OPENERS.contains(&before) && !(before == ':' && rest.starts_with("//")))
+    })
+}
+
+fn directory_prefix_len(path: &str) -> Option<usize> {
+    let run = path.get(..path_run_end(path))?;
+    run.rfind(is_separator).map(|last| last.saturating_add(1))
+}
+
+fn path_run_end(path: &str) -> usize {
+    let root_end = path
+        .find(is_separator)
+        .map_or(path.len(), |root| root.saturating_add(1));
+    let mut word_start = 0usize;
+    let mut previous: Option<char> = None;
+    for (index, character) in path.char_indices() {
+        let rest = path.get(index..).unwrap_or_default();
+        if ends_path(character) {
+            return index;
+        }
+        if rest.starts_with("://") {
+            return word_start;
+        }
+        if index >= root_end && ends_run_inside(previous, character, rest) {
+            return index;
+        }
+        if character.is_whitespace() {
+            word_start = index.saturating_add(character.len_utf8());
+        }
+        previous = Some(character);
+    }
+    path.len()
+}
+
+fn ends_run_inside(previous: Option<char>, character: char, rest: &str) -> bool {
+    let separator_before_space =
+        is_separator(character) && rest.chars().nth(1).is_none_or(|next| next.is_whitespace());
+    let after_space = previous.is_some_and(char::is_whitespace);
+    separator_before_space || (after_space && starts_absolute_path(rest))
+}
+
+const fn is_separator(character: char) -> bool {
+    matches!(character, '/' | '\\')
+}
+
+fn ends_path(character: char) -> bool {
+    character.is_control() || matches!(character, '"' | '`' | '<' | '>' | '|' | '*' | '?')
+}
+
+fn starts_absolute_path(text: &str) -> bool {
+    let mut characters = text.chars();
+    let (first, second, third) = (characters.next(), characters.next(), characters.next());
+    let drive = matches!(
+        (first, second, third),
+        (Some(letter), Some(':'), Some('/' | '\\')) if letter.is_ascii_alphabetic()
+    );
+    let rooted =
+        matches!(first, Some('/' | '\\')) && second.is_some_and(|next| !next.is_whitespace());
+    drive || rooted || text.starts_with("~/")
+}
+
+fn looks_like_path(text: &str) -> bool {
+    let word = text.split(char::is_whitespace).next().unwrap_or_default();
+    starts_absolute_path(text) || word.contains('\\')
 }
 
 fn redact_url_queries(text: &str) -> String {
@@ -320,19 +678,19 @@ mod tests {
         );
         assert_eq!(error.to_string(), "network failure while calling Serper");
         assert_eq!(error.causes(), vec!["connection reset by peer".to_owned()]);
-        assert_eq!(error.code(), "serper.upstream_failed");
+        assert_eq!(error.code(), "ownserp.upstream_failed");
     }
 
     #[test]
     fn a_json_error_reports_its_cause_chain() {
         let json = serde_json::from_str::<serde_json::Value>("{").expect_err("invalid json");
-        let error = Error::from(json);
+        let error = super::json("serializing protocol data")(json);
         assert_eq!(
             error.to_string(),
             "json failure while serializing protocol data"
         );
         assert!(!error.causes().is_empty());
-        assert_eq!(error.code(), "serper.internal_error");
+        assert_eq!(error.code(), "ownserp.internal_error");
     }
 
     #[test]
@@ -351,13 +709,182 @@ mod tests {
         assert!(!body.to_string().contains("secret"));
     }
 
+    fn every_variant() -> Vec<(Error, bool)> {
+        let json = serde_json::from_str::<Value>("{").expect_err("invalid json");
+        let upstream = |status| Error::Upstream {
+            status,
+            message: String::new(),
+        };
+        let refused = |code| Error::Refused {
+            code,
+            message: "refused".to_owned(),
+            remedy: "wait",
+        };
+        vec![
+            (Error::MissingApiKey { cause: None }, false),
+            (Error::InvalidArgs("num".to_owned()), false),
+            (upstream(200), false),
+            (upstream(302), false),
+            (upstream(400), false),
+            (upstream(401), false),
+            (upstream(422), false),
+            (upstream(429), true),
+            (upstream(408), false),
+            (upstream(500), true),
+            (upstream(501), false),
+            (upstream(502), false),
+            (upstream(503), true),
+            (upstream(504), false),
+            (
+                Error::RateLimited {
+                    message: String::new(),
+                },
+                true,
+            ),
+            (
+                Error::CreditsExhausted {
+                    message: String::new(),
+                },
+                false,
+            ),
+            (Error::BudgetRefused("10 credits".to_owned()), false),
+            (
+                Error::network("calling Serper", std::io::Error::other("timed out")),
+                false,
+            ),
+            (Error::Config("bad".to_owned()), false),
+            (
+                Error::keychain("reading", std::io::Error::other("denied")),
+                false,
+            ),
+            (Error::Ledger("broken".to_owned()), false),
+            (Error::LedgerBusy("held".to_owned()), true),
+            (
+                Error::Io {
+                    context: "writing",
+                    source: std::io::Error::other("full"),
+                },
+                false,
+            ),
+            (super::json("serializing protocol data")(json), false),
+            (Error::Projection("shape".to_owned()), false),
+            (
+                Error::UnknownTool {
+                    name: "nope".to_owned(),
+                },
+                false,
+            ),
+            (
+                Error::ToolDisabled {
+                    name: "batch".to_owned(),
+                    switch: "enable_batch",
+                },
+                false,
+            ),
+            (Error::Cancelled, false),
+            (Error::DeadlineExceeded, false),
+            (
+                Error::connect_failed(std::io::Error::other("refused")),
+                true,
+            ),
+            (refused("ownserp.busy"), true),
+            (refused("ownserp.auth_rate_limited"), true),
+            (refused("ownserp.update_rate_limited"), true),
+            (refused("ownserp.token_store_unreadable"), true),
+            (refused("ownserp.unauthorized"), false),
+            (refused("ownserp.origin_refused"), false),
+        ]
+    }
+
+    #[test]
+    fn every_variant_says_whether_a_blind_retry_is_safe() {
+        for (error, retryable) in every_variant() {
+            assert_eq!(error.is_retryable(), retryable, "{error:?}");
+            let body = error.to_json();
+            assert_eq!(
+                body.get("isRetryable").and_then(Value::as_bool),
+                Some(retryable),
+                "{error:?}"
+            );
+            assert!(body.get("code").is_some() && body.get("remedy").is_some());
+        }
+    }
+
+    #[test]
+    fn a_call_that_may_have_been_billed_is_never_retryable() {
+        let timeout = Error::network("calling Serper", std::io::Error::other("timed out"));
+        for error in [timeout, Error::DeadlineExceeded, Error::Cancelled] {
+            assert!(!error.is_unbilled());
+            assert!(!error.is_retryable(), "{error:?}");
+        }
+    }
+
+    #[test]
+    fn a_failure_after_the_request_left_for_serper_warns_about_billing() {
+        let failed = |context| Error::network(context, std::io::Error::other("reset"));
+        for context in [CALLING_SERPER, READING_SERPER] {
+            assert_eq!(
+                failed(context).remedy(),
+                "The request had already left for Serper, so the call may already have been billed. Do not repeat it unchanged: call `usage` first, then check network reachability and retry.",
+                "{context}"
+            );
+            assert_eq!(failed(context).code(), "ownserp.upstream_failed");
+        }
+        for context in [
+            "building the HTTP client",
+            "building the update client",
+            "asking GitHub for the latest release",
+            "reading the GitHub release",
+        ] {
+            assert_eq!(
+                failed(context).remedy(),
+                "Check network reachability, then retry.",
+                "{context}"
+            );
+        }
+        assert_eq!(
+            Error::Cancelled.remedy(),
+            "The call may already have been billed. Check `usage` first, and call the tool again only if the work is still needed."
+        );
+        assert_eq!(
+            Error::connect_failed(std::io::Error::other("refused")).remedy(),
+            "Check network reachability, then retry."
+        );
+    }
+
+    #[test]
+    fn only_a_refusal_with_a_known_wait_carries_retry_after() {
+        let busy = Error::Refused {
+            code: "ownserp.busy",
+            message: "busy".to_owned(),
+            remedy: "Retry after one second.",
+        };
+        assert_eq!(
+            busy.to_json().get("retryAfterSecs").and_then(Value::as_u64),
+            Some(1)
+        );
+        let limited = Error::RateLimited {
+            message: String::new(),
+        };
+        assert!(limited.to_json().get("retryAfterSecs").is_none());
+        let locked = Error::Refused {
+            code: "ownserp.auth_rate_limited",
+            message: "locked".to_owned(),
+            remedy: "Wait.",
+        };
+        assert!(
+            locked.to_json().get("retryAfterSecs").is_none(),
+            "only the server knows the seconds left on a lock"
+        );
+    }
+
     #[test]
     fn a_budget_refused_error_carries_a_code_and_a_remedy() {
         let error = Error::BudgetRefused("10 credits".to_owned());
         let body = error.to_json();
         assert_eq!(
             body.get("code").and_then(Value::as_str),
-            Some("serper.budget_refused")
+            Some("ownserp.budget_refused")
         );
         assert!(body.get("remedy").and_then(Value::as_str).is_some());
     }
@@ -365,23 +892,26 @@ mod tests {
     #[test]
     fn a_busy_ledger_and_a_bad_request_carry_their_own_advice() {
         let busy = Error::LedgerBusy("held".to_owned());
-        assert_eq!(busy.code(), "serper.ledger_fault");
+        assert_eq!(busy.code(), "ownserp.ledger_fault");
         assert!(busy.remedy().contains("Another ownserp process"));
 
         let bad_request = Error::Upstream {
             status: 400,
             message: String::new(),
         };
-        assert_eq!(bad_request.code(), "serper.bad_request");
+        assert_eq!(bad_request.code(), "ownserp.bad_request");
         let unprocessable = Error::Upstream {
             status: 422,
             message: String::new(),
         };
-        assert_eq!(unprocessable.code(), "serper.bad_request");
+        assert_eq!(unprocessable.code(), "ownserp.bad_request");
 
         let disk_remedy = Error::Ledger("broken".to_owned()).remedy();
         let json = serde_json::from_str::<serde_json::Value>("{").expect_err("invalid json");
-        assert_ne!(Error::from(json).remedy(), disk_remedy);
+        assert_ne!(
+            super::json("serializing protocol data")(json).remedy(),
+            disk_remedy
+        );
         assert_ne!(Error::Projection("shape".to_owned()).remedy(), disk_remedy);
     }
 
@@ -404,8 +934,8 @@ mod tests {
     }
 
     #[test]
-    fn a_server_error_is_unbilled() {
-        for status in [500, 502, 503, 504] {
+    fn a_server_error_that_refuses_the_request_is_unbilled_and_retryable() {
+        for status in [500, 503] {
             let error = Error::Upstream {
                 status,
                 message: String::new(),
@@ -413,6 +943,64 @@ mod tests {
             assert!(
                 error.is_unbilled(),
                 "status {status} must count as unbilled"
+            );
+            assert!(error.is_retryable(), "status {status} must be retryable");
+            assert!(
+                !error.remedy().contains("may already have been billed"),
+                "status {status}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_gateway_failure_or_request_timeout_may_have_been_billed() {
+        for status in [408, 501, 502, 504, 505, 511, 599] {
+            let error = Error::Upstream {
+                status,
+                message: String::new(),
+            };
+            assert!(
+                !error.is_unbilled(),
+                "status {status} may follow a billed request"
+            );
+            assert!(
+                !error.is_retryable(),
+                "status {status} must not invite a blind retry"
+            );
+            assert!(
+                error.remedy().contains("may already have been billed"),
+                "status {status}: {}",
+                error.remedy()
+            );
+            assert_eq!(error.code(), "ownserp.upstream_failed", "status {status}");
+        }
+    }
+
+    #[test]
+    fn an_unknown_client_error_status_may_have_been_billed() {
+        for status in [402, 405, 409, 410, 413, 418, 451, 499] {
+            let error = Error::Upstream {
+                status,
+                message: String::new(),
+            };
+            assert!(
+                !error.is_unbilled(),
+                "status {status} does not prove a refusal"
+            );
+            assert!(!error.is_retryable(), "status {status}");
+        }
+    }
+
+    #[test]
+    fn no_upstream_status_is_both_possibly_billed_and_retryable() {
+        for status in 100..=999 {
+            let error = Error::Upstream {
+                status,
+                message: String::new(),
+            };
+            assert!(
+                error.is_unbilled() || !error.is_retryable(),
+                "status {status} is possibly billed yet retryable"
             );
         }
     }
@@ -435,12 +1023,356 @@ mod tests {
         );
         let json = serde_json::from_str::<serde_json::Value>("{").expect_err("invalid json");
         assert!(
-            !Error::from(json).is_unbilled(),
+            !super::json("serializing protocol data")(json).is_unbilled(),
             "a bad body may have been billed"
         );
         assert!(
             !Error::Projection("shape".to_owned()).is_unbilled(),
             "a projection failure follows a good response"
         );
+    }
+
+    fn io_error(context: &'static str) -> Error {
+        Error::Io {
+            context,
+            source: std::io::Error::other("failed"),
+        }
+    }
+
+    #[test]
+    fn every_io_context_gets_the_remedy_for_its_cause() {
+        let away_from_the_ledger = [
+            "binding the HTTP listener",
+            "serving HTTP",
+            "waiting for the HTTP server task",
+            "starting the stdio session",
+            "running the stdio session",
+            "waiting for the stdio session",
+            "running a tool call",
+            "probing",
+            "file access",
+        ];
+        for context in away_from_the_ledger {
+            let remedy = io_error(context).remedy();
+            assert!(!remedy.contains("ledger"), "{context}: {remedy}");
+            assert!(!remedy.is_empty(), "{context}");
+        }
+        assert!(
+            io_error("binding the HTTP listener")
+                .remedy()
+                .contains("--bind")
+        );
+        assert!(
+            io_error("running the stdio session")
+                .remedy()
+                .contains("stdio")
+        );
+        assert!(io_error("serving HTTP").remedy().contains("HTTP server"));
+        let on_the_ledger = [
+            "opening the ledger",
+            "reading the ledger",
+            "reading the ledger's metadata",
+            "writing and syncing the ledger",
+            "trimming the ledger's partial final line",
+            "repairing the ledger's final row",
+            "archiving the ledger",
+            "creating the ledger directory",
+            "listing the ledger directory",
+        ];
+        for context in on_the_ledger {
+            let remedy = io_error(context).remedy();
+            assert!(remedy.contains("ledger"), "{context}: {remedy}");
+            assert!(!remedy.contains("--archive-damaged"), "{context}: {remedy}");
+        }
+        let lock = io_error("locking the ledger").remedy();
+        assert!(lock.contains("local disk"), "{lock}");
+    }
+
+    #[test]
+    fn a_budget_refusal_names_rotation_and_the_per_chain_count() {
+        let remedy = Error::BudgetRefused("10 credits".to_owned()).remedy();
+        assert!(remedy.contains("ownserp audit rotate"), "{remedy}");
+        assert!(remedy.contains("ledger chain"), "{remedy}");
+        assert!(remedy.contains("operator"), "{remedy}");
+    }
+
+    #[test]
+    fn a_budget_refusal_remedy_follows_its_cause() {
+        for cause in BudgetCause::ALL {
+            let error = budget_refused(cause, "6 more");
+            assert_eq!(error.code(), "ownserp.budget_refused");
+            assert_eq!(error.remedy(), cause.remedy(), "{cause:?}");
+            assert!(error.to_string().contains("6 more"), "{error}");
+        }
+        let ceiling = budget_refused(BudgetCause::Ceiling, "x").remedy();
+        assert!(ceiling.contains("10 credits") && ceiling.contains("usually costs 2"));
+        let spent = budget_refused(BudgetCause::Spent, "x").remedy();
+        assert!(spent.contains("raises session_budget_credits"), "{spent}");
+        assert!(
+            spent.contains("starts the whole count again at zero"),
+            "{spent}"
+        );
+        assert!(
+            spent.contains("Abandoned rows")
+                && spent.contains("only `ownserp audit rotate` clears them"),
+            "{spent}"
+        );
+        let elsewhere = budget_refused(BudgetCause::HeldElsewhere, "x").remedy();
+        assert!(elsewhere.contains("Wait the seconds"), "{elsewhere}");
+        assert!(!elsewhere.contains("audit rotate"), "{elsewhere}");
+        for remedy in [ceiling, spent, elsewhere] {
+            if remedy.contains("ownserp audit") || remedy.contains("raise") {
+                assert!(remedy.contains("operator"), "{remedy}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_damaged_reservation_remedy_offers_the_clear_command_first() {
+        let remedy = io_remedy("reading the reservation file");
+        let command = remedy
+            .find("ownserp audit clear-reservations")
+            .expect("command");
+        let by_hand = remedy.find("by hand").expect("by hand");
+        assert!(command < by_hand, "{remedy}");
+        assert!(!remedy.contains("audit rotate"), "{remedy}");
+        let key = io_remedy("reading the ledger's arguments key");
+        assert!(!key.contains("starts a new ledger chain"), "{key}");
+    }
+
+    #[test]
+    fn a_rejected_key_says_the_key_is_read_at_start() {
+        for status in [401, 403] {
+            let remedy = Error::Upstream {
+                status,
+                message: String::new(),
+            }
+            .remedy();
+            assert!(remedy.contains("restart"), "{remedy}");
+            assert!(remedy.contains("when it starts"), "{remedy}");
+        }
+    }
+
+    #[test]
+    fn a_busy_ledger_says_others_may_share_it_and_how_to_find_the_holder() {
+        let remedy = Error::LedgerBusy("held".to_owned()).remedy();
+        assert!(remedy.contains("share one ledger"), "{remedy}");
+        assert!(remedy.contains("lsof"), "{remedy}");
+        assert!(!remedy.contains("older copy"), "{remedy}");
+    }
+
+    #[test]
+    fn a_ledger_fault_points_at_verify_instead_of_a_blind_archive() {
+        let remedy = Error::Ledger("broken".to_owned()).remedy();
+        assert!(remedy.contains("ownserp audit verify"), "{remedy}");
+        assert!(!remedy.contains("--archive-damaged"), "{remedy}");
+    }
+
+    #[test]
+    fn every_path_form_is_cut_to_its_file_name() {
+        let cases = [
+            (
+                r"cannot open C:\Users\me\AppData\ownserp\calls.jsonl: denied",
+                "cannot open calls.jsonl: denied",
+            ),
+            (
+                "cannot open C:/Users/me/calls.jsonl",
+                "cannot open calls.jsonl",
+            ),
+            (
+                r"share \\server\share\ledger\calls.jsonl failed",
+                "share calls.jsonl failed",
+            ),
+            (
+                r#"cannot open "/home/me/my ledger/calls.jsonl" now"#,
+                r#"cannot open "calls.jsonl" now"#,
+            ),
+            (
+                r#"cannot open "C:\Program Files\ownserp\calls.jsonl""#,
+                r#"cannot open "calls.jsonl""#,
+            ),
+            ("in (/home/me/ledger/calls.jsonl).", "in (calls.jsonl)."),
+            ("in '/home/me/ledger/calls.jsonl',", "in 'calls.jsonl',"),
+            ("path=/srv/ownserp/calls.jsonl", "path=calls.jsonl"),
+            ("see ~/ledger/calls.jsonl", "see calls.jsonl"),
+            (
+                "see https://serper.dev/api-keys now",
+                "see https://serper.dev/api-keys now",
+            ),
+        ];
+        for (input, expected) in cases {
+            assert_eq!(redact_paths(input), expected, "{input}");
+        }
+    }
+
+    #[test]
+    fn a_client_facing_message_drops_a_windows_path() {
+        let error =
+            Error::Ledger(r"cannot inspect C:\Users\someone\ownserp\calls.jsonl".to_owned());
+        let body = error.to_json();
+        let message = body
+            .get("message")
+            .and_then(Value::as_str)
+            .expect("message");
+        assert!(!message.contains("someone"), "{message}");
+        assert!(message.contains("calls.jsonl"), "{message}");
+    }
+
+    #[test]
+    fn an_unquoted_path_with_spaces_is_cut_to_its_file_name() {
+        let cases = [
+            (
+                "cannot open /Users/Jane Doe/.local/ledger/calls.jsonl: denied",
+                "cannot open calls.jsonl: denied",
+            ),
+            (
+                r"cannot open C:\Users\Jane Doe\AppData\ownserp\calls.jsonl",
+                "cannot open calls.jsonl",
+            ),
+            (
+                r"share \\server\Jane Doe\ledger\calls.jsonl failed",
+                "share calls.jsonl failed",
+            ),
+            (
+                "cannot rename /Users/Jane Doe/a.jsonl, /Users/Jane Doe/b.jsonl",
+                "cannot rename a.jsonl, b.jsonl",
+            ),
+            (
+                r"cannot open C:\Program Files (x86)\ownserp\calls.jsonl; retry",
+                "cannot open calls.jsonl; retry",
+            ),
+            ("status 5xx / retry", "status 5xx / retry"),
+        ];
+        for (input, expected) in cases {
+            let redacted = redact_paths(input);
+            assert_eq!(redacted, expected, "{input}");
+            assert!(!redacted.contains("Jane"), "{redacted}");
+            assert!(!redacted.contains("Doe"), "{redacted}");
+        }
+    }
+
+    #[test]
+    fn a_directory_with_prose_punctuation_is_cut_to_its_file_name() {
+        let cases = [
+            (
+                "/home/O'Brien/.local/share/ownserp/ledger/calls.jsonl is a symbolic link",
+                "calls.jsonl is a symbolic link",
+            ),
+            (
+                "cannot open /mnt/Backups, 2024/ledger/calls.jsonl",
+                "cannot open calls.jsonl",
+            ),
+            (
+                "cannot open /mnt/old; kept/ledger/calls.jsonl now",
+                "cannot open calls.jsonl now",
+            ),
+            (
+                "cannot open /mnt/Disk: two/ledger/calls.jsonl: denied",
+                "cannot open calls.jsonl: denied",
+            ),
+            (
+                "cannot open /mnt/odd)name/ledger/calls.jsonl",
+                "cannot open calls.jsonl",
+            ),
+            (
+                r"cannot open C:\Users\odd]name\calls.jsonl",
+                "cannot open calls.jsonl",
+            ),
+            ("error:/home/hidden/calls.jsonl", "error:calls.jsonl"),
+            ("files,/home/hidden/calls.jsonl", "files,calls.jsonl"),
+            ("{/home/hidden/calls.jsonl}", "{calls.jsonl}"),
+            (
+                "cannot open /home/hidden/calls.jsonl failed / retry",
+                "cannot open calls.jsonl failed / retry",
+            ),
+            (
+                "see /home/hidden/calls.jsonl at https://serper.dev/api-keys",
+                "see calls.jsonl at https://serper.dev/api-keys",
+            ),
+        ];
+        for (input, expected) in cases {
+            let redacted = redact_paths(input);
+            assert_eq!(redacted, expected, "{input}");
+            for directory in ["O'Brien", "Backups", "2024", "kept", "two", "odd", "hidden"] {
+                assert!(!redacted.contains(directory), "{redacted}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_hidden_character_inside_a_url_cannot_shield_its_query() {
+        let error = Error::Ledger(
+            "fetch failed at https:/\u{200b}/api.serper.dev/search?q=private-term".to_owned(),
+        );
+        let body = error.to_json().to_string();
+        assert!(!body.contains("private-term"), "{body}");
+        let cause = Error::network(
+            "calling Serper",
+            std::io::Error::other("reset at https:\u{2060}//api.serper.dev/search?q=private-term"),
+        );
+        assert!(!cause.causes().concat().contains("private-term"));
+        assert!(!cause.to_json().to_string().contains("private-term"));
+    }
+
+    #[test]
+    fn a_connect_failure_keeps_its_cause_off_the_display_line() {
+        let error = Error::connect_failed(std::io::Error::other(
+            "dns error: failed to lookup address for /home/someone/hosts",
+        ));
+        assert_eq!(error.to_string(), "could not reach Serper");
+        assert_eq!(error.code(), "ownserp.upstream_failed");
+        assert!(error.is_retryable());
+        assert_eq!(error.causes().len(), 1);
+        let body = error.to_json();
+        let causes = body
+            .get("causes")
+            .and_then(Value::as_array)
+            .expect("causes");
+        let cause = causes[0].as_str().expect("cause");
+        assert!(cause.contains("dns error"), "{cause}");
+        assert!(!cause.contains("someone"), "{cause}");
+    }
+
+    fn io_contexts(source: &str) -> Vec<&str> {
+        source
+            .match_indices("io(\"")
+            .filter_map(|(index, opener)| {
+                let rest = source.get(index + opener.len()..)?;
+                rest.get(..rest.find('"')?)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn every_ledger_file_io_context_gets_a_specific_remedy() {
+        let generic = io_remedy("file access");
+        let sources = [
+            include_str!("ledger/reservations.rs"),
+            include_str!("ledger/file.rs"),
+            include_str!("hash_key.rs"),
+        ];
+        let mut contexts: Vec<&str> = sources.into_iter().flat_map(io_contexts).collect();
+        contexts.sort_unstable();
+        contexts.dedup();
+        assert!(contexts.len() >= 8, "{contexts:?}");
+        for context in contexts {
+            let remedy = io_remedy(context);
+            assert_ne!(remedy, generic, "{context}");
+            if context.contains("reservation file") {
+                assert!(remedy.contains("calls.reservations.jsonl"), "{context}");
+            } else if context.contains("arguments key") {
+                assert!(remedy.contains("args.key"), "{context}");
+            } else {
+                assert!(remedy.contains("ledger"), "{context}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_public_code_registry_holds_every_code_once() {
+        assert_eq!(ERROR_CODES.len(), 23);
+        let unique: std::collections::BTreeSet<&str> = ERROR_CODES.iter().copied().collect();
+        assert_eq!(unique.len(), ERROR_CODES.len());
+        assert!(ERROR_CODES.iter().all(|code| code.starts_with("ownserp.")));
     }
 }

@@ -1,0 +1,328 @@
+---
+source: crates/ownserp-core/tests/tool_schema_snapshots.rs
+expression: contract
+---
+{
+  "inputSchema": {
+    "required": [
+      "q"
+    ],
+    "$defs": {
+      "TimeFilter": {
+        "type": "string",
+        "enum": [
+          "qdr:h",
+          "qdr:d",
+          "qdr:w",
+          "qdr:m",
+          "qdr:y",
+          "all"
+        ]
+      },
+      "MapViewport": {
+        "type": "string"
+      },
+      "Preset": {
+        "type": "string",
+        "enum": [
+          "minimal",
+          "standard",
+          "full"
+        ]
+      },
+      "TextMode": {
+        "type": "string",
+        "enum": [
+          "summary",
+          "full"
+        ]
+      }
+    },
+    "type": "object",
+    "properties": {
+      "q": {
+        "description": "Search query, 1 to 2048 characters.",
+        "type": "string",
+        "minLength": 1,
+        "maxLength": 2048
+      },
+      "gl": {
+        "description": "Two-letter country code the results come from, such as us.",
+        "type": [
+          "string",
+          "null"
+        ],
+        "minLength": 2,
+        "maxLength": 2,
+        "default": null
+      },
+      "hl": {
+        "description": "Language code for the results, such as en, fil, or pt-br.",
+        "type": [
+          "string",
+          "null"
+        ],
+        "minLength": 2,
+        "maxLength": 7,
+        "default": null
+      },
+      "num": {
+        "description": "Number of results to ask for, 1 to 100; a count below 10 is raised to 10 because the price is the same; web search defaults to 10.",
+        "type": [
+          "integer",
+          "null"
+        ],
+        "format": "uint8",
+        "minimum": 1,
+        "maximum": 100,
+        "default": null
+      },
+      "page": {
+        "description": "Result page to return, starting at 1.",
+        "type": [
+          "integer",
+          "null"
+        ],
+        "format": "uint32",
+        "minimum": 1,
+        "default": null
+      },
+      "tbs": {
+        "description": "Time window for the results; all lifts the server's default window.",
+        "anyOf": [
+          {
+            "$ref": "#/$defs/TimeFilter"
+          },
+          {
+            "type": "null"
+          }
+        ],
+        "default": null
+      },
+      "autocorrect": {
+        "description": "Set false to stop Google from correcting the query's spelling.",
+        "type": [
+          "boolean",
+          "null"
+        ],
+        "default": null
+      },
+      "resolveLinks": {
+        "description": "Set false to keep Google redirect links as sent; the server setting decides by default.",
+        "type": [
+          "boolean",
+          "null"
+        ],
+        "default": null
+      },
+      "location": {
+        "description": "Location name from the locations tool, such as Dhaka, Bangladesh; up to 256 characters.",
+        "type": [
+          "string",
+          "null"
+        ],
+        "minLength": 1,
+        "maxLength": 256,
+        "default": null
+      },
+      "ll": {
+        "description": "Map viewport as @latitude,longitude,zoomz with zoom 1 to 21, such as @40.75,-73.98,14z.",
+        "anyOf": [
+          {
+            "$ref": "#/$defs/MapViewport"
+          },
+          {
+            "type": "null"
+          }
+        ],
+        "default": null
+      },
+      "fields": {
+        "description": "How much of each result to return: minimal, standard (the default), or full.",
+        "anyOf": [
+          {
+            "$ref": "#/$defs/Preset"
+          },
+          {
+            "type": "null"
+          }
+        ],
+        "default": null
+      },
+      "resultText": {
+        "description": "Text part of the answer: summary, a one-line default, or full, the whole JSON.",
+        "anyOf": [
+          {
+            "$ref": "#/$defs/TextMode"
+          },
+          {
+            "type": "null"
+          }
+        ],
+        "default": null
+      }
+    },
+    "additionalProperties": false
+  },
+  "outputSchema": {
+    "required": [
+      "results",
+      "cost",
+      "truncated"
+    ],
+    "$defs": {
+      "ScholarItem": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "title": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "link": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "snippet": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "publicationInfo": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "year": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "citedBy": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "uint64",
+            "minimum": 0
+          },
+          "pdfUrl": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "clusterId": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "versions": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "uint64",
+            "minimum": 0
+          },
+          "position": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "uint32",
+            "minimum": 0
+          },
+          "truncated": {
+            "type": [
+              "boolean",
+              "null"
+            ]
+          }
+        }
+      },
+      "CostInfo": {
+        "type": "object",
+        "properties": {
+          "credits": {
+            "type": "integer",
+            "format": "uint32",
+            "minimum": 0
+          },
+          "usd": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "format": "double"
+          },
+          "sessionCredits": {
+            "type": "integer",
+            "format": "uint64",
+            "minimum": 0
+          },
+          "sessionUsd": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "format": "double"
+          },
+          "cacheHit": {
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "cachedAgeSecs": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "uint64",
+            "minimum": 0
+          }
+        },
+        "required": [
+          "credits",
+          "sessionCredits"
+        ]
+      }
+    },
+    "type": "object",
+    "properties": {
+      "results": {
+        "type": "array",
+        "items": {
+          "$ref": "#/$defs/ScholarItem"
+        }
+      },
+      "nextPageToken": {
+        "type": [
+          "string",
+          "null"
+        ]
+      },
+      "cost": {
+        "$ref": "#/$defs/CostInfo"
+      },
+      "truncated": {
+        "type": "boolean",
+        "default": false
+      }
+    }
+  }
+}

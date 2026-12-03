@@ -1,0 +1,642 @@
+mod account;
+mod arguments;
+mod batch;
+mod pages;
+mod record;
+mod search;
+
+use std::time::Instant;
+
+use rmcp::model::CallToolResult;
+use secrecy::SecretBox;
+use serde_json::{Map, Value};
+use tokio_util::sync::CancellationToken;
+
+use crate::cache::ResponseCache;
+use crate::client::SerperClient;
+use crate::config::Settings;
+use crate::cost::Endpoint;
+use crate::error::{Error, Result};
+use crate::ledger::Ledger;
+use crate::text;
+use crate::tools::args::{AutocompleteArgs, SearchArgs};
+use crate::tools::recovery;
+use crate::tools::specs::{self, ToolKind};
+
+use arguments::parse;
+
+/// Shared state for running tools: the Serper client, the settings, the ledger, and the response cache.
+pub struct ToolContext {
+    pub(crate) client: SerperClient,
+    pub(crate) settings: Settings,
+    pub(crate) ledger: Ledger,
+    pub(crate) cache: ResponseCache,
+    hash_key: SecretBox<[u8; 32]>,
+}
+
+impl ToolContext {
+    /// Builds the context and opens the ledger, the response cache, and the argument hash key.
+    pub fn new(settings: Settings) -> Result<Self> {
+        let client = SerperClient::new(&settings)?;
+        Self::assemble(settings, client)
+    }
+
+    #[doc(hidden)]
+    pub fn with_base_url(settings: Settings, base_url: &str) -> Result<Self> {
+        let client = SerperClient::with_base_url(&settings, base_url)?;
+        Self::assemble(settings, client)
+    }
+
+    #[doc(hidden)]
+    pub fn ledger(&self) -> &Ledger {
+        &self.ledger
+    }
+
+    #[doc(hidden)]
+    pub fn client(&self) -> &SerperClient {
+        &self.client
+    }
+
+    fn assemble(settings: Settings, client: SerperClient) -> Result<Self> {
+        let ledger = Ledger::open(crate::ledger::ledger_file_path(settings.ledger_dir()))?;
+        let cache = ResponseCache::new(settings.cache_ttl_secs(), settings.cache_max_bytes());
+        let hash_key = crate::hash_key::load_hash_key(settings.ledger_dir())?;
+        Ok(Self {
+            client,
+            settings,
+            ledger,
+            cache,
+            hash_key,
+        })
+    }
+}
+
+impl std::fmt::Debug for ToolContext {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("ToolContext")
+            .field("client", &self.client)
+            .field("settings", &self.settings)
+            .field("ledger", &self.ledger)
+            .field("cache", &self.cache)
+            .field("hash_key", &"<redacted>")
+            .finish()
+    }
+}
+
+/// Runs one tool by name; a failure comes back as a structured error result.
+pub async fn call(
+    ctx: &ToolContext,
+    tool_name: &str,
+    arguments: Option<&Map<String, Value>>,
+    cancellation: &CancellationToken,
+) -> CallToolResult {
+    match dispatch(ctx, tool_name, arguments, cancellation).await {
+        Ok(result) => result,
+        Err(error) => {
+            tracing::warn!(
+                tool = %text::tool_label(tool_name),
+                code = error.code(),
+                causes = ?error.causes(),
+                "tool call failed"
+            );
+            CallToolResult::structured_error(error_body(tool_name, arguments, &error))
+        }
+    }
+}
+
+fn error_body(tool_name: &str, arguments: Option<&Map<String, Value>>, error: &Error) -> Value {
+    let mut body = error.to_json();
+    let next_calls = specs::find(tool_name)
+        .map(|spec| recovery::next_calls(spec, arguments, error))
+        .unwrap_or_default();
+    if !next_calls.is_empty()
+        && let Some(object) = body.as_object_mut()
+    {
+        object.insert(
+            "nextCalls".to_owned(),
+            Value::Array(
+                next_calls
+                    .iter()
+                    .map(recovery::NextCall::to_value)
+                    .collect(),
+            ),
+        );
+    }
+    body
+}
+
+async fn dispatch(
+    ctx: &ToolContext,
+    tool_name: &str,
+    arguments: Option<&Map<String, Value>>,
+    cancellation: &CancellationToken,
+) -> Result<CallToolResult> {
+    let Some(spec) = specs::find(tool_name) else {
+        return Err(Error::UnknownTool {
+            name: text::tool_label(tool_name),
+        });
+    };
+    if let Some(switch) = specs::switch(spec)
+        && !specs::enabled(spec, &ctx.settings)
+    {
+        return Err(Error::ToolDisabled {
+            name: tool_name.to_owned(),
+            switch,
+        });
+    }
+    if spec.requires_api_key() {
+        ctx.settings.require_api_key()?;
+    }
+    let deadline = Instant::now().checked_add(spec.call_deadline(&ctx.settings));
+    match spec.kind {
+        ToolKind::Search => {
+            let endpoint = spec.endpoint.ok_or_else(|| {
+                Error::Config(format!("tool {} has no upstream endpoint", spec.name))
+            })?;
+            search::search_from_args(ctx, endpoint, parse(arguments)?, deadline, cancellation).await
+        }
+        ToolKind::Autocomplete => {
+            let args = SearchArgs::from(parse::<AutocompleteArgs>(arguments)?);
+            search::search_from_args(ctx, Endpoint::Autocomplete, args, deadline, cancellation)
+                .await
+        }
+        ToolKind::Reviews => search::reviews(ctx, parse(arguments)?, cancellation).await,
+        ToolKind::Lens => search::lens(ctx, parse(arguments)?, cancellation).await,
+        ToolKind::Scrape => pages::scrape(ctx, parse(arguments)?, cancellation).await,
+        ToolKind::Locations => pages::locations(ctx, parse(arguments)?, cancellation).await,
+        ToolKind::Resolve => pages::resolve(ctx, parse(arguments)?, cancellation).await,
+        ToolKind::Batch => {
+            batch::reject_oversized_queries(arguments)?;
+            batch::batch(ctx, parse(arguments)?, cancellation).await
+        }
+        ToolKind::Status => account::status(ctx, parse(arguments)?, cancellation).await,
+        ToolKind::Usage => account::usage(ctx, parse(arguments)?, cancellation).await,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use super::*;
+    use crate::config::test_support::settings_in;
+    use crate::ledger::testing::{Releaser, exclusive_holder};
+    use crate::scratch_dir::ScratchDir;
+    use crate::test_upstream::delayed_search_upstream;
+
+    #[test]
+    fn a_budget_refusal_body_carries_typed_next_calls() {
+        let arguments = serde_json::json!({"q": "cats", "num": 50});
+        let body = error_body(
+            "images",
+            arguments.as_object(),
+            &Error::BudgetRefused("2 credits".to_owned()),
+        );
+        let calls = body
+            .get("nextCalls")
+            .and_then(Value::as_array)
+            .expect("nextCalls");
+        assert_eq!(
+            calls
+                .first()
+                .and_then(|call| call.get("tool"))
+                .and_then(Value::as_str),
+            Some("usage")
+        );
+        assert_eq!(
+            body.get("isRetryable").and_then(Value::as_bool),
+            Some(false)
+        );
+        let plain = error_body("search", None, &Error::InvalidArgs("q".to_owned()));
+        assert!(plain.get("nextCalls").is_none());
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_held_ledger_lock_does_not_stall_the_async_thread() {
+        let scratch = ScratchDir::new("reserve");
+        std::fs::write(scratch.profile(), "session_budget_credits = 100\n").expect("profile");
+        let settings = settings_in(&scratch, &[], |overrides| overrides);
+        let context = ToolContext::new(settings).expect("context");
+        let releaser = Releaser::start(
+            exclusive_holder(context.ledger.path()),
+            std::time::Duration::from_millis(300),
+        );
+
+        let ticks = Arc::new(std::sync::atomic::AtomicU32::new(0));
+        let counter = Arc::clone(&ticks);
+        let ticker = tokio::spawn(async move {
+            for _ in 0..40 {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
+        });
+
+        let reservation = record::reserve_budget(&context, 1)
+            .await
+            .expect("reservation");
+        let observed = ticks.load(std::sync::atomic::Ordering::Relaxed);
+        assert!(reservation.is_some(), "a budget of 100 admits one credit");
+        assert!(
+            observed >= 5,
+            "the async thread stalled while the file lock was held: {observed} ticks"
+        );
+        ticker.abort();
+        releaser.finish();
+    }
+
+    fn keyed_context(
+        label: &str,
+        base_url: &str,
+        cache_ttl_secs: u64,
+    ) -> (ToolContext, ScratchDir) {
+        let scratch = ScratchDir::new(label);
+        let settings = settings_in(&scratch, &[("SERPER_API_KEY", "test-key")], |overrides| {
+            crate::config::Overrides {
+                cache_ttl_secs: Some(cache_ttl_secs),
+                ..overrides
+            }
+        });
+        let context = ToolContext::with_base_url(settings, base_url).expect("context");
+        (context, scratch)
+    }
+
+    async fn slow_upstream(status: u16) -> wiremock::MockServer {
+        delayed_search_upstream(std::time::Duration::from_millis(300), status).await
+    }
+
+    fn served_from_cache(result: &CallToolResult) -> bool {
+        result
+            .structured_content
+            .as_ref()
+            .and_then(|body| body.pointer("/cost/cacheHit"))
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+    }
+
+    fn same_words() -> Map<String, Value> {
+        serde_json::json!({"q": "same words"})
+            .as_object()
+            .cloned()
+            .expect("object")
+    }
+
+    async fn two_concurrent_searches(
+        ctx: &ToolContext,
+        arguments: &Map<String, Value>,
+    ) -> (CallToolResult, CallToolResult) {
+        let (first_cancel, second_cancel) = (CancellationToken::new(), CancellationToken::new());
+        tokio::join!(
+            call(ctx, "search", Some(arguments), &first_cancel),
+            call(ctx, "search", Some(arguments), &second_cancel),
+        )
+    }
+
+    #[tokio::test]
+    async fn identical_concurrent_searches_make_one_upstream_request() {
+        for cache_ttl_secs in [0, 60] {
+            let server = slow_upstream(200).await;
+            let (ctx, _scratch) = keyed_context(
+                &format!("shared-{cache_ttl_secs}"),
+                &server.uri(),
+                cache_ttl_secs,
+            );
+            let arguments = same_words();
+            let (first, second) = two_concurrent_searches(&ctx, &arguments).await;
+            assert_ne!(first.is_error, Some(true), "ttl {cache_ttl_secs}");
+            assert_ne!(second.is_error, Some(true), "ttl {cache_ttl_secs}");
+            let requests = server.received_requests().await.expect("recording");
+            assert_eq!(requests.len(), 1, "ttl {cache_ttl_secs}");
+            assert_eq!(
+                [&first, &second]
+                    .into_iter()
+                    .filter(|result| served_from_cache(result))
+                    .count(),
+                1,
+                "exactly one caller waits on the other"
+            );
+            let totals = ctx.ledger.totals().expect("totals");
+            assert_eq!(totals.credits, 1, "ttl {cache_ttl_secs}");
+            assert_eq!(totals.cache_hits, 1, "ttl {cache_ttl_secs}");
+            if cache_ttl_secs == 0 {
+                assert_eq!(ctx.cache.usage().0, 0, "a disabled cache must stay empty");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_waiter_makes_its_own_call_when_the_first_call_fails() {
+        let server = slow_upstream(400).await;
+        let (ctx, _scratch) = keyed_context("fallback", &server.uri(), 60);
+        let arguments = same_words();
+        let (first, second) = two_concurrent_searches(&ctx, &arguments).await;
+        assert_eq!(first.is_error, Some(true));
+        assert_eq!(second.is_error, Some(true));
+        let requests = server.received_requests().await.expect("recording");
+        assert_eq!(requests.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn a_cancelled_waiter_returns_at_once_while_the_first_call_finishes() {
+        let server = slow_upstream(200).await;
+        let (ctx, _scratch) = keyed_context("cancelled-waiter", &server.uri(), 0);
+        let arguments = same_words();
+        let waiter_cancel = CancellationToken::new();
+        let leader_cancel = CancellationToken::new();
+        let leader = call(&ctx, "search", Some(&arguments), &leader_cancel);
+        let waiter = async {
+            tokio::task::yield_now().await;
+            let started = std::time::Instant::now();
+            let cancel = waiter_cancel.clone();
+            tokio::spawn(async move {
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                cancel.cancel();
+            });
+            let result = call(&ctx, "search", Some(&arguments), &waiter_cancel).await;
+            (result, started.elapsed())
+        };
+        let (first, (second, waited)) = tokio::join!(leader, waiter);
+        assert_ne!(first.is_error, Some(true));
+        assert_eq!(second.is_error, Some(true));
+        assert_eq!(
+            second
+                .structured_content
+                .as_ref()
+                .and_then(|body| body.get("code"))
+                .and_then(Value::as_str),
+            Some("ownserp.cancelled")
+        );
+        assert!(
+            waited < std::time::Duration::from_millis(250),
+            "the waiter took {waited:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_cancelled_leader_hands_over_to_one_waiter_instead_of_all_of_them() {
+        let server = slow_upstream(200).await;
+        let (ctx, _scratch) = keyed_context("re-elect", &server.uri(), 0);
+        let arguments = same_words();
+        let leader_cancel = CancellationToken::new();
+        let signal = leader_cancel.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            signal.cancel();
+        });
+        let leader = call(&ctx, "search", Some(&arguments), &leader_cancel);
+        let waiters = async {
+            tokio::task::yield_now().await;
+            let tokens: Vec<CancellationToken> = (0..4).map(|_| CancellationToken::new()).collect();
+            let (first, second, third, fourth) = tokio::join!(
+                call(&ctx, "search", Some(&arguments), &tokens[0]),
+                call(&ctx, "search", Some(&arguments), &tokens[1]),
+                call(&ctx, "search", Some(&arguments), &tokens[2]),
+                call(&ctx, "search", Some(&arguments), &tokens[3]),
+            );
+            vec![first, second, third, fourth]
+        };
+        let (led, waited) = tokio::join!(leader, waiters);
+        assert_eq!(
+            led.structured_content
+                .as_ref()
+                .and_then(|body| body.get("code"))
+                .and_then(Value::as_str),
+            Some("ownserp.cancelled")
+        );
+        for result in &waited {
+            assert_ne!(result.is_error, Some(true), "{result:?}");
+        }
+        assert_eq!(
+            waited
+                .iter()
+                .filter(|result| served_from_cache(result))
+                .count(),
+            3,
+            "one waiter takes over and the other three share its answer"
+        );
+        let requests = server.received_requests().await.expect("recording");
+        assert_eq!(
+            requests.len(),
+            2,
+            "the cancelled leader and exactly one successor reach the upstream"
+        );
+    }
+
+    const REDIRECT: &str = "https://www.google.com/goto?url=CAESa";
+
+    fn organic_links(links: &[&str]) -> Value {
+        let organic: Vec<Value> = links
+            .iter()
+            .map(|link| serde_json::json!({"title": "t", "link": link, "position": 1}))
+            .collect();
+        serde_json::json!({ "organic": organic })
+    }
+
+    async fn redirect_upstream(
+        resolve_status: u16,
+        resolved_links: &[&str],
+    ) -> wiremock::MockServer {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("POST"))
+            .and(wiremock::matchers::path("/search"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200)
+                    .set_body_json(organic_links(&vec![REDIRECT; resolved_links.len()])),
+            )
+            .mount(&server)
+            .await;
+        wiremock::Mock::given(wiremock::matchers::method("POST"))
+            .and(wiremock::matchers::path("/resolve"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(resolve_status)
+                    .set_body_json(organic_links(resolved_links)),
+            )
+            .mount(&server)
+            .await;
+        server
+    }
+
+    async fn searches_sent_for_two_calls(label: &str, server: &wiremock::MockServer) -> usize {
+        let (ctx, _scratch) = keyed_context(label, &server.uri(), 60);
+        let arguments = same_words();
+        for _ in 0..2 {
+            let result = call(&ctx, "search", Some(&arguments), &CancellationToken::new()).await;
+            assert_ne!(result.is_error, Some(true), "{result:?}");
+        }
+        let requests = server.received_requests().await.expect("recording");
+        requests
+            .iter()
+            .filter(|request| request.url.path() == "/search")
+            .count()
+    }
+
+    #[tokio::test]
+    async fn an_unresolved_result_is_not_cached() {
+        let failed = redirect_upstream(500, &["https://a.example/"]).await;
+        assert_eq!(
+            searches_sent_for_two_calls("resolve-failed", &failed).await,
+            2
+        );
+        let unchanged = redirect_upstream(200, &[REDIRECT]).await;
+        assert_eq!(
+            searches_sent_for_two_calls("resolve-unchanged", &unchanged).await,
+            2
+        );
+        let partial = redirect_upstream(200, &["https://a.example/", REDIRECT]).await;
+        assert_eq!(
+            searches_sent_for_two_calls("resolve-partial", &partial).await,
+            2,
+            "an answer that still holds a redirect is not cached"
+        );
+        let resolved = redirect_upstream(200, &["https://a.example/"]).await;
+        assert_eq!(
+            searches_sent_for_two_calls("resolve-done", &resolved).await,
+            1,
+            "a resolved result is cached as before"
+        );
+    }
+
+    fn error_code(result: &CallToolResult) -> Option<&str> {
+        result
+            .structured_content
+            .as_ref()
+            .and_then(|body| body.get("code"))
+            .and_then(Value::as_str)
+    }
+
+    async fn call_once(ctx: &ToolContext, tool: &str, arguments: Value) -> CallToolResult {
+        let arguments = arguments.as_object().cloned().expect("object");
+        call(ctx, tool, Some(&arguments), &CancellationToken::new()).await
+    }
+
+    fn batch_context(
+        label: &str,
+        base_url: &str,
+        pairs: &[(&str, &str)],
+    ) -> (ToolContext, ScratchDir) {
+        let scratch = ScratchDir::new(label);
+        std::fs::write(scratch.profile(), "session_budget_credits = 100\n").expect("profile");
+        let settings = settings_in(&scratch, pairs, |overrides| crate::config::Overrides {
+            enable_batch: Some(true),
+            ..overrides
+        });
+        let context = ToolContext::with_base_url(settings, base_url).expect("context");
+        (context, scratch)
+    }
+
+    fn two_queries() -> Value {
+        serde_json::json!({"kind": "search", "queries": [{"q": "a"}, {"q": "b"}]})
+    }
+
+    #[tokio::test]
+    async fn a_keyless_batch_is_refused_before_any_request() {
+        let server = wiremock::MockServer::start().await;
+        let (ctx, _scratch) = batch_context("keyless-batch", &server.uri(), &[]);
+        let result = call_once(&ctx, "batch", two_queries()).await;
+        assert_eq!(error_code(&result), Some("ownserp.auth_missing"));
+        let requests = server.received_requests().await.expect("recording");
+        assert!(requests.is_empty(), "{requests:?}");
+        assert_eq!(ctx.ledger.pending(), 0);
+    }
+
+    async fn batch_upstream(body: Value) -> wiremock::MockServer {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("POST"))
+            .and(wiremock::matchers::path("/search"))
+            .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(body))
+            .mount(&server)
+            .await;
+        server
+    }
+
+    #[tokio::test]
+    async fn a_batch_books_the_credits_each_entry_reports() {
+        let server = batch_upstream(serde_json::json!([
+            {"organic": [], "credits": 1},
+            {"organic": [], "credits": 1}
+        ]))
+        .await;
+        let (ctx, _scratch) = batch_context(
+            "batch-billing",
+            &server.uri(),
+            &[("SERPER_API_KEY", "test-key")],
+        );
+        let result = call_once(&ctx, "batch", two_queries()).await;
+        assert_ne!(result.is_error, Some(true), "{result:?}");
+        let totals = ctx.ledger.totals().expect("totals");
+        assert_eq!((totals.calls, totals.credits), (1, 2));
+        assert_eq!(ctx.ledger.pending(), 0);
+    }
+
+    #[tokio::test]
+    async fn a_batch_answer_that_is_not_an_array_is_booked_once_at_the_estimate() {
+        let server = batch_upstream(serde_json::json!({"organic": []})).await;
+        let (ctx, _scratch) = batch_context(
+            "batch-not-array",
+            &server.uri(),
+            &[("SERPER_API_KEY", "test-key")],
+        );
+        let result = call_once(&ctx, "batch", two_queries()).await;
+        assert_eq!(error_code(&result), Some("ownserp.upstream_failed"));
+        let ledger = std::fs::read_to_string(ctx.ledger.path()).expect("ledger");
+        let rows: Vec<Value> = ledger
+            .lines()
+            .map(|line| serde_json::from_str(line).expect("row"))
+            .collect();
+        assert_eq!(rows.len(), 1, "{ledger}");
+        assert_eq!(rows[0]["status"], "error:ownserp.upstream_failed");
+        assert_eq!(rows[0]["credits_estimated"], 2);
+        assert!(rows[0]["credits_actual"].is_null(), "{ledger}");
+        assert_eq!(ctx.ledger.totals().expect("totals").credits, 2);
+        assert_eq!(ctx.ledger.pending(), 0);
+    }
+
+    #[tokio::test]
+    async fn autocomplete_refuses_a_time_window_before_any_request() {
+        let server = wiremock::MockServer::start().await;
+        let (ctx, _scratch) = keyed_context("autocomplete-tbs", &server.uri(), 0);
+        let arguments = serde_json::json!({"q": "appl", "tbs": "all"});
+        let result = call_once(&ctx, "autocomplete", arguments).await;
+        assert_eq!(error_code(&result), Some("ownserp.bad_request"));
+        let requests = server.received_requests().await.expect("recording");
+        assert!(requests.is_empty(), "{requests:?}");
+    }
+
+    #[tokio::test]
+    async fn a_failed_free_call_still_lands_in_the_ledger() {
+        let server = wiremock::MockServer::start().await;
+        for (verb, route) in [
+            ("POST", "/resolve"),
+            ("GET", "/locations"),
+            ("GET", "/health"),
+        ] {
+            wiremock::Mock::given(wiremock::matchers::method(verb))
+                .and(wiremock::matchers::path(route))
+                .respond_with(wiremock::ResponseTemplate::new(400))
+                .mount(&server)
+                .await;
+        }
+        let (ctx, _scratch) = keyed_context("free-failure", &server.uri(), 0);
+        let calls = [
+            (
+                "resolve",
+                serde_json::json!({"links": ["https://www.google.com/goto?url=a"]}),
+            ),
+            ("locations", serde_json::json!({"q": "dhaka"})),
+            ("status", serde_json::json!({})),
+        ];
+        for (tool, arguments) in calls {
+            let arguments = arguments.as_object().cloned().expect("object");
+            let result = call(&ctx, tool, Some(&arguments), &CancellationToken::new()).await;
+            assert_eq!(result.is_error, Some(true), "{tool}");
+        }
+        let ledger = std::fs::read_to_string(ctx.ledger.path()).expect("ledger");
+        for tool in ["resolve", "locations", "status"] {
+            assert!(
+                ledger.contains(&format!("\"tool\":\"{tool}\"")),
+                "{tool} failure is missing from the ledger: {ledger}"
+            );
+        }
+        assert_eq!(ledger.matches("\"status\":\"error:").count(), 3, "{ledger}");
+    }
+}

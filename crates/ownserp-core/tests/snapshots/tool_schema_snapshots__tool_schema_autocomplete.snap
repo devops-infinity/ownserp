@@ -1,0 +1,179 @@
+---
+source: crates/ownserp-core/tests/tool_schema_snapshots.rs
+expression: contract
+---
+{
+  "inputSchema": {
+    "required": [
+      "q"
+    ],
+    "$defs": {
+      "Preset": {
+        "type": "string",
+        "enum": [
+          "minimal",
+          "standard",
+          "full"
+        ]
+      },
+      "TextMode": {
+        "type": "string",
+        "enum": [
+          "summary",
+          "full"
+        ]
+      }
+    },
+    "type": "object",
+    "properties": {
+      "q": {
+        "description": "Search query, 1 to 2048 characters.",
+        "type": "string",
+        "minLength": 1,
+        "maxLength": 2048
+      },
+      "gl": {
+        "description": "Two-letter country code the results come from, such as us.",
+        "type": [
+          "string",
+          "null"
+        ],
+        "minLength": 2,
+        "maxLength": 2,
+        "default": null
+      },
+      "hl": {
+        "description": "Language code for the results, such as en, fil, or pt-br.",
+        "type": [
+          "string",
+          "null"
+        ],
+        "minLength": 2,
+        "maxLength": 7,
+        "default": null
+      },
+      "resolveLinks": {
+        "description": "Set false to keep Google redirect links as sent; the server setting decides by default.",
+        "type": [
+          "boolean",
+          "null"
+        ],
+        "default": null
+      },
+      "fields": {
+        "description": "How much of each result to return: minimal, standard (the default), or full.",
+        "anyOf": [
+          {
+            "$ref": "#/$defs/Preset"
+          },
+          {
+            "type": "null"
+          }
+        ],
+        "default": null
+      },
+      "resultText": {
+        "description": "Text part of the answer: summary, a one-line default, or full, the whole JSON.",
+        "anyOf": [
+          {
+            "$ref": "#/$defs/TextMode"
+          },
+          {
+            "type": "null"
+          }
+        ],
+        "default": null
+      }
+    },
+    "additionalProperties": false
+  },
+  "outputSchema": {
+    "required": [
+      "results",
+      "cost",
+      "truncated"
+    ],
+    "$defs": {
+      "Suggestion": {
+        "type": "object",
+        "properties": {
+          "value": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "value"
+        ]
+      },
+      "CostInfo": {
+        "type": "object",
+        "properties": {
+          "credits": {
+            "type": "integer",
+            "format": "uint32",
+            "minimum": 0
+          },
+          "usd": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "format": "double"
+          },
+          "sessionCredits": {
+            "type": "integer",
+            "format": "uint64",
+            "minimum": 0
+          },
+          "sessionUsd": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "format": "double"
+          },
+          "cacheHit": {
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "cachedAgeSecs": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "uint64",
+            "minimum": 0
+          }
+        },
+        "required": [
+          "credits",
+          "sessionCredits"
+        ]
+      }
+    },
+    "type": "object",
+    "properties": {
+      "results": {
+        "type": "array",
+        "items": {
+          "$ref": "#/$defs/Suggestion"
+        }
+      },
+      "nextPageToken": {
+        "type": [
+          "string",
+          "null"
+        ]
+      },
+      "cost": {
+        "$ref": "#/$defs/CostInfo"
+      },
+      "truncated": {
+        "type": "boolean",
+        "default": false
+      }
+    }
+  }
+}

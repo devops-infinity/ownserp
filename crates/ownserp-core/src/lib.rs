@@ -1,3 +1,4 @@
+//! Engine for the OwnSERP server: the Serper client, the tools, the cost ledger, and the stdio, HTTP, and REST servers.
 #![cfg_attr(
     test,
     allow(
@@ -8,49 +9,71 @@
     )
 )]
 
+mod audit;
 mod cache;
+mod capped_body;
 mod client;
 mod config;
 mod cost;
 mod error;
+mod fs_read;
+mod hash_key;
 mod ledger;
 mod projection;
+mod prompts;
 mod response;
+#[cfg(test)]
+mod scratch_dir;
 mod server;
+mod skill;
+mod stale_files;
+#[cfg(test)]
+mod test_upstream;
+mod text;
+mod token_store;
 mod tools;
+mod trace;
 mod types;
 mod update;
+mod utc;
 
-pub use cache::ResponseCache;
-pub use client::SerperClient;
+pub use audit::CallIdentity;
+pub use client::{AccountProbe, HealthProbe, SerperClient};
 pub use config::{
-    KEYRING_SERVICE, KEYRING_USER, Overrides, Settings, default_config_dir, default_data_dir,
-    keychain_delete, keychain_get, keychain_set, mask,
+    API_KEY_ENV, KeychainDeletion, KeychainLookup, Overrides, SettingRow, SettingSource, Settings,
+    TokenSources, api_key_problem, keychain_delete, keychain_lookup, keychain_set, parse_pack_name,
 };
-pub use cost::{BATCH_MULTIPLIER, Endpoint, Host, usd_for_call, usd_for_credits};
-pub use error::{Error, Result};
+pub use error::{ERROR_CODES, Error, Result};
+pub use hash_key::args_key_refusal;
 pub use ledger::{
-    CallRecord, Ledger, LedgerRow, Reservation, ToolTotals, Totals, remove, rotate, rotate_damaged,
-    verify,
+    CallRecord, Ledger, LedgerCheck, LedgerInspection, LedgerRow, LedgerState, PendingRow,
+    Reservation, ReservationState, ToolTotals, Totals, args_key_path, clear_reservations,
+    ledger_file_path, removable_files, remove, reservation_files, rotate, rotate_damaged, verify,
 };
-pub use projection::{
-    MAX_RESULT_BYTES, ScrapeContent, SearchSections, fit_to_budget, sanitize, search_sections,
-    summary_text,
-};
-pub use response::{
-    AnswerBox, BatchEntry, BatchOutput, CostInfo, Envelope, HealthOutput, ImageItem,
-    KnowledgeGraph, LedgerHealth, LensItem, ListOutput, LocationItem, NewsItem, OrganicItem,
-    PatentItem, PeopleAlsoAsk, PlaceItem, ResolveOutput, ResolvedLink, ReviewItem, ScholarItem,
-    ScrapeOutput, SessionOutput, ShoppingItem, Suggestion, ToolUsage, VideoItem,
-};
-pub use secrecy::SecretString;
+pub use projection::MAX_RESULT_BYTES;
+pub use response::{AnswerBox, KnowledgeGraph, OrganicItem, PeopleAlsoAsk};
+pub use secrecy::{ExposeSecret, SecretString};
+pub use serde_json;
 pub use server::{Metrics, OwnserpHandler, serve_http, serve_stdio};
-pub use tools::specs::{SPECS, ToolSpec};
-pub use tools::{ToolContext, args, call as call_tool};
-pub use types::{
-    ApiKeySource, CreditCost, LocationQuery, MapViewport, PackTier, Preset, TextMode, TimeFilter,
+#[doc(hidden)]
+pub use server::{serve_http_on, serve_io, stop_signal};
+pub use skill::{SKILL_NAME, SKILL_URI, read_skill_resource, skill_markdown, skill_resources};
+pub use stale_files::{is_temporary_of, remove_stale_files, temporary_name};
+pub use text::sanitize;
+pub use token_store::{
+    CreatedToken, MAX_EXPIRY_DAYS, Revocation, StoredToken, TOKEN_PREFIX, TokenStatus, TokenStore,
+    create_token, remove_token, revoke_token,
 };
+pub use tokio_util::sync::CancellationToken;
+pub use tools::specs::{SPECS, ToolSpec};
+pub use tools::{
+    ToolContext, call as call_tool, catalog as tool_catalog, definitions as tool_definitions,
+};
+pub use trace::TraceContext;
+pub use types::{ApiKeySource, PackTier, TimeFilter};
 pub use update::{UpdateStatus, check_for_update};
+pub use utc::{rfc3339, unix_now};
 
-pub const APP_NAME: &str = "OwnSERP";
+pub(crate) const APP_NAME: &str = "OwnSERP";
+/// Package version of this crate, from Cargo.toml.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");

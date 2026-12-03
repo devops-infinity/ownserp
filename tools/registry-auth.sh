@@ -22,23 +22,21 @@ credential from the environment. Nothing is printed except the account name.
 
 Run it once per shell session before publishing. It never writes a secret to
 the repository, a command line, or the terminal.
+
+docker login and mcp-publisher login keep a session on this machine. When you
+are done publishing, clear them with docker logout ghcr.io and
+mcp-publisher logout.
 USAGE
 }
 
-case "${1:-}" in
--h | --help)
-	usage
-	exit 0
-	;;
-"") ;;
-*)
-	usage
-	die "unknown option: $1"
-	;;
-esac
+no_arguments "$@"
+
+github_login() {
+	gh api user --jq .login 2>/dev/null
+}
 
 if command -v gh >/dev/null 2>&1 && gh auth status >/dev/null 2>&1; then
-	log_line SUCCESS "GitHub CLI is authenticated as $(gh api user --jq .login 2>/dev/null || echo an account)"
+	log_line SUCCESS "GitHub CLI is authenticated as $(github_login || echo an account)"
 else
 	warn "GitHub CLI is not authenticated; set GITHUB_TOKEN or run gh auth login"
 fi
@@ -77,7 +75,7 @@ if command -v mcp-publisher >/dev/null 2>&1; then
 fi
 
 if command -v docker >/dev/null 2>&1 && docker info >/dev/null 2>&1; then
-	login="$(gh api user --jq .login 2>/dev/null || true)"
+	login="$(github_login || true)"
 	if [[ -n "$login" ]] && gh auth token 2>/dev/null | docker login ghcr.io -u "$login" --password-stdin >/dev/null 2>&1; then
 		log_line SUCCESS "ghcr login refreshed from GITHUB_TOKEN"
 	else
@@ -85,4 +83,4 @@ if command -v docker >/dev/null 2>&1 && docker info >/dev/null 2>&1; then
 	fi
 fi
 
-log_line INFO "credentials stay in the environment; no secret is written by this script"
+log_line INFO "docker login and mcp-publisher login store sessions on this machine; clear them with: docker logout ghcr.io and mcp-publisher logout"

@@ -1,0 +1,1554 @@
+mod chain;
+mod file;
+mod inner;
+mod maintenance;
+mod reservations;
+#[cfg(test)]
+pub(crate) mod testing;
+
+use std::collections::BTreeMap;
+use std::fmt;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use serde::{Deserialize, Serialize};
+
+use crate::error::{BudgetCause, Error, Result, budget_refused};
+
+use chain::{load_chain, settle_tail};
+use file::{Gate, file_identity, lock_down_file, prepare_dir, sync_parent_dir};
+pub(crate) use file::{lock_down_dir, no_follow, sync_dir};
+use inner::{ABANDONED_TOOL, Inner, Queued, ROWS_LOST_TOOL};
+pub use maintenance::{
+    clear_reservations, removable_files, remove, reservation_files, rotate, rotate_damaged, verify,
+};
+use reservations::{ClaimSummary, Timing};
+
+const LOCK_WAIT_LIMIT: Duration = Duration::from_secs(5);
+const RECOVERY_INTERVAL: Duration = Duration::from_secs(2);
+const LEDGER_FILE: &str = "calls.jsonl";
+const ARGS_KEY_FILE: &str = "args.key";
+pub(crate) const ARGS_KEY_LOCK_FILE: &str = "args.key.lock";
+
+/// Ledger totals for one tool.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ToolTotals {
+    /// Calls recorded for the tool.
+    pub calls: u64,
+    pub(crate) credits: u64,
+    pub(crate) tokens: u64,
+    pub(crate) cache_hits: u64,
+}
+
+/// Ledger totals across every recorded call.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct Totals {
+    /// Calls recorded.
+    pub calls: u64,
+    /// Credits spent.
+    pub credits: u64,
+    pub(crate) tokens: u64,
+    pub(crate) tokens_saved: u64,
+    /// Calls answered from the response cache.
+    pub cache_hits: u64,
+    /// Totals for each tool, keyed by tool name.
+    pub per_tool: BTreeMap<String, ToolTotals>,
+}
+
+/// One finished tool call, before it is written as a ledger row.
+#[derive(Debug, Clone, Default)]
+pub struct CallRecord {
+    /// Tool that made the call.
+    pub tool: String,
+    /// Serper endpoint the call reached.
+    pub endpoint: String,
+    /// Keyed hash of the call arguments, which keeps the arguments themselves out of the ledger.
+    pub args_hash: String,
+    /// Credits the call was expected to cost before it ran.
+    pub credits_estimated: u32,
+    /// Credits charged for the call when known, from Serper or set by ownserp; when None the estimate counts.
+    pub credits_actual: Option<u32>,
+    /// Price multiplier recorded with the call; ownserp writes 1.
+    pub batch_multiplier: u32,
+    /// Time the call took, in milliseconds.
+    pub duration_ms: u64,
+    /// Outcome of the call: "ok", "cache", or "error:" followed by the error code.
+    pub status: String,
+    /// Size of the result, in bytes.
+    pub response_bytes: u64,
+    /// Estimated tokens in the result, at four bytes per token.
+    pub tokens: u64,
+    /// Estimated tokens that result shaping removed, at four bytes per token.
+    pub tokens_saved: u64,
+    /// Whether the result came from the response cache.
+    pub cache_hit: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub(crate) enum CallStatus {
+    Ok,
+    Cache,
+    Error(&'static str),
+}
+
+impl CallStatus {
+    pub(crate) fn of_error(error: &Error) -> Self {
+        Self::Error(error.code())
+    }
+}
+
+impl fmt::Display for CallStatus {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Ok => formatter.write_str("ok"),
+            Self::Cache => formatter.write_str("cache"),
+            Self::Error(code) => write!(formatter, "error:{code}"),
+        }
+    }
+}
+
+impl From<CallStatus> for String {
+    fn from(status: CallStatus) -> Self {
+        status.to_string()
+    }
+}
+
+/// One hash-chained row of the cost ledger, as stored in calls.jsonl.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LedgerRow {
+    /// Position of the row in the chain.
+    pub seq: u64,
+    pub(crate) ts_unix: u64,
+    pub(crate) tool: String,
+    pub(crate) endpoint: String,
+    pub(crate) args_hash: String,
+    pub(crate) credits_estimated: u32,
+    pub(crate) credits_actual: Option<u32>,
+    pub(crate) batch_multiplier: u32,
+    pub(crate) duration_ms: u64,
+    pub(crate) status: String,
+    pub(crate) response_bytes: u64,
+    pub(crate) tokens: u64,
+    pub(crate) tokens_saved: u64,
+    pub(crate) cache_hit: bool,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub(crate) v: u64,
+    /// Hash of the previous row, which links this row into the chain.
+    pub prev: String,
+    pub(crate) hash: String,
+}
+
+const fn is_zero(value: &u64) -> bool {
+    *value == 0
+}
+
+/// Health of the ledger file, as an inspection reports it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum LedgerState {
+    /// No ledger file exists yet.
+    Absent,
+    /// The hash chain verifies.
+    Healthy,
+    /// The final line is cut short and every complete row verifies.
+    RepairableTail,
+    /// A row fails the hash chain check.
+    DamagedChain,
+    /// A newer ownserp release wrote the file, so this binary cannot read it.
+    NewerFormat,
+    /// The file is not an ownserp ledger.
+    Foreign,
+    /// The path is a link, a directory, or a file this user cannot read and write.
+    NotRegular,
+    /// Another process held the ledger lock past the wait limit, or the file system refused the lock.
+    Busy,
+}
+
+impl LedgerState {
+    /// Every state, in declaration order.
+    pub const ALL: &'static [Self] = &[
+        Self::Absent,
+        Self::Healthy,
+        Self::RepairableTail,
+        Self::DamagedChain,
+        Self::NewerFormat,
+        Self::Foreign,
+        Self::NotRegular,
+        Self::Busy,
+    ];
+
+    /// Name of the state in snake_case, as shown in reports.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Absent => "absent",
+            Self::Healthy => "healthy",
+            Self::RepairableTail => "repairable_tail",
+            Self::DamagedChain => "damaged_chain",
+            Self::NewerFormat => "newer_format",
+            Self::Foreign => "foreign",
+            Self::NotRegular => "not_regular",
+            Self::Busy => "busy",
+        }
+    }
+
+    /// Whether calls can still be recorded in this state.
+    pub const fn is_usable(self) -> bool {
+        matches!(self, Self::Absent | Self::Healthy | Self::RepairableTail)
+    }
+
+    /// What the operator should do about this state.
+    pub const fn next_step(self) -> &'static str {
+        match self {
+            Self::Absent => "Nothing to do: the first recorded call creates the ledger.",
+            Self::Healthy => "Nothing to do: the hash chain verifies.",
+            Self::RepairableTail => {
+                "Nothing to do by hand: the next `ownserp serve`, recorded call, or `ownserp audit rotate` trims the partial final line and keeps every complete row. Leave the file in place."
+            }
+            Self::DamagedChain => {
+                "Run `ownserp audit rotate --archive-damaged` to move the damaged file aside and start a new chain; the archive keeps every row for review."
+            }
+            Self::NewerFormat => {
+                "Upgrade ownserp to the release that wrote this ledger. Leave the file in place: this binary cannot read it and refuses to rotate it."
+            }
+            Self::Foreign => {
+                "If this is a ledger whose first row was cut short by an interrupted write, run `ownserp audit rotate --archive-damaged` to move it aside and start a new chain. Otherwise move the file away, or set --ledger-dir to an empty directory: ownserp never overwrites a file that is not its ledger."
+            }
+            Self::NotRegular => {
+                "Make the ledger path a regular file this user can read and write: remove the link or directory there, fix its permissions, or set --ledger-dir to another directory."
+            }
+            Self::Busy => {
+                "Wait and run this again: several ownserp servers and commands may share one ledger, and each holds the lock only while it reads or writes. If it stays busy, find the holder with `lsof` on the ledger file (Resource Monitor on Windows)."
+            }
+        }
+    }
+}
+
+impl fmt::Display for LedgerState {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(self.as_str())
+    }
+}
+
+/// Result of inspecting a ledger file.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct LedgerInspection {
+    /// Health of the file.
+    pub state: LedgerState,
+    /// Number of rows the inspection counted.
+    pub rows: u64,
+    /// What the inspection found, in plain words.
+    pub detail: String,
+    /// What the operator should do next.
+    pub next_step: String,
+    /// Rows recorded for calls whose process stopped before they finished.
+    pub abandoned_rows: u64,
+    /// Credits held by the abandoned rows.
+    pub abandoned_credits: u64,
+}
+
+impl LedgerInspection {
+    fn report(state: LedgerState, rows: u64, detail: impl Into<String>) -> Self {
+        Self {
+            state,
+            rows,
+            detail: detail.into(),
+            next_step: state.next_step().to_owned(),
+            abandoned_rows: 0,
+            abandoned_credits: 0,
+        }
+    }
+
+    const fn with_abandoned(mut self, rows: u64, credits: u64) -> Self {
+        self.abandoned_rows = rows;
+        self.abandoned_credits = credits;
+        self
+    }
+
+    /// Sentence about the abandoned rows and their credits, or None when there are none.
+    pub fn abandoned_text(&self) -> Option<String> {
+        (self.abandoned_rows > 0).then(|| {
+            format!(
+                "{} abandoned rows hold {} credits for calls whose process stopped before they finished; they count against the session budget until `ownserp audit rotate` starts a fresh chain",
+                self.abandoned_rows, self.abandoned_credits
+            )
+        })
+    }
+}
+
+/// Health of the reservation file that shares held credits between ownserp processes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum ReservationState {
+    /// No reservation file exists, so no process holds credits.
+    Absent,
+    /// The file reads cleanly.
+    Healthy {
+        /// Claims held by running processes.
+        live_claims: usize,
+        /// Credits the live claims hold.
+        live_credits: u64,
+        /// Claims not renewed in time, waiting to be recorded as abandoned rows.
+        expired_claims: usize,
+        /// Seconds until the soonest live claim expires unless its process renews it.
+        soonest_expiry_secs: Option<u64>,
+    },
+    /// The file cannot be read.
+    Damaged {
+        /// Why the file could not be read.
+        reason: String,
+        /// Path of the damaged file.
+        path: PathBuf,
+    },
+}
+
+impl ReservationState {
+    /// Name of the state, as shown in reports.
+    pub const fn as_str(&self) -> &'static str {
+        match self {
+            Self::Absent => "absent",
+            Self::Healthy { .. } => "healthy",
+            Self::Damaged { .. } => "damaged",
+        }
+    }
+
+    /// Whether paid calls can still reserve credits in this state.
+    pub const fn is_usable(&self) -> bool {
+        !matches!(self, Self::Damaged { .. })
+    }
+
+    /// What the operator should do about this state.
+    pub const fn next_step(&self) -> &'static str {
+        match self {
+            Self::Absent => "Nothing to do: no process holds a reservation.",
+            Self::Healthy { .. } => {
+                "Nothing to do: each live claim belongs to a running ownserp process, which renews it every 60 seconds. A claim not renewed for 600 seconds is recorded as an abandoned row by the next reservation."
+            }
+            Self::Damaged { .. } => {
+                "Run `ownserp audit clear-reservations --yes`: it deletes the file under the ledger lock, and each running process writes its claim again at its next heartbeat, within 60 seconds. Or stop the ownserp processes on this ledger and delete calls.reservations.jsonl by hand."
+            }
+        }
+    }
+
+    /// What the reservation file holds, in plain words.
+    pub fn detail(&self) -> String {
+        match self {
+            Self::Absent => {
+                "no reservation file; no process holds credits for a call in flight".to_owned()
+            }
+            Self::Healthy {
+                live_claims,
+                live_credits,
+                expired_claims,
+                soonest_expiry_secs,
+            } => {
+                let mut text = format!("{live_claims} live claims hold {live_credits} credits");
+                if let Some(seconds) = soonest_expiry_secs {
+                    text.push_str(&format!(
+                        "; the soonest expires in {seconds} seconds unless its process renews it"
+                    ));
+                }
+                if *expired_claims > 0 {
+                    text.push_str(&format!(
+                        "; {expired_claims} expired claims wait to be recorded as abandoned rows"
+                    ));
+                }
+                text
+            }
+            Self::Damaged { reason, path } => format!("{} is damaged: {reason}", path.display()),
+        }
+    }
+}
+
+/// Health of both the ledger chain and the reservation file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LedgerCheck {
+    /// Inspection of the hash chain.
+    pub chain: LedgerInspection,
+    /// Health of the reservation file.
+    pub reservations: ReservationState,
+}
+
+impl LedgerCheck {
+    /// Whether both the chain and the reservation file allow calls to be recorded.
+    pub const fn is_usable(&self) -> bool {
+        self.chain.state.is_usable() && self.reservations.is_usable()
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct BudgetView {
+    pub(crate) recorded: u64,
+    pub(crate) abandoned: u64,
+    pub(crate) unrecorded_marked: u64,
+    pub(crate) held_here: u64,
+    pub(crate) held_elsewhere: u64,
+    pub(crate) expired_elsewhere: u64,
+    pub(crate) soonest_expiry_secs: Option<u64>,
+    pub(crate) budget: Option<u64>,
+    pub(crate) remaining: Option<u64>,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct Recorded {
+    credits: u64,
+    abandoned: u64,
+    unrecorded_marked: u64,
+}
+
+impl Recorded {
+    fn of(credits: u64, totals: &Totals) -> Self {
+        let tool_credits = |tool: &str| totals.per_tool.get(tool).map_or(0, |entry| entry.credits);
+        Self {
+            credits,
+            abandoned: tool_credits(ABANDONED_TOOL),
+            unrecorded_marked: tool_credits(ROWS_LOST_TOOL),
+        }
+    }
+}
+
+impl BudgetView {
+    fn new(recorded: Recorded, held_here: u64, others: &ClaimSummary, budget: Option<u64>) -> Self {
+        let mut view = Self {
+            recorded: recorded.credits,
+            abandoned: recorded.abandoned,
+            unrecorded_marked: recorded.unrecorded_marked,
+            held_here,
+            held_elsewhere: others.live_credits,
+            expired_elsewhere: others.expired_credits,
+            soonest_expiry_secs: others.soonest_expiry_secs,
+            budget,
+            remaining: None,
+        };
+        view.remaining = budget.map(|limit| limit.saturating_sub(view.counted()));
+        view
+    }
+
+    pub(crate) const fn counted(&self) -> u64 {
+        self.recorded
+            .saturating_add(self.expired_elsewhere)
+            .saturating_add(self.held_here)
+            .saturating_add(self.held_elsewhere)
+    }
+
+    fn refusal(&self, credits: u32, budget: u64) -> Option<Error> {
+        let wanted = u64::from(credits);
+        if self.counted().saturating_add(wanted) <= budget {
+            return None;
+        }
+        let spent = self.recorded.saturating_add(self.expired_elsewhere);
+        let cause = if spent.saturating_add(wanted) > budget {
+            BudgetCause::Spent
+        } else if spent.saturating_add(self.held_here).saturating_add(wanted) > budget {
+            BudgetCause::HeldHere
+        } else {
+            BudgetCause::HeldElsewhere
+        };
+        let mut detail = format!(
+            "the ledger's budget of {budget} credits would be passed: {credits} more on top of {} already spent or reserved in this ledger chain ({spent} recorded or expired, {} held by calls in flight in this process, {} held by other processes",
+            self.counted(),
+            self.held_here,
+            self.held_elsewhere
+        );
+        if let (BudgetCause::HeldElsewhere, Some(seconds)) = (cause, self.soonest_expiry_secs) {
+            detail.push_str(&format!(
+                "; the soonest of their claims expires in {seconds} seconds unless its process renews it"
+            ));
+        }
+        if cause == BudgetCause::Spent {
+            detail.push_str(&self.bookkeeping_text());
+        }
+        detail.push(')');
+        Some(budget_refused(cause, &detail))
+    }
+
+    fn bookkeeping_text(&self) -> String {
+        let mut text = String::new();
+        if self.abandoned > 0 {
+            text.push_str(&format!(
+                "; {} of the recorded credits are abandoned rows from calls that never finished",
+                self.abandoned
+            ));
+        }
+        if self.expired_elsewhere > 0 {
+            text.push_str(&format!(
+                "; {} are expired claims of stopped processes, recorded as abandoned rows by the next reservation",
+                self.expired_elsewhere
+            ));
+        }
+        if self.unrecorded_marked > 0 {
+            text.push_str(&format!(
+                "; {} are marker rows for calls whose own rows could not be written",
+                self.unrecorded_marked
+            ));
+        }
+        text
+    }
+}
+
+/// Append-only, hash-chained log of recorded tool calls, shared across processes; unknown, disabled, and unparsable calls write no row.
+#[derive(Clone, Debug)]
+pub struct Ledger {
+    inner: Arc<Inner>,
+}
+
+struct Hold {
+    inner: Arc<Inner>,
+    credits: u32,
+    settled: AtomicBool,
+}
+
+impl Hold {
+    fn release(&self) {
+        if !self.settled.swap(true, Ordering::AcqRel) {
+            self.inner.settle(self.credits, true);
+        }
+    }
+
+    fn release_in_lock(&self) {
+        if !self.settled.swap(true, Ordering::AcqRel) {
+            self.inner.settle(self.credits, false);
+        }
+    }
+}
+
+impl Drop for Hold {
+    fn drop(&mut self) {
+        self.release();
+    }
+}
+
+/// Credits held against the session budget for a call in flight; released when dropped.
+#[derive(Clone)]
+pub struct Reservation {
+    hold: Arc<Hold>,
+}
+
+impl fmt::Debug for Reservation {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("Reservation")
+            .field("credits", &self.hold.credits)
+            .field("settled", &self.hold.settled.load(Ordering::Acquire))
+            .finish()
+    }
+}
+
+impl Reservation {
+    #[cfg(test)]
+    pub(crate) fn disarm(&self) {
+        self.hold.release();
+    }
+}
+
+/// Ledger row ready to write; if dropped unwritten, it waits in the write queue.
+#[derive(Debug)]
+pub struct PendingRow {
+    ledger: Ledger,
+    row: Option<(Queued, Option<Reservation>)>,
+}
+
+impl PendingRow {
+    pub(crate) fn write(mut self) -> Result<LedgerRow> {
+        match self.row.take() {
+            Some((queued, reservation)) => self.ledger.write_row(queued, reservation),
+            None => Err(Error::Ledger("no ledger row was written".into())),
+        }
+    }
+}
+
+impl Drop for PendingRow {
+    fn drop(&mut self) {
+        if let Some((queued, reservation)) = self.row.take() {
+            tracing::warn!(
+                tool = %queued.record.tool,
+                "a ledger write was dropped before it ran; the row waits in the queue"
+            );
+            self.ledger.inner.enqueue(queued);
+            drop(reservation);
+        }
+    }
+}
+
+impl Ledger {
+    /// Opens the ledger at the path, creating it when absent and trimming a partial final line.
+    pub fn open(path: impl Into<PathBuf>) -> Result<Self> {
+        Self::open_within(path, LOCK_WAIT_LIMIT)
+    }
+
+    fn open_within(path: impl Into<PathBuf>, lock_wait: Duration) -> Result<Self> {
+        Self::open_timed(path, lock_wait, Timing::STANDARD)
+    }
+
+    fn open_timed(path: impl Into<PathBuf>, lock_wait: Duration, timing: Timing) -> Result<Self> {
+        let path = path.into();
+        prepare_dir(&path)?;
+        let gate = Gate::open(&path, true, Instant::now() + lock_wait)?;
+        sync_parent_dir(&path);
+        let mut cursor = load_chain(&gate.file, &path)?;
+        settle_tail(&gate.file, &path, &mut cursor, true)?;
+        lock_down_file(&path, &gate.file)?;
+        let identity = file_identity(&gate.file)?;
+        drop(gate);
+        let inner = Inner::new(path, lock_wait, timing, cursor, identity);
+        if let Err(error) = inner.read_board() {
+            tracing::warn!(
+                %error,
+                "the reservation file could not be read at open; paid calls under a session budget are refused until it can be"
+            );
+        }
+        Ok(Self { inner })
+    }
+
+    /// Reports the health of the ledger file without changing it.
+    pub fn inspect(path: &Path) -> LedgerInspection {
+        maintenance::inspect_within(path, LOCK_WAIT_LIMIT)
+    }
+
+    /// Reports the health of the reservation file beside the ledger.
+    pub fn inspect_reservations(path: &Path) -> ReservationState {
+        maintenance::inspect_reservations(path, Timing::STANDARD)
+    }
+
+    /// Credits held by expired claims in the reservation file, or None when it cannot be read.
+    pub fn expired_reservation_credits(path: &Path) -> Option<u64> {
+        maintenance::expired_credits(path, Timing::STANDARD)
+    }
+
+    /// Inspects both the ledger chain and the reservation file.
+    pub fn check(path: &Path) -> LedgerCheck {
+        LedgerCheck {
+            chain: Self::inspect(path),
+            reservations: Self::inspect_reservations(path),
+        }
+    }
+
+    /// Writes the record as a new row and returns the row.
+    pub fn append(&self, record: CallRecord) -> Result<LedgerRow> {
+        self.append_reserved(record, None)
+    }
+
+    pub(crate) fn append_reserved(
+        &self,
+        record: CallRecord,
+        reservation: Option<Reservation>,
+    ) -> Result<LedgerRow> {
+        self.pending_row(record, reservation).write()
+    }
+
+    /// Prepares a row for the record; writing it releases the reservation.
+    pub fn pending_row(&self, record: CallRecord, reservation: Option<Reservation>) -> PendingRow {
+        PendingRow {
+            ledger: self.clone(),
+            row: Some((
+                Queued {
+                    record,
+                    observed_unix: unix_seconds(),
+                },
+                reservation,
+            )),
+        }
+    }
+
+    fn write_row(&self, queued: Queued, reservation: Option<Reservation>) -> Result<LedgerRow> {
+        let outcome = self
+            .inner
+            .write_queued(Some(queued), reservation.as_ref(), self.inner.deadline())
+            .and_then(|row| row.ok_or_else(|| Error::Ledger("no ledger row was written".into())));
+        self.inner.note_write(&outcome);
+        if let (Ok(_), Some(reservation)) = (&outcome, &reservation) {
+            reservation.hold.release();
+        }
+        outcome
+    }
+
+    /// Holds credits for a call; refuses when the hold would pass the budget or the ledger is unhealthy.
+    pub fn reserve(&self, credits: u32, budget: u64) -> Result<Reservation> {
+        if !self.recover_if_unhealthy() {
+            return Err(Error::Ledger(self.unhealthy_refusal()));
+        }
+        let outcome = self.inner.reserve(credits, budget).map(|()| Reservation {
+            hold: Arc::new(Hold {
+                inner: Arc::clone(&self.inner),
+                credits,
+                settled: AtomicBool::new(false),
+            }),
+        });
+        match &outcome {
+            Ok(_) => self.inner.start_heartbeat(),
+            Err(Error::LedgerBusy(_) | Error::BudgetRefused(_)) => {}
+            Err(error) => self.inner.mark_fault(error),
+        }
+        outcome
+    }
+
+    fn unhealthy_refusal(&self) -> String {
+        let every = RECOVERY_INTERVAL.as_secs();
+        if let Some(loss) = self.inner.unmarked_loss() {
+            return format!(
+                "{loss}, so the budget cannot be checked; paid calls resume once that row is written, retried at most every {every} seconds"
+            );
+        }
+        let fault = self
+            .last_fault()
+            .unwrap_or_else(|| "the cause was not kept".to_owned());
+        format!(
+            "the ledger could not record a call ({fault}); paid calls resume once a write succeeds, retried at most every {every} seconds"
+        )
+    }
+
+    pub(crate) fn budget_view(&self, budget: Option<u64>) -> Result<BudgetView> {
+        self.inner.budget_view(budget)
+    }
+
+    pub(crate) fn last_known_budget_view(&self, budget: Option<u64>) -> BudgetView {
+        let snapshot = self.snapshot();
+        BudgetView::new(
+            Recorded::of(self.inner.committed_from(snapshot.credits), &snapshot),
+            self.pending(),
+            &ClaimSummary::default(),
+            budget,
+        )
+    }
+
+    /// Retries queued writes when the ledger is unhealthy and a retry is due; returns whether it is healthy.
+    pub fn recover_if_unhealthy(&self) -> bool {
+        if self.healthy() {
+            return true;
+        }
+        if !self.inner.recovery_due(RECOVERY_INTERVAL) {
+            return false;
+        }
+        let written = self.inner.write_queued(None, None, self.inner.deadline());
+        self.inner.note_write(&written);
+        written.is_ok() && self.healthy()
+    }
+
+    pub(crate) fn committed_credits(&self) -> u64 {
+        self.inner.committed_from(self.snapshot().credits)
+    }
+
+    /// Credits in rows that wait in the write queue.
+    pub fn queued_credits(&self) -> u64 {
+        self.inner.queued_credits()
+    }
+
+    pub(crate) fn queued_oldest_secs(&self) -> Option<u64> {
+        self.inner.queued_oldest_secs()
+    }
+
+    /// Totals across every row in the current chain.
+    pub fn totals(&self) -> Result<Totals> {
+        self.inner
+            .with_chain(false, self.inner.deadline(), |chain, _| {
+                Ok(chain.cursor.totals.clone())
+            })
+    }
+
+    pub(crate) fn snapshot(&self) -> Totals {
+        self.inner.snapshot()
+    }
+
+    /// Credits this process holds for calls in flight.
+    pub fn pending(&self) -> u64 {
+        self.inner.pending_credits()
+    }
+
+    /// Whether the ledger can record calls and check the budget right now.
+    pub fn healthy(&self) -> bool {
+        self.inner.is_healthy()
+    }
+
+    pub(crate) fn last_fault(&self) -> Option<String> {
+        self.inner.last_fault()
+    }
+
+    pub(crate) fn fault_remedy(&self) -> &'static str {
+        if self.inner.reservation_fault() {
+            "The reservation file calls.reservations.jsonl, which shares held credits between ownserp processes, could not be read or written, so paid calls are refused. If it is damaged, an operator runs `ownserp audit clear-reservations --yes`, or deletes the file by hand; otherwise check the ledger directory's permissions and free space. Readiness returns on the next check once the file can be read and written."
+        } else {
+            "Run `ownserp audit verify` on the server's ledger: it names the ledger's state and the exact next step, and `ownserp doctor` names the path. Common causes are directory permissions, a full disk, or a damaged hash chain. Readiness returns once the ledger writes again."
+        }
+    }
+
+    /// Rows this process could not write.
+    pub fn lost(&self) -> u64 {
+        self.inner.lost()
+    }
+
+    pub(crate) fn lost_credits(&self) -> u64 {
+        self.inner.lost_credits()
+    }
+
+    /// Rows that wait in the write queue.
+    pub fn queued(&self) -> u64 {
+        self.inner.queued_len() as u64
+    }
+
+    /// Path of the ledger file.
+    pub fn path(&self) -> &Path {
+        self.inner.path()
+    }
+
+    /// Writes every queued row; fails when any work is left unfinished.
+    pub fn flush(&self) -> Result<()> {
+        if !self.inner.has_work() {
+            self.inner.wait_for_writer()?;
+            if !self.inner.has_work() {
+                return Ok(());
+            }
+        }
+        let written = self.inner.write_queued(None, None, self.inner.deadline());
+        self.inner.note_write(&written);
+        written?;
+        self.inner
+            .unfinished_work()
+            .map_or(Ok(()), |left| Err(Error::Ledger(left)))
+    }
+}
+
+/// Path of the ledger file inside the ledger directory.
+pub fn ledger_file_path(ledger_dir: &Path) -> PathBuf {
+    ledger_dir.join(LEDGER_FILE)
+}
+
+/// Path of the key file that keys the argument hashes.
+pub fn args_key_path(ledger_dir: &Path) -> PathBuf {
+    ledger_dir.join(ARGS_KEY_FILE)
+}
+
+fn ledger_stem() -> &'static str {
+    LEDGER_FILE.split('.').next().unwrap_or(LEDGER_FILE)
+}
+
+fn guard<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    match mutex.lock() {
+        Ok(guarded) => guarded,
+        Err(poisoned) => poisoned.into_inner(),
+    }
+}
+
+fn record_credits(record: &CallRecord) -> u32 {
+    record.credits_actual.unwrap_or(record.credits_estimated)
+}
+
+fn unix_seconds() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|value| value.as_secs())
+        .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Barrier;
+
+    use super::chain::WriteFault;
+    use super::reservations::Claim;
+    use super::testing::{
+        append_claim, append_raw, busy_ledger, exclusive_holder, expired_stamp,
+        finishes_under_a_held_lock, inject, open_pair, plant_claim, record, record_cost,
+        run_behind_blocked_writer,
+    };
+    use super::*;
+    use crate::scratch_dir::ScratchDir;
+
+    fn refusal(outcome: Result<Reservation>) -> (String, &'static str) {
+        match outcome {
+            Err(error @ Error::BudgetRefused(_)) => (error.to_string(), error.remedy()),
+            other => panic!("a budget refusal: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_budget_refusal_splits_its_count_and_names_its_cause() {
+        let scratch = ScratchDir::new("ledger-refusal-causes");
+        let path = scratch.join("calls.jsonl");
+        let ledger = Ledger::open(&path).expect("ledger");
+        ledger.append(record_cost(2)).expect("spend two");
+        plant_claim(&path, "elsewhere", 5, reservations::unix_millis());
+        let (message, elsewhere) = refusal(ledger.reserve(4, 10));
+        assert!(message.contains("held by other processes: "), "{message}");
+        assert!(
+            message.contains(
+                "(2 recorded or expired, 0 held by calls in flight in this process, 5 held by other processes"
+            ),
+            "{message}"
+        );
+        assert!(message.contains("expires in"), "{message}");
+        assert!(message.contains("already spent or reserved in this ledger chain"));
+        std::fs::remove_file(reservations::board_path(&path)).expect("drop the claim");
+        let held = ledger.reserve(6, 10).expect("six of the eight left");
+        let (message, here) = refusal(ledger.reserve(4, 10));
+        assert!(message.contains("held by this process: "), "{message}");
+        assert!(!message.contains("expires in"), "{message}");
+        drop(held);
+        let (message, spent) = refusal(ledger.reserve(9, 10));
+        assert!(message.contains("ledger chain spent: "), "{message}");
+        assert!(message.contains("9 more"), "{message}");
+        assert!(spent.contains("raises session_budget_credits"), "{spent}");
+        assert_ne!(elsewhere, here);
+        assert_ne!(here, spent);
+        assert!(elsewhere.contains("Wait the seconds"), "{elsewhere}");
+        drop(ledger);
+    }
+
+    #[test]
+    fn the_budget_view_counts_what_reserve_counts() {
+        let scratch = ScratchDir::new("ledger-budget-view");
+        let path = scratch.join("calls.jsonl");
+        let (first, second) = open_pair(&path);
+        first.append(record_cost(1)).expect("spend one");
+        let held_here = second.reserve(2, 20).expect("held here");
+        let held_elsewhere = first.reserve(3, 20).expect("held elsewhere");
+        let killed = Claim {
+            owner: "killed".to_owned(),
+            credits: 6,
+            ts_unix_ms: expired_stamp(),
+        };
+        append_claim(&path, &killed);
+        let view = second.budget_view(Some(20)).expect("view");
+        assert_eq!(
+            (
+                view.recorded,
+                view.held_here,
+                view.held_elsewhere,
+                view.expired_elsewhere
+            ),
+            (1, 2, 3, 6)
+        );
+        assert_eq!(view.remaining, Some(8));
+        assert!(view.soonest_expiry_secs.is_some());
+        assert!(
+            matches!(second.reserve(9, 20), Err(Error::BudgetRefused(_))),
+            "9 does not fit the 8 the view shows"
+        );
+        let fits = second
+            .reserve(8, 20)
+            .expect("8 fits the 8 the view shows, with the expired claim counted once");
+        let after = second.budget_view(Some(20)).expect("view");
+        assert_eq!(
+            (
+                after.recorded,
+                after.abandoned,
+                after.expired_elsewhere,
+                after.remaining
+            ),
+            (7, 6, 0, Some(0))
+        );
+        assert_eq!(second.budget_view(None).expect("view").remaining, None);
+        drop((fits, held_here, held_elsewhere));
+        drop((first, second));
+    }
+
+    #[test]
+    fn a_spent_refusal_names_the_abandoned_credits_in_its_count() {
+        let scratch = ScratchDir::new("ledger-refusal-abandoned");
+        let path = scratch.join("calls.jsonl");
+        let ledger = Ledger::open(&path).expect("ledger");
+        ledger.append(record_cost(1)).expect("spend one");
+        plant_claim(&path, "killed", 6, expired_stamp());
+        drop(
+            ledger
+                .reserve(1, 10)
+                .expect("the reservation records the claim"),
+        );
+        let (message, remedy) = refusal(ledger.reserve(4, 10));
+        assert!(message.contains("ledger chain spent: "), "{message}");
+        assert!(message.contains("(7 recorded or expired, "), "{message}");
+        assert!(
+            message.contains(
+                "; 6 of the recorded credits are abandoned rows from calls that never finished"
+            ),
+            "{message}"
+        );
+        assert!(
+            remedy.contains("only `ownserp audit rotate` clears them"),
+            "{remedy}"
+        );
+        let totals = ledger.totals().expect("totals");
+        assert_eq!(
+            (totals.calls, totals.credits),
+            (1, 7),
+            "an abandoned row adds credits, not a call"
+        );
+        drop(ledger);
+    }
+
+    #[test]
+    fn a_damaged_reservation_file_at_open_reads_not_ready_until_it_is_removed() {
+        let scratch = ScratchDir::new("ledger-open-damaged-board");
+        let path = scratch.join("calls.jsonl");
+        std::fs::write(reservations::board_path(&path), b"{not a record}\n").expect("damage");
+        let ledger = Ledger::open(&path).expect("the chain itself opens");
+        assert!(
+            !ledger.healthy(),
+            "a board fault seen at open must show in readiness"
+        );
+        let fault = ledger.last_fault().expect("the fault is kept");
+        assert!(
+            fault.contains("calls.reservations.jsonl is damaged"),
+            "{fault}"
+        );
+        assert!(ledger.fault_remedy().contains("audit clear-reservations"));
+        std::fs::remove_file(reservations::board_path(&path)).expect("remove");
+        assert!(ledger.recover_if_unhealthy(), "a removed file heals");
+        drop(ledger);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_client_facing_ledger_error_names_the_file_not_its_path() {
+        use std::os::unix::fs::symlink;
+        let scratch = ScratchDir::new("ledger-error-label");
+        let path = scratch.join("calls.jsonl");
+        let ledger = Ledger::open(&path).expect("ledger");
+        let saved = path.with_extension("saved");
+        std::fs::rename(&path, &saved).expect("move the ledger aside");
+        symlink(&saved, &path).expect("plant a link");
+        let full = scratch.path().display().to_string();
+        for message in [
+            ledger
+                .reserve(1, 10)
+                .expect_err("a link is refused")
+                .to_string(),
+            ledger.totals().expect_err("a link is refused").to_string(),
+            ledger
+                .budget_view(Some(10))
+                .expect_err("a link is refused")
+                .to_string(),
+        ] {
+            assert!(message.contains("calls.jsonl"), "{message}");
+            assert!(!message.contains(&full), "{message}");
+        }
+        assert!(
+            ledger
+                .last_fault()
+                .is_some_and(|fault| !fault.contains(&full)),
+            "{:?}",
+            ledger.last_fault()
+        );
+        drop(ledger);
+    }
+
+    #[test]
+    fn the_budget_view_and_the_reserve_that_records_an_expired_claim_agree() {
+        let scratch = ScratchDir::new("ledger-budget-view-abandoned");
+        let path = scratch.join("calls.jsonl");
+        let ledger = Ledger::open(&path).expect("ledger");
+        ledger.append(record_cost(1)).expect("spend one");
+        plant_claim(&path, "killed", 6, expired_stamp());
+        let before = ledger.budget_view(Some(10)).expect("view");
+        assert_eq!(
+            (before.recorded, before.expired_elsewhere, before.remaining),
+            (1, 6, Some(3))
+        );
+        let held = ledger
+            .reserve(3, 10)
+            .expect("the 3 credits the view shows must fit");
+        let after = ledger.budget_view(Some(10)).expect("view");
+        assert_eq!(
+            (
+                after.recorded,
+                after.held_here,
+                after.expired_elsewhere,
+                after.remaining
+            ),
+            (7, 3, 0, Some(0))
+        );
+        drop(held);
+        drop(ledger);
+    }
+
+    #[test]
+    fn a_dropped_pending_row_waits_in_the_queue_instead_of_vanishing() {
+        let scratch = ScratchDir::new("ledger-pending-row");
+        let path = scratch.join("calls.jsonl");
+        let ledger = Ledger::open(&path).expect("ledger");
+        let held = ledger.reserve(3, 10).expect("reservation");
+        let pending = ledger.pending_row(record_cost(3), Some(held));
+        ledger.inner.flusher.store(true, Ordering::Release);
+        drop(pending);
+        assert_eq!(ledger.queued(), 1, "the row waits to be written");
+        assert_eq!(ledger.pending(), 0, "its hold moved to the queue");
+        assert_eq!(ledger.committed_credits(), 3, "the credits still count");
+        ledger.inner.flusher.store(false, Ordering::Release);
+        ledger.flush().expect("flush");
+        assert_eq!(verify(&path).expect("chain verifies"), 1);
+        assert_eq!(ledger.lost(), 0);
+        drop(ledger);
+    }
+
+    #[test]
+    fn the_fault_remedy_names_the_file_that_failed() {
+        let scratch = ScratchDir::new("ledger-fault-remedy");
+        let path = scratch.join("calls.jsonl");
+        let ledger = Ledger::open(&path).expect("ledger");
+        std::fs::write(reservations::board_path(&path), b"{not a record}\n").expect("damage");
+        assert!(ledger.reserve(1, 10).is_err());
+        assert!(ledger.fault_remedy().contains("audit clear-reservations"));
+        std::fs::remove_file(reservations::board_path(&path)).expect("remove");
+        assert!(ledger.recover_if_unhealthy());
+        append_raw(&path, b"{not a row}\n");
+        assert!(ledger.reserve(1, 10).is_err());
+        assert!(ledger.fault_remedy().contains("ownserp audit verify"));
+        drop(ledger);
+    }
+
+    #[test]
+    fn every_ledger_file_name_comes_from_one_constant() {
+        let dir = Path::new("ledger");
+        let ledger = ledger_file_path(dir);
+        assert_eq!(ledger, dir.join("calls.jsonl"));
+        assert_eq!(
+            reservations::board_path(&ledger),
+            dir.join("calls.reservations.jsonl")
+        );
+        assert_eq!(args_key_path(dir), dir.join("args.key"));
+        assert_eq!(ledger_stem(), "calls");
+    }
+
+    #[test]
+    fn two_handles_open_on_one_path() {
+        let scratch = ScratchDir::new("ledger-shared-open");
+        let path = scratch.join("calls.jsonl");
+        let (first, second) = open_pair(&path);
+        assert_eq!(second.totals().expect("totals").calls, 0);
+        drop((first, second));
+    }
+
+    #[test]
+    fn interleaved_appends_give_a_contiguous_chain() {
+        let scratch = ScratchDir::new("ledger-interleaved");
+        let path = scratch.join("calls.jsonl");
+        let (first, second) = open_pair(&path);
+        let one = first.append(record()).expect("first row");
+        let two = second.append(record()).expect("second row");
+        let three = first.append(record()).expect("third row");
+        let four = second.append(record()).expect("fourth row");
+        assert_eq!((one.seq, two.seq, three.seq, four.seq), (1, 2, 3, 4));
+        assert_eq!(two.prev, one.hash);
+        assert_eq!(three.prev, two.hash);
+        assert_eq!(four.prev, three.hash);
+        drop((first, second));
+        assert_eq!(verify(&path).expect("chain verifies"), 4);
+    }
+
+    #[test]
+    fn totals_include_rows_written_by_another_handle() {
+        let scratch = ScratchDir::new("ledger-shared-totals");
+        let path = scratch.join("calls.jsonl");
+        let (first, second) = open_pair(&path);
+        first.append(record()).expect("first row");
+        second.append(record()).expect("second row");
+        second.append(record()).expect("third row");
+        assert_eq!(first.totals().expect("first totals").calls, 3);
+        assert_eq!(second.totals().expect("second totals").calls, 3);
+        drop((first, second));
+    }
+
+    #[test]
+    fn a_budget_spent_through_one_handle_refuses_the_other() {
+        let scratch = ScratchDir::new("ledger-shared-budget");
+        let path = scratch.join("calls.jsonl");
+        let (first, second) = open_pair(&path);
+        let held = first.reserve(8, 10).expect("reservation");
+        first
+            .append_reserved(record_cost(8), Some(held))
+            .expect("append");
+        assert!(
+            second.reserve(3, 10).is_err(),
+            "8 already written and 3 more passes a budget of 10"
+        );
+        assert!(second.reserve(2, 10).is_ok(), "2 still fits a budget of 10");
+        drop((first, second));
+    }
+
+    #[test]
+    fn eight_threads_append_one_chain() {
+        let scratch = ScratchDir::new("ledger-threads");
+        let path = scratch.join("calls.jsonl");
+        let workers: Vec<_> = (0..8)
+            .map(|_| {
+                let path = path.clone();
+                std::thread::spawn(move || {
+                    let ledger = Ledger::open(&path).expect("handle");
+                    for _ in 0..50 {
+                        ledger.append(record()).expect("append");
+                    }
+                    ledger
+                })
+            })
+            .collect();
+        let handles: Vec<Ledger> = workers
+            .into_iter()
+            .map(|worker| worker.join().expect("join"))
+            .collect();
+        for ledger in &handles {
+            assert_eq!(ledger.totals().expect("totals").calls, 400);
+        }
+        assert_eq!(verify(&path).expect("chain verifies"), 400);
+        let text = std::fs::read_to_string(&path).expect("read the ledger");
+        let mut seqs: Vec<u64> = text
+            .lines()
+            .map(|line| serde_json::from_str::<LedgerRow>(line).expect("row").seq)
+            .collect();
+        seqs.sort_unstable();
+        assert_eq!(seqs, (1..=400).collect::<Vec<u64>>());
+    }
+
+    #[test]
+    fn a_replaced_file_starts_a_new_chain_on_the_next_read() {
+        let scratch = ScratchDir::new("ledger-replaced");
+        let path = scratch.join("calls.jsonl");
+        let ledger = Ledger::open(&path).expect("ledger");
+        ledger.append(record()).expect("first row");
+        let replacement = path.with_extension("replacement");
+        std::fs::write(&replacement, b"").expect("replacement");
+        std::fs::rename(&replacement, &path).expect("swap in a new file");
+        assert_eq!(ledger.totals().expect("totals").calls, 0);
+        assert_eq!(ledger.append(record()).expect("append").seq, 1);
+        drop(ledger);
+    }
+
+    #[test]
+    fn a_snapshot_never_waits_for_the_file_lock() {
+        let scratch = ScratchDir::new("ledger-snapshot-fast");
+        let path = scratch.join("calls.jsonl");
+        let ledger = Ledger::open(&path).expect("ledger");
+        ledger.append(record()).expect("append");
+        let (totals, early) =
+            finishes_under_a_held_lock(exclusive_holder(&path), || ledger.snapshot());
+        assert_eq!(totals.calls, 1);
+        assert!(early, "the snapshot waited for a held file lock");
+        drop(ledger);
+    }
+
+    #[test]
+    fn a_snapshot_includes_rows_from_another_handle() {
+        let scratch = ScratchDir::new("ledger-snapshot-shared");
+        let path = scratch.join("calls.jsonl");
+        let (first, second) = open_pair(&path);
+        first.append(record()).expect("first row");
+        second.append(record()).expect("second row");
+        first.append(record()).expect("third row");
+        assert_eq!(first.snapshot().calls, 3);
+        assert_eq!(
+            first.snapshot().calls,
+            first.totals().expect("totals").calls
+        );
+        drop((first, second));
+    }
+
+    #[test]
+    fn a_snapshot_never_waits_for_the_state_mutex() {
+        let scratch = ScratchDir::new("ledger-snapshot-mutex");
+        let path = scratch.join("calls.jsonl");
+        let ledger = Ledger::open(&path).expect("ledger");
+        ledger.append(record()).expect("append");
+        let (totals, early) = run_behind_blocked_writer(&ledger, &path, || ledger.snapshot());
+        assert!(
+            early,
+            "the snapshot waited behind a thread that holds the state mutex"
+        );
+        assert_eq!(totals.calls, 1);
+        drop(ledger);
+    }
+
+    #[test]
+    fn threads_waiting_for_the_file_lock_do_not_queue_behind_each_other() {
+        let scratch = ScratchDir::new("ledger-lock-queue");
+        let path = scratch.join("calls.jsonl");
+        let wait = Duration::from_millis(300);
+        let ledger = Ledger::open_within(&path, wait).expect("ledger");
+        let holder = exclusive_holder(&path);
+        let start = Arc::new(Barrier::new(3));
+        let waiters: Vec<_> = (0..3)
+            .map(|_| {
+                let ledger = ledger.clone();
+                let start = Arc::clone(&start);
+                std::thread::spawn(move || {
+                    start.wait();
+                    let began = Instant::now();
+                    (ledger.totals().is_err(), began.elapsed())
+                })
+            })
+            .collect();
+        let finished: Vec<(bool, Duration)> = waiters
+            .into_iter()
+            .map(|waiter| waiter.join().expect("join"))
+            .collect();
+        let _ = holder.unlock();
+        for (failed, took) in finished {
+            assert!(failed, "a held lock must time out");
+            assert!(
+                took < wait * 3,
+                "a reader took {took:?}: it queued behind the others instead of giving up after its own {wait:?}"
+            );
+        }
+        drop(ledger);
+    }
+
+    #[test]
+    fn a_busy_ledger_stays_healthy() {
+        let scratch = ScratchDir::new("ledger-busy-healthy");
+        let path = scratch.join("calls.jsonl");
+        let (ledger, holder) = busy_ledger(&path);
+        let outcome = ledger.append(record());
+        let message = outcome.expect_err("a held lock must fail").to_string();
+        assert!(message.contains("busy"), "{message}");
+        let _ = holder.unlock();
+        assert!(ledger.healthy());
+        assert!(
+            ledger.reserve(1, 100).is_ok(),
+            "a busy lock must not latch the ledger as broken"
+        );
+        drop(ledger);
+    }
+
+    #[test]
+    fn dropping_a_reservation_never_waits_for_the_file_lock() {
+        let scratch = ScratchDir::new("ledger-settle-fast");
+        let path = scratch.join("calls.jsonl");
+        let ledger = Ledger::open(&path).expect("ledger");
+        ledger.append(record()).expect("append");
+        let reservation = ledger.reserve(1, 100).expect("reservation");
+        let ((), early) = run_behind_blocked_writer(&ledger, &path, || drop(reservation));
+        assert!(
+            early,
+            "dropping a reservation waited behind a held file lock"
+        );
+        drop(ledger);
+    }
+
+    #[test]
+    fn an_appended_call_releases_its_share_of_the_budget() {
+        let scratch = ScratchDir::new("ledger-settle-on-append");
+        let path = scratch.join("calls.jsonl");
+        let (first, second) = open_pair(&path);
+        first.append(record_cost(8)).expect("spend eight");
+        let reservation = first.reserve(1, 10).expect("reservation");
+        first
+            .append_reserved(record_cost(1), Some(reservation.clone()))
+            .expect("append the reserved call");
+        reservation.disarm();
+        drop(reservation);
+        assert!(
+            second.reserve(1, 10).is_ok(),
+            "a call that is already in the chain must not still hold a credit"
+        );
+        drop((first, second));
+    }
+
+    #[test]
+    fn a_reservation_is_settled_once_when_append_and_drop_both_finish() {
+        let scratch = ScratchDir::new("ledger-settle-once");
+        let path = scratch.join("calls.jsonl");
+        let ledger = Ledger::open(&path).expect("ledger");
+        let racing = ledger.reserve(5, 100).expect("first reservation");
+        let other = ledger.reserve(5, 100).expect("second reservation");
+        assert_eq!(ledger.pending(), 10);
+        let carried = racing.clone();
+        drop(racing);
+        let writer = {
+            let ledger = ledger.clone();
+            std::thread::spawn(move || ledger.append_reserved(record_cost(5), Some(carried)))
+        };
+        writer.join().expect("join").expect("append");
+        assert_eq!(
+            ledger.pending(),
+            5,
+            "the other call's hold must survive a dropped future"
+        );
+        drop(other);
+        assert_eq!(ledger.pending(), 0);
+        drop(ledger);
+    }
+
+    #[test]
+    fn a_foreign_file_is_refused_instead_of_emptied() {
+        let scratch = ScratchDir::new("ledger-foreign");
+        let path = scratch.join("calls.jsonl");
+        std::fs::write(&path, b"hello").expect("foreign file");
+        assert!(
+            Ledger::open(&path).is_err(),
+            "a file that is not a ledger must be refused"
+        );
+        assert_eq!(
+            std::fs::metadata(&path).expect("stat").len(),
+            5,
+            "a foreign file must be left as it was"
+        );
+    }
+
+    #[test]
+    fn two_handles_cannot_reserve_past_one_budget_at_once() {
+        let scratch = ScratchDir::new("ledger-overshoot");
+        let path = scratch.join("calls.jsonl");
+        let (first, second) = open_pair(&path);
+        let held = first.reserve(8, 10).expect("first reservation");
+        assert!(
+            matches!(second.reserve(8, 10), Err(Error::BudgetRefused(_))),
+            "a reservation held in one process must count in the other"
+        );
+        drop(held);
+        drop((first, second));
+    }
+
+    #[test]
+    fn a_latched_ledger_heals_once_a_write_succeeds() {
+        let scratch = ScratchDir::new("ledger-heal");
+        let path = scratch.join("calls.jsonl");
+        let ledger = Ledger::open(&path).expect("ledger");
+        inject(&ledger, WriteFault::Sync);
+        assert!(ledger.append(record()).is_err());
+        assert!(!ledger.healthy());
+        let fault = ledger.last_fault().expect("the fault text is kept");
+        assert!(fault.contains("syncing"), "{fault}");
+        assert!(
+            ledger.reserve(1, 100).is_ok(),
+            "reserve heals the ledger first"
+        );
+        assert!(ledger.healthy());
+        assert_eq!(ledger.last_fault(), None);
+        assert_eq!(ledger.queued(), 0, "the heal flushes the queue");
+        assert_eq!(verify(&path).expect("chain verifies"), 1);
+        drop(ledger);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_heal_is_tried_at_most_once_per_interval() {
+        use std::os::unix::fs::symlink;
+        let scratch = ScratchDir::new("ledger-heal-rate");
+        let path = scratch.join("calls.jsonl");
+        let ledger = Ledger::open(&path).expect("ledger");
+        let saved = path.with_extension("saved");
+        std::fs::rename(&path, &saved).expect("move the ledger aside");
+        symlink(&saved, &path).expect("plant a link");
+        assert!(ledger.append(record()).is_err());
+        assert!(
+            !ledger.recover_if_unhealthy(),
+            "the link still blocks the write"
+        );
+        std::fs::remove_file(&path).expect("remove the link");
+        std::fs::rename(&saved, &path).expect("restore the ledger");
+        assert!(
+            !ledger.recover_if_unhealthy(),
+            "a second try inside the interval is skipped"
+        );
+        ledger.inner.forget_last_recovery();
+        assert!(
+            ledger.recover_if_unhealthy(),
+            "a try once the interval has passed heals"
+        );
+        assert_eq!(verify(&path).expect("chain verifies"), 1);
+        drop(ledger);
+    }
+
+    #[test]
+    fn a_damaged_chain_seen_by_reserve_marks_the_ledger_unhealthy() {
+        let scratch = ScratchDir::new("ledger-reserve-fault");
+        let path = scratch.join("calls.jsonl");
+        let ledger = Ledger::open(&path).expect("ledger");
+        ledger.append(record()).expect("row");
+        append_raw(&path, b"{not a row}\n");
+        assert!(ledger.reserve(1, 100).is_err());
+        assert!(
+            !ledger.healthy(),
+            "a fault found by reserve must show in readiness"
+        );
+        drop(ledger);
+    }
+
+    #[test]
+    fn committed_credits_count_actual_credits_and_the_queue() {
+        let scratch = ScratchDir::new("ledger-committed");
+        let path = scratch.join("calls.jsonl");
+        let (ledger, holder) = busy_ledger(&path);
+        let _ = holder.unlock();
+        let mut billed = record_cost(5);
+        billed.credits_actual = Some(2);
+        ledger.append(billed).expect("append");
+        assert_eq!(ledger.committed_credits(), 2);
+        let holder = exclusive_holder(&path);
+        assert!(ledger.append(record_cost(3)).is_err());
+        assert_eq!(ledger.committed_credits(), 5);
+        let _ = holder.unlock();
+        drop(ledger);
+    }
+
+    #[test]
+    fn a_reservation_holds_the_budget_until_it_drops() {
+        let scratch = ScratchDir::new("ledger-reserve");
+        let path = scratch.join("calls.jsonl");
+        let ledger = Ledger::open(&path).expect("ledger");
+        let held = ledger.reserve(6, 10).expect("first reservation");
+        assert!(
+            ledger.reserve(6, 10).is_err(),
+            "6 plus 6 passes a budget of 10"
+        );
+        drop(held);
+        assert!(ledger.reserve(6, 10).is_ok(), "the budget frees on drop");
+        drop(ledger);
+    }
+
+    #[test]
+    fn flush_voids_a_dropped_reservation_when_the_queue_is_empty() {
+        let scratch = ScratchDir::new("ledger-flush-board");
+        let path = scratch.join("calls.jsonl");
+        let ledger = Ledger::open(&path).expect("ledger");
+        let held = ledger.reserve(3, 100).expect("reservation");
+        let board = reservations::board_path(&path);
+        ledger.inner.flusher.store(true, Ordering::Release);
+        drop(held);
+        assert!(board.exists(), "no background thread voided the claim");
+        ledger.flush().expect("flush");
+        assert!(!board.exists(), "flush must void a settled claim");
+        ledger.inner.flusher.store(false, Ordering::Release);
+        drop(ledger);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_file_system_failure_is_a_ledger_fault() {
+        use std::os::unix::fs::PermissionsExt;
+        let scratch = ScratchDir::new("ledger-io-fault");
+        let dir = scratch.join("ledger");
+        let path = dir.join("calls.jsonl");
+        let ledger = Ledger::open(&path).expect("ledger");
+        std::fs::remove_file(&path).expect("remove the ledger");
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o500)).expect("chmod");
+        let probe = dir.join("probe");
+        let writable_anyway = std::fs::File::create(&probe).is_ok();
+        let outcome = ledger.totals();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).expect("chmod");
+        if writable_anyway {
+            let _ = std::fs::remove_file(&probe);
+            return;
+        }
+        match outcome {
+            Err(Error::Ledger(message)) => {
+                assert!(message.contains("permission denied"), "{message}");
+                assert_eq!(Error::Ledger(message).code(), "ownserp.ledger_fault");
+            }
+            other => panic!("a refused open must be a ledger fault: {other:?}"),
+        }
+        drop(ledger);
+    }
+
+    #[test]
+    fn a_call_status_renders_the_stored_strings() {
+        assert_eq!(CallStatus::Ok.to_string(), "ok");
+        assert_eq!(CallStatus::Cache.to_string(), "cache");
+        let busy = Error::LedgerBusy("held".to_owned());
+        assert_eq!(
+            String::from(CallStatus::of_error(&busy)),
+            "error:ownserp.ledger_fault"
+        );
+    }
+}
