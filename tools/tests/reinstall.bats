@@ -24,13 +24,16 @@ fake_cargo() {
 target="${CARGO_TARGET_DIR:-$RI_ROOT/target}"
 case "$1" in
 metadata) printf "{\"target_directory\":\"%s\"}\n" "$target" ;;
-build)
+build | auditable)
 	profile=debug
+	previous=
 	for argument in "$@"; do
 		[ "$argument" != "--release" ] || profile=release
+		[ "$previous" != "--profile" ] || profile="$argument"
+		previous="$argument"
 	done
 	mkdir -p "$target/$profile"
-	printf "#!/bin/sh\necho ownserp 9.9.9\n" >"$target/$profile/ownserp"
+	printf "#!/bin/sh\necho ownserp 9.9.9\nexit ${FAKE_BINARY_EXIT:-0}\n" >"$target/$profile/ownserp"
 	chmod "${FAKE_BINARY_MODE:-755}" "$target/$profile/ownserp"
 	;;
 esac'
@@ -289,9 +292,80 @@ fake_tree() {
 	[ -z "$(find "$install" -name '.ownserp.new.*')" ]
 }
 
+@test "reinstall reads a stale-days value with a leading zero as a decimal number" {
+	local days shown
+	for days in 08 010; do
+		shown="${days#0}"
+		mkdir -p "$BUILD/debug"
+		printf 'x\n' >"$BUILD/debug/old.rlib"
+		age "$BUILD/debug"
+		run reinstall_run --prune-only --stale-days "$days"
+		[ "$status" -eq 0 ]
+		[[ "$output" == *"dropping debug; nothing has touched it for $shown days"* ]]
+		[ ! -e "$BUILD/debug" ]
+	done
+}
+
+@test "reinstall keeps the installed binary and reports no success when the new one cannot run" {
+	local install="$BATS_TEST_TMPDIR/bin"
+	mkdir -p "$install"
+	printf 'previous\n' >"$install/ownserp"
+	FAKE_BINARY_EXIT=1 run reinstall_run --skip-gate --keep-build --dir "$install"
+	[ "$status" -eq 1 ]
+	[[ "$output" == *"the built binary cannot run: --version failed"* ]]
+	[[ "$output" != *"[SUCCESS] installed"* ]]
+	[ "$(<"$install/ownserp")" = "previous" ]
+	[ -z "$(find "$install" -name '.ownserp.new.*')" ]
+}
+
 @test "reinstall refuses a build that produced no binary" {
 	printf '#!/bin/sh\necho "cargo $*" >>"$CALL_LOG"\ncase "$1" in metadata) printf "{\\"target_directory\\":\\"%%s\\"}\\n" "$RI_ROOT/target" ;; esac\n' >"$FAKE_BIN/cargo"
 	run reinstall_run --skip-gate --keep-build --dir "$BATS_TEST_TMPDIR/bin"
 	[ "$status" -eq 1 ]
 	[[ "$output" == *"the build did not produce $RI_ROOT/target/release/ownserp"* ]]
+}
+
+@test "reinstall --dist builds the dist profile with cargo auditable and installs it" {
+	local install="$BATS_TEST_TMPDIR/bin"
+	fake_tool cargo-auditable 'exit 0'
+	run reinstall_run --dist --skip-gate --keep-build --dir "$install"
+	[ "$status" -eq 0 ]
+	grep -qx 'cargo auditable build --profile dist --locked --bin ownserp' "$CALL_LOG"
+	[ -x "$BUILD/dist/ownserp" ]
+	[ -x "$install/ownserp" ]
+}
+
+@test "reinstall --dist stops before the gate when cargo-auditable is missing, and prune-only does not need it" {
+	local bare="$BATS_TEST_TMPDIR/bare"
+	link_tools "$bare" awk date dirname du find head jq sed sort stat
+	PATH="$FAKE_BIN:$bare" run "$BASH" "$RI_ROOT/tools/reinstall.sh" --dist
+	[ "$status" -eq 1 ]
+	[[ "$output" == *"cargo-auditable is not installed; run: cargo install --locked cargo-auditable"* ]]
+	[ ! -e "$CALL_LOG" ]
+	PATH="$FAKE_BIN:$bare" run "$BASH" "$RI_ROOT/tools/reinstall.sh" --dist --prune-only
+	[ "$status" -eq 0 ]
+}
+
+@test "reinstall refuses --debug together with --dist" {
+	local first second
+	for first in --debug --dist; do
+		second=--dist
+		[ "$first" = --debug ] || second=--debug
+		run --separate-stderr reinstall_run "$first" "$second"
+		[ "$status" -eq 2 ]
+		[[ "$stderr" == *"choose one of --debug or --dist"* ]]
+	done
+	[ ! -e "$CALL_LOG" ]
+}
+
+@test "reinstall builds with the toolchain that rust-toolchain.toml pins" {
+	local pinned="$BATS_TEST_TMPDIR/pinned"
+	mkdir -p "$pinned"
+	printf '[toolchain]\nchannel = "9.9.9"\n' >"$RI_ROOT/rust-toolchain.toml"
+	printf '#!/bin/sh\necho "pinned cargo $1" >>"$CALL_LOG"\nexec "%s/cargo" "$@"\n' "$FAKE_BIN" >"$pinned/cargo"
+	chmod +x "$pinned/cargo"
+	fake_tool rustup 'echo "'"$pinned"'/cargo"'
+	run reinstall_run --skip-gate --keep-build --dir "$BATS_TEST_TMPDIR/bin"
+	[ "$status" -eq 0 ]
+	grep -qx 'pinned cargo build' "$CALL_LOG"
 }

@@ -18,7 +18,11 @@ OLD_DIR=""
 TARGETS=()
 BUILT=()
 SKIPPED=()
+PREPARING=0
 cleanup() {
+	if [[ $PREPARING -eq 1 ]]; then
+		log_line FAILED "prepare stopped before it finished; undo the partial change with: git checkout -- ."
+	fi
 	if [[ -n "$STAGE" ]]; then
 		rm -rf "$STAGE"
 	fi
@@ -56,7 +60,8 @@ Everything runs on this machine. Nothing is committed, pushed, or published.
                    folder, and swap it into dist/ only when every step worked,
                    with dist/COMMIT naming the commit it was built from,
                    write the CycloneDX SBOM with the host binary and build
-                   the MCPB bundle, list both in sha256.sum, sign sha256.sum
+                   the MCPB bundle, list both and the installers dist leaves
+                   out in sha256.sum, sign sha256.sum
                    with minisign when the key is present, and, after the
                    swap, install the host binary into ~/.local/bin (override
                    with OWNSERP_INSTALL_DIR).
@@ -134,8 +139,8 @@ while [[ $# -gt 0 ]]; do
 done
 
 [[ -n "$MODE" ]] || usage_error "choose --prepare, --package, or --tag"
-require_tool cargo "install Rust from https://rustup.rs"
-require_tool jq "run: brew install jq"
+require_cargo
+require_jq
 
 CURRENT="$(workspace_version "$REPO")"
 [[ "$CURRENT" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || die "could not read the workspace version, got: $CURRENT"
@@ -178,16 +183,13 @@ prepare() {
 		log_line INFO "dry run: would add the CHANGELOG heading ## [$new] - $date, move the [Unreleased] notes under it, and add its compare link"
 		return 0
 	fi
-	trap 'log_line FAILED "prepare stopped before it finished; undo the partial change with: git checkout -- ."' ERR
+	PREPARING=1
 	stamp_version "$REPO" "$CURRENT" "$new"
 	cargo metadata --format-version 1 >/dev/null
 	insert_changelog_heading "$REPO" "$new" "$date"
 	add_changelog_link "$REPO" "$new" "$CURRENT"
-	if ! (verify_version_stamps "$REPO" "$new"); then
-		log_line FAILED "the version stamp did not reach every file; undo with: git checkout -- ."
-		exit 1
-	fi
-	trap - ERR
+	verify_version_stamps "$REPO" "$new"
+	PREPARING=0
 	log_line SUCCESS "prepared $new"
 	log_line INFO "next: write the CHANGELOG entries, commit on a release branch, and merge into main"
 }
@@ -226,7 +228,7 @@ require_package_tools() {
 	require_tool cargo-zigbuild "run: cargo install --locked cargo-zigbuild"
 	require_tool zig "run: brew install zig"
 	require_tool zip "run: brew install zip"
-	require_tool jq "run: brew install jq"
+	require_jq
 	require_tool tar "install tar"
 }
 
@@ -266,7 +268,7 @@ build_targets() {
 	[[ ${#BUILT[@]} -gt 0 ]] || die "no target built"
 	dist build --tag="v$CURRENT" --artifacts=global --no-local-paths
 	find target/distrib -maxdepth 1 -type f -exec cp -p {} "$OUT_DIR"/ \;
-	[[ -f "$OUT_DIR/sha256.sum" ]] || die "missing $OUT_DIR/sha256.sum; dist did not produce the installer checksums"
+	list_installer_checksums "$OUT_DIR"
 	if ((${#SKIPPED[@]})); then
 		log_line WARNING "skipped targets: ${SKIPPED[*]}"
 		log_line WARNING "the installers and formula still name every target; build the skipped ones on their own host before publishing"
@@ -325,7 +327,7 @@ swap_dist() {
 }
 
 install_host_binary() {
-	local host="$1" archive install_dir stage installed_binary
+	local host="$1" archive install_dir stage installed_binary version_line
 	archive="$DIST_DIR/ownserp-$host.tar.gz"
 	if [[ "$host" == *windows* || ! -f "$archive" ]]; then
 		log_line WARNING "no host archive for $host; the local binary was not replaced"
@@ -341,10 +343,12 @@ install_host_binary() {
 	installed_binary="$(mktemp "$install_dir/.ownserp.new.XXXXXX")"
 	TEMP_FILES+=("$installed_binary")
 	install -m 0755 "$stage/ownserp-$host/ownserp" "$installed_binary"
+	version_line="$("$installed_binary" --version)" ||
+		die "the $host binary cannot run: --version failed, so $install_dir/ownserp was not replaced"
 	mv -f "$installed_binary" "$install_dir/ownserp"
 	rm -rf "$stage"
 	STAGE=""
-	log_line SUCCESS "installed $("$install_dir/ownserp" --version) to $install_dir/ownserp"
+	log_line SUCCESS "installed $version_line to $install_dir/ownserp"
 }
 
 package() {

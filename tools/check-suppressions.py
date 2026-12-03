@@ -2,6 +2,7 @@ import datetime
 import pathlib
 import re
 import sys
+import tomllib
 
 WARN_DAYS = 14
 CLEAR_STEPS = (
@@ -10,25 +11,35 @@ CLEAR_STEPS = (
 )
 
 
+def load_ignores(config_path):
+    try:
+        config = tomllib.loads(config_path.read_text(encoding="utf-8"))
+    except tomllib.TOMLDecodeError as error:
+        raise SystemExit(f"{config_path} is not valid TOML: {error}") from error
+    return config.get("advisories", {}).get("ignore", [])
+
+
+def entry_name(entry):
+    if isinstance(entry, str):
+        return entry
+    if isinstance(entry, dict) and (name := entry.get("id") or entry.get("crate")):
+        return str(name)
+    raise SystemExit(f"an ignore entry names no advisory and no crate: {entry!r}")
+
+
 def load_suppressions(deny_config):
     if not deny_config.is_file():
         raise SystemExit(f"no deny.toml at {deny_config}")
-    text = deny_config.read_text(encoding="utf-8")
     return [
-        (match.group(1), match.group(2))
-        for match in re.finditer(r'\{\s*id = "(RUSTSEC-[^"]+)"(.*?)\}', text, re.DOTALL)
+        (entry_name(entry), entry.get("reason", "") if isinstance(entry, dict) else "")
+        for entry in load_ignores(deny_config)
     ]
 
 
 def audit_ids(audit_config):
     if not audit_config.is_file():
         return set()
-    ignore_list = re.search(
-        r"ignore = \[(.*?)\]", audit_config.read_text(encoding="utf-8"), re.DOTALL
-    )
-    if ignore_list is None:
-        return set()
-    return set(re.findall(r'"(RUSTSEC-[^"]+)"', ignore_list.group(1)))
+    return {entry_name(entry) for entry in load_ignores(audit_config)}
 
 
 def main():
@@ -39,8 +50,8 @@ def main():
     soon_ids = []
     soonest_days = WARN_DAYS
     undated_ids = []
-    for advisory_id, suppression_body in suppressions:
-        recheck_date = re.search(r"by (\d{4}-\d{2}-\d{2})", suppression_body)
+    for advisory_id, reason in suppressions:
+        recheck_date = re.search(r"by (\d{4}-\d{2}-\d{2})", reason)
         if recheck_date is None:
             undated_ids.append(advisory_id)
             continue
@@ -64,7 +75,7 @@ def main():
             + CLEAR_STEPS
         )
 
-    advisory_ids = {advisory_id for advisory_id, _ in suppressions}
+    advisory_ids = {name for name, _ in suppressions if name.startswith("RUSTSEC-")}
     ignored_ids = audit_ids(root / ".cargo" / "audit.toml")
     if ignored_ids != advisory_ids:
         raise SystemExit(

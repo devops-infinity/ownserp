@@ -21,7 +21,7 @@ minimal_path() {
 
 @test "every script exits 2 with its usage on an unknown option" {
 	local script
-	for script in release reinstall install-hooks registry-auth npm-auth-setup publish-npm; do
+	for script in release reinstall install-local install-hooks registry-auth npm-auth-setup publish-npm; do
 		run --separate-stderr "$REPO/tools/$script.sh" --nonsense
 		[ "$status" -eq 2 ]
 		[ -z "$output" ]
@@ -179,6 +179,23 @@ EOF
 	[ "$(cat "$tree/token")" = "token-value" ]
 	[ "$(cat "$tree/token.arguments")" = "login github" ]
 	[[ "$output" != *"token-value"* ]]
+	[[ "$output" == *"store sessions on this machine; clear them with: docker logout ghcr.io and mcp-publisher logout"* ]]
+}
+
+@test "install-hooks --remove accepts a key that was never set and fails when git cannot unset it" {
+	local tree="$BATS_TEST_TMPDIR/unhook" code
+	mkdir -p "$tree/tools"
+	cp "$REPO/tools/lib.sh" "$REPO/tools/install-hooks.sh" "$tree/tools/"
+	fake_tool git 'exit "$FAKE_GIT_STATUS"'
+	for code in 0 5; do
+		FAKE_GIT_STATUS="$code" PATH="$FAKE_BIN:$PATH" run "$tree/tools/install-hooks.sh" --remove
+		[ "$status" -eq 0 ]
+		[[ "$output" == *"repository hooks removed"* ]]
+	done
+	FAKE_GIT_STATUS=4 PATH="$FAKE_BIN:$PATH" run "$tree/tools/install-hooks.sh" --remove
+	[ "$status" -eq 1 ]
+	[[ "$output" == *"could not unset core.hooksPath (git config exit 4)"* ]]
+	[[ "$output" != *"repository hooks removed"* ]]
 }
 
 hook_repository() {
@@ -345,7 +362,13 @@ publish)
 		exit 1
 	fi
 	;;
-view) [ -n "${FAKE_NPM_UNLISTED:-}" ] || echo 1.2.3 ;;
+view)
+	if [ -n "${FAKE_NPM_VIEW_ERROR:-}" ]; then
+		echo "$FAKE_NPM_VIEW_ERROR" >&2
+		exit 1
+	fi
+	[ -n "${FAKE_NPM_UNLISTED:-}" ] || echo 1.2.3
+	;;
 esac'
 	printf tarball >"$BATS_TEST_TMPDIR/expected.tgz"
 	EXPECTED_SHA_LINE="$(sha256_hex "$BATS_TEST_TMPDIR/expected.tgz")  devops-infinity-ownserp-1.2.3.tgz"
@@ -394,6 +417,19 @@ esac'
 	[ -f "$kept/devops-infinity-ownserp-1.2.3.tgz" ]
 	[[ "$output" == *"kept the published tarball in $kept"* ]]
 	[ -z "$(find "$PUBLISH_TMP" -name 'ownserp-npm-publish.*')" ]
+}
+
+@test "publish-npm ends with the last npm view error and no credential from it" {
+	publish_repository
+	publishing_npm
+	FAKE_NPM_VIEW_ERROR="npm error code E401 https://someone:url-pass@registry.example.test _authToken=npm_aaaaaaaaaa Bearer header-value" \
+		PUBLISH_POLL_ATTEMPTS=2 PUBLISH_POLL_DELAY=0 TMPDIR="$PUBLISH_TMP" PATH="$FAKE_BIN:$PATH" run "$PUBLISH_ROOT/tools/publish-npm.sh"
+	[ "$status" -eq 1 ]
+	[[ "$output" == *"the last npm view error: npm error code E401 https://[redacted]@registry.example.test _authToken=[redacted] Bearer [redacted]"* ]]
+	[[ "$output" != *"url-pass"* ]]
+	[[ "$output" != *"npm_aaaaaaaaaa"* ]]
+	[[ "$output" != *"header-value"* ]]
+	[ -z "$(find "$PUBLISH_TMP" -name 'ownserp-npm-view.*')" ]
 }
 
 @test "publish-npm refuses a poll setting that is not a whole number" {
@@ -500,6 +536,20 @@ fi'
 	[ "$status" -eq 1 ]
 	[[ "$output" == *"the token was not accepted, so $HOME/.npmrc is unchanged"* ]]
 	[[ "$output" != *"bad-token"* ]]
+	[ "$(<"$HOME/.npmrc")" = "registry=https://registry.npmjs.org/" ]
+	[ -z "$(find "$HOME" -maxdepth 1 -name '.npmrc.*')" ]
+}
+
+@test "npm-auth-setup leaves an npmrc it cannot read unchanged" {
+	[ "$(id -u)" -ne 0 ] || skip "root can read any file"
+	npm_auth_fake
+	printf 'registry=https://registry.npmjs.org/\n' >"$HOME/.npmrc"
+	chmod 000 "$HOME/.npmrc"
+	PATH="$FAKE_BIN:$PATH" run bash -c 'printf "good-token\n" | "$1"' _ "$REPO/tools/npm-auth-setup.sh"
+	chmod 600 "$HOME/.npmrc"
+	[ "$status" -eq 1 ]
+	[[ "$output" == *"could not read "*".npmrc, so it is unchanged"* ]]
+	[[ "$output" != *"good-token"* ]]
 	[ "$(<"$HOME/.npmrc")" = "registry=https://registry.npmjs.org/" ]
 	[ -z "$(find "$HOME" -maxdepth 1 -name '.npmrc.*')" ]
 }
@@ -796,14 +846,14 @@ CHANGES
 }
 
 @test "the release workflow builds the MCPB bundle from the Linux archive and lists it before signing" {
-	[ "$(workflow_step_line "Build the SBOM")" -lt "$(workflow_step_line "Build the MCPB bundle")" ]
+	[ "$(workflow_step_line "Check and list the SBOM")" -lt "$(workflow_step_line "Build the MCPB bundle")" ]
 	[ "$(workflow_step_line "Build the MCPB bundle")" -lt "$(workflow_step_line "Sign the checksums")" ]
 	local work="$BATS_TEST_TMPDIR/mcpb-work" script="$BATS_TEST_TMPDIR/mcpb-step.sh" stage="$BATS_TEST_TMPDIR/archive" expected
 	workflow_step_script "Build the MCPB bundle" >"$script"
 	[ -s "$script" ]
 	mkdir -p "$work/dist" "$work/mcpb" "$stage/ownserp-x86_64-unknown-linux-gnu" "$BATS_TEST_TMPDIR/runner"
 	printf '{"name": "ownserp"}\n' >"$work/mcpb/manifest.json"
-	printf '#!/bin/sh\necho ownserp\n' >"$stage/ownserp-x86_64-unknown-linux-gnu/ownserp"
+	printf '#!/bin/sh\necho "built binary ran" >>"$CALL_LOG"\n' >"$stage/ownserp-x86_64-unknown-linux-gnu/ownserp"
 	chmod 644 "$stage/ownserp-x86_64-unknown-linux-gnu/ownserp"
 	tar -czf "$work/dist/ownserp-x86_64-unknown-linux-gnu.tar.gz" -C "$stage" ownserp-x86_64-unknown-linux-gnu
 	printf '0000  ownserp-installer.sh\n' >"$work/dist/sha256.sum"
@@ -820,6 +870,8 @@ printf bundle >"$2"'
 	grep -qx "zip -qXr $work/dist/ownserp-1.2.3.mcpb manifest.json server" "$CALL_LOG"
 	grep -qx 'staged an executable server/ownserp' "$CALL_LOG"
 	grep -qx 'staged the manifest' "$CALL_LOG"
+	run grep -q '^built binary ran$' "$CALL_LOG"
+	[ "$status" -eq 1 ]
 	expected="$(sha256_hex "$work/dist/ownserp-1.2.3.mcpb")  ownserp-1.2.3.mcpb"
 	[ "$(<"$work/dist/ownserp-1.2.3.mcpb.sha256")" = "$expected" ]
 	[ "$(tail -n 1 "$work/dist/sha256.sum")" = "$expected" ]
@@ -870,13 +922,19 @@ esac'
 	[ ! -e "$SIGN_WORK/dist/minisign.pub" ]
 }
 
-@test "the release workflow builds the SBOM from the Linux archive and lists it before signing" {
-	[ "$(workflow_step_line "Build the installers")" -lt "$(workflow_step_line "Build the SBOM")" ]
-	[ "$(workflow_step_line "Build the SBOM")" -lt "$(workflow_step_line "Sign the checksums")" ]
-	[ "$(workflow_step_line "Sign the checksums")" -lt "$(workflow_step_line "Create or update the release")" ]
+release_job() {
+	awk '/^  [a-z-]+:$/ { job = $1 } job == "release:"' "$REPO/$WORKFLOW_FILE"
+}
+
+@test "the Linux x86_64 build leg writes the SBOM into the folder it uploads" {
+	grep -qxF "        if: matrix.target == 'x86_64-unknown-linux-gnu'" "$REPO/$WORKFLOW_FILE"
+	[ "$(workflow_step_line "Build the target")" -lt "$(workflow_step_line "Build the SBOM")" ]
+	[ "$(workflow_step_line "Build the SBOM")" -lt "$(workflow_step_line "Upload the target artifacts")" ]
+	[ "$(workflow_step_line "Upload the target artifacts")" -lt "$(grep -n -m 1 '^  release:$' "$REPO/$WORKFLOW_FILE" | cut -d: -f1)" ]
 	local work="$BATS_TEST_TMPDIR/sbom-work" script="$BATS_TEST_TMPDIR/sbom-step.sh" stage="$BATS_TEST_TMPDIR/archive" epoch
 	workflow_step_script "Build the SBOM" >"$script"
-	mkdir -p "$work/dist" "$stage/ownserp-x86_64-unknown-linux-gnu" "$BATS_TEST_TMPDIR/runner"
+	[ -s "$script" ]
+	mkdir -p "$work/target/distrib" "$stage/ownserp-x86_64-unknown-linux-gnu" "$BATS_TEST_TMPDIR/runner"
 	printf '# lock\n' >"$work/Cargo.lock"
 	GIT_COMMITTER_DATE="2026-01-02T03:04:05Z" commit_all "$work"
 	epoch="$(git -C "$work" log -1 --format=%ct)"
@@ -891,16 +949,115 @@ done
 printf '{"bomFormat":"CycloneDX","components":[{"name":"a"}]}\n' >"$out"
 BINARY
 	chmod +x "$stage/ownserp-x86_64-unknown-linux-gnu/ownserp"
-	tar -czf "$work/dist/ownserp-x86_64-unknown-linux-gnu.tar.gz" -C "$stage" ownserp-x86_64-unknown-linux-gnu
-	printf '0000  ownserp-installer.sh\n' >"$work/dist/sha256.sum"
+	tar -czf "$work/target/distrib/ownserp-x86_64-unknown-linux-gnu.tar.gz" -C "$stage" ownserp-x86_64-unknown-linux-gnu
+	TAG=v1.2.3 RUNNER_TEMP="$BATS_TEST_TMPDIR/runner" run bash -c 'cd "$1" && bash -eo pipefail "$2"' _ "$work" "$script"
+	[ "$status" -eq 0 ]
+	grep -qx "ownserp sbom --lockfile Cargo.lock --output target/distrib/ownserp-1.2.3.cdx.json epoch=$epoch" "$CALL_LOG"
+	[ -s "$work/target/distrib/ownserp-1.2.3.cdx.json" ]
+}
+
+@test "the installers step copies the downloaded SBOM into dist" {
+	local work="$BATS_TEST_TMPDIR/installers-work" script="$BATS_TEST_TMPDIR/installers-step.sh"
+	workflow_step_script "Build the installers" >"$script"
+	[ -s "$script" ]
+	mkdir -p "$work/target/distrib"
+	printf 'sbom\n' >"$work/target/distrib/ownserp-1.2.3.cdx.json"
+	fake_tool dist 'echo "dist $*" >>"$CALL_LOG"'
+	TAG=v1.2.3 PATH="$FAKE_BIN:$PATH" run bash -c 'cd "$1" && bash -e "$2"' _ "$work" "$script"
+	[ "$status" -eq 0 ]
+	[ "$(<"$work/dist/ownserp-1.2.3.cdx.json")" = "sbom" ]
+}
+
+sbom_check_run() {
+	SBOM_WORK="$BATS_TEST_TMPDIR/sbom-check-work"
+	local script="$BATS_TEST_TMPDIR/sbom-check-step.sh"
+	mkdir -p "$SBOM_WORK/dist"
+	printf '%s\n' "$1" >"$SBOM_WORK/dist/ownserp-1.2.3.cdx.json"
+	printf '0000  ownserp-installer.sh\n' >"$SBOM_WORK/dist/sha256.sum"
+	workflow_step_script "Check and list the SBOM" >"$script"
+	[ -s "$script" ]
 	if ! command -v sha256sum >/dev/null 2>&1; then
 		fake_tool sha256sum 'exec shasum -a 256 "$@"'
 	fi
-	TAG=v1.2.3 RUNNER_TEMP="$BATS_TEST_TMPDIR/runner" PATH="$FAKE_BIN:$PATH" run bash -c 'cd "$1" && bash -e "$2"' _ "$work" "$script"
+	TAG=v1.2.3 PATH="$FAKE_BIN:$PATH" run bash -c 'cd "$1" && bash -e "$2"' _ "$SBOM_WORK" "$script"
+}
+
+@test "the release job checks the SBOM and lists it before signing" {
+	command -v jq >/dev/null || skip "jq is not installed"
+	[ "$(workflow_step_line "Build the installers")" -lt "$(workflow_step_line "Check and list the SBOM")" ]
+	[ "$(workflow_step_line "Check and list the SBOM")" -lt "$(workflow_step_line "Sign the checksums")" ]
+	[ "$(workflow_step_line "Sign the checksums")" -lt "$(workflow_step_line "Create or update the release")" ]
+	sbom_check_run '{"bomFormat":"CycloneDX","components":[{"name":"a"}]}'
 	[ "$status" -eq 0 ]
-	grep -qx "ownserp sbom --lockfile Cargo.lock --output dist/ownserp-1.2.3.cdx.json epoch=$epoch" "$CALL_LOG"
-	[ "$(tail -n 1 "$work/dist/sha256.sum")" = "$(sha256_hex "$work/dist/ownserp-1.2.3.cdx.json")  ownserp-1.2.3.cdx.json" ]
-	[ "$(head -n 1 "$work/dist/sha256.sum")" = "0000  ownserp-installer.sh" ]
+	[ "$(tail -n 1 "$SBOM_WORK/dist/sha256.sum")" = "$(sha256_hex "$SBOM_WORK/dist/ownserp-1.2.3.cdx.json")  ownserp-1.2.3.cdx.json" ]
+	[ "$(head -n 1 "$SBOM_WORK/dist/sha256.sum")" = "0000  ownserp-installer.sh" ]
+}
+
+@test "the release job refuses an SBOM with no components and lists nothing" {
+	command -v jq >/dev/null || skip "jq is not installed"
+	sbom_check_run '{"bomFormat":"CycloneDX","components":[]}'
+	[ "$status" -eq 1 ]
+	[[ "$output" == *"::error::dist/ownserp-1.2.3.cdx.json is not a CycloneDX document with components"* ]]
+	[ "$(<"$SBOM_WORK/dist/sha256.sum")" = "0000  ownserp-installer.sh" ]
+}
+
+@test "the release job runs no built binary" {
+	local mentions
+	mentions="$(release_job | grep -E '/ownserp"?([[:space:]]|$)')"
+	[ "$mentions" = '          install -m 0755 "$TMP/ownserp-x86_64-unknown-linux-gnu/ownserp" "$TMP/server/ownserp"' ]
+}
+
+installer_list_run() {
+	local script="$BATS_TEST_TMPDIR/installer-list-step.sh"
+	workflow_step_script "List the installers in the checksums" >"$script"
+	[ -s "$script" ]
+	run bash -c 'cd "$1" && bash -e "$2"' _ "$INSTALLER_WORK" "$script"
+}
+
+installer_fixture() {
+	INSTALLER_WORK="$BATS_TEST_TMPDIR/installer-work"
+	INSTALLERS=(ownserp-installer.sh ownserp-installer.ps1 ownserp.rb ownserp-npm-package.tar.gz)
+	mkdir -p "$INSTALLER_WORK/tools" "$INSTALLER_WORK/dist"
+	cp "$REPO/tools/lib.sh" "$INSTALLER_WORK/tools/"
+	local name
+	for name in "${INSTALLERS[@]}"; do
+		printf '%s\n' "$name" >"$INSTALLER_WORK/dist/$name"
+	done
+	printf '0000 *ownserp-x86_64-unknown-linux-gnu.tar.gz\n' >"$INSTALLER_WORK/dist/sha256.sum"
+}
+
+@test "the release workflow lists every installer in sha256.sum once, before it signs" {
+	[ "$(workflow_step_line "Build the installers")" -lt "$(workflow_step_line "List the installers in the checksums")" ]
+	[ "$(workflow_step_line "List the installers in the checksums")" -lt "$(workflow_step_line "Sign the checksums")" ]
+	installer_fixture
+	installer_list_run
+	[ "$status" -eq 0 ]
+	local name
+	for name in "${INSTALLERS[@]}"; do
+		grep -qxF "$(sha256_hex "$INSTALLER_WORK/dist/$name")  $name" "$INSTALLER_WORK/dist/sha256.sum"
+	done
+	[ "$(grep -c . "$INSTALLER_WORK/dist/sha256.sum")" -eq 5 ]
+	installer_list_run
+	[ "$status" -eq 0 ]
+	[ "$(grep -c . "$INSTALLER_WORK/dist/sha256.sum")" -eq 5 ]
+}
+
+@test "the installer list adds no second line for an installer dist already lists" {
+	installer_fixture
+	printf '1111 *ownserp-installer.sh\n2222  ownserp.rb\n' >>"$INSTALLER_WORK/dist/sha256.sum"
+	installer_list_run
+	[ "$status" -eq 0 ]
+	[ "$(grep -c 'ownserp-installer.sh$' "$INSTALLER_WORK/dist/sha256.sum")" -eq 1 ]
+	[ "$(grep -c 'ownserp.rb$' "$INSTALLER_WORK/dist/sha256.sum")" -eq 1 ]
+	[ "$(grep -c . "$INSTALLER_WORK/dist/sha256.sum")" -eq 5 ]
+}
+
+@test "the installer list fails when dist left an installer out" {
+	installer_fixture
+	rm "$INSTALLER_WORK/dist/ownserp-installer.ps1"
+	installer_list_run
+	[ "$status" -eq 1 ]
+	[[ "$output" == *"missing dist/ownserp-installer.ps1; dist did not produce every installer"* ]]
 }
 
 @test "every cargo-dist pin names 0.34.0" {

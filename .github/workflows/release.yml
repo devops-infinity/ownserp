@@ -123,6 +123,20 @@ jobs:
           dist build --tag="$TAG" --artifacts=local --target="$TARGET" --no-local-paths --output-format=json > "target/dist-manifests/$TARGET.json"
           cp "target/dist-manifests/$TARGET.json" "target/distrib/$TARGET-dist-manifest.json"
 
+      - name: Build the SBOM
+        if: matrix.target == 'x86_64-unknown-linux-gnu'
+        shell: bash
+        env:
+          TAG: ${{ inputs.tag || github.ref_name }}
+        run: |
+          VERSION="${TAG#v}"
+          TMP="$RUNNER_TEMP/sbom"
+          rm -rf "$TMP"
+          mkdir -p "$TMP"
+          tar -xzf "target/distrib/ownserp-x86_64-unknown-linux-gnu.tar.gz" -C "$TMP"
+          EPOCH="$(git log -1 --format=%ct)"
+          SOURCE_DATE_EPOCH="$EPOCH" "$TMP/ownserp-x86_64-unknown-linux-gnu/ownserp" sbom --lockfile Cargo.lock --output "target/distrib/ownserp-$VERSION.cdx.json" >/dev/null
+
       - name: Upload the target artifacts
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -176,17 +190,18 @@ jobs:
           mkdir -p dist
           find target/distrib -maxdepth 1 -type f -exec cp -p {} dist/ \;
 
-      - name: Build the SBOM
+      - name: List the installers in the checksums
+        run: |
+          set -euo pipefail
+          source tools/lib.sh
+          list_installer_checksums dist
+
+      - name: Check and list the SBOM
         env:
           TAG: ${{ inputs.tag || github.ref_name }}
         run: |
           VERSION="${TAG#v}"
-          TMP="$RUNNER_TEMP/sbom"
           SBOM="dist/ownserp-$VERSION.cdx.json"
-          rm -rf "$TMP"
-          mkdir -p "$TMP"
-          tar -xzf "dist/ownserp-x86_64-unknown-linux-gnu.tar.gz" -C "$TMP"
-          SOURCE_DATE_EPOCH="$(git log -1 --format=%ct)" "$TMP/ownserp-x86_64-unknown-linux-gnu/ownserp" sbom --lockfile Cargo.lock --output "$SBOM" >/dev/null
           jq -e '.bomFormat == "CycloneDX" and (.components | length > 0)' "$SBOM" >/dev/null || { echo "::error::$SBOM is not a CycloneDX document with components"; exit 1; }
           HASH="$(sha256sum "$SBOM" | awk '{print $1}')"
           printf '%s  %s\n' "$HASH" "ownserp-$VERSION.cdx.json" >> "dist/sha256.sum"

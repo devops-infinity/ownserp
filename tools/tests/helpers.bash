@@ -9,6 +9,7 @@ common_setup() {
 		unset "$variable_name"
 	done < <(compgen -e | grep '^OWNSERP_' || true)
 	unset SERPER_API_KEY GITHUB_TOKEN MCP_GITHUB_TOKEN GH_TOKEN XDG_CONFIG_HOME XDG_DATA_HOME XDG_CACHE_HOME
+	unset NPM_CONFIG_USERCONFIG GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE
 	export TMPDIR="$BATS_TEST_TMPDIR/scratch"
 	mkdir -p "$TMPDIR"
 	FAKE_BIN="$BATS_TEST_TMPDIR/fake"

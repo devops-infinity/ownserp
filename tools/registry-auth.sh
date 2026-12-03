@@ -22,6 +22,10 @@ credential from the environment. Nothing is printed except the account name.
 
 Run it once per shell session before publishing. It never writes a secret to
 the repository, a command line, or the terminal.
+
+docker login and mcp-publisher login keep a session on this machine. When you
+are done publishing, clear them with docker logout ghcr.io and
+mcp-publisher logout.
 USAGE
 }
 
@@ -79,4 +83,4 @@ if command -v docker >/dev/null 2>&1 && docker info >/dev/null 2>&1; then
 	fi
 fi
 
-log_line INFO "credentials stay in the environment; no secret is written by this script"
+log_line INFO "docker login and mcp-publisher login store sessions on this machine; clear them with: docker logout ghcr.io and mcp-publisher logout"

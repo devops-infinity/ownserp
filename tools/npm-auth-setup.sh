@@ -40,7 +40,9 @@ umask 077
 SCRATCH="$(mktemp "$(dirname -- "$NPMRC_TARGET")/.npmrc.XXXXXX")"
 trap 'rm -f "$SCRATCH"' EXIT
 if [[ -f "$NPMRC_TARGET" ]]; then
-	grep -vF "$KEY" "$NPMRC_TARGET" >"$SCRATCH" || true
+	grep_status=0
+	grep -vF "$KEY" "$NPMRC_TARGET" >"$SCRATCH" || grep_status=$?
+	((grep_status <= 1)) || die "could not read $NPMRC_TARGET, so it is unchanged"
 fi
 printf '%s%s\n' "$KEY" "$TOKEN" >>"$SCRATCH"
 chmod 600 "$SCRATCH"

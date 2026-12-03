@@ -96,10 +96,23 @@ TOML
 }
 
 @test "usage_error prints the message and the usage on stderr and exits 2" {
+	# shellcheck disable=SC2016 # the child bash expands $1, not this shell
 	run "$BASH" -c 'source "$1/tools/lib.sh"; usage() { echo "the usage text"; }; usage_error "bad flag" 2>&1' _ "$REPO"
 	[ "$status" -eq 2 ]
 	[[ "$output" == *"bad flag"* ]]
 	[[ "$output" == *"the usage text"* ]]
+}
+
+@test "use_pinned_toolchain refuses a manifest with no channel and ignores a missing one" {
+	local root="$BATS_TEST_TMPDIR/pinned"
+	mkdir -p "$root"
+	run call_library use_pinned_toolchain "$root" builds
+	[ "$status" -eq 0 ]
+	[ -z "$output" ]
+	printf '[toolchain]\nprofile = "minimal"\n' >"$root/rust-toolchain.toml"
+	run call_library use_pinned_toolchain "$root" builds
+	[ "$status" -eq 1 ]
+	[[ "$output" == *"could not read the channel from rust-toolchain.toml"* ]]
 }
 
 @test "keep_log copies a log into a folder it creates" {
@@ -200,6 +213,39 @@ suppression_repository() {
 	[ "$status" -eq 1 ]
 	[[ "$output" == *"no recheck date in the reason, so nobody is told when to look again: RUSTSEC-2000-0001"* ]]
 	[[ "$output" == *"add 'by YYYY-MM-DD' to the reason of each in deny.toml"* ]]
+}
+
+@test "check-suppressions refuses an undated ignore of every form, and accepts a dated crate ignore" {
+	command -v python3 >/dev/null || skip "python3 is not installed"
+	local repository_copy entry name
+	repository_copy="$(suppression_repository 100 RUSTSEC-2000-0001)"
+	local dated='{ id = "RUSTSEC-2000-0001", reason = "recheck by 2999-01-01" }'
+	for entry in '"RUSTSEC-2000-0002"' '{ id = "RUSTSEC-2000-0002" }' '"serde@1.0.0"' '{ crate = "serde@1.0.0", reason = "yanked" }'; do
+		name=RUSTSEC-2000-0002
+		[[ "$entry" != *serde* ]] || name=serde@1.0.0
+		printf '[advisories]\nignore = [%s, %s]\n' "$dated" "$entry" >"$repository_copy/deny.toml"
+		run python3 "$repository_copy/tools/check-suppressions.py"
+		[ "$status" -eq 1 ]
+		[[ "$output" == *"no recheck date in the reason, so nobody is told when to look again: $name;"* ]]
+	done
+	printf '[advisories]\nignore = [%s, { crate = "serde@1.0.0", reason = "recheck by 2999-01-01" }]\n' "$dated" >"$repository_copy/deny.toml"
+	run python3 "$repository_copy/tools/check-suppressions.py"
+	[ "$status" -eq 0 ]
+	[ -z "$output" ]
+}
+
+@test "sha256_line_of fails and prints no checksum line for a file it cannot hash" {
+	run call_library sha256_line_of "$BATS_TEST_TMPDIR/absent"
+	[ "$status" -eq 1 ]
+	[[ "$output" == *"could not hash $BATS_TEST_TMPDIR/absent"* ]]
+	[[ "$output" != *"  absent"* ]]
+}
+
+@test "require_clean_tree fails when git status fails" {
+	fake_tool git 'exit 128'
+	PATH="$FAKE_BIN:$PATH" run call_library require_clean_tree
+	[ "$status" -eq 1 ]
+	[[ "$output" == *"git status failed, so the working tree could not be checked"* ]]
 }
 
 @test "check-suppressions accepts the suppressions and audit ignores of this repository whatever today is" {
@@ -370,9 +416,11 @@ STUB
 @test "common_setup clears credentials and user folders and gives each test its own TMPDIR" {
 	export SERPER_API_KEY=key GITHUB_TOKEN=token MCP_GITHUB_TOKEN=token GH_TOKEN=token OWNSERP_PROFILE=profile
 	export XDG_CONFIG_HOME=/config XDG_DATA_HOME=/data XDG_CACHE_HOME=/cache TMPDIR=/shared
+	export NPM_CONFIG_USERCONFIG=/npmrc GIT_DIR=/git-dir GIT_WORK_TREE=/work-tree GIT_INDEX_FILE=/index-file
 	common_setup
 	local name
-	for name in SERPER_API_KEY GITHUB_TOKEN MCP_GITHUB_TOKEN GH_TOKEN OWNSERP_PROFILE XDG_CONFIG_HOME XDG_DATA_HOME XDG_CACHE_HOME; do
+	for name in SERPER_API_KEY GITHUB_TOKEN MCP_GITHUB_TOKEN GH_TOKEN OWNSERP_PROFILE XDG_CONFIG_HOME XDG_DATA_HOME XDG_CACHE_HOME \
+		NPM_CONFIG_USERCONFIG GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE; do
 		[ -z "${!name+set}" ]
 	done
 	[ "$TMPDIR" = "$BATS_TEST_TMPDIR/scratch" ]

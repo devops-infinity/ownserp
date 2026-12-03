@@ -232,7 +232,7 @@ curl_authorized -X POST "$BASE/" \
 	-d '{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}' \
 	>"$TOOLS_BODY" || fail_with_body "$TOOLS_BODY" "the MCP tools/list call failed against $BASE"
 
-env -u OWNSERP_BEARER_TOKENS -u OWNSERP_BEARER_TOKEN_FILE python3 -I - "$INITIALIZE_BODY" "$TOOLS_BODY" <<'PYJSON' || die "the MCP answers are not a handshake and a tool list"
+env -u OWNSERP_BEARER_TOKEN -u OWNSERP_BEARER_TOKENS -u OWNSERP_BEARER_TOKEN_FILE python3 -I - "$INITIALIZE_BODY" "$TOOLS_BODY" <<'PYJSON' || die "the MCP answers are not a handshake and a tool list"
 import json
 import sys
 

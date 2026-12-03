@@ -55,7 +55,9 @@ trim() {
 }
 
 require_clean_tree() {
-	[[ -z "$(git status --porcelain)" ]] || die "${1:-the working tree is not clean; commit or stash first}"
+	local changes
+	changes="$(git status --porcelain)" || die "git status failed, so the working tree could not be checked"
+	[[ -z "$changes" ]] || die "${1:-the working tree is not clean; commit or stash first}"
 }
 
 version_at_least() {
@@ -90,6 +92,68 @@ require_tool() {
 	die "$tool is not installed; $hint"
 }
 
+require_cargo() {
+	require_tool cargo "install Rust from https://rustup.rs"
+}
+
+require_jq() {
+	require_tool jq "run: brew install jq"
+}
+
+require_stale_days() {
+	[[ "$1" =~ ^[0-9]+$ ]] || usage_error "stale days must be a whole number, got: $1"
+}
+
+# rustup run leaves a cargo and rustc installed outside rustup first on PATH, so use the toolchain folder itself
+toolchain_bin() {
+	local cargo_path
+	cargo_path="$(rustup which --toolchain "$1" cargo 2>/dev/null)" || return 1
+	[[ "$cargo_path" == */cargo ]] || return 1
+	printf '%s\n' "${cargo_path%/cargo}"
+}
+
+use_pinned_toolchain() {
+	local manifest="$1/rust-toolchain.toml" purpose="$2" pinned pinned_bin
+	[[ -f "$manifest" ]] || return 0
+	pinned="$(sed -n 's/^channel = "\([^"]*\)"$/\1/p' "$manifest")"
+	[[ -n "$pinned" ]] || die "could not read the channel from rust-toolchain.toml"
+	if pinned_bin="$(toolchain_bin "$pinned")"; then
+		export PATH="$pinned_bin:$PATH"
+	else
+		warn "Rust $pinned from rust-toolchain.toml is not installed through rustup, so the cargo on PATH $purpose; run: rustup toolchain install $pinned"
+	fi
+}
+
+host_platform() {
+	local system
+	system="$(uname -s)"
+	case "$system" in
+	Linux) printf 'linux\n' ;;
+	Darwin) printf 'macos\n' ;;
+	MINGW* | MSYS* | CYGWIN* | Windows_NT)
+		die "Windows is not supported; this script installs on Linux and macOS only"
+		;;
+	*)
+		die "unknown platform: $system; this script installs on Linux and macOS only"
+		;;
+	esac
+}
+
+host_arch() {
+	local machine system
+	machine="$(uname -m)"
+	system="$(uname -s)"
+	if [[ "$system" == Darwin && "$machine" == x86_64 && "$(sysctl -in sysctl.proc_translated 2>/dev/null || true)" == 1 ]]; then
+		printf 'aarch64\n'
+		return 0
+	fi
+	case "$machine" in
+	x86_64 | amd64) printf 'x86_64\n' ;;
+	arm64 | aarch64) printf 'aarch64\n' ;;
+	*) die "unknown architecture: $machine; supported: x86_64 and aarch64" ;;
+	esac
+}
+
 workspace_field() {
 	local key="$1" manifest="$2/Cargo.toml" field_value
 	field_value="$(awk -v key="$key" '
@@ -121,14 +185,27 @@ sha256_of() {
 }
 
 sha256_line_of() {
-	local file="$1"
-	printf '%s  %s\n' "$(sha256_of "$file")" "$(basename "$file")"
+	local file="$1" hash
+	hash="$(sha256_of "$file")" || die "could not hash $file"
+	printf '%s  %s\n' "$hash" "$(basename "$file")"
+}
+
+list_installer_checksums() {
+	local dir="$1" sums="$1/sha256.sum" name
+	[[ -f "$sums" ]] || die "missing $sums; dist did not produce the installer checksums"
+	# cargo-dist gives its installers no checksum, so its sha256.sum leaves them out
+	for name in ownserp-installer.sh ownserp-installer.ps1 ownserp.rb ownserp-npm-package.tar.gz; do
+		[[ -f "$dir/$name" ]] || die "missing $dir/$name; dist did not produce every installer"
+		if ! awk -v name="$name" '$2 == name || $2 == "*" name { found = 1 } END { exit !found }' "$sums"; then
+			sha256_line_of "$dir/$name" >>"$sums"
+		fi
+	done
 }
 
 set_manifest_version() {
 	local file="$1" version="$2" tmp
 	[[ -f "$file" ]] || die "missing $file"
-	require_tool jq "run: brew install jq"
+	require_jq
 	tmp="$(mktemp "$(dirname -- "$file")/.stamp.XXXXXX")"
 	jq --arg version "$version" '.version = $version | (.packages[]?.version) = $version' "$file" >"$tmp" || {
 		rm -f "$tmp"

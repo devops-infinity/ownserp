@@ -9,7 +9,7 @@ require_bash 4.4
 shopt -s inherit_errexit
 
 PROFILE="release"
-INSTALL_DIR="${OWNSERP_INSTALL_DIR:-$HOME/.local/bin}"
+INSTALL_DIR="${OWNSERP_INSTALL_DIR:-${HOME:+$HOME/.local/bin}}"
 SKIP_GATE=0
 RUN_DOCTOR=0
 FULL_CLEAN=0
@@ -29,6 +29,8 @@ Usage: tools/reinstall.sh [options]
 Build OwnSERP and install the binary into your own bin directory.
 
   --debug           build the debug profile instead of release
+  --dist            build the dist profile with cargo auditable, as a release
+                    does; tools/install-local.sh uses it
   --dir <path>      install into this directory (default ~/.local/bin); a
                     relative path starts from the folder you ran this in
   --skip-gate       install without running tools/verify.sh first
@@ -40,8 +42,9 @@ Build OwnSERP and install the binary into your own bin directory.
   -h, --help        show this
 
 Every run drops stale and orphaned build data from the cargo target directory
-and says how much it reclaimed. The caches the next build reuses are kept, so a rebuild stays
-fast. Use --full-clean to reclaim all of it and pay for one cold build.
+and says how much it reclaimed, unless --keep-build is given. The caches the next build
+reuses are kept, so a rebuild stays fast. Use --full-clean to reclaim all of it and pay
+for one cold build; it wins over --keep-build.
 
 Environment:
   OWNSERP_INSTALL_DIR   same as --dir
@@ -53,7 +56,13 @@ parse_args() {
 	while [[ $# -gt 0 ]]; do
 		case "$1" in
 		--debug)
+			[[ "$PROFILE" != "dist" ]] || usage_error "choose one of --debug or --dist"
 			PROFILE="debug"
+			shift
+			;;
+		--dist)
+			[[ "$PROFILE" != "debug" ]] || usage_error "choose one of --debug or --dist"
+			PROFILE="dist"
 			shift
 			;;
 		--dir)
@@ -78,7 +87,7 @@ parse_args() {
 			shift
 			;;
 		--stale-days)
-			[[ $# -ge 2 ]] || usage_error "--stale-days needs a number of days"
+			[[ $# -ge 2 ]] || usage_error "--stale-days needs a day count"
 			STALE_DAYS="$2"
 			shift 2
 			;;
@@ -95,7 +104,8 @@ parse_args() {
 			;;
 		esac
 	done
-	[[ "$STALE_DAYS" =~ ^[0-9]+$ ]] || usage_error "stale days must be a whole number, got: $STALE_DAYS"
+	require_stale_days "$STALE_DAYS"
+	STALE_DAYS=$((10#$STALE_DAYS))
 	if [[ $FULL_CLEAN -eq 1 && $KEEP_BUILD -eq 1 ]]; then
 		warn "--full-clean and --keep-build were both given; --full-clean wins"
 	fi
@@ -389,10 +399,14 @@ clean_build_dir() {
 }
 
 main() {
-	local binary
+	local binary version_line
 	parse_args "$@"
-	require_tool cargo "install Rust from https://rustup.rs"
-	require_tool jq "run: brew install jq"
+	use_pinned_toolchain "$REPO" "builds"
+	require_cargo
+	require_jq
+	if [[ "$PROFILE" == "dist" && $PRUNE_ONLY -eq 0 ]]; then
+		require_tool cargo-auditable "run: cargo install --locked cargo-auditable; Cargo.toml sets cargo-auditable = true, so a release builds with cargo auditable"
+	fi
 	trap cleanup EXIT
 	resolve_target_dir
 
@@ -412,20 +426,22 @@ main() {
 	fi
 
 	log_line INFO "building the $PROFILE binary"
-	if [[ "$PROFILE" == "release" ]]; then
-		cargo build --release --locked --bin ownserp
-	else
-		cargo build --locked --bin ownserp
-	fi
+	case "$PROFILE" in
+	release) cargo build --release --locked --bin ownserp ;;
+	dist) cargo auditable build --profile dist --locked --bin ownserp ;;
+	*) cargo build --locked --bin ownserp ;;
+	esac
 	binary="$TARGET_DIR/$PROFILE/ownserp"
 
 	[[ -x "$binary" ]] || die "the build did not produce $binary"
 	mkdir -p "$INSTALL_DIR"
 	INSTALL_TMP="$(mktemp "$INSTALL_DIR/.ownserp.new.XXXXXX")"
 	install -m 0755 "$binary" "$INSTALL_TMP"
+	version_line="$("$INSTALL_TMP" --version)" ||
+		die "the built binary cannot run: --version failed, so $INSTALL_DIR/ownserp was not replaced"
 	mv -f -- "$INSTALL_TMP" "$INSTALL_DIR/ownserp"
 	INSTALL_TMP=""
-	log_line SUCCESS "installed $("$INSTALL_DIR/ownserp" --version) to $INSTALL_DIR/ownserp"
+	log_line SUCCESS "installed $version_line to $INSTALL_DIR/ownserp"
 
 	case ":$PATH:" in
 	*":$INSTALL_DIR:"*) ;;

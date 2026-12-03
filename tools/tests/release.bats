@@ -21,6 +21,7 @@ fake_release_tools() {
 echo "ownserp $*" >>"$CALL_LOG"
 case "$1" in
 --version)
+	[ -z "${FAKE_VERSION_FAILS:-}" ] || exit 1
 	if [ -f "$PKG_ROOT/dist/COMMIT" ]; then
 		echo "ownserp 1.2.3 with dist swapped"
 	else
@@ -80,6 +81,9 @@ case "$*" in
 	mkdir -p target/distrib
 	echo "0000  ownserp-installer.sh" >target/distrib/sha256.sum
 	echo "formula" >target/distrib/ownserp.rb
+	echo "shell installer" >target/distrib/ownserp-installer.sh
+	echo "powershell installer" >target/distrib/ownserp-installer.ps1
+	echo "npm package" >target/distrib/ownserp-npm-package.tar.gz
 	;;
 esac'
 }
@@ -160,6 +164,11 @@ log_position() {
 	[ -f "$PKG_ROOT/dist/ownserp-1.2.3.cdx.json" ]
 	[ -f "$PKG_ROOT/dist/ownserp-1.2.3.mcpb" ]
 	[ -f "$PKG_ROOT/dist/sha256.sum.minisig" ]
+	local installer
+	for installer in ownserp-installer.ps1 ownserp.rb ownserp-npm-package.tar.gz; do
+		grep -qxF "$(call_library sha256_line_of "$PKG_ROOT/dist/$installer")" "$PKG_ROOT/dist/sha256.sum"
+	done
+	[ "$(grep -c '  ownserp-installer.sh$' "$PKG_ROOT/dist/sha256.sum")" -eq 1 ]
 	[ "$(<"$PKG_ROOT/dist/COMMIT")" = "$(git -C "$PKG_ROOT" rev-parse HEAD)" ]
 	[ -z "$(find "$PKG_ROOT/target" -maxdepth 1 -name 'dist-build.*' -o -maxdepth 1 -name '*-stage')" ]
 }
@@ -171,6 +180,18 @@ log_position() {
 	[[ "$output" == *"installed ownserp 1.2.3 with dist swapped to $OWNSERP_INSTALL_DIR/ownserp"* ]]
 	[ -z "$(find "$OWNSERP_INSTALL_DIR" -mindepth 1 -name '.ownserp.new.*')" ]
 	[ -x "$OWNSERP_INSTALL_DIR/ownserp" ]
+}
+
+@test "package keeps the installed binary and reports no success when the new one cannot run" {
+	package_repository
+	mkdir -p "$OWNSERP_INSTALL_DIR"
+	printf 'previous\n' >"$OWNSERP_INSTALL_DIR/ownserp"
+	FAKE_VERSION_FAILS=1 run release_run --package
+	[ "$status" -eq 1 ]
+	[[ "$output" == *"binary cannot run: --version failed"* ]]
+	[[ "$output" != *"[SUCCESS] installed"* ]]
+	[ "$(<"$OWNSERP_INSTALL_DIR/ownserp")" = "previous" ]
+	[ -z "$(find "$OWNSERP_INSTALL_DIR" -name '.ownserp.new.*')" ]
 }
 
 @test "package warns that the checksums are unsigned when there is no signing key" {
@@ -279,6 +300,16 @@ log_position() {
 	[ "$status" -ne 0 ]
 	[[ "$output" == *"prepare stopped before it finished; undo the partial change with: git checkout -- ."* ]]
 	[[ "$output" != *"prepared 1.2.4"* ]]
+}
+
+@test "prepare prints the undo hint once when a step stops the script with die" {
+	package_repository
+	printf 'not json\n' >"$PKG_ROOT/server.json"
+	commit_all "$PKG_ROOT" broken
+	run release_run --prepare --patch
+	[ "$status" -eq 1 ]
+	[[ "$output" == *"could not rewrite $PKG_ROOT/server.json"* ]]
+	[ "$(grep -c 'prepare stopped before it finished; undo the partial change with: git checkout -- .' <<<"$output")" -eq 1 ]
 }
 
 @test "prepare dry run changes nothing and refuses a version that is not newer" {

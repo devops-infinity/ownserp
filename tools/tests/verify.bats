@@ -28,7 +28,14 @@ if [ "$1" = search ]; then
 	[ -z "${FAKE_PUBLISHED_VERSION-1.0.0}" ] || printf "ownserp-core = \"%s\"    # engine\n" "${FAKE_PUBLISHED_VERSION-1.0.0}"
 fi'
 	fake_tool rustup 'echo "rustup $*" >>"$GATE_LOG"
-[ -z "${FAKE_NO_MSRV:-}" ]'
+[ -z "${FAKE_NO_MSRV:-}" ] || exit 1
+printf "%s\n" "'"$BATS_TEST_TMPDIR"'/toolchains/$3/cargo"'
+	local toolchain
+	for toolchain in 1.89 1.91 9.9.9; do
+		mkdir -p "$BATS_TEST_TMPDIR/toolchains/$toolchain"
+		printf '#!/bin/sh\necho "toolchain %s cargo $*" >>"$GATE_LOG"\nexec "%s/cargo" "$@"\n' "$toolchain" "$FAKE_BIN" >"$BATS_TEST_TMPDIR/toolchains/$toolchain/cargo"
+		chmod +x "$BATS_TEST_TMPDIR/toolchains/$toolchain/cargo"
+	done
 	fake_tool gitleaks 'case "$1" in
 --help) if [ -n "${FAKE_GITLEAKS_OLD:-}" ]; then printf "Available Commands:\n  detect      detect secrets\n"; else printf "Available Commands:\n  detect      detect secrets\n  dir         scan directories\n  git         scan git\n"; fi ;;
 *) echo "gitleaks $*" >>"$GATE_LOG" ;;
@@ -83,8 +90,20 @@ line_of() {
 	run gate "$repository"
 	[ "$status" -eq 1 ]
 	[[ "$output" == *"syntax error in tools/smoke.sh"* ]]
-	[[ "$output" != *"SUCCESS shellcheck"* ]]
+	[[ "$output" != *"[SUCCESS] shellcheck"* ]]
+	[ ! -e "$GATE_LOG" ]
 	[ -z "$(ls -A "$BATS_TEST_TMPDIR/tmp")" ]
+}
+
+@test "verify names a brew install for a missing gitleaks, never a cargo install" {
+	local repository
+	repository="$(gate_repository)"
+	fake_gate_tools
+	rm "$FAKE_BIN/gitleaks"
+	run gate "$repository"
+	[ "$status" -eq 1 ]
+	[[ "$output" == *"gitleaks is not installed; run: brew install gitleaks"* ]]
+	[[ "$output" != *"cargo install --locked gitleaks"* ]]
 }
 
 @test "verify passes with every tool present and reads the MSRV from the manifest" {
@@ -94,8 +113,8 @@ line_of() {
 	run gate "$repository" --strict
 	[ "$status" -eq 0 ]
 	[[ "$output" == *"gate passed"* ]]
-	grep -q '^rustup run 1.89 rustc --version$' "$GATE_LOG"
-	grep -q '^rustup run 1.89 cargo check ' "$GATE_LOG"
+	grep -q '^rustup which --toolchain 1.89 cargo$' "$GATE_LOG"
+	grep -q '^toolchain 1.89 cargo check ' "$GATE_LOG"
 	run grep -q '+1.89.0' "$GATE_LOG"
 	[ "$status" -ne 0 ]
 }
@@ -107,7 +126,31 @@ line_of() {
 	printf '[workspace.package]\nversion = "1.0.0"\nrust-version = "1.91"\n' >"$repository/Cargo.toml"
 	run gate "$repository" --strict
 	[ "$status" -eq 0 ]
-	grep -q '^rustup run 1.91 cargo check ' "$GATE_LOG"
+	grep -q '^toolchain 1.91 cargo check ' "$GATE_LOG"
+}
+
+@test "verify runs every cargo step with the toolchain that rust-toolchain.toml pins" {
+	local repository
+	repository="$(gate_repository)"
+	fake_gate_tools
+	printf '[toolchain]\nchannel = "9.9.9"\n' >"$repository/rust-toolchain.toml"
+	run gate "$repository" --strict
+	[ "$status" -eq 0 ]
+	grep -q '^toolchain 9.9.9 cargo fmt ' "$GATE_LOG"
+	grep -q '^toolchain 9.9.9 cargo llvm-cov ' "$GATE_LOG"
+	grep -q '^toolchain 1.89 cargo check ' "$GATE_LOG"
+}
+
+@test "verify warns and uses the cargo on PATH when the pinned toolchain is not installed" {
+	local repository
+	repository="$(gate_repository)"
+	fake_gate_tools
+	printf '[toolchain]\nchannel = "9.9.9"\n' >"$repository/rust-toolchain.toml"
+	FAKE_NO_MSRV=1 run gate "$repository"
+	[ "$status" -eq 0 ]
+	[[ "$output" == *"Rust 9.9.9 from rust-toolchain.toml is not installed through rustup"* ]]
+	run grep -q '^toolchain ' "$GATE_LOG"
+	[ "$status" -ne 0 ]
 }
 
 @test "verify counts a missing MSRV toolchain as a skipped check, and --strict fails with the install step" {
@@ -315,7 +358,7 @@ line_of() {
 	[[ "$output" == *"SUCCESS] semver"* ]]
 	[[ "$output" == *"ownserp-core 1.0.0 is already released, so the semver check allows a major change until tools/release.sh --prepare sets the next version"* ]]
 	grep -q '^cargo semver-checks check-release --package ownserp-core --color never --baseline-version 1.0.0 --release-type major$' "$GATE_LOG"
-	[ "$(line_of '^rustup run 1.89 cargo check ')" -lt "$(line_of '^cargo semver-checks ')" ]
+	[ "$(line_of '^toolchain 1.89 cargo check ')" -lt "$(line_of '^cargo semver-checks ')" ]
 	[ "$(line_of '^cargo semver-checks ')" -lt "$(line_of '^cargo llvm-cov ')" ]
 }
 

@@ -158,14 +158,17 @@ BATS_FILES=(tools/tests/*.bats)
 check_shell_syntax "${SHELL_FILES[@]}"
 log_line SUCCESS "shell syntax"
 
-require_tool cargo "install Rust from https://rustup.rs"
-require_tool jq "run: brew install jq"
+use_pinned_toolchain "$REPO" "runs the gate"
+
+require_cargo
+require_jq
 require_tool python3 "run: brew install python"
 require_tool shellcheck "run: brew install shellcheck"
 require_tool shfmt "run: brew install shfmt"
-for tool in cargo-audit cargo-deny cargo-machete gitleaks; do
+for tool in cargo-audit cargo-deny cargo-machete; do
 	require_tool "$tool" "run: cargo install --locked $tool, or brew install $tool"
 done
+require_tool gitleaks "run: brew install gitleaks"
 
 VERSION="$(workspace_version "$REPO")"
 MSRV="$(workspace_rust_version "$REPO")"
@@ -214,14 +217,14 @@ if command -v cargo-nextest >/dev/null 2>&1; then
 else
 	run_check "tests" "tests failed" cargo test --workspace --all-features --locked --color=never
 fi
-if rustup run "$MSRV" rustc --version >/dev/null 2>&1; then
-	run_check "msrv" "the declared minimum Rust version does not build; fix the code or raise rust-version" rustup run "$MSRV" cargo check --workspace --all-targets --all-features --locked --color=never
+if MSRV_BIN="$(toolchain_bin "$MSRV")"; then
+	run_check "msrv" "the declared minimum Rust version does not build; fix the code or raise rust-version" env PATH="$MSRV_BIN:$PATH" cargo check --workspace --all-targets --all-features --locked --color=never
 else
 	skip_check "msrv" "Rust $MSRV is not installed through rustup, so the MSRV check was skipped; run: rustup toolchain install $MSRV"
 fi
 check_semver
 if command -v cargo-llvm-cov >/dev/null 2>&1; then
-	run_check "coverage" "line coverage is below the $COVERAGE_FLOOR percent floor; add a test for the changed code" cargo llvm-cov --workspace --all-features --fail-under-lines "$COVERAGE_FLOOR" --summary-only
+	run_check "coverage" "line coverage is below the $COVERAGE_FLOOR percent floor, or the coverage run itself failed; read the log, and add a test for the changed code only when the floor is the cause" cargo llvm-cov --workspace --all-features --fail-under-lines "$COVERAGE_FLOOR" --summary-only
 else
 	skip_check "coverage" "cargo-llvm-cov is not installed, so the coverage floor was skipped"
 fi

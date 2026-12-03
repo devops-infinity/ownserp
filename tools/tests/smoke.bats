@@ -328,8 +328,24 @@ CURL
 	start_server ok
 	printf 'proxy = "http://127.0.0.1:1"\nfail-with-body\n' >"$HOME/.curlrc"
 	http_proxy=http://127.0.0.1:1 HTTP_PROXY=http://127.0.0.1:1 ALL_PROXY=http://127.0.0.1:1 all_proxy=http://127.0.0.1:1 \
+		no_proxy= NO_PROXY= OWNSERP_BEARER_TOKENS=smoke:secret run "$REPO/tools/smoke.sh" "$BASE_URL"
+	[ "$status" -eq 0 ]
+}
+
+@test "smoke gives its Python child none of the bearer token variables" {
+	start_server ok
+	printf 'smoke:secret\n' >"$BATS_TEST_TMPDIR/tokens"
+	cat >"$BATS_TEST_TMPDIR/fake/python3" <<PYTHON
+#!/bin/sh
+env | sed -n 's/^\(OWNSERP_BEARER[A-Z_]*\)=.*/\1/p' >"$BATS_TEST_TMPDIR/python-token-variables"
+exec "$(command -v python3)" "\$@"
+PYTHON
+	chmod +x "$BATS_TEST_TMPDIR/fake/python3"
+	PATH="$BATS_TEST_TMPDIR/fake:$PATH" OWNSERP_BEARER_TOKEN=secret OWNSERP_BEARER_TOKEN_FILE="$BATS_TEST_TMPDIR/tokens" \
 		OWNSERP_BEARER_TOKENS=smoke:secret run "$REPO/tools/smoke.sh" "$BASE_URL"
 	[ "$status" -eq 0 ]
+	[ -f "$BATS_TEST_TMPDIR/python-token-variables" ]
+	[ ! -s "$BATS_TEST_TMPDIR/python-token-variables" ]
 }
 
 @test "smoke leaves no temp file and writes the token to no file" {

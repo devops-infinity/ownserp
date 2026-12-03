@@ -63,7 +63,7 @@ POLL_DELAY="${PUBLISH_POLL_DELAY:-10}"
 [[ "$POLL_DELAY" =~ ^[0-9]+$ ]] || usage_error "PUBLISH_POLL_DELAY must be a whole number of seconds, got: $POLL_DELAY"
 
 require_tool npm "install Node.js 22 or newer"
-require_tool jq "run: brew install jq"
+require_jq
 require_tool tar "install tar"
 require_tool minisign "run: brew install minisign"
 
@@ -79,6 +79,16 @@ cleanup() {
 	fi
 }
 trap cleanup EXIT
+
+npm_error_summary() {
+	head -n 3 "$1" |
+		sed -E \
+			-e 's/npm_[A-Za-z0-9]+/[redacted]/g' \
+			-e 's/(_authToken|_auth|_password)=[^[:space:]]*/\1=[redacted]/g' \
+			-e 's#://[^/@[:space:]]+@#://[redacted]@#g' \
+			-e 's/(Bearer|Basic) +[^[:space:]]+/\1 [redacted]/g' |
+		tr '\n' ' ' | tr -c '[:print:]' '?'
+}
 
 ARCHIVE_NAME="ownserp-npm-package.tar.gz"
 ARCHIVE="$REPO/dist/$ARCHIVE_NAME"
@@ -149,15 +159,21 @@ replace_file "$CHECKSUM_TMP" "$CHECKSUM_FILE"
 log_line INFO "wrote dist/ownserp-npm.sha256"
 
 registry_version=""
+view_error=""
+VIEW_ERRORS="$(mktemp "${TMPDIR:-/tmp}/ownserp-npm-view.XXXXXX")"
+TEMP_FILES+=("$VIEW_ERRORS")
 for ((attempt = 1; attempt <= POLL_ATTEMPTS; attempt++)); do
-	registry_version="$(npm view "$PACKAGE_NAME@$PACKAGE_VERSION" version 2>/dev/null || true)"
+	if ! registry_version="$(npm view "$PACKAGE_NAME@$PACKAGE_VERSION" version 2>"$VIEW_ERRORS")"; then
+		registry_version=""
+		view_error="$(npm_error_summary "$VIEW_ERRORS")"
+	fi
 	[[ "$registry_version" == "$PACKAGE_VERSION" ]] && break
 	((attempt == POLL_ATTEMPTS)) || sleep "$POLL_DELAY"
 done
 if [[ "$registry_version" != "$PACKAGE_VERSION" ]]; then
 	log_line INFO "kept the published tarball in $PACK_DIR"
 	PACK_DIR=""
-	die "npm accepted the publish but the registry still answers ${registry_version:-nothing} for $PACKAGE_VERSION after $POLL_ATTEMPTS checks, $POLL_DELAY seconds apart; dist/ownserp-npm.sha256 holds the tarball hash"
+	die "npm accepted the publish but the registry still answers ${registry_version:-nothing} for $PACKAGE_VERSION after $POLL_ATTEMPTS checks, $POLL_DELAY seconds apart; dist/ownserp-npm.sha256 holds the tarball hash${view_error:+; the last npm view error: $view_error}"
 fi
 log_line SUCCESS "published $PACKAGE_NAME $PACKAGE_VERSION"
 log_line INFO "attach it with: gh release upload v$PACKAGE_VERSION dist/ownserp-npm.sha256"
