@@ -2,6 +2,8 @@ use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
 
+#[cfg(unix)]
+use super::effective_uid;
 use super::dirs::config_dir_from;
 use super::resolve::{Resolver, setting_env};
 use crate::error::{Error, Result};
@@ -132,6 +134,10 @@ fn read_profile(path: &Path) -> Result<Profile> {
         ))
     };
     let file = std::fs::File::open(path).map_err(unreadable)?;
+    let opened = file.metadata().map_err(unreadable)?;
+    if let Some(reason) = access_problem(&opened) {
+        return Err(Error::Config(format!("profile {} {reason}", path.display())));
+    }
     let Some(raw) = read_capped_text(file, MAX_PROFILE_BYTES).map_err(unreadable)? else {
         return Err(Error::Config(format!(
             "profile {} grew past the {MAX_PROFILE_BYTES} byte cap while it was read; shorten it",
@@ -150,6 +156,25 @@ fn read_profile(path: &Path) -> Result<Profile> {
     }
     toml::from_str::<Profile>(&raw)
         .map_err(|error| Error::Config(format!("profile {}: {error}", path.display())))
+}
+
+#[cfg(unix)]
+fn access_problem(metadata: &std::fs::Metadata) -> Option<&'static str> {
+    use std::os::unix::fs::MetadataExt;
+    let owner = metadata.uid();
+    if owner != effective_uid() && owner != 0 {
+        return Some(
+            "is owned by another user, who could change its budget, token rule, and bind; chown it to the user that runs ownserp",
+        );
+    }
+    (metadata.mode() & 0o022 != 0).then_some(
+        "is writable by the group or other users, who could change its budget, token rule, and bind; run chmod 644 or chmod 600 on it",
+    )
+}
+
+#[cfg(not(unix))]
+const fn access_problem(_metadata: &std::fs::Metadata) -> Option<&'static str> {
+    None
 }
 
 #[cfg(test)]
@@ -284,6 +309,70 @@ mod tests {
         )
         .expect_err("must fail");
         assert!(error.to_string().contains("not a regular file"));
+    }
+
+    #[cfg(unix)]
+    fn load_with_mode(
+        scratch: &ScratchDir,
+        name: &str,
+        mode: u32,
+    ) -> Result<crate::config::Settings> {
+        use std::os::unix::fs::PermissionsExt;
+        let profile = scratch.join(name);
+        std::fs::write(&profile, "cache_ttl_secs = 7\n").expect("profile");
+        std::fs::set_permissions(&profile, std::fs::Permissions::from_mode(mode)).expect("chmod");
+        load_overrides(
+            Overrides {
+                profile: Some(profile),
+                ledger_dir: Some(scratch.join("ledger")),
+                ..Overrides::default()
+            },
+            &[("SERPER_API_KEY", "test-key")],
+        )
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_profile_others_can_write_is_refused() {
+        let scratch = ScratchDir::new("profile-mode");
+        for (name, mode) in [("open.toml", 0o666), ("group.toml", 0o664), ("other.toml", 0o602)] {
+            let error = load_with_mode(&scratch, name, mode).expect_err("must fail");
+            let text = error.to_string();
+            assert!(
+                text.contains("is writable by the group or other users"),
+                "{mode:o}: {text}"
+            );
+            assert!(text.contains("chmod 644"), "{mode:o}: {text}");
+        }
+        for (name, mode) in [("shared.toml", 0o644), ("private.toml", 0o600), ("read.toml", 0o444)] {
+            let settings = load_with_mode(&scratch, name, mode).expect("readable by others is fine");
+            assert_eq!(settings.cache_ttl_secs(), 7, "{mode:o}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_symlinked_profile_is_judged_by_its_target() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        let scratch = ScratchDir::new("profile-link-mode");
+        let target = scratch.join("real.toml");
+        std::fs::write(&target, "cache_ttl_secs = 5\n").expect("target");
+        std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o666)).expect("chmod");
+        let link = scratch.join("profile.toml");
+        symlink(&target, &link).expect("link");
+        let error = load_overrides(
+            Overrides {
+                profile: Some(link),
+                ledger_dir: Some(scratch.join("ledger")),
+                ..Overrides::default()
+            },
+            &[("SERPER_API_KEY", "test-key")],
+        )
+        .expect_err("a writable target is refused through the link");
+        assert!(
+            error.to_string().contains("writable by the group or other users"),
+            "{error}"
+        );
     }
 
     #[cfg(unix)]

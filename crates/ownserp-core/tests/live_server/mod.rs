@@ -7,7 +7,7 @@ use tokio::net::{TcpListener, TcpStream};
 
 use crate::common::{ScratchDir, settings_in};
 
-pub(crate) const TOKEN: &str = "0123456789abcdefghijklmnopqrstuvwxyzABCD";
+pub(crate) const TOKEN: &str = "0918273645akblcmdneofpgqhrAKBLCMDNEOFPGQ";
 
 pub(crate) struct Reply {
     pub(crate) status: u16,

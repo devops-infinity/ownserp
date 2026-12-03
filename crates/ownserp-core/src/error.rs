@@ -387,11 +387,11 @@ impl Error {
     pub fn causes(&self) -> Vec<String> {
         let mut chain = Vec::new();
         if let Self::MissingApiKey { cause: Some(cause) } = self {
-            chain.push(redact_url_queries(cause));
+            chain.push(redact_url_queries(&text::sanitize(cause)));
         }
         let mut current: Option<&(dyn StdError + 'static)> = self.source();
         while let Some(error) = current {
-            chain.push(redact_url_queries(&error.to_string()));
+            chain.push(redact_url_queries(&text::sanitize(&error.to_string())));
             current = error.source();
         }
         chain
@@ -426,72 +426,95 @@ fn io_remedy(context: &str) -> &'static str {
 }
 
 fn client_text(raw: &str, max_chars: usize) -> String {
-    let visible = text::sanitize(&redact_url_queries(raw));
+    let visible = redact_url_queries(&text::sanitize(raw));
     text::clean(&redact_paths(&visible), max_chars)
 }
 
-const PATH_OPENERS: [char; 6] = ['(', '[', '"', '\'', '<', '='];
+const PATH_OPENERS: [char; 12] = [
+    '"', '\'', '`', '(', '[', '{', '<', '=', ':', ',', ';', '|',
+];
 
 fn redact_paths(text: &str) -> String {
     let mut redacted = String::with_capacity(text.len());
-    let mut rest = text;
+    let mut position = 0usize;
     let mut previous: Option<char> = None;
-    while let Some(character) = rest.chars().next() {
-        let at_boundary =
-            previous.is_none_or(|before| before.is_whitespace() || PATH_OPENERS.contains(&before));
-        let end = if at_boundary && looks_like_path(rest) {
-            path_end(rest)
-        } else {
-            0
+    while let Some(rest) = text.get(position..) {
+        let Some(character) = rest.chars().next() else {
+            break;
         };
-        if let (true, Some(path), Some(tail)) = (end > 0, rest.get(..end), rest.get(end..)) {
-            redacted.push_str(&shortened(path));
-            previous = path.chars().next_back();
-            rest = tail;
+        if at_path_boundary(previous, rest)
+            && looks_like_path(rest)
+            && let Some(directory) = directory_prefix_len(rest)
+        {
+            previous = rest
+                .get(..directory)
+                .and_then(|prefix| prefix.chars().next_back());
+            position = position.saturating_add(directory);
             continue;
         }
         redacted.push(character);
         previous = Some(character);
-        rest = rest.get(character.len_utf8()..).unwrap_or_default();
+        position = position.saturating_add(character.len_utf8());
     }
-    redacted.push_str(rest);
     redacted
 }
 
-fn path_end(path: &str) -> usize {
-    let mut depth = 0usize;
-    let mut characters = path.char_indices().peekable();
-    while let Some((index, character)) = characters.next() {
-        match character {
-            '"' | '\'' => return index,
-            '(' | '[' | '<' => depth = depth.saturating_add(1),
-            ')' | ']' | '>' if depth == 0 => return index,
-            ')' | ']' | '>' => depth = depth.saturating_sub(1),
-            ',' | ';' | ':'
-                if characters
-                    .peek()
-                    .is_none_or(|(_, next)| next.is_whitespace()) =>
-            {
-                return index;
-            }
-            _ => {}
+fn at_path_boundary(previous: Option<char>, rest: &str) -> bool {
+    previous.is_none_or(|before| {
+        before.is_whitespace()
+            || (PATH_OPENERS.contains(&before) && !(before == ':' && rest.starts_with("//")))
+    })
+}
+
+fn directory_prefix_len(path: &str) -> Option<usize> {
+    let run = path.get(..path_run_end(path))?;
+    run.rfind(is_separator).map(|last| last.saturating_add(1))
+}
+
+fn path_run_end(path: &str) -> usize {
+    let root_end = path
+        .find(is_separator)
+        .map_or(path.len(), |root| root.saturating_add(1));
+    let mut word_start = 0usize;
+    let mut previous: Option<char> = None;
+    for (index, character) in path.char_indices() {
+        let rest = path.get(index..).unwrap_or_default();
+        if ends_path(character) {
+            return index;
         }
+        if rest.starts_with("://") {
+            return word_start;
+        }
+        if index >= root_end && ends_run_inside(previous, character, rest) {
+            return index;
+        }
+        if character.is_whitespace() {
+            word_start = index.saturating_add(character.len_utf8());
+        }
+        previous = Some(character);
     }
     path.len()
 }
 
-fn shortened(path: &str) -> String {
-    let trimmed = path.trim_end_matches(|character: char| {
-        matches!(character, ':' | '.') || character.is_whitespace()
-    });
-    let trailing = path.get(trimmed.len()..).unwrap_or_default();
-    match last_component(trimmed) {
-        Some(name) => format!("{name}{trailing}"),
-        None => path.to_owned(),
-    }
+fn ends_run_inside(previous: Option<char>, character: char, rest: &str) -> bool {
+    let separator_before_space = is_separator(character)
+        && rest
+            .chars()
+            .nth(1)
+            .is_none_or(|next| next.is_whitespace());
+    let after_space = previous.is_some_and(char::is_whitespace);
+    separator_before_space || (after_space && starts_absolute_path(rest))
 }
 
-fn looks_like_path(text: &str) -> bool {
+const fn is_separator(character: char) -> bool {
+    matches!(character, '/' | '\\')
+}
+
+fn ends_path(character: char) -> bool {
+    character.is_control() || matches!(character, '"' | '`' | '<' | '>' | '|' | '*' | '?')
+}
+
+fn starts_absolute_path(text: &str) -> bool {
     let mut characters = text.chars();
     let (first, second, third) = (characters.next(), characters.next(), characters.next());
     let drive = matches!(
@@ -500,12 +523,12 @@ fn looks_like_path(text: &str) -> bool {
     );
     let rooted =
         matches!(first, Some('/' | '\\')) && second.is_some_and(|next| !next.is_whitespace());
-    let word = text.split(char::is_whitespace).next().unwrap_or_default();
-    drive || rooted || text.starts_with("~/") || word.contains('\\')
+    drive || rooted || text.starts_with("~/")
 }
 
-fn last_component(path: &str) -> Option<&str> {
-    path.rsplit(['/', '\\']).find(|part| !part.is_empty())
+fn looks_like_path(text: &str) -> bool {
+    let word = text.split(char::is_whitespace).next().unwrap_or_default();
+    starts_absolute_path(text) || word.contains('\\')
 }
 
 fn redact_url_queries(text: &str) -> String {
@@ -1085,6 +1108,69 @@ mod tests {
             assert!(!redacted.contains("Jane"), "{redacted}");
             assert!(!redacted.contains("Doe"), "{redacted}");
         }
+    }
+
+    #[test]
+    fn a_directory_with_prose_punctuation_is_cut_to_its_file_name() {
+        let cases = [
+            (
+                "/home/O'Brien/.local/share/ownserp/ledger/calls.jsonl is a symbolic link",
+                "calls.jsonl is a symbolic link",
+            ),
+            (
+                "cannot open /mnt/Backups, 2024/ledger/calls.jsonl",
+                "cannot open calls.jsonl",
+            ),
+            (
+                "cannot open /mnt/old; kept/ledger/calls.jsonl now",
+                "cannot open calls.jsonl now",
+            ),
+            (
+                "cannot open /mnt/Disk: two/ledger/calls.jsonl: denied",
+                "cannot open calls.jsonl: denied",
+            ),
+            (
+                "cannot open /mnt/odd)name/ledger/calls.jsonl",
+                "cannot open calls.jsonl",
+            ),
+            (
+                r"cannot open C:\Users\odd]name\calls.jsonl",
+                "cannot open calls.jsonl",
+            ),
+            ("error:/home/hidden/calls.jsonl", "error:calls.jsonl"),
+            ("files,/home/hidden/calls.jsonl", "files,calls.jsonl"),
+            ("{/home/hidden/calls.jsonl}", "{calls.jsonl}"),
+            (
+                "cannot open /home/hidden/calls.jsonl failed / retry",
+                "cannot open calls.jsonl failed / retry",
+            ),
+            (
+                "see /home/hidden/calls.jsonl at https://serper.dev/api-keys",
+                "see calls.jsonl at https://serper.dev/api-keys",
+            ),
+        ];
+        for (input, expected) in cases {
+            let redacted = redact_paths(input);
+            assert_eq!(redacted, expected, "{input}");
+            for directory in ["O'Brien", "Backups", "2024", "kept", "two", "odd", "hidden"] {
+                assert!(!redacted.contains(directory), "{redacted}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_hidden_character_inside_a_url_cannot_shield_its_query() {
+        let error = Error::Ledger(
+            "fetch failed at https:/\u{200b}/api.serper.dev/search?q=private-term".to_owned(),
+        );
+        let body = error.to_json().to_string();
+        assert!(!body.contains("private-term"), "{body}");
+        let cause = Error::network(
+            "calling Serper",
+            std::io::Error::other("reset at https:\u{2060}//api.serper.dev/search?q=private-term"),
+        );
+        assert!(!cause.causes().concat().contains("private-term"));
+        assert!(!cause.to_json().to_string().contains("private-term"));
     }
 
     #[test]

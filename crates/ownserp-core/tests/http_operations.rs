@@ -17,7 +17,7 @@ mod live_server;
 use common::{ScratchDir, settings_in};
 use live_server::{Reply, TOKEN, exchange, request, serving_settings, start};
 
-const OTHER_TOKEN: &str = "ZYXWVUTSRQPONMLKJIHGFEDCBA9876543210zyxw";
+const OTHER_TOKEN: &str = "ZQYRXSWTVU9081726354zqyrxswtvuJAIBHCGDFE";
 const UNBOUND_PORT: u16 = 0;
 
 fn env_lookup(env: &[(&str, String)]) -> impl Fn(&str) -> Option<String> + use<> {

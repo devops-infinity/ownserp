@@ -46,8 +46,8 @@ impl ManualClock {
     }
 }
 
-pub(super) const ALPHA: &str = "alpha-token-0123456789abcdefghijklmnop";
-pub(super) const BETA: &str = "beta-token-0123456789abcdefghijklmnopq";
+pub(super) const ALPHA: &str = "alpha-token-0918273645akblcmdneofpgqhr";
+pub(super) const BETA: &str = "beta-token-0918273645akblcmdneofpgqhri";
 pub(super) const KEY_ENV: (&str, &str) = ("SERPER_API_KEY", "test-key");
 pub(super) const CLOSING_HEALTHZ: &[u8] =
     b"GET /healthz HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n";

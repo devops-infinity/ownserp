@@ -414,6 +414,9 @@ fn announce_startup(settings: &Settings) {
             "X-Forwarded-For is read from these proxies only"
         );
     }
+    for warning in settings.wide_proxy_warnings() {
+        tracing::warn!("{warning}");
+    }
 }
 
 async fn serve_listener(
@@ -653,7 +656,7 @@ mod tests {
     const BUDGET_ENV: (&str, &str) = ("OWNSERP_SESSION_BUDGET_CREDITS", "1000");
     const SPEND_CAP_TOKENS: (&str, &str) = (
         "OWNSERP_BEARER_TOKENS",
-        "alpha:alpha-token-0123456789abcdefghijklmnop",
+        "alpha:alpha-token-0918273645akblcmdneofpgqhr",
     );
     const QUICK_STOP: ShutdownTiming = ShutdownTiming {
         drain: Duration::ZERO,
@@ -826,7 +829,7 @@ mod tests {
             &scratch,
             &[(
                 "OWNSERP_BEARER_TOKENS",
-                "alpha:alpha-token-0123456789abcdefghijklmnop",
+                "alpha:alpha-token-0918273645akblcmdneofpgqhr",
             )],
             MAX_CONCURRENT_REQUESTS,
         );
@@ -884,7 +887,7 @@ mod tests {
                 KEY_ENV,
                 (
                     "OWNSERP_BEARER_TOKENS",
-                    "alpha:alpha-token-0123456789abcdefghijklmnop",
+                    "alpha:alpha-token-0918273645akblcmdneofpgqhr",
                 ),
             ],
             MAX_CONCURRENT_REQUESTS,

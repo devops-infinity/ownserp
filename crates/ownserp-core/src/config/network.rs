@@ -7,6 +7,17 @@ use crate::error::{Error, Result};
 
 const MIN_TRUSTED_IPV4_PREFIX: u8 = 8;
 const MIN_TRUSTED_IPV6_PREFIX: u8 = 16;
+const QUIET_IPV4_PREFIX: u8 = 24;
+const QUIET_IPV6_PREFIX: u8 = 48;
+const NON_PUBLIC_BLOCKS: [&str; 7] = [
+    "10.0.0.0/8",
+    "172.16.0.0/12",
+    "192.168.0.0/16",
+    "127.0.0.0/8",
+    "169.254.0.0/16",
+    "fc00::/7",
+    "fe80::/10",
+];
 
 pub(crate) fn bind_host(bind: &str) -> &str {
     let bind = bind.trim();
@@ -72,6 +83,18 @@ impl IpNetwork {
             IpAddr::V4(_) => MIN_TRUSTED_IPV4_PREFIX,
             IpAddr::V6(_) => MIN_TRUSTED_IPV6_PREFIX,
         }
+    }
+
+    pub(crate) fn is_wide_public(&self) -> bool {
+        let narrowest_quiet = match self.network {
+            IpAddr::V4(_) => QUIET_IPV4_PREFIX,
+            IpAddr::V6(_) => QUIET_IPV6_PREFIX,
+        };
+        self.prefix < narrowest_quiet
+            && !NON_PUBLIC_BLOCKS.iter().any(|block| {
+                IpNetwork::parse(block)
+                    .is_some_and(|block| block.prefix <= self.prefix && block.contains(self.network))
+            })
     }
 
     pub(crate) fn contains(&self, address: IpAddr) -> bool {

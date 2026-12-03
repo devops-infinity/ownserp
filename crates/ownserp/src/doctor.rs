@@ -104,6 +104,7 @@ fn resolve(
         warnings.push(UNCAPPED_SPEND_WARNING.to_owned());
     }
     warnings.extend(settings.per_call_ceiling_warning());
+    warnings.extend(settings.wide_proxy_warnings());
     let ledger_dir = settings.ledger_dir();
     let mut notes = Vec::new();
     if !ledger_dir.as_os_str().is_empty() {
@@ -710,7 +711,7 @@ mod tests {
         };
         let token = (
             "OWNSERP_BEARER_TOKENS",
-            "ci:cccccccc-0123456789ABCDEFGHIJKLMNOP",
+            "ci:cccccccc-0918273645AKBLCMDNEOFPGQHR",
         );
         let uncapped = finished(report(
             "spend-cap-uncapped",
@@ -773,6 +774,36 @@ mod tests {
         ));
         assert!(loopback.problems.is_empty(), "{:?}", loopback.problems);
         assert_eq!(loopback.warnings, vec![UNCAPPED_SPEND_WARNING.to_owned()]);
+    }
+
+    #[test]
+    fn a_wide_public_trusted_proxy_range_is_a_warning() {
+        let with_proxies = |label: &str, proxies: &str| {
+            finished(report(
+                label,
+                &[
+                    ("SERPER_API_KEY", "abcdefgh-test-key"),
+                    ("OWNSERP_SESSION_BUDGET_CREDITS", "10"),
+                    ("OWNSERP_TRUSTED_PROXIES", proxies),
+                ],
+                Overrides::default(),
+            ))
+        };
+        let wide = with_proxies("wide-proxy", "203.0.0.0/16,10.0.0.0/8");
+        assert!(wide.problems.is_empty(), "{:?}", wide.problems);
+        assert_eq!(wide.warnings.len(), 1, "{:?}", wide.warnings);
+        let warning = &wide.warnings[0];
+        assert!(
+            warning.contains("OWNSERP_TRUSTED_PROXIES trusts 203.0.0.0/16"),
+            "{warning}"
+        );
+        assert!(
+            warning.contains("every address inside it can choose its own client address"),
+            "{warning}"
+        );
+        assert!(wide.outcome_code().is_none());
+        let private = with_proxies("private-proxy", "10.0.0.0/8,fd00::/16,198.51.100.0/24");
+        assert!(private.warnings.is_empty(), "{:?}", private.warnings);
     }
 
     #[test]
@@ -926,7 +957,7 @@ mod tests {
         use std::os::unix::fs::PermissionsExt;
         let folder = scratch_folder("doctor", "token-file");
         let tokens = folder.join("tokens");
-        let secret = format!("{}-0123456789ABCDEFGHIJKLMNOP", "c".repeat(8));
+        let secret = format!("{}-0918273645AKBLCMDNEOFPGQHR", "c".repeat(8));
         std::fs::write(&tokens, format!("ci:{secret}\n")).expect("tokens");
         let with_file = || Overrides {
             http: Some(true),

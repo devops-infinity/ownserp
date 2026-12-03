@@ -501,8 +501,8 @@ mod tests {
     use crate::server::OwnserpHandler;
     use crate::server::test_support::test_settings;
 
-    const TOKEN: &str = "0123456789abcdefghijklmnopqrstuvwxyzABCD";
-    const NAMED_TOKEN: &str = concat!("rest:", "0123456789abcdefghijklmnopqrstuvwxyzABCD");
+    const TOKEN: &str = "0918273645akblcmdneofpgqhrAKBLCMDNEOFPGQ";
+    const NAMED_TOKEN: &str = concat!("rest:", "0918273645akblcmdneofpgqhrAKBLCMDNEOFPGQ");
 
     fn every_error() -> Vec<Error> {
         vec![

@@ -26,6 +26,7 @@ pub(crate) use network::{IpNetwork, bind_host};
 
 const MIN_BEARER_TOKEN_CHARS: usize = 32;
 const MIN_BEARER_TOKEN_DISTINCT_CHARS: usize = 10;
+const MAX_BEARER_TOKEN_RUN: usize = 8;
 const BEARER_TOKENS_ENV: &str = "OWNSERP_BEARER_TOKENS";
 const BEARER_TOKEN_FILE_ENV: &str = "OWNSERP_BEARER_TOKEN_FILE";
 const IN_CONTAINER_ENV: &str = "OWNSERP_IN_CONTAINER";
@@ -563,6 +564,20 @@ impl Settings {
         })
     }
 
+    pub fn wide_proxy_warnings(&self) -> Vec<String> {
+        self.access
+            .trusted_proxies
+            .iter()
+            .filter(|network| network.is_wide_public())
+            .map(|network| {
+                format!(
+                    "{} trusts {network}, a public range wider than /24 for IPv4 or /48 for IPv6, so every address inside it can choose its own client address through X-Forwarded-For and slip past the per-address rate limit and lockout; list only the addresses of your own proxies",
+                    self.set_by("trusted_proxies")
+                )
+            })
+            .collect()
+    }
+
     pub(crate) fn reach_beyond_this_machine(&self) -> Option<String> {
         if !bind_is_loopback(&self.access.bind) {
             return Some(format!(
@@ -730,10 +745,59 @@ fn token_problem(name: &str, token: &str) -> Option<String> {
         ));
     }
     let distinct: std::collections::BTreeSet<char> = token.chars().collect();
-    (distinct.len() < MIN_BEARER_TOKEN_DISTINCT_CHARS).then(|| {
-        format!(
+    if distinct.len() < MIN_BEARER_TOKEN_DISTINCT_CHARS {
+        return Some(format!(
             "bearer token {name} has fewer than {MIN_BEARER_TOKEN_DISTINCT_CHARS} distinct characters, so it is easy to guess; {remedy}"
+        ));
+    }
+    let characters: Vec<char> = token.chars().collect();
+    if let Some(period) = repeated_block(&characters) {
+        return Some(format!(
+            "bearer token {name} repeats one block of {period} characters, so it is easy to guess; {remedy}"
+        ));
+    }
+    has_sequential_run(&characters).then(|| {
+        format!(
+            "bearer token {name} has a run of {MAX_BEARER_TOKEN_RUN} or more consecutive characters, such as abcdefgh or 87654321, so it is easy to guess; {remedy}"
         )
+    })
+}
+
+fn repeated_block(characters: &[char]) -> Option<usize> {
+    let mut borders = vec![0usize; characters.len()];
+    for index in 1..characters.len() {
+        let mut length = borders.get(index - 1).copied().unwrap_or(0);
+        while length > 0 && characters.get(index) != characters.get(length) {
+            length = borders.get(length - 1).copied().unwrap_or(0);
+        }
+        if characters.get(index) == characters.get(length) {
+            length = length.saturating_add(1);
+        }
+        if let Some(border) = borders.get_mut(index) {
+            *border = length;
+        }
+    }
+    let longest_border = borders.last().copied().unwrap_or(0);
+    let period = characters.len().saturating_sub(longest_border);
+    (period <= characters.len() / 2).then_some(period)
+}
+
+fn has_sequential_run(characters: &[char]) -> bool {
+    let directions: [fn(u32, u32) -> bool; 2] = [
+        |first, second| second.checked_sub(first) == Some(1),
+        |first, second| first.checked_sub(second) == Some(1),
+    ];
+    directions.into_iter().any(|follows| {
+        let mut length = 1usize;
+        characters.windows(2).any(|pair| {
+            length = match pair {
+                [first, second] if follows(u32::from(*first), u32::from(*second)) => {
+                    length.saturating_add(1)
+                }
+                _ => 1,
+            };
+            length >= MAX_BEARER_TOKEN_RUN
+        })
     })
 }
 

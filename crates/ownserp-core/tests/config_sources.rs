@@ -891,7 +891,7 @@ enum TokenSet {
 #[cfg(unix)]
 #[test]
 fn every_token_set_meets_every_bind() {
-    const TOKEN: &str = "ci:hhhhhhhh-0123456789ABCDEFGHIJKLMNOP";
+    const TOKEN: &str = "ci:hhhhhhhh-0918273645AKBLCMDNEOFPGQHR";
     for set in [
         TokenSet::None,
         TokenSet::Variable,
@@ -916,7 +916,7 @@ fn every_token_set_meets_every_bind() {
                 if matches!(set, TokenSet::Variable | TokenSet::FileAndVariable) {
                     env.push((
                         "OWNSERP_BEARER_TOKENS",
-                        "env:iiiiiiii-0123456789ABCDEFGHIJKLMNOP",
+                        "env:iiiiiiii-0918273645AKBLCMDNEOFPGQHR",
                     ));
                 }
                 let uses_file = !matches!(set, TokenSet::None | TokenSet::Variable);
@@ -992,7 +992,7 @@ fn open_bind(dir: &Path, profile_body: &str) -> Overrides {
 
 const SPEND_CAP_TOKEN: (&str, &str) = (
     "OWNSERP_BEARER_TOKENS",
-    "ci:jjjjjjjj-0123456789ABCDEFGHIJKLMNOP",
+    "ci:jjjjjjjj-0918273645AKBLCMDNEOFPGQHR",
 );
 
 #[test]
@@ -1182,7 +1182,7 @@ fn review_a_loopback_bind_behind_a_proxy_or_an_outside_host_needs_a_token_and_a_
 fn review_a_bearer_token_with_few_distinct_characters_is_refused() {
     let dir = ScratchDir::new("review-weak-token");
     let nine = "abcdefghi".repeat(7);
-    let ten = "abcdefghij".repeat(6);
+    let ten = "0918273645AKBLCMDNEOFPGQHRxwyvzu";
     let weak = format!("ci:{nine}");
     let strong = format!("ci:{ten}");
     let http = || Overrides {
@@ -1204,6 +1204,70 @@ fn review_a_bearer_token_with_few_distinct_characters_is_refused() {
     assert!(refusal_texts(&accepted).is_empty());
 }
 
+fn token_refusals(dir: &ScratchDir, token: &str) -> Vec<String> {
+    let entry = format!("ci:{token}");
+    let settings = strict(
+        Overrides {
+            http: Some(true),
+            ..overrides(dir, "")
+        },
+        &[("OWNSERP_BEARER_TOKENS", entry.as_str())],
+    )
+    .expect("settings");
+    refusal_texts(&settings)
+}
+
+#[test]
+fn review_a_bearer_token_that_repeats_one_block_is_refused() {
+    let dir = ScratchDir::new("review-repeated-token");
+    for (token, period) in [
+        ("0123456789".repeat(4), 10),
+        ("Xk9#mQ2$vL".repeat(4), 10),
+        ("Rk7#pW2$xN4@".repeat(3), 12),
+        (format!("{}Rk7#pW2$xN4", "Rk7#pW2$xN4@".repeat(2)), 12),
+    ] {
+        let refusals = token_refusals(&dir, &token);
+        assert_eq!(refusals.len(), 1, "{token}: {refusals:?}");
+        let text = &refusals[0];
+        assert!(
+            text.contains(&format!(
+                "bearer token ci repeats one block of {period} characters"
+            )),
+            "{text}"
+        );
+        assert!(text.contains("openssl rand -base64 48"), "{text}");
+        assert!(!text.contains(&token), "{text}");
+    }
+}
+
+#[test]
+fn review_a_bearer_token_with_a_sequential_run_is_refused() {
+    let dir = ScratchDir::new("review-run-token");
+    for token in [
+        "abcdefghijklmnopqrstuvwxyz012345",
+        "Q7#mK2$pL9@nR4!bzyxwvutsW6&cT8^d",
+        "Q7#mK2$pL9@nR4!b01234567W6&cT8^d",
+        "Q7#mK2$pL9@nR4!bHGFEDCBAW6&cT8^d",
+    ] {
+        let refusals = token_refusals(&dir, token);
+        assert_eq!(refusals.len(), 1, "{token}: {refusals:?}");
+        let text = &refusals[0];
+        assert!(
+            text.contains("bearer token ci has a run of 8 or more consecutive characters"),
+            "{text}"
+        );
+        assert!(text.contains("openssl rand -base64 48"), "{text}");
+        assert!(!text.contains(token), "{text}");
+    }
+    for token in [
+        "Q7#mK2$pL9@nR4!babcdefgW6&cT8^dX",
+        "Q7#mK2$pL9@nR4!bgfedcbaW6&cT8^dX",
+        "aaaaaaaaQ7#mK2$pL9@nR4!bW6&cT8^d",
+    ] {
+        assert!(token_refusals(&dir, token).is_empty(), "{token}");
+    }
+}
+
 #[test]
 fn review_a_per_call_ceiling_alone_leaves_spending_uncapped() {
     let dir = ScratchDir::new("review-ceiling-only");
@@ -1216,6 +1280,61 @@ fn review_a_per_call_ceiling_alone_leaves_spending_uncapped() {
     assert!(Settings::UNCAPPED_SPEND_WARNING.contains("session_budget_credits"));
     let budget = strict(overrides(&dir, SPEND_CAP_PROFILE), &[]).expect("settings");
     assert!(budget.spending_is_capped());
+}
+
+#[test]
+fn review_a_wide_public_trusted_proxy_range_is_named_in_a_warning() {
+    let dir = ScratchDir::new("review-public-proxy");
+    for (raw, shown) in [
+        ("203.0.0.0/16", "203.0.0.0/16"),
+        ("8.0.0.0/8", "8.0.0.0/8"),
+        ("172.0.0.0/12", "172.0.0.0/12"),
+        ("192.0.2.0/23", "192.0.2.0/23"),
+        ("2001:db8::/32", "2001:db8::/32"),
+        ("::ffff:203.0.0.0/112", "203.0.0.0/16"),
+    ] {
+        let settings =
+            strict(overrides(&dir, ""), &[("OWNSERP_TRUSTED_PROXIES", raw)]).expect("settings");
+        let warnings = settings.wide_proxy_warnings();
+        assert_eq!(warnings.len(), 1, "{raw}: {warnings:?}");
+        let text = &warnings[0];
+        assert!(
+            text.contains(&format!("OWNSERP_TRUSTED_PROXIES trusts {shown}, a public range")),
+            "{text}"
+        );
+        assert!(
+            text.contains("every address inside it can choose its own client address"),
+            "{text}"
+        );
+    }
+    let from_profile = strict(
+        overrides(&dir, "trusted_proxies = [\"203.0.0.0/16\"]\n"),
+        &[],
+    )
+    .expect("settings");
+    let warnings = from_profile.wide_proxy_warnings();
+    assert!(
+        warnings
+            .iter()
+            .all(|warning| warning.starts_with("trusted_proxies trusts 203.0.0.0/16")),
+        "{warnings:?}"
+    );
+    for quiet in [
+        "10.0.0.0/8",
+        "172.16.0.0/12",
+        "192.168.0.0/16",
+        "127.0.0.0/8",
+        "169.254.0.0/16",
+        "fd00::/16",
+        "fe80::/16",
+        "198.51.100.0/24",
+        "2001:db8::/48",
+        "::ffff:10.0.0.0/104",
+    ] {
+        let settings = strict(overrides(&dir, ""), &[("OWNSERP_TRUSTED_PROXIES", quiet)])
+            .expect("settings");
+        assert!(settings.wide_proxy_warnings().is_empty(), "{quiet}");
+    }
 }
 
 #[test]

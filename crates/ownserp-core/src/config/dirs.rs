@@ -28,11 +28,23 @@ pub(super) fn checked_process_env() -> Result<()> {
     refuse_non_utf8(std::env::vars_os())
 }
 
+const LOCATION_VARIABLES: [&str; 5] = [
+    "HOME",
+    "XDG_CONFIG_HOME",
+    "XDG_DATA_HOME",
+    "APPDATA",
+    "LOCALAPPDATA",
+];
+
 fn refuse_non_utf8(variables: impl Iterator<Item = (OsString, OsString)>) -> Result<()> {
     let mut named: Vec<String> = variables
         .filter(|(_, value)| value.to_str().is_none())
         .filter_map(|(name, _)| name.into_string().ok())
-        .filter(|name| name.starts_with("OWNSERP_") || name == "SERPER_API_KEY")
+        .filter(|name| {
+            name.starts_with("OWNSERP_")
+                || name == "SERPER_API_KEY"
+                || LOCATION_VARIABLES.contains(&name.as_str())
+        })
         .collect();
     if named.is_empty() {
         return Ok(());
@@ -154,6 +166,49 @@ mod tests {
                     (OsString::from("OWNSERP_PACK"), OsString::from("scale"))
                 ]
                 .into_iter()
+            )
+            .is_ok()
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_non_utf8_location_variable_is_refused_by_name_without_its_value() {
+        use std::ffi::OsString;
+        use std::os::unix::ffi::OsStringExt;
+        let bad = || OsString::from_vec(vec![b'/', b'h', 0xfe, b'q']);
+        for name in super::LOCATION_VARIABLES {
+            let error = super::refuse_non_utf8(
+                [
+                    (OsString::from(name), bad()),
+                    (OsString::from("LANG"), bad()),
+                ]
+                .into_iter(),
+            )
+            .expect_err("must fail");
+            let text = error.to_string();
+            assert!(
+                text.contains(&format!("{name} holds bytes that are not UTF-8")),
+                "{text}"
+            );
+            assert!(!text.contains("LANG"), "{text}");
+            assert!(!text.contains("/h"), "{text}");
+        }
+        let error = super::refuse_non_utf8(
+            [
+                (OsString::from("XDG_DATA_HOME"), bad()),
+                (OsString::from("HOME"), bad()),
+            ]
+            .into_iter(),
+        )
+        .expect_err("must fail");
+        assert!(
+            error.to_string().contains("HOME, XDG_DATA_HOME"),
+            "{error}"
+        );
+        assert!(
+            super::refuse_non_utf8(
+                [(OsString::from("HOME"), OsString::from("/home/someone"))].into_iter()
             )
             .is_ok()
         );

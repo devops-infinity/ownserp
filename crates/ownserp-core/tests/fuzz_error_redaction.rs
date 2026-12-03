@@ -20,6 +20,59 @@ fn component() -> impl Strategy<Value = String> {
     "[a-z0-9_-]{1,8}".prop_map(|tail| format!("{DIRECTORY_MARK}{tail}"))
 }
 
+fn punctuated_component() -> impl Strategy<Value = String> {
+    (
+        component(),
+        prop_oneof![
+            Just("'s"),
+            Just("'"),
+            Just(", 2024"),
+            Just(", old"),
+            Just("; kept"),
+            Just(": two"),
+            Just(")"),
+            Just("]"),
+            Just("}"),
+            Just(")x"),
+            Just(" (copy"),
+        ],
+        "[a-z0-9]{0,4}",
+    )
+        .prop_map(|(name, punctuation, tail)| format!("{name}{punctuation}{tail}"))
+}
+
+fn punctuated_directories() -> impl Strategy<Value = Vec<String>> {
+    prop::collection::vec(prop_oneof![component(), punctuated_component()], 1..4)
+}
+
+fn punctuated_path() -> impl Strategy<Value = String> {
+    (
+        punctuated_directories(),
+        punctuated_component(),
+        file_name(),
+        "[A-Za-z]",
+        0u8..4,
+    )
+        .prop_map(|(mut dirs, odd, file, letter, form)| {
+            dirs.push(odd);
+            match form {
+                0 => format!("/{}/{file}", dirs.join("/")),
+                1 => format!("{letter}:\\{}\\{file}", dirs.join("\\")),
+                2 => format!("~/{}/{file}", dirs.join("/")),
+                _ => format!("\\\\{DIRECTORY_MARK}host\\{}\\{file}", dirs.join("\\")),
+            }
+        })
+}
+
+fn glued_path() -> impl Strategy<Value = String> {
+    (
+        "[A-Z]{1,6}",
+        prop_oneof![Just(":"), Just(","), Just("{"), Just(";"), Just("=")],
+        prop_oneof![bare_path(), punctuated_path()],
+    )
+        .prop_map(|(word, glue, path)| format!("{word}{glue}{path}"))
+}
+
 fn file_name() -> impl Strategy<Value = String> {
     "[a-pr-uw-z0-9_-]{1,8}(\\.[a-pr-uw-z]{1,4})?".prop_map(|name| format!("F{name}"))
 }
@@ -156,8 +209,29 @@ fn piece() -> impl Strategy<Value = String> {
         1 => quoted_path_with_spaces(),
         1 => unquoted_path_with_spaces(),
         1 => comma_joined_paths(),
+        2 => punctuated_path(),
+        1 => glued_path(),
         2 => url_with_query(),
+        1 => hidden_url_with_query(),
     ]
+}
+
+fn hidden_url_with_query() -> impl Strategy<Value = String> {
+    (
+        "[a-pr-uw-z]{1,10}",
+        prop_oneof![
+            Just("\u{200b}"),
+            Just("\u{feff}"),
+            Just("\u{2060}"),
+            Just("\u{ad}")
+        ],
+        0u8..3,
+    )
+        .prop_map(|(host, hidden, place)| match place {
+            0 => format!("https:{hidden}//{host}.example/p?key={QUERY_MARK}"),
+            1 => format!("https:/{hidden}/{host}.example/p?key={QUERY_MARK}"),
+            _ => format!("https{hidden}://{host}.example/p?key={QUERY_MARK}"),
+        })
 }
 
 fn separator() -> impl Strategy<Value = &'static str> {
@@ -267,6 +341,32 @@ proptest! {
     fn an_unquoted_path_with_spaces_keeps_only_its_file_name(path in comma_joined_paths()) {
         for error in every_shape(&path) {
             check_body(&error, &path)?;
+        }
+    }
+
+    #[test]
+    fn a_directory_with_prose_punctuation_never_reaches_the_client(
+        path in prop_oneof![punctuated_path(), glued_path()],
+        tail in prop_oneof![
+            Just(""),
+            Just(" is a symbolic link"),
+            Just(": denied"),
+            Just(", retry"),
+            Just("; retry"),
+            Just(")."),
+        ],
+    ) {
+        let text = format!("cannot open {path}{tail}");
+        for error in every_shape(&text) {
+            check_body(&error, &text)?;
+        }
+    }
+
+    #[test]
+    fn a_hidden_character_never_shields_a_url_query(url in hidden_url_with_query()) {
+        let text = format!("request to {url} failed");
+        for error in every_shape(&text) {
+            check_body(&error, &text)?;
         }
     }
 

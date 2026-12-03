@@ -539,7 +539,7 @@ mod tests {
                 ("OWNSERP_RATE_LIMIT_PER_MINUTE", "1"),
                 (
                     "OWNSERP_BEARER_TOKENS",
-                    "alpha:alpha-token-0123456789abcdefghijklmnop,beta:beta-token-0123456789abcdefghijklmnopq",
+                    "alpha:alpha-token-0918273645akblcmdneofpgqhr,beta:beta-token-0918273645akblcmdneofpgqhri",
                 ),
             ],
             MAX_CONCURRENT_REQUESTS,
