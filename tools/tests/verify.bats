@@ -22,6 +22,7 @@ fake_gate_tools() {
 	export GATE_LOG="$BATS_TEST_TMPDIR/gate.log"
 	fake_tool cargo 'echo "cargo $*" >>"$GATE_LOG"
 [ "$1" != "${FAKE_CARGO_FAILS_ON:-none}" ] || { echo "the $1 step broke"; exit 1; }
+[ "$1" != semver-checks ] || [ -z "${FAKE_SEMVER_RESOLVE:-}" ] || { echo "error: failed to update dependencies for crate ownserp-core v1.0.0" >&2; exit 101; }
 if [ "$1" = search ]; then
 	[ -z "${FAKE_OFFLINE:-}" ] || { echo "error: failed to query the registry" >&2; exit 101; }
 	[ -z "${FAKE_PUBLISHED_VERSION-1.0.0}" ] || printf "ownserp-core = \"%s\"    # engine\n" "${FAKE_PUBLISHED_VERSION-1.0.0}"
@@ -339,6 +340,22 @@ line_of() {
 	grep -q 'the semver-checks step broke' "$repository/target/verify-failed.log"
 	run grep -q '^cargo llvm-cov ' "$GATE_LOG"
 	[ "$status" -ne 0 ]
+}
+
+@test "verify reports a semver dependency resolution failure as a skipped check, not as an API break, and --strict fails" {
+	fake_gate_tools
+	local repository
+	repository="$(gate_repository)"
+	FAKE_SEMVER_RESOLVE=1 run gate "$repository"
+	[ "$status" -eq 0 ]
+	[[ "$output" == *"could not resolve dependencies in its scratch project"* ]]
+	[[ "$output" == *"gate passed with skipped checks: semver"* ]]
+	[[ "$output" != *"breaks semver"* ]]
+	grep -q 'failed to update dependencies' "$repository/target/verify-failed.log"
+	FAKE_SEMVER_RESOLVE=1 run gate "$repository" --strict
+	[ "$status" -eq 1 ]
+	[[ "$output" == *"semver was skipped"* ]]
+	[[ "$output" != *"breaks semver"* ]]
 }
 
 @test "verify counts a missing cargo-semver-checks as a skipped check, and --strict fails" {

@@ -136,7 +136,19 @@ check_semver() {
 		log_line INFO "ownserp-core $VERSION is already released, so the semver check allows a major change until tools/release.sh --prepare sets the next version"
 		semver+=(--release-type major)
 	fi
-	run_check "semver" "the public API of ownserp-core breaks semver against $baseline; restore the item, or ship the change in a major release" "${semver[@]}"
+	STEP="semver"
+	if "${semver[@]}" >"$LOG" 2>&1; then
+		log_line SUCCESS "$STEP"
+		return
+	fi
+	keep_log "$LOG" "$FAILED_LOG"
+	if grep -q 'failed to update dependencies' "$LOG"; then
+		skip_check "semver" "cargo-semver-checks could not resolve dependencies in its scratch project, usually because a release is newer than the min-publish-age rule; the public API check did not run and the age rule stays on; see $FAILED_LOG"
+		return
+	fi
+	log_line FAILED "$STEP"
+	tail -n 40 "$LOG" >&2
+	die "the public API of ownserp-core breaks semver against $baseline; restore the item, or ship the change in a major release"
 }
 
 rm -f -- "$FAILED_LOG" || die "cannot remove the old failure log $FAILED_LOG; remove it by hand, or give this user write access to target/"
