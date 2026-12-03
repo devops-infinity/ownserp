@@ -1085,3 +1085,9 @@ installer_fixture() {
 	run grep -q '^tap =' "$REPO/Cargo.toml"
 	[ "$status" -ne 0 ]
 }
+
+@test "the release workflow stops a doomed matrix early, bounds its jobs, and drops build artifacts after a week" {
+	grep -qx '      fail-fast: true' "$REPO/$WORKFLOW_FILE"
+	grep -qx '          retention-days: 7' "$REPO/$WORKFLOW_FILE"
+	[ "$(grep -o 'timeout-minutes: [0-9]*' "$REPO/$WORKFLOW_FILE" | awk '{print $2}' | tr '\n' ' ')" = "5 15 10 " ]
+}

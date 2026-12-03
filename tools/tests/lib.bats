@@ -428,3 +428,17 @@ STUB
 	[ "$(env | grep -c '^TMPDIR=')" -eq 1 ]
 	env | grep -qx "TMPDIR=$BATS_TEST_TMPDIR/scratch"
 }
+
+@test "list_installer_checksums leaves no empty line in the list that dist ends with one" {
+	local dir="$BATS_TEST_TMPDIR/sums" name
+	mkdir -p "$dir"
+	for name in ownserp-installer.sh ownserp-installer.ps1 ownserp.rb ownserp-npm-package.tar.gz; do
+		printf '%s\n' "$name" >"$dir/$name"
+	done
+	printf '0000  *source.tar.gz\n\n' >"$dir/sha256.sum"
+	call_library list_installer_checksums "$dir"
+	[ "$(grep -c '' "$dir/sha256.sum")" -eq 5 ]
+	run grep -n '^[[:space:]]*$' "$dir/sha256.sum"
+	[ "$status" -eq 1 ]
+	[ ! -e "$dir/sha256.sum.bak" ]
+}

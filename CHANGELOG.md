@@ -49,6 +49,7 @@ The minimum supported Rust version is 1.89. Raising it is recorded in this file 
 
 ### Changed
 
+- The release workflow cancels the other builds when one fails, limits build jobs to 15 minutes and the release job to 10, and keeps build artifacts for 7 days.
 - **Breaking:** `serve --http` requires a bearer token by default on every bind, loopback included, because `require_token` now defaults to `true`. With no active store token and no static token it refuses to start and names `ownserp token create <name>`. Set `OWNSERP_REQUIRE_TOKEN=false` or `require_token = false` to run a loopback server open on purpose, with a warning. See UPGRADING.md.
 - **Breaking:** the tools have plain names: `serper_search` is now `search`, `serper_images` is `images`, `serper_news` is `news`, `serper_places` is `places`, `serper_maps` is `maps`, `serper_videos` is `videos`, `serper_shopping` is `shopping`, `serper_scholar` is `scholar`, `serper_patents` is `patents`, `serper_autocomplete` is `autocomplete`, `serper_reviews` is `reviews`, `serper_lens` is `lens`, `serper_scrape` is `scrape`, `serper_locations` is `locations`, `serper_resolve` is `resolve`, `serper_search_batch` is `batch`, `serper_health` is `status`, and `serper_session` is `usage`. A call to an old name is refused with `ownserp.tool_not_found`.
 - **Breaking:** every error code moved from `serper.*` to `ownserp.*`, such as `serper.budget_refused` to `ownserp.budget_refused`.
@@ -137,6 +138,7 @@ The minimum supported Rust version is 1.89. Raising it is recorded in this file 
 
 ### Fixed
 
+- `sha256.sum` no longer holds an empty line, and the Homebrew formula names a homepage.
 - A tool command stopped by SIGTERM or SIGHUP keeps its ledger row.
 - `/readyz` stays unready while reservations cannot be written.
 - A stop during a connect retry is not billed.

@@ -193,6 +193,9 @@ sha256_line_of() {
 list_installer_checksums() {
 	local dir="$1" sums="$1/sha256.sum" name
 	[[ -f "$sums" ]] || die "missing $sums; dist did not produce the installer checksums"
+	# dist ends its list with an empty line, which sha256sum reports as malformed once lines follow it
+	sed -i.bak '/^[[:space:]]*$/d' "$sums"
+	rm -f "$sums.bak"
 	# cargo-dist gives its installers no checksum, so its sha256.sum leaves them out
 	for name in ownserp-installer.sh ownserp-installer.ps1 ownserp.rb ownserp-npm-package.tar.gz; do
 		[[ -f "$dir/$name" ]] || die "missing $dir/$name; dist did not produce every installer"
