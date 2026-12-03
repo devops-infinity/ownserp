@@ -55,10 +55,11 @@ Everything runs on this machine. Nothing is committed, pushed, or published.
                    installers, Homebrew formula, and npm package into a temp
                    folder, and swap it into dist/ only when every step worked,
                    with dist/COMMIT naming the commit it was built from,
-                   write the CycloneDX SBOM with the host binary and list it
-                   in sha256.sum, build the MCPB bundle, and, after the swap,
-                   install the host binary into ~/.local/bin (override with
-                   OWNSERP_INSTALL_DIR).
+                   write the CycloneDX SBOM with the host binary and build
+                   the MCPB bundle, list both in sha256.sum, sign sha256.sum
+                   with minisign when the key is present, and, after the
+                   swap, install the host binary into ~/.local/bin (override
+                   with OWNSERP_INSTALL_DIR).
                    Run this on macOS to include the two Darwin targets, and
                    on Windows for the Windows target; a target that needs
                    another host is skipped. A set that skips a target is
@@ -82,8 +83,9 @@ Release order on this machine:
   1. tools/release.sh --prepare --patch, then edit CHANGELOG.md
   2. commit the bump on a release branch and merge it into main
   3. tools/release.sh --package on macOS, so the two Darwin targets are built
-  4. tools/release.sh --tag, then push the tag; the release workflow builds,
-     signs, and publishes the release
+  4. tools/release.sh --tag, then push the tag; the release workflow checks
+     the tag, builds, waits for approval of the release environment, signs,
+     and publishes the release
 USAGE
 }
 
@@ -301,6 +303,7 @@ build_mcpb() {
 	bundle="$OUT_DIR/ownserp-$CURRENT.mcpb"
 	(cd "$stage/bundle" && zip -qXr "$bundle" manifest.json server)
 	sha256_line_of "$bundle" >"$bundle.sha256"
+	cat "$bundle.sha256" >>"$OUT_DIR/sha256.sum"
 	rm -rf "$stage"
 	STAGE=""
 	log_line SUCCESS "wrote ${bundle##*/}"
@@ -358,8 +361,8 @@ package() {
 	plan_targets
 	build_targets "$host"
 	write_sbom "$host"
-	sign_checksums
 	build_mcpb
+	sign_checksums
 	swap_dist
 	install_host_binary "$host"
 	if [[ -f "$DIST_DIR/ownserp.rb" ]]; then

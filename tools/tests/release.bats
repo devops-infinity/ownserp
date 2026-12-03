@@ -10,7 +10,11 @@ setup() {
 }
 
 fake_release_tools() {
-	link_tools "$BARE" awk basename cat chmod cp cut date dirname env find git grep head install jq ln ls mkdir mktemp mv rm sed sha256sum shasum sort tail tar touch tr uname wc
+	local checksum_tool=shasum
+	if command -v sha256sum >/dev/null; then
+		checksum_tool=sha256sum
+	fi
+	link_tools "$BARE" awk basename cat chmod cp cut date dirname env find git grep head install jq ln ls mkdir mktemp mv rm sed "$checksum_tool" sort stat tail tar touch tr uname wc
 	export FAKE_BINARY_SRC="$BATS_TEST_TMPDIR/fake-ownserp"
 	cat >"$FAKE_BINARY_SRC" <<'BINARY'
 #!/bin/sh
@@ -137,7 +141,7 @@ log_position() {
 	done
 }
 
-@test "package runs the strict gate, builds, writes the SBOM, signs, bundles, and swaps dist in that order" {
+@test "package runs the strict gate, builds, writes the SBOM, bundles, signs, and swaps dist in that order" {
 	package_repository
 	signing_key
 	run release_run --package
@@ -147,10 +151,12 @@ log_position() {
 	[ "$(log_position '^dist plan ')" -lt "$(log_position '^dist build .*--artifacts=local')" ]
 	[ "$(log_position '^dist build .*--artifacts=local')" -lt "$(log_position '^dist build .*--artifacts=global')" ]
 	[ "$(log_position '^dist build .*--artifacts=global')" -lt "$(log_position '^ownserp sbom ')" ]
-	[ "$(log_position '^ownserp sbom ')" -lt "$(log_position '^minisign -Sm ')" ]
+	[ "$(log_position '^ownserp sbom ')" -lt "$(log_position '^zip ')" ]
+	[ "$(log_position '^zip ')" -lt "$(log_position '^minisign -Sm ')" ]
 	[ "$(log_position '^minisign -Sm ')" -lt "$(log_position '^minisign -Vm ')" ]
-	[ "$(log_position '^minisign -Vm ')" -lt "$(log_position '^zip ')" ]
 	grep -q 'ownserp-1.2.3.cdx.json$' "$PKG_ROOT/dist/sha256.sum"
+	[ "$(tail -n 1 "$PKG_ROOT/dist/sha256.sum")" = "$(<"$PKG_ROOT/dist/ownserp-1.2.3.mcpb.sha256")" ]
+	[[ "$(<"$PKG_ROOT/dist/ownserp-1.2.3.mcpb.sha256")" == *"  ownserp-1.2.3.mcpb" ]]
 	[ -f "$PKG_ROOT/dist/ownserp-1.2.3.cdx.json" ]
 	[ -f "$PKG_ROOT/dist/ownserp-1.2.3.mcpb" ]
 	[ -f "$PKG_ROOT/dist/sha256.sum.minisig" ]

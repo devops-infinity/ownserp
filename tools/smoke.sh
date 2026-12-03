@@ -123,15 +123,16 @@ body_excerpt() {
 }
 
 check() {
-	local name="$1" body
+	local name="$1" body curl_error
 	shift
-	if body="$("$@" 2>/dev/null)"; then
+	if body="$("$@" 2>"$CURL_ERRORS")"; then
 		log_line SUCCESS "$name"
 	else
 		if [[ -n "$body" ]]; then
 			log_line INFO "the server answered: $(body_excerpt <<<"$body")"
 		fi
-		die "$name failed against $BASE"
+		curl_error="$(head -n 1 "$CURL_ERRORS" | tr -c '[:print:]\n' '?')"
+		die "$name failed against $BASE${curl_error:+: $curl_error}"
 	fi
 }
 
@@ -145,7 +146,8 @@ fail_with_body() {
 
 INITIALIZE_BODY="$(mktemp)"
 TOOLS_BODY="$(mktemp)"
-trap 'rm -f -- "$INITIALIZE_BODY" "$TOOLS_BODY"' EXIT
+CURL_ERRORS="$(mktemp)"
+trap 'rm -f -- "$INITIALIZE_BODY" "$TOOLS_BODY" "$CURL_ERRORS"' EXIT
 
 check "healthz" curl_public "$BASE/healthz"
 check "startupz" curl_public "$BASE/startupz"

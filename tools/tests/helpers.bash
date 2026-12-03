@@ -8,6 +8,9 @@ common_setup() {
 	while IFS= read -r variable_name; do
 		unset "$variable_name"
 	done < <(compgen -e | grep '^OWNSERP_' || true)
+	unset SERPER_API_KEY GITHUB_TOKEN MCP_GITHUB_TOKEN GH_TOKEN XDG_CONFIG_HOME XDG_DATA_HOME XDG_CACHE_HOME
+	export TMPDIR="$BATS_TEST_TMPDIR/scratch"
+	mkdir -p "$TMPDIR"
 	FAKE_BIN="$BATS_TEST_TMPDIR/fake"
 	mkdir -p "$FAKE_BIN"
 	export CALL_LOG="$BATS_TEST_TMPDIR/calls.log"
@@ -28,9 +31,11 @@ link_tools() {
 	shift
 	mkdir -p "$directory"
 	for tool in "$@"; do
-		if command -v "$tool" >/dev/null; then
-			ln -sf "$(command -v "$tool")" "$directory/$tool"
+		if ! command -v "$tool" >/dev/null; then
+			printf 'link_tools: %s is not installed\n' "$tool" >&2
+			return 1
 		fi
+		ln -sf "$(command -v "$tool")" "$directory/$tool"
 	done
 }
 

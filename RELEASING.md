@@ -8,8 +8,8 @@ Everything is prepared on this machine, and the release build runs on GitHub's n
 - The gate tools: `cargo install --locked cargo-audit cargo-deny cargo-machete cargo-nextest cargo-llvm-cov`, plus `shellcheck`, `shfmt`, `gitleaks`, `jq`, `bats-core`, `ruff`, and `python` (for `python3`) from Homebrew. The release runs the gate in strict mode, so a missing `bats`, `ruff`, `cargo-llvm-cov`, or MSRV toolchain fails it instead of being skipped.
 - cargo-dist 0.34.0, which builds the archives and installers: `cargo install --locked cargo-dist --version 0.34.0`.
 - cargo-auditable, because `Cargo.toml` sets `cargo-auditable = true` and dist builds every binary with `cargo auditable`, locally and in the release workflow: `cargo install --locked cargo-auditable`. `tools/release.sh --package` stops when it is missing.
-- minisign with the secret key at `~/.minisign/minisign.key`. The matching public key is `minisign.pub` at the repository root. The release workflow requires the `MINISIGN_KEY` repository secret, which holds the same secret key: without it the signing step fails and nothing is published, and a key that does not match `minisign.pub` fails the run too. The local package signs `sha256.sum` when the key is present and warns otherwise, because it is only a check.
-- A fork needs its own key pair. Create one without a password, because the workflow signs with no prompt: `minisign -G -W -p minisign.pub -s ~/.minisign/minisign.key`. Commit the new `minisign.pub`, store the content of the secret key file as the fork's `MINISIGN_KEY` secret, and publish the new public key wherever the README names it.
+- minisign with the secret key at `~/.minisign/minisign.key`. The matching public key is `minisign.pub` at the repository root. The release workflow requires the `MINISIGN_KEY` secret of the `release` environment, which holds the same secret key and which [GitHub settings the release needs](#github-settings-the-release-needs) sets up: without it the signing step fails and nothing is published, and a key that does not match `minisign.pub` fails the run too. The local package signs `sha256.sum` when the key is present and warns otherwise, because it is only a check.
+- A fork needs its own key pair. Create one without a password, because the workflow signs with no prompt: `minisign -G -W -p minisign.pub -s ~/.minisign/minisign.key`. Commit the new `minisign.pub`, store the content of the secret key file as the `MINISIGN_KEY` secret of the fork's `release` environment, and publish the new public key wherever the README names it.
 - The cross targets: `rustup target add aarch64-apple-darwin x86_64-apple-darwin aarch64-unknown-linux-gnu aarch64-unknown-linux-musl x86_64-unknown-linux-musl x86_64-pc-windows-msvc`.
 - The cross linkers for the local package: `cargo install --locked cargo-zigbuild`, plus `zig` and `zip` from Homebrew.
 - `gh auth login` with push access to `devops-infinity/ownserp`, or `GITHUB_TOKEN` in the environment.
@@ -17,6 +17,15 @@ Everything is prepared on this machine, and the release build runs on GitHub's n
 - `MCP_GITHUB_TOKEN`, `GITHUB_PAT`, or `GITHUB_PERSONAL_ACCESS_TOKEN` with the `read:org` scope, so the MCP Registry login needs no browser.
 - Optional: a signing key in `git config user.signingkey`, so `--tag` creates a signed tag instead of an annotated one.
 - Local hooks, once per checkout: `tools/install-hooks.sh`. The pre-commit hook scans staged content for secrets, and the pre-push hook runs `tools/verify.sh`.
+
+## GitHub settings the release needs
+
+Two settings live in the repository's GitHub settings, not in a file, so set them by hand before the next tag push. The release job in `.github/workflows/release.yml` sets `environment: release` and reads `MINISIGN_KEY` from that environment.
+
+1. Create the environment. Open Settings, then Environments, choose New environment, and name it `release`. Under Deployment protection rules, tick Required reviewers and add a maintainer. Under Deployment branches and tags, choose Selected branches and tags and add the tag rule `v*`, with no branch rule, so only a run started from a `v*` tag can enter the environment.
+2. Move the signing key into it. Under the environment secrets of `release`, add `MINISIGN_KEY` with the content of `~/.minisign/minisign.key`. Then delete the `MINISIGN_KEY` repository secret under Settings, Secrets and variables, Actions, so no other job can read the key.
+
+The `release` environment must exist with these rules before the next tag push. When a workflow names an environment that does not exist, GitHub creates it with no reviewers and no tag rule, so the release runs without the approval, and once the repository secret is gone it fails at signing. With the rules in place, the release job waits after the builds until a reviewer approves it on the run page. A run started by hand through `workflow_dispatch` must start from the tag (pick the tag under "Use workflow from"), because the tag rule checks the ref the run started from.
 
 ## Refresh the registry sessions
 
@@ -48,7 +57,7 @@ git push -u origin prepare-x-y-z
 gh pr create --fill --base main
 ```
 
-3. Package the merged commit on macOS. This runs the strict gate, builds every target this host supports into a temporary folder, writes the archives, installers, Homebrew formula, npm package, `sha256.sum`, the CycloneDX SBOM `ownserp-X.Y.Z.cdx.json`, and the MCPB bundle, swaps the result into `dist/` only when every step worked, writes `dist/COMMIT` with the commit it was built from, and installs the host binary into `~/.local/bin`.
+3. Package the merged commit on macOS. This runs the strict gate, builds every target this host supports into a temporary folder, writes the archives, installers, Homebrew formula, npm package, `sha256.sum`, the CycloneDX SBOM `ownserp-X.Y.Z.cdx.json`, and the MCPB bundle, lists the SBOM and the bundle in `sha256.sum` and then signs it when the key is present, as the workflow does, swaps the result into `dist/` only when every step worked, writes `dist/COMMIT` with the commit it was built from, and installs the host binary into `~/.local/bin`.
 
 ```bash
 git switch main && git pull
@@ -57,23 +66,21 @@ OWNSERP_ALLOW_PARTIAL=1 tools/release.sh --package
 
 A macOS host builds the Apple and Linux targets and skips the Windows one, which needs a Windows host, and a set that skips a target is refused unless `OWNSERP_ALLOW_PARTIAL=1` is set. The release workflow builds every target and its own SBOM on its own runners, so the local package serves as the check before the tag.
 
-4. Create the tag with the script, then push it. `--tag` only runs after `--package`: it requires a clean tree on `main` equal to `origin/main`, changelog entries for the version, a `dist/` packaged for this version, and `dist/COMMIT` equal to `HEAD`. It runs the strict gate again and creates `vX.Y.Z`, signed when `user.signingkey` is set. It never pushes.
+4. Create the tag with the script, then push it. `--tag` only runs after `--package`: it requires a clean tree on `main` equal to `origin/main`, changelog entries for the version, a `dist/` packaged for this version, and `dist/COMMIT` equal to `HEAD`. It runs the strict gate again and creates the annotated tag `vX.Y.Z`, signed when `user.signingkey` is set. It never pushes. The `release` environment must exist before this push; see [GitHub settings the release needs](#github-settings-the-release-needs).
 
 ```bash
 tools/release.sh --tag
 git push origin vX.Y.Z
 ```
 
-The run is at https://github.com/devops-infinity/ownserp/actions/workflows/release.yml. It attaches one archive and checksum per target, the shell and PowerShell installers, `ownserp.rb`, `ownserp-npm-package.tar.gz`, `source.tar.gz`, the CycloneDX SBOM `ownserp-X.Y.Z.cdx.json`, the MCPB bundle, `sha256.sum`, its signature `sha256.sum.minisig`, and `minisign.pub`. Each target builds on its own native runner (`macos-26`, `ubuntu-24.04`, `ubuntu-24.04-arm`, `windows-2025`) with `cargo auditable`, so no cross linker is involved and every binary carries its dependency list for `cargo audit bin`. The workflow builds the SBOM with the Linux x86_64 binary from `Cargo.lock`, with `SOURCE_DATE_EPOCH` set to the tagged commit time, and adds its checksum to `sha256.sum` before it signs, so the signed list covers the SBOM and the MCPB bundle. The signing step fails when the `MINISIGN_KEY` secret is missing, so a release never ships unsigned checksums. The release notes are the `## [X.Y.Z]` section of `CHANGELOG.md`, and the job fails when that section is missing or empty.
+The run is at https://github.com/devops-infinity/ownserp/actions/workflows/release.yml. Its first job checks the tag before anything builds: the tag must exist, must be an annotated tag, and must point at a commit on `main`, and the checkout must be that commit. A `workflow_dispatch` run whose `tag` input names a branch or a missing tag fails there. The build and release jobs then confirm that their own checkout is the same commit. After the builds, the release job waits for a reviewer to approve the `release` environment. It attaches one archive and checksum per target, the shell and PowerShell installers, `ownserp.rb`, `ownserp-npm-package.tar.gz`, `source.tar.gz`, the CycloneDX SBOM `ownserp-X.Y.Z.cdx.json`, the MCPB bundle, `sha256.sum`, its signature `sha256.sum.minisig`, and `minisign.pub`. Each target builds on its own native runner (`macos-26`, `ubuntu-24.04`, `ubuntu-24.04-arm`, `windows-2025`) with `cargo auditable`, so no cross linker is involved and every binary carries its dependency list for `cargo audit bin`. The workflow builds the SBOM with the Linux x86_64 binary from `Cargo.lock`, with `SOURCE_DATE_EPOCH` set to the tagged commit time, and adds its checksum to `sha256.sum` before it signs, so the signed list covers the SBOM and the MCPB bundle. The signing step fails when the `MINISIGN_KEY` secret is missing, so a release never ships unsigned checksums, and it writes the key file under `umask 077`, so the key is never readable by another user. The build jobs restore no dependency cache, so a cache written by another run never reaches a release binary, and only the step that runs `gh` gets the token that can write the release. The release notes are the `## [X.Y.Z]` section of `CHANGELOG.md`, and the job fails when that section is missing or empty.
 
 The workflow uploads into a draft and publishes the draft only after every file is attached. A re-run deletes a draft left by a failed run and starts a new one. It refuses a release that is already published and replaces none of its files: to fix a published release, cut a new version.
 
 5. Publish the other channels after the release exists, on your order.
 
 ```bash
-gh release download vX.Y.Z --pattern 'ownserp-npm-package.tar.gz' --pattern 'ownserp.rb' --dir dist
-mkdir -p target/distrib/ownserp-npm-package
-tar -xzf dist/ownserp-npm-package.tar.gz -C target/distrib/ownserp-npm-package --strip-components=1
+gh release download vX.Y.Z --pattern 'ownserp-npm-package.tar.gz' --pattern 'sha256.sum' --pattern 'sha256.sum.minisig' --pattern 'ownserp.rb' --dir dist --clobber
 tools/publish-npm.sh
 gh release upload vX.Y.Z dist/ownserp-npm.sha256
 cargo publish -p ownserp-core --locked
@@ -81,7 +88,7 @@ cargo publish -p ownserp --locked
 mcp-publisher publish
 ```
 
-- npm: `tools/publish-npm.sh` publishes from this machine, after the workflow has signed `sha256.sum`, so the npm tarball cannot be in the signed list. The script packs the package with `npm pack` and prints the tarball's SHA-256 line before it publishes that exact tarball. When the publish succeeds, it writes the line to `dist/ownserp-npm.sha256` before it checks the registry, so a failed check does not lose the hash. Attach that file to the release with `gh release upload vX.Y.Z dist/ownserp-npm.sha256` and add the printed line to the release notes with `gh release edit vX.Y.Z --notes-file`, so a user can check the tarball from `npm pack @devops-infinity/ownserp@X.Y.Z`. The npm installer checks the archive it downloads against the release checksum.
+- npm: `tools/publish-npm.sh` publishes from this machine, after the workflow has signed `sha256.sum`, so the npm tarball it packs cannot be in the signed list. The script takes the package from the signed archive `dist/ownserp-npm-package.tar.gz`: it verifies `dist/sha256.sum.minisig` against `minisign.pub`, checks the archive's SHA-256 against its line in `dist/sha256.sum`, and unpacks it into a fresh temp folder, never into `target/`. It stops and names the download command when the archive or the signed list is missing or does not match. It adds `mcpName`, then packs the package with `npm pack --ignore-scripts` and publishes it with `npm publish --ignore-scripts`, so no package script runs while the npm token is in reach. It prints the tarball's SHA-256 line before it publishes that exact tarball. When the publish succeeds, it writes the line to `dist/ownserp-npm.sha256` before it checks the registry, so a failed check does not lose the hash. Attach that file to the release with `gh release upload vX.Y.Z dist/ownserp-npm.sha256` and add the printed line to the release notes with `gh release edit vX.Y.Z --notes-file`, so a user can check the tarball from `npm pack @devops-infinity/ownserp@X.Y.Z`. The npm installer checks the archive it downloads against the release checksum.
 - Homebrew: copy `dist/ownserp.rb` into `devops-infinity/homebrew-tap` under `Formula/ownserp.rb`, run `brew audit --strict devops-infinity/tap/ownserp`, then commit and push the tap. The generated formula needs two fixes first: drop the `version` line, because the URL already carries the version, and give `test` a real assertion, because the generated one is empty. `brew audit --strict` fails on both.
 - crates.io: `cargo publish -p ownserp-core --locked`, then `cargo publish -p ownserp --locked`. The core crate goes first, because the binary crate depends on it.
 - MCP Registry: publish npm first, then `mcp-publisher publish`, which reads `server.json`. The listing names the npm package, so the registry checks `mcpName` inside the published package; `tools/publish-npm.sh` injects `mcpName` before packing. A published npm version cannot be changed afterward, so a version published without `mcpName` cannot be listed. To list the MCPB bundle instead, point `server.json` at the release URL and copy `fileSha256` from `ownserp-X.Y.Z.mcpb.sha256`, because each build of the bundle differs; the workflow pins timestamps and drops extra zip attributes, so the hash for a version holds still once built.
@@ -116,7 +123,7 @@ npm asks for a one-time code on every publish when the account has two-factor au
 2. Allow read and write for the `@devops-infinity/ownserp` package only, set the shortest expiry that covers the release, and tick "Bypass two-factor authentication".
 3. Run `tools/npm-auth-setup.sh` and paste the token. It is read with echo off, written to your user npmrc with owner-only permissions, and never printed.
 
-After that, `tools/publish-npm.sh` publishes the cargo-dist package from `target/distrib` and verifies that the registry answers with the same version. It asks 24 times, 10 seconds apart; `PUBLISH_POLL_ATTEMPTS` and `PUBLISH_POLL_DELAY` change both. When the registry never answers with the version, it keeps the packed tarball and prints its folder. It refuses when the generated package and the workspace disagree on the version, and it names the fix when npm still answers with EOTP.
+After that, `tools/publish-npm.sh` publishes the cargo-dist package from the signed `dist/ownserp-npm-package.tar.gz` and verifies that the registry answers with the same version. It asks 24 times, 10 seconds apart; `PUBLISH_POLL_ATTEMPTS` and `PUBLISH_POLL_DELAY` change both. When the registry never answers with the version, it keeps the packed tarball and prints its folder. It refuses when the generated package and the workspace disagree on the version, and it names the fix when npm still answers with EOTP.
 
 ## Install or reinstall locally
 

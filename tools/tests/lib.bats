@@ -329,3 +329,54 @@ STUB
 	[[ "$output" == *"gitleaks failed with exit code 1"* ]]
 	[[ "$output" == *"gitleaks says: boom"* ]]
 }
+
+@test "replace_file keeps the mode of the file it replaces and uses 644 for a new file" {
+	local directory="$BATS_TEST_TMPDIR/modes"
+	mkdir -p "$directory"
+	printf 'old\n' >"$directory/private"
+	chmod 600 "$directory/private"
+	printf 'new\n' >"$directory/private.tmp"
+	chmod 640 "$directory/private.tmp"
+	run call_library replace_file "$directory/private.tmp" "$directory/private"
+	[ "$status" -eq 0 ]
+	[ "$(<"$directory/private")" = "new" ]
+	[[ "$(ls -ld "$directory/private")" == "-rw-------"* ]]
+	printf 'fresh\n' >"$directory/fresh.tmp"
+	chmod 600 "$directory/fresh.tmp"
+	run call_library replace_file "$directory/fresh.tmp" "$directory/fresh"
+	[ "$status" -eq 0 ]
+	[[ "$(ls -ld "$directory/fresh")" == "-rw-r--r--"* ]]
+}
+
+@test "stamp_version matches the old version literally, so a dot is not a wildcard" {
+	local directory
+	directory="$(workspace_fixture)"
+	printf '\n[dependencies.decoy]\nversion = "1x2y3"\n' >>"$directory/Cargo.toml"
+	run call_library stamp_version "$directory" 1.2.3 1.3.0
+	[ "$status" -eq 0 ]
+	grep -qx 'version = "1.3.0"' "$directory/Cargo.toml"
+	grep -qx 'version = "1x2y3"' "$directory/Cargo.toml"
+}
+
+@test "link_tools fails and names a tool that is not installed" {
+	run link_tools "$BATS_TEST_TMPDIR/linked" cat no-such-tool-for-ownserp
+	[ "$status" -ne 0 ]
+	[[ "$output" == *"no-such-tool-for-ownserp is not installed"* ]]
+	run link_tools "$BATS_TEST_TMPDIR/linked" cat
+	[ "$status" -eq 0 ]
+	[ -L "$BATS_TEST_TMPDIR/linked/cat" ]
+}
+
+@test "common_setup clears credentials and user folders and gives each test its own TMPDIR" {
+	export SERPER_API_KEY=key GITHUB_TOKEN=token MCP_GITHUB_TOKEN=token GH_TOKEN=token OWNSERP_PROFILE=profile
+	export XDG_CONFIG_HOME=/config XDG_DATA_HOME=/data XDG_CACHE_HOME=/cache TMPDIR=/shared
+	common_setup
+	local name
+	for name in SERPER_API_KEY GITHUB_TOKEN MCP_GITHUB_TOKEN GH_TOKEN OWNSERP_PROFILE XDG_CONFIG_HOME XDG_DATA_HOME XDG_CACHE_HOME; do
+		[ -z "${!name+set}" ]
+	done
+	[ "$TMPDIR" = "$BATS_TEST_TMPDIR/scratch" ]
+	[ -d "$TMPDIR" ]
+	[ "$(env | grep -c '^TMPDIR=')" -eq 1 ]
+	env | grep -qx "TMPDIR=$BATS_TEST_TMPDIR/scratch"
+}

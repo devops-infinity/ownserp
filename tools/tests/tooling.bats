@@ -230,18 +230,31 @@ hook_repository() {
 }
 
 publish_repository() {
-	local name="${1:-@devops-infinity/ownserp}" repository="${2:-https://github.com/devops-infinity/ownserp}"
+	local name="${1:-@devops-infinity/ownserp}" repository="${2:-https://github.com/devops-infinity/ownserp}" stage="$BATS_TEST_TMPDIR/npm-stage"
 	PUBLISH_ROOT="$BATS_TEST_TMPDIR/publishrepo"
-	local package_dir="$PUBLISH_ROOT/target/distrib/ownserp-npm-package"
-	mkdir -p "$PUBLISH_ROOT/tools" "$package_dir" "$PUBLISH_ROOT/dist"
+	mkdir -p "$PUBLISH_ROOT/tools" "$PUBLISH_ROOT/dist" "$stage/package"
 	cp "$REPO/tools/lib.sh" "$REPO/tools/publish-npm.sh" "$PUBLISH_ROOT/tools/"
 	printf '[workspace.package]\nversion = "1.2.3"\nrepository = "%s"\n' "$repository" >"$PUBLISH_ROOT/Cargo.toml"
-	printf '{"name": "%s", "version": "1.2.3"}\n' "$name" >"$package_dir/package.json"
+	printf 'untrusted comment: minisign public key\nRWQkey\n' >"$PUBLISH_ROOT/minisign.pub"
+	printf '{"name": "%s", "version": "1.2.3"}\n' "$name" >"$stage/package/package.json"
+	chmod 644 "$stage/package/package.json"
+	tar -czf "$PUBLISH_ROOT/dist/ownserp-npm-package.tar.gz" -C "$stage" package
+	{
+		printf '0000  ownserp-installer.sh\n'
+		printf '%s  ownserp-npm-package.tar.gz\n' "$(sha256_hex "$PUBLISH_ROOT/dist/ownserp-npm-package.tar.gz")"
+	} >"$PUBLISH_ROOT/dist/sha256.sum"
+	printf 'signature\n' >"$PUBLISH_ROOT/dist/sha256.sum.minisig"
 	printf '/target\n/dist\n' >"$PUBLISH_ROOT/.gitignore"
 	commit_all "$PUBLISH_ROOT"
 	git -C "$PUBLISH_ROOT" rev-parse HEAD >"$PUBLISH_ROOT/dist/COMMIT"
+	fake_tool minisign 'echo "minisign $*" >>"$CALL_LOG"
+[ -z "${FAKE_MINISIGN_VERIFY_FAILS:-}" ] || exit 1'
 	fake_tool npm 'echo "npm $*" >>"$CALL_LOG"
-[ "$1" != "whoami" ] || [ -z "${FAKE_NPM_NO_AUTH:-}" ] || exit 1'
+[ "$1" != "whoami" ] || [ -z "${FAKE_NPM_NO_AUTH:-}" ] || exit 1
+if [ "$1" = pack ] && [ "$3" = --dry-run ]; then
+	cp -p "$2/package.json" "${CALL_LOG%/*}/packed-package.json"
+	printf "%s\n" "$2" >"${CALL_LOG%/*}/packed-folder"
+fi'
 }
 
 @test "publish-npm reads its options before it looks for npm" {
@@ -257,17 +270,61 @@ publish_repository() {
 	[[ "$output" == *"npm is not installed; install Node.js 22 or newer"* ]]
 }
 
-@test "publish-npm dry run adds mcpName from the repository and leaves no temp file" {
+@test "publish-npm dry run packs the signed archive with mcpName and no scripts, and leaves no temp file" {
 	publish_repository
+	mkdir -p "$PUBLISH_ROOT/target/distrib/ownserp-npm-package"
+	printf '{"name": "@devops-infinity/ownserp", "version": "9.9.9"}\n' >"$PUBLISH_ROOT/target/distrib/ownserp-npm-package/package.json"
 	PATH="$FAKE_BIN:$PATH" run "$PUBLISH_ROOT/tools/publish-npm.sh" --dry-run
 	[ "$status" -eq 0 ]
-	local package_dir="$PUBLISH_ROOT/target/distrib/ownserp-npm-package"
-	[ "$(jq -r .mcpName "$package_dir/package.json")" = "io.github.devops-infinity/ownserp" ]
-	[ -z "$(find "$package_dir" -name 'package.json.*')" ]
-	[[ "$(ls -ld "$package_dir/package.json")" == "-rw-r--r--"* ]]
-	grep -q '^npm pack --dry-run$' "$CALL_LOG"
+	local packed="$BATS_TEST_TMPDIR/packed-package.json"
+	[ "$(jq -r .mcpName "$packed")" = "io.github.devops-infinity/ownserp" ]
+	[ "$(jq -r .version "$packed")" = "1.2.3" ]
+	[[ "$(ls -ld "$packed")" == "-rw-r--r--"* ]]
+	[[ "$(<"$BATS_TEST_TMPDIR/packed-folder")" == "$TMPDIR/ownserp-npm-package."* ]]
+	[ -z "$(find "$TMPDIR" -mindepth 1)" ]
+	grep -q '^minisign -Vm .*/dist/sha256.sum -p .*/minisign.pub$' "$CALL_LOG"
+	grep -q '^npm pack .* --dry-run --ignore-scripts$' "$CALL_LOG"
 	run grep -q '^npm publish' "$CALL_LOG"
 	[ "$status" -ne 0 ]
+}
+
+@test "publish-npm refuses an archive missing from dist and names both ways to get it" {
+	publish_repository
+	rm "$PUBLISH_ROOT/dist/ownserp-npm-package.tar.gz"
+	PATH="$FAKE_BIN:$PATH" run "$PUBLISH_ROOT/tools/publish-npm.sh" --dry-run
+	[ "$status" -eq 1 ]
+	[[ "$output" == *"missing dist/ownserp-npm-package.tar.gz"* ]]
+	[[ "$output" == *"gh release download v1.2.3 --pattern ownserp-npm-package.tar.gz --pattern sha256.sum --pattern sha256.sum.minisig --dir dist --clobber"* ]]
+	[[ "$output" == *"tools/release.sh --package"* ]]
+	[ ! -e "$CALL_LOG" ]
+}
+
+@test "publish-npm refuses checksums whose signature does not verify" {
+	publish_repository
+	FAKE_MINISIGN_VERIFY_FAILS=1 PATH="$FAKE_BIN:$PATH" run "$PUBLISH_ROOT/tools/publish-npm.sh" --dry-run
+	[ "$status" -eq 1 ]
+	[[ "$output" == *"dist/sha256.sum does not verify against minisign.pub"* ]]
+	run grep -q '^npm ' "$CALL_LOG"
+	[ "$status" -ne 0 ]
+	rm "$PUBLISH_ROOT/dist/sha256.sum.minisig"
+	PATH="$FAKE_BIN:$PATH" run "$PUBLISH_ROOT/tools/publish-npm.sh" --dry-run
+	[ "$status" -eq 1 ]
+	[[ "$output" == *"missing dist/sha256.sum or dist/sha256.sum.minisig"* ]]
+}
+
+@test "publish-npm refuses an archive that does not match the signed checksum list" {
+	publish_repository
+	printf 'tampered' >>"$PUBLISH_ROOT/dist/ownserp-npm-package.tar.gz"
+	PATH="$FAKE_BIN:$PATH" run "$PUBLISH_ROOT/tools/publish-npm.sh" --dry-run
+	[ "$status" -eq 1 ]
+	[[ "$output" == *"dist/ownserp-npm-package.tar.gz does not match its line in the signed dist/sha256.sum"* ]]
+	run grep -q '^npm ' "$CALL_LOG"
+	[ "$status" -ne 0 ]
+	[ -z "$(find "$TMPDIR" -mindepth 1)" ]
+	printf '0000  ownserp-installer.sh\n' >"$PUBLISH_ROOT/dist/sha256.sum"
+	PATH="$FAKE_BIN:$PATH" run "$PUBLISH_ROOT/tools/publish-npm.sh" --dry-run
+	[ "$status" -eq 1 ]
+	[[ "$output" == *"dist/sha256.sum does not list ownserp-npm-package.tar.gz"* ]]
 }
 
 publishing_npm() {
@@ -305,7 +362,8 @@ esac'
 	[ "$(<"$PUBLISH_ROOT/dist/ownserp-npm.sha256")" = "$expected" ]
 	[[ "$output" == *"$expected"*"publishing @devops-infinity/ownserp 1.2.3"* ]]
 	[ -z "$(find "$PUBLISH_TMP" -mindepth 1)" ]
-	grep -q '^npm publish .*/devops-infinity-ownserp-1.2.3.tgz --access public$' "$CALL_LOG"
+	grep -q '^npm pack .* --json --ignore-scripts$' "$CALL_LOG"
+	grep -q '^npm publish .*/devops-infinity-ownserp-1.2.3.tgz --access public --ignore-scripts$' "$CALL_LOG"
 	[ "$(grep -n -m 1 '^npm pack ' "$CALL_LOG" | cut -d: -f1)" -lt "$(grep -n -m 1 '^npm publish ' "$CALL_LOG" | cut -d: -f1)" ]
 	[ -z "$(find "$PUBLISH_ROOT/dist" -name '.ownserp-npm.sha256.*')" ]
 }
@@ -353,7 +411,7 @@ esac'
 	publish_repository "@example-org/example" "https://github.com/example-org/example"
 	PATH="$FAKE_BIN:$PATH" run "$PUBLISH_ROOT/tools/publish-npm.sh" --dry-run
 	[ "$status" -eq 0 ]
-	[ "$(jq -r .mcpName "$PUBLISH_ROOT/target/distrib/ownserp-npm-package/package.json")" = "io.github.example-org/example" ]
+	[ "$(jq -r .mcpName "$BATS_TEST_TMPDIR/packed-package.json")" = "io.github.example-org/example" ]
 }
 
 @test "publish-npm refuses a package whose name does not match the repository" {
@@ -533,6 +591,127 @@ exit 0'
 	[ "$status" -eq 1 ]
 }
 
+@test "the release workflow creates the release only from an existing tag" {
+	release_step_run none
+	[ "$status" -eq 0 ]
+	grep -q '^gh release create v1.2.3 --draft .* --verify-tag$' "$CALL_LOG"
+}
+
+@test "the release workflow gives GH_TOKEN only to the step that runs gh" {
+	[ "$(grep -c 'GH_TOKEN' "$REPO/$WORKFLOW_FILE")" -eq 1 ]
+	[ "$(grep -n -m 1 'GH_TOKEN' "$REPO/$WORKFLOW_FILE" | cut -d: -f1)" -gt "$(workflow_step_line "Create or update the release")" ]
+	grep -qx '          GH_TOKEN: ${{ github.token }}' "$REPO/$WORKFLOW_FILE"
+	run grep -n '^    env:' "$REPO/$WORKFLOW_FILE"
+	[ "$status" -eq 1 ]
+	local gh_steps
+	gh_steps="$(awk '/^      - name: / { step = $0 } /(^|[^-])gh (release|api|auth) / { print step }' "$REPO/$WORKFLOW_FILE" | sort -u)"
+	[ "$gh_steps" = "      - name: Create or update the release" ]
+}
+
+@test "the release workflow restores no build cache" {
+	run grep -nE 'rust-cache|actions/cache|sccache' "$REPO/$WORKFLOW_FILE"
+	[ "$status" -eq 1 ]
+}
+
+@test "the release job runs in the protected release environment after the tag check and the builds" {
+	awk '/^  [a-z-]+:$/ { job = $1 } job == "release:" && /^    environment: release$/ { found = 1 } END { exit !found }' "$REPO/$WORKFLOW_FILE"
+	awk '/^  [a-z-]+:$/ { job = $1 } job == "build:" && /^    needs: verify-tag$/ { found = 1 } END { exit !found }' "$REPO/$WORKFLOW_FILE"
+	awk '/^  [a-z-]+:$/ { job = $1 } job == "release:" && /^    needs: \[verify-tag, build\]$/ { found = 1 } END { exit !found }' "$REPO/$WORKFLOW_FILE"
+	[ "$(grep -c -- '- name: Confirm the checkout is the checked commit' "$REPO/$WORKFLOW_FILE")" -eq 2 ]
+	run grep -c 'environment:' "$REPO/$WORKFLOW_FILE"
+	[ "$output" = "1" ]
+}
+
+tag_check_repository() {
+	TAG_WORK="$BATS_TEST_TMPDIR/tag-work"
+	mkdir -p "$TAG_WORK"
+	printf 'one\n' >"$TAG_WORK/file"
+	commit_all "$TAG_WORK"
+	git -C "$TAG_WORK" update-ref refs/remotes/origin/main HEAD
+}
+
+tag_git() {
+	git -C "$TAG_WORK" -c user.name=t -c user.email=t@example.test -c tag.gpgsign=false -c commit.gpgsign=false "$@"
+}
+
+tag_check_run() {
+	local script="$BATS_TEST_TMPDIR/tag-check.sh"
+	workflow_step_script "Check the tag" >"$script"
+	[ -s "$script" ]
+	GITHUB_OUTPUT="$BATS_TEST_TMPDIR/github-output"
+	: >"$GITHUB_OUTPUT"
+	TAG="$1" GITHUB_OUTPUT="$GITHUB_OUTPUT" run bash -c 'cd "$1" && bash -e "$2"' _ "$TAG_WORK" "$script"
+}
+
+@test "the tag check runs before every build and passes an annotated tag on main" {
+	[ "$(grep -n -m 1 '^  verify-tag:$' "$REPO/$WORKFLOW_FILE" | cut -d: -f1)" -lt "$(grep -n -m 1 '^  build:$' "$REPO/$WORKFLOW_FILE" | cut -d: -f1)" ]
+	grep -qx '          fetch-depth: 0' "$REPO/$WORKFLOW_FILE"
+	tag_check_repository
+	tag_git tag -a v1.2.3 -m "OwnSERP 1.2.3"
+	tag_check_run v1.2.3
+	[ "$status" -eq 0 ]
+	[ "$(<"$GITHUB_OUTPUT")" = "commit=$(git -C "$TAG_WORK" rev-parse HEAD)" ]
+}
+
+@test "the tag check refuses a lightweight tag" {
+	tag_check_repository
+	tag_git tag v1.2.3
+	tag_check_run v1.2.3
+	[ "$status" -eq 1 ]
+	[[ "$output" == *"::error::tag v1.2.3 is not an annotated tag"* ]]
+	[ ! -s "$GITHUB_OUTPUT" ]
+}
+
+@test "the tag check refuses a missing tag even when a branch has its name" {
+	tag_check_repository
+	tag_git branch v1.2.3
+	tag_check_run v1.2.3
+	[ "$status" -eq 1 ]
+	[[ "$output" == *"::error::tag v1.2.3 does not exist"* ]]
+	tag_check_run main
+	[ "$status" -eq 1 ]
+	[[ "$output" == *"::error::tag main is not vX.Y.Z"* ]]
+}
+
+@test "the tag check refuses a tag whose commit is not on main" {
+	tag_check_repository
+	tag_git checkout -q -b side
+	printf 'two\n' >"$TAG_WORK/file"
+	tag_git commit -q -am two
+	tag_git tag -a v1.2.3 -m "OwnSERP 1.2.3"
+	tag_check_run v1.2.3
+	[ "$status" -eq 1 ]
+	[[ "$output" == *"::error::tag v1.2.3 points at $(git -C "$TAG_WORK" rev-parse HEAD), which is not on main"* ]]
+	[ ! -s "$GITHUB_OUTPUT" ]
+}
+
+@test "the tag check refuses a checkout that is not the tagged commit" {
+	tag_check_repository
+	tag_git tag -a v1.2.3 -m "OwnSERP 1.2.3"
+	printf 'two\n' >"$TAG_WORK/file"
+	tag_git commit -q -am two
+	git -C "$TAG_WORK" update-ref refs/remotes/origin/main HEAD
+	tag_check_run v1.2.3
+	[ "$status" -eq 1 ]
+	[[ "$output" == *"::error::the checkout is not the commit tag v1.2.3 points at"* ]]
+}
+
+@test "the build and release jobs refuse a checkout that differs from the checked commit" {
+	local script="$BATS_TEST_TMPDIR/confirm.sh" head
+	workflow_step_script "Confirm the checkout is the checked commit" >"$script"
+	[ -s "$script" ]
+	tag_check_repository
+	head="$(git -C "$TAG_WORK" rev-parse HEAD)"
+	COMMIT="$head" run bash -c 'cd "$1" && bash -e "$2"' _ "$TAG_WORK" "$script"
+	[ "$status" -eq 0 ]
+	local commit
+	for commit in 0000000000000000000000000000000000000000 ""; do
+		COMMIT="$commit" run bash -c 'cd "$1" && bash -e "$2"' _ "$TAG_WORK" "$script"
+		[ "$status" -eq 1 ]
+		[[ "$output" == *"::error::the checkout is not the commit the tag check approved"* ]]
+	done
+}
+
 @test "the release workflow replaces a leftover draft, then uploads and publishes" {
 	release_step_run draft
 	[ "$status" -eq 0 ]
@@ -672,6 +851,16 @@ esac'
 	[ -f "$SIGN_WORK/dist/sha256.sum.minisig" ]
 	cmp "$SIGN_WORK/minisign.pub" "$SIGN_WORK/dist/minisign.pub"
 	[ "$(grep -n -m 1 '^minisign -Sm dist/sha256.sum' "$CALL_LOG" | cut -d: -f1)" -lt "$(grep -n -m 1 '^minisign -Vm dist/sha256.sum -p minisign.pub' "$CALL_LOG" | cut -d: -f1)" ]
+}
+
+@test "the release workflow writes the signing key under umask 077, so it is never readable by others" {
+	fake_tool chmod 'echo "chmod $*" >>"$CALL_LOG"'
+	umask 022
+	sign_step_run
+	[ "$status" -eq 0 ]
+	grep -q '^chmod 600 ' "$CALL_LOG"
+	[[ "$(ls -l "$HOME/.minisign/minisign.key")" == "-rw-------"* ]]
+	[[ "$(ls -ld "$HOME/.minisign")" == "drwx------"* ]]
 }
 
 @test "the release workflow signing step exits 1 and ships no public key when the signature does not verify" {

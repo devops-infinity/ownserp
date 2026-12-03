@@ -35,8 +35,16 @@ remove_temp_files() {
 	fi
 }
 
+file_mode() {
+	stat -c %a "$1" 2>/dev/null || stat -f %Lp "$1"
+}
+
 replace_file() {
-	chmod 644 "$1"
+	local mode=644
+	if [[ -e "$2" ]]; then
+		mode="$(file_mode "$2")" || die "could not read the mode of $2"
+	fi
+	chmod "$mode" "$1"
 	mv "$1" "$2"
 }
 
@@ -133,7 +141,7 @@ stamp_version() {
 	local root="$1" from="$2" to="$3"
 	local manifest="$root/Cargo.toml"
 	[[ -f "$manifest" ]] || die "missing $manifest"
-	sed -i.bak "s/^version = \"$from\"$/version = \"$to\"/" "$manifest"
+	sed -i.bak "s/^version = \"${from//./\\.}\"$/version = \"$to\"/" "$manifest"
 	rm -f "$manifest.bak"
 	local dependency="$root/crates/ownserp/Cargo.toml"
 	if [[ -f "$dependency" ]]; then

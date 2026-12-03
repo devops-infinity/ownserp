@@ -13,6 +13,7 @@ setup() {
 teardown() {
 	if [[ -n "$SERVER_PID" ]]; then
 		kill "$SERVER_PID" 2>/dev/null || true
+		wait "$SERVER_PID" 2>/dev/null || true
 	fi
 }
 
@@ -142,6 +143,16 @@ PYSERVER
 	run "$REPO/tools/smoke.sh" http://127.0.0.1:1
 	[ "$status" -eq 1 ]
 	[[ "$output" == *"healthz failed against http://127.0.0.1:1"* ]]
+}
+
+@test "smoke keeps the first line of the curl error in the failure message" {
+	run "$REPO/tools/smoke.sh" http://127.0.0.1:1
+	[ "$status" -eq 1 ]
+	[[ "$output" == *"healthz failed against http://127.0.0.1:1: curl: ("* ]]
+	start_server ok
+	run "$REPO/tools/smoke.sh" "$BASE_URL"
+	[ "$status" -eq 1 ]
+	[[ "$output" == *"metrics failed against $BASE_URL: curl: (22) "*"401"* ]]
 }
 
 @test "smoke passes against a server that accepts the token" {

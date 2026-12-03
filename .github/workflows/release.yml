@@ -23,8 +23,37 @@ env:
   CARGO_INCREMENTAL: "0"
 
 jobs:
+  verify-tag:
+    name: Check the tag
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      commit: ${{ steps.tag.outputs.commit }}
+    steps:
+      - name: Check out the tag with the history of main
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.tag || github.ref }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Check the tag
+        id: tag
+        env:
+          TAG: ${{ inputs.tag || github.ref_name }}
+        run: |
+          [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "::error::tag $TAG is not vX.Y.Z"; exit 1; }
+          git rev-parse -q --verify "refs/tags/$TAG" >/dev/null || { echo "::error::tag $TAG does not exist; the workflow builds a pushed tag, never a branch"; exit 1; }
+          [ "$(git cat-file -t "refs/tags/$TAG")" = tag ] || { echo "::error::tag $TAG is not an annotated tag; create it with tools/release.sh --tag"; exit 1; }
+          COMMIT="$(git rev-parse "refs/tags/$TAG^{commit}")"
+          [ "$(git rev-parse HEAD)" = "$COMMIT" ] || { echo "::error::the checkout is not the commit tag $TAG points at; a branch named $TAG hides the tag"; exit 1; }
+          git rev-parse -q --verify refs/remotes/origin/main >/dev/null || { echo "::error::origin/main was not fetched"; exit 1; }
+          git merge-base --is-ancestor "$COMMIT" refs/remotes/origin/main || { echo "::error::tag $TAG points at $COMMIT, which is not on main; tag a commit merged into main"; exit 1; }
+          printf 'commit=%s\n' "$COMMIT" >> "$GITHUB_OUTPUT"
+
   build:
     name: ${{ matrix.target }}
+    needs: verify-tag
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 30
     strategy:
@@ -52,6 +81,16 @@ jobs:
           ref: ${{ inputs.tag || github.ref }}
           persist-credentials: false
 
+      - name: Confirm the checkout is the checked commit
+        shell: bash
+        env:
+          COMMIT: ${{ needs.verify-tag.outputs.commit }}
+        run: |
+          if [ -z "$COMMIT" ] || [ "$(git rev-parse HEAD)" != "$COMMIT" ]; then
+            echo "::error::the checkout is not the commit the tag check approved; the tag moved during the run"
+            exit 1
+          fi
+
       - name: Install the Rust toolchain
         uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
         with:
@@ -63,11 +102,6 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y musl-tools
-
-      - name: Cache Rust dependencies
-        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
-        with:
-          shared-key: release-${{ matrix.target }}
 
       - name: Install dist
         uses: taiki-e/install-action@1e29709c0ec63babbe8f266397a465f29a825f91 # v2
@@ -98,19 +132,28 @@ jobs:
 
   release:
     name: Publish the release
-    needs: build
+    needs: [verify-tag, build]
     runs-on: ubuntu-24.04
     timeout-minutes: 20
+    environment: release
     permissions:
       contents: write
-    env:
-      GH_TOKEN: ${{ github.token }}
     steps:
       - name: Check out the tag
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ inputs.tag || github.ref }}
           persist-credentials: false
+
+      - name: Confirm the checkout is the checked commit
+        shell: bash
+        env:
+          COMMIT: ${{ needs.verify-tag.outputs.commit }}
+        run: |
+          if [ -z "$COMMIT" ] || [ "$(git rev-parse HEAD)" != "$COMMIT" ]; then
+            echo "::error::the checkout is not the commit the tag check approved; the tag moved during the run"
+            exit 1
+          fi
 
       - name: Install dist
         uses: taiki-e/install-action@1e29709c0ec63babbe8f266397a465f29a825f91 # v2
@@ -170,11 +213,12 @@ jobs:
           MINISIGN_KEY: ${{ secrets.MINISIGN_KEY }}
         run: |
           if [ -z "$MINISIGN_KEY" ]; then
-            echo "::error::MINISIGN_KEY is not set; add the minisign secret key as the MINISIGN_KEY repository secret, because a release never ships unsigned checksums"
+            echo "::error::MINISIGN_KEY is not set; add the minisign secret key as the MINISIGN_KEY secret of the release environment, because a release never ships unsigned checksums"
             exit 1
           fi
           sudo apt-get update
           sudo apt-get install -y minisign
+          umask 077
           mkdir -p "$HOME/.minisign"
           printf '%s\n' "$MINISIGN_KEY" > "$HOME/.minisign/minisign.key"
           chmod 600 "$HOME/.minisign/minisign.key"
@@ -184,6 +228,7 @@ jobs:
 
       - name: Create or update the release
         env:
+          GH_TOKEN: ${{ github.token }}
           TAG: ${{ inputs.tag || github.ref_name }}
         run: |
           [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "::error::tag $TAG is not vX.Y.Z"; exit 1; }
@@ -205,6 +250,6 @@ jobs:
             fi
             gh release delete "$TAG" --yes --repo "$GITHUB_REPOSITORY"
           fi
-          gh release create "$TAG" --draft --title "OwnSERP $VERSION" --notes-file "$NOTES" --repo "$GITHUB_REPOSITORY"
+          gh release create "$TAG" --draft --title "OwnSERP $VERSION" --notes-file "$NOTES" --repo "$GITHUB_REPOSITORY" --verify-tag
           gh release upload "$TAG" dist/* --repo "$GITHUB_REPOSITORY"
           gh release edit "$TAG" --draft=false --repo "$GITHUB_REPOSITORY"
