@@ -10,9 +10,21 @@ use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use serde_json::{Map, Value, json};
 
-use super::{HttpState, full_path, readiness_problem};
-use crate::ledger::{Ledger, ReservationState};
+use super::{HttpState, LogLimiter, full_path, readiness_problem};
+use crate::error::Result;
+use crate::ledger::{BudgetView, Ledger, ReservationState};
 use crate::server::{lock, rest};
+
+const BUDGET_VIEW_LOG: Duration = Duration::from_secs(60);
+
+#[derive(Debug)]
+struct BudgetViewLog(LogLimiter);
+
+impl Default for BudgetViewLog {
+    fn default() -> Self {
+        Self(LogLimiter::new(BUDGET_VIEW_LOG))
+    }
+}
 
 #[derive(Debug, Default, Clone, Copy)]
 struct RouteStats {
@@ -68,6 +80,7 @@ pub(in crate::server) struct HttpMetrics {
     auth_locked_refusals: AtomicU64,
     rate_limited: AtomicU64,
     callers: Mutex<BTreeMap<String, CallerStats>>,
+    budget_view_log: BudgetViewLog,
 }
 
 impl HttpMetrics {
@@ -270,19 +283,29 @@ async fn ledger_metrics(state: &HttpState) -> Value {
     let budget = context.settings.session_budget_credits();
     let read = tokio::task::spawn_blocking(move || {
         let totals = ledger.totals();
-        let view = ledger.budget_view(budget).ok();
+        let view = ledger.budget_view(budget);
         let reservations = Ledger::inspect_reservations(ledger.path());
         (totals, view, reservations)
     })
     .await;
-    let (totals, view, reservations, stale) = match read {
-        Ok((Ok(totals), view, reservations)) => (totals, view, Some(reservations), false),
+    let (totals, view, reservations, totals_stale) = match read {
+        Ok((Ok(totals), view, reservations)) => (
+            totals,
+            view_or_logged(view, state),
+            Some(reservations),
+            false,
+        ),
         Ok((Err(error), view, reservations)) => {
             tracing::warn!(
                 %error,
                 "the ledger totals could not be read; /metrics shows the in-memory totals"
             );
-            (context.ledger.snapshot(), view, Some(reservations), true)
+            (
+                context.ledger.snapshot(),
+                view_or_logged(view, state),
+                Some(reservations),
+                true,
+            )
         }
         Err(error) => {
             tracing::warn!(
@@ -292,6 +315,7 @@ async fn ledger_metrics(state: &HttpState) -> Value {
             (context.ledger.snapshot(), None, None, true)
         }
     };
+    let stale = totals_stale || view.is_none();
     let view = view.unwrap_or_else(|| context.ledger.last_known_budget_view(budget));
     let mut body = Map::new();
     body.insert("healthy".to_owned(), json!(context.ledger.healthy()));
@@ -324,6 +348,21 @@ async fn ledger_metrics(state: &HttpState) -> Value {
         );
     }
     Value::Object(body)
+}
+
+fn view_or_logged(view: Result<BudgetView>, state: &HttpState) -> Option<BudgetView> {
+    let error = match view {
+        Ok(view) => return Some(view),
+        Err(error) => error,
+    };
+    if let Some(suppressed) = state.http_metrics.budget_view_log.0.admit(Instant::now()) {
+        tracing::warn!(
+            %error,
+            suppressed,
+            "the budget could not be read with the other processes' claims; /metrics shows this process's share and marks the ledger stale"
+        );
+    }
+    None
 }
 
 fn reservation_metrics(state: &ReservationState) -> Value {
@@ -496,6 +535,16 @@ mod tests {
         let body = json_of(metrics).await;
         let reservations = &body["ledger"]["reservations"];
         assert_eq!(reservations["state"], "damaged", "{body}");
+        assert_eq!(
+            body["ledger"]["stale"], true,
+            "an unread budget view marks the ledger figures stale: {body}"
+        );
+        assert!(
+            !body
+                .to_string()
+                .contains(&scratch.path().display().to_string()),
+            "{body}"
+        );
         assert!(
             reservations["nextStep"]
                 .as_str()

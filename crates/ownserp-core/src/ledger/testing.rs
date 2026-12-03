@@ -1,13 +1,21 @@
 use std::fs::{File, OpenOptions};
 use std::io::Write;
 use std::path::Path;
-use std::sync::mpsc;
+use std::sync::atomic::Ordering;
+use std::sync::{Arc, mpsc};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use super::chain::{WriteFault, chain_hash};
-use super::reservations::{Claim, Timing, board_path};
+use super::reservations::{Claim, RESERVATION_STALE_AFTER, Timing, board_path, unix_millis};
 use super::{CallRecord, CallStatus, LOCK_WAIT_LIMIT, Ledger, LedgerRow, guard};
+
+pub(super) const SHORT: Timing = Timing {
+    refresh_after: Duration::from_millis(50),
+    stale_after: Duration::from_millis(500),
+};
+
+const HELD_LOCK_BOUND: Duration = Duration::from_secs(1);
 
 pub(crate) fn exclusive_holder(path: &Path) -> File {
     let holder = OpenOptions::new()
@@ -114,6 +122,53 @@ pub(super) fn plant_claim(ledger: &Path, owner: &str, credits: u64, ts_unix_ms: 
     std::fs::write(board_path(ledger), line).expect("plant a claim");
 }
 
+pub(super) fn append_claim(ledger: &Path, claim: &Claim) {
+    let mut file = OpenOptions::new()
+        .append(true)
+        .open(board_path(ledger))
+        .expect("open the reservation file");
+    writeln!(file, "{}", serde_json::to_string(claim).expect("claim")).expect("append");
+}
+
+pub(super) fn expired_stamp() -> u64 {
+    let window = u64::try_from(RESERVATION_STALE_AFTER.as_millis()).expect("window");
+    unix_millis().saturating_sub(window.saturating_add(1_000))
+}
+
+pub(super) fn claims_on_disk(ledger: &Path) -> Vec<Claim> {
+    match std::fs::read_to_string(board_path(ledger)) {
+        Ok(text) => text
+            .lines()
+            .map(|line| serde_json::from_str(line).expect("claim"))
+            .collect(),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+        Err(error) => panic!("read the reservation file: {error}"),
+    }
+}
+
+pub(super) fn assert_the_heartbeat_exits_with_the_last_handle(path: &Path, timing: Timing) {
+    let ledger = open_timed(path, timing);
+    let held = ledger.reserve(3, 10).expect("reservation");
+    let running = Arc::clone(&ledger.inner.heartbeat);
+    let inner = Arc::downgrade(&ledger.inner);
+    assert!(running.load(Ordering::Acquire), "the reservation starts it");
+    drop(ledger);
+    drop(held);
+    assert!(
+        wait_until(Duration::from_secs(1), || inner.upgrade().is_none()),
+        "the heartbeat must not keep the ledger alive"
+    );
+    assert!(
+        wait_until(Duration::from_secs(1), || !running.load(Ordering::Acquire)),
+        "the heartbeat must exit at once, not sleep out its {:?} interval",
+        timing.refresh_after
+    );
+    assert!(
+        wait_until(Duration::from_secs(1), || !board_path(path).exists()),
+        "the last handle voids its record"
+    );
+}
+
 pub(super) fn wait_until(limit: Duration, mut done: impl FnMut() -> bool) -> bool {
     let started = Instant::now();
     while started.elapsed() < limit {
@@ -149,20 +204,35 @@ impl Releaser {
     }
 }
 
-pub(super) fn run_behind_blocked_writer<T>(
+pub(super) fn finishes_under_a_held_lock<T: Send>(
+    holder: File,
+    measured: impl FnOnce() -> T + Send,
+) -> (T, bool) {
+    std::thread::scope(|scope| {
+        let (done, finished) = mpsc::channel::<()>();
+        let measuring = scope.spawn(move || {
+            let value = measured();
+            let _ = done.send(());
+            value
+        });
+        let early = finished.recv_timeout(HELD_LOCK_BOUND).is_ok();
+        let _ = holder.unlock();
+        (measuring.join().expect("measured"), early)
+    })
+}
+
+pub(super) fn run_behind_blocked_writer<T: Send>(
     ledger: &Ledger,
     path: &Path,
-    measured: impl FnOnce() -> T,
+    measured: impl FnOnce() -> T + Send,
 ) -> (T, bool) {
-    let releaser = Releaser::start(exclusive_holder(path), Duration::from_secs(2));
+    let holder = exclusive_holder(path);
     let writer = {
         let ledger = ledger.clone();
         std::thread::spawn(move || ledger.append(record()))
     };
     std::thread::sleep(Duration::from_millis(250));
-    let value = measured();
-    let finished = Instant::now();
-    let released = releaser.finish();
+    let outcome = finishes_under_a_held_lock(holder, measured);
     assert!(writer.join().expect("join").is_ok());
-    (value, finished < released)
+    outcome
 }

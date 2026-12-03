@@ -12,6 +12,7 @@ use crate::exit::{self, CommandExit};
 use crate::output::{emit, emit_lines, finish_after_print, print};
 
 const REWRITE_NOTE: &str = "each running ownserp process that holds credits writes its claim again at its next heartbeat, within 60 seconds";
+const NOTHING_REMOVED: &str = "nothing was removed; ";
 
 pub(crate) fn run(args: AuditArgs) -> anyhow::Result<()> {
     match args.action {
@@ -101,6 +102,22 @@ fn scoped(step: &str, flag: Option<&str>) -> String {
         .join("`")
 }
 
+fn planned_lines(removed: &[PathBuf], planned: &[PathBuf]) -> Vec<String> {
+    removed
+        .iter()
+        .map(|path| format!("removed {}", path.display()))
+        .chain(
+            planned
+                .iter()
+                .map(|path| format!("would remove {}", path.display())),
+        )
+        .collect()
+}
+
+fn nothing_removed(how: &str) -> String {
+    format!("{NOTHING_REMOVED}{how} to remove the files listed above")
+}
+
 fn remove(dir: &Path, yes: bool) -> anyhow::Result<()> {
     if !yes {
         let planned = planned_removals(dir)?;
@@ -108,20 +125,11 @@ fn remove(dir: &Path, yes: bool) -> anyhow::Result<()> {
             emit(&format!("nothing to remove in {}", dir.display()))?;
             return Ok(());
         }
-        let lines: Vec<String> = planned
-            .iter()
-            .map(|path| format!("would remove {}", path.display()))
-            .collect();
-        emit_lines(&lines)?;
-        return Err(CommandExit::usage(
-            "nothing was removed; pass --yes to remove the files listed above",
-        ));
+        emit_lines(&planned_lines(&[], &planned))?;
+        return Err(CommandExit::usage(nothing_removed("pass --yes")));
     }
     let (removed, failure) = ownserp_core::remove(dir);
-    let mut lines: Vec<String> = removed
-        .iter()
-        .map(|path| format!("removed {}", path.display()))
-        .collect();
+    let mut lines = planned_lines(&removed, &[]);
     if removed.is_empty() && failure.is_none() {
         lines.push(format!("nothing to remove in {}", dir.display()));
     }
@@ -150,7 +158,7 @@ fn clear(ledger: &Path, flag: Option<&str>, json: bool, yes: bool) -> anyhow::Re
             return Ok(());
         }
         return Err(CommandExit::usage(scoped(
-            "nothing was removed; run `ownserp audit clear-reservations --yes` to remove the files listed above",
+            &nothing_removed("run `ownserp audit clear-reservations --yes`"),
             flag,
         )));
     }
@@ -167,15 +175,7 @@ fn clear_report(
     planned: &[PathBuf],
     claims: &Claims,
 ) -> (Value, Vec<String>) {
-    let mut lines: Vec<String> = removed
-        .iter()
-        .map(|path| format!("removed {}", path.display()))
-        .chain(
-            planned
-                .iter()
-                .map(|path| format!("would remove {}", path.display())),
-        )
-        .collect();
+    let mut lines = planned_lines(removed, planned);
     let note = (!removed.is_empty()).then_some(REWRITE_NOTE);
     if lines.is_empty() {
         lines.push(format!("nothing to remove beside {}", ledger.display()));
@@ -321,6 +321,12 @@ impl Verification {
             }
         };
         let mut lines = self.chain_lines(path, check);
+        lines.extend(
+            check
+                .chain
+                .abandoned_text()
+                .map(|text| scoped(&text, self.flag())),
+        );
         lines.extend(reservation_lines(&check.reservations, self.flag()));
         lines
     }
@@ -815,6 +821,8 @@ mod tests {
                         rows: 1,
                         detail: format!("{state} detail"),
                         next_step: state.next_step().to_owned(),
+                        abandoned_rows: 0,
+                        abandoned_credits: 0,
                     },
                     reservations: board.clone(),
                 };
@@ -834,6 +842,47 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn verify_names_the_abandoned_rows_already_in_the_chain() {
+        let dir = scratch_folder("audit", "abandoned-rows");
+        let path = dir.join("calls.jsonl");
+        {
+            let ledger = Ledger::open(&path).expect("ledger");
+            ledger.append(record()).expect("append");
+        }
+        let clean = verification(Some(path.clone()), Overrides::default());
+        assert!(!clean.text_lines().join("\n").contains("abandoned rows"));
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("clock")
+            .as_millis();
+        std::fs::write(
+            dir.join("calls.reservations.jsonl"),
+            format!(
+                "{{\"owner\":\"killed\",\"credits\":6,\"ts_unix_ms\":{}}}\n",
+                now - 700_000
+            ),
+        )
+        .expect("plant an expired claim");
+        {
+            let ledger = Ledger::open(&path).expect("ledger");
+            drop(
+                ledger
+                    .reserve(1, 100)
+                    .expect("the reservation records the claim"),
+            );
+        }
+        let outcome = verification(Some(path), Overrides::default());
+        let text = outcome.text_lines().join("\n");
+        assert!(text.contains("ledger verified: 2 rows"), "{text}");
+        assert!(text.contains("1 abandoned rows hold 6 credits"), "{text}");
+        assert!(
+            text.contains("`ownserp audit rotate --ledger-file "),
+            "{text}"
+        );
+        assert!(outcome.result().is_ok(), "abandoned rows are not a fault");
     }
 
     #[test]

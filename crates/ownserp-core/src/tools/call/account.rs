@@ -60,15 +60,16 @@ pub(super) async fn usage(
     cancellation: &CancellationToken,
 ) -> Result<CallToolResult> {
     let budget = ctx.settings.session_budget_credits();
-    let (totals, view, stale) = read_totals(ctx, budget).await;
-    let per_tool = tool_usage(&totals);
+    let reads = read_totals(ctx, budget).await;
+    let per_tool = tool_usage(&reads.totals);
     let (live_balance, live_balance_error) = if args.live.unwrap_or(false) {
         live_balance(ctx, cancellation).await
     } else {
         (None, None)
     };
-    let ledger = ledger_health(ctx, stale);
+    let ledger = ledger_health(ctx, reads.is_stale());
     let lost = ledger.lost;
+    let totals = &reads.totals;
     let output = UsageOutput {
         calls: totals.calls,
         credits: totals.credits,
@@ -82,16 +83,13 @@ pub(super) async fn usage(
         cache_hits: totals.cache_hits,
         per_tool,
         budget_credits: budget,
-        budget_remaining: view.remaining,
+        budget_remaining: reads.view.remaining,
         live_balance,
         live_balance_error,
         ledger: Some(ledger),
     };
     let payload = shaped(&output)?;
-    Ok(tool_result(
-        payload,
-        usage_text(&output, &view, stale, lost),
-    ))
+    Ok(tool_result(payload, usage_text(&output, &reads, lost)))
 }
 
 fn tool_usage(totals: &Totals) -> Vec<ToolUsage> {
@@ -108,7 +106,21 @@ fn tool_usage(totals: &Totals) -> Vec<ToolUsage> {
         .collect()
 }
 
-fn usage_text(output: &UsageOutput, view: &BudgetView, stale: bool, lost: u64) -> String {
+#[derive(Debug)]
+struct Reads {
+    totals: Totals,
+    view: BudgetView,
+    totals_stale: bool,
+    claims_unread: Option<String>,
+}
+
+impl Reads {
+    const fn is_stale(&self) -> bool {
+        self.totals_stale || self.claims_unread.is_some()
+    }
+}
+
+fn usage_text(output: &UsageOutput, reads: &Reads, lost: u64) -> String {
     let mut line = format!(
         "{} calls; {} credits ({}); {} tokens, {} saved",
         output.calls,
@@ -117,16 +129,8 @@ fn usage_text(output: &UsageOutput, view: &BudgetView, stale: bool, lost: u64) -
         output.tokens,
         output.tokens_saved
     );
-    if let Some(remaining) = view.remaining {
-        line.push_str(&format!("; {remaining} credits left in the budget"));
-    }
-    if view.held_elsewhere > 0 {
-        line.push_str(&format!(
-            "; {} credits held by other processes",
-            view.held_elsewhere
-        ));
-    }
-    if stale {
+    line.push_str(&budget_text(reads));
+    if reads.totals_stale {
         line.push_str("; the ledger totals are the last known snapshot");
     }
     if lost > 0 {
@@ -135,7 +139,42 @@ fn usage_text(output: &UsageOutput, view: &BudgetView, stale: bool, lost: u64) -
     line
 }
 
-async fn read_totals(ctx: &ToolContext, budget: Option<u64>) -> (Totals, BudgetView, bool) {
+fn budget_text(reads: &Reads) -> String {
+    let view = &reads.view;
+    let mut text = String::new();
+    if let Some(remaining) = view.remaining {
+        text.push_str(&format!("; {remaining} credits left in the budget"));
+        if reads.claims_unread.is_some() {
+            text.push_str(" by this process's count alone");
+        }
+    }
+    if let Some(reason) = &reads.claims_unread {
+        text.push_str(&format!(
+            "; other processes' claims could not be read: {reason}"
+        ));
+    }
+    if view.held_elsewhere > 0 {
+        text.push_str(&format!(
+            "; {} credits held by other processes",
+            view.held_elsewhere
+        ));
+    }
+    if view.expired_elsewhere > 0 {
+        text.push_str(&format!(
+            "; {} credits in expired claims of stopped processes count too and become abandoned rows at the next reservation",
+            view.expired_elsewhere
+        ));
+    }
+    if view.abandoned > 0 {
+        text.push_str(&format!(
+            "; {} of the recorded credits are abandoned rows from calls that never finished, cleared only by `ownserp audit rotate`",
+            view.abandoned
+        ));
+    }
+    text
+}
+
+async fn read_totals(ctx: &ToolContext, budget: Option<u64>) -> Reads {
     let ledger = ctx.ledger.clone();
     let read = tokio::task::spawn_blocking(move || {
         let totals = ledger.totals();
@@ -150,11 +189,12 @@ async fn read_totals(ctx: &ToolContext, budget: Option<u64>) -> (Totals, BudgetV
                 %join_error,
                 "the ledger task failed; reporting the last known snapshot"
             );
-            (
-                ctx.ledger.snapshot(),
-                ctx.ledger.last_known_budget_view(budget),
-                true,
-            )
+            Reads {
+                totals: ctx.ledger.snapshot(),
+                view: ctx.ledger.last_known_budget_view(budget),
+                totals_stale: true,
+                claims_unread: Some("the ledger task failed".to_owned()),
+            }
         }
     }
 }
@@ -164,25 +204,32 @@ fn settle_reads(
     budget: Option<u64>,
     totals: Result<Totals>,
     view: Result<BudgetView>,
-) -> (Totals, BudgetView, bool) {
+) -> Reads {
     if let Err(error) = &totals {
         tracing::warn!(
             %error,
             "the ledger totals could not be caught up; reporting the last known snapshot"
         );
     }
-    if let Err(error) = &view {
-        tracing::warn!(
-            %error,
-            "the budget could not be read with the other processes' claims; reporting this process's share only"
-        );
+    let (view, claims_unread) = match view {
+        Ok(view) => (view, None),
+        Err(error) => {
+            tracing::warn!(
+                %error,
+                "the budget could not be read with the other processes' claims; reporting this process's share only"
+            );
+            (
+                ctx.ledger.last_known_budget_view(budget),
+                Some(error.to_string()),
+            )
+        }
+    };
+    Reads {
+        totals_stale: totals.is_err(),
+        totals: totals.unwrap_or_else(|_| ctx.ledger.snapshot()),
+        view,
+        claims_unread,
     }
-    let stale = totals.is_err();
-    (
-        totals.unwrap_or_else(|_| ctx.ledger.snapshot()),
-        view.unwrap_or_else(|_| ctx.ledger.last_known_budget_view(budget)),
-        stale,
-    )
 }
 
 async fn live_balance(
@@ -214,5 +261,95 @@ fn ledger_health(ctx: &ToolContext, stale: bool) -> LedgerHealth {
         lost: ctx.ledger.lost(),
         lost_credits: ctx.ledger.lost_credits(),
         credits_stale: stale,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::test_support::settings_in;
+    use crate::scratch_dir::ScratchDir;
+
+    async fn usage_of(ctx: &ToolContext) -> (String, Value) {
+        let args: UsageArgs = serde_json::from_value(serde_json::json!({})).expect("args");
+        let result = usage(ctx, args, &CancellationToken::new())
+            .await
+            .expect("usage");
+        let body = serde_json::to_value(&result).expect("json");
+        let text = body["content"][0]["text"]
+            .as_str()
+            .expect("text")
+            .to_owned();
+        (text, body["structuredContent"].clone())
+    }
+
+    fn budgeted(label: &str) -> (ScratchDir, ToolContext) {
+        let scratch = ScratchDir::new(label);
+        std::fs::write(scratch.profile(), "session_budget_credits = 10\n").expect("profile");
+        let ctx =
+            ToolContext::new(settings_in(&scratch, &[], |overrides| overrides)).expect("context");
+        (scratch, ctx)
+    }
+
+    #[tokio::test]
+    async fn usage_names_the_unread_claims_instead_of_a_silent_budget() {
+        let (scratch, ctx) = budgeted("usage-claims-unread");
+        let board = scratch.path().join("calls.reservations.jsonl");
+        std::fs::write(&board, b"{not a record}\n").expect("damage");
+        let (text, body) = usage_of(&ctx).await;
+        assert!(
+            text.contains("10 credits left in the budget by this process's count alone"),
+            "{text}"
+        );
+        assert!(
+            text.contains("other processes' claims could not be read: ")
+                && text.contains("calls.reservations.jsonl is damaged"),
+            "{text}"
+        );
+        assert!(
+            !text.contains(&scratch.path().display().to_string()),
+            "{text}"
+        );
+        assert_eq!(body["ledger"]["creditsStale"], true, "{body}");
+        std::fs::remove_file(&board).expect("repair");
+        let (text, body) = usage_of(&ctx).await;
+        assert!(!text.contains("could not be read"), "{text}");
+        assert_eq!(body["ledger"]["creditsStale"], false, "{body}");
+    }
+
+    #[tokio::test]
+    async fn usage_names_abandoned_credits_and_counts_only_real_calls() {
+        let (scratch, ctx) = budgeted("usage-abandoned");
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("clock")
+            .as_millis();
+        let stamp = now - 700_000;
+        std::fs::write(
+            scratch.path().join("calls.reservations.jsonl"),
+            format!("{{\"owner\":\"killed\",\"credits\":4,\"ts_unix_ms\":{stamp}}}\n"),
+        )
+        .expect("plant an expired claim");
+        let (text, _) = usage_of(&ctx).await;
+        assert!(
+            text.contains("4 credits in expired claims of stopped processes"),
+            "{text}"
+        );
+        drop(
+            ctx.ledger
+                .reserve(1, 10)
+                .expect("the reservation records the claim"),
+        );
+        let (text, body) = usage_of(&ctx).await;
+        assert!(
+            text.starts_with("0 calls; 4 credits"),
+            "an abandoned row is not a call: {text}"
+        );
+        assert!(
+            text.contains("4 of the recorded credits are abandoned rows"),
+            "{text}"
+        );
+        assert!(text.contains("`ownserp audit rotate`"), "{text}");
+        assert_eq!(body["budgetRemaining"], 6, "{body}");
     }
 }

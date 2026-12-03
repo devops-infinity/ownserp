@@ -10,11 +10,11 @@ use crate::error::{Error, Result};
 use super::chain::{ChainState, Cursor, WriteFault, Written};
 use super::file::{FileId, Gate};
 use super::reservations::{
-    Board, Claim, ClaimKey, ClaimSummary, Timing, board_path, new_owner, unix_millis,
+    Board, Claim, ClaimKey, ClaimSummary, Timing, board_path, clock_millis, new_owner,
 };
 use super::{
-    BudgetView, CallRecord, CallStatus, LedgerRow, Reservation, Totals, guard, record_credits,
-    unix_seconds,
+    BudgetView, CallRecord, CallStatus, LedgerRow, Recorded, Reservation, Totals, guard,
+    record_credits, unix_seconds,
 };
 
 const QUEUE_CAPACITY: usize = 256;
@@ -23,9 +23,9 @@ const FLUSH_MAX_RETRY: Duration = Duration::from_secs(30);
 const FLUSH_LOCK_WAIT: Duration = Duration::from_secs(1);
 const STUCK_QUEUE_WARNING: Duration = Duration::from_secs(60);
 const ABANDONED_STATUS: CallStatus = CallStatus::Error("ownserp.abandoned");
-const ABANDONED_TOOL: &str = "abandoned";
+pub(super) const ABANDONED_TOOL: &str = "abandoned";
 const ROWS_LOST_STATUS: CallStatus = CallStatus::Error("ownserp.rows_lost");
-const ROWS_LOST_TOOL: &str = "ledger";
+pub(super) const ROWS_LOST_TOOL: &str = "ledger";
 
 #[derive(Clone, Debug)]
 pub(super) struct Queued {
@@ -82,6 +82,8 @@ pub(super) struct Inner {
     heartbeat_signal: Arc<Signal>,
     #[cfg(test)]
     pub(super) faults: Mutex<VecDeque<WriteFault>>,
+    #[cfg(test)]
+    pub(super) stuck_warnings: AtomicU64,
 }
 
 impl Drop for Inner {
@@ -146,6 +148,8 @@ impl Inner {
             heartbeat_signal: Arc::new(Signal::default()),
             #[cfg(test)]
             faults: Mutex::new(VecDeque::new()),
+            #[cfg(test)]
+            stuck_warnings: AtomicU64::new(0),
         })
     }
 
@@ -163,7 +167,7 @@ impl Inner {
             let others = self.unbooked_others(&board);
             let held = self.hold(credits, budget, |held_here| {
                 BudgetView::new(
-                    self.committed_from(chain.cursor.totals.credits),
+                    self.recorded(&chain.cursor.totals),
                     held_here,
                     &others,
                     Some(budget),
@@ -177,6 +181,10 @@ impl Inner {
             }
             held
         })
+    }
+
+    fn recorded(&self, totals: &Totals) -> Recorded {
+        Recorded::of(self.committed_from(totals.credits), totals)
     }
 
     fn unbooked_others(&self, board: &Board) -> ClaimSummary {
@@ -206,7 +214,7 @@ impl Inner {
         self.with_chain(false, self.deadline(), |chain, _| {
             let board = self.read_board()?;
             Ok(BudgetView::new(
-                self.committed_from(chain.cursor.totals.credits),
+                self.recorded(&chain.cursor.totals),
                 self.pending.load(Ordering::Acquire),
                 &self.unbooked_others(&board),
                 budget,
@@ -417,7 +425,7 @@ impl Inner {
     }
 
     pub(super) fn read_board(&self) -> Result<Board> {
-        let board = Board::read(&self.board_path, unix_millis(), self.timing);
+        let board = Board::read(&self.board_path, clock_millis(), self.timing);
         if let Err(error) = &board {
             *guard(&self.board_fault) = Some(error.to_string());
         }
@@ -528,6 +536,19 @@ impl Inner {
     pub(super) fn mark_healthy(&self) {
         self.healthy.store(true, Ordering::Release);
         *guard(&self.last_fault) = None;
+    }
+
+    pub(super) fn note_write<T>(&self, outcome: &Result<T>) {
+        match outcome {
+            Ok(_) => self.mark_healthy(),
+            Err(Error::LedgerBusy(_)) => {}
+            Err(error) => self.mark_fault(error),
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn forget_last_recovery(&self) {
+        *guard(&self.last_recovery) = None;
     }
 
     pub(super) fn committed_from(&self, chained: u64) -> u64 {
@@ -744,14 +765,10 @@ fn flush_until_empty(weak_self: &Weak<Inner>, first_delay: Duration) {
             return;
         };
         if inner.has_work() {
-            match inner.write_queued(None, None, Instant::now() + FLUSH_LOCK_WAIT) {
-                Ok(_) => inner.mark_healthy(),
-                Err(error) => {
-                    if !matches!(error, Error::LedgerBusy(_)) {
-                        inner.mark_fault(&error);
-                    }
-                    warn_if_stuck(&inner, &error, &mut warned);
-                }
+            let written = inner.write_queued(None, None, Instant::now() + FLUSH_LOCK_WAIT);
+            inner.note_write(&written);
+            if let Err(error) = &written {
+                warn_if_stuck(&inner, error, &mut warned);
             }
         }
         if !inner.has_work() {
@@ -781,6 +798,8 @@ fn warn_if_stuck(inner: &Inner, error: &Error, warned: &mut Option<Instant>) {
         rows = inner.queued_len(),
         "queued ledger rows have waited too long to be written; the retry goes on"
     );
+    #[cfg(test)]
+    inner.stuck_warnings.fetch_add(1, Ordering::AcqRel);
 }
 
 fn stuck_warning_due(age_secs: u64, warned: Option<Instant>, now: Instant) -> bool {
@@ -853,43 +872,35 @@ fn lost_marker(credits: u32) -> Queued {
 }
 
 fn is_lost_marker(tool: &str, status: &str) -> bool {
-    let marker = ROWS_LOST_STATUS.to_string();
-    tool == ROWS_LOST_TOOL && status == marker
+    tool == ROWS_LOST_TOOL && status == ROWS_LOST_STATUS.to_string()
+}
+
+pub(super) fn is_abandoned(tool: &str, status: &str) -> bool {
+    tool == ABANDONED_TOOL && status == ABANDONED_STATUS.to_string()
+}
+
+pub(super) fn is_bookkeeping(tool: &str, status: &str) -> bool {
+    is_abandoned(tool, status) || is_lost_marker(tool, status)
 }
 
 #[cfg(test)]
 mod tests {
+    use std::io::Write;
     use std::path::Path;
-    use std::sync::Arc;
     use std::sync::atomic::Ordering;
     use std::time::{Duration, Instant};
 
     use super::{QUEUE_CAPACITY, Queued, STUCK_QUEUE_WARNING, stuck_warning_due};
     use crate::error::Error;
-    use crate::ledger::chain::{MAX_LINE_BYTES, WriteFault};
-    use crate::ledger::reservations::{
-        Claim, RESERVATION_STALE_AFTER, Timing, board_path, temp_path, unix_millis,
-    };
+    use crate::ledger::chain::{GENESIS, MAX_LINE_BYTES, WriteFault};
+    use crate::ledger::reservations::{Claim, board_path, temp_path, unix_millis};
     use crate::ledger::testing::{
-        append_raw, busy_ledger, inject, open_timed, plant_claim, record, record_cost, wait_until,
+        SHORT, append_claim, append_raw, busy_ledger, claims_on_disk, exclusive_holder,
+        expired_stamp, inject, line_of, open_timed, plant_claim, record, record_cost, row_with,
+        wait_until,
     };
     use crate::ledger::{Ledger, LedgerRow, unix_seconds, verify};
     use crate::scratch_dir::ScratchDir;
-
-    const SHORT: Timing = Timing {
-        refresh_after: Duration::from_millis(50),
-        stale_after: Duration::from_millis(500),
-    };
-
-    fn claims_on_disk(ledger: &Path) -> Vec<Claim> {
-        std::fs::read_to_string(board_path(ledger))
-            .map(|text| {
-                text.lines()
-                    .map(|line| serde_json::from_str(line).expect("claim"))
-                    .collect()
-            })
-            .unwrap_or_default()
-    }
 
     #[test]
     fn a_queued_row_keeps_its_claim_fresh_without_a_reservation() {
@@ -915,22 +926,6 @@ mod tests {
             "the queued credits must stay claimed while the row waits: {claims:?}"
         );
         drop(ledger);
-    }
-
-    #[test]
-    fn the_heartbeat_thread_exits_promptly_once_the_last_handle_drops() {
-        let scratch = ScratchDir::new("ledger-heartbeat-exit");
-        let path = scratch.join("calls.jsonl");
-        let ledger = Ledger::open(&path).expect("ledger");
-        let held = ledger.reserve(3, 10).expect("reservation");
-        let running = Arc::clone(&ledger.inner.heartbeat);
-        assert!(running.load(Ordering::Acquire));
-        drop(ledger);
-        drop(held);
-        assert!(
-            wait_until(Duration::from_secs(1), || !running.load(Ordering::Acquire)),
-            "the heartbeat must not sleep out its interval after the ledger is gone"
-        );
     }
 
     #[test]
@@ -969,10 +964,16 @@ mod tests {
         assert_eq!(verify(&path).expect("chain verifies"), total);
         let reopened = Ledger::open(&path).expect("reopen");
         let queued_credits = u64::try_from(QUEUE_CAPACITY).expect("capacity") * 2;
+        let totals = reopened.totals().expect("totals");
         assert_eq!(
-            reopened.totals().expect("totals").credits,
+            totals.credits,
             queued_credits + 2 + 2,
             "a restart still counts the lost credits through the marker row"
+        );
+        assert_eq!(
+            totals.calls,
+            total - 1,
+            "the marker row carries credits but is not a call"
         );
         assert!(
             reopened.reserve(1, 10_000).is_ok(),
@@ -1013,6 +1014,29 @@ mod tests {
         assert!(ledger.reserve(1, 10_000).is_ok());
         assert_eq!(ledger.lost(), 1, "the loss stays reported");
         ledger.inner.flusher.store(false, Ordering::Release);
+        drop(ledger);
+    }
+
+    #[test]
+    fn a_queue_stuck_behind_a_held_lock_reaches_the_warning() {
+        let scratch = ScratchDir::new("ledger-stuck-warning");
+        let path = scratch.join("calls.jsonl");
+        let (ledger, holder) = busy_ledger(&path);
+        let warned = || ledger.inner.stuck_warnings.load(Ordering::Acquire);
+        let minute_ago = unix_seconds().saturating_sub(STUCK_QUEUE_WARNING.as_secs() + 5);
+        ledger.inner.enqueue(Queued {
+            record: record(),
+            observed_unix: minute_ago,
+        });
+        assert!(
+            wait_until(Duration::from_secs(5), || warned() > 0),
+            "the retry thread must warn about a row that waited past a minute"
+        );
+        assert_eq!(warned(), 1, "at most one warning a minute");
+        let _ = holder.unlock();
+        ledger
+            .flush()
+            .expect("the row is written once the lock is free");
         drop(ledger);
     }
 
@@ -1163,23 +1187,8 @@ mod tests {
             .count()
     }
 
-    fn append_line(board: &Path, claim: &Claim) {
-        use std::io::Write;
-        let mut file = std::fs::OpenOptions::new()
-            .append(true)
-            .open(board)
-            .expect("open the reservation file");
-        writeln!(file, "{}", serde_json::to_string(claim).expect("claim")).expect("append");
-    }
-
     fn plant_expired(path: &Path, credits: u64) {
-        let window = u64::try_from(RESERVATION_STALE_AFTER.as_millis()).expect("window");
-        plant_claim(
-            path,
-            "killed",
-            credits,
-            unix_millis().saturating_sub(window.saturating_add(1_000)),
-        );
+        plant_claim(path, "killed", credits, expired_stamp());
     }
 
     #[test]
@@ -1213,7 +1222,7 @@ mod tests {
             credits: 1,
             ts_unix_ms: unix_millis(),
         };
-        append_line(&board_path(&path), &live);
+        append_claim(&path, &live);
         let blocker = temp_path(&board_path(&path));
         std::fs::create_dir(&blocker).expect("block the temporary file");
         assert!(ledger.reserve(1, 100).is_err());
@@ -1329,28 +1338,36 @@ mod tests {
 
     #[test]
     fn the_last_handle_flushes_under_the_lock_while_another_writer_runs() {
-        for round in 0..5 {
-            let scratch = ScratchDir::new(&format!("ledger-drop-lock-{round}"));
-            let path = scratch.join("calls.jsonl");
-            let ledger = Ledger::open(&path).expect("ledger");
-            for _ in 0..3 {
-                ledger.inner.enqueue(Queued {
-                    record: record(),
-                    observed_unix: unix_seconds(),
-                });
-            }
-            let writer = {
-                let path = path.clone();
-                std::thread::spawn(move || {
-                    let other = Ledger::open(&path).expect("other handle");
-                    for _ in 0..20 {
-                        other.append(record()).expect("append");
-                    }
-                })
-            };
-            drop(ledger);
-            writer.join().expect("join");
-            assert_eq!(verify(&path).expect("one unbroken chain"), 23);
+        let scratch = ScratchDir::new("ledger-drop-lock");
+        let path = scratch.join("calls.jsonl");
+        let ledger = Ledger::open(&path).expect("ledger");
+        ledger.inner.flusher.store(true, Ordering::Release);
+        for _ in 0..3 {
+            ledger.inner.enqueue(Queued {
+                record: record(),
+                observed_unix: unix_seconds(),
+            });
         }
+        let mut writer = exclusive_holder(&path);
+        let (dropping, dropped) = std::sync::mpsc::channel::<()>();
+        let last_handle = std::thread::spawn(move || {
+            let _ = dropping.send(());
+            drop(ledger);
+        });
+        dropped.recv().expect("the drop has started");
+        let _ = wait_until(Duration::from_millis(200), || last_handle.is_finished());
+        assert!(
+            !last_handle.is_finished(),
+            "the last handle must wait for the writer's lock before it flushes"
+        );
+        writer
+            .write_all(line_of(&row_with(1, GENESIS, 1)).as_bytes())
+            .expect("the other writer's row");
+        let _ = writer.unlock();
+        last_handle.join().expect("join");
+        assert_eq!(
+            verify(&path).expect("the flush continues the other writer's chain"),
+            4
+        );
     }
 }

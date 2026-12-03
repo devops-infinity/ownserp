@@ -6,7 +6,7 @@ use std::time::{Duration, SystemTime};
 use secrecy::SecretBox;
 
 use crate::config::file_shared_with_others;
-use crate::error::{Error, Result, io};
+use crate::error::{Error, Result, file_label, io};
 use crate::ledger::{args_key_path, lock_down_dir, sync_dir};
 
 const KEY_BYTES: usize = 32;
@@ -45,8 +45,9 @@ fn load_key_bytes(ledger_dir: &Path) -> Result<[u8; KEY_BYTES]> {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
         Err(error) => {
             return Err(Error::Config(format!(
-                "cannot inspect {}: {error}",
-                path.display()
+                "cannot inspect {}: {}",
+                file_label(&path),
+                error.kind()
             )));
         }
     }
@@ -90,8 +91,9 @@ fn load_key_bytes(ledger_dir: &Path) -> Result<[u8; KEY_BYTES]> {
             read_checked(&path, &metadata)
         }
         Err(error) => Err(Error::Config(format!(
-            "cannot put {} in place: {error}",
-            path.display()
+            "cannot put {} in place: {}",
+            file_label(&path),
+            error.kind()
         ))),
     }
 }
@@ -106,13 +108,13 @@ fn read_checked(path: &Path, metadata: &Metadata) -> Result<[u8; KEY_BYTES]> {
     if metadata.file_type().is_symlink() || !metadata.is_file() {
         return Err(Error::Config(format!(
             "{} is not a regular file; point the ledger at a directory only you can write",
-            path.display()
+            file_label(path)
         )));
     }
     if file_shared_with_others(metadata) {
         return Err(Error::Config(format!(
             "{} is readable or writable by another user; make it owner-only, or remove it on purpose to make a new key: {REMOVE_ON_PURPOSE}",
-            path.display()
+            file_label(path)
         )));
     }
     check_owner(path, metadata)?;
@@ -120,7 +122,7 @@ fn read_checked(path: &Path, metadata: &Metadata) -> Result<[u8; KEY_BYTES]> {
     <[u8; KEY_BYTES]>::try_from(bytes.as_slice()).map_err(|_| {
         Error::Config(format!(
             "{} is {} bytes, not the {KEY_BYTES}-byte arguments key; restore it, or remove it on purpose to make a new key: {REMOVE_ON_PURPOSE}",
-            path.display(),
+            file_label(path),
             bytes.len()
         ))
     })
@@ -135,7 +137,7 @@ fn check_owner(path: &Path, metadata: &Metadata) -> Result<()> {
     } else {
         Err(Error::Config(format!(
             "{} belongs to user {}, not to user {runner} who runs ownserp; remove it on purpose to make a new key: {REMOVE_ON_PURPOSE}",
-            path.display(),
+            file_label(path),
             metadata.uid()
         )))
     }
@@ -148,18 +150,22 @@ fn check_owner(_path: &Path, _metadata: &Metadata) -> Result<()> {
 
 fn checked_ledger_dir(ledger_dir: &Path) -> Result<()> {
     let metadata = std::fs::metadata(ledger_dir).map_err(|error| {
-        Error::Config(format!("cannot inspect {}: {error}", ledger_dir.display()))
+        Error::Config(format!(
+            "cannot inspect the ledger directory {}: {}",
+            file_label(ledger_dir),
+            error.kind()
+        ))
     })?;
     if !metadata.is_dir() {
         return Err(Error::Config(format!(
-            "{} is not a directory; point the ledger at a directory only you can write",
-            ledger_dir.display()
+            "the ledger directory {} is not a directory; point the ledger at a directory only you can write",
+            file_label(ledger_dir)
         )));
     }
     if dir_writable_by_others(&metadata) {
         return Err(Error::Config(format!(
-            "{} can be written by its group or by other users; run chmod go-w on it or point the ledger at a directory only you can write",
-            ledger_dir.display()
+            "the ledger directory {} can be written by its group or by other users; run chmod go-w on it or point the ledger at a directory only you can write",
+            file_label(ledger_dir)
         )));
     }
     Ok(())
@@ -274,6 +280,14 @@ mod tests {
         assert_eq!(leftovers, 0, "no temporary key file may stay behind");
     }
 
+    fn assert_names_only_the_file(message: &str, ledger_dir: &Path) {
+        let full = ledger_dir.display().to_string();
+        assert!(
+            !message.contains(&full),
+            "a client-facing message must not carry the absolute path: {message}"
+        );
+    }
+
     fn age(path: &Path) {
         std::fs::File::options()
             .write(true)
@@ -340,6 +354,7 @@ mod tests {
                 panic!("mode {mode:o} was accepted");
             };
             assert!(error.to_string().contains("chmod go-w"), "{error}");
+            assert_names_only_the_file(&error.to_string(), &ledger_dir);
             assert!(!args_key_path(&ledger_dir).exists(), "no key is written");
         }
     }
@@ -378,6 +393,8 @@ mod tests {
         for message in [shared, short] {
             assert!(!message.contains("new ledger chain"), "{message}");
             assert!(message.contains("chain goes on"), "{message}");
+            assert_names_only_the_file(&message, &ledger_dir);
+            assert!(message.contains("args.key"), "{message}");
         }
     }
 

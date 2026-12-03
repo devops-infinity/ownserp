@@ -68,6 +68,13 @@ pub(crate) fn json(context: &'static str) -> impl FnOnce(serde_json::Error) -> E
     move |source| Error::Json { context, source }
 }
 
+pub(crate) fn file_label(path: &std::path::Path) -> String {
+    path.file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("the ledger")
+        .to_owned()
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum BudgetCause {
     Ceiling,
@@ -99,7 +106,7 @@ impl BudgetCause {
                 "The call's reserved price is above per_call_credit_ceiling, so nothing was sent. The ceiling is compared with the reservation, which is the worst price: a scrape reserves 10 credits although it usually costs 2. The caller can lower num, split the batch, or pick a cheaper tool. Only the operator can raise per_call_credit_ceiling in the profile or the server's environment and restart the server; a caller that cannot change the settings tells the operator."
             }
             Self::Spent => {
-                "The credits recorded in the current ledger chain use up session_budget_credits, and waiting does not free them. The caller cannot act on this beyond a cheaper call: tell the operator. The operator raises session_budget_credits in the profile or the server's environment and restarts the server. `ownserp audit rotate` archives the chain for housekeeping and also starts the count again at zero, so the operator runs it only when a fresh budget is intended."
+                "The credits recorded in the current ledger chain use up session_budget_credits, and waiting does not free them. The caller cannot act on this beyond a cheaper call: tell the operator. The operator raises session_budget_credits in the profile or the server's environment and restarts the server. Abandoned rows, written for calls whose process stopped before they finished, count like any other row: only `ownserp audit rotate` clears them, and it archives the chain and starts the whole count again at zero, so the operator runs it only when a fresh budget is intended."
             }
             Self::HeldHere => {
                 "Calls still in flight in this process hold the rest of the budget. Wait for them to finish, then call again; a held credit is freed or recorded when its call ends."
@@ -975,7 +982,15 @@ mod tests {
         assert!(ceiling.contains("10 credits") && ceiling.contains("usually costs 2"));
         let spent = budget_refused(BudgetCause::Spent, "x").remedy();
         assert!(spent.contains("raises session_budget_credits"), "{spent}");
-        assert!(spent.contains("starts the count again at zero"), "{spent}");
+        assert!(
+            spent.contains("starts the whole count again at zero"),
+            "{spent}"
+        );
+        assert!(
+            spent.contains("Abandoned rows")
+                && spent.contains("only `ownserp audit rotate` clears them"),
+            "{spent}"
+        );
         let elsewhere = budget_refused(BudgetCause::HeldElsewhere, "x").remedy();
         assert!(elsewhere.contains("Wait the seconds"), "{elsewhere}");
         assert!(!elsewhere.contains("audit rotate"), "{elsewhere}");

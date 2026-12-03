@@ -1,6 +1,6 @@
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
@@ -52,7 +52,7 @@ impl Timing {
 #[derive(Debug)]
 pub(super) struct Board {
     claims: Vec<Claim>,
-    now_ms: u64,
+    now_ms: Option<u64>,
     timing: Timing,
 }
 
@@ -95,13 +95,13 @@ pub(super) struct ClaimSummary {
 }
 
 impl Board {
-    pub(super) fn read(path: &Path, now_ms: u64, timing: Timing) -> Result<Self> {
+    pub(super) fn read(path: &Path, now_ms: Option<u64>, timing: Timing) -> Result<Self> {
         Self::load(path, now_ms, timing).map_err(|fault| fault.into_error(path))
     }
 
     pub(super) fn load(
         path: &Path,
-        now_ms: u64,
+        now_ms: Option<u64>,
         timing: Timing,
     ) -> std::result::Result<Self, BoardFault> {
         let claims = match read_text(path)? {
@@ -139,12 +139,13 @@ impl Board {
             if self.is_live(claim) {
                 summary.live = summary.live.saturating_add(1);
                 summary.live_credits = summary.live_credits.saturating_add(claim.credits);
-                let left = self.expires_in_secs(claim);
-                summary.soonest_expiry_secs = Some(
-                    summary
-                        .soonest_expiry_secs
-                        .map_or(left, |soonest| soonest.min(left)),
-                );
+                if let Some(left) = self.expires_in_secs(claim) {
+                    summary.soonest_expiry_secs = Some(
+                        summary
+                            .soonest_expiry_secs
+                            .map_or(left, |soonest| soonest.min(left)),
+                    );
+                }
             } else {
                 summary.expired = summary.expired.saturating_add(1);
                 summary.expired_credits = summary.expired_credits.saturating_add(claim.credits);
@@ -153,11 +154,12 @@ impl Board {
         summary
     }
 
-    fn expires_in_secs(&self, claim: &Claim) -> u64 {
+    fn expires_in_secs(&self, claim: &Claim) -> Option<u64> {
         let ends = claim
             .ts_unix_ms
             .saturating_add(millis(self.timing.stale_after));
-        ends.saturating_sub(self.now_ms).div_ceil(1000)
+        self.now_ms
+            .map(|now| ends.saturating_sub(now).div_ceil(1000))
     }
 
     pub(super) fn expired(&self, owner: &str) -> Vec<Claim> {
@@ -192,7 +194,7 @@ impl Board {
             next.push(Claim {
                 owner: owner.to_owned(),
                 credits,
-                ts_unix_ms: self.now_ms,
+                ts_unix_ms: self.now_ms.unwrap_or(0),
             });
         }
         write(path, &next)
@@ -212,13 +214,16 @@ impl Board {
             None => credits > 0,
             Some(own) => {
                 own.credits != credits
-                    || self.now_ms.abs_diff(own.ts_unix_ms) >= millis(self.timing.refresh_after)
+                    || self.now_ms.is_some_and(|now| {
+                        now.abs_diff(own.ts_unix_ms) >= millis(self.timing.refresh_after)
+                    })
             }
         }
     }
 
     fn is_live(&self, claim: &Claim) -> bool {
-        self.now_ms.abs_diff(claim.ts_unix_ms) < millis(self.timing.stale_after)
+        self.now_ms
+            .is_none_or(|now| now.abs_diff(claim.ts_unix_ms) < millis(self.timing.stale_after))
     }
 }
 
@@ -234,6 +239,18 @@ pub(super) fn temp_path(board: &Path) -> PathBuf {
     let mut name = board.as_os_str().to_owned();
     name.push(TEMP_SUFFIX);
     PathBuf::from(name)
+}
+
+pub(super) fn temp_fault(board: &Path) -> Option<(PathBuf, String)> {
+    let temp = temp_path(board);
+    let found = std::fs::symlink_metadata(&temp).ok()?;
+    let regular = found.is_file() && !found.file_type().is_symlink();
+    (!regular).then(|| {
+        (
+            temp,
+            "it is not a regular file, so the reservation file cannot be replaced".to_owned(),
+        )
+    })
 }
 
 pub(super) fn new_owner() -> String {
@@ -252,11 +269,24 @@ pub(super) fn new_owner() -> String {
     )
 }
 
+pub(super) fn clock_millis() -> Option<u64> {
+    let read = millis_since_epoch(SystemTime::now());
+    static WARNED: AtomicBool = AtomicBool::new(false);
+    if read.is_none() && !WARNED.swap(true, Ordering::AcqRel) {
+        tracing::warn!(
+            "the system clock reads before 1970, so every reservation claim counts as live and no expired claim is recorded as an abandoned row until the clock is set"
+        );
+    }
+    read
+}
+
+fn millis_since_epoch(now: SystemTime) -> Option<u64> {
+    now.duration_since(UNIX_EPOCH).ok().map(millis)
+}
+
+#[cfg(test)]
 pub(super) fn unix_millis() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(millis)
-        .unwrap_or(0)
+    millis_since_epoch(SystemTime::now()).unwrap_or_default()
 }
 
 fn millis(span: Duration) -> u64 {
@@ -347,37 +377,18 @@ mod tests {
     use std::sync::atomic::{AtomicU64, Ordering};
     use std::time::Duration;
 
-    use super::{Claim, RESERVATION_STALE_AFTER, Timing, board_path, millis, unix_millis};
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    use super::{
+        Board, RESERVATION_STALE_AFTER, Timing, board_path, millis, millis_since_epoch, unix_millis,
+    };
     use crate::error::Error;
-    use crate::ledger::testing::{open_pair, open_timed, record, record_cost, wait_until};
+    use crate::ledger::testing::{
+        SHORT, assert_the_heartbeat_exits_with_the_last_handle, claims_on_disk, expired_stamp,
+        open_pair, open_timed, plant_claim, record, record_cost, wait_until,
+    };
     use crate::ledger::{Ledger, LedgerRow, rotate, verify};
     use crate::scratch_dir::ScratchDir;
-
-    const SHORT: Timing = Timing {
-        refresh_after: Duration::from_millis(50),
-        stale_after: Duration::from_millis(500),
-    };
-
-    fn claims_on_disk(ledger: &Path) -> Vec<Claim> {
-        match std::fs::read_to_string(board_path(ledger)) {
-            Ok(text) => text
-                .lines()
-                .map(|line| serde_json::from_str(line).expect("claim"))
-                .collect(),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Vec::new(),
-            Err(error) => panic!("read the reservation file: {error}"),
-        }
-    }
-
-    fn plant(ledger: &Path, owner: &str, credits: u64, ts_unix_ms: u64) {
-        let claim = Claim {
-            owner: owner.to_owned(),
-            credits,
-            ts_unix_ms,
-        };
-        let line = format!("{}\n", serde_json::to_string(&claim).expect("claim"));
-        std::fs::write(board_path(ledger), line).expect("plant a claim");
-    }
 
     fn board_is_empty(ledger: &Path) -> bool {
         !board_path(ledger).exists()
@@ -436,27 +447,45 @@ mod tests {
     }
 
     #[test]
-    fn dropping_the_last_handle_stops_the_heartbeat() {
-        let scratch = ScratchDir::new("ledger-board-heartbeat-drop");
+    fn the_heartbeat_exits_promptly_once_the_last_handle_drops() {
+        for (label, timing) in [("standard", Timing::STANDARD), ("short", SHORT)] {
+            let scratch = ScratchDir::new(&format!("ledger-board-heartbeat-drop-{label}"));
+            assert_the_heartbeat_exits_with_the_last_handle(&scratch.join("calls.jsonl"), timing);
+        }
+    }
+
+    #[test]
+    fn a_clock_before_1970_counts_every_claim_as_live_and_books_none() {
+        let before = UNIX_EPOCH
+            .checked_sub(Duration::from_secs(1))
+            .expect("a time before 1970");
+        assert_eq!(millis_since_epoch(before), None);
+        assert!(millis_since_epoch(SystemTime::now()).is_some());
+        let scratch = ScratchDir::new("ledger-board-no-clock");
         let path = scratch.join("calls.jsonl");
-        let ledger = open_timed(&path, SHORT);
-        let held = ledger.reserve(3, 10).expect("reservation");
-        let running = Arc::clone(&ledger.inner.heartbeat);
-        let inner = Arc::downgrade(&ledger.inner);
-        drop(ledger);
-        assert!(running.load(Ordering::Acquire));
-        drop(held);
+        plant_claim(&path, "killed", 6, expired_stamp());
+        let board = Board::read(&board_path(&path), None, Timing::STANDARD).expect("board");
         assert!(
-            wait_until(Duration::from_secs(1), || inner.upgrade().is_none()),
-            "the heartbeat must not keep the ledger alive"
+            board.expired("").is_empty(),
+            "no claim is booked without a clock"
         );
-        assert!(
-            wait_until(Duration::from_secs(1), || !running.load(Ordering::Acquire)),
-            "the heartbeat must exit once the ledger is gone"
+        let claims = board.everyone();
+        assert_eq!(
+            (
+                claims.live,
+                claims.live_credits,
+                claims.expired,
+                claims.soonest_expiry_secs
+            ),
+            (1, 6, 0, None),
+            "an unreadable clock counts the claim against the budget as held"
         );
-        assert!(
-            wait_until(Duration::from_secs(1), || board_is_empty(&path)),
-            "the last handle voids its record"
+        let read =
+            Board::read(&board_path(&path), Some(unix_millis()), Timing::STANDARD).expect("board");
+        assert_eq!(
+            read.expired("").len(),
+            1,
+            "a readable clock sees it expired"
         );
     }
 
@@ -550,7 +579,7 @@ mod tests {
         let scratch = ScratchDir::new("ledger-board-fresh");
         let path = scratch.join("calls.jsonl");
         let ledger = Ledger::open(&path).expect("ledger");
-        plant(&path, "elsewhere", 9, unix_millis());
+        plant_claim(&path, "elsewhere", 9, unix_millis());
         assert!(
             matches!(ledger.reserve(6, 10), Err(Error::BudgetRefused(_))),
             "a live record from another process must count"
@@ -571,12 +600,7 @@ mod tests {
         let first = Ledger::open(&path).expect("first handle");
         first.append(record()).expect("row");
         let window = millis(RESERVATION_STALE_AFTER);
-        plant(
-            &path,
-            "killed",
-            6,
-            unix_millis().saturating_sub(window.saturating_add(1_000)),
-        );
+        plant_claim(&path, "killed", 6, expired_stamp());
         let second = Ledger::open(&path).expect("second handle");
         assert!(
             matches!(second.reserve(5, 10), Err(Error::BudgetRefused(_))),
@@ -588,12 +612,17 @@ mod tests {
         assert_eq!(abandoned.status, "error:ownserp.abandoned");
         assert_eq!(abandoned.tool, "abandoned");
         assert_eq!(abandoned.credits_actual, Some(6));
-        assert_eq!(first.totals().expect("totals").credits, 7);
+        let totals = first.totals().expect("totals");
+        assert_eq!(
+            (totals.calls, totals.credits),
+            (1, 7),
+            "the abandoned row adds its credits but is not a call"
+        );
         let held = second.reserve(3, 10).expect("3 still fits");
         assert_eq!(verify(&path).expect("no second abandoned row"), 2);
         drop(held);
         assert!(wait_until(Duration::from_secs(5), || board_is_empty(&path)));
-        plant(
+        plant_claim(
             &path,
             "future",
             3,
@@ -613,13 +642,7 @@ mod tests {
         let path = scratch.join("calls.jsonl");
         let ledger = Ledger::open(&path).expect("ledger");
         ledger.append(record()).expect("one recorded credit");
-        let window = millis(RESERVATION_STALE_AFTER);
-        plant(
-            &path,
-            "killed",
-            6,
-            unix_millis().saturating_sub(window.saturating_add(1_000)),
-        );
+        plant_claim(&path, "killed", 6, expired_stamp());
         let held = ledger
             .reserve(3, 10)
             .expect("1 recorded and 6 abandoned leave exactly 3 of 10");
@@ -659,7 +682,7 @@ mod tests {
         let scratch = ScratchDir::new("ledger-board-truncated");
         let path = scratch.join("calls.jsonl");
         let ledger = Ledger::open(&path).expect("ledger");
-        plant(&path, "elsewhere", 2, unix_millis());
+        plant_claim(&path, "elsewhere", 2, unix_millis());
         let whole = std::fs::read(board_path(&path)).expect("read");
         let cut = whole.get(..whole.len().saturating_sub(1)).expect("cut");
         std::fs::write(board_path(&path), cut).expect("truncate");
@@ -698,7 +721,7 @@ mod tests {
         let path = scratch.join("calls.jsonl");
         let ledger = Ledger::open(&path).expect("ledger");
         ledger.append(record()).expect("row");
-        plant(&path, "elsewhere", 4, unix_millis());
+        plant_claim(&path, "elsewhere", 4, unix_millis());
         let held = ledger.reserve(2, 100).expect("reservation");
         assert_eq!(claims_on_disk(&path).len(), 2);
         rotate(&path).expect("rotate");
@@ -713,6 +736,29 @@ mod tests {
         drop(held);
         drop(ledger);
         assert_eq!(verify(&path).expect("chain verifies"), 1);
+    }
+
+    fn spend_until_refused(ledger: &Ledger, worker: usize, budget: u64, admitted: &AtomicU64) {
+        let mut refusals = 0u32;
+        for round in 0..60usize {
+            match ledger.reserve(2, budget) {
+                Ok(held) if (worker + round) % 4 == 0 => drop(held),
+                Ok(held) => {
+                    admitted.fetch_add(2, Ordering::SeqCst);
+                    ledger
+                        .append_reserved(record_cost(2), Some(held))
+                        .expect("append");
+                }
+                Err(Error::BudgetRefused(_)) => {
+                    refusals = refusals.saturating_add(1);
+                    if refusals >= 8 {
+                        break;
+                    }
+                }
+                Err(Error::LedgerBusy(_)) => {}
+                Err(error) => panic!("reserve: {error}"),
+            }
+        }
     }
 
     #[test]
@@ -730,28 +776,7 @@ mod tests {
             .enumerate()
             .map(|(worker, ledger)| {
                 let admitted = Arc::clone(&admitted);
-                std::thread::spawn(move || {
-                    let mut refusals = 0u32;
-                    for round in 0..60usize {
-                        match ledger.reserve(2, budget) {
-                            Ok(held) if (worker + round) % 4 == 0 => drop(held),
-                            Ok(held) => {
-                                admitted.fetch_add(2, Ordering::SeqCst);
-                                ledger
-                                    .append_reserved(record_cost(2), Some(held))
-                                    .expect("append");
-                            }
-                            Err(Error::BudgetRefused(_)) => {
-                                refusals = refusals.saturating_add(1);
-                                if refusals >= 8 {
-                                    break;
-                                }
-                            }
-                            Err(Error::LedgerBusy(_)) => {}
-                            Err(error) => panic!("reserve: {error}"),
-                        }
-                    }
-                })
+                std::thread::spawn(move || spend_until_refused(&ledger, worker, budget, &admitted))
             })
             .collect();
         for worker in workers {

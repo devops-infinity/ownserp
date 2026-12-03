@@ -2,6 +2,7 @@ use std::fs::{File, OpenOptions, TryLockError};
 use std::path::Path;
 use std::time::{Duration, Instant};
 
+pub(super) use crate::error::file_label;
 use crate::error::{Error, Result, io};
 
 const LOCK_WAIT_STEP: Duration = Duration::from_millis(10);
@@ -26,8 +27,8 @@ impl Gate {
             }
         }
         Err(Error::Ledger(format!(
-            "the ledger at {} keeps being replaced; stop whatever is rotating it",
-            path.display()
+            "{} keeps being replaced; stop whatever is rotating it",
+            file_label(path)
         )))
     }
 }
@@ -84,13 +85,6 @@ pub(super) fn remove_if_present(path: &Path, context: &'static str) -> Result<bo
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
         Err(source) => Err(Error::Io { context, source }),
     }
-}
-
-pub(super) fn file_label(path: &Path) -> String {
-    path.file_name()
-        .and_then(|name| name.to_str())
-        .unwrap_or("the ledger")
-        .to_owned()
 }
 
 pub(super) fn file_len(file: &File) -> Result<u64> {
@@ -200,21 +194,22 @@ pub(super) fn ensure_regular_file(path: &Path) -> Result<()> {
             if metadata.file_type().is_symlink() {
                 return Err(Error::Ledger(format!(
                     "{} is a symbolic link; point the ledger at a regular file",
-                    path.display()
+                    file_label(path)
                 )));
             }
             if !metadata.is_file() {
                 return Err(Error::Ledger(format!(
                     "{} is not a regular file",
-                    path.display()
+                    file_label(path)
                 )));
             }
             Ok(())
         }
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
         Err(error) => Err(Error::Ledger(format!(
-            "cannot inspect {}: {error}",
-            path.display()
+            "cannot inspect {}: {}",
+            file_label(path),
+            error.kind()
         ))),
     }
 }
@@ -245,15 +240,16 @@ pub(super) fn file_matches(path: &Path, file: &File) -> Result<bool> {
             if on_disk.file_type().is_symlink() || !on_disk.is_file() {
                 return Err(Error::Ledger(format!(
                     "{} is not a regular file; make the ledger directory private and retry",
-                    path.display()
+                    file_label(path)
                 )));
             }
             Ok(opened.dev() == on_disk.dev() && opened.ino() == on_disk.ino())
         }
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
         Err(error) => Err(Error::Ledger(format!(
-            "cannot re-check {}: {error}",
-            path.display()
+            "cannot re-check {}: {}",
+            file_label(path),
+            error.kind()
         ))),
     }
 }
@@ -269,7 +265,7 @@ pub(super) fn ensure_same_file(path: &Path, file: &File) -> Result<()> {
     } else {
         Err(Error::Ledger(format!(
             "{} changed while it was opened; make the ledger directory private and retry",
-            path.display()
+            file_label(path)
         )))
     }
 }
@@ -279,8 +275,9 @@ pub(crate) fn lock_down_dir(path: &Path) -> Result<()> {
     use std::os::unix::fs::PermissionsExt;
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700)).map_err(|error| {
         Error::Ledger(format!(
-            "cannot restrict {} to its owner: {error}",
-            path.display()
+            "cannot restrict {} to its owner: {}",
+            file_label(path),
+            error.kind()
         ))
     })
 }
@@ -296,8 +293,9 @@ pub(super) fn lock_down_file(path: &Path, file: &File) -> Result<()> {
     file.set_permissions(std::fs::Permissions::from_mode(0o600))
         .map_err(|error| {
             Error::Ledger(format!(
-                "cannot restrict {} to its owner: {error}",
-                path.display()
+                "cannot restrict {} to its owner: {}",
+                file_label(path),
+                error.kind()
             ))
         })
 }

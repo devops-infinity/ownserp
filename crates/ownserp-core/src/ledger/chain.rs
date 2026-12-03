@@ -7,7 +7,7 @@ use sha2::{Digest, Sha256};
 use crate::error::{Error, Result, io};
 
 use super::file::{FileId, file_identity, file_label, file_len, lock_down_file};
-use super::inner::Queued;
+use super::inner::{Queued, is_bookkeeping};
 use super::{LedgerRow, Totals, record_credits};
 
 pub(super) const MAX_LINE_BYTES: usize = 1024 * 1024;
@@ -420,7 +420,7 @@ fn extend_chain(file: &File, path: &Path, cursor: &mut Cursor) -> Result<()> {
             return Err(Error::Ledger(format!(
                 "hash chain broken at sequence {} in {}",
                 row.seq,
-                path.display()
+                file_label(path)
             )));
         }
         cursor.seq = row.seq;
@@ -589,7 +589,9 @@ fn linked_tail(file: &File, path: &Path, cursor: &Cursor) -> Result<Option<(Ledg
 
 pub(super) fn accumulate(totals: &mut Totals, row: &LedgerRow) {
     let credits = u64::from(row.credits_actual.unwrap_or(row.credits_estimated));
-    totals.calls = totals.calls.saturating_add(1);
+    if !is_bookkeeping(&row.tool, &row.status) {
+        totals.calls = totals.calls.saturating_add(1);
+    }
     totals.credits = totals.credits.saturating_add(credits);
     totals.tokens = totals.tokens.saturating_add(row.tokens);
     totals.tokens_saved = totals.tokens_saved.saturating_add(row.tokens_saved);

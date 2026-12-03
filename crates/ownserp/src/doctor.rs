@@ -154,7 +154,9 @@ fn bind_problem(settings: &Settings) -> Option<String> {
 fn ledger_checks(ledger_dir: &Path) -> Findings {
     let ledger = ledger_file_path(ledger_dir);
     let mut findings = ledger_findings(&ledger, &Ledger::check(&ledger));
-    findings.problems.splice(0..0, writable_problem(ledger_dir));
+    let (unwritable, leftover) = writable_check(ledger_dir, |probe| std::fs::remove_file(probe));
+    findings.problems.splice(0..0, unwritable);
+    findings.warnings.extend(leftover);
     if let Ok(metadata) = std::fs::metadata(&ledger)
         && metadata.len() > LARGE_LEDGER_BYTES
     {
@@ -184,6 +186,11 @@ pub(crate) fn ledger_findings(ledger: &Path, check: &LedgerCheck) -> Findings {
     } else if chain.state == LedgerState::RepairableTail {
         findings.warnings.push(line);
     }
+    findings.notes.extend(
+        chain
+            .abandoned_text()
+            .map(|text| format!("ledger {}: {text}", ledger.display())),
+    );
     let reservations = &check.reservations;
     match reservations {
         ReservationState::Absent => {}
@@ -199,14 +206,20 @@ pub(crate) fn ledger_findings(ledger: &Path, check: &LedgerCheck) -> Findings {
     findings
 }
 
-fn writable_problem(ledger_dir: &Path) -> Option<String> {
-    let existing = ledger_dir.ancestors().find(|folder| folder.exists())?;
+fn writable_check(
+    ledger_dir: &Path,
+    remove: impl FnOnce(&Path) -> std::io::Result<()>,
+) -> (Option<String>, Option<String>) {
+    let Some(existing) = ledger_dir.ancestors().find(|folder| folder.exists()) else {
+        return (None, None);
+    };
     if !existing.is_dir() {
-        return Some(format!(
+        let problem = format!(
             "ledger directory {}: {} is not a folder; point the ledger directory elsewhere",
             ledger_dir.display(),
             existing.display()
-        ));
+        );
+        return (Some(problem), None);
     }
     let probe = existing.join(format!(".ownserp-doctor-{}.tmp", std::process::id()));
     match std::fs::OpenOptions::new()
@@ -216,15 +229,24 @@ fn writable_problem(ledger_dir: &Path) -> Option<String> {
     {
         Ok(file) => {
             drop(file);
-            let _ = std::fs::remove_file(&probe);
-            None
+            let leftover = remove(&probe).err().map(|error| {
+                format!(
+                    "the write probe {} could not be removed ({}); delete it by hand",
+                    probe.display(),
+                    error.kind()
+                )
+            });
+            (None, leftover)
         }
-        Err(error) => Some(format!(
-            "ledger directory {} cannot be written ({} in {}); fix its permissions or set OWNSERP_LEDGER_DIR to a folder you own",
-            ledger_dir.display(),
-            error.kind(),
-            existing.display()
-        )),
+        Err(error) => {
+            let problem = format!(
+                "ledger directory {} cannot be written ({} in {}); fix its permissions or set OWNSERP_LEDGER_DIR to a folder you own",
+                ledger_dir.display(),
+                error.kind(),
+                existing.display()
+            );
+            (Some(problem), None)
+        }
     }
 }
 
@@ -702,22 +724,28 @@ mod tests {
         );
     }
 
+    const CI_TOKEN: (&str, &str) = (
+        "OWNSERP_BEARER_TOKENS",
+        "ci:cccccccc-0918273645AKBLCMDNEOFPGQHR",
+    );
+
+    fn open_bind_report(label: &str, extra: &[(&str, &str)]) -> Report {
+        let mut pairs = vec![("SERPER_API_KEY", "abcdefgh-test-key"), CI_TOKEN];
+        pairs.extend_from_slice(extra);
+        finished(report(
+            label,
+            &pairs,
+            Overrides {
+                http: Some(true),
+                bind: Some("0.0.0.0:8777".to_owned()),
+                ..Overrides::default()
+            },
+        ))
+    }
+
     #[test]
     fn spend_cap_the_http_preview_refuses_an_open_bind_without_a_budget() {
-        let open_bind = || Overrides {
-            http: Some(true),
-            bind: Some("0.0.0.0:8777".to_owned()),
-            ..Overrides::default()
-        };
-        let token = (
-            "OWNSERP_BEARER_TOKENS",
-            "ci:cccccccc-0918273645AKBLCMDNEOFPGQHR",
-        );
-        let uncapped = finished(report(
-            "spend-cap-uncapped",
-            &[("SERPER_API_KEY", "abcdefgh-test-key"), token],
-            open_bind(),
-        ));
+        let uncapped = open_bind_report("spend-cap-uncapped", &[]);
         assert_eq!(uncapped.problems.len(), 1, "{:?}", uncapped.problems);
         let problem = &uncapped.problems[0];
         for expected in [
@@ -729,16 +757,14 @@ mod tests {
             assert!(problem.contains(expected), "{expected}: {problem}");
         }
         assert_eq!(uncapped.outcome_code().map(|(code, _)| code), Some(1));
+    }
 
-        let budget_only = finished(report(
+    #[test]
+    fn spend_cap_a_budget_lifts_the_open_bind_refusal_and_the_loopback_only_warns() {
+        let budget_only = open_bind_report(
             "spend-cap-budget",
-            &[
-                ("SERPER_API_KEY", "abcdefgh-test-key"),
-                token,
-                ("OWNSERP_SESSION_BUDGET_CREDITS", "500"),
-            ],
-            open_bind(),
-        ));
+            &[("OWNSERP_SESSION_BUDGET_CREDITS", "500")],
+        );
         assert!(
             budget_only.problems.is_empty(),
             "{:?}",
@@ -751,16 +777,13 @@ mod tests {
             budget_only.warnings
         );
 
-        let both = finished(report(
+        let both = open_bind_report(
             "spend-cap-both",
             &[
-                ("SERPER_API_KEY", "abcdefgh-test-key"),
-                token,
                 ("OWNSERP_SESSION_BUDGET_CREDITS", "500"),
                 ("OWNSERP_PER_CALL_CREDIT_CEILING", "100"),
             ],
-            open_bind(),
-        ));
+        );
         assert!(both.problems.is_empty(), "{:?}", both.problems);
         assert!(both.warnings.is_empty(), "{:?}", both.warnings);
 
@@ -840,9 +863,54 @@ mod tests {
                 rows: 1,
                 detail: format!("{state} detail"),
                 next_step: state.next_step().to_owned(),
+                abandoned_rows: 0,
+                abandoned_credits: 0,
             },
             reservations,
         }
+    }
+
+    #[test]
+    fn abandoned_rows_in_the_chain_are_a_note() {
+        let ledger = Path::new("/ledger/calls.jsonl");
+        let mut check = check_of(LedgerState::Healthy, ReservationState::Absent);
+        assert!(ledger_findings(ledger, &check).notes.is_empty());
+        check.chain.abandoned_rows = 2;
+        check.chain.abandoned_credits = 9;
+        let findings = ledger_findings(ledger, &check);
+        assert!(findings.problems.is_empty(), "{findings:?}");
+        assert_eq!(findings.notes.len(), 1, "{findings:?}");
+        assert!(
+            findings.notes[0].contains("2 abandoned rows hold 9 credits"),
+            "{findings:?}"
+        );
+        assert!(
+            findings.notes[0].contains("ownserp audit rotate"),
+            "{findings:?}"
+        );
+    }
+
+    #[test]
+    fn a_probe_file_that_cannot_be_removed_is_a_warning() {
+        let dir = scratch_folder("doctor", "probe-left");
+        let ledger_dir = dir.join("ledger");
+        std::fs::create_dir_all(&ledger_dir).expect("ledger dir");
+        let probe = ledger_dir.join(format!(".ownserp-doctor-{}.tmp", std::process::id()));
+        let (problem, leftover) = writable_check(&ledger_dir, |_| {
+            Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied))
+        });
+        assert_eq!(problem, None);
+        let leftover = leftover.expect("a leftover probe is named");
+        assert!(
+            leftover.contains(&probe.display().to_string()),
+            "{leftover}"
+        );
+        assert!(leftover.contains("delete it by hand"), "{leftover}");
+        assert!(probe.exists(), "the probe was left behind");
+        std::fs::remove_file(&probe).expect("clean up");
+        let removed = writable_check(&ledger_dir, |path| std::fs::remove_file(path));
+        assert_eq!(removed, (None, None));
+        assert!(!probe.exists());
     }
 
     #[test]
