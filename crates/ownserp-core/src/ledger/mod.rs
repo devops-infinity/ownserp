@@ -70,7 +70,7 @@ pub struct CallRecord {
     pub credits_estimated: u32,
     /// Credits charged for the call when known, from Serper or set by ownserp; when None the estimate counts.
     pub credits_actual: Option<u32>,
-    /// Price multiplier for the call: 1 for a single call, higher for a batch.
+    /// Price multiplier recorded with the call; ownserp writes 1.
     pub batch_multiplier: u32,
     /// Time the call took, in milliseconds.
     pub duration_ms: u64,

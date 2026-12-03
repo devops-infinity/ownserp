@@ -27,9 +27,9 @@ OwnSERP has 18 tools. Each one is defined once, in `SPECS` in `crates/ownserp-co
 
 Every tool is also a command, such as `ownserp search "rust async"`.
 
-- Each argument becomes a flag in kebab case: `placeId` becomes `--place-id`, and `resultText` becomes `--result-text`. The help names each value after its flag, such as `--place-id <PLACE_ID>`.
+- Each argument becomes a flag in kebab case: `placeId` becomes `--place-id`, and `resultText` becomes `--result-text`. The help names each value after its flag, such as `--place-id <PLACE_ID>`. The one exception is the required text or list of a tool, named below, which has no flag.
 - A tool argument whose flag would be `--args`, `--profile`, `--ledger-dir`, `--summary`, `--help`, `--version`, `--verbose`, `--quiet`, or `--log-level` stops the CLI from building its command tree, with an error that names the property. Rename the property in the tool's schema.
-- `q`, `url`, `links`, and `queries` can be given without a flag. `links` and `queries` repeat once per value.
+- A required `q`, `url`, `links`, or `queries` is given as a bare value, such as `ownserp lens https://example.org/a.png`; there is no `--q` or `--url`. `links` and `queries` repeat once per value.
 - A boolean flag alone means `true`; `--resolve-links=false` sets `false`.
 - `--args '<object>'` passes the whole argument object instead of flags. `--args -` reads it from standard input.
 - `--profile` and `--ledger-dir` pick the profile and the ledger, as they do for `serve`.
@@ -83,7 +83,7 @@ The price is in Serper credits for one call. `cost.rs` holds the table.
   - Each attempt waits at least 90 seconds, because Google can take about 30 seconds right after a search. When links are not ready, the answer carries `retryAfter`; send the same links again after that many seconds.
   - Batch: no.
 - `batch`: up to 100 queries to one search family in one call.
-  - Price: three times the single price of each query, so 50 `search` queries cost 150 credits.
+  - Price: the single price of each query, so 50 `search` queries cost 50 credits.
   - Arguments: `kind` (`search`, `images`, `news`, `places`, `videos`, `shopping`, `scholar`, or `patents`), `queries` (1 to 100 objects, each with `q`, `gl`, `hl`, `num`, `page`, `tbs`, `autocorrect`, `location`, and `ll`), `fields`, and `resultText`.
   - It is off until `enable_batch` is set. The ceiling and the budget check the total of all queries.
   - When Serper returns fewer entries than the queries sent, each missing query is listed after the returned entries with an `error`, and it may still have been billed.

@@ -179,7 +179,7 @@ pub(crate) fn scholar(raw: &Value, preset: Preset) -> (Vec<ScholarItem>, bool) {
             cited_by: unless_minimal(preset, || count_field(value, "citedBy")),
             pdf_url: full_only(preset, || text_field(value, "pdfUrl")),
             cluster_id: full_only(preset, || text_field(value, "clusterId")),
-            versions: full_only(preset, || sanitized_array(value, "versions")),
+            versions: full_only(preset, || count_field(value, "versions")),
             position: integer_field(value, "position"),
             truncated: cut.then_some(true),
         };
@@ -187,13 +187,25 @@ pub(crate) fn scholar(raw: &Value, preset: Preset) -> (Vec<ScholarItem>, bool) {
     })
 }
 
-pub(crate) fn patents(raw: &Value, preset: Preset) -> (Vec<PatentItem>, bool) {
-    let entries = if array(raw, "patents").is_empty() {
-        array(raw, "organic")
+pub(super) fn patent_entries(raw: &Value) -> &[Value] {
+    first_filled(raw, "patents", "organic")
+}
+
+pub(super) fn lens_entries(raw: &Value) -> &[Value] {
+    first_filled(raw, "visualMatches", "organic")
+}
+
+fn first_filled<'a>(raw: &'a Value, preferred: &str, fallback: &str) -> &'a [Value] {
+    let entries = array(raw, preferred);
+    if entries.is_empty() {
+        array(raw, fallback)
     } else {
-        array(raw, "patents")
-    };
-    shape_items(entries, |value| {
+        entries
+    }
+}
+
+pub(crate) fn patents(raw: &Value, preset: Preset) -> (Vec<PatentItem>, bool) {
+    shape_items(patent_entries(raw), |value| {
         let (snippet, cut) = tiered_text(value, "snippet", preset);
         let item = PatentItem {
             title: text_field(value, "title"),
@@ -253,12 +265,7 @@ pub(crate) fn reviews(raw: &Value, preset: Preset) -> (Vec<ReviewItem>, bool) {
 }
 
 pub(crate) fn lens(raw: &Value, preset: Preset) -> (Vec<LensItem>, bool) {
-    let key = if array(raw, "visualMatches").is_empty() {
-        "organic"
-    } else {
-        "visualMatches"
-    };
-    let items = array(raw, key)
+    let items = lens_entries(raw)
         .iter()
         .map(|value| LensItem {
             title: text_field(value, "title"),
@@ -377,6 +384,13 @@ mod tests {
         });
         let items = scholar(&raw, Preset::Standard).0;
         assert_eq!(items[0].year.as_deref(), Some("2024"));
+    }
+
+    #[test]
+    fn a_scholar_version_count_is_kept_under_full() {
+        let raw = json!({"organic": [{"title": "t", "versions": 12}]});
+        let (items, _) = scholar(&raw, Preset::Full);
+        assert_eq!(items.first().and_then(|item| item.versions), Some(12));
     }
 
     #[test]

@@ -38,7 +38,6 @@ pub(crate) enum Endpoint {
     Resolve,
 }
 
-pub(crate) const BATCH_MULTIPLIER: u32 = 3;
 pub(crate) const SCRAPE_RESERVATION_CREDITS: u32 = 10;
 const RESOLVE_TIMEOUT_SECS: u64 = 90;
 

@@ -39,7 +39,7 @@ The number is the price in Serper credits for one call.
 - `resolve` (free): real destination URLs for `google.com/goto` links you already hold.
 - `status` (free): the health of the Serper API.
 - `usage` (free): calls, credits, dollars, tokens, cache hits, and the budget left, read locally.
-- `batch` (three times the single price for each query): up to 100 queries to one search family in one call.
+- `batch` (the single price for each query): up to 100 queries to one search family in one call.
 
 An MCP client may list them with a prefix, such as `mcp__ownserp__search`.
 
@@ -76,7 +76,7 @@ Size the work to the question:
 - Call `usage` before a long run and between its rounds. It reads the local ledger with no network call and reports `budgetRemaining` when a session budget is set. Set `live: true` to also ask Serper for the account balance.
 - The operator can set a per-call credit ceiling and a session budget. A call whose reservation is above the ceiling, or that would pass the budget, is refused with `ownserp.budget_refused` before anything is sent.
 - `scrape` reserves 10 credits against the budget and the ceiling before the call, whatever the page then costs.
-- `batch` costs three times the single price for each query, so 50 `search` queries cost 150 credits. Single calls cost a third as much; use `batch` only when the queries are known up front and one call matters more than the price.
+- `batch` costs the single price for each query, so 50 `search` queries cost 50 credits. Use it when the queries are known up front.
 - When Serper returns fewer entries than the queries sent, each missing query is listed after the returned entries with an `error`, and it may still have been billed. When the answer is clipped, entries with an `error` are kept ahead of answered ones.
 - `locations`, `resolve`, `status`, and `usage` are free.
 - A call that Serper refuses before processing it is recorded at zero credits: a redirect, a 400, 401, 403, 404, 422, 429, 500, or 503 status, a refusal for spent credits, or a connection that never opened. Any other status, such as a 408, 502, or 504, and a timeout, a cancel, or another network failure are recorded at the estimate, because Serper may have billed it.

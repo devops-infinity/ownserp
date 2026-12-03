@@ -232,10 +232,11 @@ expression: contract
           },
           "versions": {
             "type": [
-              "array",
+              "integer",
               "null"
             ],
-            "items": true
+            "format": "uint64",
+            "minimum": 0
           },
           "position": {
             "type": [

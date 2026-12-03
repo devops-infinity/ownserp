@@ -673,7 +673,7 @@ async fn a_batch_above_the_session_budget_is_refused_before_any_request() {
     let ctx = context_with_profile(
         "budget-batch",
         &server.uri(),
-        "enable_batch = true\nsession_budget_credits = 5\n",
+        "enable_batch = true\nsession_budget_credits = 1\n",
     );
     let value = call(
         &ctx,
@@ -683,8 +683,8 @@ async fn a_batch_above_the_session_budget_is_refused_before_any_request() {
     .await;
     assert_budget_refused(&value);
     assert!(
-        error_message(&value).contains("6 more"),
-        "two queries hold six credits: {value}"
+        error_message(&value).contains("2 more"),
+        "two queries hold two credits: {value}"
     );
     let requests = server.received_requests().await.expect("recording");
     assert!(requests.is_empty(), "no query may reach the upstream");
@@ -1019,8 +1019,8 @@ async fn the_batch_tool_reports_each_query() {
     assert_eq!(entries.len(), 2);
     assert_eq!(
         body.pointer("/cost/credits").and_then(Value::as_u64),
-        Some(6),
-        "two queries at three credits each"
+        Some(2),
+        "two queries at one credit each"
     );
     assert_eq!(
         entries
@@ -1060,10 +1060,10 @@ async fn a_batch_query_with_no_upstream_entry_is_named_and_still_charged() {
     );
     assert_eq!(
         body.pointer("/cost/credits").and_then(Value::as_u64),
-        Some(6),
+        Some(2),
         "the unanswered query keeps its estimate"
     );
-    assert_settled(&ctx, 6);
+    assert_settled(&ctx, 2);
 }
 
 #[tokio::test]

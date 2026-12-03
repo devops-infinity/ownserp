@@ -257,7 +257,7 @@ pub(crate) fn cost_sentence(spec: &ToolSpec) -> String {
         (ToolKind::Scrape, _) => {
             "Costs 2, 6, or 10 credits by page difficulty, while the response reports the actual figure. The session budget reserves 10 credits before the call.".to_owned()
         }
-        (ToolKind::Batch, _) => "Every query costs three times its single price.".to_owned(),
+        (ToolKind::Batch, _) => "Every query costs its single price.".to_owned(),
         (ToolKind::Locations | ToolKind::Resolve | ToolKind::Usage | ToolKind::Status, _) => {
             "Free.".to_owned()
         }

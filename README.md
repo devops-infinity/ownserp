@@ -333,7 +333,7 @@ Every tool description in the tool list states the price, so a model can budget 
 - `locations`, free and unauthenticated. Canonical location names to pass as `location`.
 - `resolve`, free. Real destination URLs for the `https://www.google.com/goto?...` links a search returns. Any other link is refused with `ownserp.bad_request`.
 - `usage`, free. Call count, credits, dollars, tokens served and saved, cache hits, the budget left, and the ledger's health.
-- `batch`, 3 times the single price per query. Up to 100 queries in one call to one search family, disabled unless `enable_batch` is set. `tools/list` omits it while it is disabled, and a call to it is refused with `ownserp.tool_disabled`, naming `enable_batch`.
+- `batch`, the single price per query. Up to 100 queries in one call to one search family, disabled unless `enable_batch` is set. `tools/list` omits it while it is disabled, and a call to it is refused with `ownserp.tool_disabled`, naming `enable_batch`.
 
 Argument names are camelCase, for example `resolveLinks`, `resultText`, `nextPageToken`, `sortBy`, `topicId`, `placeId`, and `includeMarkdown`. A request that sends an unknown name, such as the older `resolve_links`, is refused as a bad request. Free tools set the `readOnlyHint` and `idempotentHint` annotations to true; every paid tool, `batch` included, sets them to false, because a repeat spends again.
 
@@ -404,7 +404,7 @@ Response:
 
 ## Command line
 
-Every tool also runs as a command, so `ownserp search "rust async"` makes the same call as `tools/call` and records it in the same ledger. A tool command takes its arguments as kebab-case flags, such as `--num`, `--resolve-links=false`, or `--result-text full`, or the whole argument object with `--args '{"q":"rust async"}'`, or `--args -` to read it from stdin. It prints the structured result as JSON, or only the one-line summary with `--summary`, and it accepts `--profile` and `--ledger-dir`. Run `ownserp <tool> --help` for the flags of one tool.
+Every tool also runs as a command, so `ownserp search "rust async"` makes the same call as `tools/call` and records it in the same ledger. A tool command takes its query, URL, links, or batch queries as bare values, and its other arguments as kebab-case flags, such as `--num`, `--resolve-links=false`, or `--result-text full`, or the whole argument object with `--args '{"q":"rust async"}'`, or `--args -` to read it from stdin. It prints the structured result as JSON, or only the one-line summary with `--summary`, and it accepts `--profile` and `--ledger-dir`. Run `ownserp <tool> --help` for the flags of one tool.
 
 The other commands:
 

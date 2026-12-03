@@ -413,6 +413,9 @@ pub(super) fn project(endpoint: Endpoint, raw: &Value, preset: Preset) -> Result
         .and_then(Value::as_str)
         .map(text::sanitize);
     let mut envelope = shaped.envelope;
+    if preset == Preset::Full {
+        projection::add_unmapped_fields(endpoint, raw, &mut envelope);
+    }
     if let Some(token) = &next_token
         && let Some(object) = envelope.as_object_mut()
     {

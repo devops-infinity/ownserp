@@ -2,6 +2,7 @@ mod budget;
 mod fields;
 mod items;
 mod sections;
+mod unmapped;
 
 pub(crate) use budget::fit_to_budget;
 pub(crate) use fields::sanitize_value;
@@ -11,6 +12,7 @@ pub(crate) use items::{
 };
 pub(crate) use sections::{ScrapeLists, scrape_content};
 pub(crate) use sections::{SearchSections, search_sections};
+pub(crate) use unmapped::add_unmapped_fields;
 
 use crate::text::cap;
 

@@ -235,7 +235,7 @@ pub(crate) struct ScholarItem {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) cluster_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) versions: Option<Vec<Value>>,
+    pub(crate) versions: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) position: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

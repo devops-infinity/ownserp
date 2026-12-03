@@ -9,7 +9,7 @@ use super::record::{
     usd_text,
 };
 use super::search::project;
-use crate::cost::{BATCH_MULTIPLIER, Endpoint};
+use crate::cost::Endpoint;
 use crate::error::{Error, Result};
 use crate::ledger::CallRecord;
 use crate::response::{BatchEntry, BatchOutput, CostInfo};
@@ -71,10 +71,7 @@ pub(super) async fn batch(
         cost: placeholder_cost(),
         truncated: false,
     };
-    let paid = CallRecord {
-        batch_multiplier: BATCH_MULTIPLIER,
-        ..attempt.success(reported.then_some(charged), 0)
-    };
+    let paid = attempt.success(reported.then_some(charged), 0);
     let shaping = shaped(&output).and_then(Payload::fitted);
     let payload = kept_or_recorded(ctx, paid.clone(), &mut reservation, shaping).await?;
     append_call_or_log(
@@ -101,12 +98,7 @@ fn batch_estimates(args: &BatchArgs, endpoint: Endpoint) -> (Vec<u32>, u32) {
     let estimates: Vec<u32> = args
         .queries
         .iter()
-        .map(|query| {
-            endpoint
-                .estimated_cost(query.num)
-                .get()
-                .saturating_mul(BATCH_MULTIPLIER)
-        })
+        .map(|query| endpoint.estimated_cost(query.num).get())
         .collect();
     let total = estimates
         .iter()
@@ -257,13 +249,13 @@ mod tests {
     }
 
     #[test]
-    fn every_query_is_estimated_at_three_times_its_single_price() {
+    fn every_query_is_estimated_at_its_single_price() {
         let args: BatchArgs = serde_json::from_value(serde_json::json!({
             "kind": "images",
             "queries": [{"q": "a"}, {"q": "b", "num": 20}]
         }))
         .expect("parse");
-        assert_eq!(batch_estimates(&args, Endpoint::Images), (vec![3, 6], 9));
+        assert_eq!(batch_estimates(&args, Endpoint::Images), (vec![1, 2], 3));
     }
 
     #[test]

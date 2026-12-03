@@ -585,9 +585,9 @@ mod tests {
             .collect();
         assert_eq!(rows.len(), 1, "{ledger}");
         assert_eq!(rows[0]["status"], "error:ownserp.upstream_failed");
-        assert_eq!(rows[0]["credits_estimated"], 6);
+        assert_eq!(rows[0]["credits_estimated"], 2);
         assert!(rows[0]["credits_actual"].is_null(), "{ledger}");
-        assert_eq!(ctx.ledger.totals().expect("totals").credits, 6);
+        assert_eq!(ctx.ledger.totals().expect("totals").credits, 2);
         assert_eq!(ctx.ledger.pending(), 0);
     }
 

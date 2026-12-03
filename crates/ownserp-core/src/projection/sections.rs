@@ -161,7 +161,9 @@ pub(crate) fn scrape_content(raw: &Value, preset: Preset, asked: ScrapeLists) ->
     ScrapeContent {
         markdown,
         text,
-        title: text_field(raw, "title"),
+        title: object(raw, "metadata")
+            .and_then(|metadata| text_field(metadata, "title"))
+            .or_else(|| text_field(raw, "title")),
         credits: integer_field(raw, "credits"),
         images: list("images", asked.images || preset != Preset::Minimal),
         links: list("links", asked.links || preset != Preset::Minimal),
@@ -176,6 +178,18 @@ pub(crate) fn scrape_content(raw: &Value, preset: Preset, asked: ScrapeLists) ->
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn a_scrape_title_is_read_from_the_page_metadata_under_every_preset() {
+        let raw = json!({"markdown": "# Page", "metadata": {"title": "Page\u{200B} title"}});
+        for preset in [Preset::Minimal, Preset::Standard, Preset::Full] {
+            let content = scrape_content(&raw, preset, ScrapeLists::default());
+            assert_eq!(content.title.as_deref(), Some("Page title"), "{preset:?}");
+        }
+        let flat = json!({"title": "Flat"});
+        let content = scrape_content(&flat, Preset::Standard, ScrapeLists::default());
+        assert_eq!(content.title.as_deref(), Some("Flat"));
+    }
 
     #[test]
     fn a_standard_list_keeps_the_first_six_and_reports_the_rest() {
