@@ -105,7 +105,7 @@ Control: every response carries `x-content-type-options: nosniff`, `cache-contro
 
 ### Invisible characters and spoofed text
 
-Control: the sanitizer drops zero-width, bidi, variation-selector, tag-block, and control characters, and collapses whitespace. Every capped string is marked. Residual risk: homoglyph substitution is not addressed; a Cyrillic letter that looks Latin still reads as Latin to a model.
+Control: the sanitizer drops zero-width, bidi, variation-selector, tag-block, and control characters, and collapses whitespace. It keeps U+200C and U+200D only after a letter or mark of a script that uses them (Arabic script, the Indic scripts, Myanmar, Khmer, Mongolian), U+200D between emoji, and U+FE0F after an emoji base, never two joiners in a row. Every capped string is marked. Residual risk: text in those scripts can still carry one joiner after a letter, which is enough to hide bits in it, and homoglyph substitution is not addressed; a Cyrillic letter that looks Latin still reads as Latin to a model.
 
 ### TLS trust
 

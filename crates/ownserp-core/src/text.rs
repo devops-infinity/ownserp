@@ -39,6 +39,68 @@ fn is_invisible(character: char) -> bool {
     )
 }
 
+fn uses_joiners(character: char) -> bool {
+    matches!(
+        character,
+        '\u{0620}'..='\u{06FF}'
+            | '\u{0710}'..='\u{07FF}'
+            | '\u{08A0}'..='\u{08FF}'
+            | '\u{0900}'..='\u{0DFF}'
+            | '\u{1000}'..='\u{109F}'
+            | '\u{1780}'..='\u{18AF}'
+            | '\u{FB50}'..='\u{FDFF}'
+            | '\u{FE70}'..='\u{FEFC}'
+    )
+}
+
+fn takes_emoji_style(character: char) -> bool {
+    matches!(
+        character,
+        '\u{00A9}'
+            | '\u{00AE}'
+            | '\u{203C}'
+            | '\u{2049}'
+            | '\u{2122}'
+            | '\u{2139}'
+            | '\u{2194}'..='\u{21AA}'
+            | '\u{2300}'..='\u{23FF}'
+            | '\u{24C2}'
+            | '\u{25AA}'..='\u{27BF}'
+            | '\u{2934}'..='\u{2935}'
+            | '\u{2B00}'..='\u{2BFF}'
+            | '\u{3030}'
+            | '\u{303D}'
+            | '\u{3297}'
+            | '\u{3299}'
+            | '\u{1F000}'..='\u{1FAFF}'
+    )
+}
+
+// Bangla, other Indic and Arabic-script words and joined emoji read wrong without these; a
+// neighbor that does not need one, or a second one in a row, still marks hidden text.
+fn is_needed_joiner(previous: Option<char>, character: char, next: Option<char>) -> bool {
+    let Some(previous) = previous else {
+        return false;
+    };
+    match character {
+        '\u{200C}' => uses_joiners(previous),
+        '\u{200D}' => {
+            uses_joiners(previous)
+                || ((previous == '\u{FE0F}' || takes_emoji_style(previous))
+                    && next.is_some_and(takes_emoji_style))
+        }
+        '\u{FE0F}' => {
+            takes_emoji_style(previous)
+                || (matches!(previous, '0'..='9' | '#' | '*') && next == Some('\u{20E3}'))
+        }
+        _ => false,
+    }
+}
+
+fn is_hidden(previous: Option<char>, character: char, next: Option<char>) -> bool {
+    is_invisible(character) && !is_needed_joiner(previous, character, next)
+}
+
 fn is_break(character: char) -> bool {
     matches!(
         character,
@@ -55,12 +117,17 @@ fn trimmed(out: String) -> String {
     }
 }
 
-/// Drops invisible and control characters, turns line breaks and tabs into spaces, collapses repeated spaces, and trims the ends.
+/// Drops control characters and invisible ones that no script or emoji needs, turns line breaks and tabs into spaces, collapses repeated spaces, and trims the ends.
 pub fn sanitize(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut last_space = false;
-    for character in text.chars() {
-        if is_invisible(character) {
+    let mut characters = text.chars().peekable();
+    while let Some(character) = characters.next() {
+        if is_hidden(
+            out.chars().next_back(),
+            character,
+            characters.peek().copied(),
+        ) {
             continue;
         }
         let character = if character == '\n' || character == '\t' || is_break(character) {
@@ -87,7 +154,11 @@ pub(crate) fn sanitize_multiline(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut characters = text.chars().peekable();
     while let Some(character) = characters.next() {
-        if is_invisible(character) {
+        if is_hidden(
+            out.chars().next_back(),
+            character,
+            characters.peek().copied(),
+        ) {
             continue;
         }
         match character {
@@ -189,6 +260,46 @@ mod tests {
             let text = sanitize(&format!("ign{marker}ore"));
             assert_eq!(text, "ignore", "marker {marker:?} survived");
         }
+    }
+
+    #[test]
+    fn joiners_that_a_script_needs_are_kept() {
+        for word in [
+            "\u{09B0}\u{200D}\u{09CD}\u{09AF}\u{09BE}\u{09AC}",
+            "\u{0995}\u{09CD}\u{200C} \u{0995}",
+            "\u{0645}\u{06CC}\u{200C}\u{062E}",
+            "\u{0915}\u{094D}\u{200D}",
+        ] {
+            assert_eq!(sanitize(word), word, "{}", word.escape_unicode());
+            assert_eq!(sanitize_multiline(word), word, "{}", word.escape_unicode());
+        }
+    }
+
+    #[test]
+    fn joined_and_styled_emoji_are_kept_whole() {
+        for emoji in [
+            "\u{1F468}\u{200D}\u{1F469}\u{200D}\u{1F467}",
+            "\u{2764}\u{FE0F}",
+            "\u{2764}\u{FE0F}\u{200D}\u{1F525}",
+            "\u{1F3F3}\u{FE0F}\u{200D}\u{1F308}",
+            "\u{1F469}\u{1F3FD}\u{200D}\u{1F4BB}",
+            "1\u{FE0F}\u{20E3}",
+        ] {
+            assert_eq!(sanitize(emoji), emoji, "{}", emoji.escape_unicode());
+        }
+    }
+
+    #[test]
+    fn a_joiner_with_no_neighbor_that_needs_it_is_removed() {
+        assert_eq!(sanitize("ig\u{200D}no\u{200C}re\u{FE0F}"), "ignore");
+        assert_eq!(sanitize("\u{200D}start"), "start");
+        assert_eq!(sanitize("1\u{FE0F}2"), "12");
+        assert_eq!(sanitize("\u{1F468}\u{200D}a"), "\u{1F468}a");
+        assert_eq!(
+            sanitize("\u{0995}\u{200D}\u{200D}\u{200C}\u{200D}"),
+            "\u{0995}\u{200D}"
+        );
+        assert_eq!(tool_label("\u{0995}\u{200D}"), "\u{0995}");
     }
 
     #[test]

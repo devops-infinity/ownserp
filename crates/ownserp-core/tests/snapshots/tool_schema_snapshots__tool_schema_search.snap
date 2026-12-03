@@ -456,6 +456,7 @@ expression: contract
         }
       },
       "searchParameters": true,
+      "searchInformation": true,
       "nextPageToken": {
         "type": [
           "string",

@@ -319,6 +319,7 @@ expression: contract
           "$ref": "#/$defs/PatentItem"
         }
       },
+      "searchInformation": true,
       "nextPageToken": {
         "type": [
           "string",

@@ -77,7 +77,7 @@ Size the work to the question:
 - The operator can set a per-call credit ceiling and a session budget. A call whose reservation is above the ceiling, or that would pass the budget, is refused with `ownserp.budget_refused` before anything is sent.
 - `scrape` reserves 10 credits against the budget and the ceiling before the call, whatever the page then costs.
 - `batch` costs the single price for each query, so 50 `search` queries cost 50 credits. Use it when the queries are known up front.
-- When Serper returns fewer entries than the queries sent, each missing query is listed after the returned entries with an `error`, and it may still have been billed. When the answer is clipped, entries with an `error` are kept ahead of answered ones.
+- When Serper returns fewer entries than the queries sent, each missing query is listed after the returned entries with an `error`, and it may still have been billed. When the answer is too large, every query keeps the same number of its top results. If one each still does not fit, entries with an `error` are kept ahead of answered ones.
 - `locations`, `resolve`, `status`, and `usage` are free.
 - A call that Serper refuses before processing it is recorded at zero credits: a redirect, a 400, 401, 403, 404, 422, 429, 500, or 503 status, a refusal for spent credits, or a connection that never opened. Any other status, such as a 408, 502, or 504, and a timeout, a cancel, or another network failure are recorded at the estimate, because Serper may have billed it.
 

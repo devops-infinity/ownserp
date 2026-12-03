@@ -212,6 +212,7 @@ expression: contract
             "type": "array",
             "items": true
           },
+          "searchInformation": true,
           "error": {
             "type": [
               "string",

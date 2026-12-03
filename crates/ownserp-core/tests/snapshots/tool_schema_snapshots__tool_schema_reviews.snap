@@ -254,6 +254,7 @@ expression: contract
           "$ref": "#/$defs/ReviewItem"
         }
       },
+      "searchInformation": true,
       "nextPageToken": {
         "type": [
           "string",

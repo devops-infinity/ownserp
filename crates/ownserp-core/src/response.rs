@@ -409,6 +409,8 @@ pub(crate) struct Envelope<T> {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) search_parameters: Option<Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) search_information: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) next_page_token: Option<String>,
     pub(crate) cost: CostInfo,
     #[serde(default)]
@@ -424,6 +426,7 @@ impl<T> Envelope<T> {
             people_also_ask: None,
             related_searches: None,
             search_parameters: None,
+            search_information: None,
             next_page_token: None,
             cost,
             truncated: false,
@@ -506,6 +509,8 @@ pub(crate) struct BatchEntry {
     pub(crate) query: Option<String>,
     pub(crate) results: Vec<Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) search_information: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) error: Option<String>,
 }
 
@@ -523,6 +528,8 @@ pub(crate) struct BatchOutput {
 pub(crate) struct ListOutput<T> {
     pub(crate) results: Vec<T>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) search_information: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) next_page_token: Option<String>,
     pub(crate) cost: CostInfo,
     #[serde(default)]
@@ -533,6 +540,7 @@ impl<T> ListOutput<T> {
     pub(crate) fn new(results: Vec<T>, cost: CostInfo) -> Self {
         Self {
             results,
+            search_information: None,
             next_page_token: None,
             cost,
             truncated: false,

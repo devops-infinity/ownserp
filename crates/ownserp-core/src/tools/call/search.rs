@@ -416,6 +416,15 @@ pub(super) fn project(endpoint: Endpoint, raw: &Value, preset: Preset) -> Result
     if preset == Preset::Full {
         projection::add_unmapped_fields(endpoint, raw, &mut envelope);
     }
+    if preset != Preset::Minimal
+        && let Some(note) = raw.get("searchInformation").filter(|note| note.is_object())
+        && let Some(object) = envelope.as_object_mut()
+    {
+        object.insert(
+            "searchInformation".to_owned(),
+            projection::sanitize_value(note),
+        );
+    }
     if let Some(token) = &next_token
         && let Some(object) = envelope.as_object_mut()
     {

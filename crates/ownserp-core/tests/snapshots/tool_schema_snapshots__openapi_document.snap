@@ -1633,6 +1633,7 @@ expression: document
             }
           },
           "searchParameters": true,
+          "searchInformation": true,
           "nextPageToken": {
             "type": [
               "string",
@@ -2058,6 +2059,7 @@ expression: document
               "$ref": "#/components/schemas/images.output.ImageItem"
             }
           },
+          "searchInformation": true,
           "nextPageToken": {
             "type": [
               "string",
@@ -2386,6 +2388,7 @@ expression: document
               "$ref": "#/components/schemas/news.output.NewsItem"
             }
           },
+          "searchInformation": true,
           "nextPageToken": {
             "type": [
               "string",
@@ -2676,6 +2679,7 @@ expression: document
               "$ref": "#/components/schemas/places.output.PlaceItem"
             }
           },
+          "searchInformation": true,
           "nextPageToken": {
             "type": [
               "string",
@@ -3041,6 +3045,7 @@ expression: document
               "$ref": "#/components/schemas/maps.output.PlaceItem"
             }
           },
+          "searchInformation": true,
           "nextPageToken": {
             "type": [
               "string",
@@ -3406,6 +3411,7 @@ expression: document
               "$ref": "#/components/schemas/videos.output.VideoItem"
             }
           },
+          "searchInformation": true,
           "nextPageToken": {
             "type": [
               "string",
@@ -3714,6 +3720,7 @@ expression: document
               "$ref": "#/components/schemas/shopping.output.ShoppingItem"
             }
           },
+          "searchInformation": true,
           "nextPageToken": {
             "type": [
               "string",
@@ -4025,6 +4032,7 @@ expression: document
               "$ref": "#/components/schemas/scholar.output.ScholarItem"
             }
           },
+          "searchInformation": true,
           "nextPageToken": {
             "type": [
               "string",
@@ -4343,6 +4351,7 @@ expression: document
               "$ref": "#/components/schemas/patents.output.PatentItem"
             }
           },
+          "searchInformation": true,
           "nextPageToken": {
             "type": [
               "string",
@@ -4593,6 +4602,7 @@ expression: document
               "$ref": "#/components/schemas/autocomplete.output.Suggestion"
             }
           },
+          "searchInformation": true,
           "nextPageToken": {
             "type": [
               "string",
@@ -4816,6 +4826,7 @@ expression: document
               "$ref": "#/components/schemas/reviews.output.ReviewItem"
             }
           },
+          "searchInformation": true,
           "nextPageToken": {
             "type": [
               "string",
@@ -5016,6 +5027,7 @@ expression: document
               "$ref": "#/components/schemas/lens.output.LensItem"
             }
           },
+          "searchInformation": true,
           "nextPageToken": {
             "type": [
               "string",
@@ -5367,6 +5379,7 @@ expression: document
               "$ref": "#/components/schemas/locations.output.LocationItem"
             }
           },
+          "searchInformation": true,
           "nextPageToken": {
             "type": [
               "string",

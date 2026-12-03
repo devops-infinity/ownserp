@@ -303,6 +303,7 @@ expression: contract
           "$ref": "#/$defs/ShoppingItem"
         }
       },
+      "searchInformation": true,
       "nextPageToken": {
         "type": [
           "string",

@@ -282,6 +282,7 @@ expression: contract
           "$ref": "#/$defs/NewsItem"
         }
       },
+      "searchInformation": true,
       "nextPageToken": {
         "type": [
           "string",

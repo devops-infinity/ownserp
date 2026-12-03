@@ -161,6 +161,7 @@ expression: contract
           "$ref": "#/$defs/Suggestion"
         }
       },
+      "searchInformation": true,
       "nextPageToken": {
         "type": [
           "string",

@@ -320,6 +320,7 @@ expression: contract
           "$ref": "#/$defs/ImageItem"
         }
       },
+      "searchInformation": true,
       "nextPageToken": {
         "type": [
           "string",

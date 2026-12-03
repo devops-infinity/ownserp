@@ -310,6 +310,7 @@ expression: contract
           "$ref": "#/$defs/ScholarItem"
         }
       },
+      "searchInformation": true,
       "nextPageToken": {
         "type": [
           "string",

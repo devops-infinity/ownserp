@@ -58,6 +58,10 @@ pub(crate) fn fit_to_budget(mut envelope: Value, max_bytes: usize) -> Value {
     if fits_budget(&envelope, max_bytes) {
         return envelope;
     }
+    trim_entry_results(&mut envelope, max_bytes);
+    if fits_budget(&envelope, max_bytes) {
+        return envelope;
+    }
     drop_answered_entries(&mut envelope, max_bytes);
     for key in ["results", "entries"] {
         fit_array(&mut envelope, key, max_bytes);
@@ -182,6 +186,43 @@ fn cap_videos(value: &mut Value, max_bytes: usize) {
     }
 }
 
+// Every batch query is billed, so each keeps its top results before any query is left out.
+fn trim_entry_results(value: &mut Value, max_bytes: usize) {
+    let longest = value
+        .get("entries")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|entry| entry.get("results").and_then(Value::as_array))
+        .map(Vec::len)
+        .max()
+        .unwrap_or(0);
+    let (mut low, mut high) = (2, longest.saturating_sub(1));
+    let mut keep = 1;
+    while low <= high {
+        let middle = low + (high - low) / 2;
+        let mut probe = value.clone();
+        keep_top_results(&mut probe, middle);
+        if fits_budget(&probe, max_bytes) {
+            keep = middle;
+            low = middle + 1;
+        } else {
+            high = middle - 1;
+        }
+    }
+    if longest > keep {
+        keep_top_results(value, keep);
+    }
+}
+
+fn keep_top_results(value: &mut Value, keep: usize) {
+    if let Some(entries) = value.get_mut("entries").and_then(Value::as_array_mut) {
+        for entry in entries {
+            truncate_array(entry, "results", keep);
+        }
+    }
+}
+
 // A failed batch entry is small and names a query the caller must see, so answered ones go first.
 fn drop_answered_entries(value: &mut Value, max_bytes: usize) {
     let mut size = byte_len(value).unwrap_or(usize::MAX);
@@ -235,7 +276,8 @@ fn longest_prefix(items: &[Value], empty: usize, max_bytes: usize) -> usize {
 }
 
 fn keep_essential(value: &mut Value) {
-    const KEEP: [&str; 11] = [
+    const KEEP: [&str; 12] = [
+        "searchInformation",
         "results",
         "entries",
         "cost",
@@ -564,6 +606,46 @@ mod tests {
             Some(&Value::from("lost"))
         );
         assert!(serde_json::to_vec(&fitted).expect("serialize").len() <= MAX_RESULT_BYTES);
+    }
+
+    #[test]
+    fn an_oversized_batch_keeps_every_query_with_an_equal_share_of_top_results() {
+        let entries: Vec<Value> = (0..100)
+            .map(|index| {
+                let results: Vec<Value> = (0..10)
+                    .map(|rank| serde_json::json!({"position": rank, "snippet": "s".repeat(600)}))
+                    .collect();
+                serde_json::json!({"query": format!("q{index}"), "results": results})
+            })
+            .collect();
+        let value = serde_json::json!({"entries": entries, "cost": {"credits": 100}});
+        let fitted = fit_to_budget(value, MAX_RESULT_BYTES);
+        let kept = fitted
+            .get("entries")
+            .and_then(Value::as_array)
+            .expect("entries");
+        assert_eq!(kept.len(), 100);
+        let counts: Vec<usize> = kept
+            .iter()
+            .filter_map(|entry| entry.get("results").and_then(Value::as_array))
+            .map(Vec::len)
+            .collect();
+        let share = counts.first().copied().expect("a count");
+        assert!((2..10).contains(&share), "each query kept {share}");
+        assert!(counts.iter().all(|&count| count == share), "{counts:?}");
+        assert_eq!(
+            kept.first()
+                .and_then(|entry| entry.pointer("/results/0/position")),
+            Some(&Value::from(0))
+        );
+        assert_eq!(fitted.get("truncated"), Some(&Value::Bool(true)));
+        let size = serde_json::to_vec(&fitted).expect("serialize").len();
+        assert!(size <= MAX_RESULT_BYTES);
+        let one_more = (share + 1) * 600 * 100;
+        assert!(
+            one_more + 100 * 600 > MAX_RESULT_BYTES,
+            "room for another result was left unused: {share}"
+        );
     }
 
     #[test]
