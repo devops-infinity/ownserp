@@ -11,6 +11,8 @@ use crate::ledger::{args_key_path, lock_down_dir, sync_dir};
 
 const KEY_BYTES: usize = 32;
 const TEMPORARY_PREFIX: &str = "args.key.";
+const TAG_BYTES: usize = 8;
+const TAG_HEX_LEN: usize = TAG_BYTES * 2;
 const STALE_TEMPORARY_AGE: Duration = Duration::from_secs(60);
 const REMOVE_ON_PURPOSE: &str =
     "the ledger chain goes on, but argument hashes from before the new key stop matching new calls";
@@ -49,7 +51,7 @@ fn load_key_bytes(ledger_dir: &Path) -> Result<[u8; KEY_BYTES]> {
         }
     }
     let key = random_bytes::<KEY_BYTES>()?;
-    let tag = random_bytes::<8>()?;
+    let tag = random_bytes::<TAG_BYTES>()?;
     let temporary = ledger_dir.join(format!(
         "{TEMPORARY_PREFIX}{}-{}",
         std::process::id(),
@@ -180,10 +182,7 @@ fn sweep_stale_temporaries(ledger_dir: &Path) {
     };
     let now = SystemTime::now();
     for entry in entries.flatten() {
-        let is_temporary = entry
-            .file_name()
-            .to_str()
-            .is_some_and(|name| name.starts_with(TEMPORARY_PREFIX));
+        let is_temporary = entry.file_name().to_str().is_some_and(is_key_temporary);
         if !is_temporary {
             continue;
         }
@@ -198,6 +197,19 @@ fn sweep_stale_temporaries(ledger_dir: &Path) {
             let _ = std::fs::remove_file(entry.path());
         }
     }
+}
+
+pub(crate) fn is_key_temporary(name: &str) -> bool {
+    let Some((pid, tag)) = name
+        .strip_prefix(TEMPORARY_PREFIX)
+        .and_then(|rest| rest.split_once('-'))
+    else {
+        return false;
+    };
+    !pid.is_empty()
+        && pid.bytes().all(|byte| byte.is_ascii_digit())
+        && tag.len() == TAG_HEX_LEN
+        && tag.bytes().all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
 }
 
 fn lock_down_key_dir(dir: &Path) -> Result<()> {
@@ -262,20 +274,23 @@ mod tests {
         assert_eq!(leftovers, 0, "no temporary key file may stay behind");
     }
 
+    fn age(path: &Path) {
+        std::fs::File::options()
+            .write(true)
+            .open(path)
+            .expect("open")
+            .set_modified(SystemTime::now() - Duration::from_secs(120))
+            .expect("age");
+    }
+
     #[test]
     fn a_stale_temporary_is_swept_and_a_fresh_one_is_kept() {
         let ledger_dir = fresh_dir("sweep");
-        let stale = ledger_dir.join(format!("{TEMPORARY_PREFIX}1-stale"));
-        let fresh = ledger_dir.join(format!("{TEMPORARY_PREFIX}2-fresh"));
+        let stale = ledger_dir.join(format!("{TEMPORARY_PREFIX}1-0123456789abcdef"));
+        let fresh = ledger_dir.join(format!("{TEMPORARY_PREFIX}2-fedcba9876543210"));
         std::fs::write(&stale, b"x").expect("stale temp");
         std::fs::write(&fresh, b"x").expect("fresh temp");
-        let old = SystemTime::now() - Duration::from_secs(120);
-        std::fs::File::options()
-            .write(true)
-            .open(&stale)
-            .expect("open stale")
-            .set_modified(old)
-            .expect("age stale");
+        age(&stale);
         load_hash_key(&ledger_dir).expect("key");
         assert!(
             !stale.exists(),
@@ -285,6 +300,32 @@ mod tests {
             fresh.exists(),
             "a temporary another starter may still use is kept"
         );
+    }
+
+    #[test]
+    fn an_old_file_that_only_shares_the_prefix_is_never_swept() {
+        let ledger_dir = fresh_dir("sweep-backup");
+        let kept: Vec<PathBuf> = [
+            "args.key.old",
+            "args.key.bak",
+            "args.key.1-stale",
+            "args.key.1-0123456789ABCDEF",
+            "args.key.-0123456789abcdef",
+            "args.key.12-0123456789abcdef0",
+        ]
+        .iter()
+        .map(|name| ledger_dir.join(name))
+        .collect();
+        for path in &kept {
+            std::fs::write(path, b"x").expect("seed");
+            age(path);
+        }
+        load_hash_key(&ledger_dir).expect("key");
+        for path in &kept {
+            assert!(path.exists(), "{} was swept", path.display());
+        }
+        assert!(is_key_temporary("args.key.4242-0123456789abcdef"));
+        assert!(!is_key_temporary("args.key"));
     }
 
     #[cfg(unix)]

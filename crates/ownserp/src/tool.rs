@@ -24,6 +24,7 @@ const COMMON_FLAGS: [&str; 4] = [ARGS_FLAG, PROFILE_FLAG, LEDGER_DIR_FLAG, SUMMA
 const ROOT_FLAGS: [&str; 5] = ["help", "version", "verbose", "quiet", "log-level"];
 const COMMON_HEADING: &str = "Common options";
 const INTERRUPT_GRACE: Duration = Duration::from_secs(2);
+const UNFLUSHED_AT_EXIT: &str = "interrupted before the ledger could be written: rows still queued may be lost, and the credits this process still holds are recorded as an abandoned row once its claim goes unrenewed for 10 minutes";
 
 fn is_reserved(flag: &str) -> bool {
     COMMON_FLAGS.contains(&flag) || ROOT_FLAGS.contains(&flag)
@@ -457,15 +458,35 @@ fn overrides_from(matches: &ArgMatches) -> Overrides {
     }
 }
 
-fn exit_after_grace() {
+fn exit_after_grace(ledger: Ledger) {
     let spawned = std::thread::Builder::new()
         .name("ownserp-interrupt".to_owned())
-        .spawn(|| {
+        .spawn(move || {
             std::thread::sleep(INTERRUPT_GRACE);
+            if let Some(warning) = flush_within(&ledger, INTERRUPT_GRACE) {
+                crate::output::report(warning);
+            }
             std::process::exit(i32::from(exit::CANCELLED));
         });
     if spawned.is_err() {
         std::process::exit(i32::from(exit::CANCELLED));
+    }
+}
+
+fn flush_within(ledger: &Ledger, limit: Duration) -> Option<&'static str> {
+    let (done, finished) = std::sync::mpsc::channel();
+    let flushing = ledger.clone();
+    let spawned = std::thread::Builder::new()
+        .name("ownserp-final-flush".to_owned())
+        .spawn(move || {
+            let _ = done.send(flushing.flush().is_ok());
+        });
+    if spawned.is_err() {
+        return Some(UNFLUSHED_AT_EXIT);
+    }
+    match finished.recv_timeout(limit) {
+        Ok(true) => None,
+        Ok(false) | Err(_) => Some(UNFLUSHED_AT_EXIT),
     }
 }
 
@@ -488,12 +509,13 @@ fn execute(
     let runtime = runtime::current_thread()?;
     let outcome = runtime::block_on_and_stop(runtime, async {
         let watcher = cancellation.clone();
+        let flushed_at_exit = ledger.clone();
         let interrupt = tokio::spawn(async move {
             if tokio::signal::ctrl_c().await.is_ok() {
                 watcher.cancel();
                 if tokio::signal::ctrl_c().await.is_ok() {
                     watcher.cancel();
-                    exit_after_grace();
+                    exit_after_grace(flushed_at_exit);
                 }
             }
         });
@@ -618,6 +640,39 @@ mod tests {
     fn parse(name: &str, words: &[&str]) -> Result<ArgMatches, clap::Error> {
         tool_command(entry(name))
             .try_get_matches_from(std::iter::once(name).chain(words.iter().copied()))
+    }
+
+    #[test]
+    fn the_exit_flush_is_bounded_and_warns_when_rows_stay_queued() {
+        let dir = crate::scratch::scratch_folder("tool", "exit-flush");
+        let path = dir.join("calls.jsonl");
+        let ledger = Ledger::open(&path).expect("ledger");
+        let holder = std::fs::OpenOptions::new()
+            .read(true)
+            .append(true)
+            .open(&path)
+            .expect("holder");
+        holder.try_lock().expect("exclusive lock");
+        let record = ownserp_core::CallRecord {
+            tool: "search".to_owned(),
+            credits_estimated: 1,
+            batch_multiplier: 1,
+            status: "ok".to_owned(),
+            ..ownserp_core::CallRecord::default()
+        };
+        drop(ledger.pending_row(record, None));
+        let started = std::time::Instant::now();
+        let warning = flush_within(&ledger, Duration::from_millis(200));
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "the flush must not outlast its bound"
+        );
+        assert_eq!(warning, Some(UNFLUSHED_AT_EXIT));
+        assert!(UNFLUSHED_AT_EXIT.contains("may be lost"));
+        assert!(UNFLUSHED_AT_EXIT.contains("abandoned row"));
+        holder.unlock().expect("unlock");
+        assert_eq!(flush_within(&ledger, Duration::from_secs(10)), None);
+        assert_eq!(ledger.queued(), 0, "the queued row is written");
     }
 
     #[test]

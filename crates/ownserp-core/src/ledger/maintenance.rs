@@ -5,9 +5,10 @@ use std::time::{Duration, Instant};
 use crate::error::{Error, Result, io};
 
 use super::chain::{
-    GENESIS, LEDGER_VERSION, Line, MAX_LINE_BYTES, links, load_chain, parse_line, read_line_capped,
-    read_rows, reader_from, settle_tail,
+    ChainState, Cursor, GENESIS, LEDGER_VERSION, Line, MAX_LINE_BYTES, links, load_chain,
+    parse_line, read_line_capped, read_rows, reader_from, settle_tail,
 };
+use super::inner::book_abandoned;
 use super::file::{
     ensure_regular_file, ensure_same_file, file_label, file_matches, open_for_rotate,
     open_read_only, remove_if_present, sync_dir, sync_parent_dir, wait_for_lock,
@@ -39,8 +40,33 @@ pub fn rotate(path: &Path) -> Result<(u64, PathBuf)> {
     archive_ledger(path, |file, path| {
         let mut cursor = load_chain(file, path)?;
         settle_tail(file, path, &mut cursor, true)?;
+        book_expired_claims(file, path, cursor)?;
         count_chain(file, path)
     })
+}
+
+fn book_expired_claims(file: &File, path: &Path, cursor: Cursor) -> Result<()> {
+    let board_file = board_path(path);
+    let board = match Board::read(&board_file, unix_millis(), Timing::STANDARD) {
+        Ok(board) => board,
+        Err(error) => {
+            tracing::warn!(%error, "the rotate left the reservation file as it was; its expired claims are recorded in the fresh chain once the file is readable");
+            return Ok(());
+        }
+    };
+    let expired = board.expired("");
+    if expired.is_empty() {
+        return Ok(());
+    }
+    let mut chain = ChainState {
+        cursor,
+        identity: None,
+    };
+    book_abandoned(&mut chain, file, path, &expired)?;
+    if let Err(error) = board.publish(&board_file, "", 0) {
+        tracing::warn!(%error, "the expired claims were recorded in the archived chain but stay in the reservation file, so the fresh chain records them again");
+    }
+    Ok(())
 }
 
 pub fn rotate_damaged(path: &Path) -> Result<(u64, PathBuf)> {
@@ -161,8 +187,16 @@ fn removal_failure(path: &Path, error: &Error) -> Error {
 }
 
 fn hold_for_removal(path: &Path, busy: &str) -> Result<Option<File>> {
-    let Ok(file) = open_for_rotate(path) else {
-        return Ok(None);
+    match std::fs::symlink_metadata(path) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        _ => {}
+    }
+    let file = match open_for_rotate(path) {
+        Ok(file) => file,
+        Err(Error::Io { source, .. }) if source.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(None);
+        }
+        Err(error) => return Err(error),
     };
     match wait_for_lock(&file, path, Instant::now() + REMOVE_LOCK_WAIT, true) {
         Ok(()) => Ok(Some(file)),
@@ -170,8 +204,14 @@ fn hold_for_removal(path: &Path, busy: &str) -> Result<Option<File>> {
             "{} is in use by a running ownserp process, {busy}",
             file_label(path)
         ))),
-        Err(_) => Ok(None),
+        Err(error) => Err(error),
     }
+}
+
+pub(super) fn expired_credits(ledger: &Path, timing: Timing) -> Option<u64> {
+    Board::load(&board_path(ledger), unix_millis(), timing)
+        .ok()
+        .map(|board| board.everyone().expired_credits)
 }
 
 pub fn removable_files(ledger_dir: &Path) -> Result<Vec<PathBuf>> {
@@ -204,7 +244,7 @@ fn is_ledger_owned(name: &str) -> bool {
         || Path::new(name) == board
         || Path::new(name) == temp_path(&board)
         || name == ARGS_KEY_FILE
-        || name.starts_with(&format!("{ARGS_KEY_FILE}."))
+        || crate::hash_key::is_key_temporary(name)
         || (name.starts_with(&archive_prefix) && name.ends_with(".jsonl"))
 }
 
@@ -466,12 +506,13 @@ mod tests {
     use std::time::Duration;
 
     use super::{
-        clear_reservations, inspect_reservations, inspect_within, rotate, rotate_damaged, verify,
+        clear_reservations, inspect_reservations, inspect_within, remove, rotate, rotate_damaged,
+        verify,
     };
     use crate::error::Error;
     use crate::ledger::chain::GENESIS;
     use crate::ledger::reservations::{
-        RESERVATION_STALE_AFTER, Timing, board_path, temp_path, unix_millis,
+        Claim, RESERVATION_STALE_AFTER, Timing, board_path, temp_path, unix_millis,
     };
     use crate::ledger::testing::{
         append_raw, exclusive_holder, line_of, open_timed, plant_claim, record, row_with,
@@ -796,6 +837,93 @@ mod tests {
         );
         drop(held);
         drop((ledger, other));
+    }
+
+    #[test]
+    fn rotate_records_expired_claims_in_the_old_chain_and_keeps_live_ones() {
+        let scratch = ScratchDir::new("ledger-rotate-books-expired");
+        let path = scratch.join("calls.jsonl");
+        write_rows(&path, 1);
+        let now = unix_millis();
+        let claims = [
+            Claim {
+                owner: "live".to_owned(),
+                credits: 4,
+                ts_unix_ms: now,
+            },
+            Claim {
+                owner: "killed".to_owned(),
+                credits: 6,
+                ts_unix_ms: now.saturating_sub(STALE_MS + 1_000),
+            },
+        ];
+        let lines: String = claims
+            .iter()
+            .map(|claim| format!("{}\n", serde_json::to_string(claim).expect("claim")))
+            .collect();
+        std::fs::write(board_path(&path), lines).expect("plant the claims");
+        let (rows, archive) = rotate(&path).expect("rotate");
+        assert_eq!(rows, 2, "the expired claim is a row of the archived chain");
+        assert_eq!(verify(&archive).expect("the archive verifies"), 2);
+        let text = std::fs::read_to_string(&archive).expect("read the archive");
+        let last: crate::ledger::LedgerRow =
+            serde_json::from_str(text.lines().last().expect("a row")).expect("row");
+        assert_eq!(
+            (last.tool.as_str(), last.credits_actual),
+            ("abandoned", Some(6))
+        );
+        assert!(matches!(
+            inspect_reservations(&path, Timing::STANDARD),
+            ReservationState::Healthy {
+                live_claims: 1,
+                live_credits: 4,
+                expired_claims: 0,
+                ..
+            }
+        ));
+        let fresh = Ledger::open(&path).expect("a handle on the fresh chain");
+        let view = fresh.budget_view(Some(10)).expect("view");
+        assert_eq!(
+            (
+                view.recorded,
+                view.held_elsewhere,
+                view.expired_elsewhere,
+                view.remaining
+            ),
+            (0, 4, 0, Some(6)),
+            "the fresh chain starts at zero and counts only the live claim"
+        );
+        drop(fresh);
+    }
+
+    #[test]
+    fn clearing_and_removing_refuse_a_ledger_path_they_cannot_lock() {
+        let scratch = ScratchDir::new("ledger-clear-unlockable");
+        let path = scratch.join("calls.jsonl");
+        std::fs::create_dir_all(&path).expect("a directory at the ledger path");
+        std::fs::write(board_path(&path), b"{not a record}\n").expect("damage");
+        assert!(
+            clear_reservations(&path).is_err(),
+            "no lock means no delete"
+        );
+        assert!(board_path(&path).exists(), "the file stays without the lock");
+        let key = scratch.join("args.key");
+        std::fs::write(&key, b"x").expect("key");
+        let (removed, failed) = remove(&scratch);
+        assert!(removed.is_empty(), "{removed:?}");
+        assert!(failed.is_some());
+        assert!(key.exists() && board_path(&path).exists());
+    }
+
+    #[test]
+    fn clearing_reservations_beside_a_missing_ledger_needs_no_lock() {
+        let scratch = ScratchDir::new("ledger-clear-no-ledger");
+        let path = scratch.join("calls.jsonl");
+        std::fs::write(board_path(&path), b"{not a record}\n").expect("damage");
+        assert_eq!(
+            clear_reservations(&path).expect("clear"),
+            vec![board_path(&path)]
+        );
     }
 
     #[test]

@@ -23,6 +23,19 @@ pub(super) struct Claim {
     pub(super) ts_unix_ms: u64,
 }
 
+pub(super) type ClaimKey = (String, u64);
+
+impl Claim {
+    pub(super) fn key(&self) -> ClaimKey {
+        (self.owner.clone(), self.ts_unix_ms)
+    }
+
+    fn is_in(&self, keys: &[ClaimKey]) -> bool {
+        keys.iter()
+            .any(|(owner, stamp)| *owner == self.owner && *stamp == self.ts_unix_ms)
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 pub(super) struct Timing {
     pub(super) refresh_after: Duration,
@@ -102,8 +115,18 @@ impl Board {
         })
     }
 
-    pub(super) fn others(&self, owner: &str) -> ClaimSummary {
-        self.summarize(self.claims.iter().filter(|claim| claim.owner != owner))
+    pub(super) fn others(&self, owner: &str, booked: &[ClaimKey]) -> ClaimSummary {
+        self.summarize(
+            self.claims
+                .iter()
+                .filter(|claim| claim.owner != owner && !claim.is_in(booked)),
+        )
+    }
+
+    pub(super) fn holds(&self, key: &ClaimKey) -> bool {
+        self.claims
+            .iter()
+            .any(|claim| claim.owner == key.0 && claim.ts_unix_ms == key.1)
     }
 
     pub(super) fn everyone(&self) -> ClaimSummary {
@@ -582,6 +605,31 @@ mod tests {
         );
         assert_eq!(verify(&path).expect("chain verifies"), 3);
         drop((first, second));
+    }
+
+    #[test]
+    fn an_expired_claim_counts_once_on_the_call_that_records_it() {
+        let scratch = ScratchDir::new("ledger-board-abandoned-boundary");
+        let path = scratch.join("calls.jsonl");
+        let ledger = Ledger::open(&path).expect("ledger");
+        ledger.append(record()).expect("one recorded credit");
+        let window = millis(RESERVATION_STALE_AFTER);
+        plant(
+            &path,
+            "killed",
+            6,
+            unix_millis().saturating_sub(window.saturating_add(1_000)),
+        );
+        let held = ledger
+            .reserve(3, 10)
+            .expect("1 recorded and 6 abandoned leave exactly 3 of 10");
+        assert_eq!(verify(&path).expect("chain verifies"), 2);
+        assert!(
+            matches!(ledger.reserve(1, 10), Err(Error::BudgetRefused(_))),
+            "the budget is full"
+        );
+        drop(held);
+        drop(ledger);
     }
 
     #[test]

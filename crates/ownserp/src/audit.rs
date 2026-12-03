@@ -57,8 +57,48 @@ pub(crate) fn run(args: AuditArgs) -> anyhow::Result<()> {
             paths,
             json,
             yes,
-        } => clear(&resolve(ledger_file, paths.into_overrides())?, json, yes),
+        } => {
+            let path = resolve(ledger_file, paths.into_overrides())?;
+            clear(&path, ledger_flag(&path).as_deref(), json, yes)
+        }
     }
+}
+
+fn ledger_flag(path: &Path) -> Option<String> {
+    let default = Settings::ledger_dir_only(Overrides::default())
+        .ok()
+        .map(|dir| ledger_file_path(&dir));
+    (default.as_deref() != Some(path)).then(|| format!("--ledger-file {}", shell_word(path)))
+}
+
+fn shell_word(path: &Path) -> String {
+    let text = path.display().to_string();
+    let plain = !text.is_empty()
+        && text
+            .chars()
+            .all(|character| character.is_ascii_alphanumeric() || "/._-+:@%=,".contains(character));
+    if plain {
+        text
+    } else {
+        format!("'{}'", text.replace('\'', r"'\''"))
+    }
+}
+
+fn scoped(step: &str, flag: Option<&str>) -> String {
+    let Some(flag) = flag else {
+        return step.to_owned();
+    };
+    step.split('`')
+        .enumerate()
+        .map(|(index, piece)| {
+            if index % 2 == 1 && piece.starts_with("ownserp audit ") {
+                format!("{piece} {flag}")
+            } else {
+                piece.to_owned()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("`")
 }
 
 fn remove(dir: &Path, yes: bool) -> anyhow::Result<()> {
@@ -100,40 +140,118 @@ fn planned_removals(dir: &Path) -> anyhow::Result<Vec<PathBuf>> {
         .with_context(|| format!("listing the ledger files in {}", dir.display()))
 }
 
-fn clear(ledger: &Path, json: bool, yes: bool) -> anyhow::Result<()> {
+fn clear(ledger: &Path, flag: Option<&str>, json: bool, yes: bool) -> anyhow::Result<()> {
+    let claims = Claims::inspect(ledger);
     if !yes {
         let planned = ownserp_core::reservation_files(ledger);
-        let lines = if planned.is_empty() {
-            vec![format!("nothing to remove beside {}", ledger.display())]
-        } else {
-            planned
-                .iter()
-                .map(|path| format!("would remove {}", path.display()))
-                .collect()
-        };
-        let value = json!({ "removed": [], "wouldRemove": displayed(&planned) });
+        let (value, lines) = clear_report(ledger, &[], &planned, &claims);
         print(json, &value, &lines)?;
         if planned.is_empty() {
             return Ok(());
         }
-        return Err(CommandExit::usage(
-            "nothing was removed; pass --yes to remove the files listed above",
-        ));
+        return Err(CommandExit::usage(scoped(
+            "nothing was removed; run `ownserp audit clear-reservations --yes` to remove the files listed above",
+            flag,
+        )));
     }
     let removed = ownserp_core::clear_reservations(ledger)
         .with_context(|| format!("clearing the reservation file beside {}", ledger.display()))?;
+    let (value, lines) = clear_report(ledger, &removed, &[], &claims);
+    print(json, &value, &lines)?;
+    Ok(())
+}
+
+fn clear_report(
+    ledger: &Path,
+    removed: &[PathBuf],
+    planned: &[PathBuf],
+    claims: &Claims,
+) -> (Value, Vec<String>) {
     let mut lines: Vec<String> = removed
         .iter()
         .map(|path| format!("removed {}", path.display()))
+        .chain(
+            planned
+                .iter()
+                .map(|path| format!("would remove {}", path.display())),
+        )
         .collect();
-    if removed.is_empty() {
+    let note = (!removed.is_empty()).then_some(REWRITE_NOTE);
+    if lines.is_empty() {
         lines.push(format!("nothing to remove beside {}", ledger.display()));
     } else {
-        lines.push(REWRITE_NOTE.to_owned());
+        lines.push(claims.line(removed.is_empty()));
     }
-    let value = json!({ "removed": displayed(&removed), "note": REWRITE_NOTE });
-    print(json, &value, &lines)?;
-    Ok(())
+    lines.extend(note.map(str::to_owned));
+    let value = json!({
+        "removed": displayed(removed),
+        "wouldRemove": displayed(planned),
+        "note": note,
+        "claims": claims.to_json(),
+    });
+    (value, lines)
+}
+
+#[derive(Debug)]
+struct Claims {
+    state: ReservationState,
+    expired_credits: Option<u64>,
+}
+
+impl Claims {
+    fn inspect(ledger: &Path) -> Self {
+        Self {
+            state: Ledger::inspect_reservations(ledger),
+            expired_credits: Ledger::expired_reservation_credits(ledger),
+        }
+    }
+
+    fn line(&self, preview: bool) -> String {
+        let verb = if preview { "holds" } else { "held" };
+        match &self.state {
+            ReservationState::Healthy {
+                live_claims,
+                live_credits,
+                expired_claims,
+                ..
+            } => format!(
+                "the reservation file {verb} {live_claims} live claims ({live_credits} credits) and {expired_claims} expired claims ({} credits)",
+                self.expired_credits.unwrap_or(0)
+            ),
+            ReservationState::Damaged { reason, .. } => {
+                format!("the reservation file is damaged ({reason}), so its claims cannot be counted")
+            }
+            _ => "the reservation file holds no claims".to_owned(),
+        }
+    }
+
+    fn to_json(&self) -> Value {
+        match &self.state {
+            ReservationState::Healthy {
+                live_claims,
+                live_credits,
+                expired_claims,
+                ..
+            } => json!({
+                "state": self.state.as_str(),
+                "liveClaims": live_claims,
+                "liveCredits": live_credits,
+                "expiredClaims": expired_claims,
+                "expiredCredits": self.expired_credits.unwrap_or(0),
+            }),
+            ReservationState::Damaged { reason, .. } => json!({
+                "state": self.state.as_str(),
+                "reason": reason,
+            }),
+            _ => json!({
+                "state": self.state.as_str(),
+                "liveClaims": 0,
+                "liveCredits": 0,
+                "expiredClaims": 0,
+                "expiredCredits": 0,
+            }),
+        }
+    }
 }
 
 fn displayed(paths: &[PathBuf]) -> Vec<String> {
@@ -148,6 +266,7 @@ enum Verification {
     Checked {
         path: PathBuf,
         given: bool,
+        flag: Option<String>,
         check: LedgerCheck,
     },
     Unresolved(Error),
@@ -163,7 +282,13 @@ fn verification(ledger_file: Option<PathBuf>, overrides: Overrides) -> Verificat
         },
     };
     let check = Ledger::check(&path);
-    Verification::Checked { path, given, check }
+    let flag = ledger_flag(&path);
+    Verification::Checked {
+        path,
+        given,
+        flag,
+        check,
+    }
 }
 
 impl Verification {
@@ -178,6 +303,13 @@ impl Verification {
         }
     }
 
+    fn flag(&self) -> Option<&str> {
+        match self {
+            Self::Checked { flag, .. } => flag.as_deref(),
+            Self::Unresolved(_) => None,
+        }
+    }
+
     fn text_lines(&self) -> Vec<String> {
         let (path, check) = match self {
             Self::Checked { path, check, .. } => (path, check),
@@ -189,12 +321,13 @@ impl Verification {
             }
         };
         let mut lines = self.chain_lines(path, check);
-        lines.extend(reservation_lines(&check.reservations));
+        lines.extend(reservation_lines(&check.reservations, self.flag()));
         lines
     }
 
     fn chain_lines(&self, path: &Path, check: &LedgerCheck) -> Vec<String> {
         let inspection = &check.chain;
+        let next_step = scoped(&inspection.next_step, self.flag());
         match inspection.state {
             LedgerState::Absent if self.missing() => {
                 vec![format!("no ledger at {}", path.display())]
@@ -212,7 +345,7 @@ impl Verification {
                     path.display(),
                     inspection.detail
                 ),
-                format!("next step: {}", inspection.next_step),
+                format!("next step: {next_step}"),
             ],
             _ => vec![
                 format!(
@@ -220,7 +353,7 @@ impl Verification {
                     path.display(),
                     inspection.detail
                 ),
-                format!("next step: {}", inspection.next_step),
+                format!("next step: {next_step}"),
             ],
         }
     }
@@ -237,7 +370,7 @@ impl Verification {
             "path": path.map(|path| path.display().to_string()),
             "exists": exists,
             "rows": check.filter(|_| exists).map(|check| check.chain.rows),
-            "reservations": check.map(|check| reservation_json(&check.reservations)),
+            "reservations": check.map(|check| reservation_json(&check.reservations, self.flag())),
             "error": self.error_json(),
         })
     }
@@ -258,14 +391,14 @@ impl Verification {
             return json!({
                 "code": "ownserp.ledger_fault",
                 "message": check.chain.detail,
-                "nextStep": check.chain.next_step,
+                "nextStep": scoped(&check.chain.next_step, self.flag()),
             });
         }
         if !check.reservations.is_usable() {
             return json!({
                 "code": "ownserp.ledger_fault",
                 "message": check.reservations.detail(),
-                "nextStep": check.reservations.next_step(),
+                "nextStep": scoped(check.reservations.next_step(), self.flag()),
             });
         }
         Value::Null
@@ -280,22 +413,22 @@ impl Verification {
     }
 }
 
-fn reservation_lines(state: &ReservationState) -> Vec<String> {
+fn reservation_lines(state: &ReservationState, flag: Option<&str>) -> Vec<String> {
     match state {
         ReservationState::Absent => Vec::new(),
         ReservationState::Damaged { .. } => vec![
             format!("reservation file check failed: {}", state.detail()),
-            format!("next step: {}", state.next_step()),
+            format!("next step: {}", scoped(state.next_step(), flag)),
         ],
         _ => vec![format!("reservation file: {}", state.detail())],
     }
 }
 
-fn reservation_json(state: &ReservationState) -> Value {
+fn reservation_json(state: &ReservationState, flag: Option<&str>) -> Value {
     json!({
         "state": state.as_str(),
         "detail": state.detail(),
-        "nextStep": state.next_step(),
+        "nextStep": scoped(state.next_step(), flag),
     })
 }
 
@@ -559,17 +692,96 @@ mod tests {
         let path = dir.join("calls.jsonl");
         let board = dir.join("calls.reservations.jsonl");
         std::fs::write(&board, "{not a record}\n").expect("damage");
-        let dry = clear(&path, false, false).expect_err("needs --yes");
+        let dry = clear(&path, None, false, false).expect_err("needs --yes");
         assert_eq!(exit_code_of(&dry), Some(exit::USAGE));
         assert!(board.exists(), "a dry run removed the file");
-        clear(&path, false, true).expect("clear");
+        clear(&path, None, false, true).expect("clear");
         assert!(!board.exists());
         assert!(
             verification(Some(path.clone()), Overrides::default()).to_json()["reservations"]["state"]
                 == "absent"
         );
-        assert!(clear(&path, false, false).is_ok(), "nothing left to list");
-        assert!(clear(&path, true, true).is_ok(), "nothing left to remove");
+        assert!(clear(&path, None, false, false).is_ok(), "nothing left to list");
+        assert!(clear(&path, None, true, true).is_ok(), "nothing left to remove");
+    }
+
+    #[test]
+    fn a_clear_preview_and_a_clear_share_one_shape_and_count_the_claims() {
+        let dir = scratch_folder("audit", "clear-claims");
+        let path = dir.join("calls.jsonl");
+        let board = dir.join("calls.reservations.jsonl");
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("clock")
+            .as_millis();
+        let expired = now - 700_000;
+        std::fs::write(
+            &board,
+            format!(
+                "{{\"owner\":\"live\",\"credits\":4,\"ts_unix_ms\":{now}}}\n{{\"owner\":\"killed\",\"credits\":6,\"ts_unix_ms\":{expired}}}\n"
+            ),
+        )
+        .expect("plant claims");
+        let claims = Claims::inspect(&path);
+        let planned = ownserp_core::reservation_files(&path);
+        let (preview, lines) = clear_report(&path, &[], &planned, &claims);
+        let text = lines.join("\n");
+        assert!(text.contains("would remove"), "{text}");
+        assert!(
+            text.contains("1 live claims (4 credits) and 1 expired claims (6 credits)"),
+            "{text}"
+        );
+        assert_eq!(preview["claims"]["expiredCredits"], 6);
+        assert_eq!(preview["claims"]["liveCredits"], 4);
+        assert!(preview["note"].is_null());
+        let (done, _) = clear_report(&path, &planned, &[], &claims);
+        let keys = |value: &Value| {
+            value
+                .as_object()
+                .map(|object| object.keys().cloned().collect::<Vec<_>>())
+                .unwrap_or_default()
+        };
+        assert_eq!(keys(&preview), keys(&done));
+        assert_eq!(keys(&done), ["removed", "wouldRemove", "note", "claims"]);
+        assert_eq!(done["note"], REWRITE_NOTE);
+        let flag = ledger_flag(&path);
+        assert!(flag.is_some(), "a scratch ledger is not the default one");
+        let refused = clear(&path, flag.as_deref(), true, false).expect_err("needs --yes");
+        let message = refused
+            .downcast_ref::<CommandExit>()
+            .and_then(|exit| exit.message.clone())
+            .unwrap_or_default();
+        assert!(
+            message.contains(&format!(
+                "`ownserp audit clear-reservations --yes --ledger-file {}`",
+                shell_word(&path)
+            )),
+            "{message}"
+        );
+    }
+
+    #[test]
+    fn a_next_step_names_the_checked_ledger_when_it_is_not_the_default() {
+        assert_eq!(
+            scoped("Run `ownserp audit rotate --archive-damaged` now; see `ownserp doctor`.", Some("--ledger-file /x/calls.jsonl")),
+            "Run `ownserp audit rotate --archive-damaged --ledger-file /x/calls.jsonl` now; see `ownserp doctor`."
+        );
+        assert_eq!(scoped("Run `ownserp audit verify`.", None), "Run `ownserp audit verify`.");
+        assert_eq!(shell_word(Path::new("/a b/it's.jsonl")), r"'/a b/it'\''s.jsonl'");
+        let dir = scratch_folder("audit", "scoped-next-step");
+        let path = dir.join("calls.jsonl");
+        std::fs::write(&path, "{not a ledger row}\n").expect("write");
+        let outcome = verification(Some(path.clone()), Overrides::default());
+        let expected = format!("--ledger-file {}", shell_word(&path));
+        let text = outcome.text_lines().join("\n");
+        assert!(text.contains(&format!("--archive-damaged {expected}`")), "{text}");
+        let value = outcome.to_json();
+        assert!(
+            value["error"]["nextStep"]
+                .as_str()
+                .is_some_and(|step| step.contains(&expected)),
+            "{value}"
+        );
     }
 
     #[test]
@@ -610,6 +822,7 @@ mod tests {
                 let audit = Verification::Checked {
                     path: path.clone(),
                     given: false,
+                    flag: None,
                     check,
                 };
                 let case = format!("{state} {}", board.as_str());
@@ -628,11 +841,11 @@ mod tests {
         let dir = scratch_folder("audit", "partial-remove");
         let key = dir.join("args.key");
         std::fs::write(&key, [7_u8; 32]).expect("seed key");
-        std::fs::create_dir_all(dir.join("calls.jsonl").join("inner")).expect("blocking folder");
+        std::fs::create_dir_all(dir.join("calls-1.jsonl").join("inner")).expect("blocking folder");
         let error = remove(&dir, true).expect_err("partial");
         let message = format!("{error:#}");
         assert!(message.contains("stopped after 1 of them"), "{message}");
-        assert!(message.contains("calls.jsonl"), "{message}");
+        assert!(message.contains("calls-1.jsonl"), "{message}");
         assert!(error.downcast_ref::<CommandExit>().is_none(), "{message}");
         assert!(!key.exists(), "the removable file stayed");
     }

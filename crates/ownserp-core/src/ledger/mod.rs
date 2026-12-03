@@ -484,6 +484,10 @@ impl Ledger {
         maintenance::inspect_reservations(path, Timing::STANDARD)
     }
 
+    pub fn expired_reservation_credits(path: &Path) -> Option<u64> {
+        maintenance::expired_credits(path, Timing::STANDARD)
+    }
+
     pub fn check(path: &Path) -> LedgerCheck {
         LedgerCheck {
             chain: Self::inspect(path),
@@ -536,20 +540,7 @@ impl Ledger {
 
     pub fn reserve(&self, credits: u32, budget: u64) -> Result<Reservation> {
         if !self.recover_if_unhealthy() {
-            let fault = self
-                .last_fault()
-                .unwrap_or_else(|| "the cause was not kept".to_owned());
-            return Err(Error::Ledger(format!(
-                "the ledger could not record a call ({fault}); paid calls resume once a write succeeds, retried at most every {} seconds",
-                RECOVERY_INTERVAL.as_secs()
-            )));
-        }
-        let lost = self.lost();
-        if lost > 0 {
-            return Err(Error::Ledger(format!(
-                "{lost} earlier calls ({} credits) could not be recorded, so the budget can no longer be checked; the ledger marks the loss with an `error:ownserp.rows_lost` row. Restart ownserp to count the budget again from the ledger, which leaves out the credits of the lost calls",
-                self.lost_credits()
-            )));
+            return Err(Error::Ledger(self.unhealthy_refusal()));
         }
         let outcome = self.inner.reserve(credits, budget).map(|()| Reservation {
             hold: Arc::new(Hold {
@@ -564,6 +555,21 @@ impl Ledger {
             Err(error) => self.inner.mark_fault(error),
         }
         outcome
+    }
+
+    fn unhealthy_refusal(&self) -> String {
+        let every = RECOVERY_INTERVAL.as_secs();
+        if let Some(loss) = self.inner.unmarked_loss() {
+            return format!(
+                "{loss}, so the budget cannot be checked; paid calls resume once that row is written, retried at most every {every} seconds"
+            );
+        }
+        let fault = self
+            .last_fault()
+            .unwrap_or_else(|| "the cause was not kept".to_owned());
+        format!(
+            "the ledger could not record a call ({fault}); paid calls resume once a write succeeds, retried at most every {every} seconds"
+        )
     }
 
     pub fn budget_view(&self, budget: Option<u64>) -> Result<BudgetView> {
@@ -666,7 +672,9 @@ impl Ledger {
         match self.inner.write_queued(None, None, self.inner.deadline()) {
             Ok(_) => {
                 self.inner.mark_healthy();
-                Ok(())
+                self.inner
+                    .unfinished_work()
+                    .map_or(Ok(()), |left| Err(Error::Ledger(left)))
             }
             Err(error) => {
                 if !matches!(error, Error::LedgerBusy(_)) {
@@ -785,6 +793,42 @@ mod tests {
         assert_eq!(second.budget_view(None).expect("view").remaining, None);
         drop((fits, held_here, held_elsewhere));
         drop((first, second));
+    }
+
+    #[test]
+    fn the_budget_view_and_the_reserve_that_records_an_expired_claim_agree() {
+        let scratch = ScratchDir::new("ledger-budget-view-abandoned");
+        let path = scratch.join("calls.jsonl");
+        let ledger = Ledger::open(&path).expect("ledger");
+        ledger.append(record_cost(1)).expect("spend one");
+        let stale = u64::try_from(reservations::RESERVATION_STALE_AFTER.as_millis())
+            .expect("window");
+        plant_claim(
+            &path,
+            "killed",
+            6,
+            reservations::unix_millis().saturating_sub(stale + 1_000),
+        );
+        let before = ledger.budget_view(Some(10)).expect("view");
+        assert_eq!(
+            (before.recorded, before.expired_elsewhere, before.remaining),
+            (1, 6, Some(3))
+        );
+        let held = ledger
+            .reserve(3, 10)
+            .expect("the 3 credits the view shows must fit");
+        let after = ledger.budget_view(Some(10)).expect("view");
+        assert_eq!(
+            (
+                after.recorded,
+                after.held_here,
+                after.expired_elsewhere,
+                after.remaining
+            ),
+            (7, 3, 0, Some(0))
+        );
+        drop(held);
+        drop(ledger);
     }
 
     #[test]

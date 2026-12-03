@@ -135,8 +135,17 @@ impl ChainState {
             return Ok(());
         }
         let mut next = self.cursor.clone();
-        extend_chain(file, path, &mut next)?;
-        settle_tail(file, path, &mut next, repair)?;
+        let extended = extend_chain(file, path, &mut next)
+            .and_then(|()| settle_tail(file, path, &mut next, repair));
+        if let Err(error) = extended {
+            tracing::warn!(
+                path = %path.display(),
+                %error,
+                "the ledger does not continue the part this process already read; reading its chain again from the start"
+            );
+            let identity = self.identity;
+            return self.reload(file, path, repair, identity);
+        }
         self.cursor = next;
         Ok(())
     }
@@ -670,6 +679,36 @@ mod tests {
         assert!(ledger.healthy());
         drop(ledger);
         assert_eq!(verify(&path).expect("chain verifies"), 3);
+    }
+
+    #[test]
+    fn a_ledger_rewritten_in_place_past_the_part_already_read_is_read_from_the_start() {
+        let scratch = ScratchDir::new("ledger-regrown");
+        let path = scratch.join("calls.jsonl");
+        let ledger = Ledger::open(&path).expect("ledger");
+        for _ in 0..3 {
+            ledger.append(record()).expect("append");
+        }
+        let mut previous = GENESIS.to_owned();
+        let mut text = String::new();
+        for seq in 1..=5 {
+            let row = row_with(seq, &previous, 1);
+            previous.clone_from(&row.hash);
+            text.push_str(&line_of(&row));
+        }
+        let read = std::fs::metadata(&path).expect("stat").len();
+        assert!(text.len() as u64 > read, "the new chain must reach past the old offset");
+        rewrite_in_place(&path, text.as_bytes());
+        assert!(
+            ledger.reserve(1, 100).is_ok(),
+            "the rewritten chain reserves"
+        );
+        let totals = ledger.totals().expect("totals");
+        assert_eq!((totals.calls, totals.credits), (5, 5));
+        assert!(ledger.healthy());
+        assert_eq!(ledger.append(record()).expect("append").seq, 6);
+        drop(ledger);
+        assert_eq!(verify(&path).expect("chain verifies"), 6);
     }
 
     #[test]

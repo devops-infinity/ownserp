@@ -9,7 +9,9 @@ use crate::error::{Error, Result};
 
 use super::chain::{ChainState, Cursor, WriteFault, Written};
 use super::file::{FileId, Gate};
-use super::reservations::{Board, Claim, Timing, board_path, new_owner, unix_millis};
+use super::reservations::{
+    Board, Claim, ClaimKey, ClaimSummary, Timing, board_path, new_owner, unix_millis,
+};
 use super::{
     BudgetView, CallRecord, CallStatus, LedgerRow, Reservation, Totals, guard, record_credits,
     unix_seconds,
@@ -61,6 +63,7 @@ pub(super) struct Inner {
     board_path: PathBuf,
     board_dirty: AtomicBool,
     board_fault: Mutex<Option<String>>,
+    booked: Mutex<Vec<ClaimKey>>,
     timing: Timing,
     lock_wait: Duration,
     chain: Mutex<ChainState>,
@@ -70,6 +73,7 @@ pub(super) struct Inner {
     lost: AtomicU64,
     lost_credits: AtomicU64,
     lost_marked: AtomicU64,
+    lost_credits_marked: AtomicU64,
     healthy: AtomicBool,
     last_fault: Mutex<Option<String>>,
     last_recovery: Mutex<Option<Instant>>,
@@ -91,7 +95,7 @@ impl Drop for Inner {
             if unwritten.is_empty() {
                 tracing::warn!(
                     %error,
-                    "the ledger's reservation file could not be updated at shutdown; its record expires by itself"
+                    "the ledger's reservation file could not be updated at shutdown; once this process's claim goes unrenewed for 600 seconds, the next reservation records its credits as an abandoned row"
                 );
                 return;
             }
@@ -122,6 +126,7 @@ impl Inner {
             board_path: board_path(&path),
             board_dirty: AtomicBool::new(false),
             board_fault: Mutex::new(None),
+            booked: Mutex::new(Vec::new()),
             timing,
             path,
             lock_wait,
@@ -132,6 +137,7 @@ impl Inner {
             lost: AtomicU64::new(0),
             lost_credits: AtomicU64::new(0),
             lost_marked: AtomicU64::new(0),
+            lost_credits_marked: AtomicU64::new(0),
             healthy: AtomicBool::new(true),
             last_fault: Mutex::new(None),
             last_recovery: Mutex::new(None),
@@ -154,7 +160,7 @@ impl Inner {
     pub(super) fn reserve(&self, credits: u32, budget: u64) -> Result<()> {
         self.with_chain(true, self.deadline(), |chain, file| {
             let board = self.reconcile_board(chain, file)?;
-            let others = board.others(&self.owner);
+            let others = self.unbooked_others(&board);
             let held = self.hold(credits, budget, |held_here| {
                 BudgetView::new(
                     self.committed_from(chain.cursor.totals.credits),
@@ -163,9 +169,18 @@ impl Inner {
                     Some(budget),
                 )
             });
-            self.publish_board(&board)?;
+            if let Err(error) = self.publish_board(&board) {
+                if held.is_ok() {
+                    self.settle(credits, false);
+                }
+                return Err(error);
+            }
             held
         })
+    }
+
+    fn unbooked_others(&self, board: &Board) -> ClaimSummary {
+        board.others(&self.owner, &guard(&self.booked))
     }
 
     fn hold(&self, credits: u32, budget: u64, view: impl Fn(u64) -> BudgetView) -> Result<()> {
@@ -193,7 +208,7 @@ impl Inner {
             Ok(BudgetView::new(
                 self.committed_from(chain.cursor.totals.credits),
                 self.pending.load(Ordering::Acquire),
-                &board.others(&self.owner),
+                &self.unbooked_others(&board),
                 budget,
             ))
         })
@@ -217,7 +232,9 @@ impl Inner {
     }
 
     pub(super) fn is_healthy(&self) -> bool {
-        self.healthy.load(Ordering::Acquire) && !self.reservation_fault()
+        self.healthy.load(Ordering::Acquire)
+            && !self.reservation_fault()
+            && !self.has_unmarked_loss()
     }
 
     pub(super) fn reservation_fault(&self) -> bool {
@@ -228,6 +245,40 @@ impl Inner {
         guard(&self.last_fault)
             .clone()
             .or_else(|| guard(&self.board_fault).clone())
+            .or_else(|| self.unmarked_loss())
+    }
+
+    fn has_unmarked_loss(&self) -> bool {
+        self.lost.load(Ordering::Acquire) > self.lost_marked.load(Ordering::Acquire)
+    }
+
+    pub(super) fn unmarked_loss(&self) -> Option<String> {
+        if !self.has_unmarked_loss() {
+            return None;
+        }
+        let rows = self
+            .lost
+            .load(Ordering::Acquire)
+            .saturating_sub(self.lost_marked.load(Ordering::Acquire));
+        let credits = self
+            .lost_credits
+            .load(Ordering::Acquire)
+            .saturating_sub(self.lost_credits_marked.load(Ordering::Acquire));
+        Some(format!(
+            "{rows} earlier calls ({credits} credits) could not be recorded, and the `error:ownserp.rows_lost` row that adds their credits to the chain is not written yet"
+        ))
+    }
+
+    pub(super) fn unfinished_work(&self) -> Option<String> {
+        if self.board_dirty.load(Ordering::Acquire) {
+            let cause = guard(&self.board_fault)
+                .clone()
+                .unwrap_or_else(|| "the cause was not kept".to_owned());
+            return Some(format!(
+                "the ledger's reservation file could not be updated ({cause})"
+            ));
+        }
+        self.unmarked_loss()
     }
 
     pub(super) fn lost(&self) -> u64 {
@@ -268,13 +319,44 @@ impl Inner {
             if let (Ok(Some(_)), Some(reservation)) = (&written, settles) {
                 reservation.hold.release_in_lock();
             }
-            self.sync_board(chain, file);
+            if written.is_ok() || self.reread_after_failure(chain, file) {
+                self.sync_board(chain, file);
+            }
             written
         });
         if let Some(queued) = own.take() {
             self.enqueue(queued);
         }
         outcome
+    }
+
+    fn reread_after_failure(&self, chain: &mut ChainState, file: &File) -> bool {
+        match chain.sync_with(file, &self.path, true) {
+            Ok(()) => true,
+            Err(error) => {
+                self.board_dirty.store(true, Ordering::Release);
+                tracing::warn!(
+                    %error,
+                    "the ledger could not be read again after a failed write; the reservation file waits for the next write"
+                );
+                false
+            }
+        }
+    }
+
+    fn marker_due(&self) -> Option<(Queued, LostMark)> {
+        let rows = self.lost.load(Ordering::Acquire);
+        if rows <= self.lost_marked.load(Ordering::Acquire) {
+            return None;
+        }
+        let marked = self.lost_credits_marked.load(Ordering::Acquire);
+        let owed = self.lost_credits.load(Ordering::Acquire).saturating_sub(marked);
+        let carried = u32::try_from(owed).unwrap_or(u32::MAX);
+        let mark = LostMark {
+            rows,
+            credits: marked.saturating_add(u64::from(carried)),
+        };
+        Some((lost_marker(carried), mark))
     }
 
     fn write_locked(
@@ -285,9 +367,9 @@ impl Inner {
         has_own: bool,
     ) -> Result<Option<LedgerRow>> {
         let mut batch = self.take_queued();
-        let lost = self.lost.load(Ordering::Acquire);
-        if lost > self.lost_marked.load(Ordering::Acquire) {
-            batch.push(lost_marker());
+        let marker = self.marker_due();
+        if let Some((row, _)) = &marker {
+            batch.push(row.clone());
         }
         batch.extend(own);
         if batch.is_empty() {
@@ -299,8 +381,12 @@ impl Inner {
         for item in report.items {
             match item {
                 Written::Row(row) => {
-                    if is_lost_marker(&row.tool, &row.status) {
-                        self.lost_marked.fetch_max(lost, Ordering::AcqRel);
+                    if let Some((_, mark)) = &marker
+                        && is_lost_marker(&row.tool, &row.status)
+                    {
+                        self.lost_credits_marked
+                            .fetch_max(mark.credits, Ordering::AcqRel);
+                        self.lost_marked.fetch_max(mark.rows, Ordering::AcqRel);
                     }
                     last = Some(Ok(row));
                 }
@@ -345,21 +431,19 @@ impl Inner {
     }
 
     fn record_abandoned(&self, chain: &mut ChainState, file: &File, board: &Board) -> Result<()> {
-        let expired = board.expired(&self.owner);
+        let mut booked = guard(&self.booked);
+        booked.retain(|key| board.holds(key));
+        let expired: Vec<Claim> = board
+            .expired(&self.owner)
+            .into_iter()
+            .filter(|claim| !booked.contains(&claim.key()))
+            .collect();
         if expired.is_empty() {
             return Ok(());
         }
         // A clock jump can make a live claim look expired; its owner's real row then counts too, which overcounts on the safe side.
-        let batch = expired.iter().map(abandoned_row).collect();
-        let report = chain.write_batch(file, &self.path, batch, WriteFault::None);
-        if let Some(failure) = report.failure {
-            return Err(failure);
-        }
-        for item in report.items {
-            if let Written::Rejected(error, _) = item {
-                return Err(error);
-            }
-        }
+        book_abandoned(chain, file, &self.path, &expired)?;
+        booked.extend(expired.iter().map(Claim::key));
         tracing::warn!(
             claims = expired.len(),
             credits = expired
@@ -421,7 +505,9 @@ impl Inner {
     }
 
     pub(super) fn has_work(&self) -> bool {
-        self.queued_len() > 0 || self.board_dirty.load(Ordering::Acquire)
+        self.queued_len() > 0
+            || self.board_dirty.load(Ordering::Acquire)
+            || self.has_unmarked_loss()
     }
 
     #[cfg(test)]
@@ -468,9 +554,10 @@ impl Inner {
     }
 
     fn count_lost(&self, credits: u32) {
-        self.lost.fetch_add(1, Ordering::AcqRel);
         self.lost_credits
             .fetch_add(u64::from(credits), Ordering::AcqRel);
+        self.lost.fetch_add(1, Ordering::AcqRel);
+        self.wake_flusher(FLUSH_FIRST_RETRY);
     }
 
     pub(super) fn enqueue(&self, item: Queued) {
@@ -711,6 +798,31 @@ fn ledger_fault(error: Error) -> Error {
     }
 }
 
+#[derive(Debug)]
+struct LostMark {
+    rows: u64,
+    credits: u64,
+}
+
+pub(super) fn book_abandoned(
+    chain: &mut ChainState,
+    file: &File,
+    path: &std::path::Path,
+    claims: &[Claim],
+) -> Result<()> {
+    let batch = claims.iter().map(abandoned_row).collect();
+    let report = chain.write_batch(file, path, batch, WriteFault::None);
+    if let Some(failure) = report.failure {
+        return Err(failure);
+    }
+    for item in report.items {
+        if let Written::Rejected(error, _) = item {
+            return Err(error);
+        }
+    }
+    Ok(())
+}
+
 fn abandoned_row(claim: &Claim) -> Queued {
     let credits = u32::try_from(claim.credits).unwrap_or(u32::MAX);
     Queued {
@@ -726,10 +838,12 @@ fn abandoned_row(claim: &Claim) -> Queued {
     }
 }
 
-fn lost_marker() -> Queued {
+fn lost_marker(credits: u32) -> Queued {
     Queued {
         record: CallRecord {
             tool: ROWS_LOST_TOOL.to_owned(),
+            credits_estimated: credits,
+            credits_actual: Some(credits),
             batch_multiplier: 1,
             status: ROWS_LOST_STATUS.to_string(),
             ..CallRecord::default()
@@ -753,9 +867,11 @@ mod tests {
     use super::{QUEUE_CAPACITY, Queued, STUCK_QUEUE_WARNING, stuck_warning_due};
     use crate::error::Error;
     use crate::ledger::chain::{MAX_LINE_BYTES, WriteFault};
-    use crate::ledger::reservations::{Claim, Timing, board_path, unix_millis};
+    use crate::ledger::reservations::{
+        Claim, RESERVATION_STALE_AFTER, Timing, board_path, temp_path, unix_millis,
+    };
     use crate::ledger::testing::{
-        append_raw, busy_ledger, inject, open_timed, record, record_cost, wait_until,
+        append_raw, busy_ledger, inject, open_timed, plant_claim, record, record_cost, wait_until,
     };
     use crate::ledger::{Ledger, LedgerRow, unix_seconds, verify};
     use crate::scratch_dir::ScratchDir;
@@ -843,17 +959,61 @@ mod tests {
             .filter(|row| row.status == "error:ownserp.rows_lost")
             .collect();
         assert_eq!(markers.len(), 1, "one marker row for the loss");
-        assert!(markers.iter().all(|row| row.tool == "ledger"
-            && row.credits_estimated == 0
-            && row.credits_actual.is_none()));
+        assert!(
+            markers
+                .iter()
+                .all(|row| row.tool == "ledger" && row.credits_actual == Some(2)),
+            "the marker carries the credits of the lost row: {markers:?}"
+        );
         let total = u64::try_from(QUEUE_CAPACITY).expect("capacity") + 3;
         assert_eq!(verify(&path).expect("chain verifies"), total);
         let reopened = Ledger::open(&path).expect("reopen");
+        let queued_credits = u64::try_from(QUEUE_CAPACITY).expect("capacity") * 2;
+        assert_eq!(
+            reopened.totals().expect("totals").credits,
+            queued_credits + 2 + 2,
+            "a restart still counts the lost credits through the marker row"
+        );
         assert!(
             reopened.reserve(1, 10_000).is_ok(),
             "a marker row does not refuse calls after a restart"
         );
         drop(reopened);
+    }
+
+    #[test]
+    fn a_lost_row_refuses_calls_and_reads_not_ready_until_its_marker_is_written() {
+        let scratch = ScratchDir::new("ledger-lost-unmarked");
+        let path = scratch.join("calls.jsonl");
+        let (ledger, holder) = busy_ledger(&path);
+        ledger.inner.flusher.store(true, Ordering::Release);
+        for _ in 0..=QUEUE_CAPACITY {
+            ledger.inner.enqueue(Queued {
+                record: record_cost(2),
+                observed_unix: unix_seconds(),
+            });
+        }
+        assert!(!ledger.healthy(), "an unwritten marker must show in readiness");
+        let message = ledger
+            .reserve(1, 10_000)
+            .expect_err("the marker cannot be written while the lock is held")
+            .to_string();
+        assert!(message.contains("1 earlier calls (2 credits)"), "{message}");
+        assert!(message.contains("could not be recorded"), "{message}");
+        assert!(
+            ledger
+                .last_fault()
+                .is_some_and(|fault| fault.contains("rows_lost")),
+            "{:?}",
+            ledger.last_fault()
+        );
+        let _ = holder.unlock();
+        ledger.flush().expect("the queue and the marker are written");
+        assert!(ledger.healthy(), "a written marker lifts the refusal");
+        assert!(ledger.reserve(1, 10_000).is_ok());
+        assert_eq!(ledger.lost(), 1, "the loss stays reported");
+        ledger.inner.flusher.store(false, Ordering::Release);
+        drop(ledger);
     }
 
     #[test]
@@ -945,20 +1105,21 @@ mod tests {
         }
         assert_eq!(ledger.lost(), 1);
         assert_eq!(ledger.lost_credits(), 2);
-        let _ = holder.unlock();
         let message = ledger
             .reserve(1, 10_000)
-            .expect_err("a lost row must stop budget checks")
+            .expect_err("a lost row must stop budget checks until it is marked")
             .to_string();
         assert!(message.contains("could not be recorded"), "{message}");
+        let _ = holder.unlock();
         drop(ledger);
     }
 
     #[test]
-    fn an_unencodable_call_is_counted_lost_and_blocks_further_reservations() {
+    fn an_unencodable_call_is_counted_into_the_chain_by_its_marker_row() {
         let scratch = ScratchDir::new("ledger-unhealthy");
         let path = scratch.join("calls.jsonl");
         let ledger = Ledger::open(&path).expect("ledger");
+        ledger.inner.flusher.store(true, Ordering::Release);
         let mut broken = record_cost(4);
         broken.tool = "a".repeat(MAX_LINE_BYTES + 1);
         assert!(ledger.append(broken).is_err());
@@ -968,15 +1129,133 @@ mod tests {
             "a row that can never be written is not queued"
         );
         assert_eq!((ledger.lost(), ledger.lost_credits()), (1, 4));
-        let message = ledger
+        assert!(!ledger.healthy());
+        let held = ledger
             .reserve(1, 100)
-            .expect_err("a ledger that lost a call must refuse a new reservation")
-            .to_string();
-        assert!(message.contains("1 earlier calls (4 credits)"), "{message}");
-        assert!(
-            ledger.append(record()).is_ok(),
-            "later calls are still recorded"
+            .expect("the marker row is written first, so the budget counts again");
+        assert_eq!(
+            ledger.totals().expect("totals").credits,
+            4,
+            "the marker row carries the lost credits"
         );
+        assert!(ledger.healthy());
+        assert!(
+            matches!(ledger.reserve(96, 100), Err(Error::BudgetRefused(_))),
+            "4 lost, 1 held, and 96 more pass 100"
+        );
+        ledger
+            .append_reserved(record(), Some(held))
+            .expect("later calls are still recorded");
+        assert_eq!(verify(&path).expect("chain verifies"), 2);
+        ledger.inner.flusher.store(false, Ordering::Release);
+        drop(ledger);
+        let reopened = Ledger::open(&path).expect("reopen");
+        assert_eq!(reopened.totals().expect("totals").credits, 5);
+        drop(reopened);
+    }
+
+    fn rows_with_status(path: &Path, status: &str) -> usize {
+        std::fs::read_to_string(path)
+            .expect("read the ledger")
+            .lines()
+            .map(|line| serde_json::from_str::<LedgerRow>(line).expect("row"))
+            .filter(|row| row.status == status)
+            .count()
+    }
+
+    fn append_line(board: &Path, claim: &Claim) {
+        use std::io::Write;
+        let mut file = std::fs::OpenOptions::new()
+            .append(true)
+            .open(board)
+            .expect("open the reservation file");
+        writeln!(file, "{}", serde_json::to_string(claim).expect("claim")).expect("append");
+    }
+
+    fn plant_expired(path: &Path, credits: u64) {
+        let window = u64::try_from(RESERVATION_STALE_AFTER.as_millis()).expect("window");
+        plant_claim(
+            path,
+            "killed",
+            credits,
+            unix_millis().saturating_sub(window.saturating_add(1_000)),
+        );
+    }
+
+    #[test]
+    fn a_reservation_whose_claim_cannot_be_written_gives_its_credits_back() {
+        let scratch = ScratchDir::new("ledger-reserve-publish-fails");
+        let path = scratch.join("calls.jsonl");
+        let ledger = Ledger::open(&path).expect("ledger");
+        let blocker = temp_path(&board_path(&path));
+        std::fs::create_dir(&blocker).expect("block the temporary file");
+        assert!(ledger.reserve(3, 10).is_err(), "the claim cannot be written");
+        assert_eq!(ledger.pending(), 0, "a failed reservation holds nothing");
+        assert!(!ledger.inner.holds_claim(), "no claim is left to renew");
+        assert!(claims_on_disk(&path).is_empty());
+        std::fs::remove_dir(&blocker).expect("unblock");
+        let whole = ledger
+            .reserve(10, 10)
+            .expect("the whole budget is free once the file can be written");
+        drop(whole);
+        drop(ledger);
+    }
+
+    #[test]
+    fn an_expired_claim_is_recorded_once_while_the_reservation_file_cannot_be_rewritten() {
+        let scratch = ScratchDir::new("ledger-abandoned-once");
+        let path = scratch.join("calls.jsonl");
+        let ledger = Ledger::open(&path).expect("ledger");
+        ledger.inner.flusher.store(true, Ordering::Release);
+        plant_expired(&path, 6);
+        let live = Claim {
+            owner: "elsewhere".to_owned(),
+            credits: 1,
+            ts_unix_ms: unix_millis(),
+        };
+        append_line(&board_path(&path), &live);
+        let blocker = temp_path(&board_path(&path));
+        std::fs::create_dir(&blocker).expect("block the temporary file");
+        assert!(ledger.reserve(1, 100).is_err());
+        for _ in 0..3 {
+            let left = ledger
+                .flush()
+                .expect_err("the expired claim is still in the file");
+            assert!(left.to_string().contains("reservation file"), "{left}");
+        }
+        assert_eq!(rows_with_status(&path, "error:ownserp.abandoned"), 1);
+        let view = ledger.budget_view(Some(100)).expect("view");
+        assert_eq!(
+            (view.recorded, view.expired_elsewhere, view.held_elsewhere),
+            (6, 0, 1),
+            "a recorded claim counts once"
+        );
+        std::fs::remove_dir(&blocker).expect("unblock");
+        ledger.flush().expect("the claim leaves the file");
+        assert_eq!(claims_on_disk(&path), vec![live]);
+        ledger.flush().expect("nothing is left to do");
+        assert_eq!(rows_with_status(&path, "error:ownserp.abandoned"), 1);
+        assert_eq!(verify(&path).expect("chain verifies"), 1);
+        ledger.inner.flusher.store(false, Ordering::Release);
+        drop(ledger);
+    }
+
+    #[test]
+    fn a_failed_write_left_on_disk_is_read_before_an_expired_claim_is_recorded() {
+        let scratch = ScratchDir::new("ledger-kept-then-abandoned");
+        let path = scratch.join("calls.jsonl");
+        let ledger = Ledger::open(&path).expect("ledger");
+        ledger.append(record()).expect("first row");
+        plant_expired(&path, 6);
+        inject(&ledger, WriteFault::SyncAndTruncate);
+        assert!(ledger.append(record()).is_err());
+        assert_eq!(
+            verify(&path).expect("the abandoned row follows the kept row"),
+            3
+        );
+        ledger.append(record()).expect("a later row");
+        assert_eq!(verify(&path).expect("chain verifies"), 4);
+        assert_eq!(ledger.totals().expect("totals").credits, 9);
         drop(ledger);
     }
 

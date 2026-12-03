@@ -19,7 +19,8 @@ fn remove_deletes_every_ledger_file_and_nothing_else() {
     write_rows(&ledger, 1);
     for name in [
         "args.key",
-        "args.key.9-t",
+        "args.key.9-0123456789abcdef",
+        "args.key.old",
         "notes.txt",
         "calls.reservations.jsonl",
         "calls.reservations.jsonl.tmp",
@@ -32,7 +33,7 @@ fn remove_deletes_every_ledger_file_and_nothing_else() {
     let mut expected = vec![
         archive,
         dir.join("args.key"),
-        dir.join("args.key.9-t"),
+        dir.join("args.key.9-0123456789abcdef"),
         dir.join("calls.reservations.jsonl"),
         dir.join("calls.reservations.jsonl.tmp"),
         ledger.clone(),
@@ -40,7 +41,9 @@ fn remove_deletes_every_ledger_file_and_nothing_else() {
     expected.sort();
     assert_eq!(removed, expected);
     assert!(
-        dir.join("notes.txt").exists() && dir.join("reservations.jsonl").exists(),
+        dir.join("notes.txt").exists()
+            && dir.join("reservations.jsonl").exists()
+            && dir.join("args.key.old").exists(),
         "a file ownserp did not write stays"
     );
     let (again, failed) = remove(&dir);
