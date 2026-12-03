@@ -384,8 +384,8 @@ fn assert_created_token_is_shown_once_and_stored_as_a_hash(
     let listed = token(dir, profile, &["list"]);
     assert_eq!(listed.status.code(), Some(0), "{}", text_of(&listed));
     let text = String::from_utf8(listed.stdout).expect("utf8");
-    assert!(text.starts_with("ID        NAME    STATUS"), "{text}");
-    assert!(text.contains("ci      active"), "{text}");
+    assert!(text.starts_with("ID        NAME  STATUS"), "{text}");
+    assert!(text.contains("ci    active"), "{text}");
     assert!(!text.contains(secret), "{text}");
 }
 
