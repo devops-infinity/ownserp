@@ -6,6 +6,8 @@ The minimum supported Rust version is 1.89. Raising it is recorded in this file 
 
 ## [Unreleased]
 
+## [3.0.0] - 2026-12-03
+
 ### Added
 
 - `tools/install-local.sh` builds the `dist` profile from the checkout with `cargo auditable`, installs it into `~/.local/bin` or `--dir`, installs the agent skill, and runs the installed `ownserp doctor`, on macOS and Linux, with no hosted pipeline. It takes `--gate`, `--check` or `--dry-run`, `--prune-only`, `--stale-days <n>`, and `-V`. `tools/reinstall.sh` gains `--dist`, and now builds with the toolchain `rust-toolchain.toml` pins, as the gate does.
@@ -545,7 +547,8 @@ The minimum supported Rust version is 1.89. Raising it is recorded in this file 
 - The workspace README in both packages, so crates.io renders it.
 - A registry manifest, a bundle manifest, and a Dockerfile.
 
-[Unreleased]: https://github.com/devops-infinity/ownserp/compare/v2.4.0...HEAD
+[Unreleased]: https://github.com/devops-infinity/ownserp/compare/v3.0.0...HEAD
+[3.0.0]: https://github.com/devops-infinity/ownserp/compare/v2.4.0...v3.0.0
 [2.4.0]: https://github.com/devops-infinity/ownserp/compare/v2.3.0...v2.4.0
 [2.3.0]: https://github.com/devops-infinity/ownserp/compare/v2.2.0...v2.3.0
 [2.2.0]: https://github.com/devops-infinity/ownserp/compare/v2.1.0...v2.2.0
