@@ -836,7 +836,7 @@ mod tests {
         setup.clock.advance(Duration::from_secs(86_400));
         let wrong = refusal_body(&setup.router, "wrong-token").await;
         assert_eq!(wrong["code"], "ownserp.unauthorized");
-        let malformed = format!("{}0", &expiring);
+        let malformed = format!("{}0", expiring);
         for token in [expiring.as_str(), revoked.as_str(), malformed.as_str()] {
             assert_eq!(refusal_body(&setup.router, token).await, wrong);
         }

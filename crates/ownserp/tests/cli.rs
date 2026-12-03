@@ -357,11 +357,12 @@ fn token(dir: &std::path::Path, profile: &std::path::Path, words: &[&str]) -> st
         .expect("run")
 }
 
-#[test]
-fn token_create_list_revoke_and_remove_work_against_an_isolated_store() {
-    let (dir, profile) = scratch_with_profile("token-journey");
+fn assert_created_token_is_shown_once_and_stored_as_a_hash(
+    dir: &std::path::Path,
+    profile: &std::path::Path,
+) {
     let store = dir.join(".config").join("ownserp").join("tokens.json");
-    let created = token(&dir, &profile, &["create", "ci", "--expires-in-days", "30"]);
+    let created = token(dir, profile, &["create", "ci", "--expires-in-days", "30"]);
     assert_eq!(created.status.code(), Some(0), "{}", text_of(&created));
     let secret = String::from_utf8(created.stdout.clone()).expect("utf8");
     let secret = secret.trim();
@@ -380,8 +381,16 @@ fn token_create_list_revoke_and_remove_work_against_an_isolated_store() {
         !stored.contains(secret.rsplit('_').next().expect("secret part")),
         "{stored}"
     );
+    let listed = token(dir, profile, &["list"]);
+    assert_eq!(listed.status.code(), Some(0), "{}", text_of(&listed));
+    let text = String::from_utf8(listed.stdout).expect("utf8");
+    assert!(text.starts_with("ID        NAME    STATUS"), "{text}");
+    assert!(text.contains("ci      active"), "{text}");
+    assert!(!text.contains(secret), "{text}");
+}
 
-    let json = token(&dir, &profile, &["create", "deploy", "--json"]);
+fn create_deploy_token_as_json(dir: &std::path::Path, profile: &std::path::Path) -> String {
+    let json = token(dir, profile, &["create", "deploy", "--json"]);
     assert_eq!(json.status.code(), Some(0), "{}", text_of(&json));
     let value = parse_json(&json.stdout);
     let deploy_id = value["id"].as_str().expect("id").to_owned();
@@ -393,48 +402,55 @@ fn token_create_list_revoke_and_remove_work_against_an_isolated_store() {
             .as_str()
             .is_some_and(|token| token.contains(&deploy_id))
     );
-
-    let listed = token(&dir, &profile, &["list"]);
-    assert_eq!(listed.status.code(), Some(0), "{}", text_of(&listed));
-    let text = String::from_utf8(listed.stdout).expect("utf8");
-    assert!(text.starts_with("ID        NAME    STATUS"), "{text}");
-    assert!(text.contains("ci      active"), "{text}");
-    assert!(!text.contains(secret), "{text}");
-    let listed = parse_json(&token(&dir, &profile, &["list", "--json"]).stdout);
+    let listed = parse_json(&token(dir, profile, &["list", "--json"]).stdout);
     assert_eq!(listed["tokens"].as_array().map(Vec::len), Some(2));
     assert!(listed["tokens"][0].get("hash").is_none(), "{listed}");
+    deploy_id
+}
 
-    let revoked = token(&dir, &profile, &["revoke", &deploy_id]);
+fn revoke_then_remove_the_deploy_token(
+    dir: &std::path::Path,
+    profile: &std::path::Path,
+    deploy_id: &str,
+) {
+    let revoked = token(dir, profile, &["revoke", deploy_id]);
     assert_eq!(revoked.status.code(), Some(0), "{}", text_of(&revoked));
     assert!(
         text_of(&revoked).contains("revoked token deploy"),
         "{}",
         text_of(&revoked)
     );
-    let again = parse_json(&token(&dir, &profile, &["revoke", "deploy", "--json"]).stdout);
+    let again = parse_json(&token(dir, profile, &["revoke", "deploy", "--json"]).stdout);
     assert_eq!(again["alreadyRevoked"], true);
     assert_eq!(again["token"]["status"], "revoked");
-
-    let preview = token(&dir, &profile, &["remove", "deploy"]);
+    let preview = token(dir, profile, &["remove", "deploy"]);
     assert_eq!(preview.status.code(), Some(2), "{}", text_of(&preview));
     assert!(
         text_of(&preview).contains("would remove token deploy"),
         "{}",
         text_of(&preview)
     );
-    let removed = token(&dir, &profile, &["remove", "deploy", "--yes"]);
+    let removed = token(dir, profile, &["remove", "deploy", "--yes"]);
     assert_eq!(removed.status.code(), Some(0), "{}", text_of(&removed));
-    let missing = token(&dir, &profile, &["remove", "deploy", "--yes"]);
+    let missing = token(dir, profile, &["remove", "deploy", "--yes"]);
     assert_eq!(missing.status.code(), Some(2), "{}", text_of(&missing));
     assert!(
         text_of(&missing).contains("ownserp token list"),
         "{}",
         text_of(&missing)
     );
-    let missing = token(&dir, &profile, &["revoke", "nobody"]);
+    let missing = token(dir, profile, &["revoke", "nobody"]);
     assert_eq!(missing.status.code(), Some(2), "{}", text_of(&missing));
-    let listed = parse_json(&token(&dir, &profile, &["list", "--json"]).stdout);
+    let listed = parse_json(&token(dir, profile, &["list", "--json"]).stdout);
     assert_eq!(listed["tokens"].as_array().map(Vec::len), Some(1));
+}
+
+#[test]
+fn token_create_list_revoke_and_remove_work_against_an_isolated_store() {
+    let (dir, profile) = scratch_with_profile("token-journey");
+    assert_created_token_is_shown_once_and_stored_as_a_hash(&dir, &profile);
+    let deploy_id = create_deploy_token_as_json(&dir, &profile);
+    revoke_then_remove_the_deploy_token(&dir, &profile, &deploy_id);
 }
 
 #[test]
