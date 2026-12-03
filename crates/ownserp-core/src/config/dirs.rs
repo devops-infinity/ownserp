@@ -10,11 +10,11 @@ pub(crate) fn default_data_dir() -> PathBuf {
     data_dir_from(&process_env).unwrap_or_else(|| PathBuf::from("."))
 }
 
-pub(super) fn config_dir_from(env: &impl Fn(&str) -> Option<String>) -> Option<PathBuf> {
+pub(crate) fn config_dir_from(env: &impl Fn(&str) -> Option<String>) -> Option<PathBuf> {
     base_dir(env, "XDG_CONFIG_HOME", ".config", "APPDATA").map(|base| base.join("ownserp"))
 }
 
-fn data_dir_from(env: &impl Fn(&str) -> Option<String>) -> Option<PathBuf> {
+pub(crate) fn data_dir_from(env: &impl Fn(&str) -> Option<String>) -> Option<PathBuf> {
     base_dir(env, "XDG_DATA_HOME", ".local/share", "LOCALAPPDATA").map(|base| base.join("ownserp"))
 }
 

@@ -42,7 +42,7 @@ pub(crate) fn add_unmapped_fields(endpoint: Endpoint, raw: &Value, envelope: &mu
     } else {
         declared_fields::<ListOutput<Value>>()
     };
-    extend_top_level(envelope, raw, &declared, list_keys(endpoint));
+    extend_top_level(envelope, raw, &declared, list_keys(endpoint, raw));
 }
 
 pub(crate) fn add_unmapped_page_fields(raw: &Value, output: &mut Value) {
@@ -50,7 +50,7 @@ pub(crate) fn add_unmapped_page_fields(raw: &Value, output: &mut Value) {
 }
 
 // The lists already shown as results, which must not appear a second time.
-const fn list_keys(endpoint: Endpoint) -> &'static [&'static str] {
+fn list_keys(endpoint: Endpoint, raw: &Value) -> &'static [&'static str] {
     match endpoint {
         Endpoint::Search | Endpoint::Scholar => &["organic"],
         Endpoint::Images => &["images"],
@@ -58,8 +58,10 @@ const fn list_keys(endpoint: Endpoint) -> &'static [&'static str] {
         Endpoint::Places | Endpoint::Maps => &["places"],
         Endpoint::Videos => &["videos"],
         Endpoint::Shopping => &["shopping"],
+        Endpoint::Patents if !array(raw, "patents").is_empty() => &["patents"],
         Endpoint::Patents => &["patents", "organic"],
         Endpoint::Reviews => &["reviews"],
+        Endpoint::Lens if !array(raw, "visualMatches").is_empty() => &["visualMatches"],
         Endpoint::Lens => &["visualMatches", "organic"],
         Endpoint::Autocomplete => &["suggestions"],
         Endpoint::Locations | Endpoint::Scrape | Endpoint::Resolve => &[],
@@ -220,6 +222,15 @@ mod tests {
             envelope,
             json!({"results": [{}], "searchParameters": {"url": "u"}})
         );
+    }
+
+    #[test]
+    fn the_second_list_of_lens_or_patents_is_passed_on_when_it_was_not_the_results() {
+        let raw = json!({"visualMatches": [{"title": "v"}], "organic": [{"title": "o"}]});
+        let mut envelope = json!({"results": [{"title": "v"}]});
+        add_unmapped_fields(Endpoint::Lens, &raw, &mut envelope);
+        assert_eq!(envelope["organic"], json!([{"title": "o"}]));
+        assert!(envelope.get("visualMatches").is_none());
     }
 
     #[test]

@@ -230,7 +230,7 @@ impl SerperClient {
         }
     }
 
-    fn scrub_key(&self, text: &str) -> String {
+    pub(crate) fn scrub_key(&self, text: &str) -> String {
         match &self.api_key {
             Some(api_key) if !api_key.expose_secret().is_empty() => {
                 text.replace(api_key.expose_secret(), SCRUBBED_KEY)

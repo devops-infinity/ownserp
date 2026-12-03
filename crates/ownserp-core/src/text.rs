@@ -39,7 +39,39 @@ fn is_invisible(character: char) -> bool {
     )
 }
 
+// Punctuation, signs and currency marks inside those blocks never need a joiner after them.
+fn is_script_symbol(character: char) -> bool {
+    matches!(
+        character,
+        '\u{060C}'..='\u{060D}'
+            | '\u{061B}'..='\u{061F}'
+            | '\u{066A}'..='\u{066D}'
+            | '\u{06D4}'
+            | '\u{0700}'..='\u{070D}'
+            | '\u{07F6}'..='\u{07F9}'
+            | '\u{0964}'..='\u{0965}'
+            | '\u{0970}'
+            | '\u{09F2}'..='\u{09FB}'
+            | '\u{09FD}'
+            | '\u{0A76}'
+            | '\u{0AF0}'..='\u{0AF1}'
+            | '\u{0BF3}'..='\u{0BFA}'
+            | '\u{0C77}'
+            | '\u{0C84}'
+            | '\u{0DF4}'
+            | '\u{104A}'..='\u{104F}'
+            | '\u{17D4}'..='\u{17D6}'
+            | '\u{17D8}'..='\u{17DB}'
+            | '\u{1800}'..='\u{180A}'
+            | '\u{FD3E}'..='\u{FD3F}'
+            | '\u{FDFC}'..='\u{FDFD}'
+    )
+}
+
 fn uses_joiners(character: char) -> bool {
+    if character.is_numeric() || is_script_symbol(character) {
+        return false;
+    }
     matches!(
         character,
         '\u{0620}'..='\u{06FF}'
@@ -300,6 +332,15 @@ mod tests {
             "\u{0995}\u{200D}"
         );
         assert_eq!(tool_label("\u{0995}\u{200D}"), "\u{0995}");
+        for symbol in ['\u{0964}', '\u{09E7}', '\u{06D4}', '\u{0661}', '\u{09F3}'] {
+            let text = format!("{symbol}\u{200C}{symbol}\u{200D}");
+            assert_eq!(
+                sanitize(&text),
+                format!("{symbol}{symbol}"),
+                "{}",
+                text.escape_unicode()
+            );
+        }
     }
 
     #[test]

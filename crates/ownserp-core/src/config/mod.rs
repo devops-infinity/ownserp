@@ -19,6 +19,7 @@ use crate::utc::unix_now;
 
 pub(crate) use dirs::default_data_dir;
 pub(crate) use dirs::process_env;
+pub(crate) use dirs::{config_dir_from, data_dir_from};
 pub use keychain::{
     KeychainDeletion, KeychainLookup, keychain_delete, keychain_lookup, keychain_set,
 };

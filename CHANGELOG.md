@@ -148,6 +148,12 @@ The minimum supported Rust version is 1.89. Raising it is recorded in this file 
 - Result text in any script keeps the zero-width joiners that script needs, and joined or styled emoji stay whole. Other invisible characters are still removed.
 - `fields: full` also returns top-level sections it dropped, such as `scrape` `metadata` and `jsonld`.
 - A coordinate or other decimal number keeps every digit Serper sends.
+- A batch query given as a broken JSON object or as an array is refused. It was sent, and billed, as the search words.
+- When Serper answers no entry for a query in the middle of a `batch`, each other query is billed at its own figure.
+- A large `batch` keeps more than 20 results per query when they fit, and unmapped sections are dropped before results or page text.
+- A summary says the answer was clipped only when it passed the size limit, and `news` and other tools are no longer marked for search sections they never show.
+- `ownserp update` names the installer for a copy the shell or PowerShell installer put there, not `cargo install`.
+- `lens` and patent answers keep their second list under `fields: full`.
 - A `batch` answer too large for the response keeps every query with its top results. Whole queries, each already billed, were left out from the end.
 - `fields: full` returns every field Serper sends for an item and for the knowledge graph, answer box, and related questions. Fields such as review likes and replies, shopping `originalPrice` and `discount`, `videoUrl`, and a patent `pdfUrl` were dropped.
 - `scholar` returns `versions`, a count, under `fields: full`. It was read as a list and never arrived.

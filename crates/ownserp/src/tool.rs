@@ -383,18 +383,27 @@ fn to_json(text: &str, shape: &Shape, flag: &str) -> anyhow::Result<Value> {
             .parse::<bool>()
             .map(Value::Bool)
             .map_err(|_| CommandExit::usage(format!("--{flag} takes true or false"))),
-        Shape::Json { wrap_key } => match (serde_json::from_str::<Value>(text), wrap_key) {
-            (Ok(value @ Value::Object(_)), _) => Ok(value),
-            (Ok(value), None) => Ok(value),
-            (_, Some(key)) => {
-                let mut object = Map::new();
-                object.insert(key.clone(), Value::String(text.to_owned()));
-                Ok(Value::Object(object))
+        Shape::Json { wrap_key } => {
+            let parsed = serde_json::from_str::<Value>(text);
+            // A broken object or an array would be sent, and billed, as the search words.
+            let is_structured =
+                text.trim_start().starts_with('{') || matches!(parsed, Ok(Value::Array(_)));
+            match (parsed, wrap_key) {
+                (Ok(value @ Value::Object(_)), _) => Ok(value),
+                (Ok(value), None) => Ok(value),
+                (_, Some(key)) if !is_structured => {
+                    let mut object = Map::new();
+                    object.insert(key.clone(), Value::String(text.to_owned()));
+                    Ok(Value::Object(object))
+                }
+                (_, Some(_)) => Err(CommandExit::usage(format!(
+                    "--{flag} takes one JSON object or plain text; this is a broken object or an array"
+                ))),
+                (Err(error), None) => Err(CommandExit::usage(format!(
+                    "--{flag} takes a JSON value ({error})"
+                ))),
             }
-            (Err(error), None) => Err(CommandExit::usage(format!(
-                "--{flag} takes a JSON value ({error})"
-            ))),
-        },
+        }
     }
 }
 
@@ -985,6 +994,23 @@ mod tests {
         assert_usage(&error, "--args must hold one JSON object");
         let error = arguments_from_args_flag("{").expect_err("broken");
         assert_usage(&error, "--args must be a JSON object or - for stdin");
+    }
+
+    #[test]
+    fn a_broken_object_or_an_array_is_never_sent_as_search_words() {
+        let shape = Shape::Json {
+            wrap_key: Some("q".to_owned()),
+        };
+        for text in [r#"{"q":"x","gl":"bd",}"#, r#"[{"q":"a"}]"#, "  {q: x}"] {
+            let error = to_json(text, &shape, "queries").expect_err(text);
+            assert_usage(&error, "--queries takes one JSON object or plain text");
+        }
+        for text in ["[rec] movie", "5", "rust lang"] {
+            assert_eq!(
+                to_json(text, &shape, "queries").expect(text),
+                serde_json::json!({"q": text})
+            );
+        }
     }
 
     #[test]
