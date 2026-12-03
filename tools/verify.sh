@@ -24,7 +24,10 @@ Run the local quality gate. The cheap checks run first so a mistake fails in
 seconds: shell syntax, ShellCheck, shell tests, shfmt, ruff and its format
 check, cargo fmt, version stamps, suppression dates, unused dependencies,
 secret scans, advisories and policy. Then come check, clippy, tests, the MSRV
-build, coverage, doc tests, and docs.
+build, the semver check of ownserp-core against its last crates.io release,
+coverage, doc tests, and docs. While the manifest version still equals that
+release, the semver check runs with --release-type major; once
+tools/release.sh --prepare sets the next version, an unplanned break fails.
 
   --strict    fail on a skipped check
   -h, --help  show this
@@ -96,6 +99,46 @@ skip_check() {
 	warn "$reason"
 }
 
+published_core_version() {
+	local listing
+	listing="$(cargo search ownserp-core --limit 1 --color=never 2>/dev/null)" || return 1
+	awk -F'"' '$1 == "ownserp-core = " { print $2; exit }' <<<"$listing"
+}
+
+latest_release_tag() {
+	command -v git >/dev/null 2>&1 || return 0
+	git tag -l 'v[0-9]*' --sort=-v:refname 2>/dev/null | head -n 1
+}
+
+check_semver() {
+	local baseline tag
+	local -a semver=(cargo semver-checks check-release --package ownserp-core --color never)
+	if ! command -v cargo-semver-checks >/dev/null 2>&1; then
+		skip_check "semver" "cargo-semver-checks is not installed, so the public API check was skipped; run: cargo install --locked cargo-semver-checks"
+		return 0
+	fi
+	if ! baseline="$(published_core_version)"; then
+		skip_check "semver" "crates.io could not be reached for the ownserp-core baseline, so the public API check was skipped"
+		return 0
+	fi
+	if [[ -n "$baseline" ]]; then
+		semver+=(--baseline-version "$baseline")
+	else
+		tag="$(latest_release_tag)"
+		if [[ -z "$tag" ]]; then
+			skip_check "semver" "ownserp-core has no crates.io release and no v* tag to compare against, so the public API check was skipped"
+			return 0
+		fi
+		semver+=(--baseline-rev "$tag")
+		baseline="${tag#v}"
+	fi
+	if [[ "$baseline" == "$VERSION" ]]; then
+		log_line INFO "ownserp-core $VERSION is already released, so the semver check allows a major change until tools/release.sh --prepare sets the next version"
+		semver+=(--release-type major)
+	fi
+	run_check "semver" "the public API of ownserp-core breaks semver against $baseline; restore the item, or ship the change in a major release" "${semver[@]}"
+}
+
 rm -f -- "$FAILED_LOG" || die "cannot remove the old failure log $FAILED_LOG; remove it by hand, or give this user write access to target/"
 
 SHELL_FILES=(tools/*.sh tools/tests/helpers.bash .githooks/pre-commit .githooks/pre-push)
@@ -164,6 +207,7 @@ if rustup run "$MSRV" rustc --version >/dev/null 2>&1; then
 else
 	skip_check "msrv" "Rust $MSRV is not installed through rustup, so the MSRV check was skipped; run: rustup toolchain install $MSRV"
 fi
+check_semver
 if command -v cargo-llvm-cov >/dev/null 2>&1; then
 	run_check "coverage" "line coverage is below the $COVERAGE_FLOOR percent floor; add a test for the changed code" cargo llvm-cov --workspace --all-features --fail-under-lines "$COVERAGE_FLOOR" --summary-only
 else

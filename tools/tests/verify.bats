@@ -21,7 +21,11 @@ gate_repository() {
 fake_gate_tools() {
 	export GATE_LOG="$BATS_TEST_TMPDIR/gate.log"
 	fake_tool cargo 'echo "cargo $*" >>"$GATE_LOG"
-[ "$1" != "${FAKE_CARGO_FAILS_ON:-none}" ] || { echo "the $1 step broke"; exit 1; }'
+[ "$1" != "${FAKE_CARGO_FAILS_ON:-none}" ] || { echo "the $1 step broke"; exit 1; }
+if [ "$1" = search ]; then
+	[ -z "${FAKE_OFFLINE:-}" ] || { echo "error: failed to query the registry" >&2; exit 101; }
+	[ -z "${FAKE_PUBLISHED_VERSION-1.0.0}" ] || printf "ownserp-core = \"%s\"    # engine\n" "${FAKE_PUBLISHED_VERSION-1.0.0}"
+fi'
 	fake_tool rustup 'echo "rustup $*" >>"$GATE_LOG"
 [ -z "${FAKE_NO_MSRV:-}" ]'
 	fake_tool gitleaks 'case "$1" in
@@ -32,7 +36,7 @@ esac'
 	fake_tool ruff 'echo "ruff $*" >>"$GATE_LOG"'
 	fake_tool python3 '[ -z "${FAKE_SUPPRESSION_WARNING:-}" ] || echo "WARNING: $FAKE_SUPPRESSION_WARNING" >&2'
 	local tool
-	for tool in cargo-nextest cargo-llvm-cov cargo-audit cargo-deny cargo-machete shellcheck shfmt jq; do
+	for tool in cargo-nextest cargo-llvm-cov cargo-semver-checks cargo-audit cargo-deny cargo-machete shellcheck shfmt jq; do
 		fake_tool "$tool" 'echo "'"$tool"' $*" >>"$GATE_LOG"'
 	done
 	link_tools "$BATS_TEST_TMPDIR/bare" awk basename cat cp date dirname env grep head mkdir mktemp rm sed tail uname
@@ -298,5 +302,88 @@ line_of() {
 	run gate "$repository"
 	[ "$status" -eq 0 ]
 	run grep -q '^ruff ' "$GATE_LOG"
+	[ "$status" -ne 0 ]
+}
+
+@test "verify runs the semver check after the MSRV build and before coverage, and allows a major change while the version is already released" {
+	local repository
+	repository="$(gate_repository)"
+	fake_gate_tools
+	run gate "$repository" --strict
+	[ "$status" -eq 0 ]
+	[[ "$output" == *"SUCCESS] semver"* ]]
+	[[ "$output" == *"ownserp-core 1.0.0 is already released, so the semver check allows a major change until tools/release.sh --prepare sets the next version"* ]]
+	grep -q '^cargo semver-checks check-release --package ownserp-core --color never --baseline-version 1.0.0 --release-type major$' "$GATE_LOG"
+	[ "$(line_of '^rustup run 1.89 cargo check ')" -lt "$(line_of '^cargo semver-checks ')" ]
+	[ "$(line_of '^cargo semver-checks ')" -lt "$(line_of '^cargo llvm-cov ')" ]
+}
+
+@test "verify drops the major override once the manifest version moves past the published release" {
+	local repository
+	repository="$(gate_repository)"
+	fake_gate_tools
+	FAKE_PUBLISHED_VERSION=0.9.0 run gate "$repository" --strict
+	[ "$status" -eq 0 ]
+	grep -q '^cargo semver-checks check-release --package ownserp-core --color never --baseline-version 0.9.0$' "$GATE_LOG"
+	[[ "$output" != *"already released"* ]]
+}
+
+@test "verify fails on a semver break and keeps the full output in target/verify-failed.log" {
+	local repository
+	repository="$(gate_repository)"
+	fake_gate_tools
+	FAKE_CARGO_FAILS_ON=semver-checks run gate "$repository"
+	[ "$status" -eq 1 ]
+	[[ "$output" == *"FAILED] semver"* ]]
+	[[ "$output" == *"the public API of ownserp-core breaks semver against 1.0.0"* ]]
+	grep -q 'the semver-checks step broke' "$repository/target/verify-failed.log"
+	run grep -q '^cargo llvm-cov ' "$GATE_LOG"
+	[ "$status" -ne 0 ]
+}
+
+@test "verify counts a missing cargo-semver-checks as a skipped check, and --strict fails" {
+	local repository
+	repository="$(gate_repository)"
+	fake_gate_tools
+	rm "$FAKE_BIN/cargo-semver-checks"
+	run gate "$repository"
+	[ "$status" -eq 0 ]
+	[[ "$output" == *"cargo-semver-checks is not installed, so the public API check was skipped; run: cargo install --locked cargo-semver-checks"* ]]
+	[[ "$output" == *"gate passed with skipped checks: semver"* ]]
+	run grep -q '^cargo semver-checks ' "$GATE_LOG"
+	[ "$status" -ne 0 ]
+	run gate "$repository" --strict
+	[ "$status" -eq 1 ]
+	[[ "$output" == *"semver was skipped"* ]]
+}
+
+@test "verify skips the semver check when crates.io cannot be reached, and --strict fails" {
+	local repository
+	repository="$(gate_repository)"
+	fake_gate_tools
+	FAKE_OFFLINE=1 run gate "$repository"
+	[ "$status" -eq 0 ]
+	[[ "$output" == *"crates.io could not be reached for the ownserp-core baseline"* ]]
+	[[ "$output" == *"gate passed with skipped checks: semver"* ]]
+	run grep -q '^cargo semver-checks ' "$GATE_LOG"
+	[ "$status" -ne 0 ]
+	FAKE_OFFLINE=1 run gate "$repository" --strict
+	[ "$status" -eq 1 ]
+	[[ "$output" == *"semver was skipped"* ]]
+}
+
+@test "verify falls back to the latest v tag when ownserp-core is not on crates.io, and skips without one" {
+	local repository
+	repository="$(gate_repository)"
+	fake_gate_tools
+	fake_tool git '[ "$1" = tag ] && [ -n "${FAKE_TAG:-}" ] && echo "$FAKE_TAG"; exit 0'
+	FAKE_PUBLISHED_VERSION="" FAKE_TAG=v1.0.0 run gate "$repository" --strict
+	[ "$status" -eq 0 ]
+	grep -q '^cargo semver-checks check-release --package ownserp-core --color never --baseline-rev v1.0.0 --release-type major$' "$GATE_LOG"
+	: >"$GATE_LOG"
+	FAKE_PUBLISHED_VERSION="" run gate "$repository"
+	[ "$status" -eq 0 ]
+	[[ "$output" == *"ownserp-core has no crates.io release and no v* tag to compare against"* ]]
+	run grep -q '^cargo semver-checks ' "$GATE_LOG"
 	[ "$status" -ne 0 ]
 }

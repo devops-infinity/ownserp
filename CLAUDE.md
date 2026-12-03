@@ -35,12 +35,13 @@ cargo check --workspace --all-targets --all-features --locked --color=never
 cargo clippy --workspace --all-targets --all-features --locked --color=never -- -D warnings
 cargo nextest run --workspace --all-features --locked --no-tests=warn --color=never
 rustup run 1.89 cargo check --workspace --all-targets --all-features --locked --color=never
+cargo semver-checks check-release --package ownserp-core --color never --baseline-version <crates.io release>
 cargo llvm-cov --workspace --all-features --fail-under-lines 80 --summary-only
 cargo test --workspace --all-features --locked --doc
 RUSTDOCFLAGS="-D warnings" cargo doc --workspace --all-features --no-deps --locked
 ```
 
-When `cargo-nextest` is missing, the gate runs `cargo test --workspace --all-features --locked --color=never` instead. When Rust 1.89 is not installed through rustup, the MSRV check is skipped. When `cargo-llvm-cov` is missing, the 80 percent coverage floor is skipped. A skip is listed in a warning. `--strict`, or `OWNSERP_STRICT_GATE=1`, turns every skip into a failure. A failing step prints its last 40 lines and keeps the full output in `target/verify-failed.log`.
+When `cargo-nextest` is missing, the gate runs `cargo test --workspace --all-features --locked --color=never` instead. When Rust 1.89 is not installed through rustup, the MSRV check is skipped. When `cargo-llvm-cov` is missing, the 80 percent coverage floor is skipped. The semver step compares `ownserp-core` with its latest crates.io release, or with the latest `v*` tag when the crate is not on crates.io. While the manifest version equals that release, it adds `--release-type major` and says so, because the unreleased work may break the API on purpose; once `tools/release.sh --prepare` sets the next version, the override drops and an unplanned break fails. It is skipped when `cargo-semver-checks` is missing or crates.io cannot be reached. A skip is listed in a warning. `--strict`, or `OWNSERP_STRICT_GATE=1`, turns every skip into a failure. A failing step prints its last 40 lines and keeps the full output in `target/verify-failed.log`.
 
 The gate needs bash 4.4 or later, `cargo`, `jq`, `python3`, `shellcheck`, `shfmt`, `cargo-audit`, `cargo-deny`, `cargo-machete`, and `gitleaks`.
 

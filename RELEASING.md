@@ -5,7 +5,7 @@ Everything is prepared on this machine, and the release build runs on GitHub's n
 ## One-time setup
 
 - Rust 1.100.1 or newer, which `rust-toolchain.toml` pins, plus the toolchain named by `rust-version` in `Cargo.toml` for the MSRV check: `rustup toolchain install 1.89`.
-- The gate tools: `cargo install --locked cargo-audit cargo-deny cargo-machete cargo-nextest cargo-llvm-cov`, plus `shellcheck`, `shfmt`, `gitleaks`, `jq`, `bats-core`, `ruff`, and `python` (for `python3`) from Homebrew. The release runs the gate in strict mode, so a missing `bats`, `ruff`, `cargo-llvm-cov`, or MSRV toolchain fails it instead of being skipped.
+- The gate tools: `cargo install --locked cargo-audit cargo-deny cargo-machete cargo-nextest cargo-llvm-cov cargo-semver-checks`, plus `shellcheck`, `shfmt`, `gitleaks`, `jq`, `bats-core`, `ruff`, and `python` (for `python3`) from Homebrew. The release runs the gate in strict mode, so a missing `bats`, `ruff`, `cargo-llvm-cov`, `cargo-semver-checks`, or MSRV toolchain, or an unreachable crates.io, fails it instead of being skipped.
 - cargo-dist 0.34.0, which builds the archives and installers: `cargo install --locked cargo-dist --version 0.34.0`.
 - cargo-auditable, because `Cargo.toml` sets `cargo-auditable = true` and dist builds every binary with `cargo auditable`, locally and in the release workflow: `cargo install --locked cargo-auditable`. `tools/release.sh --package` stops when it is missing.
 - minisign with the secret key at `~/.minisign/minisign.key`. The matching public key is `minisign.pub` at the repository root. The release workflow requires the `MINISIGN_KEY` secret of the `release` environment, which holds the same secret key and which [GitHub settings the release needs](#github-settings-the-release-needs) sets up: without it the signing step fails and nothing is published, and a key that does not match `minisign.pub` fails the run too. The local package signs `sha256.sum` when the key is present and warns otherwise, because it is only a check.
@@ -135,18 +135,11 @@ tools/reinstall.sh --skip-gate --dir /usr/local/bin
 
 ## The gate by hand
 
-`tools/verify.sh` is the gate the release runs, in strict mode: shell syntax, ShellCheck, the bats shell tests, shfmt, ruff, `cargo fmt --check`, the version stamps, suppression recheck dates, `cargo machete`, a `gitleaks` scan of the tree and of the commit history, `cargo audit` with the three reasoned suppressions, `cargo deny check`, check, clippy with warnings denied, tests through `cargo-nextest` or `cargo test`, the MSRV build, the 80 percent line coverage floor, doc tests, and docs. Without `--strict` or `OWNSERP_STRICT_GATE=1` it skips the bats tests, ruff, the MSRV build, or coverage when their tool is missing, and says so. A failing step keeps its full output in `target/verify-failed.log`. Run it before any push.
+`tools/verify.sh` is the gate the release runs, in strict mode: shell syntax, ShellCheck, the bats shell tests, shfmt, ruff, `cargo fmt --check`, the version stamps, suppression recheck dates, `cargo machete`, a `gitleaks` scan of the tree and of the commit history, `cargo audit` with the three reasoned suppressions, `cargo deny check`, check, clippy with warnings denied, tests through `cargo-nextest` or `cargo test`, the MSRV build, the semver check of `ownserp-core`, the 80 percent line coverage floor, doc tests, and docs. Without `--strict` or `OWNSERP_STRICT_GATE=1` it skips the bats tests, ruff, the MSRV build, the semver check, or coverage when their tool is missing, and skips the semver check when crates.io cannot be reached, and says so. A failing step keeps its full output in `target/verify-failed.log`. Run it before any push.
 
 ## Check the library API before a tag
 
-`ownserp-core` is a published library. Before a tag, compare it with the previous release and read what changed:
-
-```bash
-cargo install cargo-semver-checks
-cargo semver-checks check-release --baseline-rev v<previous>
-```
-
-The README states that the Rust API of `ownserp-core` is not covered by the semantic version promise, which covers the command line, the profile schema, the ledger format, and the tool result shape. A failure here is therefore expected when a release renames or adds a public item; record it in the changelog as breaking rather than treating it as an error.
+`ownserp-core` is a published library, and the gate's semver step runs `cargo semver-checks check-release --package ownserp-core` against its latest crates.io release (the latest `v*` tag when the crate is not on crates.io). While `Cargo.toml` still carries the released version, the step adds `--release-type major` and prints a line saying so, because the unreleased work may break the API on purpose. Once `tools/release.sh --prepare` sets the next version, the step runs without the override, so the version you named decides what may change: a break in a minor or patch release fails the strict gate. Restore the public item, or name a major version and record the break in the changelog.
 
 ## What a release does not do
 
