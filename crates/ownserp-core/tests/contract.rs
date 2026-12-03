@@ -1317,7 +1317,7 @@ async fn a_server_error_on_a_paid_call_is_not_sent_again() {
     let server = MockServer::start().await;
     Mock::given(method("POST"))
         .and(path("/search"))
-        .respond_with(ResponseTemplate::new(502).set_body_json(json!({"message": "busy"})))
+        .respond_with(ResponseTemplate::new(503).set_body_json(json!({"message": "busy"})))
         .up_to_n_times(1)
         .mount(&server)
         .await;
@@ -1611,4 +1611,83 @@ fn every_error_variant_carries_a_code_a_message_and_a_remedy() {
             "{code} does not say whether a retry is safe"
         );
     }
+}
+
+fn remedy_text(value: &Value) -> &str {
+    value
+        .pointer("/structuredContent/remedy")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+}
+
+fn retryable(value: &Value) -> Option<bool> {
+    value
+        .pointer("/structuredContent/isRetryable")
+        .and_then(Value::as_bool)
+}
+
+#[tokio::test]
+async fn a_gateway_timeout_on_a_paid_search_books_the_estimate_against_the_budget() {
+    let server = serve(
+        "POST",
+        "/search",
+        ResponseTemplate::new(504).set_body_json(json!({"message": "gateway timeout"})),
+    )
+    .await;
+    let ctx = context_with_profile(
+        "gateway-timeout",
+        &server.uri(),
+        "session_budget_credits = 1\n",
+    );
+    let failed = call(&ctx, "search", json!({"q": "x"})).await;
+    assert_eq!(error_code(&failed), Some("ownserp.upstream_failed"), "{failed}");
+    assert_eq!(retryable(&failed), Some(false), "{failed}");
+    assert!(
+        remedy_text(&failed).contains("may already have been billed"),
+        "{failed}"
+    );
+    let ledger = std::fs::read_to_string(ctx.ledger().path()).expect("ledger");
+    assert!(
+        ledger.contains("\"credits_estimated\":1") && ledger.contains("\"credits_actual\":null"),
+        "a 504 must be booked at the estimate: {ledger}"
+    );
+    assert_settled(&ctx, 1);
+
+    let refused = call(&ctx, "search", json!({"q": "y"})).await;
+    assert_budget_refused(&refused);
+    let requests = server.received_requests().await.expect("recording");
+    assert_eq!(
+        requests.len(),
+        1,
+        "the spent budget must refuse before a second request"
+    );
+}
+
+#[tokio::test]
+async fn a_service_unavailable_answer_on_a_paid_search_books_nothing() {
+    let server = serve(
+        "POST",
+        "/search",
+        ResponseTemplate::new(503).set_body_json(json!({"message": "unavailable"})),
+    )
+    .await;
+    let ctx = context_with_profile(
+        "service-unavailable",
+        &server.uri(),
+        "session_budget_credits = 1\n",
+    );
+    let failed = call(&ctx, "search", json!({"q": "x"})).await;
+    assert_eq!(error_code(&failed), Some("ownserp.upstream_failed"), "{failed}");
+    assert_eq!(retryable(&failed), Some(true), "{failed}");
+    assert!(
+        !remedy_text(&failed).contains("may already have been billed"),
+        "{failed}"
+    );
+    assert_settled(&ctx, 0);
+    assert_booked_free_and_counted(&ctx, "a 503").await;
+
+    let again = call(&ctx, "search", json!({"q": "y"})).await;
+    assert_eq!(error_code(&again), Some("ownserp.upstream_failed"), "{again}");
+    let requests = server.received_requests().await.expect("recording");
+    assert_eq!(requests.len(), 2, "a 503 must leave the budget untouched");
 }

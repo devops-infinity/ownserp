@@ -244,7 +244,7 @@ impl Error {
 
     pub fn is_unbilled(&self) -> bool {
         match self {
-            Self::Upstream { status, .. } => *status >= 300,
+            Self::Upstream { status, .. } => refused_before_processing(*status),
             Self::RateLimited { .. } => true,
             Self::CreditsExhausted { .. } => true,
             Self::ConnectFailed { .. } => true,
@@ -254,9 +254,7 @@ impl Error {
 
     pub fn is_retryable(&self) -> bool {
         match self {
-            Self::Upstream { status, .. } => {
-                *status == 429 || ((500..600).contains(status) && *status != 501)
-            }
+            Self::Upstream { status, .. } => matches!(status, 429 | 500 | 503),
             Self::RateLimited { .. } | Self::LedgerBusy(_) | Self::ConnectFailed { .. } => true,
             Self::Refused { code, .. } => matches!(
                 *code,
@@ -308,7 +306,12 @@ impl Error {
                 429 => {
                     "Wait for the rate window to pass, or check the credit balance on the dashboard."
                 }
-                _ => "Retry later; if it repeats, check https://serper.betteruptime.com.",
+                status if refused_before_processing(*status) => {
+                    "Retry later; if it repeats, check https://serper.betteruptime.com."
+                }
+                _ => {
+                    "The answer does not prove Serper refused the request before processing it, so the call may already have been billed and counts against the budget. Do not repeat it unchanged: call `usage` first, then retry later, and check https://serper.betteruptime.com if it repeats."
+                }
             },
             Self::RateLimited { .. } => {
                 "Lower the call rate or wait; Serper publishes no retry-after header."
@@ -393,6 +396,13 @@ impl Error {
         }
         chain
     }
+}
+
+const fn refused_before_processing(status: u16) -> bool {
+    matches!(
+        status,
+        300..=399 | 400 | 401 | 403 | 404 | 422 | 429 | 500 | 503
+    )
 }
 
 fn io_remedy(context: &str) -> &'static str {
@@ -606,9 +616,12 @@ mod tests {
             (upstream(401), false),
             (upstream(422), false),
             (upstream(429), true),
+            (upstream(408), false),
             (upstream(500), true),
             (upstream(501), false),
+            (upstream(502), false),
             (upstream(503), true),
+            (upstream(504), false),
             (
                 Error::RateLimited {
                     message: String::new(),
@@ -765,8 +778,8 @@ mod tests {
     }
 
     #[test]
-    fn a_server_error_is_unbilled() {
-        for status in [500, 502, 503, 504] {
+    fn a_server_error_that_refuses_the_request_is_unbilled_and_retryable() {
+        for status in [500, 503] {
             let error = Error::Upstream {
                 status,
                 message: String::new(),
@@ -774,6 +787,64 @@ mod tests {
             assert!(
                 error.is_unbilled(),
                 "status {status} must count as unbilled"
+            );
+            assert!(error.is_retryable(), "status {status} must be retryable");
+            assert!(
+                !error.remedy().contains("may already have been billed"),
+                "status {status}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_gateway_failure_or_request_timeout_may_have_been_billed() {
+        for status in [408, 501, 502, 504, 505, 511, 599] {
+            let error = Error::Upstream {
+                status,
+                message: String::new(),
+            };
+            assert!(
+                !error.is_unbilled(),
+                "status {status} may follow a billed request"
+            );
+            assert!(
+                !error.is_retryable(),
+                "status {status} must not invite a blind retry"
+            );
+            assert!(
+                error.remedy().contains("may already have been billed"),
+                "status {status}: {}",
+                error.remedy()
+            );
+            assert_eq!(error.code(), "ownserp.upstream_failed", "status {status}");
+        }
+    }
+
+    #[test]
+    fn an_unknown_client_error_status_may_have_been_billed() {
+        for status in [402, 405, 409, 410, 413, 418, 451, 499] {
+            let error = Error::Upstream {
+                status,
+                message: String::new(),
+            };
+            assert!(
+                !error.is_unbilled(),
+                "status {status} does not prove a refusal"
+            );
+            assert!(!error.is_retryable(), "status {status}");
+        }
+    }
+
+    #[test]
+    fn no_upstream_status_is_both_possibly_billed_and_retryable() {
+        for status in 100..=999 {
+            let error = Error::Upstream {
+                status,
+                message: String::new(),
+            };
+            assert!(
+                error.is_unbilled() || !error.is_retryable(),
+                "status {status} is possibly billed yet retryable"
             );
         }
     }

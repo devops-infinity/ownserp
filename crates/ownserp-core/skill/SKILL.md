@@ -78,7 +78,7 @@ Size the work to the question:
 - `scrape` reserves 10 credits against the budget and the ceiling before the call, whatever the page then costs.
 - `batch` costs three times the single price for each query, so 50 `search` queries cost 150 credits. Single calls cost a third as much; use `batch` only when the queries are known up front and one call matters more than the price.
 - `locations`, `resolve`, `status`, and `usage` are free.
-- A call that Serper answers with an error status, rate limits, refuses for spent credits, or that never connects is recorded at zero credits. A timeout, a cancel, or another network failure is recorded at the estimate, because Serper may have billed it.
+- A call that Serper refuses before processing it is recorded at zero credits: a redirect, a 400, 401, 403, 404, 422, 429, 500, or 503 status, a refusal for spent credits, or a connection that never opened. Any other status, such as a 408, 502, or 504, and a timeout, a cancel, or another network failure are recorded at the estimate, because Serper may have billed it.
 
 ## When a call fails
 
