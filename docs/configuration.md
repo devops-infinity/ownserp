@@ -50,6 +50,10 @@ Each entry lists the environment variable, the profile key, the flag, the defaul
   - Default: none, so `X-Forwarded-For` is ignored.
   - Bounds: each entry is an IP address or a CIDR range, such as `10.0.0.0/8` or `fd00::/16`. An IPv4 range needs a prefix of at least `/8`, and an IPv6 range at least `/16`, because a wider range lets any caller choose its own `X-Forwarded-For` address. A wider entry is refused with `ownserp.config_error`, and the message names the setting and the entry.
   - Any entry makes `serve --http` need a bearer token and `session_budget_credits`, even on a loopback bind, because a proxy brings callers from beyond this machine.
+- rate_limit_per_minute: how many requests one HTTP caller may send a minute.
+  - Environment variable: `OWNSERP_RATE_LIMIT_PER_MINUTE`. Profile key: `rate_limit_per_minute`. Flag: none.
+  - Default: `600`. Bounds: 0 to 100000, where `0` turns the limit off.
+  - The caller is the bearer token name, or the client address when no token is set. A caller may send one tenth of the rate at once, at least 10, before the rate applies. A request over the rate is refused with `429` and `ownserp.rate_limited`, plus `Retry-After`. It covers REST and MCP over HTTP, not the open probes, `/metrics`, or stdio. A client that sends more than 10 requests a second, such as a tight loop over `usage`, can meet it; raise the value or set `0` for such a client.
 - pack: the Serper credit pack, used only for dollar figures.
   - Environment variable: `OWNSERP_PACK`. Profile key: `pack`. Flag: `--pack`.
   - Default: `starter`.
@@ -107,6 +111,7 @@ bind = "127.0.0.1:8777"
 require_token = true
 allowed_hosts = ["serp.example.com", "127.0.0.1"]
 trusted_proxies = ["127.0.0.1/32"]
+rate_limit_per_minute = 600
 default_freshness = "month"
 ```
 

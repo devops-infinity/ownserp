@@ -57,6 +57,8 @@ After the cause, the message reads `the ledger's budget of <budget> credits woul
 
 Serper answered 429. The server does not retry it, and Serper sends no retry-after header. Wait, then send fewer calls, or check the balance on the Serper dashboard. Recorded at 0 credits. REST status 429. Retryable. Exit code 4.
 
+Over HTTP the same code also means this server's own rate limit refused the request before any tool ran: the caller sent more than `rate_limit_per_minute` requests a minute. The answer carries a `Retry-After` header and `retryAfterSecs` with the whole seconds until one more request is allowed, and `/metrics` counts it as `rateLimited`. Wait that long, or ask the operator to raise `OWNSERP_RATE_LIMIT_PER_MINUTE`, or set it to 0 to turn the limit off.
+
 ### `ownserp.auth_rate_limited`
 
 This client address sent five wrong tokens within 60 seconds and is locked for 30 seconds. Wait the seconds in `Retry-After`, then send a correct token. See Lockout, below. REST status 429. Retryable. Exit code 4.
@@ -95,7 +97,7 @@ The Serper account has no credits left. Top it up at https://serper.dev/dashboar
 
 ### `ownserp.upstream_failed`
 
-Serper or the network failed: a 5xx answer, another unexpected status, a redirect (which is never followed), a connection that never opened, or a network error after the request left. Call `status`, wait, and try once more. When it repeats, check https://serper.betteruptime.com. A 5xx other than 501 and a connection that never opened are retryable; another network error is not, because Serper may have billed it. REST status 502. Exit code 5.
+Serper or the network failed: a 5xx answer, another unexpected status, a redirect (which is never followed), a connection that never opened, or a network error after the request left. Call `status`, wait, and try once more. When it repeats, check https://serper.betteruptime.com. A 500, a 503, and a connection that never opened are retryable and recorded at 0 credits. A redirect or a 404 is recorded at 0 credits and is not retryable. Any other status, such as a 408, a 502 or 504 from a gateway in front of Serper, or another 4xx or 5xx, and a network error after the request left are not retryable: the call may already have been billed, so it is recorded at its estimate and counts against the budget, and the remedy says to call `usage` before you repeat it. REST status 502. Exit code 5.
 
 ### `ownserp.deadline_exceeded`
 
@@ -184,7 +186,7 @@ When both the file and `OWNSERP_BEARER_TOKENS` are set, the file wins and the va
 ### Lockout
 
 - Five wrong tokens from one address within 60 seconds lock it for 30 seconds. IPv6 addresses in one `/64` count as one.
-- The answer is `429` with `ownserp.auth_rate_limited` and the seconds left in `Retry-After`. A correct token still passes during the lock.
+- The answer is `429` with `ownserp.auth_rate_limited` and the seconds left in `Retry-After`. During the lock the server compares at most one token per second from that address, and a correct token on that request still passes. A real caller that shares the address may get a 429 for a second or two; wait one second and send it again.
 - Behind a reverse proxy without `trusted_proxies`, every client shares the proxy's address, so one bad client locks out all of them. Set `OWNSERP_TRUSTED_PROXIES` to the proxy address.
 - `/metrics` counts `auth.failures`, `auth.lockouts`, and `auth.lockedRefusals`.
 

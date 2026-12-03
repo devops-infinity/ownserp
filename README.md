@@ -424,7 +424,7 @@ Exit codes:
 
 The ledger lives at `$XDG_DATA_HOME/ownserp/ledger/calls.jsonl`, or `~/.local/share/ownserp/ledger/calls.jsonl`. On Windows it lives at `%LOCALAPPDATA%\ownserp\ledger\calls.jsonl`, and when `HOME` is set it follows the Unix path. A row holds the tool, the endpoint, a keyed hash of the arguments, estimated credits, actual credits when the response reports them, duration, status, bytes, and token counts. Query text is never written.
 
-A call that Serper rejects with a 4xx or 5xx status, answers with a rate limit, or answers with a redirect is recorded at zero credits, because nothing was billed. A timeout, a cancel, or a deadline is recorded at the estimate, because the request may have reached Serper and been billed. A paid call is sent again only when the connection could not be made, never after a 5xx or a timeout, so one call cannot be billed twice; the free `GET` lookups (`locations`, `status`, and the balance probe) also retry a 5xx. A REST or HTTP client that hangs up mid-call does not lose the row: the call is cancelled and recorded at the estimate.
+A call that Serper refuses before processing it is recorded at zero credits, because nothing was billed: a redirect, a 400, 401, 403, 404, 422, or 429 status, or a 500 or 503 status. Any other status, such as a 408, a 502 or 504 from a gateway in front of Serper, or another 4xx or 5xx, is recorded at the estimate and counts against the budget, because the request may have been processed and billed. A timeout, a cancel, or a deadline is recorded at the estimate, because the request may have reached Serper and been billed. A paid call is sent again only when the connection could not be made, never after a 5xx or a timeout, so one call cannot be billed twice; the free `GET` lookups (`locations`, `status`, and the balance probe) also retry a 5xx. A REST or HTTP client that hangs up mid-call does not lose the row: the call is cancelled and recorded at the estimate.
 
 ```sh
 ownserp audit verify
@@ -456,6 +456,7 @@ Environment variables:
 - `OWNSERP_REQUIRE_TOKEN`: `true` refuses to serve HTTP without a token, even on loopback.
 - `OWNSERP_ALLOWED_HOSTS`: comma-separated Host names HTTP mode accepts.
 - `OWNSERP_TRUSTED_PROXIES`: comma-separated IP addresses or CIDR ranges whose `X-Forwarded-For` is read.
+- `OWNSERP_RATE_LIMIT_PER_MINUTE`: the requests one HTTP caller may send a minute, 0 to 100000, default 600; 0 turns the limit off.
 - `OWNSERP_PACK`: the credit pack tier.
 - `OWNSERP_USD_PER_1K`: the dollar rate per 1,000 credits, for the custom pack.
 - `OWNSERP_CACHE_TTL_SECS`: the response cache lifetime; 0 keeps the cache off.
@@ -489,6 +490,7 @@ bind = "127.0.0.1:8777"
 require_token = false
 allowed_hosts = ["search.example.com"]
 trusted_proxies = ["127.0.0.1/32", "fd00::/16"]
+rate_limit_per_minute = 600
 request_timeout_secs = 30
 default_freshness = "year"
 auto_resolve_links = true
@@ -528,13 +530,14 @@ Routes:
 
 - `/healthz` and `/startupz` are open and answer `ok` while the process runs.
 - `/readyz` is open and answers `ready`, or 503 with a minimal problem body that carries only the code: `ownserp.auth_missing`, `ownserp.ledger_fault`, or `ownserp.shutting_down`. The detail goes to the log, at most once a minute, and to `/metrics`.
-- `/metrics` needs a token and reports calls per tool, routes, status classes, refused connections, authentication failures, per-caller counts, readiness with its detail, and the ledger. Every token can read every caller's counts.
+- `/metrics` needs a token and reports calls per tool, routes, status classes, refused connections, authentication failures, rate-limit refusals, per-caller counts, readiness with its detail, and the ledger. Every token can read every caller's counts.
 - `/v1/...` is the REST API, and needs a token.
 - Every other path is the MCP endpoint, and needs a token.
 
 Limits:
 
-- Lockout: 5 failed attempts that send a wrong token within 60 seconds lock that client address for 30 seconds, answered with `ownserp.auth_rate_limited` and `Retry-After`. IPv6 clients are counted per /64. A request that sends a correct token is still admitted while its address is locked.
+- Lockout: 5 failed attempts that send a wrong token within 60 seconds lock that client address for 30 seconds, answered with `ownserp.auth_rate_limited` and `Retry-After`. IPv6 clients are counted per /64. While the lock lasts, at most one token per second from that address is compared; a correct token on that request is still admitted, and every other request in that second gets the same 429 unchecked.
+- Rate: each caller, named by its token or by its client address when no token is set, may send `rate_limit_per_minute` requests a minute (default 600, with a burst of one tenth of that, at least 10) over REST and MCP. A request over it gets 429 with `ownserp.rate_limited` and `Retry-After`. `0` turns it off.
 - Connections: at most 256 open, and 16 per client address, counted per /64 for IPv6. Loopback peers and trusted proxies are exempt from the per-address cap. A refused connection gets 503 with `ownserp.busy`.
 - Requests: at most 128 in flight, health and metrics routes not counted. With more than one token, each caller may hold at most 112 of them, so one caller cannot take every slot.
 - Time: 10 seconds for the request header, 30 seconds for the body, and 30 seconds for a client that stops reading the response. On a keep-alive connection the header clock starts again when an answer is flushed, so an idle connection closes 10 seconds after its last answer. A call's deadline comes from `request_timeout_secs` and the retry count, and a call past it reports `ownserp.deadline_exceeded`.

@@ -145,9 +145,17 @@ Fix: drop the Authorization header from readiness probes. A monitor that read th
 
 Before: failed authentication was limited to 5 attempts per second.
 
-After: 5 wrong tokens within 60 seconds lock that client address for 30 seconds, answered with `ownserp.auth_rate_limited` and `Retry-After`. IPv6 clients are counted per /64. A request with a correct token is still admitted while its address is locked. Behind a proxy every client shares the proxy's address unless the proxy is listed in `OWNSERP_TRUSTED_PROXIES`.
+After: 5 wrong tokens within 60 seconds lock that client address for 30 seconds, answered with `ownserp.auth_rate_limited` and `Retry-After`. IPv6 clients are counted per /64. While the lock lasts, the server compares at most one bearer token per second from that address. A correct token on that request is still admitted, and every other request in that second gets the same 429 without its token being checked, so a real caller that shares a locked address may wait a second or two. Behind a proxy every client shares the proxy's address unless the proxy is listed in `OWNSERP_TRUSTED_PROXIES`.
 
-Fix: list your reverse proxy in `OWNSERP_TRUSTED_PROXIES`, so one client's mistakes do not lock every client. List the proxy's own address or a narrow range: an IPv4 range wider than `/8` or an IPv6 range wider than `/16`, such as `0.0.0.0/0` or `fd00::/8`, is refused at start. A trusted proxy also makes the server need a bearer token and a session budget; see Spending cap and token for a reachable server.
+Fix: list your reverse proxy in `OWNSERP_TRUSTED_PROXIES`, so one client's mistakes do not lock every client. List the proxy's own address or a narrow range: an IPv4 range wider than `/8` or an IPv6 range wider than `/16`, such as `0.0.0.0/0` or `fd00::/8`, is refused at start. A trusted proxy also makes the server need a bearer token and a session budget; see Spending cap and token for a reachable server. A client that retries on a 429 should honor `Retry-After` rather than retry at once.
+
+## Rate limit
+
+Before: an HTTP caller could send requests as fast as the 128 in-flight slots allowed.
+
+After: each caller, named by its bearer token or by its client address when no token is set, may send `rate_limit_per_minute` requests a minute over REST and MCP, 600 by default, with a burst of one tenth of the rate and at least 10. A request over it gets 429 with `ownserp.rate_limited` and a `Retry-After` header. The open probes, `/metrics`, and stdio are not limited. Without tokens, every local client shares the one bucket of the loopback address.
+
+Fix: a client that sends more than 10 requests a second, such as a tight loop over `usage` or `status`, should wait for `Retry-After` on a 429. To let such a client through, raise `OWNSERP_RATE_LIMIT_PER_MINUTE` or the `rate_limit_per_minute` profile key, up to 100000, or set it to 0 to turn the limit off, and restart the server.
 
 ## Exit codes
 
@@ -202,6 +210,14 @@ After: each process writes the credits it holds to `calls.reservations.jsonl` in
 - A damaged reservation file refuses paid calls with `ownserp.ledger_fault`. `ownserp audit verify` and `ownserp doctor` report it, and `ownserp audit verify` exits 1 for it. The new `ownserp audit clear-reservations --yes` deletes it under the ledger lock. `ownserp audit rotate` leaves the file in place, and `ownserp audit remove --yes` deletes it.
 
 Fix: none for a single process. When several servers or commands share one ledger, size `session_budget_credits` for all of them together, or give each its own `OWNSERP_LEDGER_DIR`. Run every process that shares a ledger at this version, because an older process neither writes nor reads the file. A script that lists or backs up the ledger folder sees `calls.reservations.jsonl`, and `calls.reservations.jsonl.tmp` while it is rewritten; neither needs a backup. A script that sums the credits of `calls.jsonl` counts `abandoned` rows as spent, and a script that reads the tool of each row expects the tools `abandoned` and `ledger`. A script that parsed the budget refusal for the text at its end reads the cause after `budget refused: ` instead.
+
+## Upstream failures that may have been billed
+
+Before: every upstream status from 300 up was recorded at 0 credits, and a 502, a 504, and every other 5xx but 501 answered `isRetryable: true`.
+
+After: only a redirect and a 400, 401, 403, 404, 422, 429, 500, or 503 status are recorded at 0 credits. Any other status, such as a 408 or a 502 or 504 from a gateway in front of Serper, is recorded at the estimate, counts against `session_budget_credits`, and answers `isRetryable: false` with a remedy that says the call may already have been billed.
+
+Fix: a client or script that retried a 502 or 504 because `isRetryable` was `true` calls `usage` first and decides whether to pay for a second attempt. Size `session_budget_credits` with room for failed calls that count as spent, and expect `calls.jsonl` rows with status `error:ownserp.upstream_failed` and `credits_actual` of `null` for those statuses.
 
 ## The resolve tool
 

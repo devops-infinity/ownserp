@@ -70,7 +70,8 @@ Every other route passes these checks, in this order:
 1. A request that carries an `Origin` header is refused with `403` and `ownserp.origin_refused`. Browsers send `Origin`, so the server never answers a web page.
 2. A `Host` header that is not on the allowed list is refused with `403` and `ownserp.host_refused`. So is a missing, malformed, or repeated `Host`.
 3. With bearer tokens set, a missing or wrong token is refused with `401` and `ownserp.unauthorized`, plus `WWW-Authenticate: Bearer`. A locked address is refused with `429` and `ownserp.auth_rate_limited`. See Lockout below.
-4. When the server is full, the request is refused with `503` and `ownserp.busy`, plus `Retry-After: 1`.
+4. A caller past its rate limit is refused with `429` and `ownserp.rate_limited`, plus a `Retry-After` header. See Rate limit below. `/metrics` is not rate limited.
+5. When the server is full, the request is refused with `503` and `ownserp.busy`, plus `Retry-After: 1`.
 
 The protected routes:
 
@@ -96,9 +97,19 @@ Every answer carries `X-Content-Type-Options: nosniff`, `Cache-Control: no-store
 
 - Five failed tokens from one client address within 60 seconds lock that address for 30 seconds. IPv6 addresses in one `/64` count as one.
 - Only a request that sends an `Authorization` header counts as a failure.
-- A locked address gets `429` with `ownserp.auth_rate_limited` and a `Retry-After` header with the seconds left. A correct token still passes.
+- A locked address gets `429` with `ownserp.auth_rate_limited` and a `Retry-After` header with the seconds left.
+- While the lock lasts, the server compares at most one bearer token per second from that address. Every other request in that second gets the same `429` and its token is not checked. A correct token on the compared request still passes, so a real caller that shares the address gets in within a second or two, and guessing is held to one try per second.
 - The server tracks at most 1,024 addresses and drops the oldest first.
 - Behind a reverse proxy, set `trusted_proxies`, or every client shares the proxy's address and one bad client locks out the rest.
+
+## Rate limit
+
+- Every request to a protected route except `/metrics`, REST and MCP alike, takes one token from its caller's bucket. The open probes take none. Stdio has no rate limit.
+- The caller is the bearer token name. Without tokens it is the client address, with IPv6 addresses in one `/64` counted as one.
+- `rate_limit_per_minute` sets the refill rate, 600 by default. A bucket holds one tenth of the rate, at least 10, so a caller may send that many requests at once before the rate applies. `0` turns the limit off.
+- A caller over its rate gets `429` with `ownserp.rate_limited`, `isRetryable: true`, and a `Retry-After` header with the whole seconds until one token refills. The body repeats it as `retryAfterSecs`.
+- The free tools (`status`, `locations`, `resolve`, `usage`) write a ledger row each, so this limit is what keeps one caller from filling the disk with them.
+- The server tracks at most 4,096 buckets. A full bucket is dropped first, because a new one starts full.
 
 ## Logs and the audit line
 
@@ -127,7 +138,8 @@ A refused connection is logged at most once every 10 seconds, and a `503` from `
 - `statusClasses`: answers counted by `1xx` to `5xx`.
 - `refusedConnections`: `overCap`, `perIpCap`, `headerTimeout`, `unanswered`, and `writeTimeout`.
 - `auth`: `failures`, `lockouts`, and `lockedRefusals`.
-- `callers`: per token name, `requests`, `refused`, and `toolCalls`.
+- `rateLimited`: requests refused by the rate limit.
+- `callers`: per token name, `requests`, `refused`, and `toolCalls`. `refused` counts every `429` and `503` the caller got, the rate limit included.
 - `readiness`: `ready`, and `problem` with the full error body when not ready.
 - `ledger`: `healthy`, `stale`, `calls`, `creditsSpent`, `tokensServed`, `tokensSaved`, `cacheHits`, `queued`, `queuedOldestSecs`, `lost`, `lostCredits`, and `reservations`. With a budget set it adds `budgetCredits`, `budgetRemaining`, `budgetHeldHere` (credits held by calls in flight in this process), and `budgetHeldElsewhere` (credits held by live claims of other processes on the same ledger). `budgetRemaining` subtracts the recorded credits, both held amounts, and the expired claims of other processes.
 - `ledger.reservations`: the reservation file's `state`, `absent`, `healthy`, or `damaged`. A healthy file adds `liveClaims`, `liveCredits`, `expiredClaims`, and `soonestExpirySecs`. A damaged one adds `reason` and `nextStep`.
