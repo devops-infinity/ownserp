@@ -31,37 +31,57 @@ const RECOVERY_INTERVAL: Duration = Duration::from_secs(2);
 const LEDGER_FILE: &str = "calls.jsonl";
 const ARGS_KEY_FILE: &str = "args.key";
 
+/// Ledger totals for one tool.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ToolTotals {
+    /// Calls recorded for the tool.
     pub calls: u64,
     pub(crate) credits: u64,
     pub(crate) tokens: u64,
     pub(crate) cache_hits: u64,
 }
 
+/// Ledger totals across every recorded call.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Totals {
+    /// Calls recorded.
     pub calls: u64,
+    /// Credits spent.
     pub credits: u64,
     pub(crate) tokens: u64,
     pub(crate) tokens_saved: u64,
+    /// Calls answered from the response cache.
     pub cache_hits: u64,
+    /// Totals for each tool, keyed by tool name.
     pub per_tool: BTreeMap<String, ToolTotals>,
 }
 
+/// One finished tool call, before it is written as a ledger row.
 #[derive(Debug, Clone, Default)]
 pub struct CallRecord {
+    /// Tool that made the call.
     pub tool: String,
+    /// Serper endpoint the call reached.
     pub endpoint: String,
+    /// Keyed hash of the call arguments, which keeps the arguments themselves out of the ledger.
     pub args_hash: String,
+    /// Credits the call was expected to cost before it ran.
     pub credits_estimated: u32,
+    /// Credits Serper reported for the call, when it reported them.
     pub credits_actual: Option<u32>,
+    /// Price multiplier for the call: 1 for a single call, higher for a batch.
     pub batch_multiplier: u32,
+    /// Time the call took, in milliseconds.
     pub duration_ms: u64,
+    /// Outcome of the call: "ok", "cache", or "error:" followed by the error code.
     pub status: String,
+    /// Size of the result, in bytes.
     pub response_bytes: u64,
+    /// Estimated tokens in the result, at four bytes per token.
     pub tokens: u64,
+    /// Estimated tokens that result shaping removed, at four bytes per token.
     pub tokens_saved: u64,
+    /// Whether the result came from the response cache.
     pub cache_hit: bool,
 }
 
@@ -95,8 +115,10 @@ impl From<CallStatus> for String {
     }
 }
 
+/// One hash-chained row of the cost ledger, as stored in calls.jsonl.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LedgerRow {
+    /// Position of the row in the chain.
     pub seq: u64,
     pub(crate) ts_unix: u64,
     pub(crate) tool: String,
@@ -113,6 +135,7 @@ pub struct LedgerRow {
     pub(crate) cache_hit: bool,
     #[serde(default, skip_serializing_if = "is_zero")]
     pub(crate) v: u64,
+    /// Hash of the previous row, which links this row into the chain.
     pub prev: String,
     pub(crate) hash: String,
 }
@@ -121,21 +144,31 @@ const fn is_zero(value: &u64) -> bool {
     *value == 0
 }
 
+/// Health of the ledger file, as an inspection reports it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 #[non_exhaustive]
 pub enum LedgerState {
+    /// No ledger file exists yet.
     Absent,
+    /// The hash chain verifies.
     Healthy,
+    /// The final line is cut short and every complete row verifies.
     RepairableTail,
+    /// A row fails the hash chain check.
     DamagedChain,
+    /// A newer ownserp release wrote the file, so this binary cannot read it.
     NewerFormat,
+    /// The file is not an ownserp ledger.
     Foreign,
+    /// The path is a link, a directory, or a file this user cannot read and write.
     NotRegular,
+    /// Another process held the ledger lock past the wait limit.
     Busy,
 }
 
 impl LedgerState {
+    /// Every state, in declaration order.
     pub const ALL: &'static [Self] = &[
         Self::Absent,
         Self::Healthy,
@@ -147,6 +180,7 @@ impl LedgerState {
         Self::Busy,
     ];
 
+    /// Name of the state in snake_case, as shown in reports.
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Absent => "absent",
@@ -160,10 +194,12 @@ impl LedgerState {
         }
     }
 
+    /// Whether calls can still be recorded in this state.
     pub const fn is_usable(self) -> bool {
         matches!(self, Self::Absent | Self::Healthy | Self::RepairableTail)
     }
 
+    /// What the operator should do about this state.
     pub const fn next_step(self) -> &'static str {
         match self {
             Self::Absent => "Nothing to do: the first recorded call creates the ledger.",
@@ -196,13 +232,20 @@ impl fmt::Display for LedgerState {
     }
 }
 
+/// Result of inspecting a ledger file.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct LedgerInspection {
+    /// Health of the file.
     pub state: LedgerState,
+    /// Number of rows the inspection counted.
     pub rows: u64,
+    /// What the inspection found, in plain words.
     pub detail: String,
+    /// What the operator should do next.
     pub next_step: String,
+    /// Rows recorded for calls whose process stopped before they finished.
     pub abandoned_rows: u64,
+    /// Credits held by the abandoned rows.
     pub abandoned_credits: u64,
 }
 
@@ -224,6 +267,7 @@ impl LedgerInspection {
         self
     }
 
+    /// Sentence about the abandoned rows and their credits, or None when there are none.
     pub fn abandoned_text(&self) -> Option<String> {
         (self.abandoned_rows > 0).then(|| {
             format!(
@@ -234,23 +278,34 @@ impl LedgerInspection {
     }
 }
 
+/// Health of the reservation file that shares held credits between ownserp processes.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum ReservationState {
+    /// No reservation file exists, so no process holds credits.
     Absent,
+    /// The file reads cleanly.
     Healthy {
+        /// Claims held by running processes.
         live_claims: usize,
+        /// Credits the live claims hold.
         live_credits: u64,
+        /// Claims not renewed in time, waiting to be recorded as abandoned rows.
         expired_claims: usize,
+        /// Seconds until the soonest live claim expires unless its process renews it.
         soonest_expiry_secs: Option<u64>,
     },
+    /// The file cannot be read.
     Damaged {
+        /// Why the file could not be read.
         reason: String,
+        /// Path of the damaged file.
         path: PathBuf,
     },
 }
 
 impl ReservationState {
+    /// Name of the state, as shown in reports.
     pub const fn as_str(&self) -> &'static str {
         match self {
             Self::Absent => "absent",
@@ -259,10 +314,12 @@ impl ReservationState {
         }
     }
 
+    /// Whether paid calls can still reserve credits in this state.
     pub const fn is_usable(&self) -> bool {
         !matches!(self, Self::Damaged { .. })
     }
 
+    /// What the operator should do about this state.
     pub const fn next_step(&self) -> &'static str {
         match self {
             Self::Absent => "Nothing to do: no process holds a reservation.",
@@ -275,6 +332,7 @@ impl ReservationState {
         }
     }
 
+    /// What the reservation file holds, in plain words.
     pub fn detail(&self) -> String {
         match self {
             Self::Absent => {
@@ -304,13 +362,17 @@ impl ReservationState {
     }
 }
 
+/// Health of both the ledger chain and the reservation file.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LedgerCheck {
+    /// Inspection of the hash chain.
     pub chain: LedgerInspection,
+    /// Health of the reservation file.
     pub reservations: ReservationState,
 }
 
 impl LedgerCheck {
+    /// Whether both the chain and the reservation file allow calls to be recorded.
     pub const fn is_usable(&self) -> bool {
         self.chain.state.is_usable() && self.reservations.is_usable()
     }
@@ -427,6 +489,7 @@ impl BudgetView {
     }
 }
 
+/// Append-only, hash-chained log of every tool call, locked so several processes can share it.
 #[derive(Clone, Debug)]
 pub struct Ledger {
     inner: Arc<Inner>,
@@ -458,6 +521,7 @@ impl Drop for Hold {
     }
 }
 
+/// Credits held against the session budget for a call in flight; released when dropped.
 #[derive(Clone)]
 pub struct Reservation {
     hold: Arc<Hold>,
@@ -480,6 +544,7 @@ impl Reservation {
     }
 }
 
+/// Ledger row ready to write; if dropped unwritten, it waits in the write queue.
 #[derive(Debug)]
 pub struct PendingRow {
     ledger: Ledger,
@@ -509,6 +574,7 @@ impl Drop for PendingRow {
 }
 
 impl Ledger {
+    /// Opens the ledger at the path, creating it when absent and trimming a partial final line.
     pub fn open(path: impl Into<PathBuf>) -> Result<Self> {
         Self::open_within(path, LOCK_WAIT_LIMIT)
     }
@@ -537,18 +603,22 @@ impl Ledger {
         Ok(Self { inner })
     }
 
+    /// Reports the health of the ledger file without changing it.
     pub fn inspect(path: &Path) -> LedgerInspection {
         maintenance::inspect_within(path, LOCK_WAIT_LIMIT)
     }
 
+    /// Reports the health of the reservation file beside the ledger.
     pub fn inspect_reservations(path: &Path) -> ReservationState {
         maintenance::inspect_reservations(path, Timing::STANDARD)
     }
 
+    /// Credits held by expired claims in the reservation file, or None when it cannot be read.
     pub fn expired_reservation_credits(path: &Path) -> Option<u64> {
         maintenance::expired_credits(path, Timing::STANDARD)
     }
 
+    /// Inspects both the ledger chain and the reservation file.
     pub fn check(path: &Path) -> LedgerCheck {
         LedgerCheck {
             chain: Self::inspect(path),
@@ -556,6 +626,7 @@ impl Ledger {
         }
     }
 
+    /// Writes the record as a new row and returns the row.
     pub fn append(&self, record: CallRecord) -> Result<LedgerRow> {
         self.append_reserved(record, None)
     }
@@ -568,6 +639,7 @@ impl Ledger {
         self.pending_row(record, reservation).write()
     }
 
+    /// Prepares a row for the record; writing it releases the reservation.
     pub fn pending_row(&self, record: CallRecord, reservation: Option<Reservation>) -> PendingRow {
         PendingRow {
             ledger: self.clone(),
@@ -593,6 +665,7 @@ impl Ledger {
         outcome
     }
 
+    /// Holds credits for a call; refuses when the hold would pass the budget or the ledger is unhealthy.
     pub fn reserve(&self, credits: u32, budget: u64) -> Result<Reservation> {
         if !self.recover_if_unhealthy() {
             return Err(Error::Ledger(self.unhealthy_refusal()));
@@ -641,6 +714,7 @@ impl Ledger {
         )
     }
 
+    /// Retries queued writes when the ledger is unhealthy and a retry is due; returns whether it is healthy.
     pub fn recover_if_unhealthy(&self) -> bool {
         if self.healthy() {
             return true;
@@ -657,6 +731,7 @@ impl Ledger {
         self.inner.committed_from(self.snapshot().credits)
     }
 
+    /// Credits in rows that wait in the write queue.
     pub fn queued_credits(&self) -> u64 {
         self.inner.queued_credits()
     }
@@ -665,6 +740,7 @@ impl Ledger {
         self.inner.queued_oldest_secs()
     }
 
+    /// Totals across every row in the current chain.
     pub fn totals(&self) -> Result<Totals> {
         self.inner
             .with_chain(false, self.inner.deadline(), |chain, _| {
@@ -676,10 +752,12 @@ impl Ledger {
         self.inner.snapshot()
     }
 
+    /// Credits this process holds for calls in flight.
     pub fn pending(&self) -> u64 {
         self.inner.pending_credits()
     }
 
+    /// Whether the ledger can record calls and check the budget right now.
     pub fn healthy(&self) -> bool {
         self.inner.is_healthy()
     }
@@ -696,6 +774,7 @@ impl Ledger {
         }
     }
 
+    /// Rows this process could not write.
     pub fn lost(&self) -> u64 {
         self.inner.lost()
     }
@@ -704,14 +783,17 @@ impl Ledger {
         self.inner.lost_credits()
     }
 
+    /// Rows that wait in the write queue.
     pub fn queued(&self) -> u64 {
         self.inner.queued_len() as u64
     }
 
+    /// Path of the ledger file.
     pub fn path(&self) -> &Path {
         self.inner.path()
     }
 
+    /// Writes every queued row; fails when any work is left unfinished.
     pub fn flush(&self) -> Result<()> {
         if !self.inner.has_work() {
             return Ok(());
@@ -725,10 +807,12 @@ impl Ledger {
     }
 }
 
+/// Path of the ledger file inside the ledger directory.
 pub fn ledger_file_path(ledger_dir: &Path) -> PathBuf {
     ledger_dir.join(LEDGER_FILE)
 }
 
+/// Path of the key file that keys the argument hashes.
 pub fn args_key_path(ledger_dir: &Path) -> PathBuf {
     ledger_dir.join(ARGS_KEY_FILE)
 }

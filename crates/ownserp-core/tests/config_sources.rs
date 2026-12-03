@@ -1,3 +1,4 @@
+//! Tests that each setting reports the source that set it.
 #![allow(
     clippy::expect_used,
     clippy::panic,

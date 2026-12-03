@@ -2,12 +2,14 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 const SECONDS_PER_DAY: u64 = 86_400;
 
+/// Current time in Unix seconds, or 0 when the clock reads before 1970.
 pub fn unix_now() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |elapsed| elapsed.as_secs())
 }
 
+/// Formats Unix seconds as an RFC 3339 timestamp in UTC.
 pub fn rfc3339(seconds: u64) -> String {
     let days = i64::try_from(seconds / SECONDS_PER_DAY).unwrap_or_default();
     let clock = seconds % SECONDS_PER_DAY;

@@ -8,6 +8,7 @@ use super::{OwnserpHandler, shutdown_signal};
 use crate::config::Settings;
 use crate::error::{Error, Result};
 
+/// Serves MCP over stdin and stdout until the client disconnects or a shutdown signal arrives.
 pub async fn serve_stdio(settings: Settings) -> Result<()> {
     let deadline = crate::client::call_deadline(settings.request_timeout_secs());
     let handler = OwnserpHandler::start(settings, deadline).await?;

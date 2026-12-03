@@ -1,3 +1,4 @@
+//! Tests for the REST routes and their problem responses.
 #![allow(
     clippy::unwrap_used,
     clippy::expect_used,

@@ -14,6 +14,7 @@ pub(crate) use sections::{SearchSections, search_sections};
 
 use crate::text::cap;
 
+/// Largest serialized result one call returns, in bytes.
 pub const MAX_RESULT_BYTES: usize = 262_144;
 pub(crate) const MAX_SCRAPE_CHARS: usize = 200_000;
 const STANDARD_FIELD_CHARS: usize = 300;

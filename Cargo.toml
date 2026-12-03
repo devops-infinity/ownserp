@@ -74,6 +74,7 @@ unsafe_code = "forbid"
 unreachable_pub = "deny"
 unused_must_use = "deny"
 missing_debug_implementations = "warn"
+missing_docs = "warn"
 
 [workspace.lints.clippy]
 all = { level = "deny", priority = -1 }

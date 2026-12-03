@@ -1,3 +1,4 @@
+//! Tests for removing, inspecting, and rotating ledger files.
 #![allow(
     clippy::unwrap_used,
     clippy::expect_used,

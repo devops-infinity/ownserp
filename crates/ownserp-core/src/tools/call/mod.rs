@@ -23,6 +23,7 @@ use crate::tools::specs::{self, ToolKind};
 
 use arguments::parse;
 
+/// Shared state for running tools: the Serper client, the settings, the ledger, and the response cache.
 pub struct ToolContext {
     pub(crate) client: SerperClient,
     pub(crate) settings: Settings,
@@ -32,6 +33,7 @@ pub struct ToolContext {
 }
 
 impl ToolContext {
+    /// Builds the context and opens the ledger, the response cache, and the argument hash key.
     pub fn new(settings: Settings) -> Result<Self> {
         let client = SerperClient::new(&settings)?;
         Self::assemble(settings, client)
@@ -80,6 +82,7 @@ impl std::fmt::Debug for ToolContext {
     }
 }
 
+/// Runs one tool by name; a failure comes back as a structured error result.
 pub async fn call(
     ctx: &ToolContext,
     tool_name: &str,

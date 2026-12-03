@@ -1,3 +1,4 @@
+//! Property tests for the ledger chain, rotation, and text sanitizing.
 #![allow(
     clippy::unwrap_used,
     clippy::expect_used,

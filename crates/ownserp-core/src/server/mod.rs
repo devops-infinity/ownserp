@@ -43,6 +43,7 @@ const INSTRUCTIONS: &str = "Every tool here calls the Serper.dev search API and 
 const PROTOCOL_VERSIONS: &[ProtocolVersion] =
     &[ProtocolVersion::V_2026_07_28, ProtocolVersion::V_2025_11_25];
 
+/// Call counters for the metrics route.
 #[derive(Debug, Default)]
 pub struct Metrics {
     calls: AtomicU64,
@@ -81,6 +82,7 @@ impl Metrics {
         *count = count.saturating_add(1);
     }
 
+    /// Total calls, failed calls, and calls in flight.
     pub fn snapshot(&self) -> (u64, u64, i64) {
         (
             self.calls.load(Ordering::Relaxed),
@@ -98,6 +100,7 @@ pub(crate) fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
+/// MCP server handler that lists the tools and runs each call.
 #[derive(Clone)]
 pub struct OwnserpHandler {
     context: Arc<ToolContext>,
@@ -110,6 +113,7 @@ pub struct OwnserpHandler {
 }
 
 impl OwnserpHandler {
+    /// Builds a handler from the settings, with no overall deadline per call.
     pub fn new(settings: Settings) -> Result<Self> {
         Self::with_deadline(settings, None)
     }
@@ -210,10 +214,12 @@ impl OwnserpHandler {
         )
     }
 
+    /// Tools this handler serves.
     pub fn tools(&self) -> &[Tool] {
         &self.tools
     }
 
+    /// Shared call counters.
     pub fn metrics(&self) -> Arc<Metrics> {
         Arc::clone(&self.metrics)
     }
@@ -362,6 +368,7 @@ impl ServerHandler for OwnserpHandler {
 }
 
 impl OwnserpHandler {
+    /// Runs a tool call with no caller identity and returns the MCP result.
     pub async fn invoke(
         &self,
         name: &str,
@@ -372,6 +379,7 @@ impl OwnserpHandler {
             .await
     }
 
+    /// Runs a tool call and writes an audit record for the caller.
     pub async fn invoke_with(
         &self,
         identity: &CallIdentity,

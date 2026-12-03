@@ -173,11 +173,13 @@ impl<'a> Resolver<'a> {
 }
 
 impl Settings {
+    /// Resolves the settings from the flags, the process environment, the profile, and the OS keychain.
     pub fn load(overrides: Overrides) -> Result<Self> {
         checked_process_env()?;
         Self::load_with(overrides, process_env)
     }
 
+    /// Resolves the settings with a custom environment lookup.
     pub fn load_with<F>(overrides: Overrides, env: F) -> Result<Self>
     where
         F: Fn(&str) -> Option<String>,
@@ -185,6 +187,7 @@ impl Settings {
         Self::load_with_keychain(overrides, env, keychain_get)
     }
 
+    /// Resolves the settings with a custom environment lookup and keychain reader.
     pub fn load_with_keychain<F, K>(overrides: Overrides, env: F, keychain: K) -> Result<Self>
     where
         F: Fn(&str) -> Option<String>,
@@ -193,11 +196,13 @@ impl Settings {
         Self::build(overrides, &env, keychain, None)
     }
 
+    /// Resolves only the ledger directory, without reading the API key.
     pub fn ledger_dir_only(overrides: Overrides) -> Result<PathBuf> {
         checked_process_env()?;
         Self::ledger_dir_only_with(overrides, process_env)
     }
 
+    /// Resolves only the ledger directory, with a custom environment lookup.
     pub fn ledger_dir_only_with<F>(overrides: Overrides, env: F) -> Result<PathBuf>
     where
         F: Fn(&str) -> Option<String>,
@@ -210,11 +215,13 @@ impl Settings {
         ledger_dir(&mut resolver, None, &env, profile.ledger_dir)
     }
 
+    /// Resolves the token store path and the names of the static bearer tokens.
     pub fn token_sources(overrides: Overrides) -> Result<TokenSources> {
         checked_process_env()?;
         Self::token_sources_with(overrides, process_env)
     }
 
+    /// Resolves the token sources with a custom environment lookup.
     pub fn token_sources_with<F>(mut overrides: Overrides, env: F) -> Result<TokenSources>
     where
         F: Fn(&str) -> Option<String>,
@@ -241,11 +248,13 @@ impl Settings {
         })
     }
 
+    /// Resolves the settings, replacing each invalid value with its default; returns the settings and the problems found.
     pub fn load_tolerant(overrides: Overrides) -> Result<(Self, Vec<String>)> {
         checked_process_env()?;
         Self::load_tolerant_with(overrides, process_env)
     }
 
+    /// Tolerant load with a custom environment lookup.
     pub fn load_tolerant_with<F>(overrides: Overrides, env: F) -> Result<(Self, Vec<String>)>
     where
         F: Fn(&str) -> Option<String>,
@@ -253,6 +262,7 @@ impl Settings {
         Self::load_tolerant_with_keychain(overrides, env, keychain_get)
     }
 
+    /// Tolerant load with a custom environment lookup and keychain reader.
     pub fn load_tolerant_with_keychain<F, K>(
         overrides: Overrides,
         env: F,

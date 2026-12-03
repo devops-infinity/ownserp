@@ -1,3 +1,4 @@
+//! Tests the result types and the tool contract against recorded Serper payloads.
 #![allow(
     clippy::unwrap_used,
     clippy::expect_used,

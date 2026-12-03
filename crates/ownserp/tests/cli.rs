@@ -1,3 +1,4 @@
+//! Tests for the ownserp command line.
 #![allow(
     clippy::unwrap_used,
     clippy::expect_used,

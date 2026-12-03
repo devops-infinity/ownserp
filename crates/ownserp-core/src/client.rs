@@ -25,6 +25,7 @@ const ACCOUNT_PATH: &str = "/account";
 const API_KEY_HEADER: &str = "X-API-KEY";
 const SCRUBBED_KEY: &str = "[redacted]";
 
+/// HTTP client for the Serper API that attaches the API key and applies the request timeouts.
 #[derive(Clone)]
 pub struct SerperClient {
     http: reqwest::Client,
@@ -55,6 +56,7 @@ impl std::fmt::Debug for SerperClient {
 }
 
 impl SerperClient {
+    /// Builds a client from the API key and the request timeout in the settings.
     pub fn new(settings: &Settings) -> Result<Self> {
         let http = reqwest::Client::builder()
             .timeout(Duration::from_secs(settings.request_timeout_secs()))
@@ -195,6 +197,7 @@ impl SerperClient {
         Duration::from_secs(endpoint.request_timeout_secs(self.request_timeout_secs))
     }
 
+    /// Reads the Serper health route; returns its JSON body, or None when the probe fails or is cancelled.
     pub async fn health(&self, cancellation: &CancellationToken) -> Option<Value> {
         let url = format!("{}{HEALTH_PATH}", self.base_for(Host::Api));
         let request = self
@@ -208,6 +211,7 @@ impl SerperClient {
         probe_body(response, "health").await
     }
 
+    /// Asks Serper for the account; returns the HTTP status and the credit balance when the body names one, or None when no key is set or the probe fails.
     pub async fn account_probe(
         &self,
         cancellation: &CancellationToken,

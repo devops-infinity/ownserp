@@ -1,3 +1,4 @@
+//! Property tests for reading bearer tokens from the environment and the token file.
 #![allow(
     clippy::unwrap_used,
     clippy::expect_used,

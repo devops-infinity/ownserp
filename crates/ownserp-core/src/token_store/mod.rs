@@ -15,6 +15,7 @@ pub(crate) use live::{LiveTokens, name_clash_message};
 
 pub(crate) const TOKEN_PREFIX: &str = "ownserp_";
 pub(crate) const TOKEN_STORE_FILE: &str = "tokens.json";
+/// Longest lifetime a managed token may have, in days.
 pub const MAX_EXPIRY_DAYS: u32 = 3650;
 const ID_BYTES: usize = 4;
 const SECRET_BYTES: usize = 32;
@@ -24,16 +25,21 @@ const BASE64URL: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvw
 
 type Digest32 = [u8; DIGEST_BYTES];
 
+/// Whether a managed token can still be used.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "lowercase")]
 #[non_exhaustive]
 pub enum TokenStatus {
+    /// Neither revoked nor expired.
     Active,
+    /// Past its expiry time.
     Expired,
+    /// Revoked by the operator.
     Revoked,
 }
 
 impl TokenStatus {
+    /// Lowercase name of the status, as shown in listings.
     pub const fn label(self) -> &'static str {
         match self {
             Self::Active => "active",
@@ -43,6 +49,7 @@ impl TokenStatus {
     }
 }
 
+/// Managed bearer token as kept in the store; holds a digest, never the secret.
 #[derive(Clone, PartialEq, Eq)]
 pub struct StoredToken {
     id: String,
@@ -54,26 +61,32 @@ pub struct StoredToken {
 }
 
 impl StoredToken {
+    /// Short identifier that is also part of the token text.
     pub fn id(&self) -> &str {
         &self.id
     }
 
+    /// Name the operator gave the token.
     pub fn name(&self) -> &str {
         &self.name
     }
 
+    /// Creation time, in Unix seconds.
     pub const fn created_at(&self) -> u64 {
         self.created_at
     }
 
+    /// Expiry time in Unix seconds, or None when the token never expires.
     pub const fn expires_at(&self) -> Option<u64> {
         self.expires_at
     }
 
+    /// Revocation time in Unix seconds, when the token was revoked.
     pub const fn revoked_at(&self) -> Option<u64> {
         self.revoked_at
     }
 
+    /// Status of the token at the given Unix time.
     pub fn status(&self, now: u64) -> TokenStatus {
         if self.revoked_at.is_some() {
             TokenStatus::Revoked
@@ -84,6 +97,7 @@ impl StoredToken {
         }
     }
 
+    /// Whether an active token expires within the given number of seconds.
     pub fn expires_within(&self, now: u64, seconds: u64) -> bool {
         self.status(now) == TokenStatus::Active
             && self
@@ -109,6 +123,7 @@ impl std::fmt::Debug for StoredToken {
     }
 }
 
+/// Managed bearer tokens read from the token store file.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct TokenStore {
     tokens: Vec<StoredToken>,
@@ -122,22 +137,27 @@ pub(crate) enum StoreVerdict {
 }
 
 impl TokenStore {
+    /// Reads the token store at the path.
     pub fn load(path: &Path) -> Result<Self> {
         file::read_store(path)
     }
 
+    /// Every token in the store, usable or not.
     pub fn tokens(&self) -> &[StoredToken] {
         &self.tokens
     }
 
+    /// Whether the store holds no tokens.
     pub fn is_empty(&self) -> bool {
         self.tokens.is_empty()
     }
 
+    /// Token with this ID or name.
     pub fn find(&self, id_or_name: &str) -> Option<&StoredToken> {
         self.tokens.iter().find(|token| token.matches(id_or_name))
     }
 
+    /// Number of active tokens at the given Unix time.
     pub fn usable(&self, now: u64) -> usize {
         self.tokens
             .iter()
@@ -177,16 +197,19 @@ impl TokenStore {
     }
 }
 
+/// Newly created token: its store entry and the secret, which is shown only once.
 pub struct CreatedToken {
     entry: StoredToken,
     token: SecretString,
 }
 
 impl CreatedToken {
+    /// Store entry for the new token.
     pub const fn entry(&self) -> &StoredToken {
         &self.entry
     }
 
+    /// Secret token text to hand to the caller.
     pub const fn token(&self) -> &SecretString {
         &self.token
     }
@@ -202,14 +225,19 @@ impl std::fmt::Debug for CreatedToken {
     }
 }
 
+/// Outcome of revoking a token.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum Revocation {
+    /// The token is now revoked.
     Revoked(StoredToken),
+    /// The token was revoked earlier and is left as it was.
     AlreadyRevoked(StoredToken),
+    /// No token has that ID or name.
     NotFound,
 }
 
+/// Creates a named token in the store and returns it with its secret; refuses a name already in use.
 pub fn create_token(
     path: &Path,
     name: &str,
@@ -251,6 +279,7 @@ pub fn create_token(
     })
 }
 
+/// Marks the token with this ID or name as revoked at the given Unix time.
 pub fn revoke_token(path: &Path, id_or_name: &str, now: u64) -> Result<Revocation> {
     if !path_holds_file(path)? {
         return Ok(Revocation::NotFound);
@@ -267,6 +296,7 @@ pub fn revoke_token(path: &Path, id_or_name: &str, now: u64) -> Result<Revocatio
     })
 }
 
+/// Deletes the token with this ID or name and returns it, or None when no token matches.
 pub fn remove_token(path: &Path, id_or_name: &str) -> Result<Option<StoredToken>> {
     if !path_holds_file(path)? {
         return Ok(None);

@@ -23,6 +23,7 @@ use crate::tools::specs::{ToolKind, ToolSpec};
 
 const MAX_RESULT_SIZE_KEY: &str = "anthropic/maxResultSizeChars";
 
+/// MCP definitions of the tools these settings enable.
 pub fn definitions(settings: &Settings) -> Result<Vec<Tool>> {
     specs::enabled_specs(settings)
         .into_iter()
@@ -30,6 +31,7 @@ pub fn definitions(settings: &Settings) -> Result<Vec<Tool>> {
         .collect()
 }
 
+/// MCP definitions of every tool, enabled or not.
 pub fn catalog() -> Result<Vec<Tool>> {
     specs::SPECS.iter().map(build_tool).collect()
 }

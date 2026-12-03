@@ -55,6 +55,7 @@ fn trimmed(out: String) -> String {
     }
 }
 
+/// Drops invisible and control characters, turns line breaks and tabs into spaces, collapses repeated spaces, and trims the ends.
 pub fn sanitize(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut last_space = false;

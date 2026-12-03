@@ -1,3 +1,4 @@
+//! Property tests that client error bodies never carry a directory or a URL query.
 #![allow(
     clippy::unwrap_used,
     clippy::expect_used,

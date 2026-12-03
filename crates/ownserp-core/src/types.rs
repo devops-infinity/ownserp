@@ -1,4 +1,6 @@
-use schemars::JsonSchema;
+use std::borrow::Cow;
+
+use schemars::{JsonSchema, Schema, SchemaGenerator, json_schema};
 use serde::{Deserialize, Serialize};
 
 use crate::error::Error;
@@ -120,21 +122,46 @@ impl From<LocationQuery> for String {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+/// How recent search results must be.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[non_exhaustive]
 pub enum TimeFilter {
+    /// Results from the past hour.
     #[serde(rename = "qdr:h")]
     Hour,
+    /// Results from the past day.
     #[serde(rename = "qdr:d")]
     Day,
+    /// Results from the past week.
     #[serde(rename = "qdr:w")]
     Week,
+    /// Results from the past month.
     #[serde(rename = "qdr:m")]
     Month,
+    /// Results from the past year.
     #[serde(rename = "qdr:y")]
     Year,
+    /// Results from any time.
     #[serde(rename = "all")]
     All,
+}
+
+// Hand-written so the variant docs stay out of the served schema.
+impl JsonSchema for TimeFilter {
+    fn schema_name() -> Cow<'static, str> {
+        Cow::Borrowed("TimeFilter")
+    }
+
+    fn schema_id() -> Cow<'static, str> {
+        Cow::Borrowed(concat!(module_path!(), "::TimeFilter"))
+    }
+
+    fn json_schema(_generator: &mut SchemaGenerator) -> Schema {
+        json_schema!({
+            "type": "string",
+            "enum": ["qdr:h", "qdr:d", "qdr:w", "qdr:m", "qdr:y", "all"]
+        })
+    }
 }
 
 impl TimeFilter {
@@ -192,15 +219,21 @@ pub(crate) enum TextMode {
     Full,
 }
 
+/// Serper credit pack, which sets the price per 1,000 credits.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema, Default)]
 #[serde(rename_all = "lowercase")]
 #[non_exhaustive]
 pub enum PackTier {
+    /// 1.00 US dollars per 1,000 credits.
     #[default]
     Starter,
+    /// 0.75 US dollars per 1,000 credits.
     Standard,
+    /// 0.50 US dollars per 1,000 credits.
     Scale,
+    /// 0.30 US dollars per 1,000 credits.
     Ultimate,
+    /// Price set by the usd_per_1k setting.
     Custom,
 }
 
@@ -216,11 +249,15 @@ impl PackTier {
     }
 }
 
+/// Where the Serper API key came from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum ApiKeySource {
+    /// The SERPER_API_KEY environment variable.
     Environment,
+    /// The OS keychain.
     Keychain,
+    /// No key was found.
     Missing,
 }
 

@@ -8,6 +8,7 @@ const SAMPLED_FLAG: u8 = 1;
 const CURRENT_VERSION: &str = "00";
 const INVALID_VERSION: &str = "ff";
 
+/// W3C trace context parsed from a traceparent header.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TraceContext {
     trace_id: String,
@@ -16,6 +17,7 @@ pub struct TraceContext {
 }
 
 impl TraceContext {
+    /// Parses a traceparent header value; returns None when it is not valid.
     #[must_use]
     pub fn from_traceparent(value: &str) -> Option<Self> {
         let mut fields = value.trim().split('-');
@@ -41,21 +43,25 @@ impl TraceContext {
         })
     }
 
+    /// Trace ID as 32 lowercase hex characters.
     #[must_use]
     pub fn trace_id(&self) -> &str {
         &self.trace_id
     }
 
+    /// ID of the caller's span as 16 lowercase hex characters.
     #[must_use]
     pub fn parent_id(&self) -> &str {
         &self.parent_id
     }
 
+    /// Whether the caller marked the trace as sampled.
     #[must_use]
     pub const fn is_sampled(&self) -> bool {
         self.is_sampled
     }
 
+    /// Traceparent value for a child span with the given span ID.
     #[must_use]
     pub fn child_traceparent(&self, span_id: &str) -> String {
         let flags = if self.is_sampled { "01" } else { "00" };

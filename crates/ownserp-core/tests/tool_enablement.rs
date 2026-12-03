@@ -1,3 +1,4 @@
+//! Tests that unknown and disabled tools answer the same way over MCP and REST.
 #![allow(
     clippy::unwrap_used,
     clippy::expect_used,

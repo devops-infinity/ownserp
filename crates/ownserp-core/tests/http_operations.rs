@@ -1,3 +1,4 @@
+//! Tests for the HTTP server's metrics, rate limits, and operations routes.
 #![allow(
     clippy::unwrap_used,
     clippy::expect_used,

@@ -36,22 +36,35 @@ const TOKEN_STORE_ENV: &str = "OWNSERP_TOKEN_STORE";
 const SESSION_BUDGET_ENV: &str = "OWNSERP_SESSION_BUDGET_CREDITS";
 const PER_CALL_CEILING_ENV: &str = "OWNSERP_PER_CALL_CREDIT_CEILING";
 
+/// Settings given as command-line flags; each one wins over the environment and the profile.
 #[derive(Debug, Clone, Default)]
 pub struct Overrides {
+    /// Serve Streamable HTTP instead of stdio.
     pub http: Option<bool>,
+    /// Address and port the HTTP server listens on.
     pub bind: Option<String>,
+    /// Path of the TOML profile file.
     pub profile: Option<PathBuf>,
+    /// Directory that holds the cost ledger.
     pub ledger_dir: Option<PathBuf>,
+    /// Serper credit pack, which sets the price per 1,000 credits.
     pub pack: Option<PackTier>,
+    /// How long a cached response stays fresh, in seconds.
     pub cache_ttl_secs: Option<u64>,
+    /// Turns on the batch search tool.
     pub enable_batch: Option<bool>,
+    /// File that lists the static bearer tokens for HTTP callers.
     pub bearer_token_file: Option<PathBuf>,
+    /// Path of the managed bearer token store.
     pub token_store: Option<PathBuf>,
 }
 
+/// Where bearer tokens come from: the managed store and the static tokens.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TokenSources {
+    /// Path of the managed token store file.
     pub store: PathBuf,
+    /// Names of the tokens from OWNSERP_BEARER_TOKENS or the bearer token file.
     pub static_names: Vec<String>,
 }
 
@@ -61,20 +74,29 @@ struct TokenCensus {
     problems: Vec<String>,
 }
 
+/// Where a setting's value came from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "lowercase")]
 #[non_exhaustive]
 pub enum SettingSource {
+    /// No source set it, so the built-in default applies.
     Default,
+    /// Set by a key in the profile file.
     Profile,
+    /// Set by an environment variable.
     Environment,
+    /// Set by a command-line flag.
     Flag,
+    /// Read from the OS keychain.
     Keychain,
+    /// Read from the bearer token file.
     File,
+    /// The configured value was invalid, so the default applies.
     Fallback,
 }
 
 impl SettingSource {
+    /// Short text for this source, as shown in the settings report.
     pub const fn label(self) -> &'static str {
         match self {
             Self::Default => "default",
@@ -88,16 +110,25 @@ impl SettingSource {
     }
 }
 
+/// One row of the settings report: a value and where it came from.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SettingRow {
+    /// Setting name in snake_case.
     pub name: &'static str,
+    /// Value as shown to the user, with secrets masked.
     pub value: String,
+    /// Where the value came from.
     pub source: SettingSource,
+    /// Environment variable, profile key, or flag that set the value, when one did.
     pub set_by: Option<&'static str>,
+    /// Environment variable that sets this setting, if any.
     pub env_var: Option<&'static str>,
+    /// Profile key that sets this setting, if any.
     pub profile_key: Option<&'static str>,
+    /// Command-line flag that sets this setting, if any.
     pub flag: Option<&'static str>,
+    /// Extra remark about the value, such as a variable that is set and ignored.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub note: Option<String>,
 }
@@ -429,6 +460,7 @@ pub(crate) fn in_container_from(env: &impl Fn(&str) -> Option<String>) -> bool {
     env(IN_CONTAINER_ENV).as_deref() == Some("1")
 }
 
+/// Resolved configuration, built from flags, the environment, the profile, and the OS keychain.
 #[derive(Clone)]
 pub struct Settings {
     api_key: Option<SecretString>,
@@ -477,48 +509,59 @@ struct ToolDefaults {
 }
 
 impl Settings {
+    /// Removed environment variables that are still set, each with the name that replaced it when there is one.
     pub fn removed_variables(&self) -> Vec<(String, Option<String>)> {
         self.removed_variables.clone()
     }
 
+    /// Serper API key, when one was found.
     pub fn api_key(&self) -> Option<&SecretString> {
         self.api_key.as_ref()
     }
 
+    /// Serper API key, or a missing-key error that carries the keychain failure when there was one.
     pub fn require_api_key(&self) -> Result<&SecretString> {
         self.api_key.as_ref().ok_or_else(|| Error::MissingApiKey {
             cause: self.api_key_error.clone(),
         })
     }
 
+    /// Where the API key came from, or that none was found.
     pub const fn api_key_source(&self) -> ApiKeySource {
         self.api_key_source
     }
 
+    /// Reason the keychain lookup failed, when it did.
     pub fn api_key_error(&self) -> Option<&str> {
         self.api_key_error.as_deref()
     }
 
+    /// Whether the server runs over Streamable HTTP instead of stdio.
     pub fn http(&self) -> bool {
         self.access.http
     }
 
+    /// Address and port the HTTP server listens on.
     pub fn bind(&self) -> &str {
         &self.access.bind
     }
 
+    /// Static bearer tokens as name and secret pairs.
     pub fn bearer_tokens(&self) -> &[(String, SecretString)] {
         &self.access.bearer_tokens
     }
 
+    /// Bearer token file in use, when one is set.
     pub fn bearer_token_file(&self) -> Option<&Path> {
         self.access.bearer_token_file.as_deref()
     }
 
+    /// Whether the HTTP server refuses to start without a usable bearer token.
     pub fn require_token(&self) -> bool {
         self.access.require_token
     }
 
+    /// Path of the managed bearer token store, when one could be resolved.
     pub fn token_store(&self) -> Option<&Path> {
         self.access.token_store.as_deref()
     }
@@ -527,10 +570,12 @@ impl Settings {
         self.access.allowed_hosts.as_deref()
     }
 
+    /// Requests each HTTP caller may make per minute; 0 turns the limit off.
     pub fn rate_limit_per_minute(&self) -> u32 {
         self.access.rate_limit_per_minute
     }
 
+    /// Serper credit pack used to price calls in US dollars.
     pub fn pack(&self) -> PackTier {
         self.costs.pack
     }
@@ -539,14 +584,17 @@ impl Settings {
         self.costs.usd_per_1k
     }
 
+    /// How long a cached response stays fresh, in seconds.
     pub fn cache_ttl_secs(&self) -> u64 {
         self.costs.cache_ttl_secs
     }
 
+    /// Most bytes the response cache may hold.
     pub fn cache_max_bytes(&self) -> usize {
         self.costs.cache_max_bytes
     }
 
+    /// Directory that holds the cost ledger.
     pub fn ledger_dir(&self) -> &Path {
         &self.costs.ledger_dir
     }
@@ -555,16 +603,20 @@ impl Settings {
         self.costs.per_call_credit_ceiling
     }
 
+    /// Most credits all callers may spend together in the current ledger chain, when a cap is set.
     pub fn session_budget_credits(&self) -> Option<u64> {
         self.costs.session_budget_credits
     }
 
+    /// Warning shown when no session budget caps spending.
     pub const UNCAPPED_SPEND_WARNING: &'static str = "spending is not capped; set session_budget_credits to cap what all callers spend together, because per_call_credit_ceiling alone caps only one call";
 
+    /// Whether a session budget is set.
     pub fn spending_is_capped(&self) -> bool {
         self.costs.session_budget_credits.is_some()
     }
 
+    /// Warning for an HTTP server reachable beyond this machine that has a session budget but no per-call ceiling.
     pub fn per_call_ceiling_warning(&self) -> Option<String> {
         if !self.access.http
             || self.costs.session_budget_credits.is_none()
@@ -598,14 +650,17 @@ impl Settings {
         ))
     }
 
+    /// Whether the batch search tool is turned on.
     pub fn enable_batch(&self) -> bool {
         self.tools.enable_batch
     }
 
+    /// Time limit for one request to Serper, in seconds.
     pub fn request_timeout_secs(&self) -> u64 {
         self.tools.request_timeout_secs
     }
 
+    /// Freshness filter applied to searches that set none, or None for no filter.
     pub fn default_freshness(&self) -> Option<TimeFilter> {
         self.tools.default_freshness
     }
@@ -621,6 +676,7 @@ impl Settings {
         }
     }
 
+    /// Where the named setting's value came from.
     pub fn source(&self, name: &str) -> SettingSource {
         if self.failed.contains(&name) {
             return SettingSource::Fallback;
@@ -632,6 +688,7 @@ impl Settings {
             .map_or(SettingSource::Default, |(_, source)| *source)
     }
 
+    /// Every setting with its value, its source, and the variable, key, and flag that set it.
     pub fn describe(&self) -> Vec<SettingRow> {
         KNOBS
             .iter()
@@ -666,6 +723,7 @@ impl Settings {
             .unwrap_or(name)
     }
 
+    /// Problems that stop the server from starting; always empty for stdio.
     pub fn serve_refusals(&self) -> Vec<Error> {
         if self.access.http {
             self.http_refusals()
@@ -838,6 +896,7 @@ pub(crate) fn spend_cap_problem(reason: &str, bind: &str) -> String {
     )
 }
 
+/// Parses a credit pack name such as starter or scale, ignoring case and surrounding spaces.
 pub fn parse_pack_name(raw: &str) -> Option<PackTier> {
     match raw.trim().to_ascii_lowercase().as_str() {
         "starter" => Some(PackTier::Starter),

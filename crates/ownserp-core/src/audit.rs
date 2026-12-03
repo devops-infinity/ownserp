@@ -31,6 +31,7 @@ impl Surface {
     }
 }
 
+/// Who made a tool call and through which surface, for the audit log.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct CallIdentity {
     surface: Surface,
@@ -58,6 +59,7 @@ impl CallIdentity {
         Self::new(Surface::Rest)
     }
 
+    /// Identity for a call made from the command line.
     #[must_use]
     pub fn cli() -> Self {
         Self::new(Surface::Cli)

@@ -13,18 +13,25 @@ const KEYRING_USER: &str = "serper-api-key";
 
 pub(super) const KEYCHAIN_DEADLINE: Duration = Duration::from_secs(5);
 
+/// Outcome of removing the API key from the OS keychain.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum KeychainDeletion {
+    /// The stored key was deleted.
     Removed,
+    /// The keychain held no key to delete.
     NoStoredKey,
 }
 
+/// Outcome of checking the OS keychain for an API key.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum KeychainLookup {
+    /// A key is stored.
     Stored,
+    /// No key is stored.
     Empty,
+    /// The keychain returned an error or did not answer in time; holds the reason.
     Failed(String),
 }
 
@@ -38,6 +45,7 @@ pub(crate) fn keychain_get() -> Result<Option<SecretString>> {
     }
 }
 
+/// Stores the Serper API key in the OS keychain, replacing any stored key.
 pub fn keychain_set(secret: &SecretString) -> Result<()> {
     let entry = keyring::Entry::new(KEYRING_SERVICE, KEYRING_USER)
         .map_err(|error| Error::keychain("using the OS keychain", error))?;
@@ -46,6 +54,7 @@ pub fn keychain_set(secret: &SecretString) -> Result<()> {
         .map_err(|error| Error::keychain("using the OS keychain", error))
 }
 
+/// Deletes the Serper API key from the OS keychain.
 pub fn keychain_delete() -> Result<KeychainDeletion> {
     let entry = keyring::Entry::new(KEYRING_SERVICE, KEYRING_USER)
         .map_err(|error| Error::keychain("using the OS keychain", error))?;
@@ -56,6 +65,7 @@ pub fn keychain_delete() -> Result<KeychainDeletion> {
     }
 }
 
+/// Checks whether the OS keychain holds an API key, giving up after five seconds.
 pub fn keychain_lookup() -> KeychainLookup {
     lookup_within(keychain_get, KEYCHAIN_DEADLINE)
 }

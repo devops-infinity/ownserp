@@ -1,3 +1,5 @@
+//! Command-line entry point for the OwnSERP MCP server.
+
 use std::process::ExitCode;
 
 mod atomic_file;

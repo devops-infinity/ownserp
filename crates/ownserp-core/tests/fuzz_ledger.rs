@@ -1,3 +1,4 @@
+//! Property tests for ledger inspection on damaged and random files.
 #![allow(
     clippy::unwrap_used,
     clippy::expect_used,

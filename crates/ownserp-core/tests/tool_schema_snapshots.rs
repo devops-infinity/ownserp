@@ -1,3 +1,4 @@
+//! Snapshot tests for the tool schemas and the OpenAPI document.
 #![allow(
     clippy::unwrap_used,
     clippy::expect_used,

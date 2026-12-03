@@ -1,3 +1,4 @@
+//! Tests for the tool registry and its schemas.
 #![allow(
     clippy::unwrap_used,
     clippy::expect_used,

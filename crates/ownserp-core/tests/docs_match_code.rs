@@ -1,3 +1,4 @@
+//! Tests that the docs name every setting, error code, and tool the code defines.
 #![allow(
     clippy::expect_used,
     clippy::indexing_slicing,

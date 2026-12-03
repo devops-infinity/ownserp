@@ -43,6 +43,7 @@ impl Abandoned {
     }
 }
 
+/// Checks the hash chain of the ledger file and returns the number of rows.
 pub fn verify(path: &Path) -> Result<u64> {
     ensure_regular_file(path)?;
     let file = open_read_only(path).map_err(io("opening the ledger"))?;
@@ -53,6 +54,7 @@ pub fn verify(path: &Path) -> Result<u64> {
     counted
 }
 
+/// Archives a verified ledger so the next call starts a fresh chain; returns the row count and the archive path.
 pub fn rotate(path: &Path) -> Result<(u64, PathBuf)> {
     archive_ledger(path, |file, path| {
         let mut cursor = load_chain(file, path)?;
@@ -86,6 +88,7 @@ fn book_expired_claims(file: &File, path: &Path, cursor: Cursor) -> Result<()> {
     Ok(())
 }
 
+/// Archives a damaged ledger so a fresh chain can start; returns the count of rows that verify and the archive path.
 pub fn rotate_damaged(path: &Path) -> Result<(u64, PathBuf)> {
     archive_ledger(path, |file, path| {
         let (state, _, detail) = classify(file)?;
@@ -133,6 +136,7 @@ fn archive_path(path: &Path) -> PathBuf {
     archive
 }
 
+/// Deletes every file the ledger owns in the directory; returns the deleted paths and the error that stopped it, if any.
 pub fn remove(ledger_dir: &Path) -> (Vec<PathBuf>, Option<Error>) {
     let candidates = match removable_files(ledger_dir) {
         Ok(candidates) => candidates,
@@ -145,6 +149,7 @@ pub fn remove(ledger_dir: &Path) -> (Vec<PathBuf>, Option<Error>) {
     remove_all(candidates, remove_ledger_file, Some(ledger_dir), held)
 }
 
+/// Reservation files that exist beside the ledger.
 pub fn reservation_files(ledger: &Path) -> Vec<PathBuf> {
     let board = board_path(ledger);
     [temp_path(&board), board]
@@ -153,6 +158,7 @@ pub fn reservation_files(ledger: &Path) -> Vec<PathBuf> {
         .collect()
 }
 
+/// Deletes the reservation files under the ledger lock and returns the deleted paths.
 pub fn clear_reservations(ledger: &Path) -> Result<Vec<PathBuf>> {
     let held = hold_for_removal(ledger, CLEAR_BUSY)?;
     let board = board_path(ledger);
@@ -237,6 +243,7 @@ pub(super) fn expired_credits(ledger: &Path, timing: Timing) -> Option<u64> {
         .map(|board| board.everyone().expired_credits)
 }
 
+/// Files in the directory that the ledger owns, sorted by path.
 pub fn removable_files(ledger_dir: &Path) -> Result<Vec<PathBuf>> {
     let entries = match std::fs::read_dir(ledger_dir) {
         Ok(entries) => entries,

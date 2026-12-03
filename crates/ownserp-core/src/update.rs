@@ -13,15 +13,21 @@ const TIMEOUT_SECS: u64 = 10;
 const CONNECT_TIMEOUT_SECS: u64 = 5;
 const MAX_BODY_BYTES: usize = 64 * 1024;
 
+/// Result of comparing this build with the latest GitHub release.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UpdateStatus {
+    /// Version of this build.
     pub current: String,
+    /// Latest released version, when it could be read.
     pub latest: Option<String>,
+    /// Whether the latest release is newer than this build.
     pub update_available: bool,
+    /// Command that upgrades this install, when the install method is known.
     pub command: Option<&'static str>,
 }
 
 impl UpdateStatus {
+    /// Status as a JSON object with camelCase keys.
     pub fn to_json(&self) -> Value {
         serde_json::json!({
             "current": self.current,
@@ -31,6 +37,7 @@ impl UpdateStatus {
         })
     }
 
+    /// One-line summary for the terminal.
     pub fn summary(&self) -> String {
         match (&self.latest, self.update_available) {
             (Some(latest), true) => match self.command {
@@ -58,6 +65,7 @@ impl UpdateStatus {
     }
 }
 
+/// Asks GitHub for the latest release and compares it with this build.
 pub async fn check_for_update() -> Result<UpdateStatus> {
     let url = LATEST_URL.replace("{owner}", OWNER).replace("{repo}", REPO);
     let in_container = in_container_from(&process_env) || container_marker_present();

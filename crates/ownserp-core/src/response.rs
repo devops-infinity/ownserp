@@ -17,8 +17,10 @@ pub(crate) struct CostInfo {
     pub(crate) cached_age_secs: Option<u64>,
 }
 
+/// One organic web result from a Serper search.
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
+#[schemars(description = "")]
 pub struct OrganicItem {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) title: Option<String>,
@@ -331,8 +333,10 @@ pub(crate) struct LocationItem {
     pub(crate) target_type: Option<String>,
 }
 
+/// Knowledge panel that Serper returns for a search.
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
+#[schemars(description = "")]
 pub struct KnowledgeGraph {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) title: Option<String>,
@@ -354,8 +358,10 @@ pub struct KnowledgeGraph {
     pub(crate) truncated: Option<bool>,
 }
 
+/// Direct answer box that Serper returns for a search.
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
+#[schemars(description = "")]
 pub struct AnswerBox {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) title: Option<String>,
@@ -371,8 +377,10 @@ pub struct AnswerBox {
     pub(crate) truncated: Option<bool>,
 }
 
+/// One related question with its answer snippet.
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
+#[schemars(description = "")]
 pub struct PeopleAlsoAsk {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) question: Option<String>,

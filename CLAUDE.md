@@ -93,7 +93,7 @@ Each fact lives in one place. Change it there, and the other surfaces follow.
 - Move to the new form and delete the old one. The old `OWN_SERPER_*` variables and `SERPER_USD_PER_1K` are only named in a warning, from `REMOVED_VARIABLES` in `crates/ownserp-core/src/config/resolve.rs`; nothing maps them.
 - Mark a new public enum in `ownserp-core` `#[non_exhaustive]`, and give every public type a `Debug` impl. The workspace warns on `missing_debug_implementations`.
 - When a command refuses its input, return `CommandExit::error(exit::USAGE, ...)` so it exits 2, not 1.
-- Keep comments rare. Write one only when the reason cannot be seen in the code, and keep it to one line.
+- Keep comments rare. Write one only when the reason cannot be seen in the code, and keep it to one line. The one exception is a public item of `ownserp-core`: the `missing_docs` lint requires a one-line doc comment on each.
 
 ## Don't
 

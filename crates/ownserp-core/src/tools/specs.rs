@@ -30,9 +30,12 @@ pub(crate) enum ToolKind {
     Usage,
 }
 
+/// Registry entry for one tool.
 #[derive(Debug, Clone, Copy)]
 pub struct ToolSpec {
+    /// Tool name used by MCP, REST, and the command line.
     pub name: &'static str,
+    /// Human-readable title of the tool.
     pub title: &'static str,
     pub(crate) description: &'static str,
     pub(crate) kind: ToolKind,
@@ -46,6 +49,7 @@ impl ToolSpec {
         format!("/v1/{}", self.name)
     }
 
+    /// Longest a call to this tool may run, from its endpoint timeout or the configured one.
     #[must_use]
     pub fn call_deadline(&self, settings: &Settings) -> Duration {
         crate::client::call_deadline(self.request_timeout_secs(settings.request_timeout_secs()))
@@ -58,6 +62,7 @@ impl ToolSpec {
     }
 }
 
+/// Every tool the server can serve.
 pub const SPECS: &[ToolSpec] = &[
     ToolSpec {
         name: "search",

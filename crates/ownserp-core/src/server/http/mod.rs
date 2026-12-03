@@ -325,6 +325,7 @@ fn protected_router(state: HttpState, service: McpService) -> Router {
         .with_state(state)
 }
 
+/// Serves MCP over Streamable HTTP, plus the REST routes, on the configured address until shutdown.
 pub async fn serve_http(settings: Settings) -> Result<()> {
     let handler = start_handler(&settings).await?;
     let listener = TcpListener::bind(settings.bind())

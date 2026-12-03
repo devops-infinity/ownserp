@@ -1,3 +1,4 @@
+//! Tests that the skill document matches the registered tools and error codes.
 #![allow(
     clippy::expect_used,
     reason = "the frontmatter helper fails loudly when the skill lost its fences"

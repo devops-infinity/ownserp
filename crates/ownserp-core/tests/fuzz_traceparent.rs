@@ -1,3 +1,4 @@
+//! Property tests for traceparent parsing.
 #![allow(
     clippy::unwrap_used,
     clippy::expect_used,

@@ -1,3 +1,4 @@
+//! Tests for the MCP handshake, the tool list, the resources, and the prompts.
 #![allow(
     clippy::unwrap_used,
     clippy::expect_used,

@@ -6,6 +6,7 @@ use crate::text;
 
 const ERROR_MESSAGE_CHARS: usize = 500;
 
+/// Result type whose error defaults to this crate's Error.
 pub type Result<T, E = Error> = std::result::Result<T, E>;
 
 pub(crate) mod code {
@@ -58,6 +59,7 @@ pub(crate) mod code {
     ];
 }
 
+/// Every stable ownserp.* error code the crate can return.
 pub const ERROR_CODES: &[&str] = code::ALL;
 
 pub(crate) fn io(context: &'static str) -> impl FnOnce(std::io::Error) -> Error {
@@ -132,75 +134,131 @@ fn budget_remedy(message: &str) -> &'static str {
         )
 }
 
+/// Every failure in the crate; each maps to a stable ownserp.* code and a remedy.
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum Error {
+    /// No Serper API key was found.
     #[error("missing Serper API key")]
-    MissingApiKey { cause: Option<String> },
+    MissingApiKey {
+        /// Why the keychain lookup failed, when it did.
+        cause: Option<String>,
+    },
+    /// The caller's arguments were refused.
     #[error("invalid arguments: {0}")]
     InvalidArgs(String),
+    /// Serper answered with an error status.
     #[error("upstream returned {status}: {message}")]
-    Upstream { status: u16, message: String },
+    Upstream {
+        /// HTTP status from Serper.
+        status: u16,
+        /// Error text from Serper.
+        message: String,
+    },
+    /// Serper refused the call for its rate limit.
     #[error("upstream rate limit: {message}")]
-    RateLimited { message: String },
+    RateLimited {
+        /// Error text from Serper.
+        message: String,
+    },
+    /// The Serper account has no credits left.
     #[error("Serper credits exhausted: {message}")]
-    CreditsExhausted { message: String },
+    CreditsExhausted {
+        /// Error text from Serper.
+        message: String,
+    },
+    /// The call would pass the per-call ceiling or the session budget.
     #[error("budget refused: {0}")]
     BudgetRefused(String),
+    /// A request to Serper failed in transit.
     #[error("network failure while {context}")]
     Network {
+        /// What the request was doing.
         context: &'static str,
+        /// Underlying error.
         #[source]
         source: Box<dyn StdError + Send + Sync + 'static>,
     },
+    /// A setting is invalid or missing.
     #[error("configuration: {0}")]
     Config(String),
+    /// The OS keychain failed.
     #[error("keychain failure while {context}")]
     Keychain {
+        /// What the keychain call was doing.
         context: &'static str,
+        /// Underlying error.
         #[source]
         source: Box<dyn StdError + Send + Sync + 'static>,
     },
+    /// The cost ledger could not be read or written.
     #[error("ledger: {0}")]
     Ledger(String),
+    /// Another process held the ledger lock too long.
     #[error("ledger busy: {0}")]
     LedgerBusy(String),
+    /// A file or stream operation failed.
     #[error("input or output failure while {context}")]
     Io {
+        /// What the operation was doing.
         context: &'static str,
+        /// Underlying error.
         #[source]
         source: std::io::Error,
     },
+    /// JSON could not be read or written.
     #[error("json failure while {context}")]
     Json {
+        /// What the operation was doing.
         context: &'static str,
+        /// Underlying error.
         #[source]
         source: serde_json::Error,
     },
+    /// A result could not be shaped for the caller.
     #[error("result shaping failed: {0}")]
     Projection(String),
+    /// No tool has the requested name.
     #[error("tool {name} is not available in this configuration")]
-    UnknownTool { name: String },
+    UnknownTool {
+        /// Requested tool name, cleaned for display.
+        name: String,
+    },
+    /// The tool exists but the setting that turns it on is off.
     #[error("tool {name} is disabled until {switch} is set")]
-    ToolDisabled { name: String, switch: &'static str },
+    ToolDisabled {
+        /// Disabled tool.
+        name: String,
+        /// Setting that turns the tool on.
+        switch: &'static str,
+    },
+    /// The caller cancelled the request.
     #[error("request cancelled")]
     Cancelled,
+    /// The call ran past the server's deadline.
     #[error("the call passed the server's deadline")]
     DeadlineExceeded,
+    /// Serper could not be reached.
     #[error("could not reach Serper")]
     ConnectFailed {
+        /// Underlying error.
         #[source]
         source: Box<dyn StdError + Send + Sync + 'static>,
     },
+    /// A request was refused with its own code and remedy.
     #[error("{message}")]
     Refused {
+        /// Stable ownserp.* error code.
         code: &'static str,
+        /// What was refused and why.
         message: String,
+        /// Step that clears the error.
         remedy: &'static str,
     },
 }
 
 impl Error {
+    /// Wraps a transport error with what the request was doing.
     pub fn network(context: &'static str, source: impl StdError + Send + Sync + 'static) -> Self {
         Self::Network {
             context,
@@ -208,12 +266,14 @@ impl Error {
         }
     }
 
+    /// Wraps the error from a failed connection to Serper.
     pub fn connect_failed(source: impl StdError + Send + Sync + 'static) -> Self {
         Self::ConnectFailed {
             source: Box::new(source),
         }
     }
 
+    /// Wraps a keychain error with what the call was doing.
     pub fn keychain(context: &'static str, source: impl StdError + Send + Sync + 'static) -> Self {
         Self::Keychain {
             context,
@@ -221,6 +281,7 @@ impl Error {
         }
     }
 
+    /// Stable ownserp.* code for this error.
     pub const fn code(&self) -> &'static str {
         match self {
             Self::MissingApiKey { .. } => code::AUTH_MISSING,
@@ -259,6 +320,7 @@ impl Error {
         }
     }
 
+    /// Whether sending the same request again may succeed.
     pub fn is_retryable(&self) -> bool {
         match self {
             Self::Upstream { status, .. } => matches!(status, 429 | 500 | 503),
@@ -294,6 +356,7 @@ impl Error {
         }
     }
 
+    /// Step that clears this error.
     pub fn remedy(&self) -> &'static str {
         match self {
             Self::MissingApiKey { cause: None } => {
@@ -362,6 +425,7 @@ impl Error {
         }
     }
 
+    /// Error body for clients: code, message, remedy, and retry hints.
     pub fn to_json(&self) -> Value {
         let message = client_text(&self.to_string(), ERROR_MESSAGE_CHARS);
         let mut body = serde_json::Map::new();

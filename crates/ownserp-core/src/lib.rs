@@ -1,3 +1,4 @@
+//! Engine for the OwnSERP server: the Serper client, the tools, the cost ledger, and the stdio, HTTP, and REST servers.
 #![cfg_attr(
     test,
     allow(
@@ -70,4 +71,5 @@ pub use update::{UpdateStatus, check_for_update};
 pub use utc::{rfc3339, unix_now};
 
 pub(crate) const APP_NAME: &str = "OwnSERP";
+/// Package version of this crate, from Cargo.toml.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
