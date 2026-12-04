@@ -10,7 +10,7 @@ use crate::error::{Error, Result};
 use super::chain::{ChainState, Cursor, WriteFault, Written};
 use super::file::{FileId, Gate};
 use super::reservations::{
-    Board, Claim, ClaimKey, ClaimSummary, Timing, board_path, clock_millis, new_owner, probe_write,
+    Board, Claim, ClaimSummary, Timing, board_path, clock_millis, new_owner, probe_write,
 };
 use super::{
     BudgetView, CallRecord, CallStatus, LedgerRow, Recorded, Reservation, Totals, guard,
@@ -64,7 +64,6 @@ pub(super) struct Inner {
     board_dirty: AtomicBool,
     board_unwritable: AtomicBool,
     board_fault: Mutex<Option<String>>,
-    booked: Mutex<Vec<ClaimKey>>,
     timing: Timing,
     lock_wait: Duration,
     chain: Mutex<ChainState>,
@@ -130,7 +129,6 @@ impl Inner {
             board_dirty: AtomicBool::new(false),
             board_unwritable: AtomicBool::new(false),
             board_fault: Mutex::new(None),
-            booked: Mutex::new(Vec::new()),
             timing,
             path,
             lock_wait,
@@ -166,7 +164,7 @@ impl Inner {
     pub(super) fn reserve(&self, credits: u32, budget: u64) -> Result<()> {
         self.with_chain(true, self.deadline(), |chain, file| {
             let board = self.reconcile_board(chain, file)?;
-            let others = self.unbooked_others(&board);
+            let others = unrecorded_others(&self.owner, &board, &chain.cursor);
             let held = self.hold(credits, budget, |held_here| {
                 BudgetView::new(
                     self.recorded(&chain.cursor.totals),
@@ -187,10 +185,6 @@ impl Inner {
 
     fn recorded(&self, totals: &Totals) -> Recorded {
         Recorded::of(self.committed_from(totals.credits), totals)
-    }
-
-    fn unbooked_others(&self, board: &Board) -> ClaimSummary {
-        board.others(&self.owner, &guard(&self.booked))
     }
 
     fn hold(&self, credits: u32, budget: u64, view: impl Fn(u64) -> BudgetView) -> Result<()> {
@@ -218,7 +212,7 @@ impl Inner {
             Ok(BudgetView::new(
                 self.recorded(&chain.cursor.totals),
                 self.pending.load(Ordering::Acquire),
-                &self.unbooked_others(&board),
+                &unrecorded_others(&self.owner, &board, &chain.cursor),
                 budget,
             ))
         })
@@ -454,19 +448,12 @@ impl Inner {
     }
 
     fn record_abandoned(&self, chain: &mut ChainState, file: &File, board: &Board) -> Result<()> {
-        let mut booked = guard(&self.booked);
-        booked.retain(|key| board.holds(key));
-        let expired: Vec<Claim> = board
-            .expired(&self.owner)
-            .into_iter()
-            .filter(|claim| !booked.contains(&claim.key()))
-            .collect();
+        let expired = unrecorded_expired(board, &self.owner, &chain.cursor);
         if expired.is_empty() {
             return Ok(());
         }
         // A clock jump can make a live claim look expired; its owner's real row then counts too, which overcounts on the safe side.
         book_abandoned(chain, file, &self.path, &expired, self.next_fault())?;
-        booked.extend(expired.iter().map(Claim::key));
         tracing::warn!(
             claims = expired.len(),
             credits = expired
@@ -871,9 +858,23 @@ pub(super) fn book_abandoned(
     Ok(())
 }
 
+pub(super) fn unrecorded_expired(board: &Board, owner: &str, cursor: &Cursor) -> Vec<Claim> {
+    board
+        .expired(owner)
+        .into_iter()
+        .filter(|claim| !claim.is_recorded_in(&cursor.recorded_claims))
+        .collect()
+}
+
+fn unrecorded_others(owner: &str, board: &Board, cursor: &Cursor) -> ClaimSummary {
+    board.others(owner, &cursor.recorded_claims)
+}
+
 fn abandoned_row(claim: &Claim) -> Queued {
     let credits = u32::try_from(claim.credits).unwrap_or(u32::MAX);
-    ledger_written_row(ABANDONED_TOOL, ABANDONED_STATUS, credits)
+    let mut row = ledger_written_row(ABANDONED_TOOL, ABANDONED_STATUS, credits);
+    row.record.args_hash = claim.ledger_id();
+    row
 }
 
 fn lost_marker(credits: u32) -> Queued {

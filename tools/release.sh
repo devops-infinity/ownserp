@@ -340,6 +340,7 @@ install_host_binary() {
 	mkdir -p "$stage"
 	tar -xzf "$archive" -C "$stage"
 	mkdir -p "$install_dir"
+	remove_stale_install_temps "$install_dir"
 	installed_binary="$(mktemp "$install_dir/.ownserp.new.XXXXXX")"
 	TEMP_FILES+=("$installed_binary")
 	install -m 0755 "$stage/ownserp-$host/ownserp" "$installed_binary"
@@ -391,7 +392,7 @@ tag_release() {
 	changelog_has_entries "$CURRENT" || die "CHANGELOG.md has no entries under ## [$CURRENT]; write them before tagging"
 	require_packaged_dist "$CURRENT" "$DIST_DIR"
 	require_dist_matches_head
-	git rev-parse -q --verify "refs/tags/v$CURRENT" >/dev/null && die "tag v$CURRENT already exists"
+	git rev-parse -q --verify "refs/tags/v$CURRENT" >/dev/null && die "tag v$CURRENT already exists; push it with: git push origin v$CURRENT, or delete it with git tag -d v$CURRENT and run --tag again"
 	if [[ "$DRY_RUN" -eq 1 ]]; then
 		log_line INFO "dry run: would run the strict gate and create v$CURRENT at HEAD"
 		return 0

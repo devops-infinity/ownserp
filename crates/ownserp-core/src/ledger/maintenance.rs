@@ -12,7 +12,7 @@ use super::file::{
     ensure_regular_file, ensure_same_file, file_label, file_matches, open_for_rotate,
     open_read_only, remove_if_present, sync_dir, sync_parent_dir, wait_for_lock,
 };
-use super::inner::{book_abandoned, is_abandoned};
+use super::inner::{book_abandoned, is_abandoned, unrecorded_expired};
 use super::reservations::{Board, Timing, board_path, clock_millis, temp_fault, temp_path};
 use super::{
     ARGS_KEY_FILE, ARGS_KEY_LOCK_FILE, LEDGER_FILE, LOCK_WAIT_LIMIT, LedgerInspection, LedgerRow,
@@ -73,7 +73,7 @@ fn book_expired_claims(file: &File, path: &Path, cursor: Cursor) -> Result<()> {
             return Ok(());
         }
     };
-    let expired = board.expired("");
+    let expired = unrecorded_expired(&board, "", &cursor);
     if expired.is_empty() {
         return Ok(());
     }
@@ -689,6 +689,55 @@ mod tests {
             "{text}"
         );
         assert!(text.contains("`ownserp audit rotate`"), "{text}");
+    }
+
+    #[test]
+    fn an_expired_claim_is_recorded_once_per_chain_while_the_reservation_file_cannot_be_rewritten()
+    {
+        let scratch = ScratchDir::new("ledger-abandoned-once");
+        let path = scratch.join("calls.jsonl");
+        let first = Ledger::open(&path).expect("first process");
+        let second = Ledger::open(&path).expect("second process");
+        plant_claim(&path, "killed", 6, expired_stamp());
+        let blocker = temp_path(&board_path(&path));
+        std::fs::create_dir(&blocker).expect("block the rewrite");
+        assert!(first.reserve(1, 100).is_err(), "the rewrite is blocked");
+        assert!(second.reserve(1, 100).is_err(), "the rewrite is blocked");
+        drop((first, second));
+        let restarted = Ledger::open(&path).expect("a restarted process");
+        assert!(restarted.reserve(1, 100).is_err(), "the rewrite is blocked");
+        drop(restarted);
+        let inspection = Ledger::inspect(&path);
+        assert_eq!(
+            (inspection.abandoned_rows, inspection.abandoned_credits),
+            (1, 6),
+            "every process reads the chain and records the claim once"
+        );
+        let (_, archive) = rotate(&path).expect("rotate");
+        let archived = Ledger::inspect(&archive);
+        assert_eq!(
+            (archived.abandoned_rows, archived.abandoned_credits),
+            (1, 6),
+            "rotate leaves a claim the chain already holds alone"
+        );
+        std::fs::remove_dir(&blocker).expect("unblock");
+        let fresh = Ledger::open(&path).expect("the fresh chain");
+        drop(fresh.reserve(1, 100).expect("the rewrite works again"));
+        drop(fresh);
+        let renewed = Ledger::inspect(&path);
+        assert_eq!(
+            (renewed.abandoned_rows, renewed.abandoned_credits),
+            (1, 6),
+            "a fresh chain records the claim the archive kept once"
+        );
+        assert!(
+            !board_path(&path).exists()
+                || std::fs::read_to_string(board_path(&path))
+                    .expect("board")
+                    .lines()
+                    .all(|line| !line.contains("killed")),
+            "the recorded claim leaves the reservation file"
+        );
     }
 
     #[test]

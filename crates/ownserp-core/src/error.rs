@@ -393,8 +393,9 @@ impl Error {
                 429 => {
                     "Wait for the rate window to pass, or check the credit balance on the dashboard."
                 }
+                500 | 503 => "Retry later; if it repeats, check https://serper.betteruptime.com.",
                 status if refused_before_processing(*status) => {
-                    "Retry later; if it repeats, check https://serper.betteruptime.com."
+                    "Serper refused the request before processing it, so nothing was billed, and a redirect or a missing endpoint does not clear on retry. Run `ownserp update` to check for a newer release, and check https://serper.betteruptime.com if it persists."
                 }
                 _ => {
                     "The answer does not prove Serper refused the request before processing it, so the call may already have been billed and counts against the budget. Do not repeat it unchanged: call `usage` first, then retry later, and check https://serper.betteruptime.com if it repeats."
@@ -423,7 +424,7 @@ impl Error {
                 "Another ownserp process or call held the ledger lock for the whole wait. Several servers and commands may share one ledger and each holds the lock only while it reads or writes, so wait and retry. If it stays busy, find the holder with `lsof` on the ledger file (Resource Monitor on Windows)."
             }
             Self::Json { .. } => {
-                "The answer could not be read as JSON. Retry, and check https://serper.betteruptime.com if it repeats."
+                "ownserp could not encode its own data as JSON, which is a bug in ownserp. The call may already have been billed, so check `usage` before you repeat it, and report the tool, the arguments, and this message."
             }
             Self::Projection(_) => {
                 "The answer was read but could not be shaped. Report the tool and the arguments."
@@ -433,10 +434,10 @@ impl Error {
             }
             Self::Io { context, .. } => io_remedy(context),
             Self::UnknownTool { .. } => {
-                "Call tools/list and use only the names it returns for this configuration."
+                "List the tools this server offers with tools/list over MCP or GET /v1/tools over REST, and use only the names it returns."
             }
             Self::ToolDisabled { .. } => {
-                "Set the named profile key or environment variable, then restart the server or run the command again."
+                "The server operator turns this tool on by setting the named profile key or environment variable and restarting the server; from the command line, set it and run the command again."
             }
             Self::Cancelled => {
                 "The call may already have been billed. Check `usage` first, and call the tool again only if the work is still needed."
@@ -1366,6 +1367,32 @@ mod tests {
                 assert!(remedy.contains("ledger"), "{context}");
             }
         }
+    }
+
+    #[test]
+    fn a_remedy_never_invites_a_retry_that_cannot_succeed() {
+        for status in [
+            301, 302, 304, 307, 308, 404, 400, 401, 403, 422, 408, 502, 504,
+        ] {
+            let error = Error::Upstream {
+                status,
+                message: String::new(),
+            };
+            assert!(!error.is_retryable(), "{status}");
+            assert!(!error.remedy().starts_with("Retry"), "{status}");
+        }
+        for status in [500, 503] {
+            let error = Error::Upstream {
+                status,
+                message: String::new(),
+            };
+            assert!(error.is_retryable(), "{status}");
+            assert!(error.remedy().starts_with("Retry"), "{status}");
+        }
+        let json = serde_json::from_str::<serde_json::Value>("{").expect_err("invalid json");
+        let remedy = super::json("shaping a result")(json).remedy();
+        assert!(!remedy.contains("betteruptime"), "{remedy}");
+        assert!(remedy.contains("usage"), "{remedy}");
     }
 
     #[test]

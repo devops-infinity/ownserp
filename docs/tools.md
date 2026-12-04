@@ -136,7 +136,7 @@ Every string from Serper is untrusted data. The server strips control and format
 ## Time window and link resolving
 
 - `search`, `images`, and `videos` ask Google for the last year when a call sets no `tbs`. The operator changes that window with `default_freshness`. A call sets `tbs` for another window, or `all` for no window.
-- When `auto_resolve_links` is on, the default, a search answer that holds `https://www.google.com/goto` links is resolved before it returns, so `link` holds the destination. The resolve step gets the smaller of the resolve timeout (90 seconds, or `request_timeout_secs` when that is larger) and the time left in the call deadline minus a 5 second margin. An answer that still holds a redirect link is not cached. A call sends `resolveLinks: false` to skip the step.
+- When `auto_resolve_links` is on, the default, a search answer that holds `https://www.google.com/goto` links is resolved before it returns, so `link` holds the destination. The resolve step gets the smaller of the resolve timeout (90 seconds, or `request_timeout_secs` when that is larger) and the time left in the call deadline minus a 5 second margin. An answer that still holds a redirect link is not cached, and its summary line says that some links are still Google redirects and names the `resolve` tool. A call sends `resolveLinks: false` to skip the step.
 - With the cache on (`cache_ttl_secs` above 0), a repeat of the same search-family call answers from the cache, costs 0 credits, and carries `cacheHit: true`. A call that sets `tbs` skips the cache. `reviews`, `lens`, `scrape`, and `batch` never use it.
 - Identical `search`-family, `reviews`, and `lens` calls that run at the same time in one process share one upstream call.
 

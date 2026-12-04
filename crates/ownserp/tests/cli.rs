@@ -955,6 +955,39 @@ fn each_failure_class_exits_with_its_documented_code() {
 }
 
 #[test]
+fn every_command_that_reads_settings_warns_about_a_removed_variable_once() {
+    let dir = scratch_folder("cli", "removed-everywhere");
+    let ledger = dir.join("calls.jsonl");
+    let ledger_text = ledger.to_string_lossy().to_string();
+    for words in [
+        vec!["token", "list"],
+        vec!["audit", "verify", "--ledger-file", ledger_text.as_str()],
+        vec!["config", "show"],
+    ] {
+        let output = isolated(&dir)
+            .env("OWN_SERPER_BIND", "0.0.0.0:1")
+            .args(&words)
+            .output()
+            .expect("run");
+        let stderr = String::from_utf8_lossy(&output.stderr).to_string();
+        let warnings = stderr
+            .lines()
+            .filter(|line| line.contains("OWN_SERPER_BIND is now OWNSERP_BIND"))
+            .count();
+        assert_eq!(warnings, 1, "{words:?}: {stderr}");
+    }
+    let quiet = isolated(&dir)
+        .env("OWN_SERPER_BIND", "0.0.0.0:1")
+        .args(["completions", "bash"])
+        .output()
+        .expect("run");
+    assert!(
+        !String::from_utf8_lossy(&quiet.stderr).contains("ignored removed variables"),
+        "a command that reads no setting stays quiet"
+    );
+}
+
+#[test]
 fn removed_variables_draw_one_warning_line_and_change_nothing() {
     let (dir, profile) = scratch_with_profile("journey-renamed");
     let tool = isolated(&dir)

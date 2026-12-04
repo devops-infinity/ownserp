@@ -457,3 +457,23 @@ tag_fixture() {
 	[ "$status" -eq 1 ]
 	[[ "$output" == *"main is not equal to origin/main"* ]]
 }
+
+@test "tag names the push and the delete when the tag already exists" {
+	tag_fixture
+	git -C "$TAG_ROOT" tag v1.2.3
+	run "$TAG_ROOT/tools/release.sh" --tag --dry-run
+	[ "$status" -eq 1 ]
+	[[ "$output" == *"tag v1.2.3 already exists; push it with: git push origin v1.2.3"* ]]
+	[[ "$output" == *"git tag -d v1.2.3"* ]]
+}
+
+@test "a stamp that stops halfway leaves no temp file behind" {
+	local root="$BATS_TEST_TMPDIR/stamp"
+	mkdir -p "$root"
+	printf '{"version": "1.0.0"}\n' >"$root/server.json"
+	fake_tool mv 'exit 1'
+	PATH="$FAKE_BIN:$PATH" run "$BASH" -c 'set -Eeuo pipefail; source "$1/tools/lib.sh"; trap remove_temp_files EXIT; set_manifest_version "$2/server.json" 2.0.0' _ "$REPO" "$root"
+	[ "$status" -ne 0 ]
+	[ -z "$(find "$root" -name '.stamp.*')" ]
+	[ "$(<"$root/server.json")" = '{"version": "1.0.0"}' ]
+}

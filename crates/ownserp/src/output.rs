@@ -1,8 +1,8 @@
 use std::fmt;
 use std::io::{self, Write};
 
+use ownserp_core::SettingRow;
 use ownserp_core::serde_json::Value;
-use ownserp_core::{SettingRow, Settings};
 
 #[derive(Debug)]
 pub(crate) enum PrintError {
@@ -135,8 +135,8 @@ pub(crate) fn report(message: &str) {
     let _ = writeln!(io::stderr().lock(), "ownserp: {message}");
 }
 
-pub(crate) fn warn_removed_variables(settings: &Settings) {
-    if let Some(warning) = removed_variables_warning(&settings.removed_variables()) {
+pub(crate) fn warn_removed_variables() {
+    if let Some(warning) = removed_variables_warning(&ownserp_core::removed_variables_set()) {
         report(&format!("warning: {warning}"));
     }
 }

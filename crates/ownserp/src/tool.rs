@@ -25,7 +25,7 @@ const COMMON_FLAGS: [&str; 4] = [ARGS_FLAG, PROFILE_FLAG, LEDGER_DIR_FLAG, SUMMA
 const ROOT_FLAGS: [&str; 5] = ["help", "version", "verbose", "quiet", "log-level"];
 const COMMON_HEADING: &str = "Common options";
 const INTERRUPT_GRACE: Duration = Duration::from_secs(2);
-const UNFLUSHED_AT_EXIT: &str = "interrupted before the ledger could be written: rows still queued may be lost, and the credits this process still holds are recorded as an abandoned row once its claim goes unrenewed for 10 minutes";
+const UNFLUSHED_RESULT: &str = "rows still queued may be lost, and the credits this process still holds are recorded as an abandoned row once its claim goes unrenewed for 10 minutes";
 
 fn is_reserved(flag: &str) -> bool {
     COMMON_FLAGS.contains(&flag) || ROOT_FLAGS.contains(&flag)
@@ -474,8 +474,8 @@ fn exit_after_grace(ledger: Ledger, code: u8) {
         .name("ownserp-interrupt".to_owned())
         .spawn(move || {
             std::thread::sleep(INTERRUPT_GRACE);
-            if let Some(warning) = flush_within(&ledger, INTERRUPT_GRACE) {
-                crate::output::report(warning);
+            if !flush_within(&ledger, INTERRUPT_GRACE) {
+                report_unflushed("interrupted before the ledger could be written");
             }
             std::process::exit(i32::from(code));
         });
@@ -484,7 +484,11 @@ fn exit_after_grace(ledger: Ledger, code: u8) {
     }
 }
 
-fn flush_within(ledger: &Ledger, limit: Duration) -> Option<&'static str> {
+fn report_unflushed(cause: &str) {
+    crate::output::report(&format!("{cause}: {UNFLUSHED_RESULT}"));
+}
+
+fn flush_within(ledger: &Ledger, limit: Duration) -> bool {
     let (done, finished) = std::sync::mpsc::channel();
     let flushing = ledger.clone();
     let spawned = std::thread::Builder::new()
@@ -493,20 +497,16 @@ fn flush_within(ledger: &Ledger, limit: Duration) -> Option<&'static str> {
             let _ = done.send(flushing.flush().is_ok());
         });
     if spawned.is_err() {
-        return Some(UNFLUSHED_AT_EXIT);
+        return false;
     }
-    match finished.recv_timeout(limit) {
-        Ok(true) => None,
-        Ok(false) | Err(_) => Some(UNFLUSHED_AT_EXIT),
-    }
+    finished.recv_timeout(limit).unwrap_or(false)
 }
 
 fn flush_before_exit(ledger: &Ledger) {
     if let Err(error) = ledger.flush() {
-        tracing::warn!(
-            %error,
-            "queued ledger rows or the reservation record could not be written before exit"
-        );
+        report_unflushed(&format!(
+            "warning: the ledger could not be written before exit ({error})"
+        ));
     }
 }
 
@@ -595,7 +595,6 @@ pub(crate) fn run(name: &str, matches: &ArgMatches) -> anyhow::Result<()> {
         None => arguments_from_flags(entry, matches)?,
     };
     let settings = Settings::load(overrides_from(matches))?;
-    crate::output::warn_removed_variables(&settings);
     let context = ToolContext::new(settings)?;
     let ledger = context.ledger().clone();
     let handler = OwnserpHandler::from_context(context, None)?;
@@ -679,16 +678,16 @@ mod tests {
         };
         drop(ledger.pending_row(record, None));
         let started = std::time::Instant::now();
-        let warning = flush_within(&ledger, Duration::from_millis(200));
+        let flushed = flush_within(&ledger, Duration::from_millis(200));
         assert!(
             started.elapsed() < Duration::from_secs(1),
             "the flush must not outlast its bound"
         );
-        assert_eq!(warning, Some(UNFLUSHED_AT_EXIT));
-        assert!(UNFLUSHED_AT_EXIT.contains("may be lost"));
-        assert!(UNFLUSHED_AT_EXIT.contains("abandoned row"));
+        assert!(!flushed);
+        assert!(UNFLUSHED_RESULT.contains("may be lost"));
+        assert!(UNFLUSHED_RESULT.contains("abandoned row"));
         holder.unlock().expect("unlock");
-        assert_eq!(flush_within(&ledger, Duration::from_secs(10)), None);
+        assert!(flush_within(&ledger, Duration::from_secs(10)));
         assert_eq!(ledger.queued(), 0, "the queued row is written");
     }
 

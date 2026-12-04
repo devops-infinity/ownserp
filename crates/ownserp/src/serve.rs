@@ -7,7 +7,6 @@ use crate::runtime;
 pub(crate) fn run(args: ServeArgs) -> anyhow::Result<()> {
     let bind_given = args.bind.is_some();
     let settings = Settings::load(args.into_overrides()).context("resolving settings")?;
-    crate::output::warn_removed_variables(&settings);
     let http = settings.http();
     if bind_is_ignored(bind_given, http) {
         tracing::warn!(

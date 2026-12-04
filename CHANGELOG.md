@@ -6,6 +6,29 @@ The minimum supported Rust version is 1.89. Raising it is recorded in this file 
 
 ## [Unreleased]
 
+### Changed
+
+- An `abandoned` ledger row stores a hash of its claim in `args_hash`, so every process reads from the chain which expired claims are already recorded.
+- A failure that may already be billed suggests a free `usage` call before `status` in `nextCalls`, and `ownserp.cancelled` and `ownserp.deadline_exceeded` now suggest `usage`.
+- `config show`, `audit`, and `token` now warn about removed variables, as `serve`, the tool commands, and `doctor` already did.
+- The container image creates group 10001 for the `ownserp` user and runs as `USER 10001:10001`.
+
+### Fixed
+
+- An expired claim was recorded again by each process, or after each restart, while the reservation file could not be rewritten, so its credits counted more than once. `ownserp audit rotate` no longer records a claim the chain already holds.
+- Replacing or removing the reservation file now syncs its folder, so a crash cannot bring back a settled claim.
+- `doctor` labeled a setting `default, after a problem` when a bad variable was ignored and the profile or flag value was used. It now names the source in use, and a value that does not parse names the accepted form, such as `true or false`.
+- The message for a missing default ledger folder named `XDG_CONFIG_HOME`, which plays no part there. It now names `XDG_DATA_HOME`, `LOCALAPPDATA`, `--ledger-dir`, and `OWNSERP_LEDGER_DIR`.
+- A token store too large to edit told you to run `ownserp token remove`, the command that had just failed. It now names a restore from backup or a fresh store.
+- The warning for an emptied token store said a static token still works when none was set.
+- `ownserp update` now finds the Homebrew channel through a linked binary and the cargo and npm channels on Windows paths, and reads the Windows installer receipt from `LOCALAPPDATA`. When the latest release cannot be read, it names the releases page.
+- The `ownserp.internal_error` remedy for a JSON encoding failure blamed Serper. A redirect or 404 from Serper no longer says to retry, and an unknown tool names `GET /v1/tools` for REST callers.
+- A `batch` summary now counts the entries that failed, and a search summary says when links are still Google redirects and names `resolve`.
+- A tool command whose final ledger write fails now prints a warning, also under `--quiet`.
+- `ownserp skill install` into a folder that cannot be written exits 2 and names `--dir`, and `ownserp mcp-config` names `--command` when it cannot read its own path.
+- `tools/publish-npm.sh` finishes a rerun when the registry already holds the same tarball and refuses a different one, sends npm's output to stderr, and accepts downloaded release files when HEAD is the release tag.
+- `tools/reinstall.sh` exits 1 instead of cargo's 101 when the build fails, and removes temporary binaries a killed run left in the install folder for over an hour. `tools/release.sh` cleans up its temporary files when a version stamp stops halfway, and names the push and delete commands when the tag already exists.
+
 ## [3.0.0] - 2026-12-03
 
 ### Added

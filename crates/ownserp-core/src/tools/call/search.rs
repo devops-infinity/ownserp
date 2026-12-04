@@ -24,6 +24,8 @@ use crate::types::{Preset, TextMode};
 const CLIPPED_NOTE: &str = "; clipped to fit the response budget: lower num, narrow the query, or use fields=minimal to see the rest";
 const SHORTENED_NOTE: &str =
     "; long text or related lists are shortened: use fields=full to see them whole";
+const UNRESOLVED_NOTE: &str =
+    "; some links are still Google redirects: pass them to the resolve tool to get their targets";
 // The server's deadline starts before the call's, and the paid answer still has to be recorded.
 const RESOLVE_DEADLINE_MARGIN: Duration = Duration::from_secs(5);
 
@@ -204,6 +206,7 @@ struct SummaryInputs {
     usd: Option<f64>,
     cached: bool,
     over_budget: bool,
+    unresolved_links: bool,
 }
 
 async fn search_and_record(
@@ -240,6 +243,8 @@ async fn search_and_record(
         usd: cost.usd,
         cached: booking.cache_hit,
         over_budget: whole_bytes.saturating_add(measure(&shaped(&cost)?)?) > MAX_RESULT_BYTES,
+        unresolved_links: plan.links == LinkPolicy::Resolve
+            && projection::holds_goto_link(&fetched.raw),
     };
     deliver(fitted, &cost, plan.mode, |delivered| {
         render_search(delivered, &inputs)
@@ -336,6 +341,9 @@ fn render_search(delivered: &Value, inputs: &SummaryInputs) -> String {
         && token.chars().count() <= MAX_IDENTIFIER_CHARS
     {
         line.push_str(&format!("; next page token: {token}"));
+    }
+    if inputs.unresolved_links {
+        line.push_str(UNRESOLVED_NOTE);
     }
     if inputs.cached {
         line.push_str("; served from cache");
@@ -589,6 +597,7 @@ mod tests {
                 usd: None,
                 cached: false,
                 over_budget: false,
+                unresolved_links: false,
             };
             render_search(&serde_json::json!({}), &inputs)
         };
@@ -624,10 +633,12 @@ mod tests {
             usd: None,
             cached: false,
             over_budget: false,
+            unresolved_links: false,
         };
         let line = render_search(&serde_json::json!({"truncated": true}), &inputs);
         assert!(line.contains(SHORTENED_NOTE), "{line}");
         assert!(!line.contains(CLIPPED_NOTE), "{line}");
+        assert!(!line.contains(UNRESOLVED_NOTE), "{line}");
         let raw = serde_json::json!({
             "news": [{"title": "n", "link": "l"}],
             "relatedSearches": (0..9).map(|i| serde_json::json!({"query": i.to_string()})).collect::<Vec<_>>()
@@ -663,11 +674,13 @@ mod tests {
             usd: Some(0.0),
             cached: true,
             over_budget: true,
+            unresolved_links: true,
         };
         let delivered = serde_json::json!({"results": [{"title": "kept"}], "truncated": true});
         let line = render_search(&delivered, &inputs);
         assert!(line.contains("kept"), "{line}");
         assert!(line.contains(CLIPPED_NOTE), "{line}");
+        assert!(line.contains(UNRESOLVED_NOTE), "{line}");
         assert!(line.contains("; next page token: tok"), "{line}");
         assert!(!line.contains('\u{200B}'), "{line}");
         assert!(line.ends_with("; served from cache"), "{line}");

@@ -25,10 +25,13 @@ stdout before it publishes that exact tarball. When npm publish succeeds, the
 line goes to dist/ownserp-npm.sha256 before the registry check starts. Attach
 that file to the GitHub release after the publish. When the registry never
 reports the new version, the packed tarball is kept and its folder is named.
+A rerun after the registry took the version writes the hash file and exits 0
+when the published tarball is the one it packed, and refuses otherwise. npm's
+own output goes to stderr.
 
-Needs Node.js 22 or newer, minisign, and a dist/ packaged from the current
-commit that holds the release's ownserp-npm-package.tar.gz, sha256.sum, and
-sha256.sum.minisig.
+Needs Node.js 22 or newer, minisign, and a dist/ that holds the release's
+ownserp-npm-package.tar.gz, sha256.sum, and sha256.sum.minisig: either
+packaged from the current commit, or downloaded with HEAD at the release tag.
 
   --dry-run  pack and print the file list, publish nothing
   -h, --help show this
@@ -99,8 +102,14 @@ REPOSITORY_URL="$(workspace_field repository "$REPO")"
 REPOSITORY_SLUG="${REPOSITORY_URL#https://github.com/}"
 
 require_clean_tree
-require_dist_commit_at_head "$REPO/dist"
 FETCH_HINT="download the signed release files with: gh release download v$WORKSPACE_VERSION --pattern $ARCHIVE_NAME --pattern sha256.sum --pattern sha256.sum.minisig --dir dist --clobber, or run tools/release.sh --package first"
+if [[ -f "$REPO/dist/COMMIT" ]]; then
+	require_dist_commit_at_head "$REPO/dist"
+else
+	TAG_COMMIT="$(git rev-parse -q --verify "refs/tags/v$WORKSPACE_VERSION^{commit}" || true)"
+	[[ -n "$TAG_COMMIT" && "$TAG_COMMIT" == "$(git rev-parse HEAD)" ]] ||
+		die "missing dist/COMMIT, and HEAD is not the tag v$WORKSPACE_VERSION; check out v$WORKSPACE_VERSION and $FETCH_HINT"
+fi
 [[ -f "$ARCHIVE" ]] || die "missing dist/$ARCHIVE_NAME; $FETCH_HINT"
 [[ -f "$CHECKSUMS" && -f "$CHECKSUMS.minisig" ]] || die "missing dist/sha256.sum or dist/sha256.sum.minisig; $FETCH_HINT"
 minisign -Vm "$CHECKSUMS" -p "$REPO/minisign.pub" >/dev/null 2>&1 ||
@@ -137,8 +146,10 @@ LOG="$(mktemp "${TMPDIR:-/tmp}/ownserp-npm-publish.XXXXXX")"
 TEMP_FILES+=("$LOG")
 
 PACK_DIR="$(mktemp -d "${TMPDIR:-/tmp}/ownserp-npm-pack.XXXXXX")"
-TARBALL_NAME="$(npm pack "$PACKAGE_DIR" --pack-destination "$PACK_DIR" --json --ignore-scripts | jq -r '.[0].filename // empty')" ||
+PACK_JSON="$(npm pack "$PACKAGE_DIR" --pack-destination "$PACK_DIR" --json --ignore-scripts)" ||
 	die "npm pack failed; read the output above"
+TARBALL_NAME="$(jq -r '.[0].filename // empty' <<<"$PACK_JSON")"
+LOCAL_INTEGRITY="$(jq -r '.[0].integrity // empty' <<<"$PACK_JSON")"
 TARBALL="$PACK_DIR/${TARBALL_NAME##*/}"
 [[ -n "$TARBALL_NAME" && -f "$TARBALL" ]] || die "npm pack did not write a tarball to $PACK_DIR"
 
@@ -148,8 +159,18 @@ TEMP_FILES+=("$CHECKSUM_TMP")
 sha256_line_of "$TARBALL" >"$CHECKSUM_TMP"
 cat "$CHECKSUM_TMP"
 
+PUBLISHED_INTEGRITY="$(npm view "$PACKAGE_NAME@$PACKAGE_VERSION" dist.integrity 2>/dev/null || true)"
+if [[ -n "$PUBLISHED_INTEGRITY" ]]; then
+	[[ -n "$LOCAL_INTEGRITY" && "$PUBLISHED_INTEGRITY" == "$LOCAL_INTEGRITY" ]] ||
+		die "$PACKAGE_NAME $PACKAGE_VERSION is already on the registry from a different tarball, and a published version cannot be replaced; prepare the next version with tools/release.sh --prepare"
+	replace_file "$CHECKSUM_TMP" "$CHECKSUM_FILE"
+	log_line SUCCESS "$PACKAGE_NAME $PACKAGE_VERSION is already published from this tarball; wrote dist/ownserp-npm.sha256"
+	log_line INFO "attach it with: gh release upload v$PACKAGE_VERSION dist/ownserp-npm.sha256"
+	exit 0
+fi
+
 log_line INFO "publishing $PACKAGE_NAME $PACKAGE_VERSION from ${TARBALL##*/}"
-if ! npm publish "$TARBALL" --access public --ignore-scripts 2>&1 | tee "$LOG"; then
+if ! npm publish "$TARBALL" --access public --ignore-scripts 2>&1 | tee "$LOG" >&2; then
 	if grep -q EOTP "$LOG"; then
 		die "npm asked for a one-time code; run tools/npm-auth-setup.sh once with a granular token that bypasses two-factor authentication"
 	fi

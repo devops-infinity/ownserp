@@ -2,7 +2,6 @@ use std::io;
 use std::net::{Ipv4Addr, Ipv6Addr};
 use std::path::{Path, PathBuf};
 
-use anyhow::Context;
 use clap::{Args, ValueEnum};
 use ownserp_core::API_KEY_ENV;
 use ownserp_core::serde_json::{self, Map, Value, json};
@@ -248,7 +247,11 @@ fn default_command(
     if client != Client::ClaudeDesktop {
         return Ok(DEFAULT_COMMAND.to_owned());
     }
-    let binary = current_exe().context("finding the path of this binary")?;
+    let binary = current_exe().map_err(|error| {
+        CommandExit::usage(format!(
+            "the path of this binary cannot be read ({error}); pass --command with an absolute path"
+        ))
+    })?;
     binary.to_str().map(str::to_owned).ok_or_else(|| {
         CommandExit::usage(format!(
             "the path of this binary, {}, is not valid UTF-8; pass --command with an absolute path",
@@ -911,12 +914,8 @@ mod tests {
         );
         let error = default_command(Client::ClaudeDesktop, || Err(io::Error::other("gone")))
             .expect_err("no binary");
-        assert!(
-            error
-                .to_string()
-                .contains("finding the path of this binary"),
-            "{error}"
-        );
+        assert!(error.to_string().contains("--command"), "{error}");
+        assert_eq!(exit_code(&error), Some(2));
         let error = validate_command(Client::Zed, "own\nserp").expect_err("control");
         assert_eq!(exit_code(&error), Some(2));
         assert!(error.to_string().contains("--command"), "{error}");

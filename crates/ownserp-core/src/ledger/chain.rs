@@ -7,7 +7,7 @@ use sha2::{Digest, Sha256};
 use crate::error::{Error, Result, io};
 
 use super::file::{FileId, file_identity, file_label, file_len, lock_down_file};
-use super::inner::{Queued, is_bookkeeping};
+use super::inner::{Queued, is_abandoned, is_bookkeeping};
 use super::{LedgerRow, Totals, record_credits};
 
 pub(super) const MAX_LINE_BYTES: usize = 1024 * 1024;
@@ -20,6 +20,7 @@ pub(super) struct Cursor {
     pub(super) seq: u64,
     pub(super) last_hash: String,
     pub(super) totals: Totals,
+    pub(super) recorded_claims: Vec<String>,
 }
 
 impl Cursor {
@@ -29,6 +30,14 @@ impl Cursor {
             seq: 0,
             last_hash: String::from(GENESIS),
             totals: Totals::default(),
+            recorded_claims: Vec::new(),
+        }
+    }
+
+    fn absorb(&mut self, row: &LedgerRow) {
+        accumulate(&mut self.totals, row);
+        if is_abandoned(&row.tool, &row.status) && !row.args_hash.is_empty() {
+            self.recorded_claims.push(row.args_hash.clone());
         }
     }
 }
@@ -184,7 +193,7 @@ impl ChainState {
         match append_and_sync(file, encoded.lines.as_bytes(), fault) {
             Ok(()) => {
                 for row in &rows {
-                    accumulate(&mut self.cursor.totals, row);
+                    self.cursor.absorb(row);
                 }
                 self.cursor.seq = encoded.seq;
                 self.cursor.last_hash.clone_from(&encoded.last_hash);
@@ -431,7 +440,7 @@ fn extend_chain(file: &File, path: &Path, cursor: &mut Cursor) -> Result<()> {
         }
         cursor.seq = row.seq;
         cursor.last_hash.clone_from(&row.hash);
-        accumulate(&mut cursor.totals, row);
+        cursor.absorb(row);
         Ok(())
     })?;
     cursor.offset = valid_end;
@@ -544,7 +553,7 @@ pub(super) fn settle_tail(
         );
         cursor.offset = cursor.offset.saturating_add(tail_len).saturating_add(1);
         cursor.seq = row.seq;
-        accumulate(&mut cursor.totals, &row);
+        cursor.absorb(&row);
         cursor.last_hash = row.hash;
         return Ok(());
     }
