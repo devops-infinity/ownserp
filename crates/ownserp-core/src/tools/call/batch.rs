@@ -92,12 +92,16 @@ pub(super) async fn batch(
     .await;
     let cost = cost_info(ctx, charged, None);
     deliver(payload, &cost, args.text_mode(), |delivered| {
-        let delivered_queries = delivered
-            .get("entries")
-            .and_then(Value::as_array)
-            .map_or(total_queries, Vec::len);
+        let entries = delivered.get("entries").and_then(Value::as_array);
+        let delivered_queries = entries.map_or(total_queries, Vec::len);
+        let failed = entries.map_or(0, |entries| {
+            entries
+                .iter()
+                .filter(|entry| entry.get("error").is_some_and(|error| !error.is_null()))
+                .count()
+        });
         let clipped = delivered.get("truncated").and_then(Value::as_bool) == Some(true);
-        batch_summary(delivered_queries, total_queries, clipped, &cost)
+        batch_summary(delivered_queries, total_queries, failed, clipped, &cost)
     })
 }
 
@@ -202,13 +206,24 @@ fn batch_entry(query_response: &Value, endpoint: Endpoint, preset: Preset) -> Ba
     }
 }
 
-fn batch_summary(delivered: usize, total: usize, clipped: bool, cost: &CostInfo) -> String {
+fn batch_summary(
+    delivered: usize,
+    total: usize,
+    failed: usize,
+    clipped: bool,
+    cost: &CostInfo,
+) -> String {
     let mut line = format!(
         "{} queries; cost: {} credits ({})",
         delivered,
         cost.credits,
         usd_text(cost.usd)
     );
+    if failed > 0 {
+        line.push_str(&format!(
+            "; {failed} of them failed: read each entry's error"
+        ));
+    }
     if delivered < total {
         line.push_str(&format!(
             "; {} queries were left out to fit the response budget: re-run them in a smaller batch",
@@ -385,10 +400,16 @@ mod tests {
             cached_age_secs: None,
         };
         assert_eq!(
-            batch_summary(2, 2, false, &cost),
+            batch_summary(2, 2, 0, false, &cost),
             "2 queries; cost: 6 credits (usd unknown)"
         );
-        assert!(batch_summary(1, 3, true, &cost).contains("; 2 queries were left out"));
-        assert!(batch_summary(3, 3, true, &cost).contains("each query keeps its top results"));
+        assert!(batch_summary(1, 3, 0, true, &cost).contains("; 2 queries were left out"));
+        assert!(batch_summary(3, 3, 0, true, &cost).contains("each query keeps its top results"));
+        let failing = batch_summary(3, 3, 2, false, &cost);
+        assert!(
+            failing.contains("; 2 of them failed: read each entry's error"),
+            "{failing}"
+        );
+        assert!(!batch_summary(3, 3, 0, false, &cost).contains("failed"));
     }
 }

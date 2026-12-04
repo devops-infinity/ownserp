@@ -4,10 +4,11 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 
 use crate::error::{Error, Result, io, json};
 
-use super::file::{create_private, file_label, open_read_only, remove_if_present};
+use super::file::{create_private, file_label, open_read_only, remove_if_present, sync_parent_dir};
 
 pub(super) const RESERVATION_STALE_AFTER: Duration = Duration::from_secs(600);
 const REFRESH_AFTER: Duration = Duration::from_secs(60);
@@ -23,16 +24,16 @@ pub(super) struct Claim {
     pub(super) ts_unix_ms: u64,
 }
 
-pub(super) type ClaimKey = (String, u64);
-
 impl Claim {
-    pub(super) fn key(&self) -> ClaimKey {
-        (self.owner.clone(), self.ts_unix_ms)
+    pub(super) fn ledger_id(&self) -> String {
+        let mut hasher = Sha256::new();
+        hasher.update(format!("claim\u{1f}{}\u{1f}{}", self.owner, self.ts_unix_ms).as_bytes());
+        hex::encode(hasher.finalize())
     }
 
-    fn is_in(&self, keys: &[ClaimKey]) -> bool {
-        keys.iter()
-            .any(|(owner, stamp)| *owner == self.owner && *stamp == self.ts_unix_ms)
+    pub(super) fn is_recorded_in(&self, recorded: &[String]) -> bool {
+        let id = self.ledger_id();
+        recorded.contains(&id)
     }
 }
 
@@ -115,18 +116,12 @@ impl Board {
         })
     }
 
-    pub(super) fn others(&self, owner: &str, booked: &[ClaimKey]) -> ClaimSummary {
+    pub(super) fn others(&self, owner: &str, recorded: &[String]) -> ClaimSummary {
         self.summarize(
             self.claims
                 .iter()
-                .filter(|claim| claim.owner != owner && !claim.is_in(booked)),
+                .filter(|claim| claim.owner != owner && !claim.is_recorded_in(recorded)),
         )
-    }
-
-    pub(super) fn holds(&self, key: &ClaimKey) -> bool {
-        self.claims
-            .iter()
-            .any(|claim| claim.owner == key.0 && claim.ts_unix_ms == key.1)
     }
 
     pub(super) fn everyone(&self) -> ClaimSummary {
@@ -347,7 +342,10 @@ fn parse(text: &str) -> std::result::Result<Vec<Claim>, String> {
 
 fn write(path: &Path, claims: &[Claim]) -> Result<()> {
     if claims.is_empty() {
-        return remove_if_present(path, "removing the reservation file").map(|_| ());
+        if remove_if_present(path, "removing the reservation file")? {
+            sync_parent_dir(path);
+        }
+        return Ok(());
     }
     let mut text = String::new();
     for claim in claims {
@@ -355,7 +353,9 @@ fn write(path: &Path, claims: &[Claim]) -> Result<()> {
         text.push('\n');
     }
     let temp = write_temp(path, &text)?;
-    std::fs::rename(&temp, path).map_err(io("replacing the reservation file"))
+    std::fs::rename(&temp, path).map_err(io("replacing the reservation file"))?;
+    sync_parent_dir(path);
+    Ok(())
 }
 
 fn write_temp(board: &Path, text: &str) -> Result<PathBuf> {

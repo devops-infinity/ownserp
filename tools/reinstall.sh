@@ -426,15 +426,18 @@ main() {
 	fi
 
 	log_line INFO "building the $PROFILE binary"
+	local -a build
 	case "$PROFILE" in
-	release) cargo build --release --locked --bin ownserp ;;
-	dist) cargo auditable build --profile dist --locked --bin ownserp ;;
-	*) cargo build --locked --bin ownserp ;;
+	release) build=(cargo build --release --locked --bin ownserp) ;;
+	dist) build=(cargo auditable build --profile dist --locked --bin ownserp) ;;
+	*) build=(cargo build --locked --bin ownserp) ;;
 	esac
+	"${build[@]}" || die "the build failed, so $INSTALL_DIR/ownserp was not replaced"
 	binary="$TARGET_DIR/$PROFILE/ownserp"
 
 	[[ -x "$binary" ]] || die "the build did not produce $binary"
 	mkdir -p "$INSTALL_DIR"
+	remove_stale_install_temps "$INSTALL_DIR"
 	INSTALL_TMP="$(mktemp "$INSTALL_DIR/.ownserp.new.XXXXXX")"
 	install -m 0755 "$binary" "$INSTALL_TMP"
 	version_line="$("$INSTALL_TMP" --version)" ||

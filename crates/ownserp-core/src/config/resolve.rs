@@ -129,7 +129,17 @@ impl<'a> Resolver<'a> {
         flag: Option<T>,
         profile: Option<T>,
     ) -> Result<Option<T>> {
-        let from_env = self.tolerate(name, env_parse::<T>(env, name))?.flatten();
+        let from_env = match env_parse::<T>(env, name) {
+            Ok(value) => value,
+            Err(error) if flag.is_some() || profile.is_some() => {
+                self.report(error)?;
+                None
+            }
+            Err(error) => {
+                self.refuse(name, error)?;
+                None
+            }
+        };
         Ok(self.choose(name, flag, from_env, profile))
     }
 
@@ -307,11 +317,7 @@ impl Settings {
         K: FnOnce() -> Result<Option<SecretString>> + Send + 'static,
     {
         let mut resolver = Resolver::new(tolerated);
-        let removed_variables = REMOVED_VARIABLES
-            .iter()
-            .filter(|(old, _)| env(old).is_some())
-            .map(|(old, new)| ((*old).to_owned(), new.map(str::to_owned)))
-            .collect();
+        let removed_variables = removed_variables_in(env);
         let (profile_path, mut profile) =
             resolve_profile(&mut resolver, overrides.profile.take(), env)?;
         let (api_key, api_key_source, api_key_error) =
@@ -647,10 +653,32 @@ fn env_parse<T: FromStr>(env: &impl Fn(&str) -> Option<String>, name: &str) -> R
     };
     raw.parse::<T>().map(Some).map_err(|_| {
         Error::Config(format!(
-            "{var} is set to {raw:?}, which is not a valid {}",
-            std::any::type_name::<T>()
+            "{var} is set to {raw:?}; set it to {}, or unset it",
+            accepted_form::<T>()
         ))
     })
+}
+
+/// The removed variables set in this process's environment, each with its new name when it has one.
+pub fn removed_variables_set() -> Vec<(String, Option<String>)> {
+    removed_variables_in(&super::process_env)
+}
+
+fn removed_variables_in(env: &impl Fn(&str) -> Option<String>) -> Vec<(String, Option<String>)> {
+    REMOVED_VARIABLES
+        .iter()
+        .filter(|(old, _)| env(old).is_some())
+        .map(|(old, new)| ((*old).to_owned(), new.map(str::to_owned)))
+        .collect()
+}
+
+fn accepted_form<T>() -> &'static str {
+    match std::any::type_name::<T>() {
+        "bool" => "true or false",
+        "u8" | "u16" | "u32" | "u64" | "usize" => "a whole number of 0 or more",
+        "f32" | "f64" => "a number",
+        other => other,
+    }
 }
 
 pub(super) fn non_empty_env(env: &impl Fn(&str) -> Option<String>, name: &str) -> Option<String> {
@@ -690,6 +718,17 @@ fn clean_profile_hosts(hosts: Vec<String>) -> Result<Vec<String>> {
 mod tests {
     use super::*;
     use crate::config::test_support::{base_overrides, load};
+
+    #[test]
+    fn a_value_that_does_not_parse_names_the_accepted_form() {
+        let env = |name: &str| (name == "OWNSERP_REQUIRE_TOKEN").then(|| "yes".to_owned());
+        let error = env_parse::<bool>(&env, "require_token").expect_err("not a bool");
+        let text = error.to_string();
+        assert!(text.contains("OWNSERP_REQUIRE_TOKEN"), "{text}");
+        assert!(text.contains("true or false"), "{text}");
+        assert_eq!(accepted_form::<u32>(), "a whole number of 0 or more");
+        assert_eq!(accepted_form::<f64>(), "a number");
+    }
 
     #[test]
     fn a_setting_reads_its_variable_name_from_the_knob_table() {

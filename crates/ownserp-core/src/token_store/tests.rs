@@ -718,3 +718,44 @@ fn a_permission_change_on_a_healthy_store_or_its_folder_is_noticed() {
         assert!(!healed.reload_failing, "{private_mode:o}");
     }
 }
+
+#[test]
+fn a_store_too_large_to_repair_names_a_way_out_other_than_remove() {
+    let scratch = ScratchDir::new("store-repair-cap");
+    let path = store_in(&scratch);
+    create(&path, "ci", None);
+    let padded = " ".repeat(usize::try_from(file::REPAIR_READ_CAP).expect("cap") + 1);
+    std::fs::write(&path, padded).expect("hand edit");
+    let error = remove_token(&path, "ci").expect_err("too large to edit");
+    let text = error.to_string();
+    assert!(text.contains("too large to edit"), "{text}");
+    assert!(text.contains("ownserp token create"), "{text}");
+    assert!(!text.contains("ownserp token remove"), "{text}");
+}
+
+#[test]
+fn the_emptied_store_warning_names_the_tokens_that_still_work() {
+    for (static_names, expected) in [
+        (Vec::new(), "refuses every request"),
+        (vec!["ops".to_owned()], "only a static token is accepted"),
+    ] {
+        let scratch = ScratchDir::new("store-emptied-warning");
+        let path = store_in(&scratch);
+        create(&path, "ci", None);
+        let live = LiveTokens::new(&path, static_names);
+        let start = Instant::now();
+        assert!(live.current(start).requires_token);
+        remove_token(&path, "ci").expect("remove");
+        let warnings = crate::audit::capture::warnings_during(|| {
+            let _view = live.current(start + Duration::from_secs(1));
+        });
+        let messages: Vec<&String> = warnings
+            .iter()
+            .filter_map(|fields| fields.get("message"))
+            .collect();
+        assert!(
+            messages.iter().any(|message| message.contains(expected)),
+            "{messages:?}"
+        );
+    }
+}

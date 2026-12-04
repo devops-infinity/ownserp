@@ -42,6 +42,7 @@ pub use client::{AccountProbe, HealthProbe, SerperClient};
 pub use config::{
     API_KEY_ENV, KeychainDeletion, KeychainLookup, Overrides, SettingRow, SettingSource, Settings,
     TokenSources, api_key_problem, keychain_delete, keychain_lookup, keychain_set, parse_pack_name,
+    removed_variables_set,
 };
 pub use error::{ERROR_CODES, Error, Result};
 pub use hash_key::args_key_refusal;

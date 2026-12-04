@@ -31,27 +31,44 @@ pub(crate) fn next_calls(
     let mut calls = Vec::new();
     match error {
         Error::BudgetRefused(_) => {
-            if spec.kind != ToolKind::Usage {
-                calls.push(NextCall {
-                    tool: USAGE_TOOL,
-                    arguments: json!({}),
-                    reason: "Free: shows the credits spent and the budget left.".to_owned(),
-                });
-            }
+            calls.extend(usage_check(
+                spec,
+                "Free: shows the credits spent and the budget left.",
+            ));
             calls.extend(smaller_result_count(spec, arguments));
         }
         Error::CreditsExhausted { .. } => calls.extend(status_check(
             spec,
             "Free: confirms the search API is up once the account is topped up.",
         )),
-        _ if error.code() == "ownserp.upstream_failed" => calls.extend(status_check(
+        Error::Cancelled | Error::DeadlineExceeded => calls.extend(usage_check(
             spec,
-            "Free: checks whether the search API is up before a retry.",
+            "Free: shows whether the stopped call was billed before you repeat it.",
         )),
+        _ if error.code() == "ownserp.upstream_failed" => {
+            if !error.is_unbilled() {
+                calls.extend(usage_check(
+                    spec,
+                    "Free: shows whether the failed call was billed before you repeat it.",
+                ));
+            }
+            calls.extend(status_check(
+                spec,
+                "Free: checks whether the search API is up before a retry.",
+            ));
+        }
         _ => {}
     }
     calls.truncate(MAX_NEXT_CALLS);
     calls
+}
+
+fn usage_check(spec: &ToolSpec, reason: &str) -> Option<NextCall> {
+    (spec.kind != ToolKind::Usage).then(|| NextCall {
+        tool: USAGE_TOOL,
+        arguments: json!({}),
+        reason: reason.to_owned(),
+    })
 }
 
 fn status_check(spec: &ToolSpec, reason: &str) -> Option<NextCall> {
@@ -157,7 +174,6 @@ mod tests {
                 status: 503,
                 message: String::new(),
             },
-            Error::network("calling Serper", std::io::Error::other("reset")),
             Error::connect_failed(std::io::Error::other("refused")),
         ];
         for error in failures {
@@ -176,6 +192,36 @@ mod tests {
     }
 
     #[test]
+    fn a_failure_that_may_be_billed_points_to_usage_before_status() {
+        let search = find("search").expect("search spec");
+        for error in [
+            Error::network("calling Serper", std::io::Error::other("reset")),
+            Error::Upstream {
+                status: 502,
+                message: String::new(),
+            },
+        ] {
+            assert!(!error.is_unbilled(), "{error:?}");
+            assert!(error.remedy().contains("`usage`"), "{error:?}");
+            assert_eq!(
+                tools(&next_calls(search, None, &error)),
+                vec!["usage", "status"],
+                "{error:?}"
+            );
+        }
+        for error in [Error::Cancelled, Error::DeadlineExceeded] {
+            assert!(error.remedy().contains("`usage`"), "{error:?}");
+            assert_eq!(
+                tools(&next_calls(search, None, &error)),
+                vec!["usage"],
+                "{error:?}"
+            );
+        }
+        let usage = find("usage").expect("usage spec");
+        assert!(next_calls(usage, None, &Error::DeadlineExceeded).is_empty());
+    }
+
+    #[test]
     fn other_errors_carry_no_next_calls() {
         let search = find("search").expect("search spec");
         for error in [
@@ -183,8 +229,6 @@ mod tests {
             Error::RateLimited {
                 message: String::new(),
             },
-            Error::DeadlineExceeded,
-            Error::Cancelled,
             Error::Upstream {
                 status: 401,
                 message: String::new(),

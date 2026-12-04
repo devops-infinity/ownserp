@@ -89,9 +89,15 @@ fn read_store_capped(path: &Path, cap: u64) -> Result<(TokenStore, u64)> {
 fn oversized_remedy(error: Error, cap: u64) -> Error {
     match error {
         Error::Config(message) if message.ends_with(&format!("is larger than {cap} bytes")) => {
-            Error::Config(format!(
-                "{message}; ownserp token remove <id> --yes reads a store up to {REPAIR_READ_CAP} bytes, so remove the tokens nobody uses"
-            ))
+            if cap < REPAIR_READ_CAP {
+                Error::Config(format!(
+                    "{message}; ownserp token remove <id> --yes reads a store up to {REPAIR_READ_CAP} bytes, so remove the tokens nobody uses"
+                ))
+            } else {
+                Error::Config(format!(
+                    "{message}, too large to edit; restore it from a backup, or move it aside and create the tokens again with ownserp token create <name>; static tokens keep working meanwhile"
+                ))
+            }
         }
         other => other,
     }

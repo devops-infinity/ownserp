@@ -14,8 +14,12 @@ pub(crate) fn config_dir_from(env: &impl Fn(&str) -> Option<String>) -> Option<P
     base_dir(env, "XDG_CONFIG_HOME", ".config", "APPDATA").map(|base| base.join("ownserp"))
 }
 
-pub(crate) fn data_dir_from(env: &impl Fn(&str) -> Option<String>) -> Option<PathBuf> {
-    base_dir(env, "XDG_DATA_HOME", ".local/share", "LOCALAPPDATA").map(|base| base.join("ownserp"))
+fn data_dir_from(env: &impl Fn(&str) -> Option<String>) -> Option<PathBuf> {
+    base_dir(env, "XDG_DATA_HOME", ".local/share", LOCAL_APP_DATA).map(|base| base.join("ownserp"))
+}
+
+pub(crate) fn local_app_data_dir_from(env: &impl Fn(&str) -> Option<String>) -> Option<PathBuf> {
+    env(LOCAL_APP_DATA).map(|base| PathBuf::from(base).join("ownserp"))
 }
 
 pub(crate) fn process_env(name: &str) -> Option<String> {
@@ -31,8 +35,10 @@ const LOCATION_VARIABLES: [&str; 5] = [
     "XDG_CONFIG_HOME",
     "XDG_DATA_HOME",
     "APPDATA",
-    "LOCALAPPDATA",
+    LOCAL_APP_DATA,
 ];
+
+const LOCAL_APP_DATA: &str = "LOCALAPPDATA";
 
 fn refuse_non_utf8(variables: impl Iterator<Item = (OsString, OsString)>) -> Result<()> {
     let mut named: Vec<String> = variables
@@ -101,7 +107,7 @@ pub(super) fn ledger_dir(
                 resolver.refuse(
                     "ledger_dir",
                     Error::Config(
-                        "no absolute base directory for the default ledger; set HOME, XDG_CONFIG_HOME, or XDG_DATA_HOME, or pass an explicit ledger directory"
+                        "no absolute base directory for the default ledger; set HOME or XDG_DATA_HOME (LOCALAPPDATA on Windows), or name the ledger directory with --ledger-dir or OWNSERP_LEDGER_DIR"
                             .to_owned(),
                     ),
                 )?;
@@ -244,8 +250,11 @@ mod tests {
             .expect_err("must fail");
         let text = error.to_string();
         assert!(text.contains("HOME"));
-        assert!(text.contains("XDG_CONFIG_HOME"));
+        assert!(!text.contains("XDG_CONFIG_HOME"), "{text}");
         assert!(text.contains("XDG_DATA_HOME"));
+        assert!(text.contains("LOCALAPPDATA"));
+        assert!(text.contains("--ledger-dir"));
+        assert!(text.contains("OWNSERP_LEDGER_DIR"));
     }
 
     #[test]
@@ -279,6 +288,45 @@ mod tests {
         )
         .expect_err("must fail");
         assert!(error.to_string().contains("absolute"));
+    }
+
+    #[test]
+    fn a_bad_variable_names_the_source_whose_value_is_used_in_a_tolerant_load() {
+        let scratch = ScratchDir::new("tolerant-bad-variable");
+        let profile = scratch.join("profile.toml");
+        std::fs::write(&profile, "cache_ttl_secs = 60\n").expect("profile");
+        for (profile_value, expected_source, expected_ttl) in [
+            (Some(profile.clone()), SettingSource::Profile, 60),
+            (None, SettingSource::Fallback, 0),
+        ] {
+            let map = environment(&[
+                ("SERPER_API_KEY", "test-key"),
+                ("HOME", "/home/someone"),
+                ("OWNSERP_CACHE_TTL_SECS", "abc"),
+            ]);
+            let empty = scratch.join("empty.toml");
+            std::fs::write(&empty, "").expect("empty profile");
+            let (settings, problems) = Settings::load_tolerant_with_keychain(
+                Overrides {
+                    profile: Some(profile_value.unwrap_or(empty)),
+                    ..Overrides::default()
+                },
+                |name| map.get(name).cloned(),
+                || Ok(None),
+            )
+            .expect("tolerant");
+            assert_eq!(problems.len(), 1, "{problems:?}");
+            assert!(
+                problems[0].contains("OWNSERP_CACHE_TTL_SECS"),
+                "{problems:?}"
+            );
+            assert!(
+                problems[0].contains("a whole number of 0 or more"),
+                "{problems:?}"
+            );
+            assert_eq!(settings.source("cache_ttl_secs"), expected_source);
+            assert_eq!(settings.cache_ttl_secs(), expected_ttl);
+        }
     }
 
     #[test]

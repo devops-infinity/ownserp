@@ -96,7 +96,7 @@ Each `/readyz` check that finds no other problem checks the store again, at most
 
 ### `ownserp.cancelled`
 
-The call was cancelled: the client went away, the server shut down, or you pressed Ctrl-C. A paid call may already have been billed, and it is recorded at its estimate, so check `usage` first. Send it again only when the work is still needed. REST status 503. Not retryable. Exit code 130, or 143 or 129 when SIGTERM or SIGHUP stopped a tool command.
+The call was cancelled: the client went away, the server shut down, or you pressed Ctrl-C. A paid call may already have been billed, and it is recorded at its estimate, so check `usage` first. Send it again only when the work is still needed. The body carries `nextCalls` with a free `usage` call. REST status 503. Not retryable. Exit code 130, or 143 or 129 when SIGTERM or SIGHUP stopped a tool command.
 
 ### `ownserp.auth_failed`
 
@@ -108,13 +108,13 @@ The Serper account has no credits left. Top it up at https://serper.dev/dashboar
 
 ### `ownserp.upstream_failed`
 
-Serper or the network failed: a 5xx answer, another unexpected status, a redirect (which is never followed), a connection that never opened, or a network error after the request left. Call `status`, wait, and try once more. When it repeats, check https://serper.betteruptime.com. A 500, a 503, and a connection that never opened are retryable and recorded at 0 credits. A redirect or a 404 is recorded at 0 credits and is not retryable. Any other status, such as a 408, a 502 or 504 from a gateway in front of Serper, or another 4xx or 5xx, and a network error after the request left are not retryable: the call may already have been billed, so it is recorded at its estimate and counts against the budget, and the remedy says to call `usage` before you repeat it. A network failure while calling Serper or reading its answer says the same.
+Serper or the network failed: a 5xx answer, another unexpected status, a redirect (which is never followed), a connection that never opened, or a network error after the request left. Call `status`, wait, and try once more. When it repeats, check https://serper.betteruptime.com. A 500, a 503, and a connection that never opened are retryable and recorded at 0 credits. A redirect or a 404 is recorded at 0 credits and is not retryable; its remedy says to run `ownserp update`, because a retry meets the same answer. Any other status, such as a 408, a 502 or 504 from a gateway in front of Serper, or another 4xx or 5xx, and a network error after the request left are not retryable: the call may already have been billed, so it is recorded at its estimate and counts against the budget, and the remedy says to call `usage` before you repeat it. A network failure while calling Serper or reading its answer says the same. The body carries `nextCalls`: a free `usage` call first when the call may already have been billed, then a free `status` call.
 
 A failed `status` call is free and retryable, whatever Serper answered. `ownserp update` uses this code too: a GitHub 5xx answer to its lookup is free and retryable, and any other unusable GitHub answer, such as a 400, 401, 422, or a body that is not JSON, is not retryable and points at https://www.githubstatus.com. A lookup that never reached GitHub is not retryable either; check network reachability. REST status 502. Exit code 5.
 
 ### `ownserp.deadline_exceeded`
 
-The call passed its deadline: `request_timeout_secs` times 3 attempts plus 1.25 seconds, or over HTTP 10 seconds past the longest tool deadline. Serper may already have billed it, so do not repeat it unchanged. Call `usage` first, then retry with a narrower request, or raise `request_timeout_secs` and restart. REST status 504. Not retryable. Exit code 5.
+The call passed its deadline: `request_timeout_secs` times 3 attempts plus 1.25 seconds, or over HTTP 10 seconds past the longest tool deadline. Serper may already have billed it, so do not repeat it unchanged. Call `usage` first, then retry with a narrower request, or raise `request_timeout_secs` and restart. The body carries `nextCalls` with a free `usage` call. REST status 504. Not retryable. Exit code 5.
 
 ### `ownserp.config_error`
 
@@ -126,7 +126,7 @@ The OS keychain refused a read, a write, or a delete. Use `SERPER_API_KEY` inste
 
 ### `ownserp.internal_error`
 
-A local fault: a file or stream that could not be read or written, an answer that could not be read as JSON, or a result that could not be shaped. The remedy depends on the cause. When the listen address could not be opened, another program may hold the port, the address may not belong to this host, or a port below 1024 may need privileges; choose another `--bind`. When the stdio session broke, reconnect the client. When the arguments key `args.key` could not be created or read, check the ledger folder's permissions and free space. When an `audit` command could not read or rename a ledger file, check the same, then run `ownserp audit verify`. A ledger or reservation file failure during a call reports `ownserp.ledger_fault` instead. REST status 500. Not retryable. Exit code 1.
+A local fault: a file or stream that could not be read or written, data that ownserp could not encode as JSON, or a result that could not be shaped. JSON encoding and shaping failures are bugs: the call may already have been billed, so check `usage` before you repeat it, and report the tool and the arguments. The remedy depends on the cause. When the listen address could not be opened, another program may hold the port, the address may not belong to this host, or a port below 1024 may need privileges; choose another `--bind`. When the stdio session broke, reconnect the client. When the arguments key `args.key` could not be created or read, check the ledger folder's permissions and free space. When an `audit` command could not read or rename a ledger file, check the same, then run `ownserp audit verify`. A ledger or reservation file failure during a call reports `ownserp.ledger_fault` instead. REST status 500. Not retryable. Exit code 1.
 
 ## Exit codes
 
@@ -141,7 +141,7 @@ A local fault: a file or stream that could not be read or written, an answer tha
   - `ownserp.bad_request`, `ownserp.tool_not_found`, and `ownserp.tool_disabled`.
   - A flag or a command that does not parse, an unknown `ownserp man` page, a `--args` value that is not one JSON object, and an `ownserp sbom` refusal.
   - `ownserp config set-api-key` when standard input is a terminal, or when the key is empty, longer than 512 characters, holds whitespace, a control character, or a character outside ASCII, or is not UTF-8.
-  - `ownserp skill install` when `HOME` (or `USERPROFILE` on Windows) is missing or relative and no `--dir` is given, when the target is a symbolic link or not a regular file, or when it holds other content and `--force` is not given.
+  - `ownserp skill install` when `HOME` (or `USERPROFILE` on Windows) is missing or relative and no `--dir` is given, when the target is a symbolic link or not a regular file, when it holds other content and `--force` is not given, or when the folder cannot be written, in which case the message names `--dir`.
   - `ownserp audit remove` or `ownserp audit clear-reservations` without `--yes` when there are files to delete. It lists them first and deletes nothing.
 - 3: an authentication problem.
   - `ownserp.auth_missing` and `ownserp.auth_failed`.
@@ -151,7 +151,7 @@ A local fault: a file or stream that could not be read or written, an answer tha
 - 5: an upstream failure.
   - `ownserp.upstream_failed` and `ownserp.deadline_exceeded`.
   - `ownserp doctor` got no answer from `api.serper.dev/health`, or an answer with a status that is not a success.
-- 130, 143, and 129: a stop signal during a tool command: `130` for Ctrl-C, `143` for SIGTERM, `129` for SIGHUP, each with `ownserp.cancelled`. A second signal gives the call 2 seconds, writes queued rows for up to 2 more, and exits with that signal's code. A call that ends within the first 2 seconds can exit with the first signal's code. When rows stay queued, it prints `ownserp: interrupted before the ledger could be written: rows still queued may be lost, and the credits this process still holds are recorded as an abandoned row once its claim goes unrenewed for 10 minutes`.
+- 130, 143, and 129: a stop signal during a tool command: `130` for Ctrl-C, `143` for SIGTERM, `129` for SIGHUP, each with `ownserp.cancelled`. A second signal gives the call 2 seconds, writes queued rows for up to 2 more, and exits with that signal's code. A call that ends within the first 2 seconds can exit with the first signal's code. When rows stay queued, it prints `ownserp: interrupted before the ledger could be written: rows still queued may be lost, and the credits this process still holds are recorded as an abandoned row once its claim goes unrenewed for 10 minutes`. A tool command that ends normally but cannot write its queued rows prints the same consequence after `ownserp: warning: the ledger could not be written before exit (<reason>):`, also under `--quiet`.
 
 `tools/verify.sh` and `tools/smoke.sh` use their own codes: 0 for a pass, 1 for a failed check, and 2 for a bad command line.
 

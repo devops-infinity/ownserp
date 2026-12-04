@@ -60,9 +60,15 @@ fn exit_code(result: anyhow::Result<()>) -> ExitCode {
 
 fn run(invocation: cli::Invocation) -> anyhow::Result<()> {
     let parsed = match invocation {
-        cli::Invocation::Tool { name, matches, .. } => return tool::run(&name, &matches),
+        cli::Invocation::Tool { name, matches, .. } => {
+            output::warn_removed_variables();
+            return tool::run(&name, &matches);
+        }
         cli::Invocation::Builtin(parsed) => parsed,
     };
+    if reads_settings(&parsed.command) {
+        output::warn_removed_variables();
+    }
     match parsed.command {
         cli::Command::Serve(args) => serve::run(args),
         cli::Command::Doctor(args) => doctor::run(args),
@@ -76,6 +82,16 @@ fn run(invocation: cli::Invocation) -> anyhow::Result<()> {
         cli::Command::McpConfig(args) => mcp_config::run(args),
         cli::Command::Man { command } => man::print_man(std::io::stdout().lock(), &command),
     }
+}
+
+fn reads_settings(command: &cli::Command) -> bool {
+    matches!(
+        command,
+        cli::Command::Serve(_)
+            | cli::Command::Config(_)
+            | cli::Command::Audit(_)
+            | cli::Command::Token(_)
+    )
 }
 
 #[cfg(test)]

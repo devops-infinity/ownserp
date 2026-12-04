@@ -35,6 +35,11 @@ remove_temp_files() {
 	fi
 }
 
+remove_stale_install_temps() {
+	[[ -d "$1" ]] || return 0
+	find "$1" -maxdepth 1 -type f -name '.ownserp.new.*' -mmin +60 -exec rm -f -- {} +
+}
+
 file_mode() {
 	stat -c %a "$1" 2>/dev/null || stat -f %Lp "$1"
 }
@@ -210,6 +215,7 @@ set_manifest_version() {
 	[[ -f "$file" ]] || die "missing $file"
 	require_jq
 	tmp="$(mktemp "$(dirname -- "$file")/.stamp.XXXXXX")"
+	TEMP_FILES+=("$tmp")
 	jq --arg version "$version" '.version = $version | (.packages[]?.version) = $version' "$file" >"$tmp" || {
 		rm -f "$tmp"
 		die "could not rewrite $file"
@@ -221,6 +227,7 @@ stamp_version() {
 	local root="$1" from="$2" to="$3"
 	local manifest="$root/Cargo.toml"
 	[[ -f "$manifest" ]] || die "missing $manifest"
+	TEMP_FILES+=("$manifest.bak" "$root/crates/ownserp/Cargo.toml.bak" "$root/README.md.bak" "$root/Dockerfile.bak")
 	sed -i.bak "s/^version = \"${from//./\\.}\"$/version = \"$to\"/" "$manifest"
 	rm -f "$manifest.bak"
 	local dependency="$root/crates/ownserp/Cargo.toml"
@@ -290,6 +297,7 @@ insert_changelog_heading() {
 	local changelog="$root/CHANGELOG.md"
 	heading="## [$version] - $date"
 	tmp="$(mktemp "$root/.stamp.XXXXXX")"
+	TEMP_FILES+=("$tmp")
 	awk -v heading="$heading" '
 		!done && /^## \[Unreleased\]/ {
 			print "## [Unreleased]"
@@ -320,6 +328,7 @@ add_changelog_link() {
 		return 0
 	fi
 	tmp="$(mktemp "$root/.stamp.XXXXXX")"
+	TEMP_FILES+=("$tmp")
 	awk -v new="$new" -v previous="$previous" -v base="$base" '
 		!done && /^\[Unreleased\]: / {
 			print "[Unreleased]: " base "/v" new "...HEAD"

@@ -4,7 +4,7 @@ use std::time::Duration;
 use serde_json::Value;
 
 use crate::capped_body::{CappedBody, read_body_capped};
-use crate::config::{config_dir_from, data_dir_from, process_env};
+use crate::config::{config_dir_from, local_app_data_dir_from, process_env};
 use crate::error::{Error, GITHUB_RETRY_REMEDY, Result, code};
 
 const OWNER: &str = "devops-infinity";
@@ -63,7 +63,7 @@ impl UpdateStatus {
                 format!("ownserp {} is the latest release ({latest})", self.current)
             }
             (None, _) => format!(
-                "ownserp {}; the latest release could not be read",
+                "ownserp {}; the latest release could not be read, so check https://github.com/{OWNER}/{REPO}/releases",
                 self.current
             ),
         }
@@ -212,7 +212,7 @@ fn parse_version(text: &str) -> Option<(u64, u64, u64)> {
 // The shell and PowerShell installers record where they put the binary in this receipt.
 fn installer_prefix(env: &impl Fn(&str) -> Option<String>) -> Option<PathBuf> {
     let folder = if cfg!(windows) {
-        data_dir_from(env)
+        local_app_data_dir_from(env)
     } else {
         config_dir_from(env)
     }?;
@@ -240,7 +240,14 @@ fn upgrade_command(
             "docker pull ghcr.io/devops-infinity/ownserp:latest, then restart the container",
         );
     }
-    let path = executable.to_string_lossy();
+    let resolved = std::fs::canonicalize(executable).ok();
+    std::iter::once(executable)
+        .chain(resolved.as_deref())
+        .find_map(|path| channel_command(path, installer_prefix))
+}
+
+fn channel_command(executable: &Path, installer_prefix: Option<&Path>) -> Option<&'static str> {
+    let path = executable.to_string_lossy().replace('\\', "/");
     if path.contains("/Cellar/") || path.contains("homebrew") || path.contains("linuxbrew") {
         return Some("brew upgrade ownserp");
     }
@@ -480,6 +487,11 @@ mod tests {
         assert!(status.latest.is_none());
         assert!(!status.update_available);
         assert!(status.summary().contains("could not be read"));
+        assert!(
+            status.summary().contains("/releases"),
+            "{}",
+            status.summary()
+        );
         assert!(!is_newer("nightly", "2.0.0"));
     }
 
@@ -535,6 +547,51 @@ mod tests {
         assert_eq!(
             upgrade_command(Path::new("/usr/local/bin/ownserp"), true, None),
             Some("docker pull ghcr.io/devops-infinity/ownserp:latest, then restart the container")
+        );
+    }
+
+    #[test]
+    fn a_windows_path_finds_its_channel() {
+        assert_eq!(
+            upgrade_command(
+                Path::new(r"C:\Users\someone\.cargo\bin\ownserp.exe"),
+                false,
+                None
+            ),
+            Some("cargo install --locked ownserp")
+        );
+        assert_eq!(
+            upgrade_command(
+                Path::new(
+                    r"C:\Users\someone\AppData\Roaming\npm\node_modules\@devops-infinity\ownserp\ownserp.exe"
+                ),
+                false,
+                None
+            ),
+            Some("npm install -g @devops-infinity/ownserp")
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_link_into_the_homebrew_cellar_is_upgraded_by_homebrew() {
+        let scratch = crate::scratch_dir::ScratchDir::new("update-brew-link");
+        let cellar = scratch
+            .path()
+            .join("Cellar")
+            .join("ownserp")
+            .join("3.0.0")
+            .join("bin");
+        std::fs::create_dir_all(&cellar).expect("cellar");
+        let binary = cellar.join("ownserp");
+        std::fs::write(&binary, b"").expect("binary");
+        let bin = scratch.path().join("bin");
+        std::fs::create_dir_all(&bin).expect("bin");
+        let link = bin.join("ownserp");
+        std::os::unix::fs::symlink(&binary, &link).expect("link");
+        assert_eq!(
+            upgrade_command(&link, false, None),
+            Some("brew upgrade ownserp")
         );
     }
 

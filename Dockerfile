@@ -20,10 +20,11 @@ LABEL org.opencontainers.image.title="OwnSERP" \
 RUN apt-get update \
     && apt-get install -y --no-install-recommends ca-certificates curl \
     && rm -rf /var/lib/apt/lists/* \
-    && useradd --system --uid 10001 --create-home ownserp \
+    && groupadd --system --gid 10001 ownserp \
+    && useradd --system --no-log-init --uid 10001 --gid 10001 --create-home ownserp \
     && install -d -o 10001 -g 10001 -m 0700 /var/lib/ownserp
 COPY --from=builder /tmp/ownserp /usr/local/bin/ownserp
-USER ownserp
+USER 10001:10001
 ENV OWNSERP_BIND=0.0.0.0:8777 \
     OWNSERP_LEDGER_DIR=/var/lib/ownserp/ledger \
     OWNSERP_TOKEN_STORE=/var/lib/ownserp/tokens.json \

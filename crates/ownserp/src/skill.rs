@@ -142,13 +142,34 @@ fn install_skill(folder: &Path, document: &str, force: bool) -> anyhow::Result<I
             )));
         }
     }
-    create_folder(folder)?;
-    write_atomically(&file, document.as_bytes(), OWNER_ONLY)?;
+    create_folder(folder)
+        .and_then(|()| write_atomically(&file, document.as_bytes(), OWNER_ONLY))
+        .map_err(|error| unwritable_as_usage(error, folder))?;
     Ok(if existing.is_some() {
         InstallOutcome::Replaced(file)
     } else {
         InstallOutcome::Installed(file)
     })
+}
+
+fn unwritable_as_usage(error: anyhow::Error, folder: &Path) -> anyhow::Error {
+    let denied = error
+        .chain()
+        .filter_map(|cause| cause.downcast_ref::<io::Error>())
+        .any(|cause| {
+            matches!(
+                cause.kind(),
+                io::ErrorKind::PermissionDenied | io::ErrorKind::ReadOnlyFilesystem
+            )
+        });
+    if denied {
+        CommandExit::usage(format!(
+            "{} cannot be written ({error:#}); pass --dir with a folder you can write",
+            folder.display()
+        ))
+    } else {
+        error
+    }
 }
 
 fn create_folder(folder: &Path) -> anyhow::Result<()> {
@@ -208,6 +229,19 @@ mod tests {
             std::fs::read_to_string(&file).expect("read"),
             "# edited by hand\n"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_folder_that_cannot_be_written_names_the_dir_flag() {
+        use std::os::unix::fs::PermissionsExt;
+        let base = scratch_folder("skill", "read-only");
+        std::fs::set_permissions(&base, std::fs::Permissions::from_mode(0o500)).expect("lock");
+        let folder = base.join("skills").join("ownserp");
+        let error = install_skill(&folder, "# skill\n", false).expect_err("refused");
+        std::fs::set_permissions(&base, std::fs::Permissions::from_mode(0o700)).expect("unlock");
+        assert!(error.to_string().contains("--dir"), "{error}");
+        assert_eq!(usage_code(&error), Some(exit::USAGE));
     }
 
     #[test]

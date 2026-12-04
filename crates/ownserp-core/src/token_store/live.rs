@@ -147,6 +147,17 @@ impl LiveTokens {
             "reloaded the token store"
         );
         if emptied && admit(&mut state.empty_warned_at, now) {
+            self.warn_emptied();
+        }
+    }
+
+    fn warn_emptied(&self) {
+        if self.static_names.is_empty() {
+            tracing::warn!(
+                path = %self.path.display(),
+                "the token store is now empty and no static token is set, so the server refuses every request; run ownserp token create <name>, or restart the server to serve without a token where the settings allow it; this warning repeats at most once a minute"
+            );
+        } else {
             tracing::warn!(
                 path = %self.path.display(),
                 "the token store is now empty; the server still requires a token, so only a static token is accepted until ownserp token create adds one; this warning repeats at most once a minute"

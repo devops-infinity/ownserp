@@ -25,6 +25,7 @@ target="${CARGO_TARGET_DIR:-$RI_ROOT/target}"
 case "$1" in
 metadata) printf "{\"target_directory\":\"%s\"}\n" "$target" ;;
 build | auditable)
+	[ -z "${FAKE_BUILD_EXIT:-}" ] || exit "$FAKE_BUILD_EXIT"
 	profile=debug
 	previous=
 	for argument in "$@"; do
@@ -290,6 +291,28 @@ fake_tree() {
 	[ "$status" -ne 0 ]
 	[ ! -e "$install/ownserp" ]
 	[ -z "$(find "$install" -name '.ownserp.new.*')" ]
+}
+
+@test "reinstall exits 1 and keeps the installed binary when the build fails" {
+	local install="$BATS_TEST_TMPDIR/bin"
+	mkdir -p "$install"
+	printf 'old\n' >"$install/ownserp"
+	FAKE_BUILD_EXIT=101 run reinstall_run --skip-gate --keep-build --dir "$install"
+	[ "$status" -eq 1 ]
+	[[ "$output" == *"the build failed, so $install/ownserp was not replaced"* ]]
+	[ "$(<"$install/ownserp")" = "old" ]
+}
+
+@test "reinstall removes temp binaries an earlier killed run left and keeps fresh ones" {
+	local install="$BATS_TEST_TMPDIR/bin"
+	mkdir -p "$install"
+	printf 'x\n' >"$install/.ownserp.new.killed"
+	printf 'x\n' >"$install/.ownserp.new.running"
+	age "$install/.ownserp.new.killed"
+	run reinstall_run --skip-gate --keep-build --dir "$install"
+	[ "$status" -eq 0 ]
+	[ ! -e "$install/.ownserp.new.killed" ]
+	[ -e "$install/.ownserp.new.running" ]
 }
 
 @test "reinstall reads a stale-days value with a leading zero as a decimal number" {

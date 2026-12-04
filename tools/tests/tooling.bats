@@ -354,15 +354,20 @@ pack)
 		shift
 	done
 	printf tarball >"$dest/devops-infinity-ownserp-1.2.3.tgz"
-	printf "[{\"filename\":\"devops-infinity-ownserp-1.2.3.tgz\"}]\n"
+	printf "[{\"filename\":\"devops-infinity-ownserp-1.2.3.tgz\",\"integrity\":\"sha512-local\"}]\n"
 	;;
 publish)
 	if [ -n "${FAKE_NPM_EOTP:-}" ]; then
 		echo "npm error code EOTP"
 		exit 1
 	fi
+	echo "+ @devops-infinity/ownserp@1.2.3"
 	;;
 view)
+	if [ "$3" = dist.integrity ]; then
+		printf "%s\n" "${FAKE_NPM_PUBLISHED_INTEGRITY:-}"
+		exit 0
+	fi
 	if [ -n "${FAKE_NPM_VIEW_ERROR:-}" ]; then
 		echo "$FAKE_NPM_VIEW_ERROR" >&2
 		exit 1
@@ -400,8 +405,44 @@ esac'
 	[ ! -e "$PUBLISH_ROOT/dist/ownserp-npm.sha256" ]
 	[ -z "$(find "$PUBLISH_ROOT/dist" -name '.ownserp-npm.sha256.*')" ]
 	[ -z "$(find "$PUBLISH_TMP" -mindepth 1)" ]
-	run grep -q '^npm view ' "$CALL_LOG"
+	run grep -q '^npm view .* version$' "$CALL_LOG"
 	[ "$status" -ne 0 ]
+}
+
+@test "publish-npm finishes a rerun when the registry already holds the same tarball and refuses a different one" {
+	publish_repository
+	publishing_npm
+	FAKE_NPM_PUBLISHED_INTEGRITY=sha512-local TMPDIR="$PUBLISH_TMP" PATH="$FAKE_BIN:$PATH" run "$PUBLISH_ROOT/tools/publish-npm.sh"
+	[ "$status" -eq 0 ]
+	[ "$(<"$PUBLISH_ROOT/dist/ownserp-npm.sha256")" = "$EXPECTED_SHA_LINE" ]
+	[[ "$output" == *"already published from this tarball"* ]]
+	[[ "$output" == *"gh release upload v1.2.3 dist/ownserp-npm.sha256"* ]]
+	run grep -q '^npm publish ' "$CALL_LOG"
+	[ "$status" -ne 0 ]
+	rm "$PUBLISH_ROOT/dist/ownserp-npm.sha256"
+	FAKE_NPM_PUBLISHED_INTEGRITY=sha512-other TMPDIR="$PUBLISH_TMP" PATH="$FAKE_BIN:$PATH" run "$PUBLISH_ROOT/tools/publish-npm.sh"
+	[ "$status" -eq 1 ]
+	[[ "$output" == *"already on the registry from a different tarball"* ]]
+	[ ! -e "$PUBLISH_ROOT/dist/ownserp-npm.sha256" ]
+}
+
+@test "publish-npm sends npm's own output to stderr and keeps stdout for the hash line" {
+	publish_repository
+	publishing_npm
+	TMPDIR="$PUBLISH_TMP" PATH="$FAKE_BIN:$PATH" run --separate-stderr "$PUBLISH_ROOT/tools/publish-npm.sh"
+	[ "$status" -eq 0 ]
+	[ "$output" = "$EXPECTED_SHA_LINE" ]
+}
+
+@test "publish-npm accepts downloaded release files with no COMMIT when HEAD is the release tag" {
+	publish_repository
+	rm "$PUBLISH_ROOT/dist/COMMIT"
+	PATH="$FAKE_BIN:$PATH" run "$PUBLISH_ROOT/tools/publish-npm.sh" --dry-run
+	[ "$status" -eq 1 ]
+	[[ "$output" == *"missing dist/COMMIT, and HEAD is not the tag v1.2.3"* ]]
+	git -C "$PUBLISH_ROOT" tag v1.2.3
+	PATH="$FAKE_BIN:$PATH" run "$PUBLISH_ROOT/tools/publish-npm.sh" --dry-run
+	[ "$status" -eq 0 ]
 }
 
 @test "publish-npm keeps the dist hash and the packed tarball when the registry never reports the version" {
@@ -411,7 +452,7 @@ esac'
 	[ "$status" -eq 1 ]
 	[[ "$output" == *"the registry still answers nothing for 1.2.3 after 3 checks, 0 seconds apart"* ]]
 	[ "$(<"$PUBLISH_ROOT/dist/ownserp-npm.sha256")" = "$EXPECTED_SHA_LINE" ]
-	[ "$(grep -c '^npm view ' "$CALL_LOG")" -eq 3 ]
+	[ "$(grep -c '^npm view .* version$' "$CALL_LOG")" -eq 3 ]
 	local kept
 	kept="$(find "$PUBLISH_TMP" -mindepth 1 -maxdepth 1 -type d -name 'ownserp-npm-pack.*')"
 	[ -f "$kept/devops-infinity-ownserp-1.2.3.tgz" ]

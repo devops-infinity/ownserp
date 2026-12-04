@@ -19,12 +19,12 @@ use crate::utc::unix_now;
 
 pub(crate) use dirs::default_data_dir;
 pub(crate) use dirs::process_env;
-pub(crate) use dirs::{config_dir_from, data_dir_from};
+pub(crate) use dirs::{config_dir_from, local_app_data_dir_from};
 pub use keychain::{
     KeychainDeletion, KeychainLookup, keychain_delete, keychain_lookup, keychain_set,
 };
 pub(crate) use network::{HostIdentity, bind_host, bind_is_loopback, parse_host};
-pub use resolve::api_key_problem;
+pub use resolve::{api_key_problem, removed_variables_set};
 pub(crate) use tokens::{MAX_TOKEN_NAME_CHARS, read_private_text_retrying, valid_token_name};
 
 /// The environment variable that holds the Serper API key.
@@ -330,13 +330,15 @@ const fn set_by_for(knob: &Knob, source: SettingSource) -> Option<&'static str> 
 }
 
 fn show_profile(settings: &Settings) -> String {
-    settings.profile_path.as_deref().map_or_else(
-        || "<none>".to_owned(),
-        |path| {
-            let state = if path.exists() { "" } else { " (not present)" };
-            format!("{}{state}", path.display())
-        },
-    )
+    settings
+        .profile_path
+        .as_deref()
+        .map_or_else(|| "<none>".to_owned(), path_and_presence)
+}
+
+fn path_and_presence(path: &Path) -> String {
+    let state = if path.exists() { "" } else { " (not present)" };
+    format!("{}{state}", path.display())
 }
 
 fn show_http(settings: &Settings) -> String {
@@ -370,10 +372,7 @@ fn show_require_token(settings: &Settings) -> String {
 fn show_token_store(settings: &Settings) -> String {
     settings.access.token_store.as_deref().map_or_else(
         || "<none; no config directory>".to_owned(),
-        |path| {
-            let state = if path.exists() { "" } else { " (not present)" };
-            format!("{}{state}", path.display())
-        },
+        path_and_presence,
     )
 }
 
