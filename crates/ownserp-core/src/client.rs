@@ -549,7 +549,7 @@ fn status_text(code: u16) -> &'static str {
 }
 
 fn install_crypto_provider() {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
 }
 
 pub(crate) fn tls_client_config() -> Result<rustls::ClientConfig> {

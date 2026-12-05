@@ -143,7 +143,7 @@ check_semver() {
 	fi
 	keep_log "$LOG" "$FAILED_LOG"
 	if grep -q 'failed to update dependencies' "$LOG"; then
-		skip_check "semver" "cargo-semver-checks could not resolve dependencies in its scratch project, usually because a release is newer than the min-publish-age rule; the public API check did not run and the age rule stays on; see $FAILED_LOG"
+		skip_check "semver" "cargo-semver-checks could not resolve dependencies in its scratch project; the public API check did not run; see $FAILED_LOG"
 		return
 	fi
 	log_line FAILED "$STEP"
