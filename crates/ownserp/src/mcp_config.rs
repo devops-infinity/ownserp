@@ -33,7 +33,8 @@ const JSON_MANAGED_KEYS: [&str; 7] = [
     "headers",
     "env",
 ];
-const WRITABLE_CLIENTS: &str = "codex, command-code, claude-desktop, or cursor";
+const WRITABLE_CLIENTS: &str =
+    "codex, command-code, claude-desktop, cursor, or claude-code with --scope project";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 pub(crate) enum Client {
@@ -89,6 +90,18 @@ pub(crate) struct McpConfigArgs {
         help = "Config file to write: the user's (user) or the current folder's (project) [default: user]"
     )]
     pub(crate) scope: Option<ScopeChoice>,
+    #[arg(
+        long,
+        requires = "write",
+        help = "Leave an existing entry with this name as it is and write only a missing one"
+    )]
+    pub(crate) only_if_missing: bool,
+    #[arg(
+        long,
+        requires = "write",
+        help = "Print what --write would change in the config file and write nothing"
+    )]
+    pub(crate) dry_run: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -96,6 +109,13 @@ enum WriteChange {
     Created,
     Updated,
     Unchanged,
+    Kept,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WriteMode {
+    Merge,
+    OnlyIfMissing,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -103,15 +123,30 @@ struct WriteOutcome {
     file: PathBuf,
     name: String,
     change: WriteChange,
+    dry_run: bool,
 }
 
 impl WriteOutcome {
     fn line(&self) -> String {
         let (name, file) = (&self.name, self.file.display());
+        match (self.change, self.dry_run) {
+            (WriteChange::Created, true) => {
+                format!("dry run: would write the {name} entry into {file}")
+            }
+            (WriteChange::Updated, true) => {
+                format!("dry run: would update the {name} entry in {file}")
+            }
+            _ => self.done_line(),
+        }
+    }
+
+    fn done_line(&self) -> String {
+        let (name, file) = (&self.name, self.file.display());
         match self.change {
             WriteChange::Created => format!("wrote the {name} entry into {file}"),
             WriteChange::Updated => format!("updated the {name} entry in {file}"),
             WriteChange::Unchanged => format!("the {name} entry in {file} is already current"),
+            WriteChange::Kept => format!("kept the existing {name} entry in {file}"),
         }
     }
 }
@@ -164,6 +199,11 @@ const fn shape(
 }
 
 impl Client {
+    fn flag_name(self) -> String {
+        self.to_possible_value()
+            .map_or_else(String::new, |value| value.get_name().to_owned())
+    }
+
     const fn profile(self) -> Profile {
         let (label, destination, secrets, shape) = match self {
             Self::ClaudeCode => (
@@ -274,10 +314,27 @@ pub(crate) fn run(args: McpConfigArgs) -> anyhow::Result<()> {
     let transport = transport_of(args.client, args.command, args.url, std::env::current_exe)?;
     if args.write {
         let scope = args.scope.unwrap_or_default().resolve()?;
+        if args.client == Client::ClaudeCode && scope == ClientScope::User {
+            return Err(claude_code_user_refusal(&args.name, &transport));
+        }
         let file = config_file(args.client, &scope, &environment_value)?;
-        let outcome = write_entry(args.client, &args.name, &transport, &file)?;
+        let mode = if args.only_if_missing {
+            WriteMode::OnlyIfMissing
+        } else {
+            WriteMode::Merge
+        };
+        let outcome = write_entry(
+            args.client,
+            &args.name,
+            &transport,
+            &file,
+            mode,
+            args.dry_run,
+        )?;
         emit(&outcome.line())?;
-        report(&write_note(args.client, &transport));
+        if outcome.change != WriteChange::Kept {
+            report(&write_note(args.client, &transport));
+        }
         return Ok(());
     }
     let entry = render(args.client, &args.name, &transport)?;
@@ -533,7 +590,9 @@ fn config_file(
         (Client::CommandCode, ClientScope::User) => {
             Ok(home()?.join(".commandcode").join("mcp.json"))
         }
-        (Client::CommandCode, ClientScope::Project(root)) => Ok(root.join(".mcp.json")),
+        (Client::CommandCode | Client::ClaudeCode, ClientScope::Project(root)) => {
+            Ok(root.join(".mcp.json"))
+        }
         (Client::ClaudeDesktop, ClientScope::User) => {
             let folder = if cfg!(target_os = "macos") {
                 home()?.join("Library").join("Application Support")
@@ -678,29 +737,118 @@ fn store(file: &Path, text: &str, expected: Option<&str>) -> anyhow::Result<()> 
     write_atomically(&target, text.as_bytes(), kept_mode(&target))
 }
 
+fn claude_code_user_refusal(name: &str, transport: &Transport) -> anyhow::Error {
+    let entry = server_entry(Client::ClaudeCode, transport).to_string();
+    CommandExit::usage(format!(
+        "Claude Code keeps its user entries in its own state file, so --write edits only the project .mcp.json; pass --scope project, or run: claude mcp add-json --scope user {name} {}",
+        shell_quote(&entry)
+    ))
+}
+
+fn existing_entry(
+    client: Client,
+    name: &str,
+    text: &str,
+) -> Result<Option<Option<String>>, ConfigEditRefusal> {
+    let command_of = |entry: Option<&str>| entry.map(str::to_owned);
+    if client == Client::Codex {
+        let Ok(document) = text.parse::<toml::Table>() else {
+            return Ok(None);
+        };
+        return Ok(document
+            .get("mcp_servers")
+            .and_then(toml::Value::as_table)
+            .and_then(|servers| servers.get(name))
+            .map(|entry| command_of(entry.get("command").and_then(toml::Value::as_str))));
+    }
+    Ok(
+        json_server_entry(text, client.profile().shape.servers_key, name)?
+            .map(|entry| command_of(entry.get("command").and_then(Value::as_str))),
+    )
+}
+
+fn is_runnable_file(path: &Path) -> bool {
+    let Ok(metadata) = std::fs::metadata(path) else {
+        return false;
+    };
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        metadata.is_file() && metadata.permissions().mode() & 0o111 != 0
+    }
+    #[cfg(not(unix))]
+    {
+        metadata.is_file()
+    }
+}
+
+fn refuse_dead_command(
+    client: Client,
+    name: &str,
+    file: &Path,
+    command: Option<&str>,
+    transport: &Transport,
+) -> anyhow::Result<()> {
+    let Some(command) = command.filter(|command| Path::new(command).is_absolute()) else {
+        return Ok(());
+    };
+    if is_runnable_file(Path::new(command)) {
+        return Ok(());
+    }
+    let replacement = match transport {
+        Transport::Stdio { command } => command.as_str(),
+        Transport::Http { .. } => "<path of ownserp>",
+    };
+    Err(CommandExit::error(
+        crate::exit::FAILURE,
+        format!(
+            "the {name} entry in {} starts {command}, which is not an executable file, so the client cannot start the server; the entry was left as it was; to repoint it, run: ownserp mcp-config --client {} --write --name {name} --command {}",
+            file.display(),
+            client.flag_name(),
+            shell_quote(replacement)
+        ),
+    ))
+}
+
 fn write_entry(
     client: Client,
     name: &str,
     transport: &Transport,
     file: &Path,
+    mode: WriteMode,
+    dry_run: bool,
 ) -> anyhow::Result<WriteOutcome> {
     validate_name(name)?;
     refuse_desktop_http(client, transport)?;
     let existing = read_config(file)?;
-    let merged = merged_text(client, name, transport, existing.as_deref())
-        .map_err(|refusal| CommandExit::usage(format!("{}: {refusal}", file.display())))?;
+    let refused =
+        |refusal: ConfigEditRefusal| CommandExit::usage(format!("{}: {refusal}", file.display()));
+    if mode == WriteMode::OnlyIfMissing
+        && let Some(text) = existing.as_deref()
+        && let Some(command) = existing_entry(client, name, text).map_err(refused)?
+    {
+        refuse_dead_command(client, name, file, command.as_deref(), transport)?;
+        return Ok(WriteOutcome {
+            file: file.to_path_buf(),
+            name: name.to_owned(),
+            change: WriteChange::Kept,
+            dry_run,
+        });
+    }
+    let merged = merged_text(client, name, transport, existing.as_deref()).map_err(refused)?;
     let change = match existing.as_deref() {
         None => WriteChange::Created,
         Some(text) if text == merged => WriteChange::Unchanged,
         Some(_) => WriteChange::Updated,
     };
-    if change != WriteChange::Unchanged {
+    if change != WriteChange::Unchanged && !dry_run {
         store(file, &merged, existing.as_deref())?;
     }
     Ok(WriteOutcome {
         file: file.to_path_buf(),
         name: name.to_owned(),
         change,
+        dry_run,
     })
 }
 
@@ -1260,8 +1408,15 @@ mod tests {
             "command = \"other\"\n",
         );
         std::fs::write(&file, original).expect("seed");
-        let outcome =
-            write_entry(Client::Codex, "ownserp", &stdio("ownserp"), &file).expect("write");
+        let outcome = write_entry(
+            Client::Codex,
+            "ownserp",
+            &stdio("ownserp"),
+            &file,
+            WriteMode::Merge,
+            false,
+        )
+        .expect("write");
         assert_eq!(outcome.change, WriteChange::Updated);
         let text = std::fs::read_to_string(&file).expect("read");
         assert!(text.starts_with(original), "{text}");
@@ -1276,7 +1431,15 @@ mod tests {
         assert_eq!(entry["args"][0].as_str(), Some("serve"));
         assert_eq!(entry["env_vars"][0].as_str(), Some("SERPER_API_KEY"));
         assert_eq!(leftover_temporaries(&base), 0);
-        let again = write_entry(Client::Codex, "ownserp", &stdio("ownserp"), &file).expect("again");
+        let again = write_entry(
+            Client::Codex,
+            "ownserp",
+            &stdio("ownserp"),
+            &file,
+            WriteMode::Merge,
+            false,
+        )
+        .expect("again");
         assert_eq!(again.change, WriteChange::Unchanged);
         assert!(again.line().contains("already current"), "{}", again.line());
         assert_eq!(std::fs::read_to_string(&file).expect("read"), text);
@@ -1299,8 +1462,15 @@ mod tests {
         });
         let original_text = serde_json::to_string_pretty(&original).expect("text");
         std::fs::write(&file, &original_text).expect("seed");
-        let outcome =
-            write_entry(Client::Cursor, "ownserp", &stdio("ownserp"), &file).expect("write");
+        let outcome = write_entry(
+            Client::Cursor,
+            "ownserp",
+            &stdio("ownserp"),
+            &file,
+            WriteMode::Merge,
+            false,
+        )
+        .expect("write");
         assert_eq!(outcome.change, WriteChange::Updated);
         assert!(outcome.line().starts_with("updated the ownserp entry in "));
         let text = std::fs::read_to_string(&file).expect("read");
@@ -1327,7 +1497,15 @@ mod tests {
             "headers": { "Authorization": "Bearer literal-token", "X-Team": "search" }
         } } });
         std::fs::write(&http_file, old_http.to_string()).expect("seed");
-        write_entry(Client::Cursor, "ownserp", &http(), &http_file).expect("http");
+        write_entry(
+            Client::Cursor,
+            "ownserp",
+            &http(),
+            &http_file,
+            WriteMode::Merge,
+            false,
+        )
+        .expect("http");
         let text = std::fs::read_to_string(&http_file).expect("read");
         assert!(!text.contains("literal-token"), "{text}");
         let document: Value = serde_json::from_str(&text).expect("json");
@@ -1346,6 +1524,8 @@ mod tests {
             "ownserp",
             &stdio("/opt/ownserp"),
             &file,
+            WriteMode::Merge,
+            false,
         )
         .expect("write");
         assert_eq!(outcome.change, WriteChange::Created);
@@ -1363,8 +1543,15 @@ mod tests {
         }
         let note = write_note(Client::ClaudeDesktop, &stdio("/opt/ownserp"));
         assert!(note.contains("ownserp config set-api-key"), "{note}");
-        let error = write_entry(Client::ClaudeDesktop, "ownserp", &http(), &file)
-            .expect_err("http refused");
+        let error = write_entry(
+            Client::ClaudeDesktop,
+            "ownserp",
+            &http(),
+            &file,
+            WriteMode::Merge,
+            false,
+        )
+        .expect_err("http refused");
         assert_eq!(exit_code(&error), Some(2));
     }
 
@@ -1386,8 +1573,15 @@ mod tests {
         ] {
             let file = base.join(name);
             std::fs::write(&file, text).expect("seed");
-            let error =
-                write_entry(client, "ownserp", &stdio("ownserp"), &file).expect_err("refused");
+            let error = write_entry(
+                client,
+                "ownserp",
+                &stdio("ownserp"),
+                &file,
+                WriteMode::Merge,
+                false,
+            )
+            .expect_err("refused");
             assert_eq!(exit_code(&error), Some(2), "{error}");
             assert!(
                 error.to_string().contains("edit the file by hand"),
@@ -1446,6 +1640,10 @@ mod tests {
         );
         let error = found(Client::ClaudeDesktop, &project).expect_err("desktop project");
         assert_eq!(exit_code(&error), Some(2));
+        assert_eq!(
+            found(Client::ClaudeCode, &project).expect("claude code project"),
+            root.join(".mcp.json")
+        );
         for client in [
             Client::ClaudeCode,
             Client::Vscode,
@@ -1461,6 +1659,191 @@ mod tests {
         assert!(error.to_string().contains("--scope project"), "{error}");
     }
 
+    fn runnable_file(folder: &Path, name: &str) -> PathBuf {
+        let path = folder.join(name);
+        std::fs::write(&path, "#!/bin/sh\n").expect("write");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+        }
+        path
+    }
+
+    #[test]
+    fn only_if_missing_keeps_an_existing_entry_and_writes_a_missing_one() {
+        let base = scratch_folder("mcp-config", "only-if-missing");
+        let custom = runnable_file(&base, "custom-ownserp");
+        let codex = base.join("config.toml");
+        let codex_text = format!(
+            "[mcp_servers.ownserp]\ncommand = '{}'\nargs = [\"serve\"]\n",
+            custom.display()
+        );
+        std::fs::write(&codex, &codex_text).expect("seed");
+        let kept = write_entry(
+            Client::Codex,
+            "ownserp",
+            &stdio("/new/ownserp"),
+            &codex,
+            WriteMode::OnlyIfMissing,
+            false,
+        )
+        .expect("kept");
+        assert_eq!(kept.change, WriteChange::Kept);
+        assert!(
+            kept.line().starts_with("kept the existing ownserp entry"),
+            "{}",
+            kept.line()
+        );
+        assert_eq!(std::fs::read_to_string(&codex).expect("read"), codex_text);
+
+        let cursor = base.join("mcp.json");
+        let cursor_text =
+            json!({ "mcpServers": { "ownserp": { "command": custom.display().to_string() } } })
+                .to_string();
+        std::fs::write(&cursor, &cursor_text).expect("seed");
+        let kept = write_entry(
+            Client::Cursor,
+            "ownserp",
+            &stdio("/new/ownserp"),
+            &cursor,
+            WriteMode::OnlyIfMissing,
+            false,
+        )
+        .expect("kept");
+        assert_eq!(kept.change, WriteChange::Kept);
+        assert_eq!(std::fs::read_to_string(&cursor).expect("read"), cursor_text);
+
+        let other = base.join("other.json");
+        std::fs::write(
+            &other,
+            json!({ "mcpServers": { "other": { "command": "x" } } }).to_string(),
+        )
+        .expect("seed");
+        let written = write_entry(
+            Client::Cursor,
+            "ownserp",
+            &stdio("/new/ownserp"),
+            &other,
+            WriteMode::OnlyIfMissing,
+            false,
+        )
+        .expect("written");
+        assert_eq!(written.change, WriteChange::Updated);
+        let document: Value =
+            serde_json::from_str(&std::fs::read_to_string(&other).expect("read")).expect("json");
+        assert_eq!(document["mcpServers"]["ownserp"]["command"], "/new/ownserp");
+        assert_eq!(document["mcpServers"]["other"]["command"], "x");
+
+        let created = base.join("fresh").join("config.toml");
+        let written = write_entry(
+            Client::Codex,
+            "ownserp",
+            &stdio("/new/ownserp"),
+            &created,
+            WriteMode::OnlyIfMissing,
+            false,
+        )
+        .expect("created");
+        assert_eq!(written.change, WriteChange::Created);
+    }
+
+    #[test]
+    fn only_if_missing_refuses_an_entry_whose_command_is_gone() {
+        let base = scratch_folder("mcp-config", "dead-command");
+        let file = base.join("mcp.json");
+        let gone = base.join("gone").join("ownserp");
+        let text =
+            json!({ "mcpServers": { "ownserp": { "command": gone.display().to_string() } } })
+                .to_string();
+        std::fs::write(&file, &text).expect("seed");
+        let error = write_entry(
+            Client::Cursor,
+            "ownserp",
+            &stdio("/new/ownserp"),
+            &file,
+            WriteMode::OnlyIfMissing,
+            false,
+        )
+        .expect_err("refused");
+        assert_eq!(exit_code(&error), Some(1));
+        let message = error.to_string();
+        assert!(message.contains("not an executable file"), "{message}");
+        assert!(
+            message.contains(
+                "ownserp mcp-config --client cursor --write --name ownserp --command '/new/ownserp'"
+            ),
+            "{message}"
+        );
+        assert_eq!(std::fs::read_to_string(&file).expect("read"), text);
+        let on_path = json!({ "mcpServers": { "ownserp": { "command": "ownserp" } } }).to_string();
+        std::fs::write(&file, &on_path).expect("seed");
+        let kept = write_entry(
+            Client::Cursor,
+            "ownserp",
+            &stdio("/new/ownserp"),
+            &file,
+            WriteMode::OnlyIfMissing,
+            false,
+        )
+        .expect("a bare command is left to PATH");
+        assert_eq!(kept.change, WriteChange::Kept);
+    }
+
+    #[test]
+    fn dry_run_names_the_change_and_writes_nothing() {
+        let base = scratch_folder("mcp-config", "dry-run");
+        let file = base.join("config.toml");
+        let planned = write_entry(
+            Client::Codex,
+            "ownserp",
+            &stdio("ownserp"),
+            &file,
+            WriteMode::Merge,
+            true,
+        )
+        .expect("planned");
+        assert_eq!(planned.change, WriteChange::Created);
+        assert!(
+            planned.line().starts_with("dry run: would write"),
+            "{}",
+            planned.line()
+        );
+        assert!(!file.exists());
+        std::fs::write(&file, "model = \"o4\"\n").expect("seed");
+        let planned = write_entry(
+            Client::Codex,
+            "ownserp",
+            &stdio("ownserp"),
+            &file,
+            WriteMode::Merge,
+            true,
+        )
+        .expect("planned");
+        assert!(
+            planned.line().starts_with("dry run: would update"),
+            "{}",
+            planned.line()
+        );
+        assert_eq!(
+            std::fs::read_to_string(&file).expect("read"),
+            "model = \"o4\"\n"
+        );
+    }
+
+    #[test]
+    fn claude_code_user_scope_names_the_claude_command() {
+        let error = claude_code_user_refusal("ownserp", &stdio("/opt/ownserp"));
+        assert_eq!(exit_code(&error), Some(2));
+        let message = error.to_string();
+        assert!(message.contains("--scope project"), "{message}");
+        assert!(
+            message.contains("claude mcp add-json --scope user ownserp '{"),
+            "{message}"
+        );
+        assert!(message.contains("/opt/ownserp"), "{message}");
+    }
+
     #[test]
     fn the_write_flags_parse_and_scope_needs_write() {
         #[derive(Debug, Parser)]
@@ -1473,7 +1856,22 @@ mod tests {
         ])
         .expect("parse");
         assert!(parsed.args.write);
+        assert!(!parsed.args.only_if_missing);
         assert_eq!(parsed.args.scope, Some(ScopeChoice::Project));
+        let missing_only =
+            Probe::try_parse_from(["probe", "--client", "codex", "--write", "--only-if-missing"])
+                .expect("parse");
+        assert!(missing_only.args.only_if_missing);
+        let without_write =
+            Probe::try_parse_from(["probe", "--client", "codex", "--only-if-missing"])
+                .expect_err("refused");
+        assert_eq!(without_write.kind(), ErrorKind::MissingRequiredArgument);
+        let dry_run = Probe::try_parse_from(["probe", "--client", "codex", "--write", "--dry-run"])
+            .expect("parse");
+        assert!(dry_run.args.dry_run);
+        let dry_without_write = Probe::try_parse_from(["probe", "--client", "codex", "--dry-run"])
+            .expect_err("refused");
+        assert_eq!(dry_without_write.kind(), ErrorKind::MissingRequiredArgument);
         let refused = Probe::try_parse_from(["probe", "--client", "codex", "--scope", "user"])
             .expect_err("refused");
         assert_eq!(refused.kind(), ErrorKind::MissingRequiredArgument);

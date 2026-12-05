@@ -14,7 +14,7 @@ use ownserp_core::ToolContext;
 mod contexts {
     use std::ops::Deref;
 
-    use ownserp_core::{Overrides, Settings, ToolContext};
+    use ownserp_core::{Settings, ToolContext};
 
     use crate::common::{ScratchDir, no_env, settings_in};
 
@@ -42,10 +42,11 @@ mod contexts {
         enable_batch: bool,
     ) -> Scoped {
         let scratch = ScratchDir::new(label);
-        let settings = settings_in(&scratch, test_key, |overrides| Overrides {
-            cache_ttl_secs: Some(cache_ttl_secs),
-            enable_batch: Some(enable_batch),
-            ..overrides
+        let settings = settings_in(&scratch, test_key, |overrides| {
+            let mut built = overrides;
+            built.cache_ttl_secs = Some(cache_ttl_secs);
+            built.enable_batch = Some(enable_batch);
+            built
         })
         .expect("settings load");
         connected(scratch, settings, Some(base_url))
@@ -700,7 +701,12 @@ async fn usage_shows_the_budget_other_processes_hold_and_reserve_agrees() {
         "session_budget_credits = 10\n",
     );
     let other = ownserp_core::Ledger::open(ctx.ledger().path()).expect("another process");
-    let held = other.reserve(6, 10).expect("held elsewhere");
+    let held = other
+        .reserve(
+            ownserp_core::Credits::new(6),
+            ownserp_core::Credits::new(10),
+        )
+        .expect("held elsewhere");
     let usage = call(&ctx, "usage", json!({})).await;
     assert_eq!(
         usage
@@ -710,7 +716,26 @@ async fn usage_shows_the_budget_other_processes_hold_and_reserve_agrees() {
         "{usage}"
     );
     let value = call(&ctx, "scrape", json!({"url": "https://example.org/page"})).await;
-    assert_budget_refused(&value);
+    assert_eq!(
+        error_code(&value),
+        Some("ownserp.budget_refused"),
+        "{value}"
+    );
+    let body = value.get("structuredContent").expect("body");
+    assert_eq!(body["budgetCause"], "heldElsewhere", "{value}");
+    assert_eq!(body["isRetryable"], true, "{value}");
+    let wait = body["retryAfterSecs"].as_u64().expect("a wait");
+    assert!((1..=600).contains(&wait), "{value}");
+    assert_eq!(
+        body.pointer("/nextCalls/0/tool"),
+        Some(&json!("scrape")),
+        "{value}"
+    );
+    assert_eq!(
+        body.pointer("/nextCalls/0/afterSecs"),
+        Some(&json!(wait)),
+        "{value}"
+    );
     assert!(
         error_message(&value).contains("6 held by other processes"),
         "{value}"
@@ -855,7 +880,7 @@ async fn a_recorded_call_survives_a_ledger_lock() {
         Some(1)
     );
     assert_eq!(ctx.ledger().queued(), 1, "the row waits in the queue");
-    assert_eq!(ctx.ledger().queued_credits(), 1);
+    assert_eq!(ctx.ledger().queued_credits().get(), 1);
     lock.release();
     assert_written_after_release(&ctx, 1).await;
     assert_eq!(ctx.ledger().totals().expect("totals").credits, 1);
@@ -1560,7 +1585,7 @@ fn every_error_variant_carries_a_code_a_message_and_a_remedy() {
         ownserp_core::Error::CreditsExhausted {
             message: "empty".to_owned(),
         },
-        ownserp_core::Error::BudgetRefused("10 credits".to_owned()),
+        ownserp_core::Error::budget(ownserp_core::BudgetCause::Spent, "10 credits"),
         ownserp_core::Error::network("calling Serper", std::io::Error::other("reset")),
         ownserp_core::Error::Config("bad value".to_owned()),
         ownserp_core::Error::keychain("reading the key", std::io::Error::other("denied")),

@@ -10,8 +10,31 @@ The minimum supported Rust version is 1.94. Raising it is recorded in this file 
 
 ### Added
 
+- `research` replaces failed page reads with up to 3 pages from other hosts within the credits it holds for reads, has a deadline by effort (45, 90, and 150 seconds), reports its plan, search, read, and assess steps as progress, and scores a short list line with its section heading. New notes: `passages_unanswered`, `no_next_call`, and `pages_backfilled`.
+- `ownserp_core::Credits`, a count of Serper credits.
+- `scrape` returns `outline` (each heading with the `offset` and `charCount` that read its section alone), `metadata` (description, canonical, language, published and modified dates, authors, site name, keywords, image, type, and robots, from the meta tags and the ranked JSON-LD), and `structuredData` (the JSON-LD entities, flattened and with references resolved), under `fields: standard` and `full`. A short page whose JSON-LD holds a `Product`, `ItemList`, or `FAQPage` gains that data under `## From the page's data`, with the new `page_data_added` note.
+
+- A hang watchdog: when the HTTP server's async runtime makes no progress for 60 seconds, the process exits with code 75 so its supervisor restarts it.
+- `/metrics` gains `tasks` (`running`, `kept`, `progressDropped`) and `callerPolicy` (`reloadFailing`, `lastGoodAgeSecs`, `refusedCalls`, `rateLimitedCalls`).
+- Every early HTTP refusal (400, 405, 406, 408, 413, 415) writes an audit line like a dispatched call.
+- `ownserp token remove` warns when `callers.json` names the token, with the exact edit.
+
+- Run-once keys: every paid tool takes `runOnceKey`. Over one MCP or REST server, a repeat of the same call with the same key within 24 hours returns the stored answer at 0 credits with a `replayed` note, a repeat while the first call runs answers `ownserp.run_once_in_flight`, and the same key with other arguments answers `ownserp.run_once_key_reused`. A keyed call keeps running when the client disconnects.
+- `sort` on the search tools that take query operators: `relevance` keeps Google's order, and `date` puts the newest dated results of the page first.
+- Notes for thin and odd answers: `no_results`, `default_window`, `query_long`, `date_filtered`, `sort_without_dates`, `page_empty`, and `hidden_text`. A search summary line now ends with the answer box text when Google gave one.
+- The `research_question` MCP prompt, with `effort` completion.
+- `ownserp mcp-config --write --dry-run` shows the change and writes nothing, `--only-if-missing` keeps an entry the user already has, and `--client claude-code --scope project --write` writes the project `.mcp.json`; the user scope names the `claude mcp add-json --scope user` command to run.
+- `ownserp skill install --if-enabled` writes nothing while `ownserp skill auto-install off` is set, and `ownserp skill auto-install status --json` prints the switch as JSON.
+- `ownserp doctor` warns when another `ownserp` comes first on `PATH`, when the passage model is incomplete or damaged, and when `per_call_credit_ceiling` or `session_budget_credits` refuses a tool on every call. A broken skill switch or an unreadable skill copy is a problem.
+- `tools/set-up-machine.sh` and the `tools/install-local.sh` flags `--keep-brew` and `--skip-setup`, so another machine can install a branch from a checkout with no release.
+- The gate skips a slow step when nothing it reads changed in the last 24 hours, and `--fresh` runs every step. It records a clean pass in `.git/ownserp-gate-passed`, which `tools/release.sh --package` and `--tag` and the pre-push hook reuse for the same tree.
+- `--build-limit-gb <n|off>` on `tools/verify.sh`, `tools/reinstall.sh`, and `tools/install-local.sh`, and `tools/reinstall.sh --dry-run`.
+- `tools/smoke.sh` probes `POST /v1/status`, and `tools/eval/example-golden.json` holds example eval cases.
+- The MCP answer echoes `tracestate` with `traceparent`.
+
 - When Google rewrites a query, the answer and each `batch` entry carry `searchInformation.showingResultsFor`, under `fields: standard` and `full`.
-- `tools/install-local.sh` builds the `dist` profile from the checkout with `cargo auditable`, installs it into `~/.local/bin` or `--dir`, installs the agent skill, and runs the installed `ownserp doctor`, on macOS and Linux, with no hosted pipeline. It takes `--gate`, `--check` or `--dry-run`, `--prune-only`, `--stale-days <n>`, and `-V`. `tools/reinstall.sh` gains `--dist`, and now builds with the toolchain `rust-toolchain.toml` pins, as the gate does.
+- `tools/install-local.sh` builds the `dist` profile from the checkout with `cargo auditable` and installs it into `~/.local/bin` or `--dir`, on macOS and Linux, with no release, registry, or hosted pipeline, so a test machine can run a branch before it ships. After the binary is in place it removes a Homebrew `ownserp` formula unless `--keep-brew` is given, warns when another `ownserp` comes first on `PATH`, installs the agent skill into every client folder unless `ownserp skill auto-install off` is set, runs `tools/set-up-machine.sh` unless `--skip-setup` is given, and runs the installed `ownserp doctor`. It also takes `--gate`, `--check` or `--dry-run`, `--prune-only`, `--stale-days <n>`, and `-V`. An interrupted or unfinished install names the commands that finish it. `tools/reinstall.sh` gains `--dist`, and now builds with the toolchain `rust-toolchain.toml` pins, as the gate does.
+- `tools/set-up-machine.sh` turns on what an installed `ownserp` can use: it downloads the passage model, writes the bash, zsh, and fish completions and the manual page, and adds the `ownserp` MCP entry to Claude Code, Codex, and Command Code where it is missing. An existing entry stays. Every step is safe to run again, a failed step is named while the others still run, and it names running `ownserp` processes that still run an older build. `--binary`, `--check` or `--dry-run`, and `-V` change it.
 - A REST API on the HTTP port, behind the same token, Host check, and limits: `GET /v1/tools`, `GET /v1/openapi.json`, and `POST /v1/<tool>` with a JSON object of arguments; `status` and `usage` also answer `GET`. A failure answers `application/problem+json` with a status that follows the code, from 400 for `ownserp.bad_request` to 504 for `ownserp.deadline_exceeded`.
 - Every MCP tool runs as a command, such as `ownserp search "rust async"`, with kebab-case flags, `--args` for the whole argument object or `-` for stdin, `--summary` for the one-line text, and `--profile` and `--ledger-dir`. A failed call exits with the code of its error class.
 - `ownserp skill show` prints the built-in agent skill, and `ownserp skill install` writes it to `~/.claude/skills/ownserp/SKILL.md` or under `--to`, replacing a different file only with `--force`. It exits 2 when `HOME` (or `USERPROFILE` on Windows) is missing or relative and no `--to` is given, when the target is a symbolic link or not a regular file, and when it holds other content and `--force` is not given. The server serves the same file as the MCP resource `skill://ownserp/SKILL.md`, and its instructions point the client at it.
@@ -70,14 +93,56 @@ The minimum supported Rust version is 1.94. Raising it is recorded in this file 
 - `--args @FILE` reads the argument object from a file, up to 1 MiB.
 - Each tool command's `--help` ends with its REST route and MCP tool name.
 - `ownserp eval --file <golden.json> --max-credits <CREDITS>` scores search quality against a golden file of cases and reports the hit rate, recall, reciprocal rank, freshness, and latency. It refuses to start when the cases plan to spend more than `--max-credits`, and `--min-hit-rate`, `--min-recall`, `--min-reciprocal-rank`, `--min-freshness`, and `--max-p95-ms` make it exit 1 when missed.
-- `ownserp skill install` takes `--tool claude-code`, `codex`, or `command-code`, `--scope user` or `project`, `--to <PATH>` or `--to auto` for every client folder under the home folder, and `--dry-run`. An install into a client folder records the build that wrote it, and an older build never replaces a newer build's copy.
+- `ownserp skill install` takes `--tool claude-code`, `codex`, or `command-code`, `--scope user` or `project`, `--to <PATH>` or `--to auto` for every client folder under the home folder, `--dry-run`, and `--if-enabled`, which writes nothing while `ownserp skill auto-install off` is set. An install into a client folder records the build that wrote it, and an older build never replaces a newer build's copy.
 - `ownserp skill auto-install on`, `off`, and `status` set and show the switch file `skill-auto-install` in the config folder.
-- `ownserp mcp-config --write` merges the entry into the config file of Codex, Command Code, Claude Desktop, or Cursor, and `--scope user` or `project` picks the file.
+- `ownserp mcp-config --write` merges the entry into the config file of Codex, Command Code, Claude Desktop, or Cursor, and `--scope user` or `project` picks the file. `--only-if-missing` leaves an existing entry of that name as it is and writes only a missing one.
 - `ownserp doctor` shows the skill switch and the state of each client's skill copy, and notes the caller policy file.
 - Over stdio, a line that is not JSON, or one longer than 16 MiB, answers `-32700` with the parse error, and the session goes on.
 - `tools/smoke.sh` probes `/v1/capabilities` and `/v1/skill`.
 
 ### Changed
+
+- **Breaking:** the `research` verdict counts independent origins (registrable domains) instead of hosts, and coverage adds `independentOrigins`, `readOrigins`, and `newestDate`. Sources add `publishedAt`, `dateSource`, and `mirrorOf`, and a page whose read text repeats an earlier one counts once.
+- **Breaking:** in `ownserp-core`, `Overrides`, `TokenSources`, `SettingRow`, `CaseScore`, `EvalThresholds`, `CallRecord`, `LedgerInspection`, `LedgerCheck`, and `PassageModelFileReport` are `#[non_exhaustive]`, so a new field is not a breaking change. `CaseScore` and `PassageModelFileReport` gain `Default`.
+- **Breaking:** in `ownserp-core`, `Ledger::reserve` takes `Credits` for the call and the budget, `Ledger::queued_credits` returns `Credits`, `Ledger::expired_reservation_credits` returns `Option<Credits>`, and `Settings::session_budget_credits` returns `Option<Credits>`.
+- **Breaking:** `scrape` tidies its Markdown: a leading front-matter block of meta tags is removed and read into `metadata`, blank runs collapse, "Skip to" lines and empty links go, links become absolute without tracking parameters, a `javascript:` or `data:` link keeps only its label, and images go unless `includeImages` is `true` or `fields` is `full`. `images` and `links` hold each `http` or `https` address once. Under `fields: full`, `metadata` is the page-facts object, with every meta tag under `metadata.tags`, instead of Serper's raw map. `research` reads `publishedAt` from the same page facts, so a page's meta tags now come before its JSON-LD.
+- `passages_by_words` names a next step that fits its cause, and `nextCalls` of `research` name only tools the caller may call.
+- `ownserp passage-model status` and `doctor` report a model that is verified but cannot load, and one from an older pinned revision. `passage-model sync` records the pinned revision, removes its partial download when interrupted, and exits with the signal's code on Ctrl-C.
+
+- **Breaking:** `GET /v1/tools` answers `{"data": [...], "meta": {"count": N}}` instead of `{"tools": [...]}`.
+- **Breaking:** `GET /v1/capabilities` no longer carries `version`; read it from `/v1/openapi.json` `info.version` or the MCP `serverInfo`.
+- **Breaking:** a REST argument error in a POST body answers 422 with an `errors` array of `detail` and `pointer`; a bad query parameter answers 400 with `errors` entries of `detail` and `parameter`.
+- **Breaking:** `X-Request-Id` is a UUIDv7. A client id is kept only when it is a UUID, and a problem's `instance` is `urn:uuid:<id>`.
+- **Breaking:** a malformed or repeated `Authorization` header answers 400 with `error="invalid_request"`, and a 401 for a sent token carries `error="invalid_token"`.
+- **Breaking:** while the token store is unreadable, a store-shaped token answers 503 `ownserp.token_store_unreadable` with `Retry-After` instead of 401.
+- **Breaking:** a request with a `Sec-Fetch-Site` header other than `same-origin` or `none` is refused with 403 `ownserp.origin_refused`.
+- **Breaking:** an `MCP-Protocol-Version` the server does not serve answers 400 with `supportedVersions`, and a plain-text MCP transport refusal arrives as a problem body.
+- **Breaking:** a call whose hold alone passes the caller's `creditsPerDay` answers 403 `ownserp.caller_refused`, not retryable, instead of 429, and the tool is hidden from that caller's tool list.
+- **Breaking:** a request body that misses its 30 second deadline answers 408 instead of 400.
+- **Breaking:** a caller with an entry in `callers.json` gets 403 `ownserp.caller_refused` from `/metrics`.
+- The server rereads `callers.json` and the token store once a second in the background, off the request path, and a changed token store reloads the policy too.
+- `ownserp skill install --if-enabled` prints one line per target while the switch is off, and a named install of a copy that cannot be read exits 2.
+
+- **Breaking:** in `ownserp-core`, `inspect_skill_copy(skill_folder, record_folder, document)` takes the skill folder, the folder that holds the build record (or `None`), and the text to compare, and reads a `SKILL.md` that is a symbolic link as the new `SkillCopy::Link` without following it. `read_skill_auto_install` takes `Option<&Path>`, and `None` reads as on. `SkillAutoInstallReading` gains `file`, `describe()`, `unavailable()`, and `switch_step()`, and `SkillCopy` gains `as_str()` and `describe()`.
+- `ownserp doctor`, `ownserp skill install`, and `serve` agree on a `SKILL.md` that is a symbolic link: doctor reports it as a link that ownserp leaves alone, with the step to replace it, a named install refuses it with exit 2, and `--to auto` and `serve` leave it alone.
+- `ownserp doctor` lists the project copies of the skill in the current folder, as `projectCopies` in `--json`, and `serve` warns about a project copy that differs from its build, naming `ownserp skill install --tool <client> --scope project --force`.
+
+- **Breaking:** `ownserp.budget_refused` carries `budgetCause` (`ceiling`, `spent`, `aboveBudget`, `heldHere`, or `heldElsewhere`). A refusal for credits held by calls in flight is retryable with `retryAfterSecs`, and a call that alone reserves more than the whole budget names `above the whole budget`. In `ownserp-core`, `Error::BudgetRefused` is a struct variant with `cause`, `message`, and `retry_after_secs`, built with `Error::budget`.
+- **Breaking:** a ledger lock held past the wait answers the new `ownserp.ledger_busy` (REST 503, retryable) instead of `ownserp.ledger_fault`.
+- **Breaking:** an argument error whose field is known carries `pointer`, a JSON Pointer to the field, and `ownserp-core` gains `Error::InvalidField`.
+- `nextCalls` names only tools the caller may call, and a refusal by the server, the caller policy, or the task caps carries `nextCalls` too. Every retryable wait that was not billed gets the same call with `afterSecs`.
+- MCP tasks: a task is kept at least as long as its tool's deadline, a caller over its window is refused before a task is created, the busy refusals give the real wait, a task shows its progress in its status message, and a cancelled task's status says to check `usage`. The server cancels calls still running at shutdown and waits up to 3 seconds for their ledger rows before the final flush.
+- Every paid call publishes a reservation claim, also with no `session_budget_credits`, so a call cut off by a crash is recorded as an abandoned row.
+- `prompts/list` shows a caller only the prompts whose tools it may call. `usage` is marked as a closed-world tool, and the tool output schemas drop their descriptions and implied keywords, which shortens `tools/list`.
+- The `next_page` note counts a page that holds 80 percent of the results asked for, and an answer shared with an identical call in flight says so instead of `served from cache`.
+- `ownserp config show` prints every setting and lists the problems after them, exiting 1, instead of printing nothing when one value is bad.
+- A reservation claim carries a format version, so a file written by a newer build reads as `newer` with the step to run that build.
+- `RUST_LOG` keeps `rmcp` at `info` unless it names `rmcp` itself, so a debug log does not record whole requests and results.
+- The gate runs the tests once, under the 80 percent coverage floor, and no longer runs a separate `cargo check`. It requires python3 3.11, jq 1.6, gitleaks 8.19.0, and cargo-nextest 0.9.150 when that is installed, gives each step an empty stdin, prints step durations, runs the Bats files four at a time, checks them with shfmt, and runs gitleaks with `--verbose`. Every missing-tool error names this system's package manager.
+- The build-data prune keeps every toolchain used within `--stale-days`, so the MSRV build is no longer deleted on each push, waits while cargo runs, and needs neither cargo nor jq.
+- Installs check the target folder before the gate, and the new binary must answer `--version` within 30 seconds before it replaces the old one.
+- **Breaking:** `tools/release.sh --tag` needs a signing key or `--unsigned`, verifies the signature, and tags the commit it checked. Two bump choices exit 2, and a failed `--prepare` puts back the files it touched.
+- `rust-toolchain.toml` installs `llvm-tools`, so coverage never prompts for it, and `deny.toml` allow-lists the crates that run build scripts and denies executables inside crates.
 
 - The release workflow cancels the other builds when one fails, limits build jobs to 15 minutes and the release job to 10, and keeps build artifacts for 7 days.
 - **Breaking:** every search asks for US English, `gl=us` and `hl=en`, unless the call sets them. Before, neither was sent, so Serper and Google picked.
@@ -187,6 +252,16 @@ The minimum supported Rust version is 1.94. Raising it is recorded in this file 
 - Every dependency is on its newest release, and the repository no longer holds a new release back for three days before it can be locked.
 
 ### Fixed
+
+- When `serve` cannot write a skills folder, its warning says to fix the folder permissions or to run `ownserp skill auto-install off`, instead of naming `--to`, which `serve` does not take.
+
+- A stdio client that closes its input before `initialize` ends the session cleanly instead of with an error.
+- A tool call that panics still writes its audit line, and a progress forwarder that outlives its grace period is stopped.
+- `ownserp mcp-config --write --only-if-missing` refuses to keep an entry whose absolute command is no longer an executable file, and names the command that repoints it.
+- A switch file that is a folder, or a config folder that is a file, is named with the step to move it away, also before `ownserp skill auto-install on|off` runs.
+- `serve` removes passage model downloads that an interrupted sync left more than an hour ago.
+- Review page tokens up to 4096 characters are accepted, so a long `nextPageToken` from Google can fetch the next page.
+- Space characters such as a no-break space are read as plain spaces in result text.
 
 - `sha256.sum` no longer holds an empty line, and the Homebrew formula names a homepage.
 - `scrape` returns the page `title`, which Serper sends under `metadata`.

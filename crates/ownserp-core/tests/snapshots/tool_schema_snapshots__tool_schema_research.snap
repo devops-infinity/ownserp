@@ -273,6 +273,11 @@ expression: contract
           }
         ],
         "default": null
+      },
+      "runOnceKey": {
+        "type": "string",
+        "pattern": "^[A-Za-z0-9._:-]{8,128}$",
+        "description": "A repeat with this key within 24 hours replays the answer at 0 credits."
       }
     },
     "additionalProperties": false
@@ -301,31 +306,21 @@ expression: contract
           },
           "resultsPerAngle": {
             "type": "integer",
-            "format": "uint8",
-            "minimum": 0,
             "maximum": 255
           },
           "maxPages": {
             "type": "integer",
-            "format": "uint8",
-            "minimum": 0,
             "maximum": 255
           },
           "maxSources": {
             "type": "integer",
-            "format": "uint8",
-            "minimum": 0,
             "maximum": 255
           },
           "usualCredits": {
-            "type": "integer",
-            "format": "uint32",
-            "minimum": 0
+            "type": "integer"
           },
           "reservedCredits": {
-            "type": "integer",
-            "format": "uint32",
-            "minimum": 0
+            "type": "integer"
           }
         },
         "required": [
@@ -395,6 +390,22 @@ expression: contract
               "null"
             ]
           },
+          "publishedAt": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "dateSource": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/DateSource"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "snippet": {
             "type": [
               "string",
@@ -403,6 +414,12 @@ expression: contract
           },
           "page": {
             "$ref": "#/$defs/PageState"
+          },
+          "mirrorOf": {
+            "type": [
+              "string",
+              "null"
+            ]
           },
           "passages": {
             "type": "array",
@@ -427,6 +444,13 @@ expression: contract
           "page"
         ]
       },
+      "DateSource": {
+        "type": "string",
+        "enum": [
+          "page",
+          "search"
+        ]
+      },
       "PageState": {
         "type": "string",
         "enum": [
@@ -439,64 +463,52 @@ expression: contract
         "type": "object",
         "properties": {
           "anglesPlanned": {
-            "type": "integer",
-            "format": "uint",
-            "minimum": 0
+            "type": "integer"
           },
           "anglesAnswered": {
-            "type": "integer",
-            "format": "uint",
-            "minimum": 0
+            "type": "integer"
           },
           "anglesFailed": {
-            "type": "integer",
-            "format": "uint",
-            "minimum": 0
+            "type": "integer"
           },
           "resultsSeen": {
-            "type": "integer",
-            "format": "uint",
-            "minimum": 0
+            "type": "integer"
           },
           "distinctSources": {
-            "type": "integer",
-            "format": "uint",
-            "minimum": 0
+            "type": "integer"
           },
           "keptSources": {
-            "type": "integer",
-            "format": "uint",
-            "minimum": 0
+            "type": "integer"
           },
           "filteredOut": {
-            "type": "integer",
-            "format": "uint",
-            "minimum": 0
+            "type": "integer"
           },
           "hosts": {
-            "type": "integer",
-            "format": "uint",
-            "minimum": 0
+            "type": "integer"
+          },
+          "independentOrigins": {
+            "type": "integer"
+          },
+          "readOrigins": {
+            "type": "integer"
           },
           "datedSources": {
-            "type": "integer",
-            "format": "uint",
-            "minimum": 0
+            "type": "integer"
+          },
+          "newestDate": {
+            "type": [
+              "string",
+              "null"
+            ]
           },
           "pagesRead": {
-            "type": "integer",
-            "format": "uint",
-            "minimum": 0
+            "type": "integer"
           },
           "pagesFailed": {
-            "type": "integer",
-            "format": "uint",
-            "minimum": 0
+            "type": "integer"
           },
           "pagesWithPassages": {
-            "type": "integer",
-            "format": "uint",
-            "minimum": 0
+            "type": "integer"
           }
         },
         "required": [
@@ -508,6 +520,8 @@ expression: contract
           "keptSources",
           "filteredOut",
           "hosts",
+          "independentOrigins",
+          "readOrigins",
           "datedSources",
           "pagesRead",
           "pagesFailed",
@@ -561,28 +575,22 @@ expression: contract
         "type": "object",
         "properties": {
           "credits": {
-            "type": "integer",
-            "format": "uint32",
-            "minimum": 0
+            "type": "integer"
           },
           "usd": {
             "type": [
               "number",
               "null"
-            ],
-            "format": "double"
+            ]
           },
           "sessionCredits": {
-            "type": "integer",
-            "format": "uint64",
-            "minimum": 0
+            "type": "integer"
           },
           "sessionUsd": {
             "type": [
               "number",
               "null"
-            ],
-            "format": "double"
+            ]
           },
           "cacheHit": {
             "type": [
@@ -594,9 +602,7 @@ expression: contract
             "type": [
               "integer",
               "null"
-            ],
-            "format": "uint64",
-            "minimum": 0
+            ]
           }
         },
         "required": [

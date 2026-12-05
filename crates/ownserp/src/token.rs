@@ -25,9 +25,10 @@ pub(crate) fn run(args: TokenArgs) -> anyhow::Result<()> {
             store,
             json,
         } => {
-            let overrides = Overrides {
-                bearer_token_file,
-                ..store.into_overrides()
+            let overrides = {
+                let mut overrides = store.into_overrides();
+                overrides.bearer_token_file = bearer_token_file;
+                overrides
             };
             create(&sources(overrides)?, &name, expires_in_days, now, json)
         }
@@ -206,6 +207,9 @@ fn remove(store_path: &Path, wanted: &str, now: u64, yes: bool) -> anyhow::Resul
             entry.id(),
             entry.status(now).label()
         )])?;
+        if let Some(warning) = policy_warning(store_path, entry.name()) {
+            report(&warning);
+        }
         return Err(CommandExit::usage(
             "nothing was removed; pass --yes to remove the token listed above",
         ));
@@ -220,7 +224,24 @@ fn remove(store_path: &Path, wanted: &str, now: u64, yes: bool) -> anyhow::Resul
         entry.name(),
         entry.id()
     )])?;
+    if let Some(warning) = policy_warning(store_path, entry.name()) {
+        report(&warning);
+    }
     Ok(())
+}
+
+fn policy_warning(store_path: &Path, name: &str) -> Option<String> {
+    match ownserp_core::caller_policy_naming(store_path, name) {
+        Ok(Some(policy)) => Some(format!(
+            "warning: {} has an entry for the caller {name}; delete the \"{name}\": {{...}} member from its callers object, or rename it to the name of a token that still exists, because once {name} is gone serve --http refuses to start with that file and a running server keeps its last good copy until the file is fixed",
+            policy.display()
+        )),
+        Ok(None) => None,
+        Err(error) => Some(format!(
+            "warning: the caller policy beside {} could not be checked for an entry named {name} ({error}); run ownserp doctor, and delete any entry for {name} from callers.json",
+            store_path.display()
+        )),
+    }
 }
 
 fn not_found(store_path: &Path, wanted: &str) -> anyhow::Error {
@@ -308,6 +329,33 @@ mod tests {
             .expect_err("revoke")
             .to_string();
         assert!(text.contains("with the id or name nobody"), "{text}");
+    }
+
+    #[test]
+    fn removing_a_token_the_caller_policy_names_warns_with_the_exact_edit() {
+        let folder = scratch_folder("token", "policy-entry");
+        let path = folder.join("tokens.json");
+        ownserp_core::create_token(&path, "ci", None, NOW, &[]).expect("create");
+        ownserp_core::create_token(&path, "deploy", None, NOW, &[]).expect("create");
+        assert!(policy_warning(&path, "ci").is_none(), "no callers.json yet");
+        let policy = folder.join("callers.json");
+        std::fs::write(&policy, r#"{"callers": {"ci": {"tools": ["search"]}}}"#).expect("policy");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&policy, std::fs::Permissions::from_mode(0o600))
+                .expect("chmod");
+        }
+        let warning = policy_warning(&path, "ci").expect("a warning");
+        assert!(warning.contains("callers.json"), "{warning}");
+        assert!(warning.contains("delete the \"ci\""), "{warning}");
+        assert!(
+            warning.contains("serve --http refuses to start"),
+            "{warning}"
+        );
+        assert!(policy_warning(&path, "deploy").is_none());
+        remove(&path, "ci", NOW, true).expect("remove");
+        assert!(TokenStore::load(&path).expect("load").find("ci").is_none());
     }
 
     #[test]

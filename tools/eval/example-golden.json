@@ -1,0 +1,23 @@
+[
+  {
+    "query": "rust programming language",
+    "gl": "us",
+    "hl": "en",
+    "expectHosts": ["rust-lang.org"]
+  },
+  {
+    "query": "serde_json crate documentation",
+    "expectUrls": ["https://docs.rs/serde_json/latest/serde_json/"],
+    "expectHosts": ["docs.rs"]
+  },
+  {
+    "query": "tokio crate",
+    "expectHosts": ["crates.io", "docs.rs", "tokio.rs"]
+  },
+  {
+    "query": "rust release announcement",
+    "tool": "news",
+    "expectHosts": ["blog.rust-lang.org"],
+    "maxAgeDays": 120
+  }
+]

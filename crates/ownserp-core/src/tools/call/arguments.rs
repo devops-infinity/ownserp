@@ -13,11 +13,17 @@ pub(super) fn parse<T: DeserializeOwned + JsonSchema + 'static>(
     let empty = Map::new();
     let object = arguments.unwrap_or(&empty);
     <T as serde::Deserialize>::deserialize(object).map_err(|error| {
-        Error::InvalidArgs(describe_argument_error::<T>(
-            &Value::Object(object.clone()),
-            &error,
-        ))
+        let (message, pointer) =
+            describe_argument_error::<T>(&Value::Object(object.clone()), &error);
+        match pointer {
+            Some(pointer) => Error::InvalidField { message, pointer },
+            None => Error::InvalidArgs(message),
+        }
     })
+}
+
+fn pointer_token(name: &str) -> String {
+    name.replace('~', "~0").replace('/', "~1")
 }
 
 const SECRET_MARKERS: &[&str] = &[
@@ -39,6 +45,7 @@ const SERDE_DATA_ERRORS: &[&str] = &[
 
 struct Culprit {
     path: String,
+    pointer: String,
     value: Option<Value>,
     schema: Value,
     error: String,
@@ -46,9 +53,10 @@ struct Culprit {
 }
 
 impl Culprit {
-    fn unknown(path: String, allowed: Vec<String>) -> Self {
+    fn unknown(path: String, pointer: String, allowed: Vec<String>) -> Self {
         Self {
             path,
+            pointer,
             value: None,
             schema: Value::Null,
             error: String::new(),
@@ -60,16 +68,19 @@ impl Culprit {
 fn describe_argument_error<T: DeserializeOwned + JsonSchema + 'static>(
     arguments: &Value,
     error: &serde_json::Error,
-) -> String {
+) -> (String, Option<String>) {
     let root = rmcp::handler::server::tool::schema_for_input::<T>()
         .map(|schema| Value::Object(schema.as_ref().clone()))
         .unwrap_or(Value::Null);
     let text = error.to_string();
-    let line = match locate::<T>(arguments, &root) {
-        Some(culprit) => explain(&culprit),
-        None => explain_unlocated(&text, &root),
+    let (line, pointer) = match locate::<T>(arguments, &root) {
+        Some(culprit) => (explain(&culprit), Some(culprit.pointer)),
+        None => (
+            explain_unlocated(&text, &root),
+            quoted_after(&text, "missing field `").map(|name| format!("/{}", pointer_token(&name))),
+        ),
     };
-    text::clean(&line, ARGUMENT_ERROR_CHARS)
+    (text::clean(&line, ARGUMENT_ERROR_CHARS), pointer)
 }
 
 fn locate<T: DeserializeOwned>(arguments: &Value, root: &Value) -> Option<Culprit> {
@@ -86,7 +97,11 @@ fn locate<T: DeserializeOwned>(arguments: &Value, root: &Value) -> Option<Culpri
                 .is_some_and(|text| text.starts_with("unknown field")),
         };
         if unknown {
-            return Some(Culprit::unknown(shown_name(key), property_names(root)));
+            return Some(Culprit::unknown(
+                shown_name(key),
+                format!("/{}", pointer_token(key)),
+                property_names(root),
+            ));
         }
         let Some(error) = error else {
             continue;
@@ -97,6 +112,7 @@ fn locate<T: DeserializeOwned>(arguments: &Value, root: &Value) -> Option<Culpri
         }
         return Some(Culprit {
             path: shown_name(key),
+            pointer: format!("/{}", pointer_token(key)),
             value: Some(value.clone()),
             schema,
             error,
@@ -133,14 +149,15 @@ fn locate_list_culprit<T: DeserializeOwned>(
         .get("items")
         .map_or(Value::Null, |node| resolve_schema(root, node).clone());
     let item_path = format!("{}[{index}]", shown_name(key));
-    if let Some(culprit) = item
-        .as_object()
-        .and_then(|fields| field_culprit::<T>(key, &item_path, fields, &item_schema, root))
-    {
+    let item_pointer = format!("/{}/{index}", pointer_token(key));
+    if let Some(culprit) = item.as_object().and_then(|fields| {
+        field_culprit::<T>(key, (&item_path, &item_pointer), fields, &item_schema, root)
+    }) {
         return Some(culprit);
     }
     Some(Culprit {
         path: item_path,
+        pointer: item_pointer,
         value: Some(item.clone()),
         schema: item_schema,
         error: item_error,
@@ -150,7 +167,7 @@ fn locate_list_culprit<T: DeserializeOwned>(
 
 fn field_culprit<T: DeserializeOwned>(
     key: &str,
-    item_path: &str,
+    (item_path, item_pointer): (&str, &str),
     fields: &Map<String, Value>,
     item_schema: &Value,
     root: &Value,
@@ -158,9 +175,10 @@ fn field_culprit<T: DeserializeOwned>(
     let item_properties = item_schema.get("properties").and_then(Value::as_object);
     for (field, field_value) in fields {
         let path = format!("{item_path}.{}", shown_name(field));
+        let pointer = format!("{item_pointer}/{}", pointer_token(field));
         let property = item_properties.and_then(|known| known.get(field));
         if item_properties.is_some() && property.is_none() {
-            return Some(Culprit::unknown(path, property_names(item_schema)));
+            return Some(Culprit::unknown(path, pointer, property_names(item_schema)));
         }
         let mut lone_field = Map::new();
         lone_field.insert(field.clone(), field_value.clone());
@@ -178,6 +196,7 @@ fn field_culprit<T: DeserializeOwned>(
         }
         return Some(Culprit {
             path,
+            pointer,
             value: Some(field_value.clone()),
             schema: property.map_or(Value::Null, |node| resolve_schema(root, node).clone()),
             error: field_error,

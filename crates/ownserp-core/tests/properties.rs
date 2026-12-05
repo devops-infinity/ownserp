@@ -13,16 +13,15 @@ use ownserp_core::{CallRecord, Ledger, sanitize, verify};
 use proptest::prelude::*;
 
 fn record(seq: u32, tool: &str) -> CallRecord {
-    CallRecord {
-        args_hash: format!("{seq:064x}"),
-        credits_estimated: seq,
-        duration_ms: u64::from(seq),
-        response_bytes: u64::from(seq) * 10,
-        tokens: u64::from(seq) * 2,
-        tokens_saved: u64::from(seq),
-        cache_hit: seq.is_multiple_of(2),
-        ..ledger_record(tool)
-    }
+    let mut record = ledger_record(tool);
+    record.args_hash = format!("{seq:064x}");
+    record.credits_estimated = seq;
+    record.duration_ms = u64::from(seq);
+    record.response_bytes = u64::from(seq) * 10;
+    record.tokens = u64::from(seq) * 2;
+    record.tokens_saved = u64::from(seq);
+    record.cache_hit = seq.is_multiple_of(2);
+    record
 }
 
 proptest! {

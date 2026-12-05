@@ -89,6 +89,14 @@ expression: document
             "$ref": "#/components/responses/Problem",
             "description": "Not acceptable (ownserp.bad_request). The call failed. The body is an RFC 9457 problem document with the ownserp error code, message, and remedy."
           },
+          "408": {
+            "$ref": "#/components/responses/Problem",
+            "description": "Request timeout (ownserp.bad_request). The call failed. The body is an RFC 9457 problem document with the ownserp error code, message, and remedy."
+          },
+          "409": {
+            "$ref": "#/components/responses/RetryableProblem",
+            "description": "Run-once key in flight (ownserp.run_once_in_flight); Run-once key reused (ownserp.run_once_key_reused). The call failed. The body is an RFC 9457 problem document with the ownserp error code, message, and remedy."
+          },
           "413": {
             "$ref": "#/components/responses/Problem",
             "description": "Payload too large (ownserp.bad_request). The call failed. The body is an RFC 9457 problem document with the ownserp error code, message, and remedy."
@@ -96,6 +104,10 @@ expression: document
           "415": {
             "$ref": "#/components/responses/Problem",
             "description": "Unsupported media type (ownserp.bad_request). The call failed. The body is an RFC 9457 problem document with the ownserp error code, message, and remedy."
+          },
+          "422": {
+            "$ref": "#/components/responses/Problem",
+            "description": "Unprocessable content (ownserp.bad_request). The call failed. The body is an RFC 9457 problem document with the ownserp error code, message, and remedy."
           },
           "429": {
             "$ref": "#/components/responses/RetryableProblem",
@@ -111,7 +123,7 @@ expression: document
           },
           "503": {
             "$ref": "#/components/responses/RetryableProblem",
-            "description": "Server busy (ownserp.busy); Shutting down (ownserp.shutting_down); API key missing (ownserp.auth_missing); Ledger fault (ownserp.ledger_fault); Token store unreadable (ownserp.token_store_unreadable); Call cancelled (ownserp.cancelled). The call failed. The body is an RFC 9457 problem document with the ownserp error code, message, and remedy."
+            "description": "Server busy (ownserp.busy); Shutting down (ownserp.shutting_down); API key missing (ownserp.auth_missing); Ledger fault (ownserp.ledger_fault); Ledger busy (ownserp.ledger_busy); Token store unreadable (ownserp.token_store_unreadable); Call cancelled (ownserp.cancelled). The call failed. The body is an RFC 9457 problem document with the ownserp error code, message, and remedy."
           },
           "504": {
             "$ref": "#/components/responses/Problem",
@@ -187,6 +199,14 @@ expression: document
             "$ref": "#/components/responses/Problem",
             "description": "Not acceptable (ownserp.bad_request). The call failed. The body is an RFC 9457 problem document with the ownserp error code, message, and remedy."
           },
+          "408": {
+            "$ref": "#/components/responses/Problem",
+            "description": "Request timeout (ownserp.bad_request). The call failed. The body is an RFC 9457 problem document with the ownserp error code, message, and remedy."
+          },
+          "409": {
+            "$ref": "#/components/responses/RetryableProblem",
+            "description": "Run-once key in flight (ownserp.run_once_in_flight); Run-once key reused (ownserp.run_once_key_reused). The call failed. The body is an RFC 9457 problem document with the ownserp error code, message, and remedy."
+          },
           "413": {
             "$ref": "#/components/responses/Problem",
             "description": "Payload too large (ownserp.bad_request). The call failed. The body is an RFC 9457 problem document with the ownserp error code, message, and remedy."
@@ -194,6 +214,10 @@ expression: document
           "415": {
             "$ref": "#/components/responses/Problem",
             "description": "Unsupported media type (ownserp.bad_request). The call failed. The body is an RFC 9457 problem document with the ownserp error code, message, and remedy."
+          },
+          "422": {
+            "$ref": "#/components/responses/Problem",
+            "description": "Unprocessable content (ownserp.bad_request). The call failed. The body is an RFC 9457 problem document with the ownserp error code, message, and remedy."
           },
           "429": {
             "$ref": "#/components/responses/RetryableProblem",
@@ -209,7 +233,7 @@ expression: document
           },
           "503": {
             "$ref": "#/components/responses/RetryableProblem",
-            "description": "Server busy (ownserp.busy); Shutting down (ownserp.shutting_down); API key missing (ownserp.auth_missing); Ledger fault (ownserp.ledger_fault); Token store unreadable (ownserp.token_store_unreadable); Call cancelled (ownserp.cancelled). The call failed. The body is an RFC 9457 problem document with the ownserp error code, message, and remedy."
+            "description": "Server busy (ownserp.busy); Shutting down (ownserp.shutting_down); API key missing (ownserp.auth_missing); Ledger fault (ownserp.ledger_fault); Ledger busy (ownserp.ledger_busy); Token store unreadable (ownserp.token_store_unreadable); Call cancelled (ownserp.cancelled). The call failed. The body is an RFC 9457 problem document with the ownserp error code, message, and remedy."
           },
           "504": {
             "$ref": "#/components/responses/Problem",
@@ -286,6 +310,14 @@ expression: document
             "$ref": "#/components/responses/Problem",
             "description": "Not acceptable (ownserp.bad_request). The call failed. The body is an RFC 9457 problem document with the ownserp error code, message, and remedy."
           },
+          "408": {
+            "$ref": "#/components/responses/Problem",
+            "description": "Request timeout (ownserp.bad_request). The call failed. The body is an RFC 9457 problem document with the ownserp error code, message, and remedy."
+          },
+          "409": {
+            "$ref": "#/components/responses/RetryableProblem",
+            "description": "Run-once key in flight (ownserp.run_once_in_flight); Run-once key reused (ownserp.run_once_key_reused). The call failed. The body is an RFC 9457 problem document with the ownserp error code, message, and remedy."
+          },
           "413": {
             "$ref": "#/components/responses/Problem",
             "description": "Payload too large (ownserp.bad_request). The call failed. The body is an RFC 9457 problem document with the ownserp error code, message, and remedy."
@@ -293,6 +325,10 @@ expression: document
           "415": {
             "$ref": "#/components/responses/Problem",
             "description": "Unsupported media type (ownserp.bad_request). The call failed. The body is an RFC 9457 problem document with the ownserp error code, message, and remedy."
+          },
+          "422": {
+            "$ref": "#/components/responses/Problem",
+            "description": "Unprocessable content (ownserp.bad_request). The call failed. The body is an RFC 9457 problem document with the ownserp error code, message, and remedy."
           },
           "429": {
             "$ref": "#/components/responses/RetryableProblem",
@@ -308,7 +344,7 @@ expression: document
           },
           "503": {
             "$ref": "#/components/responses/RetryableProblem",
-            "description": "Server busy (ownserp.busy); Shutting down (ownserp.shutting_down); API key missing (ownserp.auth_missing); Ledger fault (ownserp.ledger_fault); Token store unreadable (ownserp.token_store_unreadable); Call cancelled (ownserp.cancelled). The call failed. The body is an RFC 9457 problem document with the ownserp error code, message, and remedy."
+            "description": "Server busy (ownserp.busy); Shutting down (ownserp.shutting_down); API key missing (ownserp.auth_missing); Ledger fault (ownserp.ledger_fault); Ledger busy (ownserp.ledger_busy); Token store unreadable (ownserp.token_store_unreadable); Call cancelled (ownserp.cancelled). The call failed. The body is an RFC 9457 problem document with the ownserp error code, message, and remedy."
           },
           "504": {
             "$ref": "#/components/responses/Problem",
@@ -385,6 +421,14 @@ expression: document
             "$ref": "#/components/responses/Problem",
             "description": "Not acceptable (ownserp.bad_request). The call failed. The body is an RFC 9457 problem document with the ownserp error code, message, and remedy."
           },
+          "408": {
+            "$ref": "#/components/responses/Problem",
+            "description": "Request timeout (ownserp.bad_request). The call failed. The body is an RFC 9457 problem document with the ownserp error code, message, and remedy."
+          },
+          "409": {
+            "$ref": "#/components/responses/RetryableProblem",
+            "description": "Run-once key in flight (ownserp.run_once_in_flight); Run-once key reused (ownserp.run_once_key_reused). The call failed. The body is an RFC 9457 problem document with the ownserp error code, message, and remedy."
+          },
           "413": {
             "$ref": "#/components/responses/Problem",
             "description": "Payload too large (ownserp.bad_request). The call failed. The body is an RFC 9457 problem document with the ownserp error code, message, and remedy."
@@ -392,6 +436,10 @@ expression: document
           "415": {
             "$ref": "#/components/responses/Problem",
             "description": "Unsupported media type (ownserp.bad_request). The call failed. The body is an RFC 9457 problem document with the ownserp error code, message, and remedy."
+          },
+          "422": {
+            "$ref": "#/components/responses/Problem",
+            "description": "Unprocessable content (ownserp.bad_request). The call failed. The body is an RFC 9457 problem document with the ownserp error code, message, and remedy."
           },
           "429": {
             "$ref": "#/components/responses/RetryableProblem",
@@ -407,7 +455,7 @@ expression: document
           },
           "503": {
             "$ref": "#/components/responses/RetryableProblem",
-            "description": "Server busy (ownserp.busy); Shutting down (ownserp.shutting_down); API key missing (ownserp.auth_missing); Ledger fault (ownserp.ledger_fault); Token store unreadable (ownserp.token_store_unreadable); Call cancelled (ownserp.cancelled). The call failed. The body is an RFC 9457 problem document with the ownserp error code, message, and remedy."
+            "description": "Server busy (ownserp.busy); Shutting down (ownserp.shutting_down); API key missing (ownserp.auth_missing); Ledger fault (ownserp.ledger_fault); Ledger busy (ownserp.ledger_busy); Token store unreadable (ownserp.token_store_unreadable); Call cancelled (ownserp.cancelled). The call failed. The body is an RFC 9457 problem document with the ownserp error code, message, and remedy."
           },
           "504": {
             "$ref": "#/components/responses/Problem",
@@ -484,6 +532,14 @@ expression: document
             "$ref": "#/components/responses/Problem",
             "description": "Not acceptable (ownserp.bad_request). The call failed. The body is an RFC 9457 problem document with the ownserp error code, message, and remedy."
           },
+          "408": {
+            "$ref": "#/components/responses/Problem",
+            "description": "Request timeout (ownserp.bad_request). The call failed. The body is an RFC 9457 problem document with the ownserp error code, message, and remedy."
+          },
+          "409": {
+            "$ref": "#/components/responses/RetryableProblem",
+            "description": "Run-once key in flight (ownserp.run_once_in_flight); Run-once key reused (ownserp.run_once_key_reused). The call failed. The body is an RFC 9457 problem document with the ownserp error code, message, and remedy."
+          },
           "413": {
             "$ref": "#/components/responses/Problem",
             "description": "Payload too large (ownserp.bad_request). The call failed. The body is an RFC 9457 problem document with the ownserp error code, message, and remedy."
@@ -491,6 +547,10 @@ expression: document
           "415": {
             "$ref": "#/components/responses/Problem",
             "description": "Unsupported media type (ownserp.bad_request). The call failed. The body is an RFC 9457 problem document with the ownserp error code, message, and remedy."
+          },
+          "422": {
+            "$ref": "#/components/responses/Problem",
+            "description": "Unprocessable content (ownserp.bad_request). The call failed. The body is an RFC 9457 problem document with the ownserp error code, message, and remedy."
           },
           "429": {
             "$ref": "#/components/responses/RetryableProblem",
@@ -506,7 +566,7 @@ expression: document
           },
           "503": {
             "$ref": "#/components/responses/RetryableProblem",
-            "description": "Server busy (ownserp.busy); Shutting down (ownserp.shutting_down); API key missing (ownserp.auth_missing); Ledger fault (ownserp.ledger_fault); Token store unreadable (ownserp.token_store_unreadable); Call cancelled (ownserp.cancelled). The call failed. The body is an RFC 9457 problem document with the ownserp error code, message, and remedy."
+            "description": "Server busy (ownserp.busy); Shutting down (ownserp.shutting_down); API key missing (ownserp.auth_missing); Ledger fault (ownserp.ledger_fault); Ledger busy (ownserp.ledger_busy); Token store unreadable (ownserp.token_store_unreadable); Call cancelled (ownserp.cancelled). The call failed. The body is an RFC 9457 problem document with the ownserp error code, message, and remedy."
           },
           "504": {
             "$ref": "#/components/responses/Problem",
@@ -582,6 +642,14 @@ expression: document
             "$ref": "#/components/responses/Problem",
             "description": "Not acceptable (ownserp.bad_request). The call failed. The body is an RFC 9457 problem document with the ownserp error code, message, and remedy."
           },
+          "408": {
+            "$ref": "#/components/responses/Problem",
+            "description": "Request timeout (ownserp.bad_request). The call failed. The body is an RFC 9457 problem document with the ownserp error code, message, and remedy."
+          },
+          "409": {
+            "$ref": "#/components/responses/RetryableProblem",
+            "description": "Run-once key in flight (ownserp.run_once_in_flight); Run-once key reused (ownserp.run_once_key_reused). The call failed. The body is an RFC 9457 problem document with the ownserp error code, message, and remedy."
+          },
           "413": {
             "$ref": "#/components/responses/Problem",
             "description": "Payload too large (ownserp.bad_request). The call failed. The body is an RFC 9457 problem document with the ownserp error code, message, and remedy."
@@ -589,6 +657,10 @@ expression: document
           "415": {
             "$ref": "#/components/responses/Problem",
             "description": "Unsupported media type (ownserp.bad_request). The call failed. The body is an RFC 9457 problem document with the ownserp error code, message, and remedy."
+          },
+          "422": {
+            "$ref": "#/components/responses/Problem",
+            "description": "Unprocessable content (ownserp.bad_request). The call failed. The body is an RFC 9457 problem document with the ownserp error code, message, and remedy."
           },
           "429": {
             "$ref": "#/components/responses/RetryableProblem",
@@ -604,7 +676,7 @@ expression: document
           },
           "503": {
             "$ref": "#/components/responses/RetryableProblem",
-            "description": "Server busy (ownserp.busy); Shutting down (ownserp.shutting_down); API key missing (ownserp.auth_missing); Ledger fault (ownserp.ledger_fault); Token store unreadable (ownserp.token_store_unreadable); Call cancelled (ownserp.cancelled). The call failed. The body is an RFC 9457 problem document with the ownserp error code, message, and remedy."
+            "description": "Server busy (ownserp.busy); Shutting down (ownserp.shutting_down); API key missing (ownserp.auth_missing); Ledger fault (ownserp.ledger_fault); Ledger busy (ownserp.ledger_busy); Token store unreadable (ownserp.token_store_unreadable); Call cancelled (ownserp.cancelled). The call failed. The body is an RFC 9457 problem document with the ownserp error code, message, and remedy."
           },
           "504": {
             "$ref": "#/components/responses/Problem",
@@ -680,6 +752,14 @@ expression: document
             "$ref": "#/components/responses/Problem",
             "description": "Not acceptable (ownserp.bad_request). The call failed. The body is an RFC 9457 problem document with the ownserp error code, message, and remedy."
           },
+          "408": {
+            "$ref": "#/components/responses/Problem",
+            "description": "Request timeout (ownserp.bad_request). The call failed. The body is an RFC 9457 problem document with the ownserp error code, message, and remedy."
+          },
+          "409": {
+            "$ref": "#/components/responses/RetryableProblem",
+            "description": "Run-once key in flight (ownserp.run_once_in_flight); Run-once key reused (ownserp.run_once_key_reused). The call failed. The body is an RFC 9457 problem document with the ownserp error code, message, and remedy."
+          },
           "413": {
             "$ref": "#/components/responses/Problem",
             "description": "Payload too large (ownserp.bad_request). The call failed. The body is an RFC 9457 problem document with the ownserp error code, message, and remedy."
@@ -687,6 +767,10 @@ expression: document
           "415": {
             "$ref": "#/components/responses/Problem",
             "description": "Unsupported media type (ownserp.bad_request). The call failed. The body is an RFC 9457 problem document with the ownserp error code, message, and remedy."
+          },
+          "422": {
+            "$ref": "#/components/responses/Problem",
+            "description": "Unprocessable content (ownserp.bad_request). The call failed. The body is an RFC 9457 problem document with the ownserp error code, message, and remedy."
           },
           "429": {
             "$ref": "#/components/responses/RetryableProblem",
@@ -702,7 +786,7 @@ expression: document
           },
           "503": {
             "$ref": "#/components/responses/RetryableProblem",
-            "description": "Server busy (ownserp.busy); Shutting down (ownserp.shutting_down); API key missing (ownserp.auth_missing); Ledger fault (ownserp.ledger_fault); Token store unreadable (ownserp.token_store_unreadable); Call cancelled (ownserp.cancelled). The call failed. The body is an RFC 9457 problem document with the ownserp error code, message, and remedy."
+            "description": "Server busy (ownserp.busy); Shutting down (ownserp.shutting_down); API key missing (ownserp.auth_missing); Ledger fault (ownserp.ledger_fault); Ledger busy (ownserp.ledger_busy); Token store unreadable (ownserp.token_store_unreadable); Call cancelled (ownserp.cancelled). The call failed. The body is an RFC 9457 problem document with the ownserp error code, message, and remedy."
           },
           "504": {
             "$ref": "#/components/responses/Problem",
@@ -779,6 +863,14 @@ expression: document
             "$ref": "#/components/responses/Problem",
             "description": "Not acceptable (ownserp.bad_request). The call failed. The body is an RFC 9457 problem document with the ownserp error code, message, and remedy."
           },
+          "408": {
+            "$ref": "#/components/responses/Problem",
+            "description": "Request timeout (ownserp.bad_request). The call failed. The body is an RFC 9457 problem document with the ownserp error code, message, and remedy."
+          },
+          "409": {
+            "$ref": "#/components/responses/RetryableProblem",
+            "description": "Run-once key in flight (ownserp.run_once_in_flight); Run-once key reused (ownserp.run_once_key_reused). The call failed. The body is an RFC 9457 problem document with the ownserp error code, message, and remedy."
+          },
           "413": {
             "$ref": "#/components/responses/Problem",
             "description": "Payload too large (ownserp.bad_request). The call failed. The body is an RFC 9457 problem document with the ownserp error code, message, and remedy."
@@ -786,6 +878,10 @@ expression: document
           "415": {
             "$ref": "#/components/responses/Problem",
             "description": "Unsupported media type (ownserp.bad_request). The call failed. The body is an RFC 9457 problem document with the ownserp error code, message, and remedy."
+          },
+          "422": {
+            "$ref": "#/components/responses/Problem",
+            "description": "Unprocessable content (ownserp.bad_request). The call failed. The body is an RFC 9457 problem document with the ownserp error code, message, and remedy."
           },
           "429": {
             "$ref": "#/components/responses/RetryableProblem",
@@ -801,7 +897,7 @@ expression: document
           },
           "503": {
             "$ref": "#/components/responses/RetryableProblem",
-            "description": "Server busy (ownserp.busy); Shutting down (ownserp.shutting_down); API key missing (ownserp.auth_missing); Ledger fault (ownserp.ledger_fault); Token store unreadable (ownserp.token_store_unreadable); Call cancelled (ownserp.cancelled). The call failed. The body is an RFC 9457 problem document with the ownserp error code, message, and remedy."
+            "description": "Server busy (ownserp.busy); Shutting down (ownserp.shutting_down); API key missing (ownserp.auth_missing); Ledger fault (ownserp.ledger_fault); Ledger busy (ownserp.ledger_busy); Token store unreadable (ownserp.token_store_unreadable); Call cancelled (ownserp.cancelled). The call failed. The body is an RFC 9457 problem document with the ownserp error code, message, and remedy."
           },
           "504": {
             "$ref": "#/components/responses/Problem",
@@ -877,6 +973,14 @@ expression: document
             "$ref": "#/components/responses/Problem",
             "description": "Not acceptable (ownserp.bad_request). The call failed. The body is an RFC 9457 problem document with the ownserp error code, message, and remedy."
           },
+          "408": {
+            "$ref": "#/components/responses/Problem",
+            "description": "Request timeout (ownserp.bad_request). The call failed. The body is an RFC 9457 problem document with the ownserp error code, message, and remedy."
+          },
+          "409": {
+            "$ref": "#/components/responses/RetryableProblem",
+            "description": "Run-once key in flight (ownserp.run_once_in_flight); Run-once key reused (ownserp.run_once_key_reused). The call failed. The body is an RFC 9457 problem document with the ownserp error code, message, and remedy."
+          },
           "413": {
             "$ref": "#/components/responses/Problem",
             "description": "Payload too large (ownserp.bad_request). The call failed. The body is an RFC 9457 problem document with the ownserp error code, message, and remedy."
@@ -884,6 +988,10 @@ expression: document
           "415": {
             "$ref": "#/components/responses/Problem",
             "description": "Unsupported media type (ownserp.bad_request). The call failed. The body is an RFC 9457 problem document with the ownserp error code, message, and remedy."
+          },
+          "422": {
+            "$ref": "#/components/responses/Problem",
+            "description": "Unprocessable content (ownserp.bad_request). The call failed. The body is an RFC 9457 problem document with the ownserp error code, message, and remedy."
           },
           "429": {
             "$ref": "#/components/responses/RetryableProblem",
@@ -899,7 +1007,7 @@ expression: document
           },
           "503": {
             "$ref": "#/components/responses/RetryableProblem",
-            "description": "Server busy (ownserp.busy); Shutting down (ownserp.shutting_down); API key missing (ownserp.auth_missing); Ledger fault (ownserp.ledger_fault); Token store unreadable (ownserp.token_store_unreadable); Call cancelled (ownserp.cancelled). The call failed. The body is an RFC 9457 problem document with the ownserp error code, message, and remedy."
+            "description": "Server busy (ownserp.busy); Shutting down (ownserp.shutting_down); API key missing (ownserp.auth_missing); Ledger fault (ownserp.ledger_fault); Ledger busy (ownserp.ledger_busy); Token store unreadable (ownserp.token_store_unreadable); Call cancelled (ownserp.cancelled). The call failed. The body is an RFC 9457 problem document with the ownserp error code, message, and remedy."
           },
           "504": {
             "$ref": "#/components/responses/Problem",
@@ -975,6 +1083,14 @@ expression: document
             "$ref": "#/components/responses/Problem",
             "description": "Not acceptable (ownserp.bad_request). The call failed. The body is an RFC 9457 problem document with the ownserp error code, message, and remedy."
           },
+          "408": {
+            "$ref": "#/components/responses/Problem",
+            "description": "Request timeout (ownserp.bad_request). The call failed. The body is an RFC 9457 problem document with the ownserp error code, message, and remedy."
+          },
+          "409": {
+            "$ref": "#/components/responses/RetryableProblem",
+            "description": "Run-once key in flight (ownserp.run_once_in_flight); Run-once key reused (ownserp.run_once_key_reused). The call failed. The body is an RFC 9457 problem document with the ownserp error code, message, and remedy."
+          },
           "413": {
             "$ref": "#/components/responses/Problem",
             "description": "Payload too large (ownserp.bad_request). The call failed. The body is an RFC 9457 problem document with the ownserp error code, message, and remedy."
@@ -982,6 +1098,10 @@ expression: document
           "415": {
             "$ref": "#/components/responses/Problem",
             "description": "Unsupported media type (ownserp.bad_request). The call failed. The body is an RFC 9457 problem document with the ownserp error code, message, and remedy."
+          },
+          "422": {
+            "$ref": "#/components/responses/Problem",
+            "description": "Unprocessable content (ownserp.bad_request). The call failed. The body is an RFC 9457 problem document with the ownserp error code, message, and remedy."
           },
           "429": {
             "$ref": "#/components/responses/RetryableProblem",
@@ -997,7 +1117,7 @@ expression: document
           },
           "503": {
             "$ref": "#/components/responses/RetryableProblem",
-            "description": "Server busy (ownserp.busy); Shutting down (ownserp.shutting_down); API key missing (ownserp.auth_missing); Ledger fault (ownserp.ledger_fault); Token store unreadable (ownserp.token_store_unreadable); Call cancelled (ownserp.cancelled). The call failed. The body is an RFC 9457 problem document with the ownserp error code, message, and remedy."
+            "description": "Server busy (ownserp.busy); Shutting down (ownserp.shutting_down); API key missing (ownserp.auth_missing); Ledger fault (ownserp.ledger_fault); Ledger busy (ownserp.ledger_busy); Token store unreadable (ownserp.token_store_unreadable); Call cancelled (ownserp.cancelled). The call failed. The body is an RFC 9457 problem document with the ownserp error code, message, and remedy."
           },
           "504": {
             "$ref": "#/components/responses/Problem",
@@ -1073,6 +1193,14 @@ expression: document
             "$ref": "#/components/responses/Problem",
             "description": "Not acceptable (ownserp.bad_request). The call failed. The body is an RFC 9457 problem document with the ownserp error code, message, and remedy."
           },
+          "408": {
+            "$ref": "#/components/responses/Problem",
+            "description": "Request timeout (ownserp.bad_request). The call failed. The body is an RFC 9457 problem document with the ownserp error code, message, and remedy."
+          },
+          "409": {
+            "$ref": "#/components/responses/RetryableProblem",
+            "description": "Run-once key in flight (ownserp.run_once_in_flight); Run-once key reused (ownserp.run_once_key_reused). The call failed. The body is an RFC 9457 problem document with the ownserp error code, message, and remedy."
+          },
           "413": {
             "$ref": "#/components/responses/Problem",
             "description": "Payload too large (ownserp.bad_request). The call failed. The body is an RFC 9457 problem document with the ownserp error code, message, and remedy."
@@ -1080,6 +1208,10 @@ expression: document
           "415": {
             "$ref": "#/components/responses/Problem",
             "description": "Unsupported media type (ownserp.bad_request). The call failed. The body is an RFC 9457 problem document with the ownserp error code, message, and remedy."
+          },
+          "422": {
+            "$ref": "#/components/responses/Problem",
+            "description": "Unprocessable content (ownserp.bad_request). The call failed. The body is an RFC 9457 problem document with the ownserp error code, message, and remedy."
           },
           "429": {
             "$ref": "#/components/responses/RetryableProblem",
@@ -1095,7 +1227,7 @@ expression: document
           },
           "503": {
             "$ref": "#/components/responses/RetryableProblem",
-            "description": "Server busy (ownserp.busy); Shutting down (ownserp.shutting_down); API key missing (ownserp.auth_missing); Ledger fault (ownserp.ledger_fault); Token store unreadable (ownserp.token_store_unreadable); Call cancelled (ownserp.cancelled). The call failed. The body is an RFC 9457 problem document with the ownserp error code, message, and remedy."
+            "description": "Server busy (ownserp.busy); Shutting down (ownserp.shutting_down); API key missing (ownserp.auth_missing); Ledger fault (ownserp.ledger_fault); Ledger busy (ownserp.ledger_busy); Token store unreadable (ownserp.token_store_unreadable); Call cancelled (ownserp.cancelled). The call failed. The body is an RFC 9457 problem document with the ownserp error code, message, and remedy."
           },
           "504": {
             "$ref": "#/components/responses/Problem",
@@ -1171,6 +1303,14 @@ expression: document
             "$ref": "#/components/responses/Problem",
             "description": "Not acceptable (ownserp.bad_request). The call failed. The body is an RFC 9457 problem document with the ownserp error code, message, and remedy."
           },
+          "408": {
+            "$ref": "#/components/responses/Problem",
+            "description": "Request timeout (ownserp.bad_request). The call failed. The body is an RFC 9457 problem document with the ownserp error code, message, and remedy."
+          },
+          "409": {
+            "$ref": "#/components/responses/RetryableProblem",
+            "description": "Run-once key in flight (ownserp.run_once_in_flight); Run-once key reused (ownserp.run_once_key_reused). The call failed. The body is an RFC 9457 problem document with the ownserp error code, message, and remedy."
+          },
           "413": {
             "$ref": "#/components/responses/Problem",
             "description": "Payload too large (ownserp.bad_request). The call failed. The body is an RFC 9457 problem document with the ownserp error code, message, and remedy."
@@ -1178,6 +1318,10 @@ expression: document
           "415": {
             "$ref": "#/components/responses/Problem",
             "description": "Unsupported media type (ownserp.bad_request). The call failed. The body is an RFC 9457 problem document with the ownserp error code, message, and remedy."
+          },
+          "422": {
+            "$ref": "#/components/responses/Problem",
+            "description": "Unprocessable content (ownserp.bad_request). The call failed. The body is an RFC 9457 problem document with the ownserp error code, message, and remedy."
           },
           "429": {
             "$ref": "#/components/responses/RetryableProblem",
@@ -1193,7 +1337,7 @@ expression: document
           },
           "503": {
             "$ref": "#/components/responses/RetryableProblem",
-            "description": "Server busy (ownserp.busy); Shutting down (ownserp.shutting_down); API key missing (ownserp.auth_missing); Ledger fault (ownserp.ledger_fault); Token store unreadable (ownserp.token_store_unreadable); Call cancelled (ownserp.cancelled). The call failed. The body is an RFC 9457 problem document with the ownserp error code, message, and remedy."
+            "description": "Server busy (ownserp.busy); Shutting down (ownserp.shutting_down); API key missing (ownserp.auth_missing); Ledger fault (ownserp.ledger_fault); Ledger busy (ownserp.ledger_busy); Token store unreadable (ownserp.token_store_unreadable); Call cancelled (ownserp.cancelled). The call failed. The body is an RFC 9457 problem document with the ownserp error code, message, and remedy."
           },
           "504": {
             "$ref": "#/components/responses/Problem",
@@ -1270,6 +1414,14 @@ expression: document
             "$ref": "#/components/responses/Problem",
             "description": "Not acceptable (ownserp.bad_request). The call failed. The body is an RFC 9457 problem document with the ownserp error code, message, and remedy."
           },
+          "408": {
+            "$ref": "#/components/responses/Problem",
+            "description": "Request timeout (ownserp.bad_request). The call failed. The body is an RFC 9457 problem document with the ownserp error code, message, and remedy."
+          },
+          "409": {
+            "$ref": "#/components/responses/RetryableProblem",
+            "description": "Run-once key in flight (ownserp.run_once_in_flight); Run-once key reused (ownserp.run_once_key_reused). The call failed. The body is an RFC 9457 problem document with the ownserp error code, message, and remedy."
+          },
           "413": {
             "$ref": "#/components/responses/Problem",
             "description": "Payload too large (ownserp.bad_request). The call failed. The body is an RFC 9457 problem document with the ownserp error code, message, and remedy."
@@ -1277,6 +1429,10 @@ expression: document
           "415": {
             "$ref": "#/components/responses/Problem",
             "description": "Unsupported media type (ownserp.bad_request). The call failed. The body is an RFC 9457 problem document with the ownserp error code, message, and remedy."
+          },
+          "422": {
+            "$ref": "#/components/responses/Problem",
+            "description": "Unprocessable content (ownserp.bad_request). The call failed. The body is an RFC 9457 problem document with the ownserp error code, message, and remedy."
           },
           "429": {
             "$ref": "#/components/responses/RetryableProblem",
@@ -1292,7 +1448,7 @@ expression: document
           },
           "503": {
             "$ref": "#/components/responses/RetryableProblem",
-            "description": "Server busy (ownserp.busy); Shutting down (ownserp.shutting_down); API key missing (ownserp.auth_missing); Ledger fault (ownserp.ledger_fault); Token store unreadable (ownserp.token_store_unreadable); Call cancelled (ownserp.cancelled). The call failed. The body is an RFC 9457 problem document with the ownserp error code, message, and remedy."
+            "description": "Server busy (ownserp.busy); Shutting down (ownserp.shutting_down); API key missing (ownserp.auth_missing); Ledger fault (ownserp.ledger_fault); Ledger busy (ownserp.ledger_busy); Token store unreadable (ownserp.token_store_unreadable); Call cancelled (ownserp.cancelled). The call failed. The body is an RFC 9457 problem document with the ownserp error code, message, and remedy."
           },
           "504": {
             "$ref": "#/components/responses/Problem",
@@ -1369,6 +1525,14 @@ expression: document
             "$ref": "#/components/responses/Problem",
             "description": "Not acceptable (ownserp.bad_request). The call failed. The body is an RFC 9457 problem document with the ownserp error code, message, and remedy."
           },
+          "408": {
+            "$ref": "#/components/responses/Problem",
+            "description": "Request timeout (ownserp.bad_request). The call failed. The body is an RFC 9457 problem document with the ownserp error code, message, and remedy."
+          },
+          "409": {
+            "$ref": "#/components/responses/RetryableProblem",
+            "description": "Run-once key in flight (ownserp.run_once_in_flight); Run-once key reused (ownserp.run_once_key_reused). The call failed. The body is an RFC 9457 problem document with the ownserp error code, message, and remedy."
+          },
           "413": {
             "$ref": "#/components/responses/Problem",
             "description": "Payload too large (ownserp.bad_request). The call failed. The body is an RFC 9457 problem document with the ownserp error code, message, and remedy."
@@ -1376,6 +1540,10 @@ expression: document
           "415": {
             "$ref": "#/components/responses/Problem",
             "description": "Unsupported media type (ownserp.bad_request). The call failed. The body is an RFC 9457 problem document with the ownserp error code, message, and remedy."
+          },
+          "422": {
+            "$ref": "#/components/responses/Problem",
+            "description": "Unprocessable content (ownserp.bad_request). The call failed. The body is an RFC 9457 problem document with the ownserp error code, message, and remedy."
           },
           "429": {
             "$ref": "#/components/responses/RetryableProblem",
@@ -1391,7 +1559,7 @@ expression: document
           },
           "503": {
             "$ref": "#/components/responses/RetryableProblem",
-            "description": "Server busy (ownserp.busy); Shutting down (ownserp.shutting_down); API key missing (ownserp.auth_missing); Ledger fault (ownserp.ledger_fault); Token store unreadable (ownserp.token_store_unreadable); Call cancelled (ownserp.cancelled). The call failed. The body is an RFC 9457 problem document with the ownserp error code, message, and remedy."
+            "description": "Server busy (ownserp.busy); Shutting down (ownserp.shutting_down); API key missing (ownserp.auth_missing); Ledger fault (ownserp.ledger_fault); Ledger busy (ownserp.ledger_busy); Token store unreadable (ownserp.token_store_unreadable); Call cancelled (ownserp.cancelled). The call failed. The body is an RFC 9457 problem document with the ownserp error code, message, and remedy."
           },
           "504": {
             "$ref": "#/components/responses/Problem",
@@ -1485,6 +1653,10 @@ expression: document
             "$ref": "#/components/responses/Problem",
             "description": "Not acceptable (ownserp.bad_request). The call failed. The body is an RFC 9457 problem document with the ownserp error code, message, and remedy."
           },
+          "409": {
+            "$ref": "#/components/responses/RetryableProblem",
+            "description": "Run-once key in flight (ownserp.run_once_in_flight); Run-once key reused (ownserp.run_once_key_reused). The call failed. The body is an RFC 9457 problem document with the ownserp error code, message, and remedy."
+          },
           "429": {
             "$ref": "#/components/responses/RetryableProblem",
             "description": "Budget refused (ownserp.budget_refused); Rate limited (ownserp.rate_limited); Caller rate limited (ownserp.caller_rate_limited); Too many failed authentication attempts (ownserp.auth_rate_limited); Update check rate limited (ownserp.update_rate_limited). The call failed. The body is an RFC 9457 problem document with the ownserp error code, message, and remedy."
@@ -1499,7 +1671,7 @@ expression: document
           },
           "503": {
             "$ref": "#/components/responses/RetryableProblem",
-            "description": "Server busy (ownserp.busy); Shutting down (ownserp.shutting_down); API key missing (ownserp.auth_missing); Ledger fault (ownserp.ledger_fault); Token store unreadable (ownserp.token_store_unreadable); Call cancelled (ownserp.cancelled). The call failed. The body is an RFC 9457 problem document with the ownserp error code, message, and remedy."
+            "description": "Server busy (ownserp.busy); Shutting down (ownserp.shutting_down); API key missing (ownserp.auth_missing); Ledger fault (ownserp.ledger_fault); Ledger busy (ownserp.ledger_busy); Token store unreadable (ownserp.token_store_unreadable); Call cancelled (ownserp.cancelled). The call failed. The body is an RFC 9457 problem document with the ownserp error code, message, and remedy."
           },
           "504": {
             "$ref": "#/components/responses/Problem",
@@ -1577,6 +1749,14 @@ expression: document
             "$ref": "#/components/responses/Problem",
             "description": "Not acceptable (ownserp.bad_request). The call failed. The body is an RFC 9457 problem document with the ownserp error code, message, and remedy."
           },
+          "408": {
+            "$ref": "#/components/responses/Problem",
+            "description": "Request timeout (ownserp.bad_request). The call failed. The body is an RFC 9457 problem document with the ownserp error code, message, and remedy."
+          },
+          "409": {
+            "$ref": "#/components/responses/RetryableProblem",
+            "description": "Run-once key in flight (ownserp.run_once_in_flight); Run-once key reused (ownserp.run_once_key_reused). The call failed. The body is an RFC 9457 problem document with the ownserp error code, message, and remedy."
+          },
           "413": {
             "$ref": "#/components/responses/Problem",
             "description": "Payload too large (ownserp.bad_request). The call failed. The body is an RFC 9457 problem document with the ownserp error code, message, and remedy."
@@ -1584,6 +1764,10 @@ expression: document
           "415": {
             "$ref": "#/components/responses/Problem",
             "description": "Unsupported media type (ownserp.bad_request). The call failed. The body is an RFC 9457 problem document with the ownserp error code, message, and remedy."
+          },
+          "422": {
+            "$ref": "#/components/responses/Problem",
+            "description": "Unprocessable content (ownserp.bad_request). The call failed. The body is an RFC 9457 problem document with the ownserp error code, message, and remedy."
           },
           "429": {
             "$ref": "#/components/responses/RetryableProblem",
@@ -1599,7 +1783,7 @@ expression: document
           },
           "503": {
             "$ref": "#/components/responses/RetryableProblem",
-            "description": "Server busy (ownserp.busy); Shutting down (ownserp.shutting_down); API key missing (ownserp.auth_missing); Ledger fault (ownserp.ledger_fault); Token store unreadable (ownserp.token_store_unreadable); Call cancelled (ownserp.cancelled). The call failed. The body is an RFC 9457 problem document with the ownserp error code, message, and remedy."
+            "description": "Server busy (ownserp.busy); Shutting down (ownserp.shutting_down); API key missing (ownserp.auth_missing); Ledger fault (ownserp.ledger_fault); Ledger busy (ownserp.ledger_busy); Token store unreadable (ownserp.token_store_unreadable); Call cancelled (ownserp.cancelled). The call failed. The body is an RFC 9457 problem document with the ownserp error code, message, and remedy."
           },
           "504": {
             "$ref": "#/components/responses/Problem",
@@ -1678,6 +1862,10 @@ expression: document
             "$ref": "#/components/responses/Problem",
             "description": "Not acceptable (ownserp.bad_request). The call failed. The body is an RFC 9457 problem document with the ownserp error code, message, and remedy."
           },
+          "409": {
+            "$ref": "#/components/responses/RetryableProblem",
+            "description": "Run-once key in flight (ownserp.run_once_in_flight); Run-once key reused (ownserp.run_once_key_reused). The call failed. The body is an RFC 9457 problem document with the ownserp error code, message, and remedy."
+          },
           "429": {
             "$ref": "#/components/responses/RetryableProblem",
             "description": "Budget refused (ownserp.budget_refused); Rate limited (ownserp.rate_limited); Caller rate limited (ownserp.caller_rate_limited); Too many failed authentication attempts (ownserp.auth_rate_limited); Update check rate limited (ownserp.update_rate_limited). The call failed. The body is an RFC 9457 problem document with the ownserp error code, message, and remedy."
@@ -1692,7 +1880,7 @@ expression: document
           },
           "503": {
             "$ref": "#/components/responses/RetryableProblem",
-            "description": "Server busy (ownserp.busy); Shutting down (ownserp.shutting_down); API key missing (ownserp.auth_missing); Ledger fault (ownserp.ledger_fault); Token store unreadable (ownserp.token_store_unreadable); Call cancelled (ownserp.cancelled). The call failed. The body is an RFC 9457 problem document with the ownserp error code, message, and remedy."
+            "description": "Server busy (ownserp.busy); Shutting down (ownserp.shutting_down); API key missing (ownserp.auth_missing); Ledger fault (ownserp.ledger_fault); Ledger busy (ownserp.ledger_busy); Token store unreadable (ownserp.token_store_unreadable); Call cancelled (ownserp.cancelled). The call failed. The body is an RFC 9457 problem document with the ownserp error code, message, and remedy."
           },
           "504": {
             "$ref": "#/components/responses/Problem",
@@ -1769,6 +1957,14 @@ expression: document
             "$ref": "#/components/responses/Problem",
             "description": "Not acceptable (ownserp.bad_request). The call failed. The body is an RFC 9457 problem document with the ownserp error code, message, and remedy."
           },
+          "408": {
+            "$ref": "#/components/responses/Problem",
+            "description": "Request timeout (ownserp.bad_request). The call failed. The body is an RFC 9457 problem document with the ownserp error code, message, and remedy."
+          },
+          "409": {
+            "$ref": "#/components/responses/RetryableProblem",
+            "description": "Run-once key in flight (ownserp.run_once_in_flight); Run-once key reused (ownserp.run_once_key_reused). The call failed. The body is an RFC 9457 problem document with the ownserp error code, message, and remedy."
+          },
           "413": {
             "$ref": "#/components/responses/Problem",
             "description": "Payload too large (ownserp.bad_request). The call failed. The body is an RFC 9457 problem document with the ownserp error code, message, and remedy."
@@ -1776,6 +1972,10 @@ expression: document
           "415": {
             "$ref": "#/components/responses/Problem",
             "description": "Unsupported media type (ownserp.bad_request). The call failed. The body is an RFC 9457 problem document with the ownserp error code, message, and remedy."
+          },
+          "422": {
+            "$ref": "#/components/responses/Problem",
+            "description": "Unprocessable content (ownserp.bad_request). The call failed. The body is an RFC 9457 problem document with the ownserp error code, message, and remedy."
           },
           "429": {
             "$ref": "#/components/responses/RetryableProblem",
@@ -1791,7 +1991,7 @@ expression: document
           },
           "503": {
             "$ref": "#/components/responses/RetryableProblem",
-            "description": "Server busy (ownserp.busy); Shutting down (ownserp.shutting_down); API key missing (ownserp.auth_missing); Ledger fault (ownserp.ledger_fault); Token store unreadable (ownserp.token_store_unreadable); Call cancelled (ownserp.cancelled). The call failed. The body is an RFC 9457 problem document with the ownserp error code, message, and remedy."
+            "description": "Server busy (ownserp.busy); Shutting down (ownserp.shutting_down); API key missing (ownserp.auth_missing); Ledger fault (ownserp.ledger_fault); Ledger busy (ownserp.ledger_busy); Token store unreadable (ownserp.token_store_unreadable); Call cancelled (ownserp.cancelled). The call failed. The body is an RFC 9457 problem document with the ownserp error code, message, and remedy."
           },
           "504": {
             "$ref": "#/components/responses/Problem",
@@ -1865,6 +2065,14 @@ expression: document
             "$ref": "#/components/responses/Problem",
             "description": "Not acceptable (ownserp.bad_request). The call failed. The body is an RFC 9457 problem document with the ownserp error code, message, and remedy."
           },
+          "408": {
+            "$ref": "#/components/responses/Problem",
+            "description": "Request timeout (ownserp.bad_request). The call failed. The body is an RFC 9457 problem document with the ownserp error code, message, and remedy."
+          },
+          "409": {
+            "$ref": "#/components/responses/RetryableProblem",
+            "description": "Run-once key in flight (ownserp.run_once_in_flight); Run-once key reused (ownserp.run_once_key_reused). The call failed. The body is an RFC 9457 problem document with the ownserp error code, message, and remedy."
+          },
           "413": {
             "$ref": "#/components/responses/Problem",
             "description": "Payload too large (ownserp.bad_request). The call failed. The body is an RFC 9457 problem document with the ownserp error code, message, and remedy."
@@ -1872,6 +2080,10 @@ expression: document
           "415": {
             "$ref": "#/components/responses/Problem",
             "description": "Unsupported media type (ownserp.bad_request). The call failed. The body is an RFC 9457 problem document with the ownserp error code, message, and remedy."
+          },
+          "422": {
+            "$ref": "#/components/responses/Problem",
+            "description": "Unprocessable content (ownserp.bad_request). The call failed. The body is an RFC 9457 problem document with the ownserp error code, message, and remedy."
           },
           "429": {
             "$ref": "#/components/responses/RetryableProblem",
@@ -1887,7 +2099,7 @@ expression: document
           },
           "503": {
             "$ref": "#/components/responses/RetryableProblem",
-            "description": "Server busy (ownserp.busy); Shutting down (ownserp.shutting_down); API key missing (ownserp.auth_missing); Ledger fault (ownserp.ledger_fault); Token store unreadable (ownserp.token_store_unreadable); Call cancelled (ownserp.cancelled). The call failed. The body is an RFC 9457 problem document with the ownserp error code, message, and remedy."
+            "description": "Server busy (ownserp.busy); Shutting down (ownserp.shutting_down); API key missing (ownserp.auth_missing); Ledger fault (ownserp.ledger_fault); Ledger busy (ownserp.ledger_busy); Token store unreadable (ownserp.token_store_unreadable); Call cancelled (ownserp.cancelled). The call failed. The body is an RFC 9457 problem document with the ownserp error code, message, and remedy."
           },
           "504": {
             "$ref": "#/components/responses/Problem",
@@ -1947,6 +2159,10 @@ expression: document
             "$ref": "#/components/responses/Problem",
             "description": "Not acceptable (ownserp.bad_request). The call failed. The body is an RFC 9457 problem document with the ownserp error code, message, and remedy."
           },
+          "409": {
+            "$ref": "#/components/responses/RetryableProblem",
+            "description": "Run-once key in flight (ownserp.run_once_in_flight); Run-once key reused (ownserp.run_once_key_reused). The call failed. The body is an RFC 9457 problem document with the ownserp error code, message, and remedy."
+          },
           "429": {
             "$ref": "#/components/responses/RetryableProblem",
             "description": "Budget refused (ownserp.budget_refused); Rate limited (ownserp.rate_limited); Caller rate limited (ownserp.caller_rate_limited); Too many failed authentication attempts (ownserp.auth_rate_limited); Update check rate limited (ownserp.update_rate_limited). The call failed. The body is an RFC 9457 problem document with the ownserp error code, message, and remedy."
@@ -1961,7 +2177,7 @@ expression: document
           },
           "503": {
             "$ref": "#/components/responses/RetryableProblem",
-            "description": "Server busy (ownserp.busy); Shutting down (ownserp.shutting_down); API key missing (ownserp.auth_missing); Ledger fault (ownserp.ledger_fault); Token store unreadable (ownserp.token_store_unreadable); Call cancelled (ownserp.cancelled). The call failed. The body is an RFC 9457 problem document with the ownserp error code, message, and remedy."
+            "description": "Server busy (ownserp.busy); Shutting down (ownserp.shutting_down); API key missing (ownserp.auth_missing); Ledger fault (ownserp.ledger_fault); Ledger busy (ownserp.ledger_busy); Token store unreadable (ownserp.token_store_unreadable); Call cancelled (ownserp.cancelled). The call failed. The body is an RFC 9457 problem document with the ownserp error code, message, and remedy."
           },
           "504": {
             "$ref": "#/components/responses/Problem",
@@ -2037,6 +2253,14 @@ expression: document
             "$ref": "#/components/responses/Problem",
             "description": "Not acceptable (ownserp.bad_request). The call failed. The body is an RFC 9457 problem document with the ownserp error code, message, and remedy."
           },
+          "408": {
+            "$ref": "#/components/responses/Problem",
+            "description": "Request timeout (ownserp.bad_request). The call failed. The body is an RFC 9457 problem document with the ownserp error code, message, and remedy."
+          },
+          "409": {
+            "$ref": "#/components/responses/RetryableProblem",
+            "description": "Run-once key in flight (ownserp.run_once_in_flight); Run-once key reused (ownserp.run_once_key_reused). The call failed. The body is an RFC 9457 problem document with the ownserp error code, message, and remedy."
+          },
           "413": {
             "$ref": "#/components/responses/Problem",
             "description": "Payload too large (ownserp.bad_request). The call failed. The body is an RFC 9457 problem document with the ownserp error code, message, and remedy."
@@ -2044,6 +2268,10 @@ expression: document
           "415": {
             "$ref": "#/components/responses/Problem",
             "description": "Unsupported media type (ownserp.bad_request). The call failed. The body is an RFC 9457 problem document with the ownserp error code, message, and remedy."
+          },
+          "422": {
+            "$ref": "#/components/responses/Problem",
+            "description": "Unprocessable content (ownserp.bad_request). The call failed. The body is an RFC 9457 problem document with the ownserp error code, message, and remedy."
           },
           "429": {
             "$ref": "#/components/responses/RetryableProblem",
@@ -2059,7 +2287,7 @@ expression: document
           },
           "503": {
             "$ref": "#/components/responses/RetryableProblem",
-            "description": "Server busy (ownserp.busy); Shutting down (ownserp.shutting_down); API key missing (ownserp.auth_missing); Ledger fault (ownserp.ledger_fault); Token store unreadable (ownserp.token_store_unreadable); Call cancelled (ownserp.cancelled). The call failed. The body is an RFC 9457 problem document with the ownserp error code, message, and remedy."
+            "description": "Server busy (ownserp.busy); Shutting down (ownserp.shutting_down); API key missing (ownserp.auth_missing); Ledger fault (ownserp.ledger_fault); Ledger busy (ownserp.ledger_busy); Token store unreadable (ownserp.token_store_unreadable); Call cancelled (ownserp.cancelled). The call failed. The body is an RFC 9457 problem document with the ownserp error code, message, and remedy."
           },
           "504": {
             "$ref": "#/components/responses/Problem",
@@ -2119,6 +2347,10 @@ expression: document
             "$ref": "#/components/responses/Problem",
             "description": "Not acceptable (ownserp.bad_request). The call failed. The body is an RFC 9457 problem document with the ownserp error code, message, and remedy."
           },
+          "409": {
+            "$ref": "#/components/responses/RetryableProblem",
+            "description": "Run-once key in flight (ownserp.run_once_in_flight); Run-once key reused (ownserp.run_once_key_reused). The call failed. The body is an RFC 9457 problem document with the ownserp error code, message, and remedy."
+          },
           "429": {
             "$ref": "#/components/responses/RetryableProblem",
             "description": "Budget refused (ownserp.budget_refused); Rate limited (ownserp.rate_limited); Caller rate limited (ownserp.caller_rate_limited); Too many failed authentication attempts (ownserp.auth_rate_limited); Update check rate limited (ownserp.update_rate_limited). The call failed. The body is an RFC 9457 problem document with the ownserp error code, message, and remedy."
@@ -2133,7 +2365,7 @@ expression: document
           },
           "503": {
             "$ref": "#/components/responses/RetryableProblem",
-            "description": "Server busy (ownserp.busy); Shutting down (ownserp.shutting_down); API key missing (ownserp.auth_missing); Ledger fault (ownserp.ledger_fault); Token store unreadable (ownserp.token_store_unreadable); Call cancelled (ownserp.cancelled). The call failed. The body is an RFC 9457 problem document with the ownserp error code, message, and remedy."
+            "description": "Server busy (ownserp.busy); Shutting down (ownserp.shutting_down); API key missing (ownserp.auth_missing); Ledger fault (ownserp.ledger_fault); Ledger busy (ownserp.ledger_busy); Token store unreadable (ownserp.token_store_unreadable); Call cancelled (ownserp.cancelled). The call failed. The body is an RFC 9457 problem document with the ownserp error code, message, and remedy."
           },
           "504": {
             "$ref": "#/components/responses/Problem",
@@ -2155,7 +2387,33 @@ expression: document
             "content": {
               "application/json": {
                 "schema": {
-                  "type": "object"
+                  "type": "object",
+                  "required": [
+                    "data",
+                    "meta"
+                  ],
+                  "properties": {
+                    "data": {
+                      "type": "array",
+                      "description": "One entry per enabled tool, the same entry GET /v1/tools/{name} answers.",
+                      "items": {
+                        "type": "object"
+                      }
+                    },
+                    "meta": {
+                      "type": "object",
+                      "required": [
+                        "count"
+                      ],
+                      "properties": {
+                        "count": {
+                          "type": "integer",
+                          "minimum": 0,
+                          "description": "The number of entries in data."
+                        }
+                      }
+                    }
+                  }
                 }
               }
             }
@@ -2180,6 +2438,10 @@ expression: document
             "$ref": "#/components/responses/MethodNotAllowed",
             "description": "Method not allowed (ownserp.bad_request). The call failed. The body is an RFC 9457 problem document with the ownserp error code, message, and remedy."
           },
+          "409": {
+            "$ref": "#/components/responses/RetryableProblem",
+            "description": "Run-once key in flight (ownserp.run_once_in_flight); Run-once key reused (ownserp.run_once_key_reused). The call failed. The body is an RFC 9457 problem document with the ownserp error code, message, and remedy."
+          },
           "429": {
             "$ref": "#/components/responses/RetryableProblem",
             "description": "Budget refused (ownserp.budget_refused); Rate limited (ownserp.rate_limited); Caller rate limited (ownserp.caller_rate_limited); Too many failed authentication attempts (ownserp.auth_rate_limited); Update check rate limited (ownserp.update_rate_limited). The call failed. The body is an RFC 9457 problem document with the ownserp error code, message, and remedy."
@@ -2194,7 +2456,7 @@ expression: document
           },
           "503": {
             "$ref": "#/components/responses/RetryableProblem",
-            "description": "Server busy (ownserp.busy); Shutting down (ownserp.shutting_down); API key missing (ownserp.auth_missing); Ledger fault (ownserp.ledger_fault); Token store unreadable (ownserp.token_store_unreadable); Call cancelled (ownserp.cancelled). The call failed. The body is an RFC 9457 problem document with the ownserp error code, message, and remedy."
+            "description": "Server busy (ownserp.busy); Shutting down (ownserp.shutting_down); API key missing (ownserp.auth_missing); Ledger fault (ownserp.ledger_fault); Ledger busy (ownserp.ledger_busy); Token store unreadable (ownserp.token_store_unreadable); Call cancelled (ownserp.cancelled). The call failed. The body is an RFC 9457 problem document with the ownserp error code, message, and remedy."
           },
           "504": {
             "$ref": "#/components/responses/Problem",
@@ -2252,6 +2514,10 @@ expression: document
             "$ref": "#/components/responses/MethodNotAllowed",
             "description": "Method not allowed (ownserp.bad_request). The call failed. The body is an RFC 9457 problem document with the ownserp error code, message, and remedy."
           },
+          "409": {
+            "$ref": "#/components/responses/RetryableProblem",
+            "description": "Run-once key in flight (ownserp.run_once_in_flight); Run-once key reused (ownserp.run_once_key_reused). The call failed. The body is an RFC 9457 problem document with the ownserp error code, message, and remedy."
+          },
           "429": {
             "$ref": "#/components/responses/RetryableProblem",
             "description": "Budget refused (ownserp.budget_refused); Rate limited (ownserp.rate_limited); Caller rate limited (ownserp.caller_rate_limited); Too many failed authentication attempts (ownserp.auth_rate_limited); Update check rate limited (ownserp.update_rate_limited). The call failed. The body is an RFC 9457 problem document with the ownserp error code, message, and remedy."
@@ -2266,7 +2532,7 @@ expression: document
           },
           "503": {
             "$ref": "#/components/responses/RetryableProblem",
-            "description": "Server busy (ownserp.busy); Shutting down (ownserp.shutting_down); API key missing (ownserp.auth_missing); Ledger fault (ownserp.ledger_fault); Token store unreadable (ownserp.token_store_unreadable); Call cancelled (ownserp.cancelled). The call failed. The body is an RFC 9457 problem document with the ownserp error code, message, and remedy."
+            "description": "Server busy (ownserp.busy); Shutting down (ownserp.shutting_down); API key missing (ownserp.auth_missing); Ledger fault (ownserp.ledger_fault); Ledger busy (ownserp.ledger_busy); Token store unreadable (ownserp.token_store_unreadable); Call cancelled (ownserp.cancelled). The call failed. The body is an RFC 9457 problem document with the ownserp error code, message, and remedy."
           },
           "504": {
             "$ref": "#/components/responses/Problem",
@@ -2313,6 +2579,10 @@ expression: document
             "$ref": "#/components/responses/MethodNotAllowed",
             "description": "Method not allowed (ownserp.bad_request). The call failed. The body is an RFC 9457 problem document with the ownserp error code, message, and remedy."
           },
+          "409": {
+            "$ref": "#/components/responses/RetryableProblem",
+            "description": "Run-once key in flight (ownserp.run_once_in_flight); Run-once key reused (ownserp.run_once_key_reused). The call failed. The body is an RFC 9457 problem document with the ownserp error code, message, and remedy."
+          },
           "429": {
             "$ref": "#/components/responses/RetryableProblem",
             "description": "Budget refused (ownserp.budget_refused); Rate limited (ownserp.rate_limited); Caller rate limited (ownserp.caller_rate_limited); Too many failed authentication attempts (ownserp.auth_rate_limited); Update check rate limited (ownserp.update_rate_limited). The call failed. The body is an RFC 9457 problem document with the ownserp error code, message, and remedy."
@@ -2327,7 +2597,7 @@ expression: document
           },
           "503": {
             "$ref": "#/components/responses/RetryableProblem",
-            "description": "Server busy (ownserp.busy); Shutting down (ownserp.shutting_down); API key missing (ownserp.auth_missing); Ledger fault (ownserp.ledger_fault); Token store unreadable (ownserp.token_store_unreadable); Call cancelled (ownserp.cancelled). The call failed. The body is an RFC 9457 problem document with the ownserp error code, message, and remedy."
+            "description": "Server busy (ownserp.busy); Shutting down (ownserp.shutting_down); API key missing (ownserp.auth_missing); Ledger fault (ownserp.ledger_fault); Ledger busy (ownserp.ledger_busy); Token store unreadable (ownserp.token_store_unreadable); Call cancelled (ownserp.cancelled). The call failed. The body is an RFC 9457 problem document with the ownserp error code, message, and remedy."
           },
           "504": {
             "$ref": "#/components/responses/Problem",
@@ -2339,13 +2609,13 @@ expression: document
     "/v1/capabilities": {
       "get": {
         "operationId": "capabilities",
-        "summary": "The server version, the price of each enabled tool, the budget and rate limits in force, the argument bounds, and the route map.",
+        "summary": "The price of each enabled tool, the budget and rate limits in force, the argument bounds, and the route map.",
         "tags": [
           "meta"
         ],
         "responses": {
           "200": {
-            "description": "The server version, the price of each enabled tool, the budget and rate limits in force, the argument bounds, and the route map.",
+            "description": "The price of each enabled tool, the budget and rate limits in force, the argument bounds, and the route map.",
             "content": {
               "application/json": {
                 "schema": {
@@ -2374,6 +2644,10 @@ expression: document
             "$ref": "#/components/responses/MethodNotAllowed",
             "description": "Method not allowed (ownserp.bad_request). The call failed. The body is an RFC 9457 problem document with the ownserp error code, message, and remedy."
           },
+          "409": {
+            "$ref": "#/components/responses/RetryableProblem",
+            "description": "Run-once key in flight (ownserp.run_once_in_flight); Run-once key reused (ownserp.run_once_key_reused). The call failed. The body is an RFC 9457 problem document with the ownserp error code, message, and remedy."
+          },
           "429": {
             "$ref": "#/components/responses/RetryableProblem",
             "description": "Budget refused (ownserp.budget_refused); Rate limited (ownserp.rate_limited); Caller rate limited (ownserp.caller_rate_limited); Too many failed authentication attempts (ownserp.auth_rate_limited); Update check rate limited (ownserp.update_rate_limited). The call failed. The body is an RFC 9457 problem document with the ownserp error code, message, and remedy."
@@ -2388,7 +2662,7 @@ expression: document
           },
           "503": {
             "$ref": "#/components/responses/RetryableProblem",
-            "description": "Server busy (ownserp.busy); Shutting down (ownserp.shutting_down); API key missing (ownserp.auth_missing); Ledger fault (ownserp.ledger_fault); Token store unreadable (ownserp.token_store_unreadable); Call cancelled (ownserp.cancelled). The call failed. The body is an RFC 9457 problem document with the ownserp error code, message, and remedy."
+            "description": "Server busy (ownserp.busy); Shutting down (ownserp.shutting_down); API key missing (ownserp.auth_missing); Ledger fault (ownserp.ledger_fault); Ledger busy (ownserp.ledger_busy); Token store unreadable (ownserp.token_store_unreadable); Call cancelled (ownserp.cancelled). The call failed. The body is an RFC 9457 problem document with the ownserp error code, message, and remedy."
           },
           "504": {
             "$ref": "#/components/responses/Problem",
@@ -2435,6 +2709,10 @@ expression: document
             "$ref": "#/components/responses/MethodNotAllowed",
             "description": "Method not allowed (ownserp.bad_request). The call failed. The body is an RFC 9457 problem document with the ownserp error code, message, and remedy."
           },
+          "409": {
+            "$ref": "#/components/responses/RetryableProblem",
+            "description": "Run-once key in flight (ownserp.run_once_in_flight); Run-once key reused (ownserp.run_once_key_reused). The call failed. The body is an RFC 9457 problem document with the ownserp error code, message, and remedy."
+          },
           "429": {
             "$ref": "#/components/responses/RetryableProblem",
             "description": "Budget refused (ownserp.budget_refused); Rate limited (ownserp.rate_limited); Caller rate limited (ownserp.caller_rate_limited); Too many failed authentication attempts (ownserp.auth_rate_limited); Update check rate limited (ownserp.update_rate_limited). The call failed. The body is an RFC 9457 problem document with the ownserp error code, message, and remedy."
@@ -2449,7 +2727,7 @@ expression: document
           },
           "503": {
             "$ref": "#/components/responses/RetryableProblem",
-            "description": "Server busy (ownserp.busy); Shutting down (ownserp.shutting_down); API key missing (ownserp.auth_missing); Ledger fault (ownserp.ledger_fault); Token store unreadable (ownserp.token_store_unreadable); Call cancelled (ownserp.cancelled). The call failed. The body is an RFC 9457 problem document with the ownserp error code, message, and remedy."
+            "description": "Server busy (ownserp.busy); Shutting down (ownserp.shutting_down); API key missing (ownserp.auth_missing); Ledger fault (ownserp.ledger_fault); Ledger busy (ownserp.ledger_busy); Token store unreadable (ownserp.token_store_unreadable); Call cancelled (ownserp.cancelled). The call failed. The body is an RFC 9457 problem document with the ownserp error code, message, and remedy."
           },
           "504": {
             "$ref": "#/components/responses/Problem",
@@ -2626,6 +2904,10 @@ expression: document
             "$ref": "#/components/responses/Problem",
             "description": "Not found (ownserp.tool_not_found). The call failed. The body is an RFC 9457 problem document with the ownserp error code, message, and remedy."
           },
+          "409": {
+            "$ref": "#/components/responses/RetryableProblem",
+            "description": "Run-once key in flight (ownserp.run_once_in_flight); Run-once key reused (ownserp.run_once_key_reused). The call failed. The body is an RFC 9457 problem document with the ownserp error code, message, and remedy."
+          },
           "413": {
             "$ref": "#/components/responses/Problem",
             "description": "Payload too large (ownserp.bad_request). The call failed. The body is an RFC 9457 problem document with the ownserp error code, message, and remedy."
@@ -2644,7 +2926,7 @@ expression: document
           },
           "503": {
             "$ref": "#/components/responses/RetryableProblem",
-            "description": "Server busy (ownserp.busy); Shutting down (ownserp.shutting_down); API key missing (ownserp.auth_missing); Ledger fault (ownserp.ledger_fault); Token store unreadable (ownserp.token_store_unreadable); Call cancelled (ownserp.cancelled). The call failed. The body is an RFC 9457 problem document with the ownserp error code, message, and remedy."
+            "description": "Server busy (ownserp.busy); Shutting down (ownserp.shutting_down); API key missing (ownserp.auth_missing); Ledger fault (ownserp.ledger_fault); Ledger busy (ownserp.ledger_busy); Token store unreadable (ownserp.token_store_unreadable); Call cancelled (ownserp.cancelled). The call failed. The body is an RFC 9457 problem document with the ownserp error code, message, and remedy."
           },
           "504": {
             "$ref": "#/components/responses/Problem",
@@ -2684,7 +2966,7 @@ expression: document
           },
           "instance": {
             "type": "string",
-            "description": "The request id, echoed in the x-request-id header."
+            "description": "urn:uuid: followed by the request id, a UUID that the x-request-id header carries."
           },
           "code": {
             "type": "string",
@@ -2711,6 +2993,34 @@ expression: document
           },
           "causes": {
             "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "errors": {
+            "type": "array",
+            "description": "One entry per failing input: a 422 names the body field in pointer, a JSON Pointer in URI fragment form, and a 400 names the query parameter in parameter.",
+            "items": {
+              "type": "object",
+              "required": [
+                "detail"
+              ],
+              "properties": {
+                "detail": {
+                  "type": "string"
+                },
+                "pointer": {
+                  "type": "string"
+                },
+                "parameter": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "supportedVersions": {
+            "type": "array",
+            "description": "The MCP protocol versions this server serves, sent when MCP-Protocol-Version names another.",
             "items": {
               "type": "string"
             }
@@ -2980,6 +3290,17 @@ expression: document
             "maxLength": 10,
             "default": null
           },
+          "sort": {
+            "description": "relevance (default) keeps Google's order; date puts the newest dated results first and undated ones last, within this page.",
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/search.input.ResultOrder"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "fields": {
             "description": "How much of each result to return; standard by default.",
             "anyOf": [
@@ -3003,6 +3324,11 @@ expression: document
               }
             ],
             "default": null
+          },
+          "runOnceKey": {
+            "type": "string",
+            "pattern": "^[A-Za-z0-9._:-]{8,128}$",
+            "description": "A repeat with this key within 24 hours replays the answer at 0 credits."
           }
         }
       },
@@ -3019,6 +3345,13 @@ expression: document
       },
       "search.input.MapViewport": {
         "type": "string"
+      },
+      "search.input.ResultOrder": {
+        "type": "string",
+        "enum": [
+          "relevance",
+          "date"
+        ]
       },
       "search.input.Preset": {
         "type": "string",
@@ -3141,9 +3474,7 @@ expression: document
             "type": [
               "integer",
               "null"
-            ],
-            "format": "uint32",
-            "minimum": 0
+            ]
           },
           "date": {
             "type": [
@@ -3304,28 +3635,22 @@ expression: document
         "type": "object",
         "properties": {
           "credits": {
-            "type": "integer",
-            "format": "uint32",
-            "minimum": 0
+            "type": "integer"
           },
           "usd": {
             "type": [
               "number",
               "null"
-            ],
-            "format": "double"
+            ]
           },
           "sessionCredits": {
-            "type": "integer",
-            "format": "uint64",
-            "minimum": 0
+            "type": "integer"
           },
           "sessionUsd": {
             "type": [
               "number",
               "null"
-            ],
-            "format": "double"
+            ]
           },
           "cacheHit": {
             "type": [
@@ -3337,9 +3662,7 @@ expression: document
             "type": [
               "integer",
               "null"
-            ],
-            "format": "uint64",
-            "minimum": 0
+            ]
           }
         },
         "required": [
@@ -3601,6 +3924,17 @@ expression: document
             "maxLength": 10,
             "default": null
           },
+          "sort": {
+            "description": "relevance (default) keeps Google's order; date puts the newest dated results first and undated ones last, within this page.",
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/images.input.ResultOrder"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "fields": {
             "description": "How much of each result to return; standard by default.",
             "anyOf": [
@@ -3624,6 +3958,11 @@ expression: document
               }
             ],
             "default": null
+          },
+          "runOnceKey": {
+            "type": "string",
+            "pattern": "^[A-Za-z0-9._:-]{8,128}$",
+            "description": "A repeat with this key within 24 hours replays the answer at 0 credits."
           }
         }
       },
@@ -3640,6 +3979,13 @@ expression: document
       },
       "images.input.MapViewport": {
         "type": "string"
+      },
+      "images.input.ResultOrder": {
+        "type": "string",
+        "enum": [
+          "relevance",
+          "date"
+        ]
       },
       "images.input.Preset": {
         "type": "string",
@@ -3717,33 +4063,25 @@ expression: document
             "type": [
               "integer",
               "null"
-            ],
-            "format": "uint32",
-            "minimum": 0
+            ]
           },
           "imageHeight": {
             "type": [
               "integer",
               "null"
-            ],
-            "format": "uint32",
-            "minimum": 0
+            ]
           },
           "thumbnailWidth": {
             "type": [
               "integer",
               "null"
-            ],
-            "format": "uint32",
-            "minimum": 0
+            ]
           },
           "thumbnailHeight": {
             "type": [
               "integer",
               "null"
-            ],
-            "format": "uint32",
-            "minimum": 0
+            ]
           },
           "source": {
             "type": [
@@ -3773,9 +4111,7 @@ expression: document
             "type": [
               "integer",
               "null"
-            ],
-            "format": "uint32",
-            "minimum": 0
+            ]
           },
           "truncated": {
             "type": [
@@ -3789,28 +4125,22 @@ expression: document
         "type": "object",
         "properties": {
           "credits": {
-            "type": "integer",
-            "format": "uint32",
-            "minimum": 0
+            "type": "integer"
           },
           "usd": {
             "type": [
               "number",
               "null"
-            ],
-            "format": "double"
+            ]
           },
           "sessionCredits": {
-            "type": "integer",
-            "format": "uint64",
-            "minimum": 0
+            "type": "integer"
           },
           "sessionUsd": {
             "type": [
               "number",
               "null"
-            ],
-            "format": "double"
+            ]
           },
           "cacheHit": {
             "type": [
@@ -3822,9 +4152,7 @@ expression: document
             "type": [
               "integer",
               "null"
-            ],
-            "format": "uint64",
-            "minimum": 0
+            ]
           }
         },
         "required": [
@@ -4086,6 +4414,17 @@ expression: document
             "maxLength": 10,
             "default": null
           },
+          "sort": {
+            "description": "relevance (default) keeps Google's order; date puts the newest dated results first and undated ones last, within this page.",
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/news.input.ResultOrder"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "fields": {
             "description": "How much of each result to return; standard by default.",
             "anyOf": [
@@ -4109,6 +4448,11 @@ expression: document
               }
             ],
             "default": null
+          },
+          "runOnceKey": {
+            "type": "string",
+            "pattern": "^[A-Za-z0-9._:-]{8,128}$",
+            "description": "A repeat with this key within 24 hours replays the answer at 0 credits."
           }
         }
       },
@@ -4125,6 +4469,13 @@ expression: document
       },
       "news.input.MapViewport": {
         "type": "string"
+      },
+      "news.input.ResultOrder": {
+        "type": "string",
+        "enum": [
+          "relevance",
+          "date"
+        ]
       },
       "news.input.Preset": {
         "type": "string",
@@ -4220,9 +4571,7 @@ expression: document
             "type": [
               "integer",
               "null"
-            ],
-            "format": "uint32",
-            "minimum": 0
+            ]
           },
           "truncated": {
             "type": [
@@ -4236,28 +4585,22 @@ expression: document
         "type": "object",
         "properties": {
           "credits": {
-            "type": "integer",
-            "format": "uint32",
-            "minimum": 0
+            "type": "integer"
           },
           "usd": {
             "type": [
               "number",
               "null"
-            ],
-            "format": "double"
+            ]
           },
           "sessionCredits": {
-            "type": "integer",
-            "format": "uint64",
-            "minimum": 0
+            "type": "integer"
           },
           "sessionUsd": {
             "type": [
               "number",
               "null"
-            ],
-            "format": "double"
+            ]
           },
           "cacheHit": {
             "type": [
@@ -4269,9 +4612,7 @@ expression: document
             "type": [
               "integer",
               "null"
-            ],
-            "format": "uint64",
-            "minimum": 0
+            ]
           }
         },
         "required": [
@@ -4434,6 +4775,11 @@ expression: document
               }
             ],
             "default": null
+          },
+          "runOnceKey": {
+            "type": "string",
+            "pattern": "^[A-Za-z0-9._:-]{8,128}$",
+            "description": "A repeat with this key within 24 hours replays the answer at 0 credits."
           }
         }
       },
@@ -4521,30 +4867,25 @@ expression: document
             "type": [
               "number",
               "null"
-            ],
-            "format": "double"
+            ]
           },
           "longitude": {
             "type": [
               "number",
               "null"
-            ],
-            "format": "double"
+            ]
           },
           "rating": {
             "type": [
               "number",
               "null"
-            ],
-            "format": "double"
+            ]
           },
           "ratingCount": {
             "type": [
               "integer",
               "null"
-            ],
-            "format": "uint64",
-            "minimum": 0
+            ]
           },
           "type": {
             "type": [
@@ -4620,9 +4961,7 @@ expression: document
             "type": [
               "integer",
               "null"
-            ],
-            "format": "uint32",
-            "minimum": 0
+            ]
           },
           "truncated": {
             "type": [
@@ -4636,28 +4975,22 @@ expression: document
         "type": "object",
         "properties": {
           "credits": {
-            "type": "integer",
-            "format": "uint32",
-            "minimum": 0
+            "type": "integer"
           },
           "usd": {
             "type": [
               "number",
               "null"
-            ],
-            "format": "double"
+            ]
           },
           "sessionCredits": {
-            "type": "integer",
-            "format": "uint64",
-            "minimum": 0
+            "type": "integer"
           },
           "sessionUsd": {
             "type": [
               "number",
               "null"
-            ],
-            "format": "double"
+            ]
           },
           "cacheHit": {
             "type": [
@@ -4669,9 +5002,7 @@ expression: document
             "type": [
               "integer",
               "null"
-            ],
-            "format": "uint64",
-            "minimum": 0
+            ]
           }
         },
         "required": [
@@ -4834,6 +5165,11 @@ expression: document
               }
             ],
             "default": null
+          },
+          "runOnceKey": {
+            "type": "string",
+            "pattern": "^[A-Za-z0-9._:-]{8,128}$",
+            "description": "A repeat with this key within 24 hours replays the answer at 0 credits."
           }
         }
       },
@@ -4921,30 +5257,25 @@ expression: document
             "type": [
               "number",
               "null"
-            ],
-            "format": "double"
+            ]
           },
           "longitude": {
             "type": [
               "number",
               "null"
-            ],
-            "format": "double"
+            ]
           },
           "rating": {
             "type": [
               "number",
               "null"
-            ],
-            "format": "double"
+            ]
           },
           "ratingCount": {
             "type": [
               "integer",
               "null"
-            ],
-            "format": "uint64",
-            "minimum": 0
+            ]
           },
           "type": {
             "type": [
@@ -5020,9 +5351,7 @@ expression: document
             "type": [
               "integer",
               "null"
-            ],
-            "format": "uint32",
-            "minimum": 0
+            ]
           },
           "truncated": {
             "type": [
@@ -5036,28 +5365,22 @@ expression: document
         "type": "object",
         "properties": {
           "credits": {
-            "type": "integer",
-            "format": "uint32",
-            "minimum": 0
+            "type": "integer"
           },
           "usd": {
             "type": [
               "number",
               "null"
-            ],
-            "format": "double"
+            ]
           },
           "sessionCredits": {
-            "type": "integer",
-            "format": "uint64",
-            "minimum": 0
+            "type": "integer"
           },
           "sessionUsd": {
             "type": [
               "number",
               "null"
-            ],
-            "format": "double"
+            ]
           },
           "cacheHit": {
             "type": [
@@ -5069,9 +5392,7 @@ expression: document
             "type": [
               "integer",
               "null"
-            ],
-            "format": "uint64",
-            "minimum": 0
+            ]
           }
         },
         "required": [
@@ -5333,6 +5654,17 @@ expression: document
             "maxLength": 10,
             "default": null
           },
+          "sort": {
+            "description": "relevance (default) keeps Google's order; date puts the newest dated results first and undated ones last, within this page.",
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/videos.input.ResultOrder"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "fields": {
             "description": "How much of each result to return; standard by default.",
             "anyOf": [
@@ -5356,6 +5688,11 @@ expression: document
               }
             ],
             "default": null
+          },
+          "runOnceKey": {
+            "type": "string",
+            "pattern": "^[A-Za-z0-9._:-]{8,128}$",
+            "description": "A repeat with this key within 24 hours replays the answer at 0 credits."
           }
         }
       },
@@ -5372,6 +5709,13 @@ expression: document
       },
       "videos.input.MapViewport": {
         "type": "string"
+      },
+      "videos.input.ResultOrder": {
+        "type": "string",
+        "enum": [
+          "relevance",
+          "date"
+        ]
       },
       "videos.input.Preset": {
         "type": "string",
@@ -5485,9 +5829,7 @@ expression: document
             "type": [
               "integer",
               "null"
-            ],
-            "format": "uint32",
-            "minimum": 0
+            ]
           },
           "truncated": {
             "type": [
@@ -5501,28 +5843,22 @@ expression: document
         "type": "object",
         "properties": {
           "credits": {
-            "type": "integer",
-            "format": "uint32",
-            "minimum": 0
+            "type": "integer"
           },
           "usd": {
             "type": [
               "number",
               "null"
-            ],
-            "format": "double"
+            ]
           },
           "sessionCredits": {
-            "type": "integer",
-            "format": "uint64",
-            "minimum": 0
+            "type": "integer"
           },
           "sessionUsd": {
             "type": [
               "number",
               "null"
-            ],
-            "format": "double"
+            ]
           },
           "cacheHit": {
             "type": [
@@ -5534,9 +5870,7 @@ expression: document
             "type": [
               "integer",
               "null"
-            ],
-            "format": "uint64",
-            "minimum": 0
+            ]
           }
         },
         "required": [
@@ -5699,6 +6033,11 @@ expression: document
               }
             ],
             "default": null
+          },
+          "runOnceKey": {
+            "type": "string",
+            "pattern": "^[A-Za-z0-9._:-]{8,128}$",
+            "description": "A repeat with this key within 24 hours replays the answer at 0 credits."
           }
         }
       },
@@ -5810,16 +6149,13 @@ expression: document
             "type": [
               "number",
               "null"
-            ],
-            "format": "double"
+            ]
           },
           "ratingCount": {
             "type": [
               "integer",
               "null"
-            ],
-            "format": "uint64",
-            "minimum": 0
+            ]
           },
           "productId": {
             "type": [
@@ -5831,9 +6167,7 @@ expression: document
             "type": [
               "integer",
               "null"
-            ],
-            "format": "uint32",
-            "minimum": 0
+            ]
           },
           "truncated": {
             "type": [
@@ -5847,28 +6181,22 @@ expression: document
         "type": "object",
         "properties": {
           "credits": {
-            "type": "integer",
-            "format": "uint32",
-            "minimum": 0
+            "type": "integer"
           },
           "usd": {
             "type": [
               "number",
               "null"
-            ],
-            "format": "double"
+            ]
           },
           "sessionCredits": {
-            "type": "integer",
-            "format": "uint64",
-            "minimum": 0
+            "type": "integer"
           },
           "sessionUsd": {
             "type": [
               "number",
               "null"
-            ],
-            "format": "double"
+            ]
           },
           "cacheHit": {
             "type": [
@@ -5880,9 +6208,7 @@ expression: document
             "type": [
               "integer",
               "null"
-            ],
-            "format": "uint64",
-            "minimum": 0
+            ]
           }
         },
         "required": [
@@ -6144,6 +6470,17 @@ expression: document
             "maxLength": 10,
             "default": null
           },
+          "sort": {
+            "description": "relevance (default) keeps Google's order; date puts the newest dated results first and undated ones last, within this page.",
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/scholar.input.ResultOrder"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "fields": {
             "description": "How much of each result to return; standard by default.",
             "anyOf": [
@@ -6167,6 +6504,11 @@ expression: document
               }
             ],
             "default": null
+          },
+          "runOnceKey": {
+            "type": "string",
+            "pattern": "^[A-Za-z0-9._:-]{8,128}$",
+            "description": "A repeat with this key within 24 hours replays the answer at 0 credits."
           }
         }
       },
@@ -6183,6 +6525,13 @@ expression: document
       },
       "scholar.input.MapViewport": {
         "type": "string"
+      },
+      "scholar.input.ResultOrder": {
+        "type": "string",
+        "enum": [
+          "relevance",
+          "date"
+        ]
       },
       "scholar.input.Preset": {
         "type": "string",
@@ -6278,9 +6627,7 @@ expression: document
             "type": [
               "integer",
               "null"
-            ],
-            "format": "uint64",
-            "minimum": 0
+            ]
           },
           "pdfUrl": {
             "type": [
@@ -6298,17 +6645,13 @@ expression: document
             "type": [
               "integer",
               "null"
-            ],
-            "format": "uint64",
-            "minimum": 0
+            ]
           },
           "position": {
             "type": [
               "integer",
               "null"
-            ],
-            "format": "uint32",
-            "minimum": 0
+            ]
           },
           "truncated": {
             "type": [
@@ -6322,28 +6665,22 @@ expression: document
         "type": "object",
         "properties": {
           "credits": {
-            "type": "integer",
-            "format": "uint32",
-            "minimum": 0
+            "type": "integer"
           },
           "usd": {
             "type": [
               "number",
               "null"
-            ],
-            "format": "double"
+            ]
           },
           "sessionCredits": {
-            "type": "integer",
-            "format": "uint64",
-            "minimum": 0
+            "type": "integer"
           },
           "sessionUsd": {
             "type": [
               "number",
               "null"
-            ],
-            "format": "double"
+            ]
           },
           "cacheHit": {
             "type": [
@@ -6355,9 +6692,7 @@ expression: document
             "type": [
               "integer",
               "null"
-            ],
-            "format": "uint64",
-            "minimum": 0
+            ]
           }
         },
         "required": [
@@ -6619,6 +6954,17 @@ expression: document
             "maxLength": 10,
             "default": null
           },
+          "sort": {
+            "description": "relevance (default) keeps Google's order; date puts the newest dated results first and undated ones last, within this page.",
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/patents.input.ResultOrder"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "fields": {
             "description": "How much of each result to return; standard by default.",
             "anyOf": [
@@ -6642,6 +6988,11 @@ expression: document
               }
             ],
             "default": null
+          },
+          "runOnceKey": {
+            "type": "string",
+            "pattern": "^[A-Za-z0-9._:-]{8,128}$",
+            "description": "A repeat with this key within 24 hours replays the answer at 0 credits."
           }
         }
       },
@@ -6658,6 +7009,13 @@ expression: document
       },
       "patents.input.MapViewport": {
         "type": "string"
+      },
+      "patents.input.ResultOrder": {
+        "type": "string",
+        "enum": [
+          "relevance",
+          "date"
+        ]
       },
       "patents.input.Preset": {
         "type": "string",
@@ -6790,9 +7148,7 @@ expression: document
             "type": [
               "integer",
               "null"
-            ],
-            "format": "uint32",
-            "minimum": 0
+            ]
           },
           "truncated": {
             "type": [
@@ -6806,28 +7162,22 @@ expression: document
         "type": "object",
         "properties": {
           "credits": {
-            "type": "integer",
-            "format": "uint32",
-            "minimum": 0
+            "type": "integer"
           },
           "usd": {
             "type": [
               "number",
               "null"
-            ],
-            "format": "double"
+            ]
           },
           "sessionCredits": {
-            "type": "integer",
-            "format": "uint64",
-            "minimum": 0
+            "type": "integer"
           },
           "sessionUsd": {
             "type": [
               "number",
               "null"
-            ],
-            "format": "double"
+            ]
           },
           "cacheHit": {
             "type": [
@@ -6839,9 +7189,7 @@ expression: document
             "type": [
               "integer",
               "null"
-            ],
-            "format": "uint64",
-            "minimum": 0
+            ]
           }
         },
         "required": [
@@ -6935,6 +7283,11 @@ expression: document
               }
             ],
             "default": null
+          },
+          "runOnceKey": {
+            "type": "string",
+            "pattern": "^[A-Za-z0-9._:-]{8,128}$",
+            "description": "A repeat with this key within 24 hours replays the answer at 0 credits."
           }
         }
       },
@@ -7004,28 +7357,22 @@ expression: document
         "type": "object",
         "properties": {
           "credits": {
-            "type": "integer",
-            "format": "uint32",
-            "minimum": 0
+            "type": "integer"
           },
           "usd": {
             "type": [
               "number",
               "null"
-            ],
-            "format": "double"
+            ]
           },
           "sessionCredits": {
-            "type": "integer",
-            "format": "uint64",
-            "minimum": 0
+            "type": "integer"
           },
           "sessionUsd": {
             "type": [
               "number",
               "null"
-            ],
-            "format": "double"
+            ]
           },
           "cacheHit": {
             "type": [
@@ -7037,9 +7384,7 @@ expression: document
             "type": [
               "integer",
               "null"
-            ],
-            "format": "uint64",
-            "minimum": 0
+            ]
           }
         },
         "required": [
@@ -7126,7 +7471,7 @@ expression: document
               "null"
             ],
             "minLength": 1,
-            "maxLength": 512,
+            "maxLength": 4096,
             "default": null
           },
           "sortBy": {
@@ -7183,6 +7528,11 @@ expression: document
               }
             ],
             "default": null
+          },
+          "runOnceKey": {
+            "type": "string",
+            "pattern": "^[A-Za-z0-9._:-]{8,128}$",
+            "description": "A repeat with this key within 24 hours replays the answer at 0 credits."
           }
         },
         "type": "object"
@@ -7245,8 +7595,7 @@ expression: document
             "type": [
               "number",
               "null"
-            ],
-            "format": "double"
+            ]
           },
           "date": {
             "type": [
@@ -7276,9 +7625,7 @@ expression: document
             "type": [
               "integer",
               "null"
-            ],
-            "format": "uint32",
-            "minimum": 0
+            ]
           },
           "truncated": {
             "type": [
@@ -7292,28 +7639,22 @@ expression: document
         "type": "object",
         "properties": {
           "credits": {
-            "type": "integer",
-            "format": "uint32",
-            "minimum": 0
+            "type": "integer"
           },
           "usd": {
             "type": [
               "number",
               "null"
-            ],
-            "format": "double"
+            ]
           },
           "sessionCredits": {
-            "type": "integer",
-            "format": "uint64",
-            "minimum": 0
+            "type": "integer"
           },
           "sessionUsd": {
             "type": [
               "number",
               "null"
-            ],
-            "format": "double"
+            ]
           },
           "cacheHit": {
             "type": [
@@ -7325,9 +7666,7 @@ expression: document
             "type": [
               "integer",
               "null"
-            ],
-            "format": "uint64",
-            "minimum": 0
+            ]
           }
         },
         "required": [
@@ -7413,6 +7752,11 @@ expression: document
               }
             ],
             "default": null
+          },
+          "runOnceKey": {
+            "type": "string",
+            "pattern": "^[A-Za-z0-9._:-]{8,128}$",
+            "description": "A repeat with this key within 24 hours replays the answer at 0 credits."
           }
         }
       },
@@ -7504,9 +7848,7 @@ expression: document
             "type": [
               "integer",
               "null"
-            ],
-            "format": "uint32",
-            "minimum": 0
+            ]
           },
           "truncated": {
             "type": [
@@ -7520,28 +7862,22 @@ expression: document
         "type": "object",
         "properties": {
           "credits": {
-            "type": "integer",
-            "format": "uint32",
-            "minimum": 0
+            "type": "integer"
           },
           "usd": {
             "type": [
               "number",
               "null"
-            ],
-            "format": "double"
+            ]
           },
           "sessionCredits": {
-            "type": "integer",
-            "format": "uint64",
-            "minimum": 0
+            "type": "integer"
           },
           "sessionUsd": {
             "type": [
               "number",
               "null"
-            ],
-            "format": "double"
+            ]
           },
           "cacheHit": {
             "type": [
@@ -7553,9 +7889,7 @@ expression: document
             "type": [
               "integer",
               "null"
-            ],
-            "format": "uint64",
-            "minimum": 0
+            ]
           }
         },
         "required": [
@@ -7675,6 +8009,11 @@ expression: document
               }
             ],
             "default": null
+          },
+          "runOnceKey": {
+            "type": "string",
+            "pattern": "^[A-Za-z0-9._:-]{8,128}$",
+            "description": "A repeat with this key within 24 hours replays the answer at 0 credits."
           }
         }
       },
@@ -7721,9 +8060,7 @@ expression: document
             "type": [
               "integer",
               "null"
-            ],
-            "format": "uint32",
-            "minimum": 0
+            ]
           },
           "images": {
             "type": [
@@ -7754,9 +8091,33 @@ expression: document
             "type": [
               "integer",
               "null"
+            ]
+          },
+          "outline": {
+            "type": [
+              "array",
+              "null"
             ],
-            "format": "uint64",
-            "minimum": 0
+            "items": {
+              "$ref": "#/components/schemas/scrape.output.OutlineEntry"
+            }
+          },
+          "metadata": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/scrape.output.PageMetadata"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "structuredData": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": true
           },
           "truncated": {
             "type": "boolean",
@@ -7774,32 +8135,130 @@ expression: document
         },
         "type": "object"
       },
+      "scrape.output.OutlineEntry": {
+        "type": "object",
+        "properties": {
+          "level": {
+            "type": "integer",
+            "maximum": 255
+          },
+          "text": {
+            "type": "string"
+          },
+          "offset": {
+            "type": "integer"
+          },
+          "charCount": {
+            "type": "integer"
+          }
+        },
+        "required": [
+          "level",
+          "text",
+          "offset",
+          "charCount"
+        ]
+      },
+      "scrape.output.PageMetadata": {
+        "type": "object",
+        "properties": {
+          "description": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "canonical": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "language": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "published": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "modified": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "authors": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "siteName": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "keywords": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "image": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "type": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "robots": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "tags": {
+            "type": [
+              "object",
+              "null"
+            ],
+            "additionalProperties": {
+              "type": "string"
+            }
+          }
+        }
+      },
       "scrape.output.CostInfo": {
         "type": "object",
         "properties": {
           "credits": {
-            "type": "integer",
-            "format": "uint32",
-            "minimum": 0
+            "type": "integer"
           },
           "usd": {
             "type": [
               "number",
               "null"
-            ],
-            "format": "double"
+            ]
           },
           "sessionCredits": {
-            "type": "integer",
-            "format": "uint64",
-            "minimum": 0
+            "type": "integer"
           },
           "sessionUsd": {
             "type": [
               "number",
               "null"
-            ],
-            "format": "double"
+            ]
           },
           "cacheHit": {
             "type": [
@@ -7811,9 +8270,7 @@ expression: document
             "type": [
               "integer",
               "null"
-            ],
-            "format": "uint64",
-            "minimum": 0
+            ]
           }
         },
         "required": [
@@ -7944,28 +8401,22 @@ expression: document
         "type": "object",
         "properties": {
           "credits": {
-            "type": "integer",
-            "format": "uint32",
-            "minimum": 0
+            "type": "integer"
           },
           "usd": {
             "type": [
               "number",
               "null"
-            ],
-            "format": "double"
+            ]
           },
           "sessionCredits": {
-            "type": "integer",
-            "format": "uint64",
-            "minimum": 0
+            "type": "integer"
           },
           "sessionUsd": {
             "type": [
               "number",
               "null"
-            ],
-            "format": "double"
+            ]
           },
           "cacheHit": {
             "type": [
@@ -7977,9 +8428,7 @@ expression: document
             "type": [
               "integer",
               "null"
-            ],
-            "format": "uint64",
-            "minimum": 0
+            ]
           }
         },
         "required": [
@@ -8041,9 +8490,7 @@ expression: document
             "type": [
               "integer",
               "null"
-            ],
-            "format": "uint64",
-            "minimum": 0
+            ]
           },
           "cost": {
             "$ref": "#/components/schemas/resolve.output.CostInfo"
@@ -8082,28 +8529,22 @@ expression: document
         "type": "object",
         "properties": {
           "credits": {
-            "type": "integer",
-            "format": "uint32",
-            "minimum": 0
+            "type": "integer"
           },
           "usd": {
             "type": [
               "number",
               "null"
-            ],
-            "format": "double"
+            ]
           },
           "sessionCredits": {
-            "type": "integer",
-            "format": "uint64",
-            "minimum": 0
+            "type": "integer"
           },
           "sessionUsd": {
             "type": [
               "number",
               "null"
-            ],
-            "format": "double"
+            ]
           },
           "cacheHit": {
             "type": [
@@ -8115,9 +8556,7 @@ expression: document
             "type": [
               "integer",
               "null"
-            ],
-            "format": "uint64",
-            "minimum": 0
+            ]
           }
         },
         "required": [
@@ -8380,6 +8819,11 @@ expression: document
               }
             ],
             "default": null
+          },
+          "runOnceKey": {
+            "type": "string",
+            "pattern": "^[A-Za-z0-9._:-]{8,128}$",
+            "description": "A repeat with this key within 24 hours replays the answer at 0 credits."
           }
         }
       },
@@ -8498,31 +8942,21 @@ expression: document
           },
           "resultsPerAngle": {
             "type": "integer",
-            "format": "uint8",
-            "minimum": 0,
             "maximum": 255
           },
           "maxPages": {
             "type": "integer",
-            "format": "uint8",
-            "minimum": 0,
             "maximum": 255
           },
           "maxSources": {
             "type": "integer",
-            "format": "uint8",
-            "minimum": 0,
             "maximum": 255
           },
           "usualCredits": {
-            "type": "integer",
-            "format": "uint32",
-            "minimum": 0
+            "type": "integer"
           },
           "reservedCredits": {
-            "type": "integer",
-            "format": "uint32",
-            "minimum": 0
+            "type": "integer"
           }
         },
         "required": [
@@ -8592,6 +9026,22 @@ expression: document
               "null"
             ]
           },
+          "publishedAt": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "dateSource": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/research.output.DateSource"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "snippet": {
             "type": [
               "string",
@@ -8600,6 +9050,12 @@ expression: document
           },
           "page": {
             "$ref": "#/components/schemas/research.output.PageState"
+          },
+          "mirrorOf": {
+            "type": [
+              "string",
+              "null"
+            ]
           },
           "passages": {
             "type": "array",
@@ -8624,6 +9080,13 @@ expression: document
           "page"
         ]
       },
+      "research.output.DateSource": {
+        "type": "string",
+        "enum": [
+          "page",
+          "search"
+        ]
+      },
       "research.output.PageState": {
         "type": "string",
         "enum": [
@@ -8636,64 +9099,52 @@ expression: document
         "type": "object",
         "properties": {
           "anglesPlanned": {
-            "type": "integer",
-            "format": "uint",
-            "minimum": 0
+            "type": "integer"
           },
           "anglesAnswered": {
-            "type": "integer",
-            "format": "uint",
-            "minimum": 0
+            "type": "integer"
           },
           "anglesFailed": {
-            "type": "integer",
-            "format": "uint",
-            "minimum": 0
+            "type": "integer"
           },
           "resultsSeen": {
-            "type": "integer",
-            "format": "uint",
-            "minimum": 0
+            "type": "integer"
           },
           "distinctSources": {
-            "type": "integer",
-            "format": "uint",
-            "minimum": 0
+            "type": "integer"
           },
           "keptSources": {
-            "type": "integer",
-            "format": "uint",
-            "minimum": 0
+            "type": "integer"
           },
           "filteredOut": {
-            "type": "integer",
-            "format": "uint",
-            "minimum": 0
+            "type": "integer"
           },
           "hosts": {
-            "type": "integer",
-            "format": "uint",
-            "minimum": 0
+            "type": "integer"
+          },
+          "independentOrigins": {
+            "type": "integer"
+          },
+          "readOrigins": {
+            "type": "integer"
           },
           "datedSources": {
-            "type": "integer",
-            "format": "uint",
-            "minimum": 0
+            "type": "integer"
+          },
+          "newestDate": {
+            "type": [
+              "string",
+              "null"
+            ]
           },
           "pagesRead": {
-            "type": "integer",
-            "format": "uint",
-            "minimum": 0
+            "type": "integer"
           },
           "pagesFailed": {
-            "type": "integer",
-            "format": "uint",
-            "minimum": 0
+            "type": "integer"
           },
           "pagesWithPassages": {
-            "type": "integer",
-            "format": "uint",
-            "minimum": 0
+            "type": "integer"
           }
         },
         "required": [
@@ -8705,6 +9156,8 @@ expression: document
           "keptSources",
           "filteredOut",
           "hosts",
+          "independentOrigins",
+          "readOrigins",
           "datedSources",
           "pagesRead",
           "pagesFailed",
@@ -8758,28 +9211,22 @@ expression: document
         "type": "object",
         "properties": {
           "credits": {
-            "type": "integer",
-            "format": "uint32",
-            "minimum": 0
+            "type": "integer"
           },
           "usd": {
             "type": [
               "number",
               "null"
-            ],
-            "format": "double"
+            ]
           },
           "sessionCredits": {
-            "type": "integer",
-            "format": "uint64",
-            "minimum": 0
+            "type": "integer"
           },
           "sessionUsd": {
             "type": [
               "number",
               "null"
-            ],
-            "format": "double"
+            ]
           },
           "cacheHit": {
             "type": [
@@ -8791,9 +9238,7 @@ expression: document
             "type": [
               "integer",
               "null"
-            ],
-            "format": "uint64",
-            "minimum": 0
+            ]
           }
         },
         "required": [
@@ -8852,28 +9297,22 @@ expression: document
         "type": "object",
         "properties": {
           "credits": {
-            "type": "integer",
-            "format": "uint32",
-            "minimum": 0
+            "type": "integer"
           },
           "usd": {
             "type": [
               "number",
               "null"
-            ],
-            "format": "double"
+            ]
           },
           "sessionCredits": {
-            "type": "integer",
-            "format": "uint64",
-            "minimum": 0
+            "type": "integer"
           },
           "sessionUsd": {
             "type": [
               "number",
               "null"
-            ],
-            "format": "double"
+            ]
           },
           "cacheHit": {
             "type": [
@@ -8885,9 +9324,7 @@ expression: document
             "type": [
               "integer",
               "null"
-            ],
-            "format": "uint64",
-            "minimum": 0
+            ]
           }
         },
         "required": [
@@ -8944,41 +9381,28 @@ expression: document
             "type": "string"
           },
           "calls": {
-            "type": "integer",
-            "format": "uint64",
-            "minimum": 0
+            "type": "integer"
           },
           "errorCount": {
-            "type": "integer",
-            "format": "uint64",
-            "minimum": 0
+            "type": "integer"
           },
           "credits": {
-            "type": "integer",
-            "format": "uint64",
-            "minimum": 0
+            "type": "integer"
           },
           "usd": {
             "type": [
               "number",
               "null"
-            ],
-            "format": "double"
+            ]
           },
           "tokens": {
-            "type": "integer",
-            "format": "uint64",
-            "minimum": 0
+            "type": "integer"
           },
           "tokensSaved": {
-            "type": "integer",
-            "format": "uint64",
-            "minimum": 0
+            "type": "integer"
           },
           "cacheHits": {
-            "type": "integer",
-            "format": "uint64",
-            "minimum": 0
+            "type": "integer"
           },
           "perTool": {
             "type": "array",
@@ -8990,25 +9414,19 @@ expression: document
             "type": [
               "integer",
               "null"
-            ],
-            "format": "uint64",
-            "minimum": 0
+            ]
           },
           "budgetRemaining": {
             "type": [
               "integer",
               "null"
-            ],
-            "format": "uint64",
-            "minimum": 0
+            ]
           },
           "liveBalance": {
             "type": [
               "integer",
               "null"
-            ],
-            "format": "uint64",
-            "minimum": 0
+            ]
           },
           "liveBalanceError": {
             "type": [
@@ -9042,24 +9460,16 @@ expression: document
             "type": "string"
           },
           "calls": {
-            "type": "integer",
-            "format": "uint64",
-            "minimum": 0
+            "type": "integer"
           },
           "credits": {
-            "type": "integer",
-            "format": "uint64",
-            "minimum": 0
+            "type": "integer"
           },
           "tokens": {
-            "type": "integer",
-            "format": "uint64",
-            "minimum": 0
+            "type": "integer"
           },
           "cacheHits": {
-            "type": "integer",
-            "format": "uint64",
-            "minimum": 0
+            "type": "integer"
           }
         },
         "required": [
@@ -9077,27 +9487,19 @@ expression: document
             "type": "boolean"
           },
           "queued": {
-            "type": "integer",
-            "format": "uint64",
-            "minimum": 0
+            "type": "integer"
           },
           "queuedOldestSecs": {
             "type": [
               "integer",
               "null"
-            ],
-            "format": "uint64",
-            "minimum": 0
+            ]
           },
           "lost": {
-            "type": "integer",
-            "format": "uint64",
-            "minimum": 0
+            "type": "integer"
           },
           "lostCredits": {
             "type": "integer",
-            "format": "uint64",
-            "minimum": 0,
             "default": 0
           },
           "creditsStale": {

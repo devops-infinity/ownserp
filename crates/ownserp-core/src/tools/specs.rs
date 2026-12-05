@@ -312,6 +312,37 @@ pub(crate) fn free(spec: &ToolSpec) -> bool {
     }
 }
 
+fn smallest_reservation(spec: &ToolSpec) -> u64 {
+    match spec.kind {
+        ToolKind::Scrape => u64::from(crate::cost::SCRAPE_RESERVATION_CREDITS),
+        _ => spec.estimated_credits().map_or(1, u64::from).max(1),
+    }
+}
+
+/// Each enabled paid tool that the per-call ceiling or the session budget refuses on every call, with the reason.
+#[must_use]
+pub fn tools_closed_by_limits(settings: &Settings) -> Vec<(&'static str, String)> {
+    let ceiling = settings.per_call_credit_ceiling().map(u64::from);
+    let budget = settings.session_budget_credits().map(crate::Credits::get);
+    enabled_specs(settings)
+        .into_iter()
+        .filter(|spec| !free(spec))
+        .filter_map(|spec| {
+            let smallest = smallest_reservation(spec);
+            let reason = match (ceiling, budget) {
+                (Some(limit), _) if smallest > limit => format!(
+                    "reserves at least {smallest} credits per call, above per_call_credit_ceiling {limit}"
+                ),
+                (_, Some(limit)) if smallest > limit => format!(
+                    "reserves at least {smallest} credits per call, above session_budget_credits {limit}"
+                ),
+                _ => return None,
+            };
+            Some((spec.name, reason))
+        })
+        .collect()
+}
+
 pub(crate) fn enabled_specs(settings: &Settings) -> Vec<&'static ToolSpec> {
     SPECS
         .iter()
@@ -352,6 +383,43 @@ pub(crate) fn cost_sentence(spec: &ToolSpec) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_limit_below_a_tools_smallest_reservation_closes_that_tool() {
+        let scratch = crate::scratch_dir::ScratchDir::new("specs-closed-by-limits");
+        let names = |env: &[(&str, &str)]| -> Vec<&'static str> {
+            let settings = crate::config::test_support::settings_in(&scratch, env, |o| o);
+            tools_closed_by_limits(&settings)
+                .into_iter()
+                .map(|(name, _)| name)
+                .collect()
+        };
+        assert!(names(&[]).is_empty());
+        let ceiling = names(&[("OWNSERP_PER_CALL_CREDIT_CEILING", "5")]);
+        assert_eq!(ceiling, ["scrape"]);
+        let budget = names(&[("OWNSERP_SESSION_BUDGET_CREDITS", "2")]);
+        assert!(
+            budget.contains(&"maps") && budget.contains(&"lens"),
+            "{budget:?}"
+        );
+        assert!(budget.contains(&"scrape"), "{budget:?}");
+        assert!(
+            !budget.contains(&"search") && !budget.contains(&"shopping"),
+            "{budget:?}"
+        );
+        let settings = crate::config::test_support::settings_in(
+            &scratch,
+            &[("OWNSERP_PER_CALL_CREDIT_CEILING", "0")],
+            |o| o,
+        );
+        assert!(
+            tools_closed_by_limits(&settings)
+                .iter()
+                .all(
+                    |(name, reason)| !free(find(name).expect("spec")) && reason.contains("ceiling")
+                )
+        );
+    }
     use crate::tools::args::{
         AutocompleteArgs, BatchArgs, LensArgs, LocationsArgs, PlainSearchArgs, ResearchArgs,
         ResolveArgs, ReviewsArgs, ScrapeArgs, SearchArgs, StatusArgs, UsageArgs,

@@ -14,7 +14,7 @@ use std::collections::BTreeSet;
 use std::time::Duration;
 
 use common::{ScratchDir, no_env, settings_in};
-use ownserp_core::{MAX_RESULT_BYTES, Overrides, OwnserpHandler, SPECS, tool_catalog};
+use ownserp_core::{MAX_RESULT_BYTES, OwnserpHandler, SPECS, tool_catalog};
 use serde_json::{Map, Value};
 
 const MAX_INPUT_SCHEMA_BYTES: usize = 4_400;
@@ -95,7 +95,12 @@ fn catalog_tools_have_unique_plain_names_and_complete_schemas() {
             "{} must report idempotent only when a repeat costs nothing",
             tool.name
         );
-        assert_eq!(annotations.open_world_hint, Some(true));
+        assert_eq!(
+            annotations.open_world_hint,
+            Some(tool.name != "usage"),
+            "{} reaches the open web unless it only reads the local ledger",
+            tool.name
+        );
     }
     assert!(names.contains("search"));
     assert!(names.contains("usage"));
@@ -145,9 +150,10 @@ fn the_batch_tool_appears_only_when_enabled() {
     assert!(!handler.tools().iter().any(|tool| tool.name == "batch"));
 
     let scratch = ScratchDir::new("batch-enabled");
-    let enabled = settings_in(&scratch, no_env, |overrides| Overrides {
-        enable_batch: Some(true),
-        ..overrides
+    let enabled = settings_in(&scratch, no_env, |overrides| {
+        let mut built = overrides;
+        built.enable_batch = Some(true);
+        built
     })
     .expect("settings");
     let handler = OwnserpHandler::new(enabled).expect("handler");
@@ -280,7 +286,15 @@ fn autocomplete_publishes_only_the_arguments_it_accepts() {
         .collect();
     assert_eq!(
         names,
-        BTreeSet::from(["q", "gl", "hl", "resolveLinks", "fields", "resultText"])
+        BTreeSet::from([
+            "q",
+            "gl",
+            "hl",
+            "resolveLinks",
+            "fields",
+            "resultText",
+            "runOnceKey"
+        ])
     );
 }
 

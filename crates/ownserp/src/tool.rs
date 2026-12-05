@@ -635,9 +635,10 @@ fn enabled_entries(settings: &Settings) -> anyhow::Result<Vec<&'static ToolEntry
 }
 
 pub(crate) fn list(args: ToolsArgs) -> anyhow::Result<()> {
-    let overrides = Overrides {
-        profile: args.profile,
-        ..Overrides::default()
+    let overrides = {
+        let mut overrides = Overrides::default();
+        overrides.profile = args.profile;
+        overrides
     };
     let settings =
         Settings::load_with_keychain(overrides, |name| std::env::var(name).ok(), || Ok(None))?;
@@ -657,11 +658,10 @@ struct Outcome {
 }
 
 fn overrides_from(matches: &ArgMatches) -> Overrides {
-    Overrides {
-        profile: matches.get_one::<PathBuf>(PROFILE_FLAG).cloned(),
-        ledger_dir: matches.get_one::<PathBuf>(LEDGER_DIR_FLAG).cloned(),
-        ..Overrides::default()
-    }
+    let mut overrides = Overrides::default();
+    overrides.profile = matches.get_one::<PathBuf>(PROFILE_FLAG).cloned();
+    overrides.ledger_dir = matches.get_one::<PathBuf>(LEDGER_DIR_FLAG).cloned();
+    overrides
 }
 
 fn exit_after_grace(ledger: Ledger, code: u8) {
@@ -861,12 +861,13 @@ mod tests {
             .open(&path)
             .expect("holder");
         holder.try_lock().expect("exclusive lock");
-        let record = ownserp_core::CallRecord {
-            tool: "search".to_owned(),
-            credits_estimated: 1,
-            batch_multiplier: 1,
-            status: "ok".to_owned(),
-            ..ownserp_core::CallRecord::default()
+        let record = {
+            let mut record = ownserp_core::CallRecord::default();
+            record.tool = "search".to_owned();
+            record.credits_estimated = 1;
+            record.batch_multiplier = 1;
+            record.status = "ok".to_owned();
+            record
         };
         drop(ledger.pending_row(record, None));
         let started = std::time::Instant::now();
@@ -910,10 +911,11 @@ mod tests {
             let profile = dir.join("profile.toml");
             std::fs::write(&profile, "").expect("profile");
             let settings = Settings::load_with_keychain(
-                Overrides {
-                    profile: Some(profile),
-                    ledger_dir: Some(dir.join("ledger")),
-                    ..Overrides::default()
+                {
+                    let mut overrides = Overrides::default();
+                    overrides.profile = Some(profile);
+                    overrides.ledger_dir = Some(dir.join("ledger"));
+                    overrides
                 },
                 |name| (name == ownserp_core::API_KEY_ENV).then(|| "test-key".to_owned()),
                 || Ok(None),

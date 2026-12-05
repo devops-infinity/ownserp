@@ -206,8 +206,11 @@ where
     let handler_cancel = handler.cancellation_token();
     let mut shutdown = std::pin::pin!(shutdown);
     let service = tokio::select! {
-        result = handler.serve((reader, writer)) => result
-            .map_err(|error| session_error("starting the stdio session", error))?,
+        result = handler.serve((reader, writer)) => match result {
+            Ok(service) => service,
+            Err(rmcp::service::ServerInitializeError::ConnectionClosed(_)) => return Ok(()),
+            Err(error) => return Err(session_error("starting the stdio session", error)),
+        },
         () = &mut shutdown => return Ok(()),
     };
     let token = service.cancellation_token();
@@ -303,6 +306,27 @@ mod tests {
         let pong = client.answer(7).await;
         assert!(pong.get("error").is_none(), "{pong}");
         assert!(pong["result"].is_object(), "{pong}");
+    }
+
+    #[tokio::test]
+    async fn closing_stdin_before_initialize_ends_the_session_cleanly() {
+        let scratch = crate::scratch_dir::ScratchDir::new("stdio-closed-early");
+        let settings = super::super::test_support::test_settings(
+            &scratch,
+            &[("SERPER_API_KEY", "test-key")],
+            false,
+        );
+        let context = crate::tools::ToolContext::with_base_url(settings, "http://127.0.0.1:9")
+            .expect("context");
+        let handler = OwnserpHandler::from_context(context, None).expect("handler");
+        let outcome = serve_io(
+            handler,
+            tokio::io::empty(),
+            tokio::io::sink(),
+            std::future::pending(),
+        )
+        .await;
+        assert!(outcome.is_ok(), "{outcome:?}");
     }
 
     #[tokio::test]

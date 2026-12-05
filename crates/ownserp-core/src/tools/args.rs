@@ -17,6 +17,7 @@ pub(crate) const MAX_URL_CHARS: usize = 2048;
 pub(crate) const MAX_RESULT_NUM: u8 = 100;
 pub(crate) const MIN_RESULT_NUM: u8 = 10;
 pub(crate) const MAX_IDENTIFIER_CHARS: usize = 512;
+pub(crate) const MAX_PAGE_TOKEN_CHARS: usize = 4096;
 pub(crate) const MAX_QUERY_TERMS: usize = 32;
 pub(crate) const MAX_TERM_CHARS: usize = 128;
 pub(crate) const MAX_PAGE_OFFSET: usize = 4_194_304;
@@ -59,6 +60,15 @@ const PUBLISHED_AFTER: &str =
     "Earliest date, YYYY-MM-DD, added as after:date; it replaces the default time window.";
 const PUBLISHED_BEFORE: &str =
     "Latest date, YYYY-MM-DD, added as before:date; it replaces the default time window.";
+const SORT: &str = "relevance (default) keeps Google's order; date puts the newest dated results first and undated ones last, within this page.";
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, JsonSchema)]
+#[serde(rename_all = "lowercase")]
+pub(crate) enum ResultOrder {
+    #[default]
+    Relevance,
+    Date,
+}
 const QUERY_TERM_LISTS: [&str; 8] = [
     "exactPhrases",
     "anyWords",
@@ -188,6 +198,9 @@ pub(crate) struct SearchArgs {
     #[schemars(description = PUBLISHED_BEFORE, example = &"2026-06-30", length(min = 10, max = 10))]
     pub(crate) published_before: Option<String>,
     #[serde(default)]
+    #[schemars(description = SORT)]
+    pub(crate) sort: Option<ResultOrder>,
+    #[serde(default)]
     #[schemars(description = FIELDS)]
     pub(crate) fields: Option<Preset>,
     #[serde(default)]
@@ -300,6 +313,7 @@ impl From<PlainSearchArgs> for SearchArgs {
             url_terms: None,
             published_after: None,
             published_before: None,
+            sort: None,
             fields: args.fields,
             result_text: args.result_text,
         }
@@ -351,6 +365,7 @@ impl From<AutocompleteArgs> for SearchArgs {
             url_terms: None,
             published_after: None,
             published_before: None,
+            sort: None,
             fields: args.fields,
             result_text: args.result_text,
         }
@@ -731,7 +746,7 @@ pub(crate) struct ReviewsArgs {
     #[serde(default)]
     #[schemars(
         description = "Cursor from the nextPageToken of the previous page.",
-        length(min = 1, max = MAX_IDENTIFIER_CHARS)
+        length(min = 1, max = MAX_PAGE_TOKEN_CHARS)
     )]
     pub(crate) next_page_token: Option<String>,
     #[serde(default)]
@@ -780,7 +795,7 @@ impl ReviewsArgs {
             &mut body,
             "nextPageToken",
             self.next_page_token.as_ref(),
-            identifier,
+            page_token,
         )?;
         insert_text(&mut body, "sortBy", self.sort_by.as_ref(), identifier)?;
         insert_text(&mut body, "topicId", self.topic_id.as_ref(), identifier)?;
@@ -791,9 +806,17 @@ impl ReviewsArgs {
     }
 }
 
+fn page_token(raw: &str, field: &str) -> Result<String> {
+    bounded_text(raw, field, MAX_PAGE_TOKEN_CHARS)
+}
+
 fn identifier(raw: &str, field: &str) -> Result<String> {
+    bounded_text(raw, field, MAX_IDENTIFIER_CHARS)
+}
+
+fn bounded_text(raw: &str, field: &str, max_chars: usize) -> Result<String> {
     let trimmed = raw.trim();
-    if trimmed.is_empty() || trimmed.chars().count() > MAX_IDENTIFIER_CHARS {
+    if trimmed.is_empty() || trimmed.chars().count() > max_chars {
         return Err(Error::InvalidArgs(format!("{field} is empty or too long")));
     }
     if trimmed.chars().any(char::is_control) {
@@ -1446,6 +1469,7 @@ impl ResearchArgs {
             url_terms: self.url_terms.clone(),
             published_after: self.published_after.clone(),
             published_before: self.published_before.clone(),
+            sort: None,
             fields: Some(Preset::Standard),
             result_text: Some(TextMode::Summary),
         }

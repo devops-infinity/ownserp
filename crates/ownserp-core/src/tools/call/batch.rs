@@ -107,10 +107,16 @@ pub(super) async fn batch(
                     .filter(|entry| entry.get("error").is_some_and(|error| !error.is_null()))
                     .count()
             });
+            let empty = entries.map_or(0, |entries| {
+                entries.iter().filter(|entry| is_empty_entry(entry)).count()
+            });
             let mut notes = batch_notes(
-                delivered_queries,
-                total_queries,
-                failed,
+                Tally {
+                    delivered: delivered_queries,
+                    total: total_queries,
+                    failed,
+                    empty,
+                },
                 answer_clipped(delivered),
             );
             notes.extend(adjusted.iter().cloned());
@@ -240,13 +246,42 @@ fn report_finished_queries(entries: &[BatchEntry]) {
     }
 }
 
-fn batch_notes(delivered: usize, total: usize, failed: usize, clipped: bool) -> Vec<Note> {
+#[derive(Debug, Clone, Copy)]
+struct Tally {
+    delivered: usize,
+    total: usize,
+    failed: usize,
+    empty: usize,
+}
+
+fn is_empty_entry(entry: &Value) -> bool {
+    entry.get("error").is_none_or(Value::is_null)
+        && entry
+            .get("results")
+            .and_then(Value::as_array)
+            .is_none_or(Vec::is_empty)
+}
+
+fn batch_notes(tally: Tally, clipped: bool) -> Vec<Note> {
+    let Tally {
+        delivered,
+        total,
+        failed,
+        empty,
+    } = tally;
     let mut notes = Vec::new();
     if failed > 0 {
         notes.push(Note::new(
             note::QUERIES_FAILED,
             format!("{failed} of them failed"),
             "read each entry's error",
+        ));
+    }
+    if empty > 0 {
+        notes.push(Note::new(
+            note::NO_RESULTS,
+            format!("{empty} of them came back with no results"),
+            "shorten those queries, drop sites or the date arguments, or set tbs all, then batch them again; each query costs its single price",
         ));
     }
     if delivered < total {
@@ -290,7 +325,15 @@ fn batch_summary(
     batch_line(
         delivered,
         cost,
-        &batch_notes(delivered, total, failed, clipped),
+        &batch_notes(
+            Tally {
+                delivered,
+                total,
+                failed,
+                empty: 0,
+            },
+            clipped,
+        ),
     )
 }
 
@@ -485,12 +528,33 @@ mod tests {
         let codes = |notes: Vec<Note>| -> Vec<String> {
             notes.into_iter().map(|found| found.code).collect()
         };
+        let tally = |delivered, total, failed, empty| Tally {
+            delivered,
+            total,
+            failed,
+            empty,
+        };
         assert_eq!(
-            codes(batch_notes(1, 3, 1, true)),
+            codes(batch_notes(tally(1, 3, 1, 0), true)),
             ["queries_failed", "answer_clipped"]
         );
-        assert_eq!(codes(batch_notes(3, 3, 0, true)), ["answer_clipped"]);
-        assert!(batch_notes(3, 3, 0, false).is_empty());
+        assert_eq!(
+            codes(batch_notes(tally(3, 3, 0, 0), true)),
+            ["answer_clipped"]
+        );
+        assert!(batch_notes(tally(3, 3, 0, 0), false).is_empty());
+        let empty = batch_notes(tally(3, 3, 0, 2), false);
+        assert_eq!(codes(empty.clone()), ["no_results"]);
+        assert!(empty[0].message.starts_with("2 of them"), "{empty:?}");
+        assert!(is_empty_entry(
+            &serde_json::json!({"results": [], "error": null})
+        ));
+        assert!(!is_empty_entry(
+            &serde_json::json!({"results": [], "error": "boom"})
+        ));
+        assert!(!is_empty_entry(
+            &serde_json::json!({"results": [{"title": "x"}]})
+        ));
         let args: BatchArgs = serde_json::from_value(serde_json::json!({
             "kind": "search",
             "queries": [{"q": "a", "num": 5}, {"q": "b"}]

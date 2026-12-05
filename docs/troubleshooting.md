@@ -21,11 +21,11 @@ Over MCP the body is the `structuredContent` of a result with `isError: true`. O
 
 ### `ownserp.bad_request`
 
-An argument is outside its range or its shape, or the tool does not take it. Common causes: an empty `q`, `num` outside 1 to 100, `page` 0, a `gl` that is not two letters, not exactly one of `cid`, `fid`, and `placeId`, `num` on `autocomplete`, a URL that is not `http` or `https` or that carries a user name or password, a `resolve` link that is not a Google `/goto` link, an unknown or snake_case argument name, and Serper answering 400 or 422. Over REST, a body that is not a JSON object, is not valid JSON, or is too large also uses this code, with status 400, 413 for a body over 1 MiB, or 405 for a wrong method. A body sent without `Content-Type: application/json`, or with a `Content-Encoding` other than `identity`, answers 415; send the JSON uncompressed with that content type, or send no body. An `Accept` header that allows neither `application/json`, `text/markdown`, nor `text/plain` answers 406; send `Accept: application/json` or leave the header out. A tool command that refuses its command line prints this body as JSON on standard error. Fix the argument the message names. REST status 400. Not retryable. Exit code 2.
+An argument is outside its range or its shape, or the tool does not take it. Common causes: an empty `q`, `num` outside 1 to 100, `page` 0, a `gl` that is not two letters, not exactly one of `cid`, `fid`, and `placeId`, `num` on `autocomplete`, a URL that is not `http` or `https` or that carries a user name or password, a `resolve` link that is not a Google `/goto` link, an unknown or snake_case argument name, and Serper answering 400 or 422. Over REST, a body that is not a JSON object, is not valid JSON, or is too large also uses this code, with status 400, 413 for a body over 1 MiB, or 405 for a wrong method. A body sent without `Content-Type: application/json`, or with a `Content-Encoding` other than `identity`, answers 415; send the JSON uncompressed with that content type, or send no body. An `Accept` header that allows neither `application/json`, `text/markdown`, nor `text/plain` answers 406; send `Accept: application/json` or leave the header out. Over REST, an argument the tool refuses in a POST body answers 422 with an `errors` array whose entries hold `detail` and `pointer`, such as `#/num`; a bad query parameter answers 400 with `errors` entries that hold `detail` and `parameter`. A body that does not arrive within 30 seconds answers 408, a body cut off mid-frame answers 400, and a malformed or repeated `Authorization` header answers 400 with `WWW-Authenticate: Bearer error="invalid_request"`; send one complete header. An `MCP-Protocol-Version` the server does not serve answers 400 with `supportedVersions`. A tool command that refuses its command line prints this body as JSON on standard error. Fix the argument the message names. REST status 400 or 422. Not retryable. Exit code 2.
 
 ### `ownserp.unauthorized`
 
-The bearer token is missing, wrong, expired, or revoked; the answer is the same for all four. Send an active token that `ownserp token create` printed, or the token part of a static entry, not the `name:` part, as `Authorization: Bearer <token>`. `ownserp token list` shows which store tokens are active. A token revoked or removed while the server runs stops working within about one second. REST status 401, with `WWW-Authenticate: Bearer`. Not retryable.
+The bearer token is missing, wrong, expired, or revoked; the answer is the same for all four. Send an active token that `ownserp token create` printed, or the token part of a static entry, not the `name:` part, as `Authorization: Bearer <token>`. `ownserp token list` shows which store tokens are active. A token revoked or removed while the server runs stops working within about one second. REST status 401, with `WWW-Authenticate: Bearer`, plus `error="invalid_token"` when a token was sent. Not retryable.
 
 ### `ownserp.tool_disabled`
 
@@ -33,7 +33,13 @@ The tool exists, but a setting keeps it off, and the message names it. `batch` n
 
 ### `ownserp.caller_refused`
 
-The caller policy in `callers.json` does not let this bearer token call the tool, and the message names the tools it may call. Call only the tools that `tools/list` or `GET /v1/tools` shows for this token. The operator adds the tool to the caller's `tools` list in `callers.json`, beside the token store; a running server reads a changed file within about one second. Only HTTP callers meet it. REST status 403. Not retryable. Exit code 2.
+The caller policy in `callers.json` refuses this bearer token, in one of three cases, and the message says which:
+
+- The caller's `tools` list leaves the tool out, and the message names the tools it may call. Call only the tools that `tools/list` or `GET /v1/tools` shows for this token. The operator adds the tool to the caller's `tools` list.
+- The call alone reserves more than the caller's `creditsPerDay`, so it can never run. Send a cheaper call, such as `research` with `maxPages: 0` or a lower `num`, or the operator raises `creditsPerDay`.
+- The caller has an entry in `callers.json` and asked for `/metrics`, which lists every caller. Read `usage` instead.
+
+The file sits beside the token store, and a running server reads a changed file within about one second. Only HTTP callers meet it. REST status 403. Not retryable. Exit code 2.
 
 ### `ownserp.caller_rate_limited`
 
@@ -57,10 +63,11 @@ The call would pass `per_call_credit_ceiling` or `session_budget_credits`, so no
 
 - `budget refused: per-call ceiling: <n> credits is above the per-call ceiling of <ceiling>`: the call's reservation is above `per_call_credit_ceiling`. The ceiling is checked against the worst price, so a `scrape` is checked at its 10 credit reservation although it usually costs 2, and the message then adds `the call is checked at its worst price of 10 credits, and it usually costs 2`. Lower `num`, split a batch, or pick a cheaper tool. Only the operator can raise the ceiling and restart.
 - `budget refused: ledger chain spent: ...`: the credits recorded in the current chain use up the budget, and waiting does not free them. Tell the operator. The operator raises `session_budget_credits` and restarts, or runs `ownserp audit rotate`, which archives the chain and also starts the count again at 0, so it is meant for when a fresh budget is intended. Abandoned rows count like any other row, and only `ownserp audit rotate` clears them.
-- `budget refused: held by this process: ...`: calls still in flight in this process hold the rest of the budget. Wait for them to finish, then call again.
+- `budget refused: above the whole budget: ...`: the call alone reserves more than `session_budget_credits`, so it can never run under this budget, whatever was spent. Pick a cheaper call, such as `research` with `maxPages: 0` or a lower `num`. Only the operator can raise the budget.
+- `budget refused: held by this process: ...`: calls still in flight in this process hold the rest of the budget. Wait `retryAfterSecs` (5) for them to finish, then call again.
 - `budget refused: held by other processes: ...`: another ownserp process on the same ledger holds the rest for its calls in flight. Wait the seconds the message names, then call again: the credits come back when those calls end, or when the claim expires if that process died. Only the operator can stop the other process or give each server its own `OWNSERP_LEDGER_DIR`.
 
-After the cause, the message reads `the ledger's budget of <budget> credits would be passed: <n> more on top of <counted> already spent or reserved in this ledger chain (<spent> recorded or expired, <here> held by calls in flight in this process, <elsewhere> held by other processes)`. The first figure counts the recorded credits plus the expired claims of stopped processes. Inside the parentheses, the last cause adds `the soonest of their claims expires in <seconds> seconds unless its process renews it`. A spent chain adds, each only when above 0, `<n> of the recorded credits are abandoned rows from calls that never finished`, `<n> are expired claims of stopped processes, recorded as abandoned rows by the next reservation`, and `<n> are marker rows for calls whose own rows could not be written`. The body carries `nextCalls` with a free `usage` call. REST status 429. Not retryable. Exit code 4.
+After the cause, the message reads `the ledger's budget of <budget> credits would be passed: <n> more on top of <counted> already spent or reserved in this ledger chain (<spent> recorded or expired, <here> held by calls in flight in this process, <elsewhere> held by other processes)`. The first figure counts the recorded credits plus the expired claims of stopped processes. Inside the parentheses, the last cause adds `the soonest of their claims expires in <seconds> seconds unless its process renews it`. A spent chain adds, each only when above 0, `<n> of the recorded credits are abandoned rows from calls that never finished`, `<n> are expired claims of stopped processes, recorded as abandoned rows by the next reservation`, and `<n> are marker rows for calls whose own rows could not be written`. The body carries the cause as `budgetCause` (`ceiling`, `spent`, `aboveBudget`, `heldHere`, or `heldElsewhere`). For the first three it carries `nextCalls` with a free `usage` call and is not retryable. For held credits it is retryable: `retryAfterSecs` is 5 for this process, and the seconds until the soonest claim of another process expires (at most 600) for other processes, and `nextCalls` holds the same call with that wait. REST status 429. Exit code 4.
 
 ### `ownserp.rate_limited`
 
@@ -78,7 +85,19 @@ This client address sent five wrong tokens within 60 seconds and is locked for 3
 
 ### `ownserp.busy`
 
-The server is full: too many connections, too many from one address, too many requests in flight, or one caller holds its whole share. Retry after one second. REST status 503 with `Retry-After: 1`. Retryable, with `retryAfterSecs: 1`.
+The server is full: too many connections, too many from one address, too many requests in flight, one caller holds its whole share, or the MCP task caps are full. Wait `retryAfterSecs` and retry: 1 second for the connection and request limits, 2 seconds for the running task caps, and the seconds until the caller's soonest kept task expires for the kept task cap. REST status 503 with `Retry-After`. Retryable.
+
+### `ownserp.ledger_busy`
+
+Another ownserp process or call held the ledger lock for the whole wait, so the call was not sent. Several servers and commands may share one ledger, and each holds the lock only while it reads or writes. Wait `retryAfterSecs` (1) and send the same call. If it stays busy, find the holder with `lsof` on the ledger file. REST status 503 with `Retry-After: 1`. Retryable. Exit code 1.
+
+### `ownserp.run_once_in_flight`
+
+The first call with this `runOnceKey` still runs on this server. Wait `retryAfterSecs` (2) and send the same call with the same key: once the first call ends, the repeat returns its stored answer at 0 credits. REST status 409 with `Retry-After: 2`. Retryable. Exit code 4.
+
+### `ownserp.run_once_key_reused`
+
+This `runOnceKey` was first sent with other arguments. Send a new key for new work, or the first arguments to get the stored answer. REST status 409. Not retryable. Exit code 2.
 
 ### `ownserp.shutting_down`
 
@@ -90,11 +109,11 @@ No Serper API key was found. Set `SERPER_API_KEY` in the server's environment, o
 
 ### `ownserp.ledger_fault`
 
-The call ledger or its reservation file could not be read or written, or it is held by another process past the wait. A file system failure on either file during a call, such as a full disk or a refused permission, uses this code and names the step, such as `input or output failure while writing the reservation file (permission denied)`. Run `ownserp audit verify`: it names the state of the ledger and of the reservation file, and the next step for each. Common causes are folder permissions, a full disk, a damaged chain, and a damaged reservation file, which `ownserp audit clear-reservations --yes` removes. When the message starts with `ledger busy`, another process held the lock for the whole wait; wait and retry. That case is retryable, and every other case is not. REST status 503. Exit code 1. See The ledger is unhealthy, below.
+The call ledger or its reservation file could not be read or written, or it is held by another process past the wait. A file system failure on either file during a call, such as a full disk or a refused permission, uses this code and names the step, such as `input or output failure while writing the reservation file (permission denied)`. A caller cannot fix it: the operator runs `ownserp audit verify`, which names the state of the ledger and of the reservation file, and the next step for each. Common causes are folder permissions, a full disk, a damaged chain, and a damaged reservation file, which `ownserp audit clear-reservations --yes` removes. A reservation file written by a newer ownserp build reads as `newer`: run the newest build on that ledger instead of clearing it. A lock held past the wait reports `ownserp.ledger_busy` instead. Not retryable. REST status 503. Exit code 1. See The ledger is unhealthy, below.
 
 ### `ownserp.token_store_unreadable`
 
-`/readyz` answers this while the server refuses every store token, because the token store has not loaded for over 60 seconds. The message, in `readiness.problem` in `/metrics`, is `the token store has not been read for over 60 seconds, so store tokens are refused; static tokens still work`. A client cannot clear it; the operator does:
+`/readyz` answers this while the server refuses every store token, because the token store has not loaded for over 60 seconds. A request with a store-shaped token gets the same code with `Retry-After` meanwhile; retry after that wait, or use a static token. The message, in `readiness.problem` in `/metrics`, is `the token store has not been read for over 60 seconds, so store tokens are refused; static tokens still work`. A client cannot clear it; the operator does:
 
 1. Run `ownserp doctor` on the server host with the server's settings. It names why the store does not load.
 2. Check that the store file is owner-only (`chmod 600`) and owned by the user that runs the server, and that its folder is writable only by that user (`chmod 700`).
@@ -141,31 +160,33 @@ A local fault: a file or stream that could not be read or written, data that own
 
 - 0: success. A closed output pipe, such as `ownserp search q | head -1`, also exits 0.
 - 1: a failure with no code of its own.
-  - `ownserp.config_error`, `ownserp.keychain_error`, `ownserp.ledger_fault`, `ownserp.token_store_unreadable`, `ownserp.internal_error`, and every other code not listed below.
+  - `ownserp.config_error`, `ownserp.keychain_error`, `ownserp.ledger_busy`, `ownserp.ledger_fault`, `ownserp.token_store_unreadable`, `ownserp.internal_error`, and every other code not listed below.
   - `ownserp doctor` found a problem, such as a damaged ledger or a damaged reservation file.
   - `ownserp audit verify` found a ledger that is not usable, or a damaged reservation file.
   - `ownserp audit remove` without `--yes` could not list the files it would delete. The message names the folder.
   - `ownserp audit remove --yes` or `ownserp audit clear-reservations --yes` found the ledger lock held by a running process for the whole wait, and removed nothing.
   - `ownserp eval` ran, and a threshold such as `--min-hit-rate` was not met. When every case failed, it exits with the code of the first case's error instead.
 - 2: a usage error.
-  - `ownserp.bad_request`, `ownserp.tool_not_found`, `ownserp.tool_disabled`, and `ownserp.caller_refused`.
+  - `ownserp.bad_request`, `ownserp.tool_not_found`, `ownserp.tool_disabled`, `ownserp.caller_refused`, and `ownserp.run_once_key_reused`.
   - A flag or a command that does not parse, an unknown `ownserp man` page, a `--args` value that is not one JSON object, a `--args @FILE` that cannot be read or holds more than 1 MiB, and an `ownserp sbom` refusal. A tool command prints its refusal as an `ownserp.bad_request` body on standard error.
   - `ownserp eval` when the golden file cannot be read or holds a bad case, or when its cases plan to spend more than `--max-credits`.
   - `ownserp config set-api-key` when standard input is a terminal, or when the key is empty, longer than 512 characters, holds whitespace, a control character, or a character outside ASCII, or is not UTF-8.
-  - `ownserp skill install` when `HOME` (or `USERPROFILE` on Windows) is missing or relative and no `--to` is given, when the target is a symbolic link or not a regular file, when it holds other content and `--force` is not given, when `--force` goes with `--to auto`, or when the folder cannot be written, in which case the message names `--to`.
+  - `ownserp skill install` when `HOME` (or `USERPROFILE` on Windows) is missing or relative and no `--to` is given, when the target is a symbolic link, is not a regular file, or cannot be read, when it holds other content and `--force` is not given, when `--force` goes with `--to auto`, or when the folder cannot be written, in which case the message names `--to`.
   - `ownserp skill auto-install on` or `off` when no config folder resolves.
   - `ownserp audit remove` or `ownserp audit clear-reservations` without `--yes` when there are files to delete. It lists them first and deletes nothing.
 - 3: an authentication problem.
   - `ownserp.auth_missing` and `ownserp.auth_failed`.
   - `ownserp doctor` found no key, or Serper rejected the key.
 - 4: a refusal that spends nothing.
-  - `ownserp.budget_refused`, `ownserp.credits_exhausted`, `ownserp.rate_limited`, `ownserp.auth_rate_limited`, `ownserp.caller_rate_limited`, and `ownserp.update_rate_limited`. The rate limits share one code, so a script retries them the same way.
+  - `ownserp.budget_refused`, `ownserp.credits_exhausted`, `ownserp.rate_limited`, `ownserp.auth_rate_limited`, `ownserp.caller_rate_limited`, `ownserp.update_rate_limited`, and `ownserp.run_once_in_flight`. The rate limits share one code, so a script retries them the same way.
 - 5: an upstream failure.
   - `ownserp.upstream_failed` and `ownserp.deadline_exceeded`.
   - `ownserp doctor` got no answer from `api.serper.dev/health`, or an answer with a status that is not a success.
 - 130, 143, and 129: a stop signal during a tool command: `130` for Ctrl-C, `143` for SIGTERM, `129` for SIGHUP, each with `ownserp.cancelled`. A second signal gives the call 2 seconds, writes queued rows for up to 2 more, and exits with that signal's code. A call that ends within the first 2 seconds can exit with the first signal's code. When rows stay queued, it prints `ownserp: interrupted before the ledger could be written: rows still queued may be lost, and the credits this process still holds are recorded as an abandoned row once its claim goes unrenewed for 10 minutes`. A tool command that ends normally but cannot write its queued rows prints the same consequence after `ownserp: warning: the ledger could not be written before exit (<reason>):`, also under `--quiet`.
 
-`tools/verify.sh` and `tools/smoke.sh` use their own codes: 0 for a pass, 1 for a failed check, and 2 for a bad command line.
+`ownserp serve --http` exits with 75 when its async runtime made no progress for 60 seconds, so a supervisor such as systemd or a container restart policy starts it again. Look for the log line before it, and report the request that was running.
+
+`tools/verify.sh` and `tools/smoke.sh` use their own codes: 0 for a pass, 1 for a failed check, 2 for a bad command line, and 128 plus the signal number when a signal stops them, such as 130 for Ctrl-C.
 
 ## Common symptoms
 
@@ -202,6 +223,13 @@ The answer is `403` with `ownserp.host_refused`.
 - A bind on `0.0.0.0` or `::` refuses every host until `OWNSERP_ALLOWED_HOSTS` is set. The container needs it.
 - An entry with a port matches only that port. Leave the port out to match any port.
 - The health routes are never refused for their host.
+
+### The skill copy is not refreshed
+
+- `a symbolic link, which ownserp leaves alone`: ownserp never writes through a link. Remove the link, then run the `ownserp skill install --tool <client>` command that doctor names.
+- `cannot be written (...); fix the folder permissions, or run ownserp skill auto-install off`: give the user that runs ownserp write access to the skills folder, or turn the auto install off.
+- `the project copy of the ownserp skill at <path>: differs from this build; run ownserp skill install --tool <client> --scope project --force`: serve refreshes only user copies, so run the named command in that project.
+- `is a folder, not the switch file; move that folder away` or `is a file where the config folder belongs; move that file away`: move it away first, then run `ownserp skill auto-install on` or `off`.
 
 ### The token store is refused
 

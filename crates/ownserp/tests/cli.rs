@@ -836,19 +836,18 @@ fn the_log_flags_are_global_and_exclusive() {
 }
 
 fn ledger_record(tool: &str) -> ownserp_core::CallRecord {
-    ownserp_core::CallRecord {
-        tool: tool.to_owned(),
-        endpoint: "/search".to_owned(),
-        args_hash: "0".repeat(64),
-        credits_estimated: 1,
-        batch_multiplier: 1,
-        duration_ms: 2,
-        status: "ok".to_owned(),
-        response_bytes: 10,
-        tokens: 2,
-        tokens_saved: 1,
-        ..ownserp_core::CallRecord::default()
-    }
+    let mut record = ownserp_core::CallRecord::default();
+    record.tool = tool.to_owned();
+    record.endpoint = "/search".to_owned();
+    record.args_hash = "0".repeat(64);
+    record.credits_estimated = 1;
+    record.batch_multiplier = 1;
+    record.duration_ms = 2;
+    record.status = "ok".to_owned();
+    record.response_bytes = 10;
+    record.tokens = 2;
+    record.tokens_saved = 1;
+    record
 }
 
 fn seed_ledger(ledger_dir: &std::path::Path, rows: usize) -> std::path::PathBuf {
@@ -1058,6 +1057,79 @@ fn installing_the_skill_twice_leaves_one_current_file() {
 }
 
 #[test]
+fn skill_install_if_enabled_writes_nothing_while_the_switch_is_off() {
+    let dir = scratch_folder("cli", "skill-if-enabled");
+    let skills = dir.join("skills");
+    let install = || {
+        isolated(&dir)
+            .args(["skill", "install", "--if-enabled", "--to"])
+            .arg(&skills)
+            .output()
+            .expect("run")
+    };
+    let off = isolated(&dir)
+        .args(["skill", "auto-install", "off"])
+        .output()
+        .expect("run");
+    assert_eq!(off.status.code(), Some(0), "{}", text_of(&off));
+    let skipped = install();
+    assert_eq!(skipped.status.code(), Some(0), "{}", text_of(&skipped));
+    assert!(
+        text_of(&skipped).contains("--if-enabled wrote nothing"),
+        "{}",
+        text_of(&skipped)
+    );
+    assert!(!skills.exists());
+    let on = isolated(&dir)
+        .args(["skill", "auto-install", "on"])
+        .output()
+        .expect("run");
+    assert_eq!(on.status.code(), Some(0), "{}", text_of(&on));
+    let written = install();
+    assert_eq!(written.status.code(), Some(0), "{}", text_of(&written));
+    assert!(skills.join("ownserp").join("SKILL.md").is_file());
+}
+
+#[test]
+fn mcp_config_only_if_missing_keeps_an_entry_the_user_wrote() {
+    let dir = scratch_folder("cli", "mcp-config-only-if-missing");
+    let file = dir.join(".codex").join("config.toml");
+    std::fs::create_dir_all(dir.join(".codex")).expect("folder");
+    let installed = dir.join("my-ownserp");
+    std::fs::write(&installed, "#!/bin/sh\n").expect("write");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&installed, std::fs::Permissions::from_mode(0o755))
+            .expect("chmod");
+    }
+    let mine = format!(
+        "[mcp_servers.ownserp]\ncommand = '{}'\nargs = [\"serve\"]\n",
+        installed.display()
+    );
+    std::fs::write(&file, &mine).expect("seed");
+    let kept = isolated(&dir)
+        .args([
+            "mcp-config",
+            "--client",
+            "codex",
+            "--write",
+            "--only-if-missing",
+            "--command",
+            "/new/ownserp",
+        ])
+        .output()
+        .expect("run");
+    assert_eq!(kept.status.code(), Some(0), "{}", text_of(&kept));
+    assert!(
+        text_of(&kept).contains("kept the existing ownserp entry"),
+        "{}",
+        text_of(&kept)
+    );
+    assert_eq!(std::fs::read_to_string(&file).expect("read"), mine);
+}
+
+#[test]
 fn each_failure_class_exits_with_its_documented_code() {
     let (dir, profile) = scratch_with_profile("journey-exit-codes");
     let usage = run_in(&dir, &profile, &["search", "rust", "--num", "many"]);
@@ -1192,7 +1264,7 @@ fn removed_variables_draw_one_warning_line_and_change_nothing() {
 
     let doctor = isolated(&dir)
         .env("OWN_SERPER_BIND", "0.0.0.0:1")
-        .env("OWNSERP_SESSION_BUDGET_CREDITS", "5")
+        .env("OWNSERP_SESSION_BUDGET_CREDITS", "50")
         .args(["doctor", "--json"])
         .args(profile_flags(&dir, &profile))
         .env("OWNSERP_PACK", "gold")

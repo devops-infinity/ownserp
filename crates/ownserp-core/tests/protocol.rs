@@ -14,7 +14,7 @@ mod common;
 
 use common::{ScratchDir, settings_in};
 use ownserp_core::{
-    Metrics, Overrides, OwnserpHandler, SKILL_URI, Settings, ToolContext, serve_io, skill_markdown,
+    Metrics, OwnserpHandler, SKILL_URI, Settings, ToolContext, serve_io, skill_markdown,
     tool_definitions,
 };
 use serde_json::{Value, json};
@@ -59,9 +59,10 @@ impl Session {
         let settings = settings_in(
             &scratch,
             |name| (name == "SERPER_API_KEY").then(|| "test-key".to_owned()),
-            |overrides| Overrides {
-                enable_batch: Some(false),
-                ..overrides
+            |overrides| {
+                let mut built = overrides;
+                built.enable_batch = Some(false);
+                built
             },
         )
         .expect("settings");
@@ -217,7 +218,7 @@ async fn resources_list_and_read_serve_the_skill() {
 }
 
 #[tokio::test]
-async fn prompts_list_and_get_serve_the_three_prompts() {
+async fn prompts_list_and_get_serve_the_four_prompts() {
     let (mut session, _) = Session::open("prompts", NO_UPSTREAM).await;
     let listed = session.request(1, "prompts/list", json!({})).await;
     let names: Vec<&str> = listed["result"]["prompts"]
@@ -228,7 +229,12 @@ async fn prompts_list_and_get_serve_the_three_prompts() {
         .collect();
     assert_eq!(
         names,
-        ["find_sources", "local_business_lookup", "check_budget"]
+        [
+            "find_sources",
+            "local_business_lookup",
+            "research_question",
+            "check_budget"
+        ]
     );
     let got = session
         .request(

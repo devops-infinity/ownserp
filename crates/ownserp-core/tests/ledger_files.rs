@@ -138,13 +138,26 @@ fn ledger_rotate_keeps_the_reservation_file_and_inspect_ignores_it() {
         "a damaged reservation file reads not ready from the open"
     );
     assert!(
-        refused.reserve(3, 10).is_err(),
+        refused
+            .reserve(
+                ownserp_core::Credits::new(3),
+                ownserp_core::Credits::new(10)
+            )
+            .is_err(),
         "a damaged reservation file still fails closed after a rotate"
     );
     let ledger = Ledger::open(&path).expect("another handle");
     std::fs::remove_file(&board).expect("remove the damaged file");
     assert!(ledger.recover_if_unhealthy(), "a removed file heals");
-    assert!(ledger.reserve(3, 10).is_ok(), "the new chain reserves");
+    assert!(
+        ledger
+            .reserve(
+                ownserp_core::Credits::new(3),
+                ownserp_core::Credits::new(10)
+            )
+            .is_ok(),
+        "the new chain reserves"
+    );
 }
 
 #[test]

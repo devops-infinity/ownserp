@@ -81,7 +81,7 @@ expression: contract
           "null"
         ],
         "minLength": 1,
-        "maxLength": 512,
+        "maxLength": 4096,
         "default": null
       },
       "sortBy": {
@@ -138,6 +138,11 @@ expression: contract
           }
         ],
         "default": null
+      },
+      "runOnceKey": {
+        "type": "string",
+        "pattern": "^[A-Za-z0-9._:-]{8,128}$",
+        "description": "A repeat with this key within 24 hours replays the answer at 0 credits."
       }
     }
   },
@@ -155,8 +160,7 @@ expression: contract
             "type": [
               "number",
               "null"
-            ],
-            "format": "double"
+            ]
           },
           "date": {
             "type": [
@@ -186,9 +190,7 @@ expression: contract
             "type": [
               "integer",
               "null"
-            ],
-            "format": "uint32",
-            "minimum": 0
+            ]
           },
           "truncated": {
             "type": [
@@ -202,28 +204,22 @@ expression: contract
         "type": "object",
         "properties": {
           "credits": {
-            "type": "integer",
-            "format": "uint32",
-            "minimum": 0
+            "type": "integer"
           },
           "usd": {
             "type": [
               "number",
               "null"
-            ],
-            "format": "double"
+            ]
           },
           "sessionCredits": {
-            "type": "integer",
-            "format": "uint64",
-            "minimum": 0
+            "type": "integer"
           },
           "sessionUsd": {
             "type": [
               "number",
               "null"
-            ],
-            "format": "double"
+            ]
           },
           "cacheHit": {
             "type": [
@@ -235,9 +231,7 @@ expression: contract
             "type": [
               "integer",
               "null"
-            ],
-            "format": "uint64",
-            "minimum": 0
+            ]
           }
         },
         "required": [

@@ -93,6 +93,18 @@ impl LiveTokens {
         live
     }
 
+    pub(crate) fn cached(&self, now: Instant) -> Option<StoreView> {
+        let state = lock(&self.state);
+        let due = state
+            .checked_at
+            .is_none_or(|last| now.saturating_duration_since(last) >= RECHECK_EVERY);
+        (!due).then(|| state.view(now))
+    }
+
+    pub(crate) fn last_known(&self, now: Instant) -> StoreView {
+        lock(&self.state).view(now)
+    }
+
     pub(crate) fn current(&self, now: Instant) -> StoreView {
         let (known_stamp, failing) = {
             let mut state = lock(&self.state);
@@ -241,5 +253,31 @@ fn stamp_from(_path: &Path, metadata: &std::fs::Metadata) -> FileStamp {
         inode: 0,
         modified: metadata.modified().ok(),
         length: metadata.len(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::scratch_dir::ScratchDir;
+
+    #[test]
+    fn the_cached_view_answers_only_between_rechecks_and_never_touches_the_file() {
+        let scratch = ScratchDir::new("live-cached");
+        let path = scratch.join("tokens.json");
+        super::super::create_token(&path, "ci", None, 1_800_000_000, &[]).expect("create");
+        let live = LiveTokens::new(&path, Vec::new());
+        let start = Instant::now();
+        assert!(live.cached(start).is_none(), "the first check is due");
+        assert_eq!(live.current(start).store.tokens().len(), 1);
+        std::fs::write(&path, "{broken").expect("damage");
+        let cached = live
+            .cached(start + Duration::from_millis(500))
+            .expect("inside the recheck interval");
+        assert!(!cached.reload_failing);
+        assert!(live.cached(start + RECHECK_EVERY).is_none());
+        let known = live.last_known(start + RECHECK_EVERY);
+        assert!(!known.reload_failing, "the last known view reads no file");
+        assert!(live.current(start + RECHECK_EVERY).reload_failing);
     }
 }

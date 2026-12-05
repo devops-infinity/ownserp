@@ -15,6 +15,16 @@ Ask a question, report a bug, or request a feature in an issue at https://github
 - A question about your setup is an issue too. Say how the server runs: stdio, HTTP, the container, or the MCPB bundle.
 - A proposal for a change follows `CONTRIBUTING.md`.
 
+## What to include
+
+- The version from `ownserp --version`.
+- The command or tool you called, with its arguments.
+- The output you got, and the output you expected.
+- How the server runs: stdio, HTTP, the container, or the MCPB bundle.
+- The output of `ownserp doctor` when a setting, the key, or the ledger is involved. It masks the API key itself.
+
+Remove every `SERPER_API_KEY` value and every bearer token before you share anything, including tokens from `OWNSERP_BEARER_TOKENS`, a token file, or an `Authorization` header. Remove passwords and cookies too.
+
 ## Security
 
 Do not report a vulnerability in a public issue. `SECURITY.md` holds the private channel and what a report contains.
@@ -22,6 +32,10 @@ Do not report a vulnerability in a public issue. `SECURITY.md` holds the private
 ## Supported versions
 
 Only the latest release gets fixes. Upgrade to it before you report a problem. `ownserp update` names the latest release and the command that upgrades your install. `UPGRADING.md` holds the steps a breaking change needs.
+
+## Response time
+
+There is no response time commitment for a question, a bug report, or a proposal. Security reports follow [SECURITY.md](SECURITY.md#response).
 
 ## Where to read next
 

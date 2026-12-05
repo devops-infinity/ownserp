@@ -63,6 +63,17 @@ class StubRequestHandler(http.server.BaseHTTPRequestHandler):
         request = json.loads(self.rfile.read(int(self.headers.get("content-length", 0))))
         if not self.authorized():
             self.send_body(401, "{}")
+        elif self.path == "/v1/status":
+            if request != {}:
+                self.send_body(400, json.dumps({"code": "ownserp.bad_request"}))
+            elif MODE == "statusrefused":
+                self.send_body(502, json.dumps({"code": "ownserp.upstream_failed", "remedy": "retry later"}))
+            elif MODE == "statusbroken":
+                self.send_body(400, json.dumps({"code": "ownserp.bad_request", "remedy": "the status route refused the call"}))
+            elif MODE == "statusnotjson":
+                self.send_body(200, "ok", "text/plain")
+            else:
+                self.send_body(200, json.dumps({"status": "operational", "cost": {"credits": 0}}))
         elif request.get("method") == "initialize":
             self.send_body(
                 200,
@@ -102,6 +113,8 @@ PYSERVER
 	[[ "$output" == *"OWNSERP_BEARER_TOKEN "* ]]
 	[[ "$output" == *"ownserp token create"* ]]
 	[[ "$output" == *"first 400 bytes"* ]]
+	[[ "$output" == *"POST to /v1/status"* ]]
+	[[ "$output" == *"ownserp.upstream_failed"* ]]
 	[[ "$output" == *"only to a loopback host or a private IP"* ]]
 	[[ "$output" == *"Exit codes:"* ]]
 }
@@ -379,4 +392,40 @@ PYTHON
 	TMPDIR="$BATS_TEST_TMPDIR/tmp" OWNSERP_BEARER_TOKENS=smoke:secret run "$REPO/tools/smoke.sh" "$BASE_URL"
 	[ "$status" -eq 0 ]
 	[ -z "$(ls -A "$BATS_TEST_TMPDIR/tmp")" ]
+}
+
+@test "smoke posts an empty object to /v1/status and passes on HTTP 200" {
+	start_server ok
+	OWNSERP_BEARER_TOKENS=smoke:secret run "$REPO/tools/smoke.sh" "$BASE_URL"
+	[ "$status" -eq 0 ]
+	[[ "$output" == *"[SUCCESS] rest status"* ]]
+	[[ "$output" != *"its call to Serper was refused"* ]]
+}
+
+@test "smoke passes the status probe on an upstream refusal and says Serper refused the call" {
+	start_server statusrefused
+	OWNSERP_BEARER_TOKENS=smoke:secret run "$REPO/tools/smoke.sh" "$BASE_URL"
+	[ "$status" -eq 0 ]
+	[[ "$output" == *"status: HTTP 502 ownserp.upstream_failed"* ]]
+	[[ "$output" == *"[WARNING] rest status reached the server, but its call to Serper was refused"* ]]
+	[[ "$output" == *"[SUCCESS] rest status"* ]]
+	[[ "$output" == *"smoke test passed against $BASE_URL"* ]]
+}
+
+@test "smoke fails the status probe on any other refusal and prints the body" {
+	start_server statusbroken
+	OWNSERP_BEARER_TOKENS=smoke:secret run "$REPO/tools/smoke.sh" "$BASE_URL"
+	[ "$status" -eq 1 ]
+	[[ "$output" == *"the status answer is HTTP 400 ownserp.bad_request"* ]]
+	[[ "$output" == *"the server answered: {\"code\": \"ownserp.bad_request\", \"remedy\": \"the status route refused the call\"}"* ]]
+	[[ "$output" == *"rest status answered HTTP 400 with neither a status nor an upstream refusal from $BASE_URL"* ]]
+	[[ "$output" != *"smoke test passed"* ]]
+}
+
+@test "smoke fails the status probe when the answer is not JSON" {
+	start_server statusnotjson
+	OWNSERP_BEARER_TOKENS=smoke:secret run "$REPO/tools/smoke.sh" "$BASE_URL"
+	[ "$status" -eq 1 ]
+	[[ "$output" == *"the status answer is not JSON"* ]]
+	[[ "$output" != *"smoke test passed"* ]]
 }

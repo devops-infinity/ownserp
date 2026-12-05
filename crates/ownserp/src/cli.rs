@@ -8,7 +8,7 @@ use ownserp_core::{EvalThresholds, Overrides, PackTier};
 
 pub(crate) const PROFILE_HELP: &str = "Path to a TOML profile file";
 pub(crate) const LEDGER_DIR_HELP: &str = "Directory that holds the call ledger";
-const JSON_HELP: &str = "Print one JSON document instead of text";
+pub(crate) const JSON_HELP: &str = "Print one JSON document instead of text";
 const LEDGER_FILE_HELP: &str = "Ledger file, defaulting to calls.jsonl in the ledger directory";
 const YES_HELP: &str = "Confirm the removal; without this flag nothing is removed";
 const TOKEN_STORE_HELP: &str = "Token store file, defaulting to tokens.json in the config directory; OWNSERP_TOKEN_STORE and the token_store profile key set the same";
@@ -253,11 +253,10 @@ pub(crate) struct PathArgs {
 
 impl PathArgs {
     pub(crate) fn into_overrides(self) -> Overrides {
-        Overrides {
-            profile: self.profile,
-            ledger_dir: self.ledger_dir,
-            ..Overrides::default()
-        }
+        let mut overrides = Overrides::default();
+        overrides.profile = self.profile;
+        overrides.ledger_dir = self.ledger_dir;
+        overrides
     }
 }
 
@@ -333,14 +332,14 @@ pub(crate) struct EvalArgs {
 }
 
 impl EvalArgs {
-    pub(crate) const fn thresholds(&self) -> EvalThresholds {
-        EvalThresholds {
-            min_hit_rate: self.min_hit_rate,
-            min_recall: self.min_recall,
-            min_reciprocal_rank: self.min_reciprocal_rank,
-            min_freshness: self.min_freshness,
-            max_p95_ms: self.max_p95_ms,
-        }
+    pub(crate) fn thresholds(&self) -> EvalThresholds {
+        let mut thresholds = EvalThresholds::default();
+        thresholds.min_hit_rate = self.min_hit_rate;
+        thresholds.min_recall = self.min_recall;
+        thresholds.min_reciprocal_rank = self.min_reciprocal_rank;
+        thresholds.min_freshness = self.min_freshness;
+        thresholds.max_p95_ms = self.max_p95_ms;
+        thresholds
     }
 }
 
@@ -415,17 +414,16 @@ const fn flag_pair_choice(enabled: bool, disabled: bool) -> Option<bool> {
 
 impl ServeArgs {
     pub(crate) fn into_overrides(self) -> Overrides {
-        Overrides {
-            http: flag_pair_choice(self.http, self.no_http),
-            bind: self.bind,
-            pack: self.pack,
-            cache_ttl_secs: self.cache_ttl_secs,
-            enable_batch: flag_pair_choice(self.enable_batch, self.no_batch),
-            bearer_token_file: self.bearer_token_file,
-            token_store: self.token_store,
-            allowed_tools: (!self.allowed_tools.is_empty()).then_some(self.allowed_tools),
-            ..self.paths.into_overrides()
-        }
+        let mut overrides = self.paths.into_overrides();
+        overrides.http = flag_pair_choice(self.http, self.no_http);
+        overrides.bind = self.bind;
+        overrides.pack = self.pack;
+        overrides.cache_ttl_secs = self.cache_ttl_secs;
+        overrides.enable_batch = flag_pair_choice(self.enable_batch, self.no_batch);
+        overrides.bearer_token_file = self.bearer_token_file;
+        overrides.token_store = self.token_store;
+        overrides.allowed_tools = (!self.allowed_tools.is_empty()).then_some(self.allowed_tools);
+        overrides
     }
 }
 
@@ -455,13 +453,12 @@ pub(crate) struct DoctorArgs {
 
 impl DoctorArgs {
     pub(crate) fn into_overrides(self) -> Overrides {
-        Overrides {
-            http: (self.http || self.bind.is_some()).then_some(true),
-            bind: self.bind,
-            bearer_token_file: self.bearer_token_file,
-            token_store: self.token_store,
-            ..self.paths.into_overrides()
-        }
+        let mut overrides = self.paths.into_overrides();
+        overrides.http = (self.http || self.bind.is_some()).then_some(true);
+        overrides.bind = self.bind;
+        overrides.bearer_token_file = self.bearer_token_file;
+        overrides.token_store = self.token_store;
+        overrides
     }
 }
 
@@ -572,11 +569,10 @@ pub(crate) struct StoreArgs {
 
 impl StoreArgs {
     pub(crate) fn into_overrides(self) -> Overrides {
-        Overrides {
-            profile: self.profile,
-            token_store: self.token_store,
-            ..Overrides::default()
-        }
+        let mut overrides = Overrides::default();
+        overrides.profile = self.profile;
+        overrides.token_store = self.token_store;
+        overrides
     }
 }
 
@@ -1017,7 +1013,7 @@ mod tests {
             }
             pending.extend(current.get_subcommands());
         }
-        assert_eq!(found, 10);
+        assert_eq!(found, 11);
     }
 
     #[test]

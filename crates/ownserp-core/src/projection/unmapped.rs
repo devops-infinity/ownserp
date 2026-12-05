@@ -234,7 +234,7 @@ mod tests {
     }
 
     #[test]
-    fn a_full_scrape_gains_the_page_metadata() {
+    fn a_full_scrape_gains_the_raw_json_ld_while_metadata_stays_the_page_facts() {
         let raw = json!({
             "markdown": "m",
             "metadata": {"og:title": "o"},
@@ -245,7 +245,7 @@ mod tests {
         add_unmapped_page_fields(&raw, &mut output);
         assert_eq!(
             output,
-            json!({"markdown": "m", "metadata": {"og:title": "o"}, "jsonld": {"datePublished": "d"}})
+            json!({"markdown": "m", "jsonld": {"datePublished": "d"}})
         );
     }
 

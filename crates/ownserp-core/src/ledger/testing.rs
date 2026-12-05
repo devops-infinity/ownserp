@@ -113,11 +113,7 @@ pub(super) fn line_of(row: &LedgerRow) -> String {
 }
 
 pub(super) fn plant_claim(ledger: &Path, owner: &str, credits: u64, ts_unix_ms: u64) {
-    let claim = Claim {
-        owner: owner.to_owned(),
-        credits,
-        ts_unix_ms,
-    };
+    let claim = Claim::new(owner.to_owned(), credits, ts_unix_ms);
     let line = format!("{}\n", serde_json::to_string(&claim).expect("claim"));
     std::fs::write(board_path(ledger), line).expect("plant a claim");
 }
@@ -148,7 +144,9 @@ pub(super) fn claims_on_disk(ledger: &Path) -> Vec<Claim> {
 
 pub(super) fn assert_the_heartbeat_exits_with_the_last_handle(path: &Path, timing: Timing) {
     let ledger = open_timed(path, timing);
-    let held = ledger.reserve(3, 10).expect("reservation");
+    let held = ledger
+        .reserve(crate::Credits::new(3), crate::Credits::new(10))
+        .expect("reservation");
     let running = Arc::clone(&ledger.inner.heartbeat);
     let inner = Arc::downgrade(&ledger.inner);
     assert!(running.load(Ordering::Acquire), "the reservation starts it");

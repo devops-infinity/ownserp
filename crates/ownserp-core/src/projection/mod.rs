@@ -11,7 +11,7 @@ pub(crate) use items::{
     patents, places, research_hits, resolved_links, reviews, scholar, shopping, suggestions,
     videos,
 };
-pub(crate) use sections::{PageWindow, ScrapeLists, scrape_window};
+pub(crate) use sections::{PageWindow, ScrapeLists, ScrapeRequest, scrape_window};
 pub(crate) use sections::{SearchSections, search_sections};
 pub(crate) use unmapped::{add_unmapped_fields, add_unmapped_page_fields};
 

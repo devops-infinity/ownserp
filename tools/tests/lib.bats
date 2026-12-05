@@ -123,17 +123,6 @@ TOML
 	[ "$(cat "$BATS_TEST_TMPDIR/new/dir/kept.log")" = "output" ]
 }
 
-@test "gitleaks_has_dir_command tells a gitleaks with the dir command from an older one" {
-	mkdir -p "$BATS_TEST_TMPDIR/fake"
-	printf '#!/bin/sh\nprintf "Available Commands:\\n  detect      detect secrets\\n  dir         scan directories\\n  git         scan git\\n"\n' >"$BATS_TEST_TMPDIR/fake/gitleaks"
-	chmod +x "$BATS_TEST_TMPDIR/fake/gitleaks"
-	PATH="$BATS_TEST_TMPDIR/fake:$PATH" run call_library gitleaks_has_dir_command
-	[ "$status" -eq 0 ]
-	printf '#!/bin/sh\nprintf "Available Commands:\\n  detect      detect secrets\\n  protect     protect\\n"\n' >"$BATS_TEST_TMPDIR/fake/gitleaks"
-	PATH="$BATS_TEST_TMPDIR/fake:$PATH" run call_library gitleaks_has_dir_command
-	[ "$status" -ne 0 ]
-}
-
 suppression_repository() {
 	local days="$1" audit_ids="$2" repository_copy="$BATS_TEST_TMPDIR/suppressions/repo" id
 	mkdir -p "$repository_copy/tools" "$repository_copy/.cargo"
@@ -344,19 +333,12 @@ STUB
 	chmod +x "$BATS_TEST_TMPDIR/fake/gitleaks"
 }
 
-@test "the pre-commit hook scans staged files with gitleaks git when the dir command exists" {
+@test "the pre-commit hook scans the staged files with gitleaks git" {
 	hook_gitleaks 0 'Available Commands:\n  dir         scan directories\n  git         scan git\n'
 	PATH="$BATS_TEST_TMPDIR/fake:$PATH" run "$REPO/.githooks/pre-commit"
 	[ "$status" -eq 0 ]
 	[[ "$output" == *"staged secret scan clean"* ]]
 	grep -q '^gitleaks git --staged --redact ' "$BATS_TEST_TMPDIR/gitleaks.log"
-}
-
-@test "the pre-commit hook falls back to gitleaks protect for an older gitleaks" {
-	hook_gitleaks 0 'Available Commands:\n  detect      detect\n  protect     protect\n'
-	PATH="$BATS_TEST_TMPDIR/fake:$PATH" run "$REPO/.githooks/pre-commit"
-	[ "$status" -eq 0 ]
-	grep -q '^gitleaks protect --staged --redact ' "$BATS_TEST_TMPDIR/gitleaks.log"
 }
 
 @test "the pre-commit hook reports a staged credential when gitleaks finds one" {
@@ -427,6 +409,9 @@ STUB
 	[ -d "$TMPDIR" ]
 	[ "$(env | grep -c '^TMPDIR=')" -eq 1 ]
 	env | grep -qx "TMPDIR=$BATS_TEST_TMPDIR/scratch"
+	env | grep -qx 'GIT_CONFIG_GLOBAL=/dev/null'
+	env | grep -qx 'GIT_CONFIG_NOSYSTEM=1'
+	env | grep -qx 'RUSTUP_AUTO_INSTALL=0'
 }
 
 @test "list_installer_checksums leaves no empty line in the list that dist ends with one" {
@@ -441,4 +426,282 @@ STUB
 	run grep -n '^[[:space:]]*$' "$dir/sha256.sum"
 	[ "$status" -eq 1 ]
 	[ ! -e "$dir/sha256.sum.bak" ]
+}
+
+@test "shell_command quotes each word so the line runs again as written" {
+	run call_library shell_command /opt/my tools/set-up-machine.sh --binary "a b"
+	[ "$status" -eq 0 ]
+	[ "$output" = '/opt/my tools/set-up-machine.sh --binary a\ b' ]
+}
+
+@test "absolute_path joins a relative path to its base and keeps an absolute one" {
+	run call_library absolute_path ./bin /home/me/
+	[ "$output" = "/home/me/bin" ]
+	run call_library absolute_path /opt/bin/ /home/me
+	[ "$output" = "/opt/bin" ]
+	run call_library absolute_path / /home/me
+	[ "$output" = "/" ]
+}
+
+@test "with_timeout passes the exit status through and command_timed_out knows a stopped command" {
+	run call_library with_timeout 5 sh -c 'exit 7'
+	[ "$status" -eq 7 ]
+	run call_library command_timed_out 124
+	[ "$status" -eq 0 ]
+	run call_library command_timed_out 137
+	[ "$status" -eq 0 ]
+	run call_library command_timed_out 1
+	[ "$status" -eq 1 ]
+}
+
+@test "require_tool builds the install hint itself when none is given" {
+	run call_library require_tool nosuchtool-for-ownserp
+	[ "$status" -eq 1 ]
+	[[ "$output" == *"nosuchtool-for-ownserp is not installed; "* ]]
+	run call_library require_tool nosuchtool-for-ownserp "do it by hand"
+	[ "$status" -eq 1 ]
+	[[ "$output" == *"nosuchtool-for-ownserp is not installed; do it by hand"* ]]
+}
+
+@test "install_hint sends cargo to rustup, a cargo tool to cargo install, and ruff to both of its installers" {
+	[ "$(call_library install_hint cargo)" = "install Rust from https://rustup.rs" ]
+	[ "$(call_library install_hint cargo-nextest)" = "run: cargo install --locked cargo-nextest" ]
+	[ "$(call_library install_hint ruff Darwin)" = "run: brew install ruff, or: uv tool install ruff" ]
+	[ "$(call_library install_hint ruff Linux)" = "run: brew install ruff, or: uv tool install ruff" ]
+	[ "$(call_library install_hint gitleaks Linux)" = "install a release from https://github.com/gitleaks/gitleaks/releases" ]
+}
+
+@test "install_hint names the package manager of the system and its package name" {
+	local bare="$BATS_TEST_TMPDIR/bare"
+	link_tools "$bare" uname
+	fake_tool apt-get 'exit 0'
+	run env PATH="$FAKE_BIN:$bare" "$BASH" -c 'source "$1/tools/lib.sh"; install_hint bats Linux; install_hint python3 Linux' _ "$REPO"
+	[ "${lines[0]}" = "run: sudo apt install bats" ]
+	[ "${lines[1]}" = "run: sudo apt install python3" ]
+	rm "$FAKE_BIN/apt-get"
+	fake_tool dnf 'exit 0'
+	run env PATH="$FAKE_BIN:$bare" "$BASH" -c 'source "$1/tools/lib.sh"; install_hint shellcheck Linux' _ "$REPO"
+	[ "$output" = "run: sudo dnf install ShellCheck" ]
+	rm "$FAKE_BIN/dnf"
+	run env PATH="$FAKE_BIN:$bare" "$BASH" -c 'source "$1/tools/lib.sh"; install_hint jq Linux' _ "$REPO"
+	[ "$output" = "install jq with your package manager or from its website" ]
+}
+
+@test "install_hint on a Mac without Homebrew says how to get it" {
+	local bare="$BATS_TEST_TMPDIR/bare"
+	link_tools "$bare" uname
+	run env PATH="$bare" "$BASH" -c 'source "$1/tools/lib.sh"; install_hint python3 Darwin' _ "$REPO"
+	[ "$output" = "install Homebrew from https://brew.sh, then run: brew install python" ]
+	fake_tool brew 'exit 0'
+	run env PATH="$FAKE_BIN:$bare" "$BASH" -c 'source "$1/tools/lib.sh"; install_hint bats Darwin; install_hint coreutils Darwin' _ "$REPO"
+	[ "${lines[0]}" = "run: brew install bats-core" ]
+	[ "${lines[1]}" = "run: brew install coreutils" ]
+}
+
+@test "require_minimum_version holds each gate tool at its floor and names what it found" {
+	run call_library require_minimum_version python3 "Python 3.11.0"
+	[ "$status" -eq 0 ]
+	run call_library require_minimum_version python3 "Python 3.10.14"
+	[ "$status" -eq 1 ]
+	[[ "$output" == *"python3 3.11 or newer is required, found 3.10.14"* ]]
+	run call_library require_minimum_version jq "jq-1.5"
+	[[ "$output" == *"jq 1.6 or newer is required, found 1.5"* ]]
+	run call_library require_minimum_version gitleaks "v8.18.4"
+	[[ "$output" == *"gitleaks 8.19.0 or newer is required, found 8.18.4"* ]]
+	run call_library require_minimum_version cargo-nextest "cargo-nextest 0.9.149 (abc 2026-01-01)"
+	[[ "$output" == *"cargo-nextest 0.9.150 or newer is required, found 0.9.149; run: cargo install --locked cargo-nextest"* ]]
+	run call_library require_minimum_version gitleaks "no version here"
+	[ "$status" -eq 1 ]
+	[[ "$output" == *"found no version number"* ]]
+	run call_library require_minimum_version shfmt "3.0.0"
+	[ "$status" -eq 1 ]
+	[[ "$output" == *"no minimum version is set for shfmt"* ]]
+}
+
+@test "require_build_limit accepts a whole number or off and exits 2 on anything else" {
+	run call_library require_build_limit 0
+	[ "$status" -eq 0 ]
+	run call_library require_build_limit off
+	[ "$status" -eq 0 ]
+	run call_library require_build_limit lots
+	[ "$status" -eq 2 ]
+	[[ "$output" == *"--build-limit-gb must be a whole number of gigabytes or off (default 200), got: lots"* ]]
+	run call_library require_build_limit -1
+	[ "$status" -eq 2 ]
+}
+
+@test "gate_record_verdict records only a clean tree that did not change during the gate" {
+	[ "$(call_library gate_record_verdict tree "" tree "")" = "record" ]
+	[ "$(call_library gate_record_verdict tree " M file" tree " M file")" = "uncommitted" ]
+	[ "$(call_library gate_record_verdict tree "" other "")" = "changed" ]
+	[ "$(call_library gate_record_verdict tree "" tree "?? new")" = "changed" ]
+	[ "$(call_library gate_record_verdict tree "" "" "")" = "changed" ]
+}
+
+@test "gate_pass_recorded accepts a fresh pass of a named mode for HEAD's tree only" {
+	local root="$BATS_TEST_TMPDIR/recorded" tree now
+	mkdir -p "$root"
+	commit_all "$root"
+	tree="$(git -C "$root" rev-parse 'HEAD^{tree}')"
+	now="$(date +%s)"
+	run call_library gate_pass_recorded "$root" strict
+	[ "$status" -eq 1 ]
+	printf '%s %s strict\n' "$tree" "$now" >"$root/.git/ownserp-gate-passed"
+	run call_library gate_pass_recorded "$root" strict
+	[ "$status" -eq 0 ]
+	printf '%s %s plain\n' "$tree" "$now" >"$root/.git/ownserp-gate-passed"
+	run call_library gate_pass_recorded "$root" strict
+	[ "$status" -eq 1 ]
+	run call_library gate_pass_recorded "$root" strict plain
+	[ "$status" -eq 0 ]
+	printf '%s %s strict\n' "$tree" "$((now - 90000))" >"$root/.git/ownserp-gate-passed"
+	run call_library gate_pass_recorded "$root" strict
+	[ "$status" -eq 1 ]
+	printf '%s %s strict\n' "$tree" "$((now + 90000))" >"$root/.git/ownserp-gate-passed"
+	run call_library gate_pass_recorded "$root" strict
+	[ "$status" -eq 1 ]
+	printf '0000000000000000000000000000000000000000 %s strict\n' "$now" >"$root/.git/ownserp-gate-passed"
+	run call_library gate_pass_recorded "$root" strict
+	[ "$status" -eq 1 ]
+	run call_library gate_pass_recorded "$BATS_TEST_TMPDIR" strict
+	[ "$status" -eq 1 ]
+}
+
+@test "step_already_passed accepts only the same key within a day, and record_step_pass writes it" {
+	local record="$BATS_TEST_TMPDIR/passes/lint"
+	run call_library step_already_passed "$record" key
+	[ "$status" -eq 1 ]
+	call_library record_step_pass "$record" key
+	run call_library step_already_passed "$record" key
+	[ "$status" -eq 0 ]
+	run call_library step_already_passed "$record" other
+	[ "$status" -eq 1 ]
+	run call_library step_already_passed "$record" ""
+	[ "$status" -eq 1 ]
+	printf 'key %s\n' "$(($(date +%s) - 90000))" >"$record"
+	run call_library step_already_passed "$record" key
+	[ "$status" -eq 1 ]
+}
+
+@test "gate_reads_path counts the source and the docs the tests read, and leaves out other documentation" {
+	local path
+	for path in crates/ownserp-core/src/lib.rs tools/verify.sh skills/ownserp/SKILL.md README.md docs/tools.md docs/configuration.md docs/troubleshooting.md Cargo.toml deny.toml; do
+		call_library gate_reads_path "$path"
+	done
+	for path in CHANGELOG.md docs/operations.md RELEASING.md SUPPORT.md; do
+		run call_library gate_reads_path "$path"
+		[ "$status" -eq 1 ]
+	done
+}
+
+@test "existing_tag_advice gives every tag state a next step and offers deletion only for a tag not known to be released" {
+	local origin_state head want
+	for origin_state in same absent different unknown; do
+		for head in aaaaaaaaaaaaaaaa bbbbbbbbbbbbbbbb; do
+			run call_library existing_tag_advice v1.2.3 aaaaaaaaaaaaaaaa "$head" "$origin_state"
+			[ "$status" -eq 0 ]
+			[[ "$output" == "tag v1.2.3 already exists at aaaaaaaaaaaa"* ]]
+			case "$origin_state:$head" in
+			same:aaaa*) want="so it is released" ;;
+			same:bbbb*) want="run git pull, or prepare a new version" ;;
+			absent:aaaa*) want="push it with: git push origin v1.2.3" ;;
+			absent:bbbb*) want="which is not HEAD, and is not on origin" ;;
+			different:*) want="git tag -d v1.2.3 && git fetch --tags" ;;
+			unknown:*) want="git ls-remote --tags origin v1.2.3" ;;
+			esac
+			[[ "$output" == *"$want"* ]]
+			if [[ "$origin_state" == same ]]; then
+				[[ "$output" != *"git tag -d"* ]]
+			else
+				[[ "$output" == *"git tag -d v1.2.3"* ]]
+			fi
+		done
+	done
+}
+
+@test "require_install_directory refuses an unwritable folder and a folder named ownserp, and creates nothing" {
+	local base="$BATS_TEST_TMPDIR/install"
+	mkdir -p "$base/locked" "$base/taken/ownserp"
+	run call_library require_install_directory "$base/new/bin"
+	[ "$status" -eq 0 ]
+	[ ! -e "$base/new" ]
+	run call_library require_install_directory "$base/taken"
+	[ "$status" -eq 1 ]
+	[[ "$output" == *"$base/taken/ownserp is a folder, so no binary can be installed there; move that folder away, or pass --dir with a folder you own"* ]]
+	if [ "$(id -u)" -ne 0 ]; then
+		chmod 500 "$base/locked"
+		run call_library require_install_directory "$base/locked/bin"
+		chmod 755 "$base/locked"
+		[ "$status" -eq 1 ]
+		[[ "$output" == *"cannot write to $base/locked/bin; pass --dir with a folder you own"* ]]
+	fi
+	run call_library require_install_directory "$base/taken" "set OWNSERP_INSTALL_DIR to a folder you own"
+	[[ "$output" == *"or set OWNSERP_INSTALL_DIR to a folder you own"* ]]
+}
+
+@test "install_binary stages the binary, checks --version, and replaces the old one" {
+	local built="$BATS_TEST_TMPDIR/built/ownserp" install="$BATS_TEST_TMPDIR/bin"
+	mkdir -p "${built%/*}" "$install"
+	printf '#!/bin/sh\necho ownserp 9.9.9\n' >"$built"
+	chmod +x "$built"
+	printf 'old\n' >"$install/ownserp"
+	run call_library install_binary "$built" "$install"
+	[ "$status" -eq 0 ]
+	[[ "$output" == *"installed ownserp 9.9.9 to $install/ownserp"* ]]
+	[ "$("$install/ownserp")" = "ownserp 9.9.9" ]
+	[ -z "$(find "$install" -name '.ownserp.new.*')" ]
+	run call_library install_binary "$BATS_TEST_TMPDIR/missing/ownserp" "$install"
+	[ "$status" -eq 1 ]
+	[[ "$output" == *"the build did not produce $BATS_TEST_TMPDIR/missing/ownserp"*"CARGO_BUILD_TARGET"* ]]
+}
+
+@test "install_binary stops a binary that hangs on --version and keeps the old one" {
+	local built="$BATS_TEST_TMPDIR/built/ownserp" install="$BATS_TEST_TMPDIR/bin"
+	mkdir -p "${built%/*}" "$install"
+	printf '#!/bin/sh\necho ownserp 9.9.9\n' >"$built"
+	chmod +x "$built"
+	printf 'old\n' >"$install/ownserp"
+	export TIMEOUT_LOG="$BATS_TEST_TMPDIR/timeout.log"
+	fake_tool timeout 'echo "$*" >>"$TIMEOUT_LOG"; exit 124'
+	PATH="$FAKE_BIN:$PATH" run call_library install_binary "$built" "$install"
+	[ "$status" -eq 1 ]
+	[[ "$output" == *"the new binary did not answer --version within 30 seconds, so $install/ownserp was left as it was"* ]]
+	grep -q '^--kill-after=10s 30s .*/\.ownserp\.new\.[A-Za-z0-9]* --version$' "$TIMEOUT_LOG"
+	[ "$(<"$install/ownserp")" = "old" ]
+	[ -z "$(find "$install" -name '.ownserp.new.*')" ]
+}
+
+@test "warn_unless_first_on_path warns when the folder is not on PATH or another ownserp comes first" {
+	local install="$BATS_TEST_TMPDIR/bin"
+	mkdir -p "$install"
+	printf '#!/bin/sh\n' >"$install/ownserp"
+	chmod +x "$install/ownserp"
+	PATH="$install:/usr/bin:/bin" run call_library warn_unless_first_on_path "$install"
+	[ "$status" -eq 0 ]
+	[ -z "$output" ]
+	PATH="/usr/bin:/bin" run call_library warn_unless_first_on_path "$install"
+	[[ "$output" == *"$install is not on PATH; add this line to your shell profile: export PATH=\"$install:\$PATH\""* ]]
+	fake_tool ownserp 'exit 0'
+	PATH="$FAKE_BIN:$install:/usr/bin:/bin" run call_library warn_unless_first_on_path "$install"
+	[[ "$output" == *"the shell runs $FAKE_BIN/ownserp, not $install/ownserp"* ]]
+}
+
+@test "a timed command inside a command substitution is stopped when that subshell is terminated" {
+	local work="$BATS_TEST_TMPDIR/timed" waited=0 outer exit_code=0
+	mkdir -p "$work"
+	fake_tool timeout 'shift 2
+exec "$@"'
+	# shellcheck disable=SC2016 # the child bash expands these, not this shell
+	PATH="$FAKE_BIN:$PATH" "$BASH" -c 'source "$1/tools/lib.sh"; set -e; answer="$(printf "%s\n" "$BASHPID" >"$2/subshell.pid"; with_timeout 30 sh -c "echo \$\$ >\"$2/child.pid\"; exec sleep 30")"' _ "$REPO" "$work" 3>&- &
+	outer=$!
+	while { [ ! -s "$work/child.pid" ] || [ ! -s "$work/subshell.pid" ]; } && [ "$waited" -lt 100 ]; do
+		sleep 0.1
+		waited=$((waited + 1))
+	done
+	[ -s "$work/child.pid" ]
+	kill -TERM "$(<"$work/subshell.pid")"
+	wait "$outer" || exit_code=$?
+	[ "$exit_code" -ne 0 ]
+	run kill -0 "$(<"$work/child.pid")"
+	[ "$status" -ne 0 ]
 }

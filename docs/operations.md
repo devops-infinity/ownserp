@@ -10,11 +10,11 @@ How to run OwnSERP, what each HTTP route does, the limits the server holds, the 
 ownserp serve
 ```
 
-An MCP client starts this command and talks over standard input and output. `ownserp mcp-config --client <client>` prints the entry for Claude Code, Claude Desktop, Codex, Cursor, VS Code, Windsurf, Zed, or Command Code. `--write` merges it into the client's config file instead, for Codex, Command Code, Claude Desktop, and Cursor, and `--scope user` or `--scope project` picks the user's file or the current folder's.
+An MCP client starts this command and talks over standard input and output. `ownserp mcp-config --client <client>` prints the entry for Claude Code, Claude Desktop, Codex, Cursor, VS Code, Windsurf, Zed, or Command Code. `--write` merges it into the client's config file instead, for Codex, Command Code, Claude Desktop, and Cursor, `--only-if-missing` keeps an entry of that name that is already there, and `--scope user` or `--scope project` picks the user's file or the current folder's.
 
 ### The agent skill at startup
 
-Before it serves, over stdio or HTTP, `ownserp serve` writes the built-in skill into the user skills folder of each client it finds under the home folder: `~/.claude/skills/ownserp` when `~/.claude` exists, `~/.agents/skills/ownserp` when `~/.agents` or `~/.codex` exists, and `~/.commandcode/skills/ownserp` when `~/.commandcode` exists. It installs a missing copy, replaces a copy that differs from this build, and keeps a copy that a newer ownserp build wrote, with a warning. An install or a replacement is logged, and a failure is a warning that does not stop the server. `ownserp skill auto-install off` turns this off; `docs/configuration.md` covers the switch.
+Before it serves, over stdio or HTTP, `ownserp serve` writes the built-in skill into the user skills folder of each client it finds under the home folder: `~/.claude/skills/ownserp` when `~/.claude` exists, `~/.agents/skills/ownserp` when `~/.agents` or `~/.codex` exists, and `~/.commandcode/skills/ownserp` when `~/.commandcode` exists. It installs a missing copy, replaces a copy that differs from this build, keeps a copy that a newer ownserp build wrote, with a warning, and leaves a copy that is a symbolic link alone, with an info line. An install or a replacement is logged, and a failure is a warning that does not stop the server. A folder it cannot write is a warning that names the fix: fix the folder permissions, or run `ownserp skill auto-install off`. A project copy in the folder serve starts in that differs from this build is a warning that names `ownserp skill install --tool <client> --scope project --force`. `ownserp skill auto-install off` turns this off; `docs/configuration.md` covers the switch.
 
 ### Streamable HTTP
 
@@ -91,9 +91,9 @@ The open routes take no token and skip the `Host` and `Origin` checks:
 
 Every other route passes these checks, in this order:
 
-1. A request that carries an `Origin` header is refused with `403` and `ownserp.origin_refused`. Browsers send `Origin`, so the server never answers a web page.
+1. A request that carries an `Origin` header, or a `Sec-Fetch-Site` header other than `same-origin` or `none`, is refused with `403` and `ownserp.origin_refused`. Browsers send both, so the server never answers a web page.
 2. A `Host` header that is not on the allowed list is refused with `403` and `ownserp.host_refused`. So is a missing, malformed, or repeated `Host`.
-3. Unless `require_token` is off with no token configured, a missing, wrong, expired, or revoked token is refused with `401` and `ownserp.unauthorized`, plus `WWW-Authenticate: Bearer`. The four cases get the same answer. A locked address that sends no correct token gets `429` with `ownserp.auth_rate_limited`, except that a wrong store-shaped token still gets `401`. See Lockout below.
+3. Unless `require_token` is off with no token configured, a missing, wrong, expired, or revoked token is refused with `401` and `ownserp.unauthorized`, plus `WWW-Authenticate: Bearer`, with `error="invalid_token"` when a token was sent. The four cases get the same answer. A malformed or repeated `Authorization` header is refused with `400`, `ownserp.bad_request`, and `WWW-Authenticate: Bearer error="invalid_request"`, and never counts toward the lockout. While the token store is unreadable, a store-shaped token gets `503` with `ownserp.token_store_unreadable` and `Retry-After`. A locked address that sends no correct token gets `429` with `ownserp.auth_rate_limited`, except that a wrong store-shaped token still gets `401`. See Lockout below.
 4. A caller past its rate limit is refused with `429` and `ownserp.rate_limited`, plus a `Retry-After` header. See Rate limit below. `/metrics` is not rate limited.
 5. When the server is full, the request is refused with `503` and `ownserp.busy`, plus `Retry-After: 1`.
 
@@ -103,7 +103,7 @@ The protected routes:
 - `/v1/<tool>`, `GET /v1/tools`, `GET /v1/tools/<tool>`, `GET /v1/capabilities`, `GET /v1/skill`, and `GET /v1/openapi.json` are the REST surface. `docs/tools.md` describes them.
 - Every other path is the MCP endpoint.
 
-Every answer carries `X-Content-Type-Options: nosniff`, `Cache-Control: no-store`, `X-Frame-Options: DENY`, and `Referrer-Policy: no-referrer`. Every request gets an `X-Request-Id` answer header. A client may send its own `X-Request-Id` of 1 to 128 letters, digits, `-`, `_`, or `.`, and the server keeps it. A `traceparent` header is read, and its trace id goes into the audit line; an MCP tool result echoes it in `_meta` with a new span id.
+Every answer carries `X-Content-Type-Options: nosniff`, `Cache-Control: no-store`, `X-Frame-Options: DENY`, and `Referrer-Policy: no-referrer`. Every request gets an `X-Request-Id` answer header that holds a UUIDv7. A client may send its own `X-Request-Id`, and the server keeps it, in lowercase, only when it is a UUID; any other value is replaced, and the log keeps it as `client_request_id`. Every problem body names the same id in `instance` as `urn:uuid:<id>`. A `traceparent` header is read, and its trace id goes into the audit line; an MCP tool result echoes it in `_meta` with a new span id.
 
 Other answer headers:
 
@@ -114,11 +114,15 @@ Other answer headers:
 
 A wrong method on `/healthz`, `/startupz`, `/readyz`, or `/metrics` answers `405` with `Allow: GET, HEAD` and a problem body with `ownserp.bad_request`.
 
+On the MCP endpoint, an `MCP-Protocol-Version` header the server does not serve answers `400` with a `supportedVersions` list. A plain-text refusal from the MCP transport, such as a wrong method or a missing session, arrives as `application/problem+json` with its `Allow`, `Retry-After`, or `WWW-Authenticate` header kept; a JSON-RPC error stays JSON-RPC.
+
+Every early refusal (`400`, `405`, `406`, `408`, `413`, and `415`) writes an audit line, as a dispatched call does, with outcome `ownserp.bad_request`.
+
 ## Request limits
 
 - 256 connections at once. A client address may hold 16 of them. IPv6 addresses in one `/64` count as one address. The client address is the TCP peer address of the connection. Loopback peers are exempt from the per-address cap. Behind NAT, every client that leaves through one gateway shares one address, and with Docker's default bridge every outside client can arrive from the bridge gateway, so all of them share these 16 connections; publish the port with host networking, or give each heavy client its own address, when that is too few.
 - A connection over a cap is answered `503` with `ownserp.busy` and closed.
-- The request headers must arrive within 10 seconds, and the body within 30 seconds.
+- The request headers must arrive within 10 seconds, and the body within 30 seconds. A body that misses its deadline answers `408`, and a body cut off mid-frame answers `400` asking for a complete JSON body.
 - On a keep-alive connection the 10 second header timer starts again when an answer is flushed. A connection that then sends nothing is closed 10 seconds later.
 - A connection older than 10 minutes is closed after its next answer, which carries `Connection: close`.
 - A body may be at most 1 MiB. A larger body answers `413`, over REST and MCP, with or without a `Content-Length` header.
@@ -126,6 +130,7 @@ A wrong method on `/healthz`, `/startupz`, `/readyz`, or `/metrics` answers `405
 - A connection whose client stops reading for 30 seconds is closed.
 - One tool call may take `request_timeout_secs` times 3 attempts, plus 1.25 seconds of backoff: 91.25 seconds with the default. `resolve` waits at least 90 seconds per attempt.
 - Over HTTP, a request that runs 10 seconds past the longest tool deadline is answered `504` with `ownserp.deadline_exceeded`.
+- When the async runtime makes no progress for 60 seconds, the process logs an error and exits with code 75, so its supervisor restarts it.
 
 ## Lockout
 
@@ -156,12 +161,12 @@ An HTTP server can give each bearer token its own tools and limits through `call
 
 - Each key under `callers` is a bearer token name: a store token from `ownserp token list`, or a static token name from `OWNSERP_BEARER_TOKENS` or the bearer token file. A name no token has is refused.
 - `tools` lists the only tools the caller may see and call. Leave it out to allow every enabled tool. An empty list or an unknown tool name is refused, and so is a list whose every tool this server keeps off through `allowed_tools` or `enable_batch`. `research` checks the same list, and `allowed_tools`, for each search and page read it makes: it leaves out an angle the caller may not call with an `angles_not_allowed` note, reads no page with a `reads_not_allowed` note when `scrape` is not allowed, and fails with the refusal that search tool would get when no angle is left.
-- `callsPerMinute` (1 to 100000), `callsPerDay` (1 to 10000000), and `creditsPerDay` (1 to 1000000000) cap the caller's tool calls and the credits its calls spend. Leave one out for no limit. A minute or a day window starts with the caller's first call and starts again once it has passed. Before a call runs, `creditsPerDay` holds the most that call can spend against the caller's day: its price, 10 credits for `scrape`, the sum of its queries for `batch`, and for `research` its searches plus 10 credits per page read, the plan's `reservedCredits`. A call whose hold, added to the credits spent and the holds of the caller's calls still running, would pass the cap is refused, so the day's total never passes `creditsPerDay`. When the call ends, its hold is replaced by what it spent: the `cost.credits` of its answer, or, for a failure that may have been billed, its hold. For a single call that hold is the estimate its ledger row counts; a failed `research` run counts its whole hold. A refusal caused only by calls still running gives a wait of 5 seconds; otherwise the wait runs to the end of the day window.
+- `callsPerMinute` (1 to 100000), `callsPerDay` (1 to 10000000), and `creditsPerDay` (1 to 1000000000) cap the caller's tool calls and the credits its calls spend. Leave one out for no limit. A minute or a day window starts with the caller's first call and starts again once it has passed. Before a call runs, `creditsPerDay` holds the most that call can spend against the caller's day: its price, 10 credits for `scrape`, the sum of its queries for `batch`, and for `research` its searches plus 10 credits per page read, the plan's `reservedCredits`. A call whose hold, added to the credits spent and the holds of the caller's calls still running, would pass the cap is refused, so the day's total never passes `creditsPerDay`. When the call ends, its hold is replaced by what it spent: the `cost.credits` of its answer, or, for a failure that may have been billed, its hold. For a single call that hold is the estimate its ledger row counts; a failed `research` run counts its whole hold. A refusal caused only by calls still running gives a wait of 5 seconds; otherwise the wait runs to the end of the window, and the message says the window opens again in that many seconds. A call whose hold alone passes `creditsPerDay` can never run, so it answers `ownserp.caller_refused` (REST `403`, not retryable), names a cheaper call such as `research` with `maxPages: 0`, and is hidden from the caller's tool list. `research` holds no page reads for a caller whose `tools` leaves out `scrape`.
 - A caller with no entry, and stdio, have no caller limits.
 - `tools/list`, `GET /v1/tools`, `GET /v1/tools/<tool>`, `GET /v1/capabilities`, and `GET /v1/openapi.json` show only the caller's tools. A call to another tool answers `ownserp.caller_refused` (REST `403`). A call past a window answers `ownserp.caller_rate_limited` (REST `429`) with `retryAfterSecs` and `Retry-After` set to the seconds until the window opens.
 - Each server process counts the windows in memory. They start again when it restarts, and two servers on one ledger count apart. The session budget stays the cap on what all callers spend together.
 - The file must be owner-only (`chmod 600`), owned by the user that runs the server, not a link, and at most 64 KiB, as the bearer token file is. A missing file means no policy.
-- `serve --http` refuses to start with `ownserp.config_error` when the file does not parse or breaks a rule above. A running server checks the file at most once a second and loads it again when it changed. A changed file that fails to load keeps the last good copy in use and logs a warning at most once a minute.
+- `serve --http` refuses to start with `ownserp.config_error` when the file does not parse or breaks a rule above. A running server checks the file once a second in the background, off the request path, and loads it again when it changed or when the token store changed, so a removed token that the file names fails the reload. A changed file that fails to load keeps the last good copy in use and logs a warning at most once a minute. `ownserp token remove` warns when `callers.json` names the token, and gives the exact edit.
 - `ownserp doctor` notes where the file is and which callers it names, and lists a broken file as a problem with `--http` and as a warning without it.
 
 ## Logs and the audit line
@@ -171,7 +176,7 @@ All logs go to standard error. `docs/configuration.md` covers the level and the 
 Each HTTP request runs in a span with `request_id`, `method`, `path`, `client`, and `caller`. Every tool call, on every surface, writes one line under the target `ownserp::audit` at `info`:
 
 ```text
-INFO ownserp::audit: tool call surface="http" caller="ci" tool="search" outcome="ok" duration_ms=412 arguments=num,q request_id="18c2f0a1-3" trace_id="" span_id=""
+INFO ownserp::audit: tool call surface="http" caller="ci" tool="search" outcome="ok" duration_ms=412 arguments=num,q request_id="019aea3c-7d1e-7c2a-9b44-3f0e5d2a1c88" trace_id="" span_id=""
 ```
 
 - `surface` is `stdio`, `http`, `rest`, or `cli`.
@@ -187,6 +192,7 @@ A refused connection is logged at most once every 10 seconds, and a `503` from `
 
 - `calls`, `errors`, and `inflight`: tool calls served, failed, and running.
 - `byTool`: calls per tool.
+- `tasks`: MCP tasks `running` and `kept` (running or finished, not yet expired), and `progressDropped`, the progress notifications dropped because a slow client fell behind.
 - `routes`: per route, `requests`, `latencyMsSum`, and `latencyMsMax`. `/v1/capabilities`, `/v1/skill`, and `/v1/tools/{name}` each have their own row.
 - `statusClasses`: answers counted by `1xx` to `5xx`.
 - `refusedConnections`: `overCap`, `perIpCap`, `headerTimeout`, `unanswered`, and `writeTimeout`.
@@ -195,9 +201,10 @@ A refused connection is logged at most once every 10 seconds, and a `503` from `
 - `callers`: per token name, `requests`, `refused`, and `toolCalls`. `refused` counts every `429` and `503` the caller got, the rate limit included.
 - `readiness`: `ready`, and `problem` with the full error body when not ready.
 - `ledger`: `healthy`, `stale` (`true` when the totals are the last known snapshot or the budget could not be read with the other processes' claims; the second case is logged at most once a minute), `calls` (ledger rows, leaving out `abandoned` and `rows_lost` marker rows), `creditsSpent`, `tokensServed`, `tokensSaved`, `cacheHits`, `queued`, `queuedOldestSecs`, `lost`, `lostCredits`, and `reservations`. With a budget set it adds `budgetCredits`, `budgetRemaining`, `budgetHeldHere` (credits held by calls in flight in this process), and `budgetHeldElsewhere` (credits held by live claims of other processes on the same ledger). `budgetRemaining` subtracts the recorded credits, both held amounts, and the expired claims of other processes. Ledger file figures are reused for one second; a failed read is not reused.
-- `ledger.reservations`: the reservation file's `state`, `absent`, `healthy`, or `damaged`. A healthy file adds `liveClaims`, `liveCredits`, `expiredClaims`, and `soonestExpirySecs`. A damaged one adds `reason` and `nextStep`.
+- `ledger.reservations`: the reservation file's `state`, `absent`, `healthy`, `damaged`, or `newer` (written by a newer ownserp build). A healthy file adds `liveClaims`, `liveCredits`, `expiredClaims`, and `soonestExpirySecs`. A damaged or newer one adds `reason` and `nextStep`.
+- `callerPolicy`: `null` without a `callers.json`; otherwise `reloadFailing`, `lastGoodAgeSecs`, `refusedCalls`, and `rateLimitedCalls`.
 
-Any valid token can read `/metrics`, so every caller sees the counts of every other caller.
+A token whose caller has an entry in `callers.json` gets `403` with `ownserp.caller_refused` from `/metrics`. Any other valid token can read it, and so sees the counts of every other caller.
 
 ## Readiness and shutdown
 
@@ -319,3 +326,14 @@ OWNSERP_BEARER_TOKEN_FILE=/etc/ownserp/tokens tools/smoke.sh http://127.0.0.1:87
 - When a probe fails, it prints the first 400 bytes of the answer, where the server puts its remedy. The failure line adds the first line curl printed on standard error, when there is one, such as a refused connection. It exits 0 when every check passes, 1 when one fails, and 2 on a bad command line.
 
 `ownserp doctor --http` checks the settings as `serve --http` would, without starting a server.
+
+## Removing ownserp from a machine
+
+1. Run `ownserp skill auto-install off`, so a client that starts `ownserp serve` again during the removal writes no new skill copy. Run `ownserp config delete-api-key` too, while the binary is still installed.
+2. Remove the `ownserp` entry from each AI tool: run `claude mcp remove ownserp --scope user` for Claude Code, and delete the `ownserp` entry from `~/.codex/config.toml` for Codex and from `~/.commandcode/mcp.json` for Command Code.
+3. Delete the skill copies: `~/.claude/skills/ownserp`, `~/.agents/skills/ownserp`, and `~/.commandcode/skills/ownserp`, and the build record `.ownserp-skill-build` in each of those skills folders. Do the same for any project where you ran `ownserp skill install --scope project`.
+4. Delete the switch file `skill-auto-install` in the config folder (`$XDG_CONFIG_HOME/ownserp`, or `~/.config/ownserp`).
+5. Delete the passage model folder `passage-model` in the data folder (`$XDG_DATA_HOME/ownserp`, or `~/.local/share/ownserp`).
+6. Delete the ledger folder, the folder that `ownserp config show` names as `ledger_dir`. This removes the spend history.
+7. Delete the token store `tokens.json` and `tokens.json.lock` in the config folder, or the file that `token_store` names, with `callers.json` and `profile.toml` beside it.
+8. Delete the binary: `~/.local/bin/ownserp` for a checkout install, or the copy `command -v ownserp` names.

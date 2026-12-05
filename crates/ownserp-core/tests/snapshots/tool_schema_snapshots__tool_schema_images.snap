@@ -22,6 +22,13 @@ expression: contract
       "MapViewport": {
         "type": "string"
       },
+      "ResultOrder": {
+        "type": "string",
+        "enum": [
+          "relevance",
+          "date"
+        ]
+      },
       "Preset": {
         "type": "string",
         "enum": [
@@ -268,6 +275,17 @@ expression: contract
         "maxLength": 10,
         "default": null
       },
+      "sort": {
+        "description": "relevance (default) keeps Google's order; date puts the newest dated results first and undated ones last, within this page.",
+        "anyOf": [
+          {
+            "$ref": "#/$defs/ResultOrder"
+          },
+          {
+            "type": "null"
+          }
+        ]
+      },
       "fields": {
         "description": "How much of each result to return; standard by default.",
         "anyOf": [
@@ -291,6 +309,11 @@ expression: contract
           }
         ],
         "default": null
+      },
+      "runOnceKey": {
+        "type": "string",
+        "pattern": "^[A-Za-z0-9._:-]{8,128}$",
+        "description": "A repeat with this key within 24 hours replays the answer at 0 credits."
       }
     },
     "additionalProperties": false
@@ -327,33 +350,25 @@ expression: contract
             "type": [
               "integer",
               "null"
-            ],
-            "format": "uint32",
-            "minimum": 0
+            ]
           },
           "imageHeight": {
             "type": [
               "integer",
               "null"
-            ],
-            "format": "uint32",
-            "minimum": 0
+            ]
           },
           "thumbnailWidth": {
             "type": [
               "integer",
               "null"
-            ],
-            "format": "uint32",
-            "minimum": 0
+            ]
           },
           "thumbnailHeight": {
             "type": [
               "integer",
               "null"
-            ],
-            "format": "uint32",
-            "minimum": 0
+            ]
           },
           "source": {
             "type": [
@@ -383,9 +398,7 @@ expression: contract
             "type": [
               "integer",
               "null"
-            ],
-            "format": "uint32",
-            "minimum": 0
+            ]
           },
           "truncated": {
             "type": [
@@ -399,28 +412,22 @@ expression: contract
         "type": "object",
         "properties": {
           "credits": {
-            "type": "integer",
-            "format": "uint32",
-            "minimum": 0
+            "type": "integer"
           },
           "usd": {
             "type": [
               "number",
               "null"
-            ],
-            "format": "double"
+            ]
           },
           "sessionCredits": {
-            "type": "integer",
-            "format": "uint64",
-            "minimum": 0
+            "type": "integer"
           },
           "sessionUsd": {
             "type": [
               "number",
               "null"
-            ],
-            "format": "double"
+            ]
           },
           "cacheHit": {
             "type": [
@@ -432,9 +439,7 @@ expression: contract
             "type": [
               "integer",
               "null"
-            ],
-            "format": "uint64",
-            "minimum": 0
+            ]
           }
         },
         "required": [

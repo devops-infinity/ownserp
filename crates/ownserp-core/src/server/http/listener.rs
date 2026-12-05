@@ -22,7 +22,7 @@ use tokio::time::Instant as TokioInstant;
 
 use super::auth::lockout_key;
 use super::metrics::{ConnectionRefusal, HttpMetrics};
-use super::{LogLimiter, release_slot, take_slot, unix_nanos};
+use super::{LogLimiter, mint_request_id, release_slot, take_slot};
 use crate::error::{Error, code};
 use crate::server::{lock, rest};
 
@@ -223,7 +223,7 @@ impl LimitedListener {
 }
 
 fn busy_refusal(message: &str) -> Vec<u8> {
-    let instance = format!("{:x}-c", unix_nanos());
+    let instance = mint_request_id();
     let error = Error::Refused {
         code: code::BUSY,
         message: message.to_owned(),

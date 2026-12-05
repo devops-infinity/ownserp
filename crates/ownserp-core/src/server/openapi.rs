@@ -21,7 +21,7 @@ const REQUIRED_BODY: &str =
 const OPTIONAL_BODY: &str = "The tool arguments as an uncompressed JSON object sent with Content-Type: application/json. An empty body counts as an empty object.";
 const TOOL_RESULT: &str = "The tool's structured result, or its text summary when the Accept header prefers text/markdown or text/plain.";
 const DEFINITION_KEYS: [&str; 2] = ["$defs", "definitions"];
-const TOOL_POST_STATUSES: [u16; 4] = [405, 406, 413, 415];
+const TOOL_POST_STATUSES: [u16; 6] = [405, 406, 408, 413, 415, 422];
 const TOOL_GET_STATUSES: [u16; 2] = [405, 406];
 const READ_STATUSES: [u16; 1] = [405];
 
@@ -232,6 +232,27 @@ fn read_operation(
     json!({ "get": operation })
 }
 
+fn tool_list_schema() -> Value {
+    json!({ "application/json": { "schema": {
+        "type": "object",
+        "required": ["data", "meta"],
+        "properties": {
+            "data": {
+                "type": "array",
+                "description": "One entry per enabled tool, the same entry GET /v1/tools/{name} answers.",
+                "items": { "type": "object" },
+            },
+            "meta": {
+                "type": "object",
+                "required": ["count"],
+                "properties": {
+                    "count": { "type": "integer", "minimum": 0, "description": "The number of entries in data." },
+                },
+            },
+        },
+    } } })
+}
+
 fn insert_meta_paths(paths: &mut Map<String, Value>) {
     let object = json!({ "application/json": { "schema": { "type": "object" } } });
     paths.insert(
@@ -239,7 +260,7 @@ fn insert_meta_paths(paths: &mut Map<String, Value>) {
         read_operation(
             "listTools",
             "List the enabled tools with their schemas and REST paths.",
-            object.clone(),
+            tool_list_schema(),
             None,
         ),
     );
@@ -271,7 +292,7 @@ fn insert_meta_paths(paths: &mut Map<String, Value>) {
         CAPABILITIES_PATH.to_owned(),
         read_operation(
             "capabilities",
-            "The server version, the price of each enabled tool, the budget and rate limits in force, the argument bounds, and the route map.",
+            "The price of each enabled tool, the budget and rate limits in force, the argument bounds, and the route map.",
             object,
             None,
         ),
@@ -420,7 +441,7 @@ fn problem_response_name(status: u16) -> &'static str {
     match status {
         401 => "Unauthorized",
         405 => "MethodNotAllowed",
-        429 | 503 => "RetryableProblem",
+        409 | 429 | 503 => "RetryableProblem",
         _ => "Problem",
     }
 }
@@ -473,7 +494,7 @@ fn problem_schema() -> Value {
             "title": { "type": "string" },
             "status": { "type": "integer" },
             "detail": { "type": "string" },
-            "instance": { "type": "string", "description": "The request id, echoed in the x-request-id header." },
+            "instance": { "type": "string", "description": "urn:uuid: followed by the request id, a UUID that the x-request-id header carries." },
             "code": { "type": "string", "description": "The stable ownserp error code." },
             "message": { "type": "string" },
             "remedy": { "type": "string" },
@@ -481,6 +502,24 @@ fn problem_schema() -> Value {
             "retryAfterSecs": { "type": "integer", "minimum": 1, "description": "Seconds to wait before a retry, the same value as the Retry-After header." },
             "upstreamStatus": { "type": "integer", "description": "The HTTP status the upstream search API answered, when the failure came from it." },
             "causes": { "type": "array", "items": { "type": "string" } },
+            "errors": {
+                "type": "array",
+                "description": "One entry per failing input: a 422 names the body field in pointer, a JSON Pointer in URI fragment form, and a 400 names the query parameter in parameter.",
+                "items": {
+                    "type": "object",
+                    "required": ["detail"],
+                    "properties": {
+                        "detail": { "type": "string" },
+                        "pointer": { "type": "string" },
+                        "parameter": { "type": "string" },
+                    },
+                },
+            },
+            "supportedVersions": {
+                "type": "array",
+                "description": "The MCP protocol versions this server serves, sent when MCP-Protocol-Version names another.",
+                "items": { "type": "string" },
+            },
             "nextCalls": {
                 "type": "array",
                 "description": "Tool calls that may help after this failure.",
@@ -767,7 +806,7 @@ mod tests {
         assert_eq!(paths["/v1/search"]["post"]["requestBody"]["required"], true);
         assert_eq!(paths["/v1/usage"]["post"]["requestBody"]["required"], false);
         let search = &paths["/v1/search"]["post"]["responses"];
-        for status in ["406", "413", "415"] {
+        for status in ["406", "408", "413", "415", "422"] {
             assert!(search[status].is_object(), "{status}");
         }
         assert!(search["200"]["content"]["text/plain"].is_object());
@@ -794,6 +833,37 @@ mod tests {
         assert!(
             unsupported.starts_with("Unsupported media type"),
             "{unsupported}"
+        );
+    }
+
+    #[test]
+    fn the_tool_list_is_described_as_data_with_a_count() {
+        let (document, _scratch) = enabled_document(true);
+        let schema = &document["paths"][TOOLS_PATH]["get"]["responses"]["200"]["content"]["application/json"]
+            ["schema"];
+        assert_eq!(schema["required"], json!(["data", "meta"]));
+        assert_eq!(schema["properties"]["data"]["type"], "array");
+        assert_eq!(
+            schema["properties"]["meta"]["properties"]["count"]["type"],
+            "integer"
+        );
+        let problem = &document["components"]["schemas"]["Problem"];
+        assert_eq!(
+            problem["properties"]["errors"]["items"]["required"],
+            json!(["detail"])
+        );
+        assert!(
+            problem["properties"]["instance"]["description"]
+                .as_str()
+                .is_some_and(|text| text.contains("urn:uuid:"))
+        );
+        let unprocessable =
+            document["paths"]["/v1/search"]["post"]["responses"]["422"]["description"]
+                .as_str()
+                .expect("422");
+        assert!(
+            unprocessable.starts_with("Unprocessable content"),
+            "{unprocessable}"
         );
     }
 

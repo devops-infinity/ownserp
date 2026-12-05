@@ -24,7 +24,9 @@ Do not report a vulnerability in a public issue, pull request, or discussion.
 
 ## Response
 
-The report gets a reply on its private thread. No fixed acknowledgement or disclosure timeline is promised. A fix ships in a release, and the release notes state what changed.
+The report gets a reply on its private thread within 3 days. A confirmed critical problem gets a fixed release within 7 days, and a high one within 30 days, counted from the confirmation. A lower one ships in the next planned release. The fix ships in a release, the release notes state what changed, and the advisory is published with it. When a fix needs more time, the thread says why and gives a new date.
+
+The dependencies are refreshed to their newest releases at least once a month, and at once when an advisory names one of them; `cargo audit` and `cargo deny` run in the gate before every push.
 
 ## Scope
 
@@ -39,7 +41,7 @@ In scope: the code in this repository. That covers:
 - The ledger, the arguments key, and the audit log.
 - The files the commands write or delete: `ownserp skill install`, the skill install that `ownserp serve` runs at startup, `ownserp skill auto-install`, `ownserp mcp-config --write`, `ownserp sbom --output`, and `ownserp audit rotate`, `audit remove`, and `audit clear-reservations`.
 - The response shaping that treats upstream text as untrusted data.
-- The release scripts and the release workflow in `.github/workflows/release.yml`.
+- The release scripts and the release workflow in `.github/workflows/release.yml`, and the local install scripts `tools/install-local.sh` and `tools/set-up-machine.sh`.
 
 Out of scope: the Serper.dev service and its own API, the MCP client and its model, the operating system keychain, and vulnerabilities in a third-party dependency, which belong to that dependency's own security process. An API key that leaked through a channel outside this server is handled at https://serper.dev/api-keys by revoking it there.
 

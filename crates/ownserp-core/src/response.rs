@@ -19,6 +19,18 @@ pub(crate) mod note {
     pub(crate) const READS_NOT_ALLOWED: &str = "reads_not_allowed";
     pub(crate) const RESEARCH_STOPPED: &str = "research_stopped";
     pub(crate) const ROUTED: &str = "routed";
+    pub(crate) const NO_RESULTS: &str = "no_results";
+    pub(crate) const DEFAULT_WINDOW: &str = "default_window";
+    pub(crate) const HIDDEN_TEXT: &str = "hidden_text";
+    pub(crate) const PAGE_EMPTY: &str = "page_empty";
+    pub(crate) const QUERY_LONG: &str = "query_long";
+    pub(crate) const DATE_FILTERED: &str = "date_filtered";
+    pub(crate) const SORT_WITHOUT_DATES: &str = "sort_without_dates";
+    pub(crate) const REPLAYED: &str = "replayed";
+    pub(crate) const PASSAGES_UNANSWERED: &str = "passages_unanswered";
+    pub(crate) const NO_NEXT_CALL: &str = "no_next_call";
+    pub(crate) const PAGES_BACKFILLED: &str = "pages_backfilled";
+    pub(crate) const PAGE_DATA_ADDED: &str = "page_data_added";
 }
 
 pub(crate) const NOTE_CODES: &[&str] = &[
@@ -36,6 +48,18 @@ pub(crate) const NOTE_CODES: &[&str] = &[
     note::READS_NOT_ALLOWED,
     note::RESEARCH_STOPPED,
     note::ROUTED,
+    note::NO_RESULTS,
+    note::DEFAULT_WINDOW,
+    note::HIDDEN_TEXT,
+    note::PAGE_EMPTY,
+    note::QUERY_LONG,
+    note::DATE_FILTERED,
+    note::SORT_WITHOUT_DATES,
+    note::REPLAYED,
+    note::PASSAGES_UNANSWERED,
+    note::NO_NEXT_CALL,
+    note::PAGES_BACKFILLED,
+    note::PAGE_DATA_ADDED,
 ];
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -528,11 +552,55 @@ pub(crate) struct ScrapeOutput {
     pub(crate) videos: Option<Vec<Value>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) next_offset: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) outline: Option<Vec<OutlineEntry>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) metadata: Option<PageMetadata>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) structured_data: Option<Vec<Value>>,
     #[serde(default)]
     pub(crate) truncated: bool,
     pub(crate) cost: CostInfo,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(crate) notes: Vec<Note>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct OutlineEntry {
+    pub(crate) level: u8,
+    pub(crate) text: String,
+    pub(crate) offset: u64,
+    pub(crate) char_count: u64,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct PageMetadata {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) description: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) canonical: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) language: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) published: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) modified: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) authors: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) site_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) keywords: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) image: Option<String>,
+    #[serde(default, rename = "type", skip_serializing_if = "Option::is_none")]
+    pub(crate) kind: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) robots: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) tags: Option<std::collections::BTreeMap<String, String>>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
@@ -676,6 +744,14 @@ pub(crate) enum PageState {
     NotRead,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+#[non_exhaustive]
+pub(crate) enum DateSource {
+    Page,
+    Search,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct ResearchSource {
@@ -687,15 +763,21 @@ pub(crate) struct ResearchSource {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) date: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) published_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) date_source: Option<DateSource>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) snippet: Option<String>,
     pub(crate) page: PageState,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) mirror_of: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(crate) passages: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) found_by: Option<Vec<ResearchAngle>>,
 }
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct ResearchCoverage {
     pub(crate) angles_planned: usize,
@@ -706,7 +788,11 @@ pub(crate) struct ResearchCoverage {
     pub(crate) kept_sources: usize,
     pub(crate) filtered_out: usize,
     pub(crate) hosts: usize,
+    pub(crate) independent_origins: usize,
+    pub(crate) read_origins: usize,
     pub(crate) dated_sources: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) newest_date: Option<String>,
     pub(crate) pages_read: usize,
     pub(crate) pages_failed: usize,
     pub(crate) pages_with_passages: usize,

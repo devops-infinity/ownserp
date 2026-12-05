@@ -15,12 +15,14 @@ RUN_DOCTOR=0
 FULL_CLEAN=0
 KEEP_BUILD=0
 PRUNE_ONLY=0
+DRY_RUN=0
 STALE_DAYS="${OWNSERP_STALE_DAYS:-7}"
+BUILD_LIMIT_GB="$DEFAULT_BUILD_LIMIT_GB"
 KEEP_INCREMENTAL=8
 TARGET_DIR=""
 BUILD_DIR=""
 STALE_HASHES=""
-INSTALL_TMP=""
+REMOVED_COUNT=0
 
 usage() {
 	cat <<'USAGE'
@@ -36,19 +38,43 @@ Build OwnSERP and install the binary into your own bin directory.
   --skip-gate       install without running tools/verify.sh first
   --doctor          run the installed binary's doctor command afterwards
   --full-clean      empty target/ first, so the next build starts cold
-  --keep-build      leave target/ alone this run
+  --keep-build      leave target/ alone this run, in the gate too
   --stale-days <n>  drop unused build data older than this (default 7)
+  --build-limit-gb <n|off>
+                    empty the build data with cargo clean when it passes this
+                    many GB (default 200, off to disable)
   --prune-only      drop stale build data and exit without building
+  --dry-run         show what would be dropped and what would be built, and
+                    change nothing
   -h, --help        show this
 
 Every run drops stale and orphaned build data from the cargo target directory
 and says how much it reclaimed, unless --keep-build is given. The caches the next build
-reuses are kept, so a rebuild stays fast. Use --full-clean to reclaim all of it and pay
-for one cold build; it wins over --keep-build.
+reuses are kept, so a rebuild stays fast. A toolchain counts as stale only when none of
+its build data changed within --stale-days, so the MSRV build the gate needs is kept.
+The prune is skipped while a cargo process runs, and it needs neither cargo nor jq. Use
+--full-clean to reclaim all of it and pay for one cold build; it wins over --keep-build.
+
+When the build data in the repository, target/ plus a build folder set with
+CARGO_BUILD_BUILD_DIR, passes the --build-limit-gb limit, it is emptied with
+cargo clean first. A build folder outside the repository is only cleaned when
+CARGO_BUILD_BUILD_DIR holds {workspace-path-hash} or {workspace-root}.
+
+The install folder is checked before the gate and the build. The new binary
+is staged beside the old one and must answer --version within 30 seconds
+before it replaces the old one.
 
 Environment:
   OWNSERP_INSTALL_DIR   same as --dir
   OWNSERP_STALE_DAYS    same as --stale-days
+  CARGO_BUILD_TARGET    must be unset, so the binary lands where this looks
+
+Exit codes:
+  0    the install or the prune finished
+  1    a tool, the gate, the build, or the install failed
+  2    the command line was wrong
+  130  interrupted
+  143  stopped by a termination signal
 USAGE
 }
 
@@ -91,8 +117,17 @@ parse_args() {
 			STALE_DAYS="$2"
 			shift 2
 			;;
+		--build-limit-gb)
+			[[ $# -ge 2 ]] || usage_error "--build-limit-gb needs a whole number of gigabytes or off"
+			BUILD_LIMIT_GB="$2"
+			shift 2
+			;;
 		--prune-only)
 			PRUNE_ONLY=1
+			shift
+			;;
+		--dry-run)
+			DRY_RUN=1
 			shift
 			;;
 		-h | --help)
@@ -106,20 +141,12 @@ parse_args() {
 	done
 	require_stale_days "$STALE_DAYS"
 	STALE_DAYS=$((10#$STALE_DAYS))
+	require_build_limit "$BUILD_LIMIT_GB"
 	if [[ $FULL_CLEAN -eq 1 && $KEEP_BUILD -eq 1 ]]; then
 		warn "--full-clean and --keep-build were both given; --full-clean wins"
 	fi
 	[[ -n "$INSTALL_DIR" ]] || usage_error "the install directory is empty"
-	case "$INSTALL_DIR" in
-	/*) ;;
-	*) INSTALL_DIR="$CALLER_DIR/$INSTALL_DIR" ;;
-	esac
-}
-
-cleanup() {
-	if [[ -n "$INSTALL_TMP" ]]; then
-		rm -f -- "$INSTALL_TMP"
-	fi
+	INSTALL_DIR="$(absolute_path "$INSTALL_DIR" "$CALLER_DIR")"
 }
 
 if [[ "$(stat -f '%m' . 2>/dev/null)" =~ ^[0-9]+$ ]]; then
@@ -152,6 +179,10 @@ dir_kb() {
 		return 0
 	fi
 	du -sk "$1" 2>/dev/null | awk 'NR == 1 { print $1 + 0 }' || true
+}
+
+prune_target_dir() {
+	absolute_path "${CARGO_TARGET_DIR:-${CARGO_BUILD_TARGET_DIR:-$REPO/target}}" "$REPO"
 }
 
 resolve_target_dir() {
@@ -201,6 +232,11 @@ remove_path() {
 		warn "refused to remove $path"
 		return 0
 	fi
+	REMOVED_COUNT=$((REMOVED_COUNT + 1))
+	if [[ $DRY_RUN -eq 1 ]]; then
+		log_line INFO "would remove ${path#"$BUILD_DIR"/}"
+		return 0
+	fi
 	rm -rf -- "$path" || warn "could not remove $path"
 }
 
@@ -246,17 +282,19 @@ fingerprint_hashes() {
 }
 
 stale_hashes_by_toolchain() {
-	local fingerprints="$1" newest rustc_id stamped current stale
-	newest="$(mtimes "$fingerprints"/*/*.json 2>/dev/null | sort -rn | head -1)" || true
-	[[ -n "$newest" ]] || return 0
-	rustc_id="$(sed -n 's|.*"rustc":\([0-9]*\).*|\1|p' "${newest#* }" 2>/dev/null | head -1)" || true
-	[[ -n "$rustc_id" ]] || return 0
-	stamped="$(grep -l -F '"rustc":' "$fingerprints"/*/*.json 2>/dev/null | fingerprint_hashes)" || true
-	current="$(grep -l -F "\"rustc\":$rustc_id," "$fingerprints"/*/*.json 2>/dev/null | fingerprint_hashes)" || true
-	[[ -n "$stamped" && -n "$current" ]] || return 0
-	stale="$(comm -23 <(printf '%s\n' "$stamped") <(printf '%s\n' "$current"))" || true
+	local fingerprints="$1" recent_ids recent_pattern stamped recent stale
+	recent_ids="$(find "$fingerprints" -mindepth 2 -maxdepth 2 -name '*.json' -mtime "-$STALE_DAYS" \
+		-exec grep -h -o '"rustc":[0-9]*' {} + 2>/dev/null | sed 's/.*://' | sort -u)" || true
+	[[ -n "$recent_ids" ]] || return 0
+	recent_pattern="\"rustc\":($(printf '%s\n' "$recent_ids" | paste -sd'|' -)),"
+	stamped="$(find "$fingerprints" -mindepth 2 -maxdepth 2 -name '*.json' \
+		-exec grep -l -F '"rustc":' {} + 2>/dev/null | fingerprint_hashes)" || true
+	recent="$(find "$fingerprints" -mindepth 2 -maxdepth 2 -name '*.json' \
+		-exec grep -l -E "$recent_pattern" {} + 2>/dev/null | fingerprint_hashes)" || true
+	[[ -n "$stamped" && -n "$recent" ]] || return 0
+	stale="$(comm -23 <(printf '%s\n' "$stamped") <(printf '%s\n' "$recent"))" || true
 	if [[ -n "$stale" ]]; then
-		log_line INFO "dropping build data left by an older toolchain"
+		log_line INFO "dropping build data from toolchains not used for $STALE_DAYS days"
 		printf '%s\n' "$stale"
 	fi
 }
@@ -360,6 +398,7 @@ prune_incremental() {
 prune_objects() {
 	local deps="$1/deps"
 	inside_build_dir "$deps" || return 0
+	[[ $DRY_RUN -eq 0 ]] || return 0
 	find "$deps" -maxdepth 1 -type f -name '*.rcgu.o' -delete 2>/dev/null || true
 }
 
@@ -372,9 +411,17 @@ clean_build_dir() {
 	log_line INFO "the build directory holds $(human_kb "$before")"
 
 	if [[ $FULL_CLEAN -eq 1 ]]; then
-		cargo clean --color=never >/dev/null 2>&1 || warn "cargo clean did not finish"
+		if [[ $DRY_RUN -eq 1 ]]; then
+			log_line INFO "dry run: would empty $BUILD_DIR with cargo clean"
+			return 0
+		fi
+		require_cargo
+		cargo clean --target-dir "$BUILD_DIR" --color=never >/dev/null 2>&1 || warn "cargo clean did not finish"
+	elif cargo_running; then
+		warn "a cargo process is running, so the prune is skipped this time; run it again when cargo is idle"
+		return 0
 	else
-		if command -v cargo-sweep >/dev/null 2>&1; then
+		if command -v cargo-sweep >/dev/null 2>&1 && [[ $DRY_RUN -eq 0 ]]; then
 			cargo sweep --installed "$BUILD_DIR" >/dev/null 2>&1 ||
 				warn "cargo-sweep did not finish; the built-in clean still ran"
 		fi
@@ -387,6 +434,10 @@ clean_build_dir() {
 			sed 's|/\.fingerprint$||')
 	fi
 
+	if [[ $DRY_RUN -eq 1 ]]; then
+		log_line INFO "dry run: $REMOVED_COUNT entries would be dropped from the build directory"
+		return 0
+	fi
 	after="$(dir_kb "$BUILD_DIR")"
 	reclaimed=$((before - after))
 	if [[ $after -eq 0 ]]; then
@@ -399,30 +450,50 @@ clean_build_dir() {
 }
 
 main() {
-	local binary version_line
+	local binary gate_build_limit_gb
 	parse_args "$@"
-	use_pinned_toolchain "$REPO" "builds"
-	require_cargo
-	require_jq
-	if [[ "$PROFILE" == "dist" && $PRUNE_ONLY -eq 0 ]]; then
-		require_tool cargo-auditable "run: cargo install --locked cargo-auditable; Cargo.toml sets cargo-auditable = true, so a release builds with cargo auditable"
+	trap 'stop_timed_command; exit 130' INT
+	trap 'stop_timed_command; exit 143' TERM
+	trap discard_staged_binary EXIT
+	if [[ $PRUNE_ONLY -eq 0 ]]; then
+		use_pinned_toolchain "$REPO" "builds"
+		require_cargo
+		require_jq
+		if [[ "$PROFILE" == "dist" ]]; then
+			require_tool cargo-auditable "run: cargo install --locked cargo-auditable; Cargo.toml sets cargo-auditable = true, so a release builds with cargo auditable"
+		fi
+		[[ -z "${CARGO_BUILD_TARGET:-}" ]] || die "CARGO_BUILD_TARGET is set, so the binary would not land where this script looks; unset it for a native install"
 	fi
-	trap cleanup EXIT
-	resolve_target_dir
 
+	gate_build_limit_gb="$BUILD_LIMIT_GB"
 	if [[ $FULL_CLEAN -eq 1 || $KEEP_BUILD -eq 0 ]]; then
+		[[ $FULL_CLEAN -eq 0 || "$BUILD_LIMIT_GB" == off ]] || BUILD_LIMIT_GB=0
+		trim_build_artifacts "$REPO" "$BUILD_LIMIT_GB" "$DRY_RUN"
+		TARGET_DIR="$(prune_target_dir)"
 		clean_build_dir
 	else
+		gate_build_limit_gb=off
 		log_line INFO "leaving the build directory alone"
 	fi
 
 	if [[ $PRUNE_ONLY -eq 1 ]]; then
+		[[ $RUN_DOCTOR -eq 0 ]] || warn "--prune-only installs nothing, so --doctor does not run"
 		return 0
 	fi
 
+	if [[ $DRY_RUN -eq 1 ]]; then
+		if [[ "$SKIP_GATE" -eq 0 ]]; then
+			log_line INFO "dry run: would run tools/verify.sh --build-limit-gb $gate_build_limit_gb"
+		fi
+		log_line INFO "dry run: would build the $PROFILE binary and install it into $INSTALL_DIR/ownserp"
+		return 0
+	fi
+	require_install_directory "$INSTALL_DIR"
+	resolve_target_dir
+
 	if [[ "$SKIP_GATE" -eq 0 ]]; then
 		log_line INFO "running the verification gate"
-		"$REPO/tools/verify.sh"
+		"$REPO/tools/verify.sh" --build-limit-gb "$gate_build_limit_gb"
 	fi
 
 	log_line INFO "building the $PROFILE binary"
@@ -435,21 +506,9 @@ main() {
 	"${build[@]}" || die "the build failed, so $INSTALL_DIR/ownserp was not replaced"
 	binary="$TARGET_DIR/$PROFILE/ownserp"
 
-	[[ -x "$binary" ]] || die "the build did not produce $binary"
-	mkdir -p "$INSTALL_DIR"
-	remove_stale_install_temps "$INSTALL_DIR"
-	INSTALL_TMP="$(mktemp "$INSTALL_DIR/.ownserp.new.XXXXXX")"
-	install -m 0755 "$binary" "$INSTALL_TMP"
-	version_line="$("$INSTALL_TMP" --version)" ||
-		die "the built binary cannot run: --version failed, so $INSTALL_DIR/ownserp was not replaced"
-	mv -f -- "$INSTALL_TMP" "$INSTALL_DIR/ownserp"
-	INSTALL_TMP=""
-	log_line SUCCESS "installed $version_line to $INSTALL_DIR/ownserp"
-
-	case ":$PATH:" in
-	*":$INSTALL_DIR:"*) ;;
-	*) warn "$INSTALL_DIR is not on PATH; add it to your shell profile" ;;
-	esac
+	install_binary "$binary" "$INSTALL_DIR"
+	warn_unless_first_on_path "$INSTALL_DIR"
+	log_line INFO "restart any running ownserp serve to use the new binary"
 
 	if [[ "$RUN_DOCTOR" -eq 1 ]]; then
 		"$INSTALL_DIR/ownserp" doctor

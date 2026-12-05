@@ -20,7 +20,7 @@ use crate::projection::{self, MAX_RESULT_BYTES, SearchSections};
 use crate::response::{Envelope, ListOutput, Note, note, note_clauses};
 use crate::text;
 use crate::tools::args::{
-    DEFAULT_RESULT_COUNT, LensArgs, MAX_IDENTIFIER_CHARS, PresentedArgs, ReviewsArgs, SearchArgs,
+    DEFAULT_RESULT_COUNT, LensArgs, MAX_PAGE_TOKEN_CHARS, PresentedArgs, ReviewsArgs, SearchArgs,
 };
 use crate::types::{Preset, TextMode};
 
@@ -50,6 +50,15 @@ struct SearchPlan {
     deadline: Option<Instant>,
     adjusted: Vec<Note>,
     paging: Option<Paging>,
+    default_window: Option<String>,
+    dates: DateShaping,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct DateShaping {
+    newest_first: bool,
+    after: Option<String>,
+    before: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -71,6 +80,8 @@ fn bypass_plan(endpoint: Endpoint, body: Value, preset: Preset, mode: TextMode) 
         deadline: None,
         adjusted: Vec::new(),
         paging: None,
+        default_window: None,
+        dates: DateShaping::default(),
     }
 }
 
@@ -94,20 +105,133 @@ fn paging(endpoint: Endpoint, body: &Value) -> Option<Paging> {
     })
 }
 
+const fn credit_unit(credits: u32) -> &'static str {
+    if credits == 1 { "credit" } else { "credits" }
+}
+
+const fn is_nearly_full(result_count: usize, size: usize) -> bool {
+    result_count > 0 && result_count.saturating_mul(5) >= size.saturating_mul(4)
+}
+
 fn next_page_note(tool: &str, paging: Paging, result_count: usize) -> Option<Note> {
-    let unit = if paging.credits == 1 {
-        "credit"
-    } else {
-        "credits"
-    };
-    (result_count >= paging.size).then(|| {
+    let unit = credit_unit(paging.credits);
+    is_nearly_full(result_count, paging.size).then(|| {
+        let held = if result_count >= paging.size {
+            format!("the page is full with {result_count} results")
+        } else {
+            format!(
+                "the page holds {result_count} of the {} results asked for, as when an answer box takes a slot",
+                paging.size
+            )
+        };
         Note::new(
             note::NEXT_PAGE,
-            format!("the page is full with {result_count} results, so more may follow"),
+            format!("{held}, so more may follow"),
             format!(
                 "call {tool} again with the same arguments and page {} for the next results; it costs {} {unit}",
                 paging.next, paging.credits
             ),
+        )
+    })
+}
+
+fn shape_dates(envelope: &mut Value, dates: &DateShaping, now: u64) -> Vec<Note> {
+    let Some(results) = envelope.get_mut("results").and_then(Value::as_array_mut) else {
+        return Vec::new();
+    };
+    let age_of = |item: &Value| {
+        item.get("date")
+            .and_then(Value::as_str)
+            .and_then(|date| crate::eval::age_days(date, now))
+    };
+    let mut notes = Vec::new();
+    let oldest = dates
+        .after
+        .as_deref()
+        .and_then(|date| crate::eval::age_days(date, now));
+    let newest = dates
+        .before
+        .as_deref()
+        .and_then(|date| crate::eval::age_days(date, now));
+    if oldest.is_some() || newest.is_some() {
+        let before = results.len();
+        results.retain(|item| {
+            age_of(item).is_none_or(|age| {
+                oldest.is_none_or(|limit| age <= limit) && newest.is_none_or(|limit| age >= limit)
+            })
+        });
+        let dropped = before.saturating_sub(results.len());
+        if dropped > 0 {
+            notes.push(Note::new(
+                note::DATE_FILTERED,
+                format!(
+                    "{dropped} results dated outside publishedAfter and publishedBefore were dropped; undated results were kept"
+                ),
+                "widen publishedAfter or publishedBefore to see them, and check the date on each page you cite",
+            ));
+        }
+    }
+    if dates.newest_first {
+        if results.iter().any(|item| age_of(item).is_some()) {
+            results.sort_by_key(|item| (age_of(item).is_none(), age_of(item)));
+        } else if !results.is_empty() {
+            notes.push(Note::new(
+                note::SORT_WITHOUT_DATES,
+                "no result on this page carries a date, so it keeps Google's order",
+                "call news for dated stories, or read the date on each page",
+            ));
+        }
+    }
+    notes
+}
+
+const GOOGLE_QUERY_WORDS: usize = 32;
+
+fn long_query_note(query: Option<&str>) -> Option<Note> {
+    let words = query?.split_whitespace().count();
+    (words > GOOGLE_QUERY_WORDS).then(|| {
+        Note::new(
+            note::QUERY_LONG,
+            format!(
+                "the query holds {words} words with its operators, and Google reads only the first {GOOGLE_QUERY_WORDS}"
+            ),
+            "shorten q to its distinctive words, or move a long phrase into exactPhrases",
+        )
+    })
+}
+
+fn thin_result_note(
+    tool: &str,
+    result_count: usize,
+    paging: Option<Paging>,
+    default_window: Option<&str>,
+    credits: u32,
+) -> Option<Note> {
+    let price = format!("it costs {credits} {}", credit_unit(credits));
+    if result_count == 0 {
+        let next_step = match default_window {
+            Some(window) => format!(
+                "the search kept to the default date window tbs {window}; call {tool} again with tbs all to search every date, or shorten q and drop sites, filetypes, or the date arguments; {price}"
+            ),
+            None => format!(
+                "shorten q, check its spelling, or drop sites, filetypes, or the date arguments, then call {tool} again; {price}"
+            ),
+        };
+        return Some(Note::new(
+            note::NO_RESULTS,
+            "no results came back",
+            next_step,
+        ));
+    }
+    let window = default_window?;
+    let size = paging?.size;
+    (!is_nearly_full(result_count, size)).then(|| {
+        Note::new(
+            note::DEFAULT_WINDOW,
+            format!(
+                "{result_count} of the {size} results asked for came back, and the search kept to the default date window tbs {window}"
+            ),
+            format!("call {tool} again with tbs all to search every date; {price}"),
         )
     })
 }
@@ -127,6 +251,13 @@ pub(super) async fn search_from_args(
         object.insert("resolveLinks".to_owned(), Value::Bool(false));
     }
     let paging = paging(endpoint, &body);
+    let default_window = args
+        .tbs
+        .is_none()
+        .then(|| body.get("tbs").and_then(Value::as_str).map(str::to_owned))
+        .flatten();
+    let mut adjusted = args.adjustments();
+    adjusted.extend(long_query_note(body.get("q").and_then(Value::as_str)));
     let plan = SearchPlan {
         endpoint,
         body,
@@ -144,8 +275,14 @@ pub(super) async fn search_from_args(
             LinkPolicy::Keep
         },
         deadline,
-        adjusted: args.adjustments(),
+        adjusted,
         paging,
+        default_window,
+        dates: DateShaping {
+            newest_first: args.sort == Some(crate::tools::args::ResultOrder::Date),
+            after: args.published_after.clone(),
+            before: args.published_before.clone(),
+        },
     };
     search_and_record(ctx, plan, cancellation).await
 }
@@ -183,6 +320,7 @@ struct Fetched {
     raw_bytes: usize,
     cache_age: Option<u64>,
     reservation: Option<Reservation>,
+    joined: bool,
 }
 
 impl Fetched {
@@ -192,6 +330,14 @@ impl Fetched {
             raw_bytes: answer.bytes,
             cache_age: Some(age),
             reservation: None,
+            joined: false,
+        }
+    }
+
+    fn joined(answer: CachedBody) -> Self {
+        Self {
+            joined: true,
+            ..Self::shared(answer, 0)
         }
     }
 }
@@ -251,10 +397,12 @@ impl<'a> Booking<'a> {
 struct SummaryInputs {
     result_count: usize,
     top_title: Option<String>,
+    answer: Option<String>,
     next_token: Option<String>,
     charged: u32,
     usd: Option<f64>,
     cached: bool,
+    joined: bool,
     over_budget: bool,
     unresolved_links: bool,
 }
@@ -273,8 +421,17 @@ async fn search_and_record(
     );
     let mut fetched = fetch_or_join(ctx, &plan, &attempt, cancellation).await?;
     let booking = Booking::new(attempt, &fetched);
-    let projection = project_or_record_failure(ctx, &plan, &booking, &mut fetched).await?;
+    let mut projection = project_or_record_failure(ctx, &plan, &booking, &mut fetched).await?;
+    let date_notes = shape_dates(
+        &mut projection.envelope,
+        &plan.dates,
+        crate::utc::unix_now(),
+    );
+    if !date_notes.is_empty() {
+        projection.result_count = result_count(&projection.envelope);
+    }
     let whole_bytes = measure(&projection.envelope)?;
+    let answer = answer_text(&projection.envelope);
     let shaping = Payload::fitted(projection.envelope);
     let fitted =
         kept_or_recorded(ctx, booking.record(0), &mut fetched.reservation, shaping).await?;
@@ -288,20 +445,30 @@ async fn search_and_record(
     let inputs = SummaryInputs {
         result_count: projection.result_count,
         top_title: projection.top_title,
+        answer,
         next_token: projection.next_token,
         charged: booking.charged,
         usd: cost.usd,
         cached: booking.cache_hit,
+        joined: fetched.joined,
         over_budget: whole_bytes.saturating_add(measure(&shaped(&cost)?)?) > MAX_RESULT_BYTES,
         unresolved_links: plan.links == LinkPolicy::Resolve
             && projection::holds_goto_link(&fetched.raw),
     };
     let mut extra = plan.adjusted;
+    extra.extend(date_notes);
     extra.extend(
         plan.paging.and_then(|paging| {
             next_page_note(plan.endpoint.tool_name(), paging, inputs.result_count)
         }),
     );
+    extra.extend(thin_result_note(
+        plan.endpoint.tool_name(),
+        inputs.result_count,
+        plan.paging,
+        plan.default_window.as_deref(),
+        plan.paging.map_or(plan.credits, |paging| paging.credits),
+    ));
     deliver(
         fitted,
         &cost,
@@ -327,7 +494,7 @@ async fn fetch_or_join(
         return Ok(Fetched::shared(answer, age));
     }
     let lead = match ctx.cache.join_flight(&key, cancellation).await? {
-        Joined::Shared(answer) => return Ok(Fetched::shared(answer, 0)),
+        Joined::Shared(answer) => return Ok(Fetched::joined(answer)),
         Joined::Lead(lead) => lead,
     };
     if cacheable && let Some((answer, age)) = ctx.cache.get(&key) {
@@ -357,6 +524,7 @@ async fn fetch_or_join(
         raw_bytes: answer.bytes,
         cache_age: None,
         reservation,
+        joined: false,
     })
 }
 
@@ -381,6 +549,18 @@ async fn project_or_record_failure(
             Err(error)
         }
     }
+}
+
+const SUMMARY_ANSWER_CHARS: usize = 200;
+
+fn answer_text(envelope: &Value) -> Option<String> {
+    let answer_box = envelope.get("answerBox")?;
+    ["answer", "snippet"]
+        .into_iter()
+        .find_map(|key| answer_box.get(key).and_then(Value::as_str))
+        .map(text::sanitize)
+        .filter(|answer| !answer.is_empty())
+        .map(|answer| text::cap(&answer, SUMMARY_ANSWER_CHARS).0)
 }
 
 fn search_notes(delivered: &Value, inputs: &SummaryInputs) -> Vec<Note> {
@@ -422,13 +602,18 @@ fn summary_line(delivered: &Value, inputs: &SummaryInputs, notes: &[Note]) -> St
         .map_or(inputs.result_count, Vec::len);
     let top = first_title(delivered).or_else(|| inputs.top_title.clone());
     let mut line = projection::summary_text(count, top.as_deref(), inputs.charged, inputs.usd);
+    if let Some(answer) = &inputs.answer {
+        line.push_str(&format!("; answer: {answer}"));
+    }
     line.push_str(&note_clauses(notes));
     if let Some(token) = inputs.next_token.as_deref().map(text::sanitize)
-        && token.chars().count() <= MAX_IDENTIFIER_CHARS
+        && token.chars().count() <= MAX_PAGE_TOKEN_CHARS
     {
         line.push_str(&format!("; next page token: {token}"));
     }
-    if inputs.cached {
+    if inputs.joined {
+        line.push_str("; shared with an identical call in flight");
+    } else if inputs.cached {
         line.push_str("; served from cache");
     }
     line
@@ -671,7 +856,13 @@ mod tests {
         assert_eq!(full.code, "next_page");
         assert!(full.next_step.contains("page 2"), "{full:?}");
         assert!(full.next_step.contains("it costs 2 credits"), "{full:?}");
-        assert!(next_page_note("images", images, 19).is_none());
+        let short = next_page_note("images", images, 19).expect("an answer box can take a slot");
+        assert!(
+            short.message.contains("holds 19 of the 20 results"),
+            "{short:?}"
+        );
+        assert!(next_page_note("images", images, 15).is_none());
+        assert!(next_page_note("images", images, 0).is_none());
         let third =
             paging(Endpoint::News, &serde_json::json!({"q": "x", "page": 2})).expect("news page");
         let note = next_page_note("news", third, 10).expect("ten is a full default page");
@@ -681,14 +872,110 @@ mod tests {
     }
 
     #[test]
+    fn an_empty_or_thin_answer_names_the_next_step() {
+        let page = Paging {
+            next: 2,
+            size: 10,
+            credits: 1,
+        };
+        let empty = thin_result_note("search", 0, Some(page), Some("qdr:y"), 1).expect("empty");
+        assert_eq!(empty.code, "no_results");
+        assert!(empty.next_step.contains("tbs all"), "{empty:?}");
+        assert!(empty.next_step.ends_with("it costs 1 credit"), "{empty:?}");
+        let empty = thin_result_note("news", 0, Some(page), None, 2).expect("empty");
+        assert!(empty.next_step.starts_with("shorten q"), "{empty:?}");
+        assert!(empty.next_step.ends_with("it costs 2 credits"), "{empty:?}");
+        let thin = thin_result_note("search", 3, Some(page), Some("qdr:y"), 1).expect("thin");
+        assert_eq!(thin.code, "default_window");
+        assert!(thin.message.starts_with("3 of the 10 results"), "{thin:?}");
+        assert!(thin_result_note("search", 9, Some(page), Some("qdr:y"), 1).is_none());
+        assert!(thin_result_note("search", 3, Some(page), None, 1).is_none());
+        assert!(thin_result_note("autocomplete", 3, None, None, 1).is_none());
+    }
+
+    #[test]
+    fn dates_filter_and_sort_only_what_they_can_prove() {
+        let now = crate::utc::unix_now();
+        let page = || {
+            serde_json::json!({"results": [
+                {"title": "old", "date": "400 days ago"},
+                {"title": "undated"},
+                {"title": "new", "date": "2 days ago"},
+                {"title": "mid", "date": "30 days ago"},
+            ]})
+        };
+        let titles = |envelope: &Value| -> Vec<String> {
+            envelope["results"]
+                .as_array()
+                .map(|items| {
+                    items
+                        .iter()
+                        .filter_map(|item| item["title"].as_str().map(str::to_owned))
+                        .collect()
+                })
+                .unwrap_or_default()
+        };
+        let mut sorted = page();
+        let sort = DateShaping {
+            newest_first: true,
+            ..DateShaping::default()
+        };
+        assert!(shape_dates(&mut sorted, &sort, now).is_empty());
+        assert_eq!(titles(&sorted), ["new", "mid", "old", "undated"]);
+        let mut filtered = page();
+        let window_start = crate::utc::rfc3339(now.saturating_sub(100 * 86_400));
+        let window = DateShaping {
+            after: window_start.get(..10).map(str::to_owned),
+            ..DateShaping::default()
+        };
+        let notes = shape_dates(&mut filtered, &window, now);
+        assert_eq!(titles(&filtered), ["undated", "new", "mid"]);
+        assert_eq!(
+            notes.first().map(|found| found.code.as_str()),
+            Some("date_filtered")
+        );
+        let mut undated = serde_json::json!({"results": [{"title": "a"}]});
+        let notes = shape_dates(&mut undated, &sort, now);
+        assert_eq!(
+            notes.first().map(|found| found.code.as_str()),
+            Some("sort_without_dates")
+        );
+    }
+
+    #[test]
+    fn a_query_past_googles_word_limit_is_named() {
+        let long = vec!["word"; 33].join(" ");
+        let found = long_query_note(Some(&long)).expect("note");
+        assert_eq!(found.code, "query_long");
+        assert!(found.message.contains("33 words"), "{found:?}");
+        assert!(long_query_note(Some(&vec!["word"; 32].join(" "))).is_none());
+        assert!(long_query_note(None).is_none());
+    }
+
+    #[test]
+    fn the_answer_box_reaches_the_summary_line() {
+        let envelope = serde_json::json!({"answerBox": {"answer": "  Paris\u{200B} "}});
+        assert_eq!(answer_text(&envelope).as_deref(), Some("Paris"));
+        let snippet = serde_json::json!({"answerBox": {"snippet": "x".repeat(500)}});
+        assert_eq!(
+            answer_text(&snippet).map(|answer| answer.chars().count()),
+            Some(SUMMARY_ANSWER_CHARS)
+        );
+        assert_eq!(answer_text(&serde_json::json!({"answerBox": {}})), None);
+        assert_eq!(answer_text(&serde_json::json!({})), None);
+    }
+
+    #[test]
     fn the_search_notes_feed_the_summary_clauses() {
         let inputs = SummaryInputs {
             result_count: 1,
+            answer: None,
             top_title: None,
             next_token: None,
             charged: 1,
             usd: None,
             cached: false,
+            joined: false,
             over_budget: true,
             unresolved_links: true,
         };
@@ -726,23 +1013,25 @@ mod tests {
         let summary_with = |token: String| {
             let inputs = SummaryInputs {
                 result_count: 1,
+                answer: None,
                 top_title: None,
                 next_token: Some(token),
                 charged: 1,
                 usd: None,
                 cached: false,
+                joined: false,
                 over_budget: false,
                 unresolved_links: false,
             };
             render_search(&serde_json::json!({}), &inputs)
         };
-        let longest = "c".repeat(MAX_IDENTIFIER_CHARS);
+        let longest = "c".repeat(MAX_PAGE_TOKEN_CHARS);
         let line = summary_with(longest.clone());
         assert!(
             line.ends_with(&format!("; next page token: {longest}")),
             "{line}"
         );
-        let line = summary_with("c".repeat(MAX_IDENTIFIER_CHARS + 1));
+        let line = summary_with("c".repeat(MAX_PAGE_TOKEN_CHARS + 1));
         assert!(!line.contains("next page token"), "{line}");
     }
 
@@ -762,11 +1051,13 @@ mod tests {
     fn a_shortened_answer_is_not_called_clipped_and_other_tools_ignore_search_sections() {
         let inputs = SummaryInputs {
             result_count: 1,
+            answer: None,
             top_title: None,
             next_token: None,
             charged: 1,
             usd: None,
             cached: false,
+            joined: false,
             over_budget: false,
             unresolved_links: false,
         };
@@ -803,11 +1094,13 @@ mod tests {
     fn a_search_summary_names_the_clip_the_page_token_and_the_cache() {
         let inputs = SummaryInputs {
             result_count: 9,
+            answer: None,
             top_title: Some("fallback".to_owned()),
             next_token: Some("tok\u{200B}en".to_owned()),
             charged: 0,
             usd: Some(0.0),
             cached: true,
+            joined: false,
             over_budget: true,
             unresolved_links: true,
         };

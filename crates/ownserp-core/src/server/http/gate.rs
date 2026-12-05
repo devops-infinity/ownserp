@@ -1,6 +1,5 @@
 use std::collections::HashMap;
 use std::net::IpAddr;
-use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -14,12 +13,14 @@ use tracing::Instrument;
 
 use super::auth::{Caller, client_ip, lockout_key};
 use super::{
-    HttpState, MAX_BODY_BYTES, SHUTDOWN_GRACE_SECS, full_path, refusal, release_slot, take_slot,
-    unix_nanos,
+    HttpState, MAX_BODY_BYTES, SHUTDOWN_GRACE_SECS, full_path, is_uuid, mint_request_id, refusal,
+    release_slot, take_slot,
 };
 use crate::audit::CallIdentity;
 use crate::error::{Error, code};
-use crate::server::{lock, rest, valid_request_id};
+use crate::server::{lock, rest};
+
+const MAX_LOGGED_CLIENT_ID_CHARS: usize = 128;
 
 const RATE_LIMIT_MIN_BURST: u32 = 10;
 const MAX_RATE_BUCKETS: usize = 4096;
@@ -235,7 +236,7 @@ fn is_unmetered_path(path: &str) -> bool {
     matches!(path, "/healthz" | "/startupz" | "/readyz" | "/metrics")
 }
 
-fn is_mcp_path(path: &str) -> bool {
+pub(super) fn is_mcp_path(path: &str) -> bool {
     !(is_unmetered_path(path) || rest::is_rest_path(path))
 }
 
@@ -341,7 +342,7 @@ pub(super) async fn count_mcp_tool_calls(
     let (parts, body) = request.into_parts();
     let bytes = match rest::read_limited_body(Request::new(body)).await {
         Ok(bytes) => bytes,
-        Err((status, message)) => return rest::bad_request(status, message, instance.as_deref()),
+        Err(refused) => return refused.respond(instance.as_deref()),
     };
     let calls =
         serde_json::from_slice::<Value>(&bytes).map_or(0, |message| mcp_tool_calls(&message));
@@ -354,26 +355,16 @@ pub(super) async fn count_mcp_tool_calls(
         .await
 }
 
-pub(super) async fn assign_request_id(
-    State(state): State<HttpState>,
-    mut request: Request,
-    next: Next,
-) -> Response {
+pub(super) async fn assign_request_id(mut request: Request, next: Next) -> Response {
     let incoming = request
         .headers()
         .get("x-request-id")
-        .and_then(|value| value.to_str().ok())
-        .filter(|value| valid_request_id(value));
-    let id = incoming.map_or_else(
-        || {
-            format!(
-                "{:x}-{:x}",
-                unix_nanos(),
-                state.request_seq.fetch_add(1, Ordering::Relaxed)
-            )
-        },
-        str::to_owned,
-    );
+        .map(|value| String::from_utf8_lossy(value.as_bytes()).into_owned());
+    let reused = incoming
+        .as_deref()
+        .filter(|value| is_uuid(value))
+        .map(str::to_ascii_lowercase);
+    let id = reused.unwrap_or_else(mint_request_id);
     let span = tracing::info_span!(
         "http_request",
         request_id = %id,
@@ -381,9 +372,14 @@ pub(super) async fn assign_request_id(
         path = %request.uri().path(),
         client = tracing::field::Empty,
         caller = tracing::field::Empty,
+        client_request_id = tracing::field::Empty,
     );
     if let Some(client) = client_ip(&request) {
         span.record("client", tracing::field::display(client));
+    }
+    if let Some(given) = incoming.filter(|value| !is_uuid(value)) {
+        let logged = crate::text::clean(&given, MAX_LOGGED_CLIENT_ID_CHARS);
+        span.record("client_request_id", logged.as_str());
     }
     request.extensions_mut().insert(RequestId(id.clone()));
     let mut response = next.run(request).instrument(span.clone()).await;
@@ -399,8 +395,8 @@ pub(super) async fn assign_request_id(
 #[cfg(test)]
 mod tests {
     use super::super::test_support::{
-        ALPHA, BETA, KEY_ENV, full_app, get_with, handler_against, json_of, probe_app, state,
-        wait_until,
+        ALPHA, BETA, KEY_ENV, full_app, get_with, handler_against, json_of, probe, probe_app,
+        state, wait_until,
     };
     use super::super::{MAX_CONCURRENT_REQUESTS, Shared, build_app};
     use super::*;
@@ -427,37 +423,82 @@ mod tests {
             .and_then(|value| value.to_str().ok())
     }
 
+    const CLIENT_ID: &str = "0199c1d2-7c3e-7b4a-9f10-5e2d8a4b6c01";
+
     #[tokio::test]
-    async fn the_request_id_is_echoed_when_valid() {
+    async fn only_a_uuid_request_id_is_reused_and_any_other_is_replaced_by_a_uuid_v7() {
         let scratch = ScratchDir::new("request-id");
         let router = probe_app(state(&scratch, &[]));
         let response = router
             .clone()
-            .oneshot(request_with_id("client-42"))
+            .oneshot(request_with_id(CLIENT_ID))
             .await
             .expect("response");
-        assert_eq!(echoed_id(&response), Some("client-42"));
-        let replaced = router
-            .oneshot(request_with_id("client:42"))
+        assert_eq!(echoed_id(&response), Some(CLIENT_ID));
+        let upper = CLIENT_ID.to_ascii_uppercase();
+        let response = router
+            .clone()
+            .oneshot(request_with_id(&upper))
             .await
             .expect("response");
+        assert_eq!(
+            echoed_id(&response),
+            Some(CLIENT_ID),
+            "a reused id is lowercased"
+        );
+        for given in [
+            "client-42",
+            "client:42",
+            "0199c1d2-7c3e-7b4a-9f10-5e2d8a4b6c0g",
+        ] {
+            let replaced = router
+                .clone()
+                .oneshot(request_with_id(given))
+                .await
+                .expect("response");
+            let minted = echoed_id(&replaced).expect("an id").to_owned();
+            assert_ne!(minted, given);
+            assert_uuid_v7(&minted);
+        }
+        let assigned = router.oneshot(probe()).await.expect("response");
+        assert_uuid_v7(echoed_id(&assigned).expect("an id"));
+    }
+
+    fn assert_uuid_v7(id: &str) {
+        assert!(is_uuid(id), "{id}");
+        let groups: Vec<&str> = id.split('-').collect();
+        assert_eq!(groups.len(), 5, "{id}");
+        assert!(groups[2].starts_with('7'), "version 7: {id}");
         assert!(
-            echoed_id(&replaced).is_some_and(|id| id != "client:42"),
-            "an id outside the documented characters is replaced"
+            groups[3].starts_with(['8', '9', 'a', 'b']),
+            "RFC 9562 variant: {id}"
         );
     }
 
+    #[test]
+    fn minted_ids_are_distinct_uuid_v7_values_that_sort_by_time() {
+        let first = mint_request_id();
+        std::thread::sleep(Duration::from_millis(2));
+        let second = mint_request_id();
+        assert_ne!(first, second);
+        assert_uuid_v7(&first);
+        assert_uuid_v7(&second);
+        assert!(first[..13] <= second[..13], "{first} {second}");
+        assert!(!is_uuid("0199c1d27c3e7b4a9f105e2d8a4b6c01"));
+        assert!(!is_uuid("0199c1d2-7c3e-7b4a-9f10-5e2d8a4b6c0"));
+    }
+
     #[tokio::test]
-    async fn a_refusal_names_the_request_id_as_its_instance() {
+    async fn a_refusal_names_the_request_id_as_its_urn_instance() {
         let scratch = ScratchDir::new("refusal-instance");
         let router = probe_app(state(&scratch, &[("ci", "secret")]));
         let response = router
-            .oneshot(request_with_id("client-9"))
+            .oneshot(request_with_id(CLIENT_ID))
             .await
             .expect("response");
         assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
         let value = json_of(response).await;
-        assert_eq!(value["instance"], "client-9");
+        assert_eq!(value["instance"], format!("urn:uuid:{CLIENT_ID}"));
         assert_eq!(value["status"], 401);
     }
 

@@ -24,6 +24,13 @@ pub fn rfc3339(seconds: u64) -> String {
     )
 }
 
+const ISO_DAY_CHARS: usize = 10;
+
+pub(crate) fn iso_day(text: &str) -> Option<String> {
+    let day = text.trim().get(..ISO_DAY_CHARS)?;
+    parse_rfc3339(&format!("{day}T00:00:00Z")).map(|_| day.to_owned())
+}
+
 pub(crate) fn parse_rfc3339(text: &str) -> Option<u64> {
     let bytes = text.as_bytes();
     let shape_ok = bytes.len() == 20

@@ -2,7 +2,10 @@ use sha2::{Digest, Sha256};
 use wiremock::matchers::{method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
-use super::files::{plan_of, state_of, sync_files};
+use super::files::{
+    ModelFile, TOKENIZER_FILE, TemporaryFile, plan_of, remove_stale_temporaries, state_of,
+    sync_files,
+};
 use super::head::{gelu, tensor_floats};
 use super::tokens::{
     CLASSIFIER_TOKEN, FIRST_UNUSED_TOKEN, MAX_TOKENS, PADDING_TOKEN, SEPARATOR_TOKEN, byte_symbols,
@@ -114,13 +117,13 @@ fn a_scoring_head_that_does_not_fit_is_refused_with_the_command_that_repairs_it(
 #[test]
 fn a_pair_gets_its_special_tokens_and_the_longer_side_is_cut_to_the_token_cap() {
     assert_eq!(
-        paired_tokens(vec![7, 8], vec![9]),
+        paired_tokens(&[7, 8], &[9]),
         [CLASSIFIER_TOKEN, 7, 8, SEPARATOR_TOKEN, 9, SEPARATOR_TOKEN]
     );
-    let long_passage = paired_tokens(vec![1; 10], vec![2; 900]);
+    let long_passage = paired_tokens(&[1; 10], &[2; 900]);
     assert_eq!(long_passage.len(), MAX_TOKENS);
     assert_eq!(long_passage.iter().filter(|token| **token == 1).count(), 10);
-    let both_long = paired_tokens(vec![1; 600], vec![2; 600]);
+    let both_long = paired_tokens(&[1; 600], &[2; 600]);
     assert_eq!(both_long.len(), MAX_TOKENS);
     let question_count = both_long.iter().filter(|token| **token == 1).count();
     let passage_count = both_long.iter().filter(|token| **token == 2).count();
@@ -168,37 +171,107 @@ fn bytes_without_a_vocabulary_entry_gain_an_unused_one() {
 fn no_model_loads_nothing_and_a_broken_one_says_how_to_repair_it() {
     let scratch = ScratchDir::new("passage-load");
     let directory = scratch.join(PASSAGE_MODEL_DIRECTORY);
-    assert!(PassageModel::load(&directory).expect("absent").is_none());
+    assert!(matches!(
+        PassageModel::load(&directory),
+        Err(PassageModelState::Absent)
+    ));
     assert_eq!(passage_model_state(&directory), PassageModelState::Absent);
     std::fs::create_dir_all(&directory).expect("directory");
     std::fs::write(directory.join(TOKENIZER_FILE.name), b"{}").expect("write");
-    let incomplete = PassageModel::load(&directory).expect_err("incomplete");
-    assert!(
-        incomplete.to_string().contains("incomplete"),
-        "{incomplete}"
-    );
+    assert!(matches!(
+        PassageModel::load(&directory),
+        Err(PassageModelState::Partial)
+    ));
     assert_eq!(passage_model_state(&directory), PassageModelState::Partial);
     for file in MODEL_FILES {
         std::fs::File::create(directory.join(file.name))
             .and_then(|created| created.set_len(file.byte_count))
             .expect("sized file");
     }
+    let damaged = passage_model_state(&directory);
+    assert!(
+        matches!(&damaged, PassageModelState::Damaged { reason } if reason.contains("does not match its pinned SHA-256")),
+        "{damaged:?}"
+    );
+    let step = damaged.next_step().expect("a step");
+    assert!(step.contains("ownserp passage-model sync"), "{step}");
+}
+
+#[test]
+fn a_failed_load_is_remembered_until_a_file_changes() {
+    let scratch = ScratchDir::new("passage-load-memo");
+    let directory = scratch.join(PASSAGE_MODEL_DIRECTORY);
+    std::fs::create_dir_all(&directory).expect("directory");
+    std::fs::write(directory.join(TOKENIZER_FILE.name), b"{}").expect("write");
+    assert_eq!(passage_model_state(&directory), PassageModelState::Partial);
+    let print = fingerprint(&directory);
+    assert_eq!(
+        remembered_failure(&directory, &print),
+        Some(PassageModelState::Partial)
+    );
+    std::fs::write(directory.join(TOKENIZER_FILE.name), b"{ }").expect("rewrite");
+    assert_eq!(
+        remembered_failure(&directory, &fingerprint(&directory)),
+        None
+    );
+}
+
+#[test]
+fn files_from_an_older_revision_are_outdated_and_not_damaged() {
+    let current = pinned_file("weights", b"weights");
+    let files = [current];
+    for (recorded, body, expected) in [
+        (
+            Some("older"),
+            b"changed".as_slice(),
+            PassageModelState::Outdated,
+        ),
+        (
+            Some("older"),
+            b"short".as_slice(),
+            PassageModelState::Outdated,
+        ),
+        (
+            Some("older"),
+            b"weights".as_slice(),
+            PassageModelState::Ready,
+        ),
+        (
+            Some("pinned"),
+            b"weights".as_slice(),
+            PassageModelState::Ready,
+        ),
+        (None, b"short".as_slice(), PassageModelState::Partial),
+    ] {
+        let scratch = ScratchDir::new("passage-revision");
+        std::fs::write(scratch.join(current.name), body).expect("file");
+        if let Some(revision) = recorded {
+            std::fs::write(scratch.join(REVISION_FILE), revision).expect("revision");
+        }
+        let state = state_of(&scratch, &files, "pinned");
+        assert_eq!(state, expected, "{recorded:?} {body:?}");
+    }
+    let scratch = ScratchDir::new("passage-revision-damaged");
+    std::fs::write(scratch.join(current.name), b"weightz").expect("file");
+    std::fs::write(scratch.join(REVISION_FILE), "pinned").expect("revision");
     assert!(matches!(
-        passage_model_state(&directory),
+        state_of(&scratch, &files, "pinned"),
         PassageModelState::Damaged { .. }
     ));
-    let damaged = PassageModel::load(&directory).expect_err("zeros");
-    assert!(
-        damaged
-            .to_string()
-            .contains("does not match its pinned SHA-256"),
-        "{damaged}"
-    );
-    assert!(
-        damaged.remedy().contains("ownserp passage-model sync"),
-        "{}",
-        damaged.remedy()
-    );
+}
+
+#[test]
+fn a_temporary_download_is_removed_unless_it_is_kept() {
+    let scratch = ScratchDir::new("passage-temporary");
+    let dropped = scratch.join("dropped.part");
+    let kept = scratch.join("kept.part");
+    for path in [&dropped, &kept] {
+        std::fs::write(path, b"partial").expect("seed");
+    }
+    drop(TemporaryFile::new(dropped.clone()));
+    TemporaryFile::new(kept.clone()).keep();
+    assert!(!dropped.exists());
+    assert!(kept.exists());
 }
 
 #[test]
@@ -221,7 +294,7 @@ fn every_file_class_gets_one_state_and_only_verified_bytes_read_ready() {
             if let Some(body) = second_body {
                 std::fs::write(scratch.join(second.name), body).expect("second");
             }
-            let state = state_of(&scratch, &files);
+            let state = state_of(&scratch, &files, "pinned");
             let case = format!("{has_first} {label}: {state:?}");
             match (has_first, label) {
                 (false, "absent") => assert_eq!(state, PassageModelState::Absent, "{case}"),
@@ -279,7 +352,7 @@ async fn a_sync_saves_verified_files_once_and_refuses_a_file_whose_sha256_does_n
     let directory = scratch.join(PASSAGE_MODEL_DIRECTORY);
     let client = test_client();
     let good = pinned_file("good", b"weights");
-    let first = sync_files(&client, &server.uri(), &directory, &[good])
+    let first = sync_files(&client, &server.uri(), &directory, &[good], "pinned")
         .await
         .expect("first");
     assert!(first.iter().all(|report| report.needs_download));
@@ -287,7 +360,7 @@ async fn a_sync_saves_verified_files_once_and_refuses_a_file_whose_sha256_does_n
         std::fs::read(directory.join("good")).expect("saved"),
         b"weights"
     );
-    let second = sync_files(&client, &server.uri(), &directory, &[good])
+    let second = sync_files(&client, &server.uri(), &directory, &[good], "pinned")
         .await
         .expect("second");
     assert!(second.iter().all(|report| !report.needs_download));
@@ -299,7 +372,7 @@ async fn a_sync_saves_verified_files_once_and_refuses_a_file_whose_sha256_does_n
         (pinned_file("long", b"short"), "larger than its pinned"),
         (pinned_file("absent", b"x"), "answered HTTP 404"),
     ] {
-        let error = sync_files(&client, &server.uri(), &directory, &[file])
+        let error = sync_files(&client, &server.uri(), &directory, &[file], "pinned")
             .await
             .expect_err("refused");
         assert!(error.to_string().contains(reason), "{error}");
@@ -311,46 +384,76 @@ async fn a_sync_saves_verified_files_once_and_refuses_a_file_whose_sha256_does_n
         );
         assert!(!directory.join(file.name).exists(), "{}", file.name);
     }
-    let leftovers: Vec<String> = std::fs::read_dir(&directory)
+    let mut leftovers: Vec<String> = std::fs::read_dir(&directory)
         .expect("folder")
         .filter_map(|entry| entry.ok()?.file_name().into_string().ok())
         .collect();
-    assert_eq!(leftovers, ["good"], "no temporary file is left behind");
+    leftovers.sort();
+    assert_eq!(
+        leftovers,
+        ["good", REVISION_FILE],
+        "no temporary file is left behind"
+    );
+    let recorded = std::fs::read_to_string(directory.join(REVISION_FILE)).expect("revision");
+    assert_eq!(recorded, "pinned");
 }
 
 #[tokio::test]
 async fn an_absent_or_broken_model_does_not_run_and_names_the_reason() {
-    let unset = judged(
-        None,
-        Duration::from_secs(30),
-        &CancellationToken::new(),
-        |_| (),
-    )
-    .await
-    .expect_err("no folder");
-    assert_eq!(unset, NOT_INSTALLED);
+    let budget = Duration::from_secs(30);
+    let running = CancellationToken::new();
+    let no_folder = judged(Err(Fallback::NoDataFolder), budget, &running, |_| ()).await;
+    assert_eq!(no_folder.err(), Some(Fallback::NoDataFolder));
     let scratch = ScratchDir::new("passage-judged");
     let directory = scratch.join(PASSAGE_MODEL_DIRECTORY);
-    let absent = judged(
-        Some(&directory),
-        Duration::from_secs(30),
-        &CancellationToken::new(),
-        |_| (),
-    )
-    .await
-    .expect_err("absent");
-    assert_eq!(absent, NOT_INSTALLED);
+    let absent = judged(Ok(directory.clone()), budget, &running, |_| ()).await;
+    assert_eq!(
+        absent.err(),
+        Some(Fallback::Model(PassageModelState::Absent))
+    );
     std::fs::create_dir_all(&directory).expect("directory");
     std::fs::write(directory.join(TOKENIZER_FILE.name), b"{}").expect("write");
-    let broken = judged(
-        Some(&directory),
-        Duration::from_secs(30),
-        &CancellationToken::new(),
-        |_| (),
+    let broken = judged(Ok(directory.clone()), budget, &running, |_| ()).await;
+    assert_eq!(
+        broken.err(),
+        Some(Fallback::Model(PassageModelState::Partial))
+    );
+    let spent = judged(Ok(directory.clone()), Duration::ZERO, &running, |_| ()).await;
+    assert_eq!(spent.err(), Some(Fallback::BudgetSpent(Duration::ZERO)));
+    let cancelled = CancellationToken::new();
+    cancelled.cancel();
+    let stopped = judged(Ok(directory), budget, &cancelled, |_| ()).await;
+    assert_eq!(stopped.err(), Some(Fallback::Cancelled));
+}
+
+#[tokio::test]
+async fn a_wait_that_outlasts_the_budget_or_a_cancel_stops_without_the_model() {
+    let deadline = Instant::now() + Duration::from_millis(20);
+    let running = CancellationToken::new();
+    let waited = bounded(
+        std::future::pending::<()>(),
+        &running,
+        deadline,
+        Duration::from_millis(20),
     )
-    .await
-    .expect_err("broken");
-    assert!(broken.contains("cannot be used"), "{broken}");
+    .await;
+    assert_eq!(
+        waited.err(),
+        Some(Fallback::BudgetSpent(Duration::from_millis(20)))
+    );
+    let cancelled = CancellationToken::new();
+    cancelled.cancel();
+    let later = Instant::now() + Duration::from_secs(30);
+    let stopped = bounded(
+        std::future::pending::<()>(),
+        &cancelled,
+        later,
+        Duration::from_secs(30),
+    )
+    .await;
+    assert_eq!(stopped.err(), Some(Fallback::Cancelled));
+    let ready = bounded(async { 7 }, &running, later, Duration::from_secs(30)).await;
+    assert_eq!(ready.ok(), Some(7));
 }
 
 #[test]
@@ -403,9 +506,7 @@ fn a_judge_stops_for_good_after_a_failure_a_cancel_or_its_budget() {
 #[ignore = "needs the 132 MB passage model; run ownserp passage-model sync first"]
 fn the_synced_model_ranks_a_relevant_passage_above_an_unrelated_one() {
     let directory = passage_model_directory().expect("data folder");
-    let model = PassageModel::load(&directory)
-        .expect("a usable model")
-        .expect("the model is installed");
+    let model = PassageModel::load(&directory).expect("an installed and usable model");
     let session = model.session().expect("session");
     let passages = vec![
         "Transformer attention lets each token weigh every other token when the model builds its representation.".to_owned(),
@@ -416,4 +517,26 @@ fn the_synced_model_ranks_a_relevant_passage_above_an_unrelated_one() {
         .expect("scores");
     assert_eq!(scores.len(), 2);
     assert!(scores[0] > scores[1], "{scores:?}");
+}
+
+#[test]
+fn an_old_interrupted_download_is_removed_and_a_fresh_one_is_kept() {
+    let folder = ScratchDir::new("passage-stale-downloads");
+    let file = pinned_file("model.onnx", b"weights");
+    let old = folder.join(crate::stale_files::temporary_name("model.onnx", 1));
+    let fresh = folder.join(crate::stale_files::temporary_name("model.onnx", 2));
+    let other = folder.join("notes.txt");
+    for path in [&old, &fresh, &other] {
+        std::fs::write(path, b"partial").expect("seed");
+    }
+    let now = std::time::SystemTime::now();
+    std::fs::File::options()
+        .write(true)
+        .open(&old)
+        .and_then(|handle| handle.set_modified(now - std::time::Duration::from_secs(7_200)))
+        .expect("age the old download");
+    remove_stale_temporaries(&folder, &[file], now);
+    assert!(!old.exists());
+    assert!(fresh.exists());
+    assert!(other.exists());
 }

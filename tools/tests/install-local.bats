@@ -13,6 +13,8 @@ setup() {
 	cp "$REPO/tools/lib.sh" "$REPO/tools/install-local.sh" "$IL_ROOT/tools/"
 	printf '#!/bin/sh\necho "reinstall $*" >>"$CALL_LOG"\nexit "${FAKE_REINSTALL_EXIT:-0}"\n' >"$IL_ROOT/tools/reinstall.sh"
 	chmod +x "$IL_ROOT/tools/reinstall.sh"
+	printf '#!/bin/sh\necho "setup $*" >>"$CALL_LOG"\nexit "${FAKE_SETUP_EXIT:-0}"\n' >"$IL_ROOT/tools/set-up-machine.sh"
+	chmod +x "$IL_ROOT/tools/set-up-machine.sh"
 	INSTALL="$BATS_TEST_TMPDIR/bin"
 	mkdir -p "$INSTALL"
 	cat >"$INSTALL/ownserp" <<'FAKE'
@@ -33,6 +35,14 @@ esac'
 	fake_tool rustc 'echo "host: ${FAKE_HOST:-aarch64-apple-darwin}"'
 	fake_tool timeout 'shift 2
 exec "$@"'
+	fake_tool brew 'case "$1" in
+list) exit "${FAKE_BREW_LIST_EXIT:-1}" ;;
+uninstall)
+	echo "brew $*" >>"$CALL_LOG"
+	exit "${FAKE_BREW_UNINSTALL_EXIT:-0}"
+	;;
+esac
+exit 1'
 }
 
 install_run() {
@@ -62,7 +72,7 @@ install_run() {
 
 @test "install-local exits 2 on an unknown option, a missing value, and bad stale days" {
 	local arguments
-	for arguments in --mystery --dir --stale-days "--stale-days abc"; do
+	for arguments in --mystery --dir --stale-days "--stale-days abc" --build-limit-gb "--build-limit-gb lots"; do
 		# shellcheck disable=SC2086 # each case is split into its flag and value on purpose
 		run --separate-stderr install_run $arguments
 		[ "$status" -eq 2 ]
@@ -93,6 +103,8 @@ install_run() {
 	[[ "$output" == *"install_dir: $HOME/.local/bin"* ]]
 	[[ "$output" == *"action: build and install"* ]]
 	[[ "$output" == *"gate: skipped"* ]]
+	[[ "$output" == *"setup: tools/set-up-machine.sh"* ]]
+	[[ "$output" == *"brew: none"* ]]
 	[[ "$output" == *"stale_days: 7"* ]]
 	run --separate-stderr install_run --dry-run
 	[ "$status" -eq 0 ]
@@ -128,37 +140,92 @@ install_run() {
 	[ ! -e "$CALL_LOG" ]
 }
 
-@test "install-local builds the dist profile through reinstall, then installs the skill, then runs doctor" {
+@test "install-local builds the dist profile, installs the skill, sets the machine up, then runs doctor" {
 	run install_run --dir "$INSTALL"
 	[ "$status" -eq 0 ]
-	[ "$(sed -n 1p "$CALL_LOG")" = "reinstall --dist --dir $INSTALL --stale-days 7 --skip-gate" ]
-	[ "$(sed -n 2p "$CALL_LOG")" = "ownserp skill install" ]
-	[ "$(sed -n 3p "$CALL_LOG")" = "ownserp doctor" ]
+	[ "$(sed -n 1p "$CALL_LOG")" = "reinstall --dist --dir $INSTALL --stale-days 7 --build-limit-gb 200 --skip-gate" ]
+	[ "$(sed -n 2p "$CALL_LOG")" = "ownserp skill install --to auto --if-enabled" ]
+	[ "$(sed -n 3p "$CALL_LOG")" = "setup --binary $INSTALL/ownserp" ]
+	[ "$(sed -n 4p "$CALL_LOG")" = "ownserp doctor" ]
 	[[ "$output" == *"install-local.sh finished"* ]]
+}
+
+@test "install-local --skip-setup leaves the machine setup out and names its command" {
+	run install_run --skip-setup --dir "$INSTALL"
+	[ "$status" -eq 0 ]
+	run grep -q '^setup ' "$CALL_LOG"
+	[ "$status" -ne 0 ]
+	run install_run --skip-setup --dir "$INSTALL"
+	[[ "$output" == *"--skip-setup was given; set the machine up later with: $IL_ROOT/tools/set-up-machine.sh --binary $INSTALL/ownserp"* ]]
+	run install_run --skip-setup --check --dir "$INSTALL"
+	[[ "$output" == *"setup: skipped"* ]]
+}
+
+@test "install-local warns when the machine setup does not finish, still runs doctor, and repeats the command last" {
+	FAKE_SETUP_EXIT=1 run install_run --dir "$INSTALL"
+	[ "$status" -eq 0 ]
+	grep -qx 'ownserp doctor' "$CALL_LOG"
+	[[ "$output" != *"install-local.sh finished"* ]]
+	[[ "${lines[-1]}" == *"the machine setup did not finish; run: $IL_ROOT/tools/set-up-machine.sh --binary $INSTALL/ownserp"* ]]
+}
+
+@test "install-local removes a Homebrew formula only after the binary is installed, and --keep-brew keeps it" {
+	FAKE_BREW_LIST_EXIT=0 run install_run --check --dir "$INSTALL"
+	[[ "$output" == *"brew: remove"* ]]
+	FAKE_BREW_LIST_EXIT=0 run install_run --dir "$INSTALL"
+	[ "$status" -eq 0 ]
+	[ "$(sed -n 1p "$CALL_LOG")" = "reinstall --dist --dir $INSTALL --stale-days 7 --build-limit-gb 200 --skip-gate" ]
+	[ "$(sed -n 2p "$CALL_LOG")" = "brew uninstall ownserp" ]
+	: >"$CALL_LOG"
+	FAKE_BREW_LIST_EXIT=0 run install_run --keep-brew --dir "$INSTALL"
+	[ "$status" -eq 0 ]
+	[[ "$output" == *"keeping the Homebrew ownserp formula"* ]]
+	run grep -q '^brew ' "$CALL_LOG"
+	[ "$status" -ne 0 ]
+	: >"$CALL_LOG"
+	FAKE_BREW_LIST_EXIT=0 FAKE_REINSTALL_EXIT=1 run install_run --dir "$INSTALL"
+	[ "$status" -eq 1 ]
+	run grep -q '^brew ' "$CALL_LOG"
+	[ "$status" -ne 0 ]
+}
+
+@test "install-local names every remaining step when Homebrew cannot remove its formula" {
+	FAKE_BREW_LIST_EXIT=0 FAKE_BREW_UNINSTALL_EXIT=1 run install_run --dir "$INSTALL"
+	[ "$status" -eq 1 ]
+	[[ "$output" == *"Homebrew could not remove its ownserp formula; run brew uninstall ownserp, then run: $INSTALL/ownserp skill install --to auto --if-enabled, then $IL_ROOT/tools/set-up-machine.sh --binary $INSTALL/ownserp, then $INSTALL/ownserp doctor"* ]]
+	run grep -q '^ownserp ' "$CALL_LOG"
+	[ "$status" -ne 0 ]
+}
+
+@test "install-local warns when another ownserp comes first on PATH" {
+	fake_tool ownserp 'exit 0'
+	run install_run --dir "$INSTALL"
+	[ "$status" -eq 0 ]
+	[[ "$output" == *"the shell runs $FAKE_BIN/ownserp, not $INSTALL/ownserp"* ]]
 }
 
 @test "install-local --gate leaves the gate on for reinstall" {
 	run install_run --gate --dir "$INSTALL"
 	[ "$status" -eq 0 ]
-	[ "$(sed -n 1p "$CALL_LOG")" = "reinstall --dist --dir $INSTALL --stale-days 7" ]
+	[ "$(sed -n 1p "$CALL_LOG")" = "reinstall --dist --dir $INSTALL --stale-days 7 --build-limit-gb 200" ]
 }
 
 @test "install-local takes a relative directory from the caller and reads the environment" {
 	cd "$BATS_TEST_TMPDIR"
 	run install_run --dir bin
 	[ "$status" -eq 0 ]
-	grep -qxF "reinstall --dist --dir $PWD/bin --stale-days 7 --skip-gate" "$CALL_LOG"
+	grep -qxF "reinstall --dist --dir $PWD/bin --stale-days 7 --build-limit-gb 200 --skip-gate" "$CALL_LOG"
 	: >"$CALL_LOG"
 	OWNSERP_INSTALL_DIR="$INSTALL" OWNSERP_STALE_DAYS=3 run install_run
 	[ "$status" -eq 0 ]
-	grep -qxF "reinstall --dist --dir $INSTALL --stale-days 3 --skip-gate" "$CALL_LOG"
+	grep -qxF "reinstall --dist --dir $INSTALL --stale-days 3 --build-limit-gb 200 --skip-gate" "$CALL_LOG"
 }
 
 @test "install-local --prune-only prunes through reinstall and installs nothing" {
 	run install_run --prune-only --gate --stale-days 2 --dir "$INSTALL"
 	[ "$status" -eq 0 ]
 	[[ "$output" == *"--prune-only builds nothing, so --gate does not run"* ]]
-	[ "$(<"$CALL_LOG")" = "reinstall --dist --dir $INSTALL --stale-days 2 --prune-only" ]
+	[ "$(<"$CALL_LOG")" = "reinstall --dist --dir $INSTALL --stale-days 2 --build-limit-gb 200 --prune-only" ]
 }
 
 @test "install-local stops before the skill and doctor when the build fails" {
@@ -168,11 +235,11 @@ install_run() {
 	[ "$status" -ne 0 ]
 }
 
-@test "install-local warns, names the force command, and still runs doctor when the skill is refused" {
+@test "install-local warns, names the skill command, and still runs doctor when the skill is refused" {
 	FAKE_SKILL_EXIT=2 run install_run --dir "$INSTALL"
 	[ "$status" -eq 0 ]
-	[[ "$output" == *"the agent skill was not installed (exit 2)"* ]]
-	[[ "$output" == *"$INSTALL/ownserp skill install --force"* ]]
+	[[ "$output" == *"the agent skill was not installed for every client (exit 2)"* ]]
+	[[ "$output" == *"run: $INSTALL/ownserp skill install --to auto --if-enabled"* ]]
 	grep -qx 'ownserp doctor' "$CALL_LOG"
 	run grep -q -- '--force' "$CALL_LOG"
 	[ "$status" -ne 0 ]
@@ -195,4 +262,63 @@ install_run() {
 		[[ "$output" == *"the install succeeded"* ]]
 		[[ "$output" == *"${pair#*:}"* ]]
 	done
+}
+
+@test "install-local takes the build limit as a flag and hands it to reinstall" {
+	run install_run --help
+	[[ "$output" == *"--build-limit-gb <n|off>"* ]]
+	run --separate-stderr install_run --build-limit-gb lots
+	[ "$status" -eq 2 ]
+	[[ "$stderr" == *"--build-limit-gb must be a whole number of gigabytes or off (default 200), got: lots"* ]]
+	run install_run --check --build-limit-gb off
+	[ "$status" -eq 0 ]
+	run install_run --build-limit-gb off --dir "$INSTALL"
+	[ "$status" -eq 0 ]
+	[ "$(sed -n 1p "$CALL_LOG")" = "reinstall --dist --dir $INSTALL --stale-days 7 --build-limit-gb off --skip-gate" ]
+	: >"$CALL_LOG"
+	run install_run --prune-only --build-limit-gb 0 --dir "$INSTALL"
+	[ "$status" -eq 0 ]
+	[ "$(<"$CALL_LOG")" = "reinstall --dist --dir $INSTALL --stale-days 7 --build-limit-gb 0 --prune-only" ]
+}
+
+interrupting_reinstall() {
+	cat >"$IL_ROOT/tools/reinstall.sh" <<'FAKE'
+#!/bin/sh
+while [ $# -gt 0 ]; do
+	[ "$1" != --dir ] || directory="$2"
+	shift
+done
+if [ -n "${FAKE_SWAPS_BINARY:-}" ]; then
+	printf 'new build\n' >"$directory/.ownserp.new"
+	mv -f "$directory/.ownserp.new" "$directory/ownserp"
+fi
+kill -INT "$PPID"
+FAKE
+	chmod +x "$IL_ROOT/tools/reinstall.sh"
+}
+
+@test "install-local names the rerun command when the build stage is interrupted before the binary is replaced" {
+	interrupting_reinstall
+	run install_run --dir "$INSTALL" --skip-setup
+	[ "$status" -eq 130 ]
+	[[ "$output" == *"interrupted during: build; the install did not finish; run: $IL_ROOT/tools/install-local.sh --dir $INSTALL --skip-setup"* ]]
+	[[ "$output" != *"the binary is installed at"* ]]
+	run grep -q '^ownserp ' "$CALL_LOG"
+	[ "$status" -ne 0 ]
+}
+
+@test "install-local names the remaining steps when the build stage is interrupted after the binary is replaced" {
+	interrupting_reinstall
+	FAKE_SWAPS_BINARY=1 run install_run --dir "$INSTALL" --skip-setup
+	[ "$status" -eq 130 ]
+	[ "$(<"$INSTALL/ownserp")" = "new build" ]
+	[[ "$output" == *"interrupted during: build; the binary is installed at $INSTALL/ownserp, but the install did not finish; run: $INSTALL/ownserp skill install --to auto --if-enabled, then $INSTALL/ownserp doctor"* ]]
+	[[ "$output" != *"run: $IL_ROOT/tools/install-local.sh"* ]]
+}
+
+@test "install-local names the rerun command when the prune is interrupted" {
+	interrupting_reinstall
+	run install_run --prune-only --dir "$INSTALL"
+	[ "$status" -eq 130 ]
+	[[ "$output" == *"interrupted during: prune; the install did not finish; run: $IL_ROOT/tools/install-local.sh --prune-only --dir $INSTALL"* ]]
 }

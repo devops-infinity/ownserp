@@ -7,7 +7,8 @@ use crate::projection::ResearchHit;
 use crate::tools::args::ResearchAngle;
 
 const FUSION_RANK_OFFSET: f64 = 60.0;
-const PAGES_PER_HOST: usize = 2;
+pub(crate) const PAGES_PER_HOST: usize = 2;
+const MAX_BACKFILL_PAGES: usize = 3;
 const GOOGLE_REDIRECT_PATH: &str = "/goto";
 
 #[derive(Debug, Clone)]
@@ -32,7 +33,7 @@ pub(crate) fn merge(found: &[(ResearchAngle, Vec<ResearchHit>)]) -> Merged {
         for (rank, hit) in hits.iter().enumerate() {
             results_seen = results_seen.saturating_add(1);
             let weight = 1.0 / (FUSION_RANK_OFFSET + rank as f64 + 1.0);
-            let key = url_key(&hit.url);
+            let key = crate::urls::dedupe_key(&hit.url);
             if let Some(existing) = by_key.get_mut(&key) {
                 existing.score += weight;
                 if !existing.found_by.contains(angle) {
@@ -82,30 +83,24 @@ fn fill_gaps(kept: &mut ResearchHit, other: &ResearchHit) {
     }
 }
 
-fn url_key(raw: &str) -> String {
-    let Ok(parsed) = Url::parse(raw.trim()) else {
-        return raw.trim().to_lowercase();
-    };
-    let host = bare_host(&parsed);
-    let path = parsed.path().trim_end_matches('/');
-    match parsed.query().filter(|query| !query.is_empty()) {
-        Some(query) => format!("{host}{path}?{query}"),
-        None => format!("{host}{path}"),
-    }
-}
-
-fn bare_host(parsed: &Url) -> String {
-    let host = parsed.host_str().unwrap_or_default().to_ascii_lowercase();
-    if let Some(bare) = host.strip_prefix("www.") {
-        return bare.to_owned();
-    }
-    host
-}
-
 pub(crate) fn host_of(url: &str) -> String {
     Url::parse(url.trim())
-        .map(|parsed| bare_host(&parsed))
+        .map(|parsed| crate::urls::bare_host(&parsed))
         .unwrap_or_default()
+}
+
+// Hosts that share a registrable domain, such as docs.python.org and python.org, are one origin.
+pub(crate) fn origin_of(host: &str) -> String {
+    let bare = host.trim().trim_matches('.').to_ascii_lowercase();
+    let is_address = bare
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .parse::<std::net::IpAddr>()
+        .is_ok();
+    if is_address {
+        return bare;
+    }
+    psl::domain_str(&bare).map_or_else(|| bare.clone(), str::to_owned)
 }
 
 pub(crate) fn host_count(candidates: &[Candidate]) -> usize {
@@ -159,31 +154,68 @@ fn haystack(hit: &ResearchHit) -> String {
     )
 }
 
-pub(crate) fn pick_pages(candidates: &[Candidate], budget: usize) -> Vec<usize> {
-    let mut per_host: BTreeMap<String, usize> = BTreeMap::new();
-    let mut picked = Vec::new();
+pub(crate) fn pick_pages(candidates: &[Candidate], budget: usize, per_host: usize) -> Vec<usize> {
+    picks_after(candidates, &[], &BTreeSet::new(), budget, per_host)
+}
+
+// Replacement reads after failed ones: never a host that failed, never a page already picked.
+pub(crate) fn backfill(
+    candidates: &[Candidate],
+    picked: &[usize],
+    failed: &[usize],
+    wanted: usize,
+    per_host: usize,
+) -> Vec<usize> {
+    let failed_hosts: BTreeSet<String> = failed
+        .iter()
+        .filter_map(|index| candidates.get(*index))
+        .map(|candidate| host_of(&candidate.hit.url))
+        .collect();
+    let wanted = wanted.min(failed.len()).min(MAX_BACKFILL_PAGES);
+    picks_after(candidates, picked, &failed_hosts, wanted, per_host)
+}
+
+fn picks_after(
+    candidates: &[Candidate],
+    picked: &[usize],
+    skipped_hosts: &BTreeSet<String>,
+    budget: usize,
+    per_host: usize,
+) -> Vec<usize> {
+    let mut counts: BTreeMap<String, usize> = BTreeMap::new();
+    for index in picked {
+        if let Some(candidate) = candidates.get(*index) {
+            *counts.entry(host_of(&candidate.hit.url)).or_default() += 1;
+        }
+    }
+    let mut chosen = Vec::new();
     for (index, candidate) in candidates.iter().enumerate() {
-        if picked.len() >= budget {
+        if chosen.len() >= budget {
             break;
         }
-        if !is_readable(&candidate.hit.url) {
+        if picked.contains(&index) || !is_readable(&candidate.hit.url) {
             continue;
         }
-        let count = per_host.entry(host_of(&candidate.hit.url)).or_default();
-        if *count >= PAGES_PER_HOST {
+        let host = host_of(&candidate.hit.url);
+        if skipped_hosts.contains(&host) {
+            continue;
+        }
+        let count = counts.entry(host).or_default();
+        if *count >= per_host {
             continue;
         }
         *count += 1;
-        picked.push(index);
+        chosen.push(index);
     }
-    picked
+    chosen
 }
 
 fn is_readable(url: &str) -> bool {
     let Ok(parsed) = Url::parse(url.trim()) else {
         return false;
     };
-    let is_redirect = bare_host(&parsed) == "google.com" && parsed.path() == GOOGLE_REDIRECT_PATH;
+    let is_redirect =
+        crate::urls::bare_host(&parsed) == "google.com" && parsed.path() == GOOGLE_REDIRECT_PATH;
     matches!(parsed.scheme(), "http" | "https")
         && parsed.host_str().is_some()
         && parsed.username().is_empty()
@@ -273,9 +305,63 @@ mod tests {
             ],
         )])
         .candidates;
-        assert_eq!(pick_pages(&candidates, 10), [0, 1, 5, 6]);
-        assert_eq!(pick_pages(&candidates, 3), [0, 1, 5]);
-        assert!(pick_pages(&candidates, 0).is_empty());
+        assert_eq!(pick_pages(&candidates, 10, PAGES_PER_HOST), [0, 1, 5, 6]);
+        assert_eq!(pick_pages(&candidates, 3, PAGES_PER_HOST), [0, 1, 5]);
+        assert!(pick_pages(&candidates, 0, PAGES_PER_HOST).is_empty());
         assert_eq!(host_count(&candidates), 5);
+        assert_eq!(pick_pages(&candidates, 10, 10), [0, 1, 2, 5, 6]);
+    }
+
+    #[test]
+    fn hosts_fold_to_their_registrable_domain() {
+        for (host, origin) in [
+            ("docs.python.org", "python.org"),
+            ("wiki.python.org", "python.org"),
+            ("python.org", "python.org"),
+            ("Docs.Example.COM", "example.com"),
+            ("example.co.uk", "example.co.uk"),
+            ("www.example.co.uk", "example.co.uk"),
+            ("other.co.uk", "other.co.uk"),
+            ("co.uk", "co.uk"),
+            ("alpha.example", "alpha.example"),
+            ("localhost", "localhost"),
+            ("127.0.0.1", "127.0.0.1"),
+            ("[::1]", "[::1]"),
+            ("", ""),
+        ] {
+            assert_eq!(origin_of(host), origin, "{host}");
+        }
+    }
+
+    #[test]
+    fn a_backfill_skips_failed_hosts_picked_pages_and_full_hosts() {
+        let candidates = merge(&[(
+            ResearchAngle::Search,
+            vec![
+                hit("https://a.example/1", "a"),
+                hit("https://b.example/1", "b"),
+                hit("https://a.example/2", "a"),
+                hit("https://b.example/2", "b"),
+                hit("https://b.example/3", "b"),
+                hit("https://c.example/1", "c"),
+                hit("https://d.example/1", "d"),
+                hit("https://e.example/1", "e"),
+                hit("https://f.example/1", "f"),
+            ],
+        )])
+        .candidates;
+        let picked = [0, 1];
+        assert_eq!(backfill(&candidates, &picked, &[0], 3, PAGES_PER_HOST), [3]);
+        assert_eq!(
+            backfill(&candidates, &picked, &[0, 1], 3, PAGES_PER_HOST),
+            [5, 6]
+        );
+        assert_eq!(
+            backfill(&candidates, &[0, 1, 2], &[0, 1, 2], 9, PAGES_PER_HOST),
+            [5, 6, 7],
+            "at most three replacement pages"
+        );
+        assert!(backfill(&candidates, &picked, &[0], 0, PAGES_PER_HOST).is_empty());
+        assert!(backfill(&candidates, &picked, &[], 3, PAGES_PER_HOST).is_empty());
     }
 }

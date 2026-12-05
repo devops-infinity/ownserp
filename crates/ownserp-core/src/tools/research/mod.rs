@@ -1,17 +1,26 @@
+mod dates;
 mod passages;
 mod routing;
 mod sources;
 mod verdict;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
+use std::time::{Duration, Instant};
 
+use sha2::{Digest, Sha256};
+
+pub(crate) use dates::page_day;
 pub(crate) use passages::{WordOverlap, rank_passages};
-pub(crate) use sources::{Candidate, host_count, keep_related, merge, pick_pages};
-pub(crate) use verdict::{NextCallInputs, assess, next_calls, plan_call};
+pub(crate) use sources::{Candidate, backfill, keep_related, merge, pick_pages};
+pub(crate) use verdict::{
+    NextCallInputs, ReadAccess, StopKind, assess, dead_end_note, next_calls, plan_call,
+};
 
 use crate::cost::{Endpoint, research_credits};
 use crate::error::{Error, Result};
-use crate::response::{Note, PageState, PlannedAngle, ResearchPlan, ResearchSource, note};
+use crate::response::{
+    DateSource, Note, PageState, PlannedAngle, ResearchPlan, ResearchSource, note,
+};
 use crate::tools::args::{
     PresentedArgs, RESEARCH_RESULT_COUNT, ResearchAngle, ResearchArgs, ResearchEffort, SearchArgs,
 };
@@ -29,6 +38,7 @@ pub(crate) struct ResearchRequest {
     pub(crate) is_plan_only: bool,
     pub(crate) preset: Preset,
     pub(crate) mode: TextMode,
+    named_origins: usize,
     route: Option<routing::Route>,
 }
 
@@ -57,6 +67,14 @@ impl ResearchRequest {
             search.body(angle.endpoint.endpoint(), None)?;
         }
         let max_sources = args.source_count()?;
+        let named_origins = args
+            .sites
+            .as_deref()
+            .unwrap_or_default()
+            .iter()
+            .map(|site| sources::origin_of(site))
+            .collect::<BTreeSet<String>>()
+            .len();
         Ok(Self {
             question,
             effort,
@@ -68,8 +86,38 @@ impl ResearchRequest {
             is_plan_only: args.is_plan_only.unwrap_or(false),
             preset: args.preset(),
             mode: args.text_mode(),
+            named_origins,
             route,
         })
+    }
+
+    // Named sites lift the per-host cap, so a run within one site can read enough of it.
+    pub(crate) fn pages_per_host(&self) -> usize {
+        if self.named_origins > 0 {
+            usize::from(self.max_pages).max(sources::PAGES_PER_HOST)
+        } else {
+            sources::PAGES_PER_HOST
+        }
+    }
+
+    pub(crate) fn needs(&self) -> verdict::Needs {
+        let origins = match self.named_origins {
+            0 => verdict::MIN_ORIGINS,
+            named => named.min(verdict::MIN_ORIGINS),
+        };
+        verdict::Needs {
+            page_budget: self.max_pages,
+            origins,
+            dates: self.needs_dates,
+        }
+    }
+
+    pub(crate) fn run_deadline(&self, call_deadline: Option<Instant>) -> Option<Instant> {
+        let own = Instant::now().checked_add(Duration::from_secs(effort_secs(self.effort)));
+        match (own, call_deadline) {
+            (Some(own), Some(call)) => Some(own.min(call)),
+            (own, call) => own.or(call),
+        }
     }
 
     pub(crate) fn drop_angles(
@@ -180,6 +228,14 @@ fn planned_angles(route: routing::Route, count: usize) -> Vec<PlannedAngle> {
         .collect()
 }
 
+const fn effort_secs(effort: ResearchEffort) -> u64 {
+    match effort {
+        ResearchEffort::Quick => 45,
+        ResearchEffort::Standard => 90,
+        ResearchEffort::Deep => 150,
+    }
+}
+
 const fn widening_reason(angle: ResearchAngle) -> &'static str {
     match angle {
         ResearchAngle::Search => "the effort adds general web pages",
@@ -190,36 +246,154 @@ const fn widening_reason(angle: ResearchAngle) -> &'static str {
     }
 }
 
+/// A page research read: its ranked passages, a hash of its text, and the day it names as published.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct ReadPage {
+    pub(crate) passages: Vec<String>,
+    pub(crate) text_hash: Option<String>,
+    pub(crate) published_on: Option<String>,
+}
+
+/// Each picked page by its source index; None marks a read that failed.
+pub(crate) type Reads = BTreeMap<usize, Option<ReadPage>>;
+
+pub(crate) fn text_hash(text: &str) -> Option<String> {
+    let words: Vec<&str> = text.split_whitespace().collect();
+    (!words.is_empty()).then(|| hex::encode(Sha256::digest(words.join(" ").to_lowercase())))
+}
+
+/// What the sources add to the coverage.
+#[derive(Debug, Default)]
+pub(crate) struct SourceCounts {
+    pub(crate) hosts: usize,
+    pub(crate) independent_origins: usize,
+    pub(crate) read_origins: usize,
+    pub(crate) dated_sources: usize,
+    pub(crate) newest_date: Option<String>,
+    pub(crate) pages_read: usize,
+    pub(crate) pages_failed: usize,
+    pub(crate) pages_with_passages: usize,
+}
+
+#[derive(Debug, Default)]
+struct Tally {
+    counts: SourceCounts,
+    origins: BTreeSet<String>,
+    read_origins: BTreeSet<String>,
+    first_by_hash: BTreeMap<String, (String, String)>,
+}
+
+impl Tally {
+    // A page whose text matches an earlier read is a mirror of it and takes that read's origin.
+    fn mirror(&mut self, id: &str, origin: &mut String, page: Option<&ReadPage>) -> Option<String> {
+        let hash = page?.text_hash.clone()?;
+        match self.first_by_hash.get(&hash) {
+            Some((first_id, first_origin)) => {
+                origin.clone_from(first_origin);
+                Some(first_id.clone())
+            }
+            None => {
+                self.first_by_hash
+                    .insert(hash, (id.to_owned(), origin.clone()));
+                None
+            }
+        }
+    }
+
+    fn count(&mut self, source: &ResearchSource, origin: String, was_dated: bool) {
+        let counts = &mut self.counts;
+        match source.page {
+            PageState::Read => {
+                counts.pages_read = counts.pages_read.saturating_add(1);
+                if source.mirror_of.is_none() {
+                    self.read_origins.insert(origin.clone());
+                    if !source.passages.is_empty() {
+                        counts.pages_with_passages = counts.pages_with_passages.saturating_add(1);
+                    }
+                }
+            }
+            PageState::Failed => counts.pages_failed = counts.pages_failed.saturating_add(1),
+            PageState::NotRead => {}
+        }
+        if was_dated {
+            counts.dated_sources = counts.dated_sources.saturating_add(1);
+        }
+        if source.published_at > counts.newest_date {
+            counts.newest_date.clone_from(&source.published_at);
+        }
+        if !origin.is_empty() {
+            self.origins.insert(origin);
+        }
+    }
+
+    fn finish(self, kept: &[Candidate]) -> SourceCounts {
+        SourceCounts {
+            hosts: sources::host_count(kept),
+            independent_origins: self.origins.len(),
+            read_origins: self.read_origins.len(),
+            ..self.counts
+        }
+    }
+}
+
 pub(crate) fn sources(
     kept: &[Candidate],
-    reads: &BTreeMap<usize, Option<Vec<String>>>,
+    mut reads: Reads,
     preset: Preset,
-) -> Vec<ResearchSource> {
+    now_unix: u64,
+) -> (Vec<ResearchSource>, SourceCounts) {
     let is_minimal = preset == Preset::Minimal;
-    kept.iter()
-        .enumerate()
-        .map(|(index, candidate)| {
-            let (page, mut passages) = match reads.get(&index) {
-                Some(Some(passages)) => (PageState::Read, passages.clone()),
-                Some(None) => (PageState::Failed, Vec::new()),
-                None => (PageState::NotRead, Vec::new()),
-            };
-            if is_minimal {
-                passages.truncate(1);
-            }
-            ResearchSource {
-                id: format!("S{}", index.saturating_add(1)),
-                url: candidate.hit.url.clone(),
-                title: candidate.hit.title.clone(),
-                endpoint: candidate.angle,
-                date: candidate.hit.date.clone().filter(|_| !is_minimal),
-                snippet: candidate.hit.snippet.clone().filter(|_| !is_minimal),
-                page,
-                passages,
-                found_by: (preset == Preset::Full).then(|| candidate.found_by.clone()),
-            }
-        })
-        .collect()
+    let mut tally = Tally::default();
+    let mut built = Vec::with_capacity(kept.len());
+    for (index, candidate) in kept.iter().enumerate() {
+        let id = format!("S{}", index.saturating_add(1));
+        let (page, read) = match reads.remove(&index) {
+            Some(Some(read)) => (PageState::Read, Some(read)),
+            Some(None) => (PageState::Failed, None),
+            None => (PageState::NotRead, None),
+        };
+        let mut origin = sources::origin_of(&sources::host_of(&candidate.hit.url));
+        let mirror_of = tally.mirror(&id, &mut origin, read.as_ref());
+        let (published_at, date_source) = published(candidate, read.as_ref(), now_unix);
+        let mut passages = read.map(|read| read.passages).unwrap_or_default();
+        if is_minimal {
+            passages.truncate(1);
+        }
+        let source = ResearchSource {
+            id,
+            url: candidate.hit.url.clone(),
+            title: candidate.hit.title.clone(),
+            endpoint: candidate.angle,
+            date: candidate.hit.date.clone().filter(|_| !is_minimal),
+            published_at,
+            date_source: date_source.filter(|_| !is_minimal),
+            snippet: candidate.hit.snippet.clone().filter(|_| !is_minimal),
+            page,
+            mirror_of,
+            passages,
+            found_by: (preset == Preset::Full).then(|| candidate.found_by.clone()),
+        };
+        let was_dated = source.published_at.is_some() || candidate.hit.date.is_some();
+        tally.count(&source, origin, was_dated);
+        built.push(source);
+    }
+    (built, tally.finish(kept))
+}
+
+fn published(
+    candidate: &Candidate,
+    read: Option<&ReadPage>,
+    now_unix: u64,
+) -> (Option<String>, Option<DateSource>) {
+    if let Some(day) = read.and_then(|read| read.published_on.clone()) {
+        return (Some(day), Some(DateSource::Page));
+    }
+    candidate
+        .hit
+        .date
+        .as_deref()
+        .and_then(|date| dates::search_day(date, now_unix))
+        .map_or((None, None), |day| (Some(day), Some(DateSource::Search)))
 }
 
 #[cfg(test)]
@@ -326,6 +500,17 @@ mod tests {
         }
     }
 
+    fn read(passages: &[&str], text: &str) -> Option<ReadPage> {
+        Some(ReadPage {
+            passages: passages
+                .iter()
+                .map(|passage| (*passage).to_owned())
+                .collect(),
+            text_hash: text_hash(text),
+            published_on: None,
+        })
+    }
+
     #[test]
     fn sources_are_numbered_and_the_preset_sets_their_detail() {
         let found = vec![(
@@ -336,24 +521,105 @@ mod tests {
             ],
         )];
         let kept = merge(&found).candidates;
-        let passages = vec!["a".to_owned(), "b".to_owned()];
-        let reads = BTreeMap::from([(0, Some(passages)), (1, None)]);
-        let standard = sources(&kept, &reads, Preset::Standard);
+        let reads = || Reads::from([(0, read(&["a", "b"], "page one")), (1, None)]);
+        let (standard, counts) = sources(&kept, reads(), Preset::Standard, 0);
         let ids: Vec<&str> = standard.iter().map(|source| source.id.as_str()).collect();
         assert_eq!(ids, ["S1", "S2"]);
         assert_eq!(standard[0].page, PageState::Read);
         assert_eq!(standard[0].passages.len(), 2);
         assert_eq!(standard[0].date.as_deref(), Some("2026-01-01"));
+        assert_eq!(standard[0].published_at.as_deref(), Some("2026-01-01"));
+        assert_eq!(standard[0].date_source, Some(DateSource::Search));
         assert!(standard[0].found_by.is_none());
         assert_eq!(standard[1].page, PageState::Failed);
-        let minimal = sources(&kept, &reads, Preset::Minimal);
+        assert_eq!((counts.pages_read, counts.pages_failed), (1, 1));
+        assert_eq!(counts.newest_date.as_deref(), Some("2026-01-01"));
+        let (minimal, _) = sources(&kept, reads(), Preset::Minimal, 0);
         assert_eq!(minimal[0].passages.len(), 1);
         assert!(minimal[0].snippet.is_none() && minimal[0].date.is_none());
-        let full = sources(&kept, &BTreeMap::new(), Preset::Full);
+        let (full, _) = sources(&kept, Reads::new(), Preset::Full, 0);
         assert_eq!(full[0].page, PageState::NotRead);
         assert_eq!(
             full[0].found_by.as_deref(),
             Some(&[ResearchAngle::Search][..])
         );
+    }
+
+    #[test]
+    fn hosts_of_one_domain_count_as_one_origin_and_a_mirror_counts_once() {
+        let found = vec![(
+            ResearchAngle::Search,
+            vec![
+                hit("https://docs.python.org/a", Some("a"), None),
+                hit("https://wiki.python.org/b", Some("b"), None),
+                hit("https://python.org/c", Some("c"), None),
+                hit("https://mirror.example/a", Some("a"), None),
+                hit("https://other.example/d", Some("d"), None),
+            ],
+        )];
+        let kept = merge(&found).candidates;
+        let reads = Reads::from([
+            (0, read(&["x"], "Same   text\nof the page")),
+            (1, read(&["y"], "second page")),
+            (2, read(&[], "third page")),
+            (3, read(&["x"], "same text of the PAGE")),
+        ]);
+        let (built, counts) = sources(&kept, reads, Preset::Standard, 0);
+        assert_eq!(counts.hosts, 5);
+        assert_eq!(counts.independent_origins, 2);
+        assert_eq!(counts.read_origins, 1);
+        assert_eq!(counts.pages_read, 4);
+        assert_eq!(counts.pages_with_passages, 2, "the mirror is not counted");
+        assert_eq!(built[3].mirror_of.as_deref(), Some("S1"));
+        assert!(built[0].mirror_of.is_none());
+    }
+
+    #[test]
+    fn a_page_date_outranks_the_search_date() {
+        let found = vec![(
+            ResearchAngle::News,
+            vec![hit("https://a.example/1", Some("one"), Some("3 days ago"))],
+        )];
+        let kept = merge(&found).candidates;
+        let dated = ReadPage {
+            published_on: Some("2025-12-24".to_owned()),
+            ..ReadPage::default()
+        };
+        let (built, counts) = sources(&kept, Reads::from([(0, Some(dated))]), Preset::Standard, 0);
+        assert_eq!(built[0].published_at.as_deref(), Some("2025-12-24"));
+        assert_eq!(built[0].date_source, Some(DateSource::Page));
+        assert_eq!(counts.dated_sources, 1);
+        let (unread, _) = sources(&kept, Reads::new(), Preset::Standard, 400_000);
+        assert_eq!(unread[0].published_at.as_deref(), Some("1970-01-02"));
+        assert_eq!(unread[0].date_source, Some(DateSource::Search));
+    }
+
+    #[test]
+    fn named_sites_raise_the_host_cap_and_lower_the_origins_needed() {
+        let open = request(json!({"question": "rust traits"}));
+        assert_eq!(open.pages_per_host(), 2);
+        assert_eq!(open.needs().origins, 3);
+        let one_site = request(json!({"question": "rust traits", "sites": ["docs.rs"]}));
+        assert_eq!(one_site.pages_per_host(), 6);
+        assert_eq!(one_site.needs().origins, 1);
+        let one_domain = request(json!({
+            "question": "rust traits",
+            "sites": ["docs.python.org", "wiki.python.org", "python.org"]
+        }));
+        assert_eq!(one_domain.needs().origins, 1);
+    }
+
+    #[test]
+    fn each_effort_has_its_own_deadline_within_the_call_deadline() {
+        let start = Instant::now();
+        for (effort, secs) in [("quick", 45), ("standard", 90), ("deep", 150)] {
+            let run = request(json!({"question": "tides", "effort": effort}));
+            let deadline = run.run_deadline(None).expect("deadline");
+            let given = deadline.saturating_duration_since(start);
+            assert!(given >= Duration::from_secs(secs), "{effort}");
+            assert!(given <= Duration::from_secs(secs + 1), "{effort}");
+            let sooner = start + Duration::from_secs(10);
+            assert_eq!(run.run_deadline(Some(sooner)), Some(sooner));
+        }
     }
 }

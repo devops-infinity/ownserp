@@ -1,5 +1,5 @@
 use std::io::Write;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use sha2::{Digest, Sha256};
@@ -8,12 +8,17 @@ use crate::error::{Error, Result, code, io};
 use crate::ledger::{no_follow, sync_dir};
 use crate::stale_files::{is_temporary_of, remove_stale_files, temporary_name};
 
-const MODEL_BASE_URL: &str = "https://huggingface.co/cross-encoder/ettin-reranker-32m-v1/resolve/b33e5ceb5110773ea9cf5e00c9bedc83a8c2afdd";
+const MODEL_REPOSITORY_URL: &str =
+    "https://huggingface.co/cross-encoder/ettin-reranker-32m-v1/resolve";
+pub(super) const MODEL_REVISION: &str = "b33e5ceb5110773ea9cf5e00c9bedc83a8c2afdd";
+pub(super) const REVISION_FILE: &str = "revision";
+const MAX_REVISION_BYTES: u64 = 256;
 const DOWNLOAD_TIMEOUT_SECS: u64 = 900;
 const CONNECT_TIMEOUT_SECS: u64 = 10;
 const MAX_REDIRECTS: usize = 5;
 const STALE_TEMPORARY_AGE: Duration = Duration::from_secs(3_600);
 const WRITING: &str = "writing a passage model file";
+const RECORDING_REVISION: &str = "recording the passage model revision";
 const RESYNC_REMEDY: &str = "Nothing was saved for this file. Run ownserp passage-model sync again; it keeps every file it already verified.";
 
 #[derive(Debug, Clone, Copy)]
@@ -63,7 +68,8 @@ pub(super) const MODEL_FILES: [ModelFile; 5] = [
 ];
 
 /// One pinned file of the passage model, and whether a sync downloaded it or would download it.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[non_exhaustive]
 pub struct PassageModelFileReport {
     /// File name inside the passage-model folder.
     pub name: &'static str,
@@ -86,13 +92,15 @@ pub enum PassageModelState {
         /// Which file failed and why.
         reason: String,
     },
-    /// Every file matches its pinned size and SHA-256.
+    /// The files were saved from an older pinned revision and do not match this one.
+    Outdated,
+    /// Every file matches its pin, and the model still cannot be loaded.
+    Unloadable {
+        /// What failed while loading.
+        reason: String,
+    },
+    /// Every file matches its pinned size and SHA-256, and the model loads.
     Ready,
-}
-
-/// Reads the saved passage model files and reports whether research can use them.
-pub fn passage_model_state(directory: &Path) -> PassageModelState {
-    state_of(directory, &MODEL_FILES)
 }
 
 /// Lists each pinned file and whether a sync would download it, and writes nothing.
@@ -100,19 +108,38 @@ pub fn passage_model_plan(directory: &Path) -> Vec<PassageModelFileReport> {
     plan_of(directory, &MODEL_FILES)
 }
 
+/// Removes temporary files that an interrupted sync left in `directory` more than an hour ago.
+pub fn remove_stale_passage_model_downloads(directory: &Path) {
+    remove_stale_temporaries(directory, &MODEL_FILES, SystemTime::now());
+}
+
+pub(super) fn remove_stale_temporaries(directory: &Path, files: &[ModelFile], now: SystemTime) {
+    remove_stale_files(directory, now, STALE_TEMPORARY_AGE, |name| {
+        files.iter().any(|file| is_temporary_of(name, file.name))
+    });
+}
+
 /// Downloads each pinned file that has no verified copy and saves it only after its size and SHA-256 match.
 pub async fn sync_passage_model(directory: &Path) -> Result<Vec<PassageModelFileReport>> {
-    sync_files(&download_client()?, MODEL_BASE_URL, directory, &MODEL_FILES).await
+    let base_url = format!("{MODEL_REPOSITORY_URL}/{MODEL_REVISION}");
+    sync_files(
+        &download_client()?,
+        &base_url,
+        directory,
+        &MODEL_FILES,
+        MODEL_REVISION,
+    )
+    .await
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum FoundFiles {
+enum FoundFiles {
     NoFile,
     Incomplete,
     Complete,
 }
 
-pub(super) fn found_files(directory: &Path, files: &[ModelFile]) -> FoundFiles {
+fn found_files(directory: &Path, files: &[ModelFile]) -> FoundFiles {
     if !files.iter().any(|file| directory.join(file.name).exists()) {
         return FoundFiles::NoFile;
     }
@@ -129,10 +156,7 @@ fn has_pinned_size(directory: &Path, file: &ModelFile) -> bool {
         .is_ok_and(|found| found.is_file() && found.len() == file.byte_count)
 }
 
-pub(super) fn verified_payload(
-    directory: &Path,
-    file: &ModelFile,
-) -> std::result::Result<Vec<u8>, String> {
+fn verified_payload(directory: &Path, file: &ModelFile) -> std::result::Result<Vec<u8>, String> {
     let payload = std::fs::read(directory.join(file.name))
         .map_err(|error| format!("{} cannot be read: {}", file.name, error.kind()))?;
     if !is_verified(&payload, file) {
@@ -141,17 +165,76 @@ pub(super) fn verified_payload(
     Ok(payload)
 }
 
-pub(super) fn state_of(directory: &Path, files: &[ModelFile]) -> PassageModelState {
-    match found_files(directory, files) {
-        FoundFiles::NoFile => PassageModelState::Absent,
-        FoundFiles::Incomplete => PassageModelState::Partial,
-        FoundFiles::Complete => files
-            .iter()
-            .find_map(|file| verified_payload(directory, file).err())
-            .map_or(PassageModelState::Ready, |reason| {
-                PassageModelState::Damaged { reason }
-            }),
+// Payloads in the order of `files`, or the state that keeps them from loading.
+pub(super) fn verified_files(
+    directory: &Path,
+    files: &[ModelFile],
+    revision: &str,
+) -> std::result::Result<Vec<Vec<u8>>, PassageModelState> {
+    let found = found_files(directory, files);
+    if found == FoundFiles::NoFile {
+        return Err(PassageModelState::Absent);
     }
+    let is_older = recorded_revision(directory).is_some_and(|recorded| recorded != revision);
+    if found == FoundFiles::Incomplete {
+        return Err(if is_older {
+            PassageModelState::Outdated
+        } else {
+            PassageModelState::Partial
+        });
+    }
+    files
+        .iter()
+        .map(|file| {
+            verified_payload(directory, file).map_err(|reason| {
+                if is_older {
+                    PassageModelState::Outdated
+                } else {
+                    PassageModelState::Damaged { reason }
+                }
+            })
+        })
+        .collect()
+}
+
+#[cfg(test)]
+pub(super) fn state_of(directory: &Path, files: &[ModelFile], revision: &str) -> PassageModelState {
+    match verified_files(directory, files, revision) {
+        Ok(_) => PassageModelState::Ready,
+        Err(state) => state,
+    }
+}
+
+fn recorded_revision(directory: &Path) -> Option<String> {
+    let path = directory.join(REVISION_FILE);
+    let is_small = std::fs::metadata(&path)
+        .is_ok_and(|found| found.is_file() && found.len() <= MAX_REVISION_BYTES);
+    if !is_small {
+        return None;
+    }
+    let text = std::fs::read_to_string(path).ok()?;
+    let trimmed = text.trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_owned())
+}
+
+fn record_revision(directory: &Path, revision: &str) -> Result<()> {
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    no_follow(&mut options);
+    let mut output = options
+        .open(directory.join(REVISION_FILE))
+        .map_err(io(RECORDING_REVISION))?;
+    output
+        .write_all(revision.as_bytes())
+        .and_then(|()| output.sync_all())
+        .map_err(io(RECORDING_REVISION))?;
+    sync_dir(directory);
+    Ok(())
 }
 
 pub(super) fn plan_of(directory: &Path, files: &[ModelFile]) -> Vec<PassageModelFileReport> {
@@ -195,11 +278,10 @@ pub(super) async fn sync_files(
     base_url: &str,
     directory: &Path,
     files: &[ModelFile],
+    revision: &str,
 ) -> Result<Vec<PassageModelFileReport>> {
     create_private_directory(directory)?;
-    remove_stale_files(directory, SystemTime::now(), STALE_TEMPORARY_AGE, |name| {
-        files.iter().any(|file| is_temporary_of(name, file.name))
-    });
+    remove_stale_temporaries(directory, files, SystemTime::now());
     let mut reports = Vec::with_capacity(files.len());
     for file in files {
         let needs_download = !holds_verified_copy(directory, file);
@@ -209,6 +291,7 @@ pub(super) async fn sync_files(
         }
         reports.push(report(file, needs_download));
     }
+    record_revision(directory, revision)?;
     Ok(reports)
 }
 
@@ -249,16 +332,44 @@ async fn download(
     let stamp = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |elapsed| elapsed.as_nanos());
-    let temporary = directory.join(temporary_name(file.name, stamp));
-    let saved = save_verified(&mut response, &temporary, file)
-        .await
-        .and_then(|()| std::fs::rename(&temporary, directory.join(file.name)).map_err(io(WRITING)));
-    if saved.is_err() {
-        let _ = std::fs::remove_file(&temporary);
-    }
-    saved?;
+    let temporary = TemporaryFile::new(directory.join(temporary_name(file.name, stamp)));
+    save_verified(&mut response, temporary.path(), file).await?;
+    std::fs::rename(temporary.path(), directory.join(file.name)).map_err(io(WRITING))?;
+    temporary.keep();
     sync_dir(directory);
     Ok(())
+}
+
+// Removed when dropped, so an error or an interrupted download leaves no partial file.
+#[derive(Debug)]
+pub(super) struct TemporaryFile {
+    path: PathBuf,
+    is_kept: bool,
+}
+
+impl TemporaryFile {
+    pub(super) const fn new(path: PathBuf) -> Self {
+        Self {
+            path,
+            is_kept: false,
+        }
+    }
+
+    pub(super) fn path(&self) -> &Path {
+        &self.path
+    }
+
+    pub(super) fn keep(mut self) {
+        self.is_kept = true;
+    }
+}
+
+impl Drop for TemporaryFile {
+    fn drop(&mut self) {
+        if !self.is_kept {
+            let _ = std::fs::remove_file(&self.path);
+        }
+    }
 }
 
 async fn save_verified(

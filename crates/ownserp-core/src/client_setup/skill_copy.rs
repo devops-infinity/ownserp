@@ -4,7 +4,6 @@ use std::path::{Path, PathBuf};
 use sha2::{Digest, Sha256};
 
 use super::client::{ClientScope, ClientTool};
-use crate::skill::{SKILL_NAME, skill_markdown};
 
 /// File in a skills folder that names the ownserp build that wrote the skill there.
 pub const SKILL_BUILD_RECORD: &str = ".ownserp-skill-build";
@@ -24,6 +23,38 @@ pub enum SkillCopy {
         /// The release that wrote the copy, when that release is newer than this build.
         newer_build: Option<String>,
     },
+    /// The skill file is a symbolic link, which ownserp never writes through.
+    Link,
+}
+
+impl SkillCopy {
+    /// One word for the state, as reports and JSON documents name it.
+    #[must_use]
+    pub const fn as_str(&self) -> &'static str {
+        match self {
+            Self::Missing => "missing",
+            Self::Current => "current",
+            Self::Differs {
+                newer_build: Some(_),
+            } => "newer",
+            Self::Differs { newer_build: None } => "differs",
+            Self::Link => "link",
+        }
+    }
+
+    /// What the state means, in words a report can show.
+    #[must_use]
+    pub fn describe(&self) -> String {
+        match self {
+            Self::Missing => "not installed".to_owned(),
+            Self::Current => "current".to_owned(),
+            Self::Differs {
+                newer_build: Some(build),
+            } => format!("written by the newer build {build}"),
+            Self::Differs { newer_build: None } => "differs from this build".to_owned(),
+            Self::Link => "a symbolic link, which ownserp leaves alone".to_owned(),
+        }
+    }
 }
 
 /// Text of the build record for `content`, written by this build.
@@ -66,19 +97,32 @@ pub fn is_newer_build(build: &str) -> bool {
     )
 }
 
-/// Compares the skill copy in a skills folder with the built-in skill.
-pub fn inspect_skill_copy(skills_folder: &Path) -> std::io::Result<SkillCopy> {
-    let file = skills_folder.join(SKILL_NAME).join(SKILL_FILE_NAME);
-    let present = match std::fs::read(&file) {
-        Ok(present) => present,
+/// Compares the skill file in `skill_folder` with `document`, taking a newer build from the record in `record_folder`.
+pub fn inspect_skill_copy(
+    skill_folder: &Path,
+    record_folder: Option<&Path>,
+    document: &str,
+) -> std::io::Result<SkillCopy> {
+    let file = skill_folder.join(SKILL_FILE_NAME);
+    match std::fs::symlink_metadata(&file) {
+        Ok(metadata) if metadata.file_type().is_symlink() => return Ok(SkillCopy::Link),
+        Ok(metadata) if !metadata.is_file() => {
+            return Err(std::io::Error::new(
+                ErrorKind::InvalidInput,
+                "it is not a regular file",
+            ));
+        }
+        Ok(_) => {}
         Err(error) if error.kind() == ErrorKind::NotFound => return Ok(SkillCopy::Missing),
         Err(error) => return Err(error),
-    };
-    if present == skill_markdown().as_bytes() {
+    }
+    let present = std::fs::read(&file)?;
+    if present == document.as_bytes() {
         return Ok(SkillCopy::Current);
     }
     Ok(SkillCopy::Differs {
-        newer_build: recorded_skill_build(skills_folder, &present)
+        newer_build: record_folder
+            .and_then(|folder| recorded_skill_build(folder, &present))
             .filter(|build| is_newer_build(build)),
     })
 }
@@ -100,6 +144,7 @@ pub fn auto_install_folders(home: &Path) -> Vec<(ClientTool, PathBuf)> {
 mod tests {
     use super::*;
     use crate::scratch_dir::ScratchDir;
+    use crate::skill::{SKILL_NAME, skill_markdown};
 
     fn seed(skills_folder: &Path, content: &str, record: Option<String>) {
         let folder = skills_folder.join(SKILL_NAME);
@@ -108,6 +153,104 @@ mod tests {
         if let Some(record) = record {
             std::fs::write(skills_folder.join(SKILL_BUILD_RECORD), record).expect("record");
         }
+    }
+
+    fn inspect(skills_folder: &Path) -> std::io::Result<SkillCopy> {
+        inspect_skill_copy(
+            &skills_folder.join(SKILL_NAME),
+            Some(skills_folder),
+            skill_markdown(),
+        )
+    }
+
+    fn position(copy: &SkillCopy) -> usize {
+        match copy {
+            SkillCopy::Missing => 0,
+            SkillCopy::Current => 1,
+            SkillCopy::Differs { newer_build: None } => 2,
+            SkillCopy::Differs {
+                newer_build: Some(_),
+            } => 3,
+            SkillCopy::Link => 4,
+        }
+    }
+
+    fn every_state() -> Vec<SkillCopy> {
+        let states = vec![
+            SkillCopy::Missing,
+            SkillCopy::Current,
+            SkillCopy::Differs { newer_build: None },
+            SkillCopy::Differs {
+                newer_build: Some("9999.0.0".to_owned()),
+            },
+            SkillCopy::Link,
+        ];
+        let positions: Vec<usize> = states.iter().map(position).collect();
+        assert_eq!(positions, (0..states.len()).collect::<Vec<usize>>());
+        states
+    }
+
+    #[test]
+    fn every_copy_state_has_its_own_word_and_description() {
+        let states = every_state();
+        let words: std::collections::BTreeSet<&str> =
+            states.iter().map(SkillCopy::as_str).collect();
+        assert_eq!(words.len(), states.len(), "{words:?}");
+        let descriptions: std::collections::BTreeSet<String> =
+            states.iter().map(SkillCopy::describe).collect();
+        assert_eq!(descriptions.len(), states.len(), "{descriptions:?}");
+        assert!(
+            SkillCopy::Differs {
+                newer_build: Some("9999.0.0".to_owned())
+            }
+            .describe()
+            .contains("9999.0.0")
+        );
+        assert!(SkillCopy::Link.describe().contains("symbolic link"));
+    }
+
+    #[test]
+    fn a_folder_in_place_of_the_skill_file_is_an_error() {
+        let skills = ScratchDir::new("skill-copy-folder");
+        std::fs::create_dir_all(skills.join(SKILL_NAME).join(SKILL_FILE_NAME)).expect("folder");
+        let error = inspect(&skills).expect_err("not a file");
+        assert_eq!(error.kind(), ErrorKind::InvalidInput);
+        assert!(error.to_string().contains("not a regular file"), "{error}");
+    }
+
+    #[test]
+    fn a_newer_build_is_read_only_from_the_record_folder_given() {
+        let skills = ScratchDir::new("skill-copy-no-record");
+        seed(
+            &skills,
+            "# newer\n",
+            Some(record_text("9999.0.0", b"# newer\n")),
+        );
+        assert_eq!(
+            inspect_skill_copy(&skills.join(SKILL_NAME), None, skill_markdown())
+                .expect("no record"),
+            SkillCopy::Differs { newer_build: None }
+        );
+        assert_eq!(
+            inspect_skill_copy(&skills.join(SKILL_NAME), None, "# newer\n").expect("same text"),
+            SkillCopy::Current
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_linked_skill_file_is_a_link_whatever_it_points_at() {
+        let skills = ScratchDir::new("skill-copy-link");
+        let folder = skills.join(SKILL_NAME);
+        std::fs::create_dir_all(&folder).expect("folder");
+        let current = skills.join("current.md");
+        std::fs::write(&current, skill_markdown()).expect("current");
+        let file = folder.join(SKILL_FILE_NAME);
+        std::os::unix::fs::symlink(&current, &file).expect("link");
+        assert_eq!(inspect(&skills).expect("current link"), SkillCopy::Link);
+        std::fs::remove_file(&file).expect("unlink");
+        std::os::unix::fs::symlink(skills.join("absent.md"), &file).expect("dangling");
+        assert_eq!(inspect(&skills).expect("dangling link"), SkillCopy::Link);
     }
 
     #[test]
@@ -135,18 +278,12 @@ mod tests {
     #[test]
     fn each_copy_state_is_told_apart() {
         let skills = ScratchDir::new("skill-copy-states");
-        assert_eq!(
-            inspect_skill_copy(&skills).expect("missing"),
-            SkillCopy::Missing
-        );
+        assert_eq!(inspect(&skills).expect("missing"), SkillCopy::Missing);
         seed(&skills, skill_markdown(), None);
-        assert_eq!(
-            inspect_skill_copy(&skills).expect("current"),
-            SkillCopy::Current
-        );
+        assert_eq!(inspect(&skills).expect("current"), SkillCopy::Current);
         seed(&skills, "# edited\n", None);
         assert_eq!(
-            inspect_skill_copy(&skills).expect("differs"),
+            inspect(&skills).expect("differs"),
             SkillCopy::Differs { newer_build: None }
         );
         seed(
@@ -155,7 +292,7 @@ mod tests {
             Some(record_text("0.0.1", b"# older\n")),
         );
         assert_eq!(
-            inspect_skill_copy(&skills).expect("older"),
+            inspect(&skills).expect("older"),
             SkillCopy::Differs { newer_build: None }
         );
         seed(
@@ -164,7 +301,7 @@ mod tests {
             Some(record_text("9999.0.0", b"# newer\n")),
         );
         assert_eq!(
-            inspect_skill_copy(&skills).expect("newer"),
+            inspect(&skills).expect("newer"),
             SkillCopy::Differs {
                 newer_build: Some("9999.0.0".to_owned())
             }
@@ -175,7 +312,7 @@ mod tests {
         )
         .expect("edit");
         assert_eq!(
-            inspect_skill_copy(&skills).expect("edited after"),
+            inspect(&skills).expect("edited after"),
             SkillCopy::Differs { newer_build: None }
         );
     }

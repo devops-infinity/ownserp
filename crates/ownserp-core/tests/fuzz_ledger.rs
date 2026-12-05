@@ -13,7 +13,7 @@ use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
 
 use common::{SCRATCH, ledger_record};
-use ownserp_core::{CallRecord, Error, Ledger, LedgerInspection, LedgerState, verify};
+use ownserp_core::{Error, Ledger, LedgerInspection, LedgerState, verify};
 use proptest::prelude::*;
 
 const CASES: u32 = 2000;
@@ -29,17 +29,18 @@ static SEED: LazyLock<Seed> = LazyLock::new(|| {
     let ledger = Ledger::open(&path).expect("seed ledger");
     for index in 1..=SEED_ROWS {
         ledger
-            .append(CallRecord {
-                endpoint: "/search".to_owned(),
-                args_hash: format!("{index:064x}"),
-                credits_estimated: index,
-                credits_actual: (index % 2 == 0).then_some(index * 2),
-                duration_ms: u64::from(index),
-                response_bytes: 10,
-                tokens: 3,
-                tokens_saved: 1,
-                cache_hit: index == 3,
-                ..ledger_record(&format!("search-\u{e9}\u{4e00}-{index}"))
+            .append({
+                let mut record = ledger_record(&format!("search-\u{e9}\u{4e00}-{index}"));
+                record.endpoint = "/search".to_owned();
+                record.args_hash = format!("{index:064x}");
+                record.credits_estimated = index;
+                record.credits_actual = (index % 2 == 0).then_some(index * 2);
+                record.duration_ms = u64::from(index);
+                record.response_bytes = 10;
+                record.tokens = 3;
+                record.tokens_saved = 1;
+                record.cache_hit = index == 3;
+                record
             })
             .expect("seed row");
     }

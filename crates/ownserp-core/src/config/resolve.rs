@@ -1104,7 +1104,10 @@ mod tests {
         )
         .expect("settings");
         assert_eq!(settings.per_call_credit_ceiling(), Some(3));
-        assert_eq!(settings.session_budget_credits(), Some(30));
+        assert_eq!(
+            settings.session_budget_credits(),
+            Some(crate::Credits::new(30))
+        );
     }
 
     #[test]

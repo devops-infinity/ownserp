@@ -7,6 +7,11 @@ source "$REPO/tools/lib.sh"
 
 require_clean_tree "the working tree is not clean; the gate checks HEAD and the working tree, so commit or stash first"
 
+if gate_pass_recorded "$REPO" strict plain; then
+	log_line SUCCESS "a gate pass is recorded for this exact tree in the last 24 hours; not running the gate again"
+	exit 0
+fi
+
 if [[ -x "$REPO/tools/reinstall.sh" ]]; then
 	log_line INFO "pruning stale build data from target/"
 	"$REPO/tools/reinstall.sh" --prune-only ||

@@ -202,7 +202,8 @@ impl Claims {
     fn inspect(ledger: &Path) -> Self {
         Self {
             state: Ledger::inspect_reservations(ledger),
-            expired_credits: Ledger::expired_reservation_credits(ledger),
+            expired_credits: Ledger::expired_reservation_credits(ledger)
+                .map(ownserp_core::Credits::get),
         }
     }
 
@@ -222,6 +223,9 @@ impl Claims {
                 format!(
                     "the reservation file is damaged ({reason}), so its claims cannot be counted"
                 )
+            }
+            ReservationState::Newer { .. } => {
+                format!("{}, so its claims cannot be counted", self.state.detail())
             }
             _ => "the reservation file holds no claims".to_owned(),
         }
@@ -244,6 +248,10 @@ impl Claims {
             ReservationState::Damaged { reason, .. } => json!({
                 "state": self.state.as_str(),
                 "reason": reason,
+            }),
+            ReservationState::Newer { .. } => json!({
+                "state": self.state.as_str(),
+                "reason": self.state.detail(),
             }),
             _ => json!({
                 "state": self.state.as_str(),
@@ -424,7 +432,7 @@ impl Verification {
 fn reservation_lines(state: &ReservationState, flag: Option<&str>) -> Vec<String> {
     match state {
         ReservationState::Absent => Vec::new(),
-        ReservationState::Damaged { .. } => vec![
+        ReservationState::Damaged { .. } | ReservationState::Newer { .. } => vec![
             format!("reservation file check failed: {}", state.detail()),
             format!("next step: {}", scoped(state.next_step(), flag)),
         ],
@@ -484,19 +492,18 @@ mod tests {
     }
 
     fn record() -> CallRecord {
-        CallRecord {
-            tool: "search".to_owned(),
-            endpoint: "/search".to_owned(),
-            args_hash: "0".repeat(64),
-            credits_estimated: 1,
-            batch_multiplier: 1,
-            duration_ms: 2,
-            status: "ok".to_owned(),
-            response_bytes: 10,
-            tokens: 2,
-            tokens_saved: 1,
-            ..CallRecord::default()
-        }
+        let mut record = CallRecord::default();
+        record.tool = "search".to_owned();
+        record.endpoint = "/search".to_owned();
+        record.args_hash = "0".repeat(64);
+        record.credits_estimated = 1;
+        record.batch_multiplier = 1;
+        record.duration_ms = 2;
+        record.status = "ok".to_owned();
+        record.response_bytes = 10;
+        record.tokens = 2;
+        record.tokens_saved = 1;
+        record
     }
 
     #[test]
@@ -812,7 +819,7 @@ mod tests {
 
     #[test]
     fn doctor_and_audit_verify_agree_on_every_chain_and_reservation_state() {
-        use ownserp_core::{LedgerInspection, ReservationState};
+        use ownserp_core::ReservationState;
         let boards = [
             ReservationState::Absent,
             ReservationState::Healthy {
@@ -835,17 +842,14 @@ mod tests {
         let path = PathBuf::from("/ledger/calls.jsonl");
         for &state in LedgerState::ALL {
             for board in &boards {
-                let check = LedgerCheck {
-                    chain: LedgerInspection {
-                        state,
-                        rows: 1,
-                        detail: format!("{state} detail"),
-                        next_step: state.next_step().to_owned(),
-                        abandoned_rows: 0,
-                        abandoned_credits: 0,
-                    },
-                    reservations: board.clone(),
-                };
+                let mut check = Ledger::check(&path);
+                check.chain.state = state;
+                check.chain.rows = 1;
+                check.chain.detail = format!("{state} detail");
+                check.chain.next_step = state.next_step().to_owned();
+                check.chain.abandoned_rows = 0;
+                check.chain.abandoned_credits = 0;
+                check.reservations = board.clone();
                 let doctor = crate::doctor::ledger_findings(&path, &check, None);
                 let audit = Verification::Checked {
                     path: path.clone(),
@@ -890,7 +894,10 @@ mod tests {
             let ledger = Ledger::open(&path).expect("ledger");
             drop(
                 ledger
-                    .reserve(1, 100)
+                    .reserve(
+                        ownserp_core::Credits::new(1),
+                        ownserp_core::Credits::new(100),
+                    )
                     .expect("the reservation records the claim"),
             );
         }

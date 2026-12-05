@@ -12,18 +12,19 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::any;
 use rmcp::model::{CallToolResult, JsonObject, Tool};
 use serde_json::{Map, Value, json};
+use std::time::Instant;
 use tokio_util::sync::CancellationToken;
 
-use super::http::{Caller, HttpState, MAX_BODY_BYTES, request_id_of};
+use super::http::{BODY_DEADLINE_SECS, Caller, HttpState, MAX_BODY_BYTES, request_id_of};
 use super::openapi;
-use crate::audit::CallIdentity;
+use crate::APP_NAME;
+use crate::audit::{AuditEntry, CallIdentity};
 use crate::error::{Error, code};
 use crate::tools::args::{
     MAX_BATCH_QUERIES, MAX_IDENTIFIER_CHARS, MAX_QUERY_CHARS, MAX_RESOLVE_LINKS, MAX_RESULT_NUM,
     MAX_URL_CHARS, MIN_RESULT_NUM,
 };
 use crate::tools::specs::{self, ToolKind, ToolSpec};
-use crate::{APP_NAME, VERSION};
 
 pub(super) const REST_PREFIX: &str = "/v1";
 pub(super) const TOOLS_PATH: &str = "/v1/tools";
@@ -38,6 +39,7 @@ const PROBE_PATHS: [&str; 3] = ["/healthz", "/startupz", "/readyz"];
 pub(super) const REST_ROOT_SLASH_PATH: &str = "/v1/";
 pub(super) const PROBLEM_TYPE_PREFIX: &str = "tag:DevOps,2026:ownserp:";
 pub(super) const PROBLEM_CONTENT_TYPE: &str = "application/problem+json";
+const INSTANCE_PREFIX: &str = "urn:uuid:";
 const MARKDOWN_CONTENT_TYPE: &str = "text/markdown; charset=utf-8";
 const PLAIN_CONTENT_TYPE: &str = "text/plain; charset=utf-8";
 const CODE_PREFIX: &str = "ownserp.";
@@ -46,6 +48,13 @@ const DEFAULT_RETRY_SECS: u64 = 1;
 const FULL_QUALITY: u16 = 1000;
 const TOOL_LIST_REMEDY: &str = "GET /v1/tools lists every tool route this server answers.";
 const BODY_REMEDY: &str = "Send the tool arguments as an uncompressed JSON object with Content-Type: application/json, or send no body to call a tool with no arguments.";
+const JSON_BODY_REMEDY: &str = "Send the tool arguments as one complete JSON object, such as {\"q\": \"apple\"}, with Content-Type: application/json, or send no body to call a tool with no arguments.";
+const QUERY_REMEDY: &str = "Fix the query parameter that errors names and send the request again; GET /v1/tools/{name} lists each parameter and its type.";
+const ARGUMENT_REMEDY: &str = "Fix the field that errors names and send the request again; GET /v1/tools/{name} lists each argument, its type, and its bounds.";
+const BODY_TIMEOUT_REMEDY: &str = "Send the whole request body within 30 seconds of the request start; the server cuts off a body that is still arriving then. Send it again over a faster connection, or send a smaller body.";
+const BROKEN_BODY_REMEDY: &str = "Send one complete JSON body whose length matches its Content-Length header, or whose chunked encoding ends with its last chunk, and send the request again.";
+const BODY_SIZE_REMEDY: &str =
+    "Send a body of at most 1048576 bytes: lower num, or split a batch into several calls.";
 const ACCEPT_REMEDY: &str = "Send Accept: application/json for the structured result, or text/markdown or text/plain for its text summary; leave Accept out to get JSON.";
 
 pub(super) const STATUS_TABLE: &[(&str, StatusCode, &str)] = &[
@@ -64,6 +73,16 @@ pub(super) const STATUS_TABLE: &[(&str, StatusCode, &str)] = &[
     ),
     (code::HOST_REFUSED, StatusCode::FORBIDDEN, "Host refused"),
     (code::TOOL_NOT_FOUND, StatusCode::NOT_FOUND, "Not found"),
+    (
+        code::RUN_ONCE_IN_FLIGHT,
+        StatusCode::CONFLICT,
+        "Run-once key in flight",
+    ),
+    (
+        code::RUN_ONCE_KEY_REUSED,
+        StatusCode::CONFLICT,
+        "Run-once key reused",
+    ),
     (
         code::BUDGET_REFUSED,
         StatusCode::TOO_MANY_REQUESTS,
@@ -104,6 +123,11 @@ pub(super) const STATUS_TABLE: &[(&str, StatusCode, &str)] = &[
         code::LEDGER_FAULT,
         StatusCode::SERVICE_UNAVAILABLE,
         "Ledger fault",
+    ),
+    (
+        code::LEDGER_BUSY,
+        StatusCode::SERVICE_UNAVAILABLE,
+        "Ledger busy",
     ),
     (
         code::TOKEN_STORE_UNREADABLE,
@@ -169,7 +193,7 @@ pub(super) fn problem(error: &Value, instance: Option<&str>) -> Response {
     problem_with_status(status, title, error, instance)
 }
 
-fn problem_with_status(
+pub(super) fn problem_with_status(
     status: StatusCode,
     title: &str,
     error: &Value,
@@ -233,7 +257,10 @@ pub(super) fn problem_body(
     body.insert("status".to_owned(), json!(status.as_u16()));
     body.insert("detail".to_owned(), json!(detail));
     if let Some(instance) = instance {
-        body.insert("instance".to_owned(), json!(instance));
+        body.insert(
+            "instance".to_owned(),
+            json!(format!("{INSTANCE_PREFIX}{instance}")),
+        );
     }
     body.insert("code".to_owned(), json!(code));
     for (key, value) in members {
@@ -288,7 +315,7 @@ pub(super) fn router() -> Router<HttpState> {
         .fallback(no_route)
 }
 
-pub(super) fn bad_request(status: StatusCode, message: String, instance: Option<&str>) -> Response {
+fn bad_request(status: StatusCode, message: String, instance: Option<&str>) -> Response {
     problem_with_status(
         status,
         request_title(status),
@@ -318,10 +345,14 @@ fn refused_request(
 
 pub(super) fn request_title(status: StatusCode) -> &'static str {
     match status {
+        StatusCode::NOT_FOUND => "Not found",
         StatusCode::METHOD_NOT_ALLOWED => "Method not allowed",
         StatusCode::NOT_ACCEPTABLE => "Not acceptable",
+        StatusCode::REQUEST_TIMEOUT => "Request timeout",
         StatusCode::PAYLOAD_TOO_LARGE => "Payload too large",
         StatusCode::UNSUPPORTED_MEDIA_TYPE => "Unsupported media type",
+        StatusCode::UNPROCESSABLE_ENTITY => "Unprocessable content",
+        StatusCode::REQUEST_HEADER_FIELDS_TOO_LARGE => "Request header fields too large",
         _ => "Bad request",
     }
 }
@@ -378,7 +409,12 @@ async fn list_tools(State(state): State<HttpState>, request: Request) -> Respons
         .iter()
         .map(tool_entry)
         .collect();
-    (StatusCode::OK, Json(json!({ "tools": tools }))).into_response()
+    let count = tools.len();
+    (
+        StatusCode::OK,
+        Json(json!({ "data": tools, "meta": { "count": count } })),
+    )
+        .into_response()
 }
 
 fn caller_of(request: &Request) -> Option<&str> {
@@ -423,7 +459,7 @@ async fn openapi_document(State(state): State<HttpState>, request: Request) -> R
         return method_refused("GET, HEAD", request_id_of(&request).as_deref());
     }
     let tools = state.handler.tools_for(caller_of(&request));
-    let document = openapi::document(&tools, state.requires_token());
+    let document = openapi::document(&tools, state.requires_token().await);
     (StatusCode::OK, Json(document)).into_response()
 }
 
@@ -432,10 +468,15 @@ async fn capabilities(State(state): State<HttpState>, request: Request) -> Respo
         return method_refused("GET, HEAD", request_id_of(&request).as_deref());
     }
     let tools = state.handler.tools_for(caller_of(&request));
-    (StatusCode::OK, Json(capabilities_body(&state, &tools))).into_response()
+    let bearer_required = state.requires_token().await;
+    (
+        StatusCode::OK,
+        Json(capabilities_body(&state, &tools, bearer_required)),
+    )
+        .into_response()
 }
 
-fn capabilities_body(state: &HttpState, tools: &[Tool]) -> Value {
+fn capabilities_body(state: &HttpState, tools: &[Tool], bearer_required: bool) -> Value {
     let settings = &state.handler.context.settings;
     let prices: Map<String, Value> = tools
         .iter()
@@ -444,7 +485,6 @@ fn capabilities_body(state: &HttpState, tools: &[Tool]) -> Value {
         .collect();
     json!({
         "name": APP_NAME,
-        "version": VERSION,
         "prices": prices,
         "limits": {
             "sessionBudgetCredits": settings.session_budget_credits(),
@@ -453,7 +493,7 @@ fn capabilities_body(state: &HttpState, tools: &[Tool]) -> Value {
             "maxBodyBytes": MAX_BODY_BYTES,
         },
         "argumentBounds": argument_bounds(),
-        "auth": { "bearerRequired": state.requires_token() },
+        "auth": { "bearerRequired": bearer_required },
         "routes": route_map(tools),
     })
 }
@@ -651,8 +691,23 @@ fn not_acceptable(instance: Option<&str>) -> Response {
 }
 
 #[derive(Debug)]
+pub(super) struct BodyRefusal {
+    status: StatusCode,
+    message: String,
+    remedy: &'static str,
+}
+
+impl BodyRefusal {
+    pub(super) fn respond(self, instance: Option<&str>) -> Response {
+        refused_request(self.status, self.message, self.remedy, instance)
+    }
+}
+
+#[derive(Debug)]
 enum Refusal {
-    Request(StatusCode, String),
+    Body(BodyRefusal),
+    NotJson(String),
+    Query { message: String, parameter: String },
     MediaType,
     Encoding,
 }
@@ -660,7 +715,20 @@ enum Refusal {
 impl Refusal {
     fn respond(self, instance: Option<&str>) -> Response {
         match self {
-            Self::Request(status, message) => bad_request(status, message, instance),
+            Self::Body(refused) => refused.respond(instance),
+            Self::NotJson(message) => {
+                refused_request(StatusCode::BAD_REQUEST, message, JSON_BODY_REMEDY, instance)
+            }
+            Self::Query { message, parameter } => {
+                let entry = json!({ "detail": message, "parameter": parameter });
+                let error = Error::Refused {
+                    code: code::BAD_REQUEST,
+                    message,
+                    remedy: QUERY_REMEDY,
+                }
+                .to_json();
+                problem_with_errors(StatusCode::BAD_REQUEST, error, entry, instance)
+            }
             Self::MediaType => refused_request(
                 StatusCode::UNSUPPORTED_MEDIA_TYPE,
                 "the request body must be sent with Content-Type: application/json".to_owned(),
@@ -683,6 +751,26 @@ impl Refusal {
     }
 }
 
+fn problem_with_errors(
+    status: StatusCode,
+    mut error: Value,
+    entry: Value,
+    instance: Option<&str>,
+) -> Response {
+    if let Value::Object(members) = &mut error {
+        members.remove("pointer");
+        members.insert("errors".to_owned(), Value::Array(vec![entry]));
+    }
+    problem_with_status(status, request_title(status), &error, instance)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ArgumentSource {
+    None,
+    Body,
+    Query,
+}
+
 async fn dispatch(
     State(state): State<HttpState>,
     tool: Result<Path<String>, PathRejection>,
@@ -699,6 +787,7 @@ async fn dispatch(
 }
 
 async fn answer_tool(state: &HttpState, tool: &str, request: Request) -> Response {
+    let started = Instant::now();
     let instance = request_id_of(&request);
     let identity = CallIdentity::rest()
         .with_caller(request.extensions().get::<Caller>().map(Caller::name))
@@ -711,15 +800,13 @@ async fn answer_tool(state: &HttpState, tool: &str, request: Request) -> Respons
         );
     let enabled = state.handler.tools().iter().any(|known| known.name == tool);
     if !enabled {
-        return run(
-            state,
+        let call = RestCall {
             tool,
-            None,
-            instance.as_deref(),
-            identity,
-            Representation::Json,
-        )
-        .await;
+            arguments: None,
+            source: ArgumentSource::None,
+            representation: Representation::Json,
+        };
+        return run(state, call, instance.as_deref(), identity).await;
     }
     let by_get = is_read(request.method()) && reads_by_get(tool);
     if *request.method() != Method::POST && !by_get {
@@ -728,59 +815,102 @@ async fn answer_tool(state: &HttpState, tool: &str, request: Request) -> Respons
         } else {
             "POST"
         };
+        audit_refusal(&identity, tool, started);
         return method_refused(allow, instance.as_deref());
     }
     let Some(representation) = negotiate(request.headers()) else {
+        audit_refusal(&identity, tool, started);
         return not_acceptable(instance.as_deref());
     };
     let caller = request.extensions().get::<Caller>().cloned();
-    let arguments = if by_get {
-        query_arguments(state, tool, request.uri().query())
+    let (arguments, source) = if by_get {
+        let source = if takes_query(tool) {
+            ArgumentSource::Query
+        } else {
+            ArgumentSource::None
+        };
+        (query_arguments(state, tool, request.uri().query()), source)
     } else {
-        read_arguments(request).await.map(Some)
+        (
+            read_arguments(request).await.map(Some),
+            ArgumentSource::Body,
+        )
     };
     let arguments = match arguments {
         Ok(arguments) => arguments,
-        Err(refusal) => return refusal.respond(instance.as_deref()),
+        Err(refusal) => {
+            audit_refusal(&identity, tool, started);
+            return refusal.respond(instance.as_deref());
+        }
     };
     if let Some(caller) = &caller {
         state.http_metrics.count_caller_tool_calls(caller.name(), 1);
     }
-    run(
-        state,
+    let call = RestCall {
         tool,
         arguments,
-        instance.as_deref(),
-        identity,
+        source,
         representation,
-    )
-    .await
+    };
+    run(state, call, instance.as_deref(), identity).await
 }
 
-pub(super) async fn read_limited_body(mut request: Request) -> Result<Bytes, (StatusCode, String)> {
+fn audit_refusal(identity: &CallIdentity, tool: &str, started: Instant) {
+    crate::audit::record(&AuditEntry {
+        identity,
+        tool: &crate::text::tool_label(tool),
+        arguments: None,
+        outcome: code::BAD_REQUEST,
+        duration_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+        span_id: None,
+    });
+}
+
+pub(super) async fn read_limited_body(mut request: Request) -> Result<Bytes, BodyRefusal> {
     DefaultBodyLimit::max(MAX_BODY_BYTES).apply(&mut request);
     Bytes::from_request(request, &())
         .await
         .map_err(|rejection| {
             if rejection.status() == StatusCode::PAYLOAD_TOO_LARGE {
                 body_too_large()
+            } else if passed_the_body_deadline(&rejection) {
+                BodyRefusal {
+                    status: StatusCode::REQUEST_TIMEOUT,
+                    message: format!(
+                        "the request body did not arrive in full within {BODY_DEADLINE_SECS} seconds"
+                    ),
+                    remedy: BODY_TIMEOUT_REMEDY,
+                }
             } else {
-                (
-                    StatusCode::BAD_REQUEST,
-                    format!(
+                BodyRefusal {
+                    status: StatusCode::BAD_REQUEST,
+                    message: format!(
                         "the request body could not be read: {}",
                         rejection.body_text()
                     ),
-                )
+                    remedy: BROKEN_BODY_REMEDY,
+                }
             }
         })
 }
 
-fn body_too_large() -> (StatusCode, String) {
-    (
-        StatusCode::PAYLOAD_TOO_LARGE,
-        format!("the request body is larger than {MAX_BODY_BYTES} bytes"),
-    )
+fn passed_the_body_deadline(rejection: &(dyn std::error::Error + 'static)) -> bool {
+    let mut current = Some(rejection);
+    while let Some(error) = current {
+        if error.is::<tower_http::timeout::TimeoutError>() {
+            return true;
+        }
+        current = error.source();
+    }
+    false
+}
+
+fn body_too_large() -> BodyRefusal {
+    BodyRefusal {
+        status: StatusCode::PAYLOAD_TOO_LARGE,
+        message: format!("the request body is larger than {MAX_BODY_BYTES} bytes"),
+        remedy: BODY_SIZE_REMEDY,
+    }
 }
 
 fn is_json_body(headers: &HeaderMap) -> bool {
@@ -809,14 +939,11 @@ async fn read_arguments(request: Request) -> Result<Map<String, Value>, Refusal>
         .and_then(|value| value.to_str().ok())
         .and_then(|value| value.parse::<usize>().ok());
     if announced.is_some_and(|length| length > MAX_BODY_BYTES) {
-        let (status, message) = body_too_large();
-        return Err(Refusal::Request(status, message));
+        return Err(Refusal::Body(body_too_large()));
     }
     let encoded = is_encoded_body(request.headers());
     let json_body = is_json_body(request.headers());
-    let bytes = read_limited_body(request)
-        .await
-        .map_err(|(status, message)| Refusal::Request(status, message))?;
+    let bytes = read_limited_body(request).await.map_err(Refusal::Body)?;
     if bytes.iter().all(u8::is_ascii_whitespace) {
         return Ok(Map::new());
     }
@@ -828,15 +955,19 @@ async fn read_arguments(request: Request) -> Result<Map<String, Value>, Refusal>
     }
     match serde_json::from_slice::<Value>(&bytes) {
         Ok(Value::Object(arguments)) => Ok(arguments),
-        Ok(_) => Err(Refusal::Request(
-            StatusCode::BAD_REQUEST,
+        Ok(_) => Err(Refusal::NotJson(
             "the request body must be a JSON object of tool arguments".to_owned(),
         )),
-        Err(error) => Err(Refusal::Request(
-            StatusCode::BAD_REQUEST,
-            format!("the request body is not valid JSON: {error}"),
-        )),
+        Err(error) => Err(Refusal::NotJson(format!(
+            "the request body is not valid JSON: {error}"
+        ))),
     }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct QueryError {
+    message: String,
+    parameter: String,
 }
 
 fn query_arguments(
@@ -855,10 +986,16 @@ fn query_arguments(
         .map(|known| known.input_schema.as_ref());
     query_object(schema, query.unwrap_or_default())
         .map(Some)
-        .map_err(|message| Refusal::Request(StatusCode::BAD_REQUEST, message))
+        .map_err(|error| Refusal::Query {
+            message: error.message,
+            parameter: error.parameter,
+        })
 }
 
-fn query_object(schema: Option<&JsonObject>, query: &str) -> Result<Map<String, Value>, String> {
+fn query_object(
+    schema: Option<&JsonObject>,
+    query: &str,
+) -> Result<Map<String, Value>, QueryError> {
     let properties = schema
         .and_then(|schema| schema.get("properties"))
         .and_then(Value::as_object);
@@ -880,10 +1017,13 @@ fn query_object(schema: Option<&JsonObject>, query: &str) -> Result<Map<String, 
                 items.push(item);
             }
         } else if arguments.contains_key(key) {
-            return Err(format!(
-                "the query parameter {} is given more than once",
-                crate::text::tool_label(key)
-            ));
+            return Err(QueryError {
+                message: format!(
+                    "the query parameter {} is given more than once",
+                    crate::text::tool_label(key)
+                ),
+                parameter: crate::text::tool_label(key),
+            });
         } else {
             let value = query_value(key, &raw, &types)?;
             arguments.insert(name.into_owned(), value);
@@ -892,59 +1032,68 @@ fn query_object(schema: Option<&JsonObject>, query: &str) -> Result<Map<String, 
     Ok(arguments)
 }
 
-fn query_value(name: &str, raw: &str, types: &[&str]) -> Result<Value, String> {
+fn query_value(name: &str, raw: &str, types: &[&str]) -> Result<Value, QueryError> {
+    let refused = |what: &str| QueryError {
+        message: format!(
+            "the query parameter {} must be {what}",
+            crate::text::tool_label(name)
+        ),
+        parameter: crate::text::tool_label(name),
+    };
     if types.contains(&"integer") {
-        return raw.parse::<i64>().map(Value::from).map_err(|_| {
-            format!(
-                "the query parameter {} must be a whole number",
-                crate::text::tool_label(name)
-            )
-        });
+        return raw
+            .parse::<i64>()
+            .map(Value::from)
+            .map_err(|_| refused("a whole number"));
     }
     if types.contains(&"boolean") {
         return match raw {
             "true" => Ok(Value::Bool(true)),
             "false" => Ok(Value::Bool(false)),
-            _ => Err(format!(
-                "the query parameter {} must be true or false",
-                crate::text::tool_label(name)
-            )),
+            _ => Err(refused("true or false")),
         };
     }
     Ok(Value::String(raw.to_owned()))
 }
 
+#[derive(Debug)]
+struct RestCall<'a> {
+    tool: &'a str,
+    arguments: Option<Map<String, Value>>,
+    source: ArgumentSource,
+    representation: Representation,
+}
+
 async fn run(
     state: &HttpState,
-    tool: &str,
-    arguments: Option<Map<String, Value>>,
+    call: RestCall<'_>,
     instance: Option<&str>,
     identity: CallIdentity,
-    representation: Representation,
 ) -> Response {
     let result = state
         .handler
         .invoke_detached(
             identity,
-            tool.to_owned(),
-            arguments,
+            call.tool.to_owned(),
+            call.arguments,
             &CancellationToken::new(),
         )
         .await;
-    tool_response(result, instance, representation)
+    tool_response(result, instance, call.representation, call.source)
 }
 
 fn tool_response(
     result: CallToolResult,
     instance: Option<&str>,
     representation: Representation,
+    source: ArgumentSource,
 ) -> Response {
     if result.is_error.unwrap_or(false) {
         let error = result
             .structured_content
             .filter(Value::is_object)
             .unwrap_or_else(|| Error::Projection(content_text(&result.content)).to_json());
-        return problem(&error, instance);
+        return error_response(error, source, instance);
     }
     if let Some(content_type) = representation.text_content_type() {
         return (
@@ -958,6 +1107,68 @@ fn tool_response(
         .structured_content
         .unwrap_or_else(|| json!({ "content": result.content }));
     (StatusCode::OK, Json(body)).into_response()
+}
+
+fn error_response(error: Value, source: ArgumentSource, instance: Option<&str>) -> Response {
+    let is_argument_error = error.get("code").and_then(Value::as_str) == Some(code::BAD_REQUEST)
+        && error.get("upstreamStatus").is_none();
+    if !is_argument_error || source == ArgumentSource::None {
+        return problem(&error, instance);
+    }
+    let detail = error
+        .get("message")
+        .and_then(Value::as_str)
+        .unwrap_or("an argument is invalid")
+        .to_owned();
+    let pointer = error
+        .get("pointer")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_owned();
+    let mut error = error;
+    if let Value::Object(members) = &mut error {
+        members.insert(
+            "remedy".to_owned(),
+            json!(if source == ArgumentSource::Body {
+                ARGUMENT_REMEDY
+            } else {
+                QUERY_REMEDY
+            }),
+        );
+    }
+    if source == ArgumentSource::Body {
+        let entry = json!({ "detail": detail, "pointer": pointer_fragment(&pointer) });
+        return problem_with_errors(StatusCode::UNPROCESSABLE_ENTITY, error, entry, instance);
+    }
+    let mut entry = Map::new();
+    entry.insert("detail".to_owned(), json!(detail));
+    if let Some(parameter) = first_segment(&pointer) {
+        entry.insert("parameter".to_owned(), json!(parameter));
+    }
+    problem_with_errors(
+        StatusCode::BAD_REQUEST,
+        error,
+        Value::Object(entry),
+        instance,
+    )
+}
+
+fn pointer_fragment(pointer: &str) -> String {
+    let mut fragment = String::from("#");
+    for byte in pointer.bytes() {
+        let kept = byte.is_ascii_alphanumeric() || b"-._~!$&'()*+,;=:@/?".contains(&byte);
+        if kept {
+            fragment.push(char::from(byte));
+        } else {
+            fragment.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    fragment
+}
+
+fn first_segment(pointer: &str) -> Option<String> {
+    let segment = pointer.strip_prefix('/')?.split('/').next()?;
+    (!segment.is_empty()).then(|| segment.replace("~1", "/").replace("~0", "~"))
 }
 
 fn content_text<T: serde::Serialize>(content: &T) -> String {
@@ -997,6 +1208,10 @@ mod tests {
         vec![
             Error::MissingApiKey { cause: None },
             Error::InvalidArgs(String::new()),
+            Error::InvalidField {
+                message: String::new(),
+                pointer: "/num".to_owned(),
+            },
             Error::Upstream {
                 status: 400,
                 message: String::new(),
@@ -1019,7 +1234,7 @@ mod tests {
             Error::CreditsExhausted {
                 message: String::new(),
             },
-            Error::BudgetRefused(String::new()),
+            Error::budget(crate::error::BudgetCause::Spent, ""),
             Error::network("probing", std::io::Error::other("reset")),
             Error::Config(String::new()),
             Error::keychain("reading", std::io::Error::other("locked")),
@@ -1048,6 +1263,11 @@ mod tests {
             Error::Cancelled,
             Error::DeadlineExceeded,
             Error::connect_failed(std::io::Error::other("refused")),
+            Error::Busy {
+                message: String::new(),
+                remedy: "Retry.",
+                retry_after_secs: 1,
+            },
         ]
     }
 
@@ -1055,10 +1275,11 @@ mod tests {
         match error {
             Error::MissingApiKey { .. }
             | Error::InvalidArgs(_)
+            | Error::InvalidField { .. }
             | Error::Upstream { .. }
             | Error::RateLimited { .. }
             | Error::CreditsExhausted { .. }
-            | Error::BudgetRefused(_)
+            | Error::BudgetRefused { .. }
             | Error::Network { .. }
             | Error::Config(_)
             | Error::Keychain { .. }
@@ -1073,7 +1294,8 @@ mod tests {
             | Error::CallerRateLimited { .. }
             | Error::Cancelled
             | Error::DeadlineExceeded
-            | Error::ConnectFailed { .. } => true,
+            | Error::ConnectFailed { .. }
+            | Error::Busy { .. } => true,
             Error::Refused { .. } => false,
         }
     }
@@ -1109,6 +1331,8 @@ mod tests {
             ("ownserp.origin_refused", 403),
             ("ownserp.host_refused", 403),
             ("ownserp.tool_not_found", 404),
+            ("ownserp.run_once_in_flight", 409),
+            ("ownserp.run_once_key_reused", 409),
             ("ownserp.budget_refused", 429),
             ("ownserp.rate_limited", 429),
             ("ownserp.caller_rate_limited", 429),
@@ -1118,6 +1342,7 @@ mod tests {
             ("ownserp.shutting_down", 503),
             ("ownserp.auth_missing", 503),
             ("ownserp.ledger_fault", 503),
+            ("ownserp.ledger_busy", 503),
             ("ownserp.token_store_unreadable", 503),
             ("ownserp.cancelled", 503),
             ("ownserp.auth_failed", 502),
@@ -1232,8 +1457,8 @@ mod tests {
             assert!(body[member].is_string(), "{member}: {body}");
         }
         assert_eq!(
-            body["instance"].as_str(),
-            request_id.as_deref(),
+            body["instance"].as_str().map(str::to_owned),
+            request_id.map(|id| format!("urn:uuid:{id}")),
             "the instance names the request id"
         );
         body
@@ -1429,8 +1654,10 @@ mod tests {
             .expect("response");
         assert_eq!(response.status(), StatusCode::OK);
         let body = json_body(response).await;
-        let tools = body["tools"].as_array().expect("tools");
+        let tools = body["data"].as_array().expect("tools");
         assert_eq!(tools.len(), specs::SPECS.len() - 1, "every tool but batch");
+        assert_eq!(body["meta"]["count"], json!(tools.len()));
+        assert!(body.get("tools").is_none(), "{body}");
         for tool in tools {
             let name = tool["name"].as_str().expect("name");
             assert_eq!(tool["restPath"], format!("{REST_PREFIX}/{name}"));
@@ -1527,7 +1754,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn capabilities_name_the_version_a_price_per_enabled_tool_and_the_limits() {
+    async fn capabilities_name_a_price_per_enabled_tool_and_the_limits_but_no_version() {
         let Served { router, _scratch } = served(
             "capabilities",
             "http://127.0.0.1:9",
@@ -1545,7 +1772,8 @@ mod tests {
             .expect("response");
         assert_eq!(response.status(), StatusCode::OK);
         let body = json_body(response).await;
-        assert_eq!(body["version"], VERSION);
+        assert!(body.get("version").is_none(), "{body}");
+        assert_eq!(body["name"], APP_NAME);
         let prices = body["prices"].as_object().expect("prices");
         assert_eq!(prices.len(), specs::SPECS.len() - 1, "every tool but batch");
         for spec in specs::SPECS
@@ -1607,7 +1835,7 @@ mod tests {
             .await
             .expect("response");
         let listed = json_body(listed).await;
-        let search = listed["tools"]
+        let search = listed["data"]
             .as_array()
             .expect("tools")
             .iter()
@@ -1709,7 +1937,7 @@ mod tests {
             Some(&HeaderValue::from_static("42"))
         );
         for refused in [
-            Error::BudgetRefused(String::new()).to_json(),
+            Error::budget(crate::error::BudgetCause::Spent, "").to_json(),
             json!({ "code": code::SHUTTING_DOWN }),
         ] {
             let response = problem(&refused, None);
@@ -2077,13 +2305,13 @@ mod tests {
             .await
             .expect("response");
         assert_eq!(listed.status(), StatusCode::OK);
-        assert_eq!(listed_names(&json_body(listed).await["tools"]), ["search"]);
+        assert_eq!(listed_names(&json_body(listed).await["data"]), ["search"]);
         let unlimited = router
             .clone()
             .oneshot(request("GET", TOOLS_PATH, ""))
             .await
             .expect("response");
-        let everything = listed_names(&json_body(unlimited).await["tools"]);
+        let everything = listed_names(&json_body(unlimited).await["data"]);
         assert!(
             everything.iter().any(|name| name == "news"),
             "{everything:?}"
@@ -2232,7 +2460,7 @@ mod tests {
         assert!(
             problem["detail"]
                 .as_str()
-                .is_some_and(|detail| detail.contains("creditsPerDay is 1")),
+                .is_some_and(|detail| detail.contains("creditsPerDay 1")),
             "{problem}"
         );
     }
@@ -2271,7 +2499,7 @@ mod tests {
         assert!(
             problem["detail"]
                 .as_str()
-                .is_some_and(|detail| detail.contains("spent 1 credit today")),
+                .is_some_and(|detail| detail.contains("has spent 1 credit")),
             "{problem}"
         );
     }
@@ -2362,5 +2590,156 @@ mod tests {
         assert!(!is_rest_path("/mcp"));
         assert_eq!(nested(TOOLS_PATH), "/tools");
         assert_eq!(nested(OPENAPI_PATH), "/openapi.json");
+    }
+
+    #[tokio::test]
+    async fn an_argument_the_tool_refuses_is_a_422_problem_with_an_errors_array() {
+        let server = MockServer::start().await;
+        let Served { router, _scratch } = router_against("unprocessable", &server.uri());
+        let response = router
+            .oneshot(request("POST", "/v1/search", r#"{"q": "apple", "num": 0}"#))
+            .await
+            .expect("response");
+        let problem = assert_problem(
+            response,
+            StatusCode::UNPROCESSABLE_ENTITY,
+            code::BAD_REQUEST,
+        )
+        .await;
+        assert_eq!(problem["title"], "Unprocessable content");
+        assert_eq!(problem["type"], format!("{PROBLEM_TYPE_PREFIX}bad_request"));
+        let errors = problem["errors"].as_array().expect("errors");
+        assert_eq!(errors.len(), 1, "{problem}");
+        assert!(errors[0]["detail"].is_string(), "{problem}");
+        assert!(
+            errors[0]["pointer"]
+                .as_str()
+                .is_some_and(|pointer| pointer.starts_with('#')),
+            "{problem}"
+        );
+        assert!(problem.get("pointer").is_none(), "{problem}");
+        assert_eq!(problem["remedy"], ARGUMENT_REMEDY);
+        let sent = server.received_requests().await.unwrap_or_default();
+        assert!(sent.is_empty(), "{sent:?}");
+    }
+
+    #[tokio::test]
+    async fn a_pointer_becomes_a_fragment_for_a_body_and_a_parameter_for_a_query() {
+        let invalid = json!({
+            "code": code::BAD_REQUEST,
+            "message": "invalid arguments: num 0 is outside 1..100",
+            "remedy": "Fix the argument the message describes and call the tool again.",
+            "isRetryable": false,
+            "pointer": "/num",
+        });
+        let id = "0199c1d2-7c3e-7b4a-9f10-5e2d8a4b6c01";
+        let body = error_response(invalid.clone(), ArgumentSource::Body, Some(id));
+        assert_eq!(body.status(), StatusCode::UNPROCESSABLE_ENTITY);
+        let body = json_body(body).await;
+        assert_eq!(body["errors"][0]["pointer"], "#/num");
+        assert_eq!(body["errors"][0]["detail"], invalid["message"]);
+        assert_eq!(body["instance"], format!("urn:uuid:{id}"));
+        let query = error_response(invalid.clone(), ArgumentSource::Query, None);
+        assert_eq!(query.status(), StatusCode::BAD_REQUEST);
+        let query = json_body(query).await;
+        assert_eq!(query["errors"][0]["parameter"], "num");
+        assert!(query["errors"][0].get("pointer").is_none(), "{query}");
+        assert_eq!(query["remedy"], QUERY_REMEDY);
+        let unnamed = error_response(invalid.clone(), ArgumentSource::None, None);
+        assert_eq!(unnamed.status(), StatusCode::BAD_REQUEST);
+        assert!(json_body(unnamed).await.get("errors").is_none());
+        let upstream = json!({
+            "code": code::BAD_REQUEST,
+            "message": "upstream returned 400",
+            "upstreamStatus": 400,
+        });
+        let refused = error_response(upstream, ArgumentSource::Body, None);
+        assert_eq!(
+            refused.status(),
+            StatusCode::BAD_REQUEST,
+            "Serper refused it"
+        );
+        let mut fieldless = invalid;
+        if let Value::Object(members) = &mut fieldless {
+            members.remove("pointer");
+        }
+        let whole = json_body(error_response(fieldless, ArgumentSource::Body, None)).await;
+        assert_eq!(whole["errors"][0]["pointer"], "#");
+        assert_eq!(pointer_fragment("/a b/~1x/%"), "#/a%20b/~1x/%25");
+        assert_eq!(first_segment("/links/0").as_deref(), Some("links"));
+        assert_eq!(first_segment("/a~1b").as_deref(), Some("a/b"));
+        assert_eq!(first_segment(""), None);
+    }
+
+    #[tokio::test]
+    async fn a_bad_query_parameter_is_a_400_that_names_the_parameter_in_errors() {
+        let Served { router, _scratch } = router_against("query-errors", "http://127.0.0.1:9");
+        for (uri, parameter) in [
+            ("/v1/locations?q=a&q=b", "q"),
+            ("/v1/locations?q=a&limit=many", "limit"),
+        ] {
+            let refused = router
+                .clone()
+                .oneshot(request("GET", uri, ""))
+                .await
+                .expect("response");
+            let problem = assert_problem(refused, StatusCode::BAD_REQUEST, code::BAD_REQUEST).await;
+            assert_eq!(problem["errors"][0]["parameter"], parameter, "{problem}");
+            assert!(problem["errors"][0]["detail"].is_string(), "{problem}");
+            assert_eq!(problem["remedy"], QUERY_REMEDY);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_broken_json_body_names_its_own_remedy_not_an_argument_fix() {
+        let Served { router, _scratch } = router_against("broken-json", "http://127.0.0.1:9");
+        for body in ["{", "[1]"] {
+            let response = router
+                .clone()
+                .oneshot(request("POST", "/v1/search", body))
+                .await
+                .expect("response");
+            let problem =
+                assert_problem(response, StatusCode::BAD_REQUEST, code::BAD_REQUEST).await;
+            assert_eq!(problem["remedy"], JSON_BODY_REMEDY, "{body}");
+        }
+        assert!(BODY_SIZE_REMEDY.contains(&MAX_BODY_BYTES.to_string()));
+        assert!(BODY_TIMEOUT_REMEDY.contains(&format!("{BODY_DEADLINE_SECS} seconds")));
+    }
+
+    #[tokio::test]
+    async fn every_early_refusal_writes_an_audit_line_like_a_dispatched_call() {
+        use crate::audit::capture::{AuditCapture, Events};
+        let Served { router, _scratch } = router_against("early-audit", "http://127.0.0.1:9");
+        let events = Events::default();
+        let _guard = tracing::subscriber::set_default(AuditCapture(Events::clone(&events)));
+        let refused = [
+            request("GET", "/v1/search", ""),
+            request_with(
+                "POST",
+                "/v1/search",
+                &[
+                    ("content-type", "application/json"),
+                    ("accept", "image/png"),
+                ],
+                r#"{"q": "apple"}"#,
+            ),
+            request_with("POST", "/v1/search", &[("content-type", "text/plain")], "q"),
+            request("POST", "/v1/search", "{"),
+            request("GET", "/v1/locations?limit=many", ""),
+        ];
+        let count = refused.len();
+        for refusal in refused {
+            let response = router.clone().oneshot(refusal).await.expect("response");
+            assert!(response.status().is_client_error());
+        }
+        let lines = events.lock().expect("events").clone();
+        assert_eq!(lines.len(), count, "{lines:?}");
+        for line in &lines {
+            assert_eq!(line["outcome"], code::BAD_REQUEST, "{line:?}");
+            assert_eq!(line["surface"], "rest", "{line:?}");
+            assert_eq!(line["caller"], "rest", "{line:?}");
+            assert!(!line["request_id"].is_empty(), "{line:?}");
+        }
     }
 }

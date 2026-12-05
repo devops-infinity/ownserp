@@ -14,6 +14,9 @@ pub(crate) fn run(args: ServeArgs) -> anyhow::Result<()> {
         );
     }
     crate::skill::auto_install_on_serve();
+    if let Ok(directory) = ownserp_core::passage_model_directory() {
+        ownserp_core::remove_stale_passage_model_downloads(&directory);
+    }
     let runtime = if http {
         runtime::multi_thread()?
     } else {

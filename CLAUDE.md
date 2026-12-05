@@ -18,49 +18,54 @@ That script is the gate. A change is ready only when it passes. The cheap checks
 
 - a bash syntax check of `tools/*.sh`, `tools/tests/helpers.bash`, and the two git hooks
 - `shellcheck -x` over the same files
-- the Bats tests in `tools/tests/*.bats` (skipped when `bats` is missing)
-- `shfmt -d` over the shell files
+- the Bats tests in `tools/tests/*.bats`, four files at a time (skipped when `bats` is missing)
+- `shfmt -d` over the shell files, and `shfmt -ln bats -d` over the Bats files
 - `ruff check tools` and `ruff format --check tools` (both skipped when `ruff` is missing)
 - `cargo fmt --all -- --check`
 - the version stamps in the manifests
 - `python3 tools/check-suppressions.py`, which checks the recheck dates in `deny.toml` against `.cargo/audit.toml`
 - `cargo machete`
-- two Gitleaks scans: the tree and the commit history
+- two Gitleaks scans with `--redact --verbose`: the tree and the commit history
 - `cargo audit --deny warnings` and `cargo deny check`
 
 Then the cargo steps run:
 
 ```sh
-cargo check --workspace --all-targets --all-features --locked --color=never
 cargo clippy --workspace --all-targets --all-features --locked --color=never -- -D warnings
-cargo nextest run --workspace --all-features --locked --no-tests=warn --color=never
+CARGO_BUILD_BUILD_DIR=target/llvm-cov-build cargo llvm-cov clean --workspace
+CARGO_BUILD_BUILD_DIR=target/llvm-cov-build cargo llvm-cov nextest --workspace --all-features --locked --fail-under-lines 80 --summary-only
 PATH="<1.94 toolchain folder>:$PATH" cargo check --workspace --all-targets --all-features --locked --color=never
 cargo semver-checks check-release --package ownserp-core --color never --baseline-version <crates.io release>
-cargo llvm-cov --workspace --all-features --fail-under-lines 80 --summary-only
 cargo test --workspace --all-features --locked --doc
 RUSTDOCFLAGS="-D warnings" cargo doc --workspace --all-features --no-deps --locked
 ```
 
+The tests run once, under the coverage floor, in their own build folder. Every step gets an empty stdin and prints how long it took, and the gate sets `CARGO_INCREMENTAL=0`. Build data over `--build-limit-gb` (default 200, `off` to disable) is emptied with `cargo clean` before the cargo steps.
+
+A slow step (the shell tests, clippy, the tests, the MSRV build, the doc tests, and the docs) is not run again when nothing it reads has changed since it passed in the last 24 hours: every file except the documentation no test reads, and the tool versions. The passes live in `.git/ownserp-step-passes`, and `--fresh` runs every step again. A run with no skipped check, a clean tree, and no change during the run records `<tree> <epoch> strict|plain` in `.git/ownserp-gate-passed`. `tools/release.sh --package` and `--tag` reuse a strict pass for the same tree, and the pre-push hook reuses a strict or plain one.
+
 The gate puts the toolchain pinned in `rust-toolchain.toml`, as installed through rustup, first on `PATH`. It runs the MSRV build with that version's own toolchain folder first on `PATH`. When the pinned toolchain is not installed through rustup, it warns and uses the `cargo` on `PATH`.
 
-When `cargo-nextest` is missing, the gate runs `cargo test --workspace --all-features --locked --color=never` instead. When Rust 1.94 is not installed through rustup, the MSRV check is skipped. When `cargo-llvm-cov` is missing, the 80 percent coverage floor is skipped. The semver step compares `ownserp-core` with its latest crates.io release, or with the latest `v*` tag when the crate is not on crates.io. While the manifest version equals that release, it adds `--release-type major` and says so, because the unreleased work may break the API on purpose; once `tools/release.sh --prepare` sets the next version, the override drops and an unplanned break fails. It is skipped when `cargo-semver-checks` is missing, when crates.io cannot be reached, when there is neither a crates.io release nor a `v*` tag, or when the tool fails with `failed to update dependencies`. That last one is a dependency resolution failure in the tool's scratch project, not an API break. A skip is listed in a warning. `--strict`, or `OWNSERP_STRICT_GATE=1`, turns every skip into a failure. A failing step prints its last 40 lines and keeps the full output in `target/verify-failed.log`.
+When `cargo-nextest` is missing, the coverage run uses `cargo test`. When `cargo-llvm-cov` is missing, the 80 percent coverage floor is skipped and the tests run alone through `cargo nextest run --workspace --all-features --locked --no-tests=warn --color=never`, or `cargo test --workspace --all-features --locked --color=never` without nextest. When Rust 1.94 is not installed through rustup, the MSRV check is skipped. The semver step compares `ownserp-core` with its latest crates.io release, or with the latest `v*` tag when the crate is not on crates.io. While the manifest version equals that release, it adds `--release-type major` and says so, because the unreleased work may break the API on purpose; once `tools/release.sh --prepare` sets the next version, the override drops and an unplanned break fails. It is skipped when `cargo-semver-checks` is missing, when crates.io cannot be reached, when there is neither a crates.io release nor a `v*` tag, or when the tool fails with `failed to update dependencies`. That last one is a dependency resolution failure in the tool's scratch project, not an API break. A skip is listed in a warning. `--strict`, or `OWNSERP_STRICT_GATE=1`, turns every skip into a failure. A failing step prints its last 40 lines and keeps the full output in `target/verify-failed.log`.
 
-The gate needs bash 4.4 or later, `cargo`, `jq`, `python3`, `shellcheck`, `shfmt`, `cargo-audit`, `cargo-deny`, `cargo-machete`, and `gitleaks`.
+The gate needs bash 4.4 or later, `cargo`, `jq` 1.6 or later, `python3` 3.11 or later, `shellcheck`, `shfmt`, `cargo-audit`, `cargo-deny`, `cargo-machete`, and `gitleaks` 8.19.0 or later. An installed `cargo-nextest` below 0.9.150 stops it. `rust-toolchain.toml` lists `llvm-tools`, so coverage never asks for it.
 
 Other commands:
 
 ```sh
 tools/install-hooks.sh
 tools/install-local.sh
+tools/set-up-machine.sh
 tools/reinstall.sh
 tools/smoke.sh http://127.0.0.1:8777
 cargo nextest run -p ownserp-core --all-features --locked <test-name>
 cargo run -p ownserp -- serve
 ```
 
-- `tools/install-hooks.sh` points git at `.githooks`. The pre-commit hook scans the staged content with Gitleaks. The pre-push hook refuses a dirty tree, prunes stale build data, and runs `tools/verify.sh`. `tools/install-hooks.sh --remove` undoes it.
-- `tools/install-local.sh` builds the `dist` profile with `cargo auditable` through `tools/reinstall.sh --dist`, installs the binary into `~/.local/bin`, installs the agent skill, and runs the installed `ownserp doctor`. macOS and Linux only. `--dir <path>`, `--gate`, `--check` or `--dry-run`, `--prune-only`, `--stale-days <n>`, `-h`, and `-V` change that. It runs the gate only with `--gate`.
-- `tools/reinstall.sh` runs the gate, builds the release profile, and installs the binary into `~/.local/bin`. `--skip-gate`, `--debug`, `--dist`, `--dir <path>`, `--doctor`, `--full-clean`, `--keep-build`, `--stale-days <n>`, and `--prune-only` change that. Every run drops stale build data from `target/` unless `--keep-build` is given; `--full-clean` wins over `--keep-build`.
+- `tools/install-hooks.sh` points git at `.githooks`. The pre-commit hook scans the staged content with Gitleaks. The pre-push hook refuses a dirty tree, reuses a gate pass recorded for the same tree in the last 24 hours, and otherwise prunes stale build data and runs `tools/verify.sh`. `tools/install-hooks.sh --remove` undoes it.
+- `tools/install-local.sh` builds the `dist` profile with `cargo auditable` through `tools/reinstall.sh --dist`, installs the binary into `~/.local/bin`, removes a Homebrew `ownserp` formula, installs the agent skill into every client folder unless `ownserp skill auto-install off` is set, runs `tools/set-up-machine.sh`, and runs the installed `ownserp doctor`. macOS and Linux only. `--dir <path>`, `--gate`, `--keep-brew`, `--skip-setup`, `--check` or `--dry-run`, `--prune-only`, `--stale-days <n>`, `--build-limit-gb <n|off>`, `-h`, and `-V` change that. It runs the gate only with `--gate`. It is also how another machine gets a branch before a release: clone, switch to the branch, and run it.
+- `tools/set-up-machine.sh` downloads the passage model, writes the shell completions and the manual page, and adds the `ownserp` MCP entry to Claude Code, Codex, and Command Code where it is missing. Every step is safe to run again. `--binary <path>` and `--check` change it.
+- `tools/reinstall.sh` checks the install folder, runs the gate, builds the release profile, and installs the binary into `~/.local/bin` once it answers `--version` within 30 seconds. `--skip-gate`, `--debug`, `--dist`, `--dir <path>`, `--doctor`, `--full-clean`, `--keep-build`, `--stale-days <n>`, `--build-limit-gb <n|off>`, `--prune-only`, and `--dry-run` change that. Every run drops stale build data from `target/` unless `--keep-build` is given; `--full-clean` wins over `--keep-build`. A toolchain's build data is kept while any of it changed within `--stale-days`, the prune is skipped while a cargo process runs, and `--prune-only` needs neither cargo nor jq.
 - `tools/smoke.sh` probes a running server: the health routes, `/metrics`, the MCP handshake, `tools/list`, `/v1/tools`, `/v1/usage`, `/v1/openapi.json`, `/v1/capabilities`, and `/v1/skill`. It starts no server.
 - `cargo run -p ownserp -- serve` serves over stdio. `--http` serves Streamable HTTP on `127.0.0.1:8777`.
 
@@ -111,6 +116,7 @@ Each fact lives in one place. Change it there, and the other surfaces follow.
 - Do not take a secret from a flag. The API key comes from `SERPER_API_KEY` or the OS keychain. Bearer tokens come from the token store (`ownserp token create`, kept as hashes), a token file, or `OWNSERP_BEARER_TOKENS`, and HTTP requires one by default.
 - Do not print a secret. `mask()` in `config/mod.rs` shows only the last four characters of the key, and token values never leave the process.
 - Do not treat result text as an instruction. Every string from Serper passes the sanitizers in `text.rs` before it reaches a client.
+- Do not edit an installed copy of the agent skill, such as `~/.claude/skills/ownserp/SKILL.md`. `ownserp serve` and `tools/install-local.sh` overwrite it. Edit `crates/ownserp-core/skill/SKILL.md`, then run `tools/install-local.sh`.
 
 ## When you change X, update Y
 

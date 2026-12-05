@@ -17,11 +17,13 @@ mod client;
 mod client_setup;
 mod config;
 mod cost;
+mod credits;
 mod error;
 mod eval;
 mod fs_read;
 mod hash_key;
 mod ledger;
+mod page;
 mod passage_model;
 mod projection;
 mod prompts;
@@ -39,23 +41,26 @@ mod tools;
 mod trace;
 mod types;
 mod update;
+mod urls;
 mod utc;
 
 pub use audit::CallIdentity;
-pub use caller_policy::caller_policy_note;
+pub use caller_policy::{caller_policy_naming, caller_policy_note};
 pub use client::{AccountProbe, HealthProbe, SerperClient};
 pub use client_setup::{
     ClientScope, ClientTool, ConfigEditRefusal, SKILL_BUILD_RECORD, SKILL_FILE_NAME,
     SkillAutoInstall, SkillAutoInstallReading, SkillCopy, auto_install_folders, client_home,
     inspect_skill_copy, is_newer_build, json_server_entry, merge_json_server, merge_toml_table,
     read_skill_auto_install, recorded_skill_build, skill_auto_install_file, skill_build_record,
+    switch_file_obstacle,
 };
 pub use config::{
     API_KEY_ENV, KeychainDeletion, KeychainLookup, Overrides, SettingRow, SettingSource, Settings,
     TokenSources, api_key_problem, keychain_delete, keychain_lookup, keychain_set, parse_pack_name,
     removed_variables_set,
 };
-pub use error::{ERROR_CODES, Error, Result};
+pub use credits::Credits;
+pub use error::{BudgetCause, ERROR_CODES, Error, Result};
 pub use eval::{
     CaseScore, EvalSummary, EvalThresholds, GoldenCase, load_golden, planned_credits, run_case,
     summarize,
@@ -68,7 +73,7 @@ pub use ledger::{
 };
 pub use passage_model::{
     PassageModelFileReport, PassageModelState, passage_model_directory, passage_model_plan,
-    passage_model_state, sync_passage_model,
+    passage_model_state, remove_stale_passage_model_downloads, sync_passage_model,
 };
 pub use projection::MAX_RESULT_BYTES;
 pub use response::{AnswerBox, KnowledgeGraph, OrganicItem, PeopleAlsoAsk};
@@ -85,7 +90,7 @@ pub use token_store::{
     create_token, remove_token, revoke_token,
 };
 pub use tokio_util::sync::CancellationToken;
-pub use tools::specs::{SPECS, ToolSpec};
+pub use tools::specs::{SPECS, ToolSpec, tools_closed_by_limits};
 pub use tools::{
     ToolContext, call as call_tool, catalog as tool_catalog, definitions as tool_definitions,
 };

@@ -166,11 +166,10 @@ fn assert_round_trip(settings: &Settings, pairs: &[(String, String)]) -> Result<
 }
 
 fn http_overrides() -> Overrides {
-    Overrides {
-        http: Some(true),
-        bind: Some("0.0.0.0:8777".to_owned()),
-        ..SCRATCH.with(overrides)
-    }
+    let mut built = SCRATCH.with(overrides);
+    built.http = Some(true);
+    built.bind = Some("0.0.0.0:8777".to_owned());
+    built
 }
 
 proptest! {

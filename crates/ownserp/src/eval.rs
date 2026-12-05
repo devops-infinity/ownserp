@@ -211,24 +211,24 @@ mod tests {
     use super::*;
 
     fn score(case: usize, hit: bool, error: Option<&str>) -> CaseScore {
-        CaseScore {
-            case,
-            query: "rust \"async\"".to_owned(),
-            tool: "search".to_owned(),
-            is_hit: hit,
-            recall: if hit { 1.0 } else { 0.0 },
-            reciprocal_rank: if hit { 0.5 } else { 0.0 },
-            freshness: None,
-            result_count: 10,
-            elapsed_ms: 120,
-            credits: 1,
-            missing: if hit {
-                Vec::new()
-            } else {
-                vec!["a.example".to_owned()]
-            },
-            error: error.map(str::to_owned),
-        }
+        let mut score = CaseScore::default();
+        score.case = case;
+        score.query = "rust \"async\"".to_owned();
+        score.tool = "search".to_owned();
+        score.is_hit = hit;
+        score.recall = if hit { 1.0 } else { 0.0 };
+        score.reciprocal_rank = if hit { 0.5 } else { 0.0 };
+        score.freshness = None;
+        score.result_count = 10;
+        score.elapsed_ms = 120;
+        score.credits = 1;
+        score.missing = if hit {
+            Vec::new()
+        } else {
+            vec!["a.example".to_owned()]
+        };
+        score.error = error.map(str::to_owned);
+        score
     }
 
     fn run_of(scores: Vec<CaseScore>, stopped_by: Option<u8>) -> Run {
@@ -260,9 +260,10 @@ mod tests {
     fn a_missed_threshold_exits_one_and_names_the_threshold() {
         let scores = vec![score(1, true, None), score(2, false, None)];
         let summary = ownserp_core::summarize(&scores);
-        let unmet = summary.unmet_thresholds(&ownserp_core::EvalThresholds {
-            min_hit_rate: Some(0.9),
-            ..ownserp_core::EvalThresholds::default()
+        let unmet = summary.unmet_thresholds(&{
+            let mut thresholds = ownserp_core::EvalThresholds::default();
+            thresholds.min_hit_rate = Some(0.9);
+            thresholds
         });
         let run = run_of(scores, None);
         let (code, message) = code_and_message(verdict(&run, &summary, 2, &unmet));

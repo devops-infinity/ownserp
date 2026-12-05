@@ -44,24 +44,38 @@ pub(super) fn with_unused_byte_entries(tokenizer_json: &str) -> Result<String> {
     Ok(document.to_string())
 }
 
-pub(super) fn paired_tokens(
-    mut question_tokens: Vec<u32>,
-    mut passage_tokens: Vec<u32>,
-) -> Vec<u32> {
+pub(super) fn paired_tokens(question_tokens: &[u32], passage_tokens: &[u32]) -> Vec<u32> {
     let room = MAX_TOKENS.saturating_sub(SPECIAL_TOKENS_PER_PAIR);
-    while question_tokens.len().saturating_add(passage_tokens.len()) > room {
-        if question_tokens.len() > passage_tokens.len() {
-            question_tokens.pop();
-        } else {
-            passage_tokens.pop();
-        }
-    }
-    let mut tokens = vec![CLASSIFIER_TOKEN];
-    tokens.extend(question_tokens);
+    let (question_count, passage_count) =
+        kept_counts(question_tokens.len(), passage_tokens.len(), room);
+    let mut tokens = Vec::with_capacity(
+        question_count
+            .saturating_add(passage_count)
+            .saturating_add(SPECIAL_TOKENS_PER_PAIR),
+    );
+    tokens.push(CLASSIFIER_TOKEN);
+    tokens.extend_from_slice(question_tokens.get(..question_count).unwrap_or_default());
     tokens.push(SEPARATOR_TOKEN);
-    tokens.extend(passage_tokens);
+    tokens.extend_from_slice(passage_tokens.get(..passage_count).unwrap_or_default());
     tokens.push(SEPARATOR_TOKEN);
     tokens
+}
+
+// The longer side is cut first; when both are long, they share the room evenly.
+fn kept_counts(question: usize, passage: usize, room: usize) -> (usize, usize) {
+    if question.saturating_add(passage) <= room {
+        return (question, passage);
+    }
+    let shorter = question.min(passage);
+    if shorter.saturating_mul(2) <= room {
+        let longer = room.saturating_sub(shorter);
+        return if question <= passage {
+            (question, longer)
+        } else {
+            (longer, passage)
+        };
+    }
+    (room.div_ceil(2), room / 2)
 }
 
 #[derive(Debug)]

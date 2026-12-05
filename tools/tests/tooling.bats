@@ -238,6 +238,28 @@ hook_repository() {
 	[ "$(<"$HOOK_LOG")" = "verify" ]
 }
 
+@test "the pre-push hook reuses a fresh gate pass for this exact tree and runs neither the prune nor the gate" {
+	local tree now mode
+	hook_repository
+	tree="$(git -C "$HOOK_ROOT" rev-parse 'HEAD^{tree}')"
+	now="$(date +%s)"
+	for mode in strict plain; do
+		printf '%s %s %s\n' "$tree" "$now" "$mode" >"$HOOK_ROOT/.git/ownserp-gate-passed"
+		run "$HOOK_ROOT/.githooks/pre-push"
+		[ "$status" -eq 0 ]
+		[[ "$output" == *"a gate pass is recorded for this exact tree in the last 24 hours; not running the gate again"* ]]
+		[ ! -e "$HOOK_LOG" ]
+	done
+	printf '%s %s strict\n' "$tree" "$((now - 90000))" >"$HOOK_ROOT/.git/ownserp-gate-passed"
+	run "$HOOK_ROOT/.githooks/pre-push"
+	[ "$status" -eq 0 ]
+	[ "$(sed -n 2p "$HOOK_LOG")" = "verify" ]
+	rm "$HOOK_LOG"
+	printf '0000000000000000000000000000000000000000 %s strict\n' "$now" >"$HOOK_ROOT/.git/ownserp-gate-passed"
+	run "$HOOK_ROOT/.githooks/pre-push"
+	[ "$(sed -n 2p "$HOOK_LOG")" = "verify" ]
+}
+
 @test "the git hooks run under the system bash, which may be older than 4.4" {
 	[ -x /bin/bash ] || skip "no /bin/bash"
 	hook_repository
