@@ -362,6 +362,7 @@ package() {
 		return 0
 	fi
 	require_package_tools
+	use_pinned_toolchain "$REPO" "builds the release"
 	OWNSERP_STRICT_GATE=1 "$REPO/tools/verify.sh"
 	plan_targets
 	build_targets "$host"
