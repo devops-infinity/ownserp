@@ -132,7 +132,29 @@ pub(crate) struct ScrapeContent {
     pub(crate) images: Option<Vec<String>>,
     pub(crate) links: Option<Vec<String>>,
     pub(crate) videos: Option<Vec<Value>>,
+    pub(crate) next_offset: Option<usize>,
     pub(crate) truncated: bool,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct PageWindow {
+    pub(crate) offset: Option<usize>,
+    pub(crate) max_chars: Option<usize>,
+}
+
+impl PageWindow {
+    const fn is_set(self) -> bool {
+        self.offset.is_some() || self.max_chars.is_some()
+    }
+
+    fn cut(self, text: &str) -> (String, Option<usize>) {
+        let start = self.offset.unwrap_or(0);
+        let limit = self.max_chars.unwrap_or(MAX_SCRAPE_CHARS);
+        let mut rest = text.chars().skip(start);
+        let kept: String = rest.by_ref().take(limit).collect();
+        let next = rest.next().is_some().then(|| start.saturating_add(limit));
+        (kept, next)
+    }
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -142,10 +164,26 @@ pub(crate) struct ScrapeLists {
     pub(crate) videos: bool,
 }
 
+#[cfg(test)]
 pub(crate) fn scrape_content(raw: &Value, preset: Preset, asked: ScrapeLists) -> ScrapeContent {
+    scrape_window(raw, preset, asked, PageWindow::default())
+}
+
+pub(crate) fn scrape_window(
+    raw: &Value,
+    preset: Preset,
+    asked: ScrapeLists,
+    window: PageWindow,
+) -> ScrapeContent {
     let mut truncated = false;
+    let mut next_offset = None;
     let mut capped_text = |key: &str| -> Option<String> {
         let text = multiline_text_field(raw, key)?;
+        if window.is_set() {
+            let (kept, next) = window.cut(&text);
+            next_offset = next_offset.max(next);
+            return Some(kept);
+        }
         let (capped, cut) = cap(&text, MAX_SCRAPE_CHARS);
         truncated |= cut;
         Some(capped)
@@ -170,6 +208,7 @@ pub(crate) fn scrape_content(raw: &Value, preset: Preset, asked: ScrapeLists) ->
         videos: (asked.videos || preset == Preset::Full)
             .then(|| text_or_object_array(raw, "videos"))
             .flatten(),
+        next_offset,
         truncated,
     }
 }
@@ -178,6 +217,43 @@ pub(crate) fn scrape_content(raw: &Value, preset: Preset, asked: ScrapeLists) ->
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn a_window_cuts_the_page_text_exactly_and_names_where_to_read_on() {
+        let raw = json!({"markdown": "abcdefghij", "text": "abcdefghij plain"});
+        let first = PageWindow {
+            offset: None,
+            max_chars: Some(4),
+        };
+        let content = scrape_window(&raw, Preset::Standard, ScrapeLists::default(), first);
+        assert_eq!(content.markdown.as_deref(), Some("abcd"));
+        assert_eq!(content.next_offset, Some(4));
+        assert!(
+            !content.truncated,
+            "a cut the caller asked for is not a clip"
+        );
+        let last = PageWindow {
+            offset: Some(8),
+            max_chars: Some(4),
+        };
+        let content = scrape_window(&raw, Preset::Standard, ScrapeLists::default(), last);
+        assert_eq!(content.markdown.as_deref(), Some("ij"));
+        assert_eq!(
+            content.next_offset,
+            Some(12),
+            "the longer text field still has more"
+        );
+        let whole = scrape_content(&raw, Preset::Standard, ScrapeLists::default());
+        assert_eq!(whole.markdown.as_deref(), Some("abcdefghij"));
+        assert_eq!(whole.next_offset, None);
+        let past = PageWindow {
+            offset: Some(100),
+            max_chars: None,
+        };
+        let content = scrape_window(&raw, Preset::Minimal, ScrapeLists::default(), past);
+        assert_eq!(content.markdown.as_deref(), Some(""));
+        assert_eq!(content.next_offset, None);
+    }
 
     #[test]
     fn a_scrape_title_is_read_from_the_page_metadata_under_every_preset() {

@@ -8,24 +8,22 @@ use tokio_util::sync::CancellationToken;
 
 use super::ToolContext;
 use super::record::{
-    Attempt, Payload, append_call_or_log, args_hash, cost_info, deliver, kept_or_recorded, measure,
-    placeholder_cost, recorded, reported_credits, reserve_budget, shaped,
+    Attempt, Payload, answer_clipped, append_call_or_log, args_hash, cost_info, deliver,
+    kept_or_recorded, measure, placeholder_cost, recorded, reported_credits, reserve_budget,
+    shaped,
 };
 use crate::cache::{CachedBody, Joined};
 use crate::cost::Endpoint;
 use crate::error::{Error, Result};
 use crate::ledger::{CallRecord, CallStatus, Reservation};
 use crate::projection::{self, MAX_RESULT_BYTES, SearchSections};
-use crate::response::{Envelope, ListOutput};
+use crate::response::{Envelope, ListOutput, Note, note, note_clauses};
 use crate::text;
-use crate::tools::args::{LensArgs, MAX_IDENTIFIER_CHARS, PresentedArgs, ReviewsArgs, SearchArgs};
+use crate::tools::args::{
+    DEFAULT_RESULT_COUNT, LensArgs, MAX_IDENTIFIER_CHARS, PresentedArgs, ReviewsArgs, SearchArgs,
+};
 use crate::types::{Preset, TextMode};
 
-const CLIPPED_NOTE: &str = "; clipped to fit the response budget: lower num, narrow the query, or use fields=minimal to see the rest";
-const SHORTENED_NOTE: &str =
-    "; long text or related lists are shortened: use fields=full to see them whole";
-const UNRESOLVED_NOTE: &str =
-    "; some links are still Google redirects: pass them to the resolve tool to get their targets";
 // The server's deadline starts before the call's, and the paid answer still has to be recorded.
 const RESOLVE_DEADLINE_MARGIN: Duration = Duration::from_secs(5);
 
@@ -50,6 +48,15 @@ struct SearchPlan {
     cache: CachePolicy,
     links: LinkPolicy,
     deadline: Option<Instant>,
+    adjusted: Vec<Note>,
+    paging: Option<Paging>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Paging {
+    next: u32,
+    size: usize,
+    credits: u32,
 }
 
 fn bypass_plan(endpoint: Endpoint, body: Value, preset: Preset, mode: TextMode) -> SearchPlan {
@@ -62,7 +69,47 @@ fn bypass_plan(endpoint: Endpoint, body: Value, preset: Preset, mode: TextMode) 
         cache: CachePolicy::Bypass,
         links: LinkPolicy::Keep,
         deadline: None,
+        adjusted: Vec::new(),
+        paging: None,
     }
+}
+
+fn paging(endpoint: Endpoint, body: &Value) -> Option<Paging> {
+    if endpoint == Endpoint::Autocomplete {
+        return None;
+    }
+    let num = body
+        .get("num")
+        .and_then(Value::as_u64)
+        .and_then(|num| u8::try_from(num).ok());
+    let page = body
+        .get("page")
+        .and_then(Value::as_u64)
+        .and_then(|page| u32::try_from(page).ok())
+        .unwrap_or(1);
+    Some(Paging {
+        next: page.checked_add(1)?,
+        size: usize::from(num.unwrap_or(DEFAULT_RESULT_COUNT)),
+        credits: endpoint.estimated_cost(num).get(),
+    })
+}
+
+fn next_page_note(tool: &str, paging: Paging, result_count: usize) -> Option<Note> {
+    let unit = if paging.credits == 1 {
+        "credit"
+    } else {
+        "credits"
+    };
+    (result_count >= paging.size).then(|| {
+        Note::new(
+            note::NEXT_PAGE,
+            format!("the page is full with {result_count} results, so more may follow"),
+            format!(
+                "call {tool} again with the same arguments and page {} for the next results; it costs {} {unit}",
+                paging.next, paging.credits
+            ),
+        )
+    })
 }
 
 pub(super) async fn search_from_args(
@@ -79,6 +126,7 @@ pub(super) async fn search_from_args(
     if resolve_links && let Some(object) = body.as_object_mut() {
         object.insert("resolveLinks".to_owned(), Value::Bool(false));
     }
+    let paging = paging(endpoint, &body);
     let plan = SearchPlan {
         endpoint,
         body,
@@ -96,6 +144,8 @@ pub(super) async fn search_from_args(
             LinkPolicy::Keep
         },
         deadline,
+        adjusted: args.adjustments(),
+        paging,
     };
     search_and_record(ctx, plan, cancellation).await
 }
@@ -246,9 +296,23 @@ async fn search_and_record(
         unresolved_links: plan.links == LinkPolicy::Resolve
             && projection::holds_goto_link(&fetched.raw),
     };
-    deliver(fitted, &cost, plan.mode, |delivered| {
-        render_search(delivered, &inputs)
-    })
+    let mut extra = plan.adjusted;
+    extra.extend(
+        plan.paging.and_then(|paging| {
+            next_page_note(plan.endpoint.tool_name(), paging, inputs.result_count)
+        }),
+    );
+    deliver(
+        fitted,
+        &cost,
+        plan.mode,
+        |delivered| {
+            let mut notes = search_notes(delivered, &inputs);
+            notes.extend(extra.iter().cloned());
+            notes
+        },
+        |delivered, notes| summary_line(delivered, &inputs, notes),
+    )
 }
 
 async fn fetch_or_join(
@@ -319,31 +383,50 @@ async fn project_or_record_failure(
     }
 }
 
+fn search_notes(delivered: &Value, inputs: &SummaryInputs) -> Vec<Note> {
+    let mut notes = Vec::new();
+    if answer_clipped(delivered) {
+        notes.push(if inputs.over_budget {
+            Note::new(
+                note::ANSWER_CLIPPED,
+                "clipped to fit the response budget",
+                "lower num, narrow the query, or use fields=minimal to see the rest",
+            )
+        } else {
+            Note::new(
+                note::FIELDS_SHORTENED,
+                "long text or related lists are shortened",
+                "use fields=full to see them whole",
+            )
+        });
+    }
+    if inputs.unresolved_links {
+        notes.push(Note::new(
+            note::LINKS_UNRESOLVED,
+            "some links are still Google redirects",
+            "pass them to the resolve tool to get their targets",
+        ));
+    }
+    notes
+}
+
+#[cfg(test)]
 fn render_search(delivered: &Value, inputs: &SummaryInputs) -> String {
+    summary_line(delivered, inputs, &search_notes(delivered, inputs))
+}
+
+fn summary_line(delivered: &Value, inputs: &SummaryInputs, notes: &[Note]) -> String {
     let count = delivered
         .get("results")
         .and_then(Value::as_array)
         .map_or(inputs.result_count, Vec::len);
     let top = first_title(delivered).or_else(|| inputs.top_title.clone());
-    let clipped = delivered
-        .get("truncated")
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
     let mut line = projection::summary_text(count, top.as_deref(), inputs.charged, inputs.usd);
-    if clipped {
-        line.push_str(if inputs.over_budget {
-            CLIPPED_NOTE
-        } else {
-            SHORTENED_NOTE
-        });
-    }
+    line.push_str(&note_clauses(notes));
     if let Some(token) = inputs.next_token.as_deref().map(text::sanitize)
         && token.chars().count() <= MAX_IDENTIFIER_CHARS
     {
         line.push_str(&format!("; next page token: {token}"));
-    }
-    if inputs.unresolved_links {
-        line.push_str(UNRESOLVED_NOTE);
     }
     if inputs.cached {
         line.push_str("; served from cache");
@@ -566,6 +649,58 @@ mod tests {
     use super::*;
     use crate::config::test_support::settings_in;
     use crate::scratch_dir::ScratchDir;
+
+    const CLIPPED_NOTE: &str = "; clipped to fit the response budget: lower num, narrow the query, or use fields=minimal to see the rest";
+    const SHORTENED_NOTE: &str =
+        "; long text or related lists are shortened: use fields=full to see them whole";
+    const UNRESOLVED_NOTE: &str = "; some links are still Google redirects: pass them to the resolve tool to get their targets";
+
+    #[test]
+    fn a_full_page_names_the_next_page_and_its_price() {
+        let body = serde_json::json!({"q": "cats", "num": 20});
+        let images = paging(Endpoint::Images, &body).expect("images page");
+        assert_eq!(
+            images,
+            Paging {
+                next: 2,
+                size: 20,
+                credits: 2
+            }
+        );
+        let full = next_page_note("images", images, 20).expect("a full page");
+        assert_eq!(full.code, "next_page");
+        assert!(full.next_step.contains("page 2"), "{full:?}");
+        assert!(full.next_step.contains("it costs 2 credits"), "{full:?}");
+        assert!(next_page_note("images", images, 19).is_none());
+        let third =
+            paging(Endpoint::News, &serde_json::json!({"q": "x", "page": 2})).expect("news page");
+        let note = next_page_note("news", third, 10).expect("ten is a full default page");
+        assert!(note.next_step.contains("page 3"), "{note:?}");
+        assert!(note.next_step.ends_with("it costs 1 credit"), "{note:?}");
+        assert!(paging(Endpoint::Autocomplete, &serde_json::json!({"q": "x"})).is_none());
+    }
+
+    #[test]
+    fn the_search_notes_feed_the_summary_clauses() {
+        let inputs = SummaryInputs {
+            result_count: 1,
+            top_title: None,
+            next_token: None,
+            charged: 1,
+            usd: None,
+            cached: false,
+            over_budget: true,
+            unresolved_links: true,
+        };
+        let delivered = serde_json::json!({"truncated": true});
+        let notes = search_notes(&delivered, &inputs);
+        let codes: Vec<&str> = notes.iter().map(|note| note.code.as_str()).collect();
+        assert_eq!(codes, ["answer_clipped", "links_unresolved"]);
+        let line = render_search(&delivered, &inputs);
+        for note in &notes {
+            assert!(line.contains(&note.clause()), "{line}");
+        }
+    }
 
     #[test]
     fn the_automatic_resolve_gets_the_resolve_timeout_and_leaves_a_margin() {

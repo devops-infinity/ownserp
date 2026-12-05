@@ -84,7 +84,7 @@ impl Credentials {
         self.store.as_ref().map(|live| live.current(now))
     }
 
-    fn enforced(&self, view: Option<&StoreView>) -> bool {
+    pub(super) fn enforced(&self, view: Option<&StoreView>) -> bool {
         self.always_enforced || view.is_some_and(|view| view.requires_token)
     }
 

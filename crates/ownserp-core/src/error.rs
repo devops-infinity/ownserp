@@ -5,6 +5,7 @@ use serde_json::{Value, json};
 use crate::text;
 
 const ERROR_MESSAGE_CHARS: usize = 500;
+const RATE_LIMIT_RETRY_SECS: u64 = 60;
 pub(crate) const CALLING_SERPER: &str = "calling Serper";
 pub(crate) const READING_SERPER: &str = "reading the Serper response";
 pub(crate) const HEALTH_RETRY_REMEDY: &str = "The health route is free, so nothing was billed. Wait, call `status` again, and check https://serper.betteruptime.com if it repeats.";
@@ -20,6 +21,8 @@ pub(crate) mod code {
     pub(crate) const BAD_REQUEST: &str = "ownserp.bad_request";
     pub(crate) const BUDGET_REFUSED: &str = "ownserp.budget_refused";
     pub(crate) const BUSY: &str = "ownserp.busy";
+    pub(crate) const CALLER_RATE_LIMITED: &str = "ownserp.caller_rate_limited";
+    pub(crate) const CALLER_REFUSED: &str = "ownserp.caller_refused";
     pub(crate) const CANCELLED: &str = "ownserp.cancelled";
     pub(crate) const CONFIG_ERROR: &str = "ownserp.config_error";
     pub(crate) const CREDITS_EXHAUSTED: &str = "ownserp.credits_exhausted";
@@ -45,6 +48,8 @@ pub(crate) mod code {
         BAD_REQUEST,
         BUDGET_REFUSED,
         BUSY,
+        CALLER_RATE_LIMITED,
+        CALLER_REFUSED,
         CANCELLED,
         CONFIG_ERROR,
         CREDITS_EXHAUSTED,
@@ -238,6 +243,17 @@ pub enum Error {
         /// Setting that turns the tool on.
         switch: &'static str,
     },
+    /// The caller policy does not let this bearer token's caller run the tool.
+    #[error("{0}")]
+    CallerRefused(String),
+    /// The caller used up a window of the caller policy.
+    #[error("{message}")]
+    CallerRateLimited {
+        /// Which window was used up and when it opens again.
+        message: String,
+        /// Seconds until the window opens again.
+        retry_after_secs: u64,
+    },
     /// The caller cancelled the request.
     #[error("request cancelled")]
     Cancelled,
@@ -309,6 +325,8 @@ impl Error {
             Self::Json { .. } | Self::Projection(_) => code::INTERNAL_ERROR,
             Self::UnknownTool { .. } => code::TOOL_NOT_FOUND,
             Self::ToolDisabled { .. } => code::TOOL_DISABLED,
+            Self::CallerRefused(_) => code::CALLER_REFUSED,
+            Self::CallerRateLimited { .. } => code::CALLER_RATE_LIMITED,
             Self::Cancelled => code::CANCELLED,
             Self::DeadlineExceeded => code::DEADLINE_EXCEEDED,
             Self::ConnectFailed { .. } => code::UPSTREAM_FAILED,
@@ -334,7 +352,10 @@ impl Error {
     pub fn is_retryable(&self) -> bool {
         match self {
             Self::Upstream { status, .. } => matches!(status, 429 | 500 | 503),
-            Self::RateLimited { .. } | Self::LedgerBusy(_) | Self::ConnectFailed { .. } => true,
+            Self::RateLimited { .. }
+            | Self::CallerRateLimited { .. }
+            | Self::LedgerBusy(_)
+            | Self::ConnectFailed { .. } => true,
             Self::Refused { code, remedy, .. } => {
                 matches!(
                     *code,
@@ -357,20 +378,39 @@ impl Error {
             | Self::Projection(_)
             | Self::UnknownTool { .. }
             | Self::ToolDisabled { .. }
+            | Self::CallerRefused(_)
             | Self::Cancelled
             | Self::DeadlineExceeded => false,
         }
     }
 
-    pub(crate) fn retry_after_secs(&self) -> Option<u64> {
+    pub(crate) fn may_be_billed(&self) -> bool {
         matches!(
             self,
+            Self::Upstream { .. } | Self::Network { .. } | Self::Cancelled | Self::DeadlineExceeded
+        ) && !self.is_unbilled()
+    }
+
+    pub(crate) fn billed_credits(&self, estimate: u32) -> u32 {
+        if self.may_be_billed() { estimate } else { 0 }
+    }
+
+    pub(crate) fn retry_after_secs(&self) -> Option<u64> {
+        match self {
             Self::Refused {
-                code: code::BUSY,
+                code: code::BUSY, ..
+            } => Some(1),
+            Self::RateLimited { .. }
+            | Self::Upstream { status: 429, .. }
+            | Self::Refused {
+                code: code::UPDATE_RATE_LIMITED,
                 ..
-            }
-        )
-        .then_some(1)
+            } => Some(RATE_LIMIT_RETRY_SECS),
+            Self::CallerRateLimited {
+                retry_after_secs, ..
+            } => Some(*retry_after_secs),
+            _ => None,
+        }
     }
 
     /// Step that clears this error.
@@ -439,6 +479,12 @@ impl Error {
             Self::ToolDisabled { .. } => {
                 "The server operator turns this tool on by setting the named profile key or environment variable and restarting the server; from the command line, set it and run the command again."
             }
+            Self::CallerRefused(_) => {
+                "Call only the tools that tools/list or GET /v1/tools shows for this bearer token. The operator sets each caller's tools in callers.json, in the folder of tokens.json, and the server reads a changed file within a second."
+            }
+            Self::CallerRateLimited { .. } => {
+                "Wait the seconds in retryAfterSecs, then call again. This server process counts the windows in memory: they start again when it restarts and are not shared with other ownserp processes. The operator raises callsPerMinute, callsPerDay, or creditsPerDay for this caller in callers.json, and the server reads a changed file within a second."
+            }
             Self::Cancelled => {
                 "The call may already have been billed. Check `usage` first, and call the tool again only if the work is still needed."
             }
@@ -460,6 +506,9 @@ impl Error {
         body.insert("isRetryable".to_owned(), json!(self.is_retryable()));
         if let Some(seconds) = self.retry_after_secs() {
             body.insert("retryAfterSecs".to_owned(), json!(seconds));
+        }
+        if let Self::Upstream { status, .. } = self {
+            body.insert("upstreamStatus".to_owned(), json!(status));
         }
         if matches!(
             self,
@@ -491,6 +540,22 @@ impl Error {
             current = error.source();
         }
         chain
+    }
+}
+
+// Reads an error body back, for a caller that sees only the JSON a tool call returned.
+pub(crate) fn body_may_be_billed(body: &Value) -> bool {
+    let status = body
+        .get("upstreamStatus")
+        .and_then(Value::as_u64)
+        .and_then(|status| u16::try_from(status).ok());
+    match body.get("code").and_then(Value::as_str) {
+        Some(code::CANCELLED | code::DEADLINE_EXCEEDED) => true,
+        Some(code::UPSTREAM_FAILED) => status.map_or_else(
+            || body.get("isRetryable").and_then(Value::as_bool) == Some(false),
+            |status| !refused_before_processing(status),
+        ),
+        _ => false,
     }
 }
 
@@ -782,6 +847,14 @@ mod tests {
                 },
                 false,
             ),
+            (Error::CallerRefused("news".to_owned()), false),
+            (
+                Error::CallerRateLimited {
+                    message: "spent".to_owned(),
+                    retry_after_secs: 30,
+                },
+                true,
+            ),
             (Error::Cancelled, false),
             (Error::DeadlineExceeded, false),
             (
@@ -854,7 +927,7 @@ mod tests {
     }
 
     #[test]
-    fn only_a_refusal_with_a_known_wait_carries_retry_after() {
+    fn only_a_refusal_or_rate_limit_with_a_known_wait_carries_retry_after() {
         let busy = Error::Refused {
             code: "ownserp.busy",
             message: "busy".to_owned(),
@@ -864,10 +937,29 @@ mod tests {
             busy.to_json().get("retryAfterSecs").and_then(Value::as_u64),
             Some(1)
         );
-        let limited = Error::RateLimited {
+        for limited in [
+            Error::RateLimited {
+                message: String::new(),
+            },
+            Error::Upstream {
+                status: 429,
+                message: String::new(),
+            },
+        ] {
+            assert_eq!(
+                limited
+                    .to_json()
+                    .get("retryAfterSecs")
+                    .and_then(Value::as_u64),
+                Some(RATE_LIMIT_RETRY_SECS),
+                "{limited:?}"
+            );
+        }
+        let gateway = Error::Upstream {
+            status: 502,
             message: String::new(),
         };
-        assert!(limited.to_json().get("retryAfterSecs").is_none());
+        assert!(gateway.to_json().get("retryAfterSecs").is_none());
         let locked = Error::Refused {
             code: "ownserp.auth_rate_limited",
             message: "locked".to_owned(),
@@ -877,6 +969,25 @@ mod tests {
             locked.to_json().get("retryAfterSecs").is_none(),
             "only the server knows the seconds left on a lock"
         );
+    }
+
+    #[test]
+    fn an_upstream_error_body_names_the_upstream_status() {
+        let gateway = Error::Upstream {
+            status: 502,
+            message: "bad gateway".to_owned(),
+        };
+        assert_eq!(
+            gateway
+                .to_json()
+                .get("upstreamStatus")
+                .and_then(Value::as_u64),
+            Some(502)
+        );
+        let limited = Error::RateLimited {
+            message: String::new(),
+        };
+        assert!(limited.to_json().get("upstreamStatus").is_none());
     }
 
     #[test]
@@ -951,6 +1062,51 @@ mod tests {
                 "status {status}"
             );
         }
+    }
+
+    #[test]
+    fn only_a_failure_after_the_request_left_counts_its_estimate() {
+        let billed = [
+            Error::Upstream {
+                status: 502,
+                message: String::new(),
+            },
+            Error::network(CALLING_SERPER, std::io::Error::other("reset")),
+            Error::Cancelled,
+            Error::DeadlineExceeded,
+        ];
+        for error in billed {
+            assert!(error.may_be_billed(), "{error:?}");
+            assert_eq!(error.billed_credits(10), 10, "{error:?}");
+        }
+        let unbilled = [
+            Error::Upstream {
+                status: 503,
+                message: String::new(),
+            },
+            Error::RateLimited {
+                message: String::new(),
+            },
+            Error::connect_failed(std::io::Error::other("refused")),
+            Error::BudgetRefused("10 credits".to_owned()),
+            Error::InvalidArgs("q".to_owned()),
+        ];
+        for error in unbilled {
+            assert!(!error.may_be_billed(), "{error:?}");
+            assert_eq!(error.billed_credits(10), 0, "{error:?}");
+        }
+    }
+
+    #[test]
+    fn an_error_body_tells_whether_the_call_may_have_been_billed() {
+        for (error, _) in every_variant() {
+            assert_eq!(
+                body_may_be_billed(&error.to_json()),
+                error.may_be_billed(),
+                "{error:?}"
+            );
+        }
+        assert!(!body_may_be_billed(&json!({"cost": {"credits": 1}})));
     }
 
     #[test]
@@ -1396,8 +1552,30 @@ mod tests {
     }
 
     #[test]
+    fn a_caller_window_refusal_names_its_wait_and_a_tool_refusal_names_none() {
+        let limited = Error::CallerRateLimited {
+            message: "the caller ci used all 2 calls per minute".to_owned(),
+            retry_after_secs: 42,
+        };
+        let body = limited.to_json();
+        assert_eq!(body["code"], "ownserp.caller_rate_limited");
+        assert_eq!(body["retryAfterSecs"], 42);
+        assert_eq!(body["isRetryable"], true);
+        assert!(
+            limited.remedy().contains("in memory"),
+            "{}",
+            limited.remedy()
+        );
+        let refused = Error::CallerRefused("the caller ci may not call news".to_owned());
+        let body = refused.to_json();
+        assert_eq!(body["code"], "ownserp.caller_refused");
+        assert!(body.get("retryAfterSecs").is_none(), "{body}");
+        assert_eq!(body["isRetryable"], false);
+    }
+
+    #[test]
     fn the_public_code_registry_holds_every_code_once() {
-        assert_eq!(ERROR_CODES.len(), 23);
+        assert_eq!(ERROR_CODES.len(), 25);
         let unique: std::collections::BTreeSet<&str> = ERROR_CODES.iter().copied().collect();
         assert_eq!(unique.len(), ERROR_CODES.len());
         assert!(ERROR_CODES.iter().all(|code| code.starts_with("ownserp.")));

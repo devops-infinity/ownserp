@@ -2,11 +2,22 @@ use std::future::Future;
 
 use rmcp::ServiceExt;
 use rmcp::transport::stdio;
-use tokio::io::{AsyncRead, AsyncWrite};
+use serde_json::{Value, json};
+use tokio::io::{
+    AsyncBufRead, AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, DuplexStream,
+};
+use tokio::sync::mpsc;
+use tokio_util::sync::CancellationToken;
 
 use super::{OwnserpHandler, shutdown_signal};
 use crate::config::Settings;
 use crate::error::{Error, Result};
+
+const MAX_LINE_BYTES: usize = 16 * 1024 * 1024;
+const BYTE_ORDER_MARK: &[u8] = &[0xEF, 0xBB, 0xBF];
+const PIPE_BYTES: usize = 64 * 1024;
+const QUEUED_LINES: usize = 64;
+const MAX_PARSE_REASON_CHARS: usize = 200;
 
 /// Serves MCP over stdin and stdout until the client disconnects or a shutdown signal arrives.
 pub async fn serve_stdio(settings: Settings) -> Result<()> {
@@ -28,9 +39,158 @@ where
     W: AsyncWrite + Send + Unpin + 'static,
 {
     let flusher = handler.clone();
-    let outcome = run_session(handler, reader, writer, shutdown).await;
+    let output_closed = CancellationToken::new();
+    let (to_server, server_input) = tokio::io::duplex(PIPE_BYTES);
+    let (server_output, from_server) = tokio::io::duplex(PIPE_BYTES);
+    let (line_sender, line_receiver) = mpsc::channel(QUEUED_LINES);
+    let screener = tokio::spawn(screen_input(
+        reader,
+        to_server,
+        line_sender.clone(),
+        MAX_LINE_BYTES,
+    ));
+    let forwarder = tokio::spawn(forward_output(from_server, line_sender));
+    let line_writer = tokio::spawn(write_lines(writer, line_receiver, output_closed.clone()));
+    let stop = async {
+        tokio::select! {
+            () = shutdown => {}
+            () = output_closed.cancelled() => {}
+        }
+    };
+    let outcome = run_session(handler, server_input, server_output, stop).await;
     flusher.flush_ledger().await;
+    screener.abort();
+    let mut forwarder = forwarder;
+    let mut line_writer = line_writer;
+    let drain = async {
+        let _ = (&mut forwarder).await;
+        let _ = (&mut line_writer).await;
+    };
+    if tokio::time::timeout(super::CANCELLED_CALL_GRACE, drain)
+        .await
+        .is_err()
+    {
+        tracing::warn!("the stdio output did not drain within the cancel grace period");
+        forwarder.abort();
+        line_writer.abort();
+    }
     outcome
+}
+
+#[derive(Debug, PartialEq)]
+enum Inbound<'a> {
+    Forward(&'a [u8]),
+    Answer(Vec<u8>),
+    Ignore,
+}
+
+fn parse_error_line(reason: &str) -> Vec<u8> {
+    let answer = json!({
+        "jsonrpc": "2.0",
+        "error": {"code": -32_700, "message": format!("Parse error: {reason}")},
+    });
+    let mut line = answer.to_string().into_bytes();
+    line.push(b'\n');
+    line
+}
+
+fn screen_line(line: &[u8]) -> Inbound<'_> {
+    let text = line.strip_prefix(BYTE_ORDER_MARK).unwrap_or(line);
+    if text.iter().all(u8::is_ascii_whitespace) {
+        return Inbound::Ignore;
+    }
+    match serde_json::from_slice::<Value>(text) {
+        Ok(_) => Inbound::Forward(text),
+        Err(error) => Inbound::Answer(parse_error_line(&crate::text::clean(
+            &error.to_string(),
+            MAX_PARSE_REASON_CHARS,
+        ))),
+    }
+}
+
+async fn skip_to_line_end<R: AsyncBufRead + Unpin>(reader: &mut R) -> std::io::Result<()> {
+    loop {
+        let buffered = reader.fill_buf().await?;
+        if buffered.is_empty() {
+            return Ok(());
+        }
+        let newline = buffered.iter().position(|byte| *byte == b'\n');
+        let used = newline.map_or(buffered.len(), |position| position.saturating_add(1));
+        reader.consume(used);
+        if newline.is_some() {
+            return Ok(());
+        }
+    }
+}
+
+async fn screen_input<R: AsyncRead + Unpin>(
+    reader: R,
+    mut to_server: DuplexStream,
+    answers: mpsc::Sender<Vec<u8>>,
+    max_line_bytes: usize,
+) {
+    let mut reader = tokio::io::BufReader::new(reader);
+    let limit = u64::try_from(max_line_bytes)
+        .unwrap_or(u64::MAX)
+        .saturating_add(1);
+    let mut line = Vec::new();
+    loop {
+        line.clear();
+        match (&mut reader).take(limit).read_until(b'\n', &mut line).await {
+            Ok(0) | Err(_) => return,
+            Ok(_) => {}
+        }
+        let content = line.strip_suffix(b"\n").unwrap_or(&line);
+        let verdict = if content.len() > max_line_bytes {
+            if line.last() != Some(&b'\n') && skip_to_line_end(&mut reader).await.is_err() {
+                return;
+            }
+            Inbound::Answer(parse_error_line(&format!(
+                "the line is longer than {max_line_bytes} bytes"
+            )))
+        } else {
+            screen_line(&line)
+        };
+        let delivered = match verdict {
+            Inbound::Forward(text) => to_server.write_all(text).await.is_ok(),
+            Inbound::Answer(answer) => answers.send(answer).await.is_ok(),
+            Inbound::Ignore => true,
+        };
+        if !delivered {
+            return;
+        }
+    }
+}
+
+async fn forward_output(from_server: DuplexStream, lines: mpsc::Sender<Vec<u8>>) {
+    let mut reader = tokio::io::BufReader::new(from_server);
+    loop {
+        let mut line = Vec::new();
+        match reader.read_until(b'\n', &mut line).await {
+            Ok(0) | Err(_) => return,
+            Ok(_) => {}
+        }
+        if lines.send(line).await.is_err() {
+            return;
+        }
+    }
+}
+
+async fn write_lines<W: AsyncWrite + Unpin>(
+    mut writer: W,
+    mut lines: mpsc::Receiver<Vec<u8>>,
+    output_closed: CancellationToken,
+) {
+    while let Some(line) = lines.recv().await {
+        let written = async {
+            writer.write_all(&line).await?;
+            writer.flush().await
+        };
+        if written.await.is_err() {
+            output_closed.cancel();
+            return;
+        }
+    }
 }
 
 async fn run_session<R, W>(
@@ -81,6 +241,7 @@ fn session_error(context: &'static str, error: impl std::fmt::Display) -> Error 
 
 #[cfg(test)]
 mod tests {
+    use super::super::test_support::McpClient;
     use super::*;
 
     #[test]
@@ -88,5 +249,70 @@ mod tests {
         let error = session_error("running the stdio session", "the pipe closed");
         assert_eq!(error.code(), "ownserp.internal_error");
         assert!(error.to_string().contains("running the stdio session"));
+    }
+
+    #[test]
+    fn a_line_is_forwarded_without_its_byte_order_mark_answered_or_ignored() {
+        let ping = br#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#;
+        let mut marked = BYTE_ORDER_MARK.to_vec();
+        marked.extend_from_slice(ping);
+        assert_eq!(screen_line(&marked), Inbound::Forward(ping.as_slice()));
+        assert_eq!(screen_line(ping), Inbound::Forward(ping.as_slice()));
+        assert_eq!(screen_line(b"  \n"), Inbound::Ignore);
+        let Inbound::Answer(answer) = screen_line(b"{bad\n") else {
+            panic!("a broken line is answered");
+        };
+        let answer: Value = serde_json::from_slice(&answer).expect("JSON-RPC");
+        assert_eq!(answer["error"]["code"], -32_700);
+        assert!(answer.get("id").is_none());
+    }
+
+    #[tokio::test]
+    async fn an_overlong_line_is_answered_and_the_next_line_still_passes() {
+        let (to_server, mut server_side) = tokio::io::duplex(1024);
+        let (answers, mut answered) = mpsc::channel(4);
+        let input = format!("{}\n{{\"id\":1}}\n", "x".repeat(100));
+        screen_input(input.as_bytes(), to_server, answers, 32).await;
+        let answer = answered.recv().await.expect("an answer");
+        let answer: Value = serde_json::from_slice(&answer).expect("JSON-RPC");
+        assert_eq!(answer["error"]["code"], -32_700);
+        assert!(
+            answer["error"]["message"]
+                .as_str()
+                .is_some_and(|message| message.contains("longer than 32 bytes")),
+            "{answer}"
+        );
+        let mut forwarded = String::new();
+        server_side
+            .read_to_string(&mut forwarded)
+            .await
+            .expect("read");
+        assert_eq!(forwarded, "{\"id\":1}\n");
+    }
+
+    #[tokio::test]
+    async fn a_broken_line_gets_a_parse_error_and_the_session_keeps_serving() {
+        let mut client = McpClient::open("stdio-screen", false).await;
+        client.send_raw(b"{not json\n").await;
+        let parse_error = client.next_message().await;
+        assert_eq!(parse_error["error"]["code"], -32_700, "{parse_error}");
+        let mut marked = BYTE_ORDER_MARK.to_vec();
+        marked.extend_from_slice(br#"{"jsonrpc":"2.0","id":7,"method":"ping"}"#);
+        marked.push(b'\n');
+        client.send_raw(&marked).await;
+        let pong = client.answer(7).await;
+        assert!(pong.get("error").is_none(), "{pong}");
+        assert!(pong["result"].is_object(), "{pong}");
+    }
+
+    #[tokio::test]
+    async fn an_unknown_method_is_method_not_found_with_a_clean_name() {
+        let mut client = McpClient::open("stdio-unknown-method", false).await;
+        let answer = client
+            .request(3, "vendor/do\u{7}thing", serde_json::json!({}))
+            .await;
+        assert_eq!(answer["error"]["code"], -32_601, "{answer}");
+        let message = answer["error"]["message"].as_str().expect("message");
+        assert!(message.contains("vendor/dothing"), "{message}");
     }
 }

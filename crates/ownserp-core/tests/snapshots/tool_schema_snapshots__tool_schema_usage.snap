@@ -19,7 +19,9 @@ expression: contract
   },
   "outputSchema": {
     "required": [
+      "version",
       "calls",
+      "errorCount",
       "credits",
       "tokens",
       "tokensSaved",
@@ -103,11 +105,38 @@ expression: contract
           "lostCredits",
           "creditsStale"
         ]
+      },
+      "Note": {
+        "type": "object",
+        "properties": {
+          "code": {
+            "type": "string"
+          },
+          "message": {
+            "type": "string"
+          },
+          "nextStep": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "code",
+          "message",
+          "nextStep"
+        ]
       }
     },
     "type": "object",
     "properties": {
+      "version": {
+        "type": "string"
+      },
       "calls": {
+        "type": "integer",
+        "format": "uint64",
+        "minimum": 0
+      },
+      "errorCount": {
         "type": "integer",
         "format": "uint64",
         "minimum": 0
@@ -184,6 +213,12 @@ expression: contract
             "type": "null"
           }
         ]
+      },
+      "notes": {
+        "type": "array",
+        "items": {
+          "$ref": "#/$defs/Note"
+        }
       }
     }
   }

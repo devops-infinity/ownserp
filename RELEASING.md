@@ -4,7 +4,7 @@ Everything is prepared on this machine, and the release build runs on GitHub's n
 
 ## One-time setup
 
-- Rust 1.100.1 or newer, which `rust-toolchain.toml` pins, plus the toolchain named by `rust-version` in `Cargo.toml` for the MSRV check: `rustup toolchain install 1.89`.
+- Rust 1.100.1 or newer, which `rust-toolchain.toml` pins, plus the toolchain named by `rust-version` in `Cargo.toml` for the MSRV check: `rustup toolchain install 1.94`.
 - The gate tools: `cargo install --locked cargo-audit cargo-deny cargo-machete cargo-nextest cargo-llvm-cov cargo-semver-checks`, plus bash 4.4 or later, `shellcheck`, `shfmt`, `gitleaks`, `jq`, `bats-core`, `ruff`, and `python` (for `python3`) from Homebrew. The release runs the gate in strict mode, so a missing `bats`, `ruff`, `cargo-llvm-cov`, `cargo-semver-checks`, or MSRV toolchain, an unreachable crates.io, a crate with neither a crates.io release nor a `v*` tag, or a semver run that fails with `failed to update dependencies`, fails it instead of being skipped.
 - cargo-dist 0.34.0, which builds the archives and installers: `cargo install --locked cargo-dist --version 0.34.0`.
 - cargo-auditable, because `Cargo.toml` sets `cargo-auditable = true` and dist builds every binary with `cargo auditable`, locally and in the release workflow: `cargo install --locked cargo-auditable`. `tools/release.sh --package` stops when it is missing.

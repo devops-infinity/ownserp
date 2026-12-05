@@ -508,15 +508,73 @@ fn resolve_tool_defaults(
         1..=MAX_REQUEST_TIMEOUT_SECS,
         &format!("use 1 to {MAX_REQUEST_TIMEOUT_SECS}"),
     )?;
+    let allowed_tools = resolve_allowed_tools(
+        resolver,
+        env,
+        overrides.allowed_tools.clone(),
+        profile.allowed_tools.clone(),
+    )?;
     let default_freshness = resolve_freshness(resolver, env, profile.default_freshness)?;
     let auto_resolve_links =
         resolver.pick(env, "auto_resolve_links", None, profile.auto_resolve_links)?;
     Ok(ToolDefaults {
         enable_batch: enable_batch.unwrap_or(false),
+        allowed_tools,
         request_timeout_secs,
         default_freshness,
         auto_resolve_links: auto_resolve_links.unwrap_or(true),
     })
+}
+
+fn resolve_allowed_tools(
+    resolver: &mut Resolver<'_>,
+    env: &impl Fn(&str) -> Option<String>,
+    flag: Option<Vec<String>>,
+    profile: Option<Vec<String>>,
+) -> Result<Option<Vec<String>>> {
+    let flag_given = flag.is_some();
+    let from_env = setting_env(env, "allowed_tools")
+        .map(|(_, raw)| raw.split(',').map(str::to_owned).collect::<Vec<_>>());
+    let Some(names) = resolver.choose("allowed_tools", flag, from_env, profile) else {
+        return Ok(None);
+    };
+    let origin = if flag_given {
+        "--allowed-tools"
+    } else {
+        resolver.origin("allowed_tools")
+    };
+    resolver.tolerate("allowed_tools", checked_tool_names(origin, &names))
+}
+
+fn checked_tool_names(origin: &str, names: &[String]) -> Result<Vec<String>> {
+    let mut checked: Vec<String> = Vec::new();
+    for name in names
+        .iter()
+        .map(String::as_str)
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+    {
+        if crate::tools::specs::find(name).is_none() {
+            let known: Vec<&str> = crate::tools::specs::SPECS
+                .iter()
+                .map(|spec| spec.name)
+                .collect();
+            return Err(Error::Config(format!(
+                "{origin} names {}, which is not a tool; use only these names: {}",
+                crate::text::tool_label(name),
+                known.join(", ")
+            )));
+        }
+        if !checked.iter().any(|known| known == name) {
+            checked.push(name.to_owned());
+        }
+    }
+    if checked.is_empty() {
+        return Err(Error::Config(format!(
+            "{origin} names no tool; name at least one tool, or unset it to serve every tool the other settings turn on"
+        )));
+    }
+    Ok(checked)
 }
 
 fn resolve_allowed_hosts(
@@ -1194,6 +1252,90 @@ mod tests {
                 .describe()
                 .iter()
                 .all(|row| row.env_var != Some("OWNSERP_TRUSTED_PROXIES"))
+        );
+    }
+
+    #[test]
+    fn allowed_tools_reads_the_flag_the_variable_and_the_profile_in_that_order() {
+        let profile = "allowed_tools = [\"search\", \"usage\"]\n";
+        let from_profile =
+            load("allowed-profile", profile, &[], base_overrides()).expect("settings");
+        assert_eq!(
+            from_profile.allowed_tools(),
+            Some(&["search".to_owned(), "usage".to_owned()][..])
+        );
+        assert_eq!(from_profile.source("allowed_tools"), SettingSource::Profile);
+        let env = [("OWNSERP_ALLOWED_TOOLS", " news , search,news ")];
+        let from_env = load("allowed-env", profile, &env, base_overrides()).expect("settings");
+        assert_eq!(
+            from_env.allowed_tools(),
+            Some(&["news".to_owned(), "search".to_owned()][..])
+        );
+        let flagged = load(
+            "allowed-flag",
+            profile,
+            &env,
+            Overrides {
+                allowed_tools: Some(vec!["status".to_owned()]),
+                ..base_overrides()
+            },
+        )
+        .expect("settings");
+        assert_eq!(flagged.allowed_tools(), Some(&["status".to_owned()][..]));
+        assert_eq!(flagged.source("allowed_tools"), SettingSource::Flag);
+        let open = load("allowed-unset", "", &[], base_overrides()).expect("settings");
+        assert_eq!(open.allowed_tools(), None);
+        assert!(open.allows_tool("news"));
+    }
+
+    #[test]
+    fn allowed_tools_refuses_an_unknown_name_and_an_empty_list() {
+        let unknown = load(
+            "allowed-unknown",
+            "",
+            &[("OWNSERP_ALLOWED_TOOLS", "search,crawl")],
+            base_overrides(),
+        )
+        .expect_err("an unknown tool is a config error");
+        assert_eq!(unknown.code(), "ownserp.config_error");
+        let message = unknown.to_string();
+        assert!(message.contains("OWNSERP_ALLOWED_TOOLS"), "{message}");
+        assert!(message.contains("crawl"), "{message}");
+        let empty = load(
+            "allowed-empty",
+            "allowed_tools = []\n",
+            &[],
+            base_overrides(),
+        )
+        .expect_err("an empty list is a config error");
+        assert!(empty.to_string().contains("allowed_tools"), "{empty}");
+        let flagged = load(
+            "allowed-flag-unknown",
+            "",
+            &[],
+            Overrides {
+                allowed_tools: Some(vec!["Search".to_owned()]),
+                ..base_overrides()
+            },
+        )
+        .expect_err("names are matched exactly");
+        assert!(flagged.to_string().contains("--allowed-tools"), "{flagged}");
+    }
+
+    #[test]
+    fn a_tool_left_out_of_allowed_tools_names_that_setting_as_its_switch() {
+        let settings = load(
+            "allowed-switch",
+            "",
+            &[("OWNSERP_ALLOWED_TOOLS", "search,batch")],
+            base_overrides(),
+        )
+        .expect("settings");
+        assert_eq!(settings.disabled_by("news", None), Some("allowed_tools"));
+        assert_eq!(settings.disabled_by("search", None), None);
+        assert_eq!(
+            settings.disabled_by("batch", Some("enable_batch")),
+            Some("enable_batch")
         );
     }
 }

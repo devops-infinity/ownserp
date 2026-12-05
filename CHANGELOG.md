@@ -2,34 +2,11 @@
 
 All notable changes to this project are recorded here. The format follows [Keep a Changelog 2.0.0](https://keepachangelog.com/en/2.0.0/), and the project uses [semantic versioning](https://semver.org/).
 
-The minimum supported Rust version is 1.89. Raising it is recorded in this file and ships in a minor release.
+The minimum supported Rust version is 1.94. Raising it is recorded in this file and ships in a minor release.
 
 ## [Unreleased]
 
-### Changed
-
-- An `abandoned` ledger row stores a hash of its claim in `args_hash`, so every process reads from the chain which expired claims are already recorded.
-- A failure that may already be billed suggests a free `usage` call before `status` in `nextCalls`, and `ownserp.cancelled` and `ownserp.deadline_exceeded` now suggest `usage`.
-- `config show`, `audit`, and `token` now warn about removed variables, as `serve`, the tool commands, and `doctor` already did.
-- The container image creates group 10001 for the `ownserp` user and runs as `USER 10001:10001`.
-
-### Fixed
-
-- An expired claim was recorded again by each process, or after each restart, while the reservation file could not be rewritten, so its credits counted more than once. `ownserp audit rotate` no longer records a claim the chain already holds.
-- Replacing or removing the reservation file now syncs its folder, so a crash cannot bring back a settled claim.
-- `doctor` labeled a setting `default, after a problem` when a bad variable was ignored and the profile or flag value was used. It now names the source in use, and a value that does not parse names the accepted form, such as `true or false`.
-- The message for a missing default ledger folder named `XDG_CONFIG_HOME`, which plays no part there. It now names `XDG_DATA_HOME`, `LOCALAPPDATA`, `--ledger-dir`, and `OWNSERP_LEDGER_DIR`.
-- A token store too large to edit told you to run `ownserp token remove`, the command that had just failed. It now names a restore from backup or a fresh store.
-- The warning for an emptied token store said a static token still works when none was set.
-- `ownserp update` now finds the Homebrew channel through a linked binary and the cargo and npm channels on Windows paths, and reads the Windows installer receipt from `LOCALAPPDATA`. When the latest release cannot be read, it names the releases page.
-- The `ownserp.internal_error` remedy for a JSON encoding failure blamed Serper. A redirect or 404 from Serper no longer says to retry, and an unknown tool names `GET /v1/tools` for REST callers.
-- A `batch` summary now counts the entries that failed, and a search summary says when links are still Google redirects and names `resolve`.
-- A tool command whose final ledger write fails now prints a warning, also under `--quiet`.
-- `ownserp skill install` into a folder that cannot be written exits 2 and names `--dir`, and `ownserp mcp-config` names `--command` when it cannot read its own path.
-- `tools/publish-npm.sh` finishes a rerun when the registry already holds the same tarball and refuses a different one, sends npm's output to stderr, and accepts downloaded release files when HEAD is the release tag.
-- `tools/reinstall.sh` exits 1 instead of cargo's 101 when the build fails, and removes temporary binaries a killed run left in the install folder for over an hour. `tools/release.sh` cleans up its temporary files when a version stamp stops halfway, and names the push and delete commands when the tag already exists.
-
-## [3.0.0] - 2026-12-03
+## [3.0.0] - 2026-12-05
 
 ### Added
 
@@ -37,7 +14,7 @@ The minimum supported Rust version is 1.89. Raising it is recorded in this file 
 - `tools/install-local.sh` builds the `dist` profile from the checkout with `cargo auditable`, installs it into `~/.local/bin` or `--dir`, installs the agent skill, and runs the installed `ownserp doctor`, on macOS and Linux, with no hosted pipeline. It takes `--gate`, `--check` or `--dry-run`, `--prune-only`, `--stale-days <n>`, and `-V`. `tools/reinstall.sh` gains `--dist`, and now builds with the toolchain `rust-toolchain.toml` pins, as the gate does.
 - A REST API on the HTTP port, behind the same token, Host check, and limits: `GET /v1/tools`, `GET /v1/openapi.json`, and `POST /v1/<tool>` with a JSON object of arguments; `status` and `usage` also answer `GET`. A failure answers `application/problem+json` with a status that follows the code, from 400 for `ownserp.bad_request` to 504 for `ownserp.deadline_exceeded`.
 - Every MCP tool runs as a command, such as `ownserp search "rust async"`, with kebab-case flags, `--args` for the whole argument object or `-` for stdin, `--summary` for the one-line text, and `--profile` and `--ledger-dir`. A failed call exits with the code of its error class.
-- `ownserp skill show` prints the built-in agent skill, and `ownserp skill install` writes it to `~/.claude/skills/ownserp/SKILL.md` or to `--dir`, replacing a different file only with `--force`. It exits 2 when `HOME` (or `USERPROFILE` on Windows) is missing or relative and no `--dir` is given, when the target is a symbolic link or not a regular file, and when it holds other content and `--force` is not given. The server serves the same file as the MCP resource `skill://ownserp/SKILL.md`, and its instructions point the client at it.
+- `ownserp skill show` prints the built-in agent skill, and `ownserp skill install` writes it to `~/.claude/skills/ownserp/SKILL.md` or under `--to`, replacing a different file only with `--force`. It exits 2 when `HOME` (or `USERPROFILE` on Windows) is missing or relative and no `--to` is given, when the target is a symbolic link or not a regular file, and when it holds other content and `--force` is not given. The server serves the same file as the MCP resource `skill://ownserp/SKILL.md`, and its instructions point the client at it.
 - Three MCP prompts: `find_sources`, `local_business_lookup`, and `check_budget`.
 - `ownserp sbom` writes a CycloneDX 1.6 bill of materials from the `Cargo.lock` of the matching ownserp source. It lists the crates reachable through normal and build dependencies only, so dev-dependencies such as `wiremock` are absent. It refuses a lockfile from another project or version, and it replaces an existing `--output` file only with `--force`. Its refusals, an unsupported workspace member pattern and a bad `SOURCE_DATE_EPOCH` included, exit 2. `tools/release.sh --package` writes `ownserp-X.Y.Z.cdx.json` and lists it in `sha256.sum`, and the release workflow builds the same file and attaches it to every GitHub release.
 - `ownserp sbom` carries a content-derived `serialNumber`, the `pre-build` lifecycle, workspace authors, and explicit `unknown` properties.
@@ -72,6 +49,33 @@ The minimum supported Rust version is 1.89. Raising it is recorded in this file 
 - A per-caller HTTP rate limit: `rate_limit_per_minute`, set by `OWNSERP_RATE_LIMIT_PER_MINUTE` or the `rate_limit_per_minute` profile key, from 0 to 100000, default 600, where 0 turns it off. Each caller, named by its bearer token or by its client address when no token is set, gets a bucket that holds one tenth of the rate, at least 10, for every REST and MCP request; the open probes, `/metrics`, and stdio are not limited. A request over the rate gets 429 with `ownserp.rate_limited`, `isRetryable: true`, `retryAfterSecs`, and a `Retry-After` header with the seconds until one token refills, and `/metrics` counts it as `rateLimited` and in the caller's `refused`. The free tools `status`, `locations`, and `resolve` each write a ledger row, so the limit stops one caller from filling the disk or keeping the ledger lock busy with them. The 600 a minute default can refuse a client that sends more than 10 requests a second, such as a tight polling loop; raise `rate_limit_per_minute` for it, or set 0 to turn the limit off.
 - The container image keeps the ledger at `/var/lib/ownserp/ledger` in a `/var/lib/ownserp` volume owned by uid 10001, and its health check calls `/readyz`.
 - `ownserp config show` notes when `SERPER_API_KEY` shadows a key stored in the keychain, and `ownserp config delete-api-key` says when no key was stored.
+- The paid tool `research` answers one question in a bounded run. It picks 1 to 3 search angles from the question words and `effort` (`quick`, `standard`, or `deep`), or up to 4 named in `angles`, merges the results by URL, reads the best pages through `scrape` at most 2 per host, and returns numbered sources `S1`, `S2`, and on with the passages that match the question, a `coverage` count, an `assessment` with a verdict of `empty`, `thin`, or `sufficient` and its reasons, and up to 3 `nextCalls`. Every search and page read is reserved, sent, and written to the ledger on its own, and a budget refusal or a short deadline stops the run with what it gathered. Its `cost.credits` also counts each failed sub-call that may have been billed, as its ledger row does, and a run where no search answered fails with an error that may have been billed ahead of one that was not. An angle or a page read that `allowed_tools` or the caller's `tools` does not allow is skipped with an `angles_not_allowed` or `reads_not_allowed` note. `isPlanOnly` returns the plan with `usualCredits` and `reservedCredits` for free. `maxPages`, `maxSources`, `gl`, `hl`, and the query-shaping arguments narrow it.
+- Every result can carry `notes`, a list of `{code, message, nextStep}`, and the summary line ends with the same text. The codes are `answer_clipped`, `fields_shortened`, `input_adjusted`, `links_unresolved`, `next_page`, `page_text_cut`, `passages_by_words`, `queries_failed`, `routed`, `research_stopped`, `angle_failed`, `read_failed`, `angles_not_allowed`, and `reads_not_allowed`.
+- Query-shaping arguments on `search`, `news`, `images`, `videos`, `scholar`, `patents`, each `batch` query, and `research`: `exactPhrases`, `anyWords`, `excludeWords`, `sites`, `excludeSites`, `filetypes`, `titleTerms`, `urlTerms`, `publishedAfter`, and `publishedBefore`. They add search operators to `q`, and either date replaces the default time window. `places`, `maps`, and `shopping` refuse them with `ownserp.bad_request`.
+- `research` ranks the passages of each read page with a local passage model, `cross-encoder/ettin-reranker-32m-v1` (Apache-2.0) at a pinned revision. `ownserp passage-model sync` downloads it, about 132 MB, into `passage-model` in the data folder, and saves each file only after its pinned size and SHA-256 match; `--dry-run` lists the files and downloads nothing. `ownserp passage-model status` shows its state and folder, and `ownserp doctor` shows the same as a row and as `passageModel` in `--json`. The server never downloads the model. Without it, `research` picks passages by word match and adds a `passages_by_words` note. `RTEN_NUM_THREADS` sets the threads the model uses.
+- `scrape` takes `maxChars` and `offset` and answers `nextOffset` when more text follows. Each server process keeps a page read for 600 seconds, so an `offset` read of the same page in that time costs 0 credits.
+- An error body carries `upstreamStatus` when Serper answered with an error status. A failure Serper did not bill that may pass on a second try carries the same call in `nextCalls` with `afterSecs`, the seconds to wait. For a Serper rate limit it is 60, the same as `retryAfterSecs` and the REST `Retry-After` header.
+- `usage` reports `version` and `errorCount`, the failed calls in the ledger chain.
+- MCP tasks: a client that declares the tasks extension gets a task back from `batch`, `scrape`, `resolve`, and `research`, kept for 1 hour, polled every 2 seconds, visible only to the caller that started it, and capped at 64 running per server and 32 running and 512 kept per caller.
+- A `batch` call with a `progressToken` gets one progress notification per finished query.
+- The MCP skills extension serves the skill through `skills/list`, `skills/get`, and a directory read of `skill://ownserp`.
+- `completion/complete` completes the new `family` argument of the `find_sources` prompt, which picks the search tool.
+- A `traceparent` in the request `_meta` or header comes back in the `_meta` of the tool result with a new span id. The server info carries a title, a description, a website, and an icon.
+- REST: `GET /v1/capabilities` returns the version, the price of each tool, the limits, the argument bounds, and the routes; `GET /v1/tools/<tool>` returns one tool; and `GET /v1/skill` returns the skill as Markdown. `locations` and `resolve` answer `GET` with query parameters. `Accept: text/markdown` or `text/plain` returns the summary line, and an `Accept` header that allows none of the forms answers 406. Every tool answer carries `Vary: accept`.
+- An answer under the HTTP rate limit carries `RateLimit-Limit` and `RateLimit-Remaining`, and every retryable 429 or 503 under `/v1` carries `Retry-After`.
+- The OpenAPI document carries one example request body per tool, and each input schema carries examples.
+- A caller policy: `callers.json`, beside the token store, gives each bearer token name its own `tools`, `callsPerMinute`, `callsPerDay`, and `creditsPerDay`. A caller sees and calls only its tools. The new code `ownserp.caller_refused` (REST 403, exit 2) refuses another tool, and `ownserp.caller_rate_limited` (REST 429, retryable, exit 4) refuses a call past a window, with `retryAfterSecs`. `creditsPerDay` holds each call's worst price while it runs and refuses a call that would pass the day's cap, and a failed call that may have been billed counts its estimate. Each server process counts the windows in memory. A broken file stops `serve --http`, a running server reloads a changed file within a second, and `ownserp doctor` reports the file.
+- The setting `allowed_tools`, from `OWNSERP_ALLOWED_TOOLS`, the `allowed_tools` profile key, or `serve --allowed-tools`, serves only the named tools. A tool left out is not listed and is refused with `ownserp.tool_disabled`.
+- `ownserp tools` lists every enabled tool with its flags, value types, price, and REST route, and `--json` adds each input schema.
+- `--args @FILE` reads the argument object from a file, up to 1 MiB.
+- Each tool command's `--help` ends with its REST route and MCP tool name.
+- `ownserp eval --file <golden.json> --max-credits <CREDITS>` scores search quality against a golden file of cases and reports the hit rate, recall, reciprocal rank, freshness, and latency. It refuses to start when the cases plan to spend more than `--max-credits`, and `--min-hit-rate`, `--min-recall`, `--min-reciprocal-rank`, `--min-freshness`, and `--max-p95-ms` make it exit 1 when missed.
+- `ownserp skill install` takes `--tool claude-code`, `codex`, or `command-code`, `--scope user` or `project`, `--to <PATH>` or `--to auto` for every client folder under the home folder, and `--dry-run`. An install into a client folder records the build that wrote it, and an older build never replaces a newer build's copy.
+- `ownserp skill auto-install on`, `off`, and `status` set and show the switch file `skill-auto-install` in the config folder.
+- `ownserp mcp-config --write` merges the entry into the config file of Codex, Command Code, Claude Desktop, or Cursor, and `--scope user` or `project` picks the file.
+- `ownserp doctor` shows the skill switch and the state of each client's skill copy, and notes the caller policy file.
+- Over stdio, a line that is not JSON, or one longer than 16 MiB, answers `-32700` with the parse error, and the session goes on.
+- `tools/smoke.sh` probes `/v1/capabilities` and `/v1/skill`.
 
 ### Changed
 
@@ -163,6 +167,22 @@ The minimum supported Rust version is 1.89. Raising it is recorded in this file 
   - The crate root: `APP_NAME`.
   - Methods and fields of the kept types that neither the binary nor the tests use are private too, such as `CallIdentity::new`, `Ledger::budget_view`, `Ledger::committed_credits`, `Ledger::fault_remedy`, `Settings::allowed_hosts`, `Settings::masked_key`, the fields of `ToolSpec` other than `name` and `title`, and the fields of `LedgerRow` other than `seq`. `default_config_dir`, `CallIdentity::stdio`, `Settings::in_container`, `Settings::profile_path`, `LedgerCheck::next_steps`, `Reservation::credits`, and `ApiKeySource::label` had no caller and are deleted.
 - `tools/verify.sh` runs `cargo semver-checks` on `ownserp-core` against its last crates.io release. When that tool fails with `failed to update dependencies`, the gate reports a skipped check, not an API break. The `missing_docs` lint warns, so the gate fails on a public item with no doc comment. `ruff format --check` runs on the Python helpers.
+- a tool command that refuses its command line, such as a bad flag value or a missing query, prints an `ownserp.bad_request` error body as JSON on standard error, where it printed clap's text. The exit code stays 2.
+- a REST tool call whose body is not empty answers 415 unless it carries `Content-Type: application/json`, and a body with a `Content-Encoding` other than `identity` answers 415 too. An empty body still needs no content type.
+- **Breaking:** `ownserp serve` installs or refreshes the agent skill in each client folder under the home folder at startup, over stdio and HTTP, while the auto install switch is on, which it is by default. `ownserp skill auto-install off` stops it.
+- reading an unknown MCP resource answers `-32002`.
+- **Breaking:** `ownserp_core::Overrides` has the public field `allowed_tools`, so a struct literal of it without `..Default::default()` no longer compiles.
+- `--args` combines with the other flags of a tool command. A flag or a bare value given beside it replaces the same field, where the command line was refused before.
+- The server instructions are built from the tool registry: the version, one line per enabled tool with its title and price class, the tools that can run as a task, and the rules for cost, untrusted data, and citing URLs.
+- An unknown MCP method answers `-32601 Method not found`, and a known method with params of the wrong shape answers `-32602`.
+- The summary line ends with the message and next step of the call's notes.
+- The skill is rewritten around the work loop, the note codes, the query-shaping arguments, `research`, and every error code a model can act on.
+- An `abandoned` ledger row stores a hash of its claim in `args_hash`, so every process reads from the chain which expired claims are already recorded.
+- A failure that may already be billed suggests a free `usage` call before `status` in `nextCalls`, and `ownserp.cancelled` and `ownserp.deadline_exceeded` now suggest `usage`.
+- `config show`, `audit`, and `token` now warn about removed variables, as `serve`, the tool commands, and `doctor` already did.
+- The container image creates group 10001 for the `ownserp` user and runs as `USER 10001:10001`.
+- The minimum supported Rust version is now 1.94, needed by the `rten` crates of the passage model.
+- Dependencies: `rten`, `rten-tensor`, `rten-text`, and `safetensors` are new, for the passage model.
 
 ### Fixed
 
@@ -224,6 +244,19 @@ The minimum supported Rust version is 1.89. Raising it is recorded in this file 
 - A `batch` query that Serper returns no entry for is listed with an error.
 - Tool names in logs and errors drop invisible, bidirectional, and line separator characters.
 - The gate now builds the minimum Rust version with that toolchain, where a cargo installed outside rustup was used before.
+- An expired claim was recorded again by each process, or after each restart, while the reservation file could not be rewritten, so its credits counted more than once. `ownserp audit rotate` no longer records a claim the chain already holds.
+- Replacing or removing the reservation file now syncs its folder, so a crash cannot bring back a settled claim.
+- `doctor` labeled a setting `default, after a problem` when a bad variable was ignored and the profile or flag value was used. It now names the source in use, and a value that does not parse names the accepted form, such as `true or false`.
+- The message for a missing default ledger folder named `XDG_CONFIG_HOME`, which plays no part there. It now names `XDG_DATA_HOME`, `LOCALAPPDATA`, `--ledger-dir`, and `OWNSERP_LEDGER_DIR`.
+- A token store too large to edit told you to run `ownserp token remove`, the command that had just failed. It now names a restore from backup or a fresh store.
+- The warning for an emptied token store said a static token still works when none was set.
+- `ownserp update` now finds the Homebrew channel through a linked binary and the cargo and npm channels on Windows paths, and reads the Windows installer receipt from `LOCALAPPDATA`. When the latest release cannot be read, it names the releases page.
+- The `ownserp.internal_error` remedy for a JSON encoding failure blamed Serper. A redirect or 404 from Serper no longer says to retry, and an unknown tool names `GET /v1/tools` for REST callers.
+- A `batch` summary now counts the entries that failed, and a search summary says when links are still Google redirects and names `resolve`.
+- A tool command whose final ledger write fails now prints a warning, also under `--quiet`.
+- `ownserp skill install` into a folder that cannot be written exits 2 and names `--to`, and `ownserp mcp-config` names `--command` when it cannot read its own path.
+- `tools/publish-npm.sh` finishes a rerun when the registry already holds the same tarball and refuses a different one, sends npm's output to stderr, and accepts downloaded release files when HEAD is the release tag.
+- `tools/reinstall.sh` exits 1 instead of cargo's 101 when the build fails, and removes temporary binaries a killed run left in the install folder for over an hour. `tools/release.sh` cleans up its temporary files when a version stamp stops halfway, and names the push and delete commands when the tag already exists.
 
 ### Security
 

@@ -6,7 +6,7 @@ use crate::text::cap;
 
 const SHRINK_ITEM_BUDGET: usize = 20;
 // Every other top-level key of a content answer is an unmapped section that fields=full passed on.
-const SHAPED_KEYS: [&str; 18] = [
+const SHAPED_KEYS: [&str; 20] = [
     "results",
     "cost",
     "truncated",
@@ -25,6 +25,8 @@ const SHAPED_KEYS: [&str; 18] = [
     "relatedSearches",
     "retryAfter",
     "entries",
+    "nextOffset",
+    "notes",
 ];
 
 struct ByteCount(usize);
@@ -88,7 +90,7 @@ pub(crate) fn fit_to_budget(mut envelope: Value, max_bytes: usize) -> Value {
         return envelope;
     }
     drop_answered_entries(&mut envelope, max_bytes);
-    for key in ["results", "entries"] {
+    for key in ["results", "entries", "sources"] {
         fit_array(&mut envelope, key, max_bytes);
         if fits_budget(&envelope, max_bytes) {
             return envelope;
@@ -100,6 +102,7 @@ pub(crate) fn fit_to_budget(mut envelope: Value, max_bytes: usize) -> Value {
     }
     truncate_array(&mut envelope, "results", 0);
     truncate_array(&mut envelope, "entries", 0);
+    truncate_array(&mut envelope, "sources", 0);
     if let Some(markdown) = envelope.get_mut("markdown") {
         *markdown = Value::String(String::new());
     }
@@ -117,7 +120,7 @@ fn shrink_sections(value: &mut Value, string_budget: usize) {
         for (key, item) in map.iter_mut() {
             if matches!(
                 key.as_str(),
-                "results" | "entries" | "markdown" | "text" | "nextPageToken"
+                "results" | "entries" | "sources" | "markdown" | "text" | "nextPageToken"
             ) {
                 continue;
             }
@@ -128,9 +131,11 @@ fn shrink_sections(value: &mut Value, string_budget: usize) {
 
 fn shrink_result_items(value: &mut Value, string_budget: usize) {
     if let Some(map) = value.as_object_mut() {
-        if let Some(items) = map.get_mut("results").and_then(Value::as_array_mut) {
-            for item in items.iter_mut() {
-                shrink_nested(item, string_budget, SHRINK_ITEM_BUDGET);
+        for key in ["results", "sources"] {
+            if let Some(items) = map.get_mut(key).and_then(Value::as_array_mut) {
+                for item in items.iter_mut() {
+                    shrink_nested(item, string_budget, SHRINK_ITEM_BUDGET);
+                }
             }
         }
         // How many results a batch entry keeps is decided evenly later, so none is capped here.
@@ -317,7 +322,14 @@ fn longest_prefix(items: &[Value], empty: usize, max_bytes: usize) -> usize {
 }
 
 fn keep_essential(value: &mut Value) {
-    const KEEP: [&str; 12] = [
+    const KEEP: [&str; 21] = [
+        "question",
+        "isPlanOnly",
+        "plan",
+        "sources",
+        "coverage",
+        "assessment",
+        "nextCalls",
         "searchInformation",
         "results",
         "entries",
@@ -330,6 +342,8 @@ fn keep_essential(value: &mut Value) {
         "credits",
         "info",
         "nextPageToken",
+        "nextOffset",
+        "notes",
     ];
     if let Some(map) = value.as_object_mut() {
         map.retain(|key, _| KEEP.contains(&key.as_str()));
@@ -784,5 +798,45 @@ mod tests {
         let fitted = minimal_envelope(&value, 64);
         assert!(fitted.get("results").and_then(Value::as_array).is_some());
         assert_eq!(fitted.get("truncated"), Some(&Value::Bool(true)));
+    }
+
+    #[test]
+    fn an_oversized_research_answer_keeps_its_plan_and_verdict_and_drops_tail_sources() {
+        let sources: Vec<Value> = (0..30)
+            .map(|index| {
+                serde_json::json!({
+                    "id": format!("S{}", index + 1),
+                    "url": format!("https://example.org/{index}"),
+                    "passages": ["p".repeat(400), "q".repeat(400), "r".repeat(400)]
+                })
+            })
+            .collect();
+        let value = serde_json::json!({
+            "question": "q",
+            "plan": {"angles": [{"endpoint": "search"}]},
+            "sources": sources,
+            "assessment": {"verdict": "thin", "reasons": ["few hosts"]},
+            "nextCalls": [],
+            "cost": {"credits": 1}
+        });
+        let fitted = fit_to_budget(value, 8_000);
+        let size = byte_len(&fitted).unwrap_or(usize::MAX);
+        assert!(size <= 8_000, "{size} bytes: {fitted}");
+        assert!(fitted.get("plan").is_some(), "{fitted}");
+        assert_eq!(
+            fitted
+                .pointer("/assessment/verdict")
+                .and_then(Value::as_str),
+            Some("thin")
+        );
+        let kept = fitted
+            .get("sources")
+            .and_then(Value::as_array)
+            .expect("sources");
+        assert!(!kept.is_empty() && kept.len() < 30, "{}", kept.len());
+        assert_eq!(
+            kept.first().and_then(|source| source.get("id")),
+            Some(&Value::String("S1".to_owned()))
+        );
     }
 }

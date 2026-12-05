@@ -1,5 +1,6 @@
 use serde_json::Value;
 
+use super::STANDARD_FIELD_CHARS;
 use super::fields::{
     array, count_field, full_only, integer_field, number_field, number_or_text, sanitized_array,
     sanitized_non_null, sanitized_object, text_array, text_field, text_or_number_field,
@@ -9,10 +10,13 @@ use crate::response::{
     ImageItem, LensItem, LocationItem, NewsItem, OrganicItem, PatentItem, PlaceItem, ResolvedLink,
     ReviewItem, ScholarItem, ShoppingItem, Suggestion, VideoItem,
 };
-use crate::text::sanitize;
+use crate::text::{cap, sanitize};
 use crate::types::Preset;
 
 const GOOGLE_REDIRECT_PREFIX: &str = "https://www.google.com/goto";
+const HIT_TITLE_CHARS: usize = 200;
+const HIT_DATE_CHARS: usize = 40;
+const HIT_DATE_KEYS: [&str; 3] = ["date", "publicationDate", "filingDate"];
 
 pub(super) fn shape_items<T>(
     entries: &[Value],
@@ -358,6 +362,38 @@ pub(crate) fn resolved_links(raw: &Value, sent: &[String]) -> (Vec<ResolvedLink>
     (items, retry_after)
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ResearchHit {
+    pub(crate) url: String,
+    pub(crate) title: Option<String>,
+    pub(crate) snippet: Option<String>,
+    pub(crate) date: Option<String>,
+}
+
+pub(crate) fn research_hits(envelope: &Value) -> Vec<ResearchHit> {
+    let capped = |text: String, max_chars: usize| cap(&text, max_chars).0;
+    array(envelope, "results")
+        .iter()
+        .filter_map(|item| {
+            let link = text_field(item, "link");
+            let url = link.or_else(|| text_field(item, "pdfUrl"))?;
+            let title = text_field(item, "title");
+            Some(ResearchHit {
+                url,
+                title: title.map(|title| capped(title, HIT_TITLE_CHARS)),
+                snippet: text_field(item, "snippet")
+                    .or_else(|| text_field(item, "publicationInfo"))
+                    .map(|snippet| capped(snippet, STANDARD_FIELD_CHARS)),
+                date: HIT_DATE_KEYS
+                    .iter()
+                    .find_map(|key| text_field(item, key))
+                    .or_else(|| text_or_number_field(item, "year"))
+                    .map(|date| capped(date, HIT_DATE_CHARS)),
+            })
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -648,5 +684,29 @@ mod tests {
         let raw = raw();
         let (items, _) = news(&raw, Preset::Minimal);
         assert_eq!(items.first().and_then(|item| item.position), Some(1));
+    }
+
+    #[test]
+    fn a_research_hit_reads_the_link_title_snippet_and_any_date_field() {
+        let envelope = json!({"results": [
+            {"title": "Paper\u{200B} one", "link": "https://a.example/p", "publicationInfo": "J Doe, 2024", "year": 2024},
+            {"title": "Patent", "link": "https://b.example/q", "snippet": "s", "filingDate": "2023-01-02"},
+            {"title": "no link"},
+            {"title": "pdf only", "pdfUrl": "https://c.example/r.pdf"}
+        ]});
+        let hits = research_hits(&envelope);
+        assert_eq!(hits.len(), 3);
+        let paper = hits.first().expect("paper");
+        assert_eq!(paper.title.as_deref(), Some("Paper one"));
+        assert_eq!(paper.snippet.as_deref(), Some("J Doe, 2024"));
+        assert_eq!(paper.date.as_deref(), Some("2024"));
+        assert_eq!(
+            hits.get(1).and_then(|hit| hit.date.as_deref()),
+            Some("2023-01-02")
+        );
+        assert_eq!(
+            hits.get(2).map(|hit| hit.url.as_str()),
+            Some("https://c.example/r.pdf")
+        );
     }
 }

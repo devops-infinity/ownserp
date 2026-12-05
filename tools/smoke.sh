@@ -11,10 +11,10 @@ usage() {
 Usage: tools/smoke.sh [BASE_URL]
 
 Call a running OwnSERP server (default http://127.0.0.1:8777) and check its
-health routes, its metrics route, the REST tool list, usage report, and OpenAPI
-document, the MCP handshake, and tools/list. It starts no server. When a probe
-fails, the first 400 bytes of the answer are printed, because the server puts
-its remedy there.
+health routes, its metrics route, the REST tool list, usage report, OpenAPI
+document, capabilities, and agent skill, the MCP handshake, and tools/list. It
+starts no server. When a probe fails, the first 400 bytes of the answer are
+printed, because the server puts its remedy there.
 
 A bearer token goes over plain http only to a loopback host or a private IP
 literal (10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 169.254.0.0/16, fc00::/7,
@@ -254,6 +254,8 @@ log_line SUCCESS "mcp handshake and tools/list"
 check "rest tool list" curl_authorized "$BASE/v1/tools"
 check "rest usage" curl_authorized "$BASE/v1/usage"
 check "openapi document" curl_authorized "$BASE/v1/openapi.json"
+check "rest capabilities" curl_authorized "$BASE/v1/capabilities"
+check "agent skill" curl_authorized "$BASE/v1/skill"
 log_line SUCCESS "rest tool list, usage report, and openapi document"
 
 log_line SUCCESS "smoke test passed against $BASE"

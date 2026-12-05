@@ -11,14 +11,18 @@
 
 mod audit;
 mod cache;
+mod caller_policy;
 mod capped_body;
 mod client;
+mod client_setup;
 mod config;
 mod cost;
 mod error;
+mod eval;
 mod fs_read;
 mod hash_key;
 mod ledger;
+mod passage_model;
 mod projection;
 mod prompts;
 mod response;
@@ -38,18 +42,33 @@ mod update;
 mod utc;
 
 pub use audit::CallIdentity;
+pub use caller_policy::caller_policy_note;
 pub use client::{AccountProbe, HealthProbe, SerperClient};
+pub use client_setup::{
+    ClientScope, ClientTool, ConfigEditRefusal, SKILL_BUILD_RECORD, SKILL_FILE_NAME,
+    SkillAutoInstall, SkillAutoInstallReading, SkillCopy, auto_install_folders, client_home,
+    inspect_skill_copy, is_newer_build, json_server_entry, merge_json_server, merge_toml_table,
+    read_skill_auto_install, recorded_skill_build, skill_auto_install_file, skill_build_record,
+};
 pub use config::{
     API_KEY_ENV, KeychainDeletion, KeychainLookup, Overrides, SettingRow, SettingSource, Settings,
     TokenSources, api_key_problem, keychain_delete, keychain_lookup, keychain_set, parse_pack_name,
     removed_variables_set,
 };
 pub use error::{ERROR_CODES, Error, Result};
+pub use eval::{
+    CaseScore, EvalSummary, EvalThresholds, GoldenCase, load_golden, planned_credits, run_case,
+    summarize,
+};
 pub use hash_key::args_key_refusal;
 pub use ledger::{
     CallRecord, Ledger, LedgerCheck, LedgerInspection, LedgerRow, LedgerState, PendingRow,
     Reservation, ReservationState, ToolTotals, Totals, args_key_path, clear_reservations,
     ledger_file_path, removable_files, remove, reservation_files, rotate, rotate_damaged, verify,
+};
+pub use passage_model::{
+    PassageModelFileReport, PassageModelState, passage_model_directory, passage_model_plan,
+    passage_model_state, sync_passage_model,
 };
 pub use projection::MAX_RESULT_BYTES;
 pub use response::{AnswerBox, KnowledgeGraph, OrganicItem, PeopleAlsoAsk};

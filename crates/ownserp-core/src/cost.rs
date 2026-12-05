@@ -94,6 +94,13 @@ impl Endpoint {
         }
     }
 
+    pub(crate) const fn takes_query_operators(self) -> bool {
+        matches!(
+            self,
+            Self::Search | Self::News | Self::Images | Self::Videos | Self::Scholar | Self::Patents
+        )
+    }
+
     pub(crate) const fn tool_name(self) -> &'static str {
         match self {
             Self::Search => "search",
@@ -130,6 +137,20 @@ impl Endpoint {
             base
         }
     }
+}
+
+// Returns the usual price of a research run and the price it holds while it runs.
+pub(crate) fn research_credits(searches: &[Endpoint], num: u8, page_reads: u8) -> (u32, u32) {
+    let search_credits = searches.iter().fold(0u32, |sum, endpoint| {
+        sum.saturating_add(endpoint.estimated_cost(Some(num)).get())
+    });
+    let reads = u32::from(page_reads);
+    let usual_reads = reads.saturating_mul(Endpoint::Scrape.base_cost().get());
+    let held_reads = reads.saturating_mul(SCRAPE_RESERVATION_CREDITS);
+    (
+        search_credits.saturating_add(usual_reads),
+        search_credits.saturating_add(held_reads),
+    )
 }
 
 pub(crate) fn usd_for_call(
@@ -195,6 +216,15 @@ mod tests {
         assert_eq!(Endpoint::Resolve.request_timeout_secs(300), 300);
         assert_eq!(Endpoint::Search.request_timeout_secs(45), 45);
         assert_eq!(Endpoint::Search.timeout_override_secs(), None);
+    }
+
+    #[test]
+    fn a_research_run_costs_its_searches_plus_its_page_reads() {
+        let searches = [Endpoint::Search, Endpoint::News];
+        let standard = research_credits(&searches, 20, 6);
+        assert_eq!(standard, (2 + 6 * 2, 2 + 6 * 10));
+        assert_eq!(research_credits(&[Endpoint::Images], 20, 0), (2, 2));
+        assert_eq!(research_credits(&[], 20, 0), (0, 0));
     }
 
     #[test]

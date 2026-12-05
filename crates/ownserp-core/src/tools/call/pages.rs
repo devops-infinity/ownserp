@@ -1,19 +1,31 @@
+use std::sync::Arc;
+
 use rmcp::model::CallToolResult;
 use serde_json::Value;
 use tokio_util::sync::CancellationToken;
 
 use super::ToolContext;
 use super::record::{
-    Attempt, Payload, append_call_or_log, args_hash, cost_info, deliver, finish_free,
-    kept_or_recorded, placeholder_cost, recorded, reserve_budget_at, shaped, usd_text,
+    Attempt, Payload, answer_clipped, append_call_or_log, args_hash, cost_info, deliver,
+    finish_free, kept_or_recorded, measure, placeholder_cost, recorded, reported_credits,
+    reserve_budget_at, shaped, usd_text,
 };
 use super::search::result_count;
+use crate::cache::{CachedBody, SCRAPE_CACHE_TTL_SECS};
 use crate::cost::{Endpoint, SCRAPE_RESERVATION_CREDITS};
 use crate::error::Result;
-use crate::ledger::CallRecord;
-use crate::projection::{self, ScrapeLists};
-use crate::response::{CostInfo, Envelope, ResolveOutput, ScrapeOutput};
+use crate::ledger::{CallRecord, CallStatus, Reservation};
+use crate::projection::{self, PageWindow, ScrapeLists};
+use crate::response::{CostInfo, Envelope, Note, ResolveOutput, ScrapeOutput, note, note_clauses};
 use crate::tools::args::{LocationsArgs, PresentedArgs, ResolveArgs, ScrapeArgs};
+use crate::types::Preset;
+
+struct ScrapeBooking {
+    record: CallRecord,
+    reservation: Option<Reservation>,
+    charged: u32,
+    cache_age: Option<u64>,
+}
 
 pub(super) async fn scrape(
     ctx: &ToolContext,
@@ -22,59 +34,144 @@ pub(super) async fn scrape(
 ) -> Result<CallToolResult> {
     let endpoint = Endpoint::Scrape;
     let body = args.body()?;
+    let window = args.window()?;
     let hashed = args_hash(ctx, &body)?;
+    let key = format!("{}:{hashed}", endpoint.tool_name());
+    if window.offset.is_some()
+        && let Some((answer, age)) = ctx.scrape_cache.get(&key)
+    {
+        let attempt = Attempt::new(endpoint.tool_name(), endpoint.path(), &hashed, 0);
+        let booking = ScrapeBooking {
+            record: CallRecord {
+                status: CallStatus::Cache.to_string(),
+                cache_hit: true,
+                ..attempt.success(None, 0)
+            },
+            reservation: None,
+            charged: 0,
+            cache_age: Some(age),
+        };
+        return answer_scrape(ctx, &args, window, &answer.body, booking).await;
+    }
     let reserved = SCRAPE_RESERVATION_CREDITS;
     let usual = endpoint.estimated_cost(None).get();
-    let mut reservation = reserve_budget_at(ctx, reserved, usual).await?;
+    let reservation = reserve_budget_at(ctx, reserved, usual).await?;
     let attempt = Attempt::new(endpoint.tool_name(), endpoint.path(), &hashed, reserved);
     let outcome = ctx.client.post(endpoint, &body, cancellation).await;
-    let raw = recorded(ctx, &attempt, outcome).await?;
+    let raw = Arc::new(recorded(ctx, &attempt, outcome).await?);
+    if let Ok(bytes) = measure(&raw) {
+        ctx.scrape_cache.put(
+            key,
+            CachedBody {
+                body: Arc::clone(&raw),
+                bytes,
+            },
+        );
+    }
+    let actual = reported_credits(&raw);
+    let booking = ScrapeBooking {
+        record: CallRecord {
+            credits_estimated: actual.unwrap_or(reserved),
+            ..attempt.success(actual, 0)
+        },
+        reservation,
+        charged: actual.unwrap_or(reserved),
+        cache_age: None,
+    };
+    answer_scrape(ctx, &args, window, &raw, booking).await
+}
+
+async fn answer_scrape(
+    ctx: &ToolContext,
+    args: &ScrapeArgs,
+    window: PageWindow,
+    raw: &Value,
+    booking: ScrapeBooking,
+) -> Result<CallToolResult> {
+    let ScrapeBooking {
+        record,
+        mut reservation,
+        charged,
+        cache_age,
+    } = booking;
     let asked = ScrapeLists {
         images: args.include_images.unwrap_or(false),
         links: args.include_links.unwrap_or(false),
         videos: args.include_videos.unwrap_or(false),
     };
-    let content = projection::scrape_content(&raw, args.preset(), asked);
-    let actual = content.credits;
+    let preset = args.preset();
+    let content = projection::scrape_window(raw, preset, asked, window);
     let output = ScrapeOutput {
         markdown: content.markdown,
         text: content.text,
         title: content.title,
-        credits: content.credits,
+        credits: content.credits.filter(|_| cache_age.is_none()),
         images: content.images,
         links: content.links,
         videos: content.videos,
+        next_offset: content
+            .next_offset
+            .and_then(|offset| u64::try_from(offset).ok()),
         truncated: content.truncated,
         cost: placeholder_cost(),
+        notes: Vec::new(),
     };
-    let paid = CallRecord {
-        credits_estimated: actual.unwrap_or(reserved),
-        ..attempt.success(actual, 0)
-    };
-    let preset = args.preset();
     let shaping = shaped(&output).and_then(|mut value| {
         if preset == Preset::Full {
-            projection::add_unmapped_page_fields(&raw, &mut value);
+            projection::add_unmapped_page_fields(raw, &mut value);
         }
         Payload::fitted(value)
     });
-    let payload = kept_or_recorded(ctx, paid.clone(), &mut reservation, shaping).await?;
+    let payload = kept_or_recorded(ctx, record.clone(), &mut reservation, shaping).await?;
     append_call_or_log(
         ctx,
         CallRecord {
             tokens: (payload.bytes / 4) as u64,
             response_bytes: payload.bytes as u64,
-            ..paid
+            ..record
         },
         reservation.take(),
     )
     .await;
-    let cost = cost_info(ctx, actual.unwrap_or(reserved), None);
-    deliver(payload, &cost, args.text_mode(), |delivered| {
-        scrape_summary(delivered, &cost)
-    })
+    let cost = cost_info(ctx, charged, cache_age);
+    deliver(
+        payload,
+        &cost,
+        args.text_mode(),
+        scrape_notes,
+        |delivered, notes| {
+            let extra: Vec<Note> = notes
+                .iter()
+                .filter(|found| found.code != note::ANSWER_CLIPPED)
+                .cloned()
+                .collect();
+            let mut line = scrape_summary(delivered, &cost);
+            line.push_str(&note_clauses(&extra));
+            line
+        },
+    )
 }
-use crate::types::Preset;
+
+fn scrape_notes(delivered: &Value) -> Vec<Note> {
+    let mut notes = Vec::new();
+    if let Some(next) = delivered.get("nextOffset").and_then(Value::as_u64) {
+        notes.push(Note::new(
+            note::PAGE_TEXT_CUT,
+            format!("the page text stops at character {next}, and more follows"),
+            format!(
+                "call scrape again with the same arguments and offset {next} to read on; within {SCRAPE_CACHE_TTL_SECS} seconds that read is served from memory at 0 credits"
+            ),
+        ));
+    }
+    if answer_clipped(delivered) {
+        notes.push(Note::new(
+            note::ANSWER_CLIPPED,
+            "the page content was truncated to fit the response limits",
+            "pass a smaller maxChars and read the rest with offset",
+        ));
+    }
+    notes
+}
 
 fn scrape_summary(delivered: &Value, cost: &CostInfo) -> String {
     let markdown_chars = delivered
@@ -138,6 +235,7 @@ pub(super) async fn resolve(
         retry_after,
         cost: placeholder_cost(),
         truncated: false,
+        notes: Vec::new(),
     };
     let payload = Payload::measured(shaped(&output)?)?;
     let bytes = payload.bytes as u64;
@@ -154,6 +252,17 @@ pub(super) async fn resolve(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_cut_page_names_the_offset_to_read_on_from() {
+        let delivered = serde_json::json!({"markdown": "0123456789", "nextOffset": 10});
+        let notes = scrape_notes(&delivered);
+        let cut = notes.first().expect("a cut page carries a note");
+        assert_eq!(cut.code, "page_text_cut");
+        assert!(cut.message.contains("character 10"), "{cut:?}");
+        assert!(cut.next_step.contains("offset 10"), "{cut:?}");
+        assert!(scrape_notes(&serde_json::json!({"markdown": "whole"})).is_empty());
+    }
 
     #[test]
     fn the_scrape_summary_counts_the_delivered_markdown_and_notes_truncation() {

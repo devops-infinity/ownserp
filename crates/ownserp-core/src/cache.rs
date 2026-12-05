@@ -9,6 +9,8 @@ use tokio_util::sync::CancellationToken;
 use crate::error::{Error, Result};
 
 const ENTRY_OVERHEAD_BYTES: usize = 128;
+pub(crate) const SCRAPE_CACHE_TTL_SECS: u64 = 600;
+pub(crate) const SCRAPE_CACHE_MAX_BYTES: usize = 32 * 1024 * 1024;
 
 #[derive(Debug, Clone)]
 pub(crate) struct CachedBody {

@@ -14,6 +14,7 @@ const CONFIGURATION: &str = include_str!("../../../docs/configuration.md");
 const TOOLS: &str = include_str!("../../../docs/tools.md");
 const TROUBLESHOOTING: &str = include_str!("../../../docs/troubleshooting.md");
 const ERROR_SOURCE: &str = include_str!("../src/error.rs");
+const RESPONSE_SOURCE: &str = include_str!("../src/response.rs");
 
 const VARIABLES_WITHOUT_A_SETTING_ROW: [&str; 8] = [
     "OWNSERP_LOG_FORMAT",
@@ -51,6 +52,23 @@ fn registered_codes() -> Vec<&'static str> {
     registry
         .split('"')
         .filter(|part| part.starts_with("ownserp."))
+        .collect()
+}
+
+fn registered_note_codes() -> Vec<&'static str> {
+    let start = RESPONSE_SOURCE
+        .find("pub(crate) mod note {")
+        .expect("response.rs declares the note registry");
+    let registry = &RESPONSE_SOURCE[start..];
+    let registry = &registry[..registry.find("\n}").expect("the note registry ends")];
+    registry
+        .split('"')
+        .filter(|part| {
+            !part.is_empty()
+                && part
+                    .chars()
+                    .all(|character| character.is_ascii_lowercase() || character == '_')
+        })
         .collect()
 }
 
@@ -144,6 +162,22 @@ fn the_tools_page_names_every_tool() {
             in_backticks(TOOLS, spec.name),
             "docs/tools.md does not name the {} tool",
             spec.name
+        );
+    }
+}
+
+#[test]
+fn the_tools_page_names_every_note_code() {
+    let codes = registered_note_codes();
+    assert!(
+        codes.len() >= 7,
+        "the note registry parsed to {} codes",
+        codes.len()
+    );
+    for code in codes {
+        assert!(
+            in_backticks(TOOLS, code),
+            "docs/tools.md does not name the note code {code}"
         );
     }
 }

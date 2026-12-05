@@ -11,16 +11,17 @@ A failed call carries one JSON body on every surface:
 - `remedy`: the next step.
 - `isRetryable`: `true` when the same call may work after a wait. When it is `false`, change something before you send the call again.
 - `retryAfterSecs`: the seconds to wait, when the server knows them.
+- `upstreamStatus`: the HTTP status Serper answered, when the failure is a Serper answer, such as `502`.
 - `causes`: the chain of underlying errors, for a network failure and for a key the keychain could not give.
-- `nextCalls`: typed calls that may help, such as a free `status` or `usage` call, or the same call with a smaller `num`.
+- `nextCalls`: typed calls that may help, such as a free `status` or `usage` call, or the same call with a smaller `num`. When the failure was not billed and may pass on a second try, the first entry is the same call with `afterSecs`, the seconds to wait before sending it.
 
-Over MCP the body is the `structuredContent` of a result with `isError: true`. Over REST it is an RFC 9457 `application/problem+json` body: `type` is `tag:DevOps,2026:ownserp:` plus the code without `ownserp.`, `title` is fixed for each code (except `ownserp.bad_request`, which reads `Method not allowed` for a 405 and `Payload too large` for a 413), `status` is the HTTP status, `detail` is the message, and the members above follow. On the command line it is printed on standard error, and the process exits with the code listed under Exit codes.
+Over MCP the body is the `structuredContent` of a result with `isError: true`. Over REST it is an RFC 9457 `application/problem+json` body: `type` is `tag:DevOps,2026:ownserp:` plus the code without `ownserp.`, `title` is fixed for each code (except `ownserp.bad_request`, which reads `Method not allowed` for a 405, `Not acceptable` for a 406, `Payload too large` for a 413, and `Unsupported media type` for a 415), `status` is the HTTP status, `detail` is the message, and the members above follow. On the command line it is printed on standard error, and the process exits with the code listed under Exit codes.
 
 ## Error codes
 
 ### `ownserp.bad_request`
 
-An argument is outside its range or its shape, or the tool does not take it. Common causes: an empty `q`, `num` outside 1 to 100, `page` 0, a `gl` that is not two letters, not exactly one of `cid`, `fid`, and `placeId`, `num` on `autocomplete`, a URL that is not `http` or `https` or that carries a user name or password, a `resolve` link that is not a Google `/goto` link, an unknown or snake_case argument name, and Serper answering 400 or 422. Over REST, a body that is not a JSON object, is not valid JSON, or is too large also uses this code, with status 400, 413 for a body over 1 MiB, or 405 for a wrong method. Fix the argument the message names. REST status 400. Not retryable. Exit code 2.
+An argument is outside its range or its shape, or the tool does not take it. Common causes: an empty `q`, `num` outside 1 to 100, `page` 0, a `gl` that is not two letters, not exactly one of `cid`, `fid`, and `placeId`, `num` on `autocomplete`, a URL that is not `http` or `https` or that carries a user name or password, a `resolve` link that is not a Google `/goto` link, an unknown or snake_case argument name, and Serper answering 400 or 422. Over REST, a body that is not a JSON object, is not valid JSON, or is too large also uses this code, with status 400, 413 for a body over 1 MiB, or 405 for a wrong method. A body sent without `Content-Type: application/json`, or with a `Content-Encoding` other than `identity`, answers 415; send the JSON uncompressed with that content type, or send no body. An `Accept` header that allows neither `application/json`, `text/markdown`, nor `text/plain` answers 406; send `Accept: application/json` or leave the header out. A tool command that refuses its command line prints this body as JSON on standard error. Fix the argument the message names. REST status 400. Not retryable. Exit code 2.
 
 ### `ownserp.unauthorized`
 
@@ -28,7 +29,15 @@ The bearer token is missing, wrong, expired, or revoked; the answer is the same 
 
 ### `ownserp.tool_disabled`
 
-The tool exists, but a setting keeps it off. The only such tool is `batch`, which needs `enable_batch`. Set the profile key `enable_batch = true` or the variable `OWNSERP_ENABLE_BATCH=true`, which the server and the command line both read, or pass `ownserp serve --enable-batch`; restart a running server. REST status 403. Not retryable. Exit code 2.
+The tool exists, but a setting keeps it off, and the message names it. `batch` needs `enable_batch`: set the profile key `enable_batch = true` or the variable `OWNSERP_ENABLE_BATCH=true`, which the server and the command line both read, or pass `ownserp serve --enable-batch`. A tool left out of `allowed_tools` needs its name added to `OWNSERP_ALLOWED_TOOLS`, the `allowed_tools` profile key, or `serve --allowed-tools`. Restart a running server. REST status 403. Not retryable. Exit code 2.
+
+### `ownserp.caller_refused`
+
+The caller policy in `callers.json` does not let this bearer token call the tool, and the message names the tools it may call. Call only the tools that `tools/list` or `GET /v1/tools` shows for this token. The operator adds the tool to the caller's `tools` list in `callers.json`, beside the token store; a running server reads a changed file within about one second. Only HTTP callers meet it. REST status 403. Not retryable. Exit code 2.
+
+### `ownserp.caller_rate_limited`
+
+This bearer token used up a window of the caller policy: `callsPerMinute`, `callsPerDay`, or `creditsPerDay`. The message names the window, and `retryAfterSecs` and `Retry-After` give the seconds until it opens again, which can be most of a day. Wait that long. Each server process counts the windows in memory, so they start again when it restarts. The operator raises the limit for that caller in `callers.json`. Only HTTP callers meet it. REST status 429. Retryable. Exit code 4.
 
 ### `ownserp.origin_refused`
 
@@ -55,7 +64,7 @@ After the cause, the message reads `the ledger's budget of <budget> credits woul
 
 ### `ownserp.rate_limited`
 
-Serper answered 429. The server does not retry it, and Serper sends no retry-after header. Wait, then send fewer calls, or check the balance on the Serper dashboard. Recorded at 0 credits. REST status 429. Retryable. Exit code 4.
+Serper answered 429. The server does not retry it, and Serper sends no retry-after header. The body carries `retryAfterSecs` 60 and the same call in `nextCalls` with `afterSecs` 60, and REST sends `Retry-After: 60`. Wait, then send fewer calls, or check the balance on the Serper dashboard. Recorded at 0 credits. REST status 429. Retryable. Exit code 4.
 
 Over HTTP the same code also means this server's own rate limit refused the request before any tool ran: the caller sent more than `rate_limit_per_minute` requests a minute. The answer carries a `Retry-After` header and `retryAfterSecs` with the whole seconds until one more request is allowed, and `/metrics` counts it as `rateLimited`. Wait that long, or ask the operator to raise `OWNSERP_RATE_LIMIT_PER_MINUTE`, or set it to 0 to turn the limit off.
 
@@ -137,17 +146,20 @@ A local fault: a file or stream that could not be read or written, data that own
   - `ownserp audit verify` found a ledger that is not usable, or a damaged reservation file.
   - `ownserp audit remove` without `--yes` could not list the files it would delete. The message names the folder.
   - `ownserp audit remove --yes` or `ownserp audit clear-reservations --yes` found the ledger lock held by a running process for the whole wait, and removed nothing.
+  - `ownserp eval` ran, and a threshold such as `--min-hit-rate` was not met. When every case failed, it exits with the code of the first case's error instead.
 - 2: a usage error.
-  - `ownserp.bad_request`, `ownserp.tool_not_found`, and `ownserp.tool_disabled`.
-  - A flag or a command that does not parse, an unknown `ownserp man` page, a `--args` value that is not one JSON object, and an `ownserp sbom` refusal.
+  - `ownserp.bad_request`, `ownserp.tool_not_found`, `ownserp.tool_disabled`, and `ownserp.caller_refused`.
+  - A flag or a command that does not parse, an unknown `ownserp man` page, a `--args` value that is not one JSON object, a `--args @FILE` that cannot be read or holds more than 1 MiB, and an `ownserp sbom` refusal. A tool command prints its refusal as an `ownserp.bad_request` body on standard error.
+  - `ownserp eval` when the golden file cannot be read or holds a bad case, or when its cases plan to spend more than `--max-credits`.
   - `ownserp config set-api-key` when standard input is a terminal, or when the key is empty, longer than 512 characters, holds whitespace, a control character, or a character outside ASCII, or is not UTF-8.
-  - `ownserp skill install` when `HOME` (or `USERPROFILE` on Windows) is missing or relative and no `--dir` is given, when the target is a symbolic link or not a regular file, when it holds other content and `--force` is not given, or when the folder cannot be written, in which case the message names `--dir`.
+  - `ownserp skill install` when `HOME` (or `USERPROFILE` on Windows) is missing or relative and no `--to` is given, when the target is a symbolic link or not a regular file, when it holds other content and `--force` is not given, when `--force` goes with `--to auto`, or when the folder cannot be written, in which case the message names `--to`.
+  - `ownserp skill auto-install on` or `off` when no config folder resolves.
   - `ownserp audit remove` or `ownserp audit clear-reservations` without `--yes` when there are files to delete. It lists them first and deletes nothing.
 - 3: an authentication problem.
   - `ownserp.auth_missing` and `ownserp.auth_failed`.
   - `ownserp doctor` found no key, or Serper rejected the key.
 - 4: a refusal that spends nothing.
-  - `ownserp.budget_refused`, `ownserp.credits_exhausted`, `ownserp.rate_limited`, `ownserp.auth_rate_limited`, and `ownserp.update_rate_limited`. The three rate limits share one code, so a script retries them the same way.
+  - `ownserp.budget_refused`, `ownserp.credits_exhausted`, `ownserp.rate_limited`, `ownserp.auth_rate_limited`, `ownserp.caller_rate_limited`, and `ownserp.update_rate_limited`. The rate limits share one code, so a script retries them the same way.
 - 5: an upstream failure.
   - `ownserp.upstream_failed` and `ownserp.deadline_exceeded`.
   - `ownserp doctor` got no answer from `api.serper.dev/health`, or an answer with a status that is not a success.
@@ -177,6 +189,8 @@ A local fault: a file or stream that could not be read or written, data that own
 - `OWNSERP_ALLOWED_HOSTS holds "<entry>", which is not a host or host:port; write a name such as api.example.com or api.example.com:443, and an IPv6 address in brackets such as [::1], with no scheme, path, or wildcard`: fix the entry. For a profile value the message starts with `allowed_hosts holds`. A bad port and an IPv6 address without brackets are refused too, and stdio `serve` and the tool commands refuse it as well.
 - `profile <path> sets <key>, which is removed because the server reads each client address from its own TCP connection; delete the key`: the profile holds a setting that no longer exists. Delete that line.
 - An unknown profile key or a newer profile `version`: fix the profile, or upgrade ownserp.
+- `OWNSERP_ALLOWED_TOOLS names <tool>, which is not a tool; use only these names: ...`: fix the name. For the profile key or the flag the message starts with `allowed_tools` or `--allowed-tools`. A list with no name is refused too; unset the setting to serve every tool.
+- `caller policy <path> is not valid caller policy JSON`, `names the caller <name>, but no bearer token has that name`, `lists <tool>, which is not a tool`, `the tools list of <name> is empty`, `every tool listed for <name> ... is off on this server`, or `<field> of <name> is <n>, outside 1 to <most>`: `serve --http` reads `callers.json` beside the token store at startup and stops on a broken file. Fix the entry the message names, or remove the file. `ownserp doctor --http` shows the same problem.
 - `ownserp doctor --http` shows each of these without starting a server.
 
 ### A host is refused
@@ -271,9 +285,21 @@ On a host with no keyring service, such as a Linux server without a desktop sess
 
 A setting named `OWN_SERPER_*`, or `SERPER_USD_PER_1K`, has no effect. `serve`, the tool commands, and `doctor` print one warning, such as `OWN_SERPER_BIND is now OWNSERP_BIND` or `SERPER_USD_PER_1K is now OWNSERP_USD_PER_1K`. Rename the variable. `docs/configuration.md` lists every old name, and `UPGRADING.md` holds the upgrade steps.
 
+### research carries a passages_by_words note
+
+`research` picked passages by word match, and the note message names the reason. Run `ownserp passage-model status` on the server host. When it says `not installed`, `incomplete`, or `damaged`, run `ownserp passage-model sync`; a running server uses the model from its next `research` call. When the model is `installed` and the reason says scoring passed its time budget, ask for fewer pages with `maxPages`, or set `RTEN_NUM_THREADS` to give the model more threads. `docs/operations.md` covers the passage model.
+
 ### The MCP client lists no tools or cannot connect
 
 - Over stdio, run `ownserp serve` by hand: a settings error is printed on standard error before the session starts.
 - Over HTTP, run `tools/smoke.sh` with the same base URL and token. It names the first probe that fails and prints the server's remedy.
 - A browser-based client sends `Origin` and is refused with `ownserp.origin_refused`. Use a client that does not, or stdio.
-- `batch` is listed only when `enable_batch` is on.
+- `batch` is listed only when `enable_batch` is on. A tool left out of `allowed_tools` is not listed, and over HTTP a token that `callers.json` limits sees only its own tools.
+- `-32700 Parse error`: a stdio line was not JSON, or was longer than 16 MiB. The session goes on; fix the client's framing.
+- `-32601 Method not found`: the client called a method the server does not serve. `-32602` names a known method whose params have the wrong shape.
+- `-32002`: `resources/read` named a URI other than `skill://ownserp/SKILL.md`.
+
+### A REST call answers 406 or 415
+
+- `406` with `ownserp.bad_request`: the `Accept` header allows neither `application/json`, `text/markdown`, nor `text/plain`. Send one of them, or leave the header out to get JSON.
+- `415` with `ownserp.bad_request`: the body was sent without `Content-Type: application/json`, such as by `curl -d` with no `-H 'content-type: application/json'`, or with a `Content-Encoding` such as `gzip`. Send the JSON uncompressed with that content type. A call with no arguments may send no body at all.

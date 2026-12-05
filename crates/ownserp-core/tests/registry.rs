@@ -17,14 +17,14 @@ use common::{ScratchDir, no_env, settings_in};
 use ownserp_core::{MAX_RESULT_BYTES, Overrides, OwnserpHandler, SPECS, tool_catalog};
 use serde_json::{Map, Value};
 
-const MAX_INPUT_SCHEMA_BYTES: usize = 3_200;
+const MAX_INPUT_SCHEMA_BYTES: usize = 4_400;
 
 #[test]
 fn catalog_tools_have_unique_plain_names_and_complete_schemas() {
     let scratch = ScratchDir::new("catalog");
     let handler = OwnserpHandler::new(common::settings(&scratch)).expect("handler");
     let tools = handler.tools();
-    assert_eq!(tools.len(), 17, "batch stays disabled by default");
+    assert_eq!(tools.len(), 18, "batch stays disabled by default");
     let mut names = BTreeSet::new();
     let mut descriptions = BTreeSet::new();
     for tool in tools {
@@ -132,8 +132,8 @@ fn catalog_fits_the_measured_budget() {
     let handler = OwnserpHandler::new(common::settings(&scratch)).expect("handler");
     let bytes = serde_json::to_vec(handler.tools()).expect("serialize catalog");
     assert!(
-        bytes.len() < 64_000,
-        "default tools list is {} bytes, above the 64 KB budget",
+        bytes.len() < 82_000,
+        "default tools list is {} bytes, above the 82 KB budget",
         bytes.len()
     );
 }
@@ -282,6 +282,53 @@ fn autocomplete_publishes_only_the_arguments_it_accepts() {
         names,
         BTreeSet::from(["q", "gl", "hl", "resolveLinks", "fields", "resultText"])
     );
+}
+
+#[test]
+fn only_the_web_search_families_and_research_publish_the_query_shaping_arguments() {
+    const SHAPING: [&str; 10] = [
+        "exactPhrases",
+        "anyWords",
+        "excludeWords",
+        "sites",
+        "excludeSites",
+        "filetypes",
+        "titleTerms",
+        "urlTerms",
+        "publishedAfter",
+        "publishedBefore",
+    ];
+    let catalog = tool_catalog().expect("catalog");
+    let properties = |name: &str| -> BTreeSet<String> {
+        catalog
+            .iter()
+            .find(|tool| tool.name == name)
+            .unwrap_or_else(|| panic!("{name} is listed"))
+            .input_schema
+            .get("properties")
+            .and_then(Value::as_object)
+            .expect("properties")
+            .keys()
+            .cloned()
+            .collect()
+    };
+    for name in [
+        "search", "news", "images", "videos", "scholar", "patents", "research",
+    ] {
+        let published = properties(name);
+        for argument in SHAPING {
+            assert!(published.contains(argument), "{name} lacks {argument}");
+        }
+    }
+    for name in ["places", "maps", "shopping"] {
+        let published = properties(name);
+        for argument in SHAPING {
+            assert!(!published.contains(argument), "{name} publishes {argument}");
+        }
+        for argument in ["q", "location", "ll", "num", "fields", "resultText"] {
+            assert!(published.contains(argument), "{name} lacks {argument}");
+        }
+    }
 }
 
 #[test]

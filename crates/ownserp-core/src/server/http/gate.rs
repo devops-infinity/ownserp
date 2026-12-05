@@ -23,6 +23,8 @@ use crate::server::{lock, rest, valid_request_id};
 
 const RATE_LIMIT_MIN_BURST: u32 = 10;
 const MAX_RATE_BUCKETS: usize = 4096;
+const RATE_LIMIT_LIMIT: &str = "ratelimit-limit";
+const RATE_LIMIT_REMAINING: &str = "ratelimit-remaining";
 const RATE_LIMIT_REMEDY: &str = "Wait the number of seconds in Retry-After, then send the request again. The operator can raise rate_limit_per_minute (OWNSERP_RATE_LIMIT_PER_MINUTE), or set it to 0 to turn the limit off, and restart the server.";
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -56,7 +58,7 @@ impl RateLimiter {
         })
     }
 
-    fn try_take(&self, key: CallerKey, now: Instant) -> Result<(), u64> {
+    fn try_take(&self, key: CallerKey, now: Instant) -> Result<u32, u64> {
         let mut buckets = lock(&self.buckets);
         if !buckets.contains_key(&key) && buckets.len() >= MAX_RATE_BUCKETS {
             self.prune(&mut buckets, now);
@@ -68,7 +70,7 @@ impl RateLimiter {
         self.refill(bucket, now);
         if bucket.tokens > 0 {
             bucket.tokens = bucket.tokens.saturating_sub(1);
-            return Ok(());
+            return Ok(bucket.tokens);
         }
         let waited = now.saturating_duration_since(bucket.refilled_at);
         Err(whole_seconds(self.interval.saturating_sub(waited)))
@@ -145,13 +147,44 @@ fn rate_limited(per_minute: u32, retry_after: u64, instance: Option<&str>) -> Re
     rest::problem(&body, instance)
 }
 
-fn over_rate(state: &HttpState, request: &Request, instance: Option<&str>) -> Option<Response> {
-    let limiter = state.rate_limiter.as_ref()?;
-    let retry_after = limiter
-        .try_take(caller_key(request), state.clock.now())
-        .err()?;
-    state.http_metrics.count_rate_limited();
-    Some(rate_limited(limiter.per_minute, retry_after, instance))
+#[derive(Debug, Clone, Copy)]
+struct Quota {
+    limit: u32,
+    remaining: u32,
+}
+
+impl Quota {
+    fn stamp(self, response: &mut Response) {
+        let headers = response.headers_mut();
+        headers.insert(RATE_LIMIT_LIMIT, HeaderValue::from(self.limit));
+        headers.insert(RATE_LIMIT_REMAINING, HeaderValue::from(self.remaining));
+    }
+}
+
+fn take_rate(
+    state: &HttpState,
+    request: &Request,
+    instance: Option<&str>,
+) -> Result<Option<Quota>, Response> {
+    let Some(limiter) = state.rate_limiter.as_ref() else {
+        return Ok(None);
+    };
+    match limiter.try_take(caller_key(request), state.clock.now()) {
+        Ok(remaining) => Ok(Some(Quota {
+            limit: limiter.burst,
+            remaining,
+        })),
+        Err(retry_after) => {
+            state.http_metrics.count_rate_limited();
+            let mut refused = rate_limited(limiter.per_minute, retry_after, instance);
+            Quota {
+                limit: limiter.burst,
+                remaining: 0,
+            }
+            .stamp(&mut refused);
+            Err(refused)
+        }
+    }
 }
 
 pub(super) struct CallerGate {
@@ -220,20 +253,34 @@ fn busy(message: &str, instance: Option<&str>) -> Response {
 
 pub(super) async fn gate_requests(
     State(state): State<HttpState>,
-    mut request: Request,
+    request: Request,
     next: Next,
 ) -> Response {
     if is_unmetered_path(full_path(&request)) {
         return next.run(request).await;
     }
     let instance = request_id_of(&request);
-    if let Some(refused) = over_rate(&state, &request, instance.as_deref()) {
-        return refused;
+    let quota = match take_rate(&state, &request, instance.as_deref()) {
+        Ok(quota) => quota,
+        Err(refused) => return refused,
+    };
+    let mut response = hold_slot(&state, request, next, instance.as_deref()).await;
+    if let Some(quota) = quota {
+        quota.stamp(&mut response);
     }
+    response
+}
+
+async fn hold_slot(
+    state: &HttpState,
+    mut request: Request,
+    next: Next,
+    instance: Option<&str>,
+) -> Response {
     let Ok(_permit) = state.gate.clone().try_acquire_owned() else {
         return busy(
             "too many requests are already in flight on this server",
-            instance.as_deref(),
+            instance,
         );
     };
     let _caller_hold = match (&state.caller_gate, request.extensions().get::<Caller>()) {
@@ -242,7 +289,7 @@ pub(super) async fn gate_requests(
             None => {
                 return busy(
                     "this caller already holds its share of the in-flight requests",
-                    instance.as_deref(),
+                    instance,
                 );
             }
         },
@@ -250,14 +297,14 @@ pub(super) async fn gate_requests(
     };
     let identity = CallIdentity::http()
         .with_caller(request.extensions().get::<Caller>().map(Caller::name))
-        .with_request_id(instance.as_deref());
+        .with_request_id(instance);
     request.extensions_mut().insert(identity);
     let backstop = state
         .request_deadline
         .saturating_add(Duration::from_secs(SHUTDOWN_GRACE_SECS));
     match tokio::time::timeout(backstop, next.run(request)).await {
         Ok(response) => response,
-        Err(_) => refusal(Error::DeadlineExceeded, instance.as_deref(), None),
+        Err(_) => refusal(Error::DeadlineExceeded, instance, None),
     }
 }
 
@@ -722,6 +769,68 @@ mod tests {
         let refused = router.oneshot(mcp()).await.expect("response");
         assert_eq!(refused.status(), StatusCode::TOO_MANY_REQUESTS);
         assert_eq!(json_of(refused).await["code"], "ownserp.rate_limited");
+    }
+
+    fn header_of<'a>(response: &'a Response, name: &str) -> Option<&'a str> {
+        response
+            .headers()
+            .get(name)
+            .and_then(|value| value.to_str().ok())
+    }
+
+    #[tokio::test]
+    async fn gated_and_refused_answers_report_the_bucket_in_ratelimit_headers() {
+        let scratch = ScratchDir::new("rate-headers");
+        let (router, _) = full_app(
+            &scratch,
+            &[("OWNSERP_RATE_LIMIT_PER_MINUTE", "1")],
+            MAX_CONCURRENT_REQUESTS,
+        );
+        for remaining in (0..10).rev() {
+            let allowed = router
+                .clone()
+                .oneshot(get_with("/v1/usage", None))
+                .await
+                .expect("response");
+            assert_eq!(allowed.status(), StatusCode::OK);
+            assert_eq!(header_of(&allowed, RATE_LIMIT_LIMIT), Some("10"));
+            let expected = remaining.to_string();
+            assert_eq!(
+                header_of(&allowed, RATE_LIMIT_REMAINING),
+                Some(expected.as_str())
+            );
+        }
+        let refused = router
+            .clone()
+            .oneshot(get_with("/v1/usage", None))
+            .await
+            .expect("response");
+        assert_eq!(refused.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(header_of(&refused, RATE_LIMIT_LIMIT), Some("10"));
+        assert_eq!(header_of(&refused, RATE_LIMIT_REMAINING), Some("0"));
+        assert!(header_of(&refused, "retry-after").is_some());
+        let probe = router
+            .oneshot(get_with("/healthz", None))
+            .await
+            .expect("response");
+        assert!(header_of(&probe, RATE_LIMIT_LIMIT).is_none());
+    }
+
+    #[tokio::test]
+    async fn no_ratelimit_headers_are_sent_while_the_limit_is_off() {
+        let scratch = ScratchDir::new("rate-headers-off");
+        let (router, _) = full_app(
+            &scratch,
+            &[("OWNSERP_RATE_LIMIT_PER_MINUTE", "0")],
+            MAX_CONCURRENT_REQUESTS,
+        );
+        let response = router
+            .oneshot(get_with("/v1/usage", None))
+            .await
+            .expect("response");
+        assert_eq!(response.status(), StatusCode::OK);
+        assert!(header_of(&response, RATE_LIMIT_LIMIT).is_none());
+        assert!(header_of(&response, RATE_LIMIT_REMAINING).is_none());
     }
 
     #[test]

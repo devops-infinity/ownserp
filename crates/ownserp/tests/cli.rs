@@ -157,14 +157,168 @@ fn a_disabled_batch_tool_exits_with_the_tool_disabled_code() {
 }
 
 #[test]
-fn the_args_object_conflicts_with_the_flags() {
-    let (dir, profile) = scratch_with_profile("args-conflict");
-    let output = isolated(&dir)
-        .args(["search", "rust", "--args", r#"{"q":"rust"}"#])
-        .args(profile_flags(&dir, &profile))
+fn the_args_file_is_read_and_a_flag_beside_it_overrides_its_field() {
+    let (dir, profile) = scratch_with_profile("args-file");
+    let file = dir.join("args.json");
+    std::fs::write(&file, r#"{"q":"rust","num":20}"#).expect("args file");
+    let from_file = format!("@{}", file.display());
+    let run = |extra: &[&str]| {
+        isolated(&dir)
+            .env("OWNSERP_PER_CALL_CREDIT_CEILING", "0")
+            .args(["images", "--args", from_file.as_str()])
+            .args(extra)
+            .args(profile_flags(&dir, &profile))
+            .output()
+            .expect("run")
+    };
+    let read = run(&[]);
+    assert_eq!(read.status.code(), Some(4), "{}", text_of(&read));
+    assert!(
+        text_of(&read).contains("2 credits is above the per-call ceiling of 0"),
+        "{}",
+        text_of(&read)
+    );
+    let overridden = run(&["--num", "5"]);
+    assert_eq!(
+        overridden.status.code(),
+        Some(4),
+        "{}",
+        text_of(&overridden)
+    );
+    assert!(
+        text_of(&overridden).contains("1 credits is above the per-call ceiling of 0"),
+        "{}",
+        text_of(&overridden)
+    );
+}
+
+fn assert_bad_request_body(output: &std::process::Output) {
+    assert_eq!(output.status.code(), Some(2), "{}", text_of(output));
+    assert!(output.stdout.is_empty(), "{}", text_of(output));
+    let body = parse_json(&output.stderr);
+    assert_eq!(body["code"], "ownserp.bad_request", "{body}");
+    assert!(body["message"].is_string(), "{body}");
+    assert!(body["remedy"].is_string(), "{body}");
+    assert_eq!(body["isRetryable"], false, "{body}");
+}
+
+#[test]
+fn a_tool_usage_refusal_prints_the_json_error_body_and_exits_two() {
+    let (dir, profile) = scratch_with_profile("tool-refusal-json");
+    let missing = dir.join("absent.json");
+    let missing = format!("@{}", missing.display());
+    for words in [
+        vec!["search", "--args", "{"],
+        vec!["search", "--args", missing.as_str()],
+        vec!["search", "--args", r#"{"q":"rust","bogus":1}"#],
+        vec!["search", "rust", "--num", "many"],
+        vec!["search", "rust", "--fields", "huge"],
+    ] {
+        let output = isolated(&dir)
+            .args(&words)
+            .args(profile_flags(&dir, &profile))
+            .output()
+            .expect("run");
+        assert_bad_request_body(&output);
+    }
+}
+
+#[test]
+fn a_tool_help_ends_with_its_rest_route_and_mcp_tool() {
+    let output = ownserp().args(["search", "--help"]).output().expect("run");
+    assert!(output.status.success());
+    let text = String::from_utf8(output.stdout).expect("utf8");
+    assert!(
+        text.trim_end()
+            .ends_with("REST: POST /v1/search\nMCP tool: search"),
+        "{text}"
+    );
+}
+
+fn listed_tools(dir: &std::path::Path, profile: &std::path::Path, batch: bool) -> Vec<String> {
+    let output = isolated(dir)
+        .env("OWNSERP_ENABLE_BATCH", if batch { "true" } else { "false" })
+        .args(["tools", "--json", "--profile"])
+        .arg(profile)
         .output()
         .expect("run");
-    assert_eq!(output.status.code(), Some(2));
+    assert_eq!(output.status.code(), Some(0), "{}", text_of(&output));
+    let value = parse_json(&output.stdout);
+    let tools = value["tools"].as_array().expect("tools");
+    for tool in tools {
+        let name = tool["name"].as_str().expect("name");
+        let spec = ownserp_core::SPECS
+            .iter()
+            .find(|spec| spec.name == name)
+            .expect("registry tool");
+        assert_eq!(tool["restPath"], spec.rest_path(), "{tool}");
+        assert_eq!(tool["restPath"], format!("/v1/{name}"), "{tool}");
+        assert_eq!(tool["price"], spec.price(), "{tool}");
+        assert_eq!(tool["mcpTool"], name, "{tool}");
+        assert!(
+            tool["restMethods"]
+                .as_array()
+                .is_some_and(|methods| methods.contains(&"POST".into())),
+            "{tool}"
+        );
+        assert!(tool["inputSchema"].is_object(), "{tool}");
+        assert!(tool["arguments"].is_array(), "{tool}");
+    }
+    let search = tools
+        .iter()
+        .find(|tool| tool["name"] == "search")
+        .expect("search");
+    assert_eq!(search["credits"], 1, "{search}");
+    assert_eq!(search["price"], "Costs 1 credit.", "{search}");
+    let usage = tools
+        .iter()
+        .find(|tool| tool["name"] == "usage")
+        .expect("usage");
+    assert_eq!(usage["credits"], 0, "{usage}");
+    tools
+        .iter()
+        .map(|tool| tool["name"].as_str().expect("name").to_owned())
+        .collect()
+}
+
+#[test]
+fn tools_json_lists_every_enabled_tool_with_its_rest_path_and_price() {
+    let (dir, profile) = scratch_with_profile("tools-json");
+    let enabled = listed_tools(&dir, &profile, false);
+    let expected: Vec<&str> = ownserp_core::SPECS
+        .iter()
+        .map(|spec| spec.name)
+        .filter(|name| *name != "batch")
+        .collect();
+    assert_eq!(enabled, expected);
+    let with_batch = listed_tools(&dir, &profile, true);
+    let every: Vec<&str> = ownserp_core::SPECS.iter().map(|spec| spec.name).collect();
+    assert_eq!(with_batch, every);
+}
+
+#[test]
+fn tools_prints_one_readable_line_per_enabled_tool() {
+    let (dir, profile) = scratch_with_profile("tools-text");
+    let output = isolated(&dir)
+        .args(["tools", "--profile"])
+        .arg(&profile)
+        .output()
+        .expect("run");
+    assert_eq!(output.status.code(), Some(0), "{}", text_of(&output));
+    let text = String::from_utf8(output.stdout).expect("utf8");
+    let lines: Vec<&str> = text.lines().collect();
+    assert_eq!(lines.len(), ownserp_core::SPECS.len() - 1, "{text}");
+    for line in &lines {
+        let name = line.split(':').next().expect("name");
+        assert!(line.contains(&format!(" /v1/{name}. ")), "{line}");
+        assert!(line.contains(" Arguments: "), "{line}");
+    }
+    assert!(
+        lines
+            .iter()
+            .any(|line| line.starts_with("search: ") && line.contains("--num <integer>")),
+        "{text}"
+    );
 }
 
 #[test]
@@ -879,8 +1033,8 @@ fn installing_the_skill_twice_leaves_one_current_file() {
     let folder = dir.join("skills").join("ownserp");
     let install = || {
         isolated(&dir)
-            .args(["skill", "install", "--dir"])
-            .arg(&folder)
+            .args(["skill", "install", "--to"])
+            .arg(dir.join("skills"))
             .output()
             .expect("run")
     };
@@ -894,11 +1048,12 @@ fn installing_the_skill_twice_leaves_one_current_file() {
         "{}",
         text_of(&second)
     );
-    let files: Vec<_> = std::fs::read_dir(&folder)
+    let mut files: Vec<_> = std::fs::read_dir(&folder)
         .expect("folder")
         .filter_map(Result::ok)
         .map(|entry| entry.file_name())
         .collect();
+    files.sort();
     assert_eq!(files, ["SKILL.md"]);
 }
 
@@ -1165,12 +1320,13 @@ fn a_caller_fixable_invocation_exits_with_the_usage_code() {
         text_of(&relative_home)
     );
 
-    let folder = dir.join("skill");
+    let skills = dir.join("skill");
+    let folder = skills.join("ownserp");
     std::fs::create_dir_all(&folder).expect("folder");
     std::fs::write(folder.join("SKILL.md"), "# edited by hand\n").expect("seed");
     let differs = isolated(&dir)
-        .args(["skill", "install", "--dir"])
-        .arg(&folder)
+        .args(["skill", "install", "--to"])
+        .arg(&skills)
         .output()
         .expect("run");
     let kept = std::fs::read_to_string(folder.join("SKILL.md")).expect("read");
@@ -1351,4 +1507,118 @@ fn doctor_lists_a_token_file_others_can_read_as_a_problem() {
     assert!(text.contains("chmod 600"), "{text}");
     assert!(text.contains("problems: "), "{text}");
     assert!(!text_of(&output).contains("dddddddd"), "{text}");
+}
+
+fn run_eval(
+    dir: &std::path::Path,
+    profile: &std::path::Path,
+    golden: &str,
+    max_credits: &str,
+) -> std::process::Output {
+    let file = dir.join("golden.json");
+    std::fs::write(&file, golden).expect("golden");
+    isolated(dir)
+        .arg("eval")
+        .arg("--file")
+        .arg(&file)
+        .args(["--max-credits", max_credits])
+        .args(profile_flags(dir, profile))
+        .output()
+        .expect("run")
+}
+
+#[test]
+fn eval_refuses_to_start_when_the_planned_credits_pass_max_credits() {
+    let (dir, profile) = scratch_with_profile("eval-over-cap");
+    let golden = r#"[
+        {"query": "rust", "expectHosts": ["rust-lang.org"]},
+        {"query": "tokio", "expectHosts": ["tokio.rs"]},
+        {"query": "serde", "tool": "news", "expectHosts": ["serde.rs"], "maxAgeDays": 30}
+    ]"#;
+    let output = run_eval(&dir, &profile, golden, "2");
+    assert_eq!(output.status.code(), Some(2), "{}", text_of(&output));
+    assert!(output.stdout.is_empty(), "{}", text_of(&output));
+    let text = text_of(&output);
+    assert!(text.contains("plans 3 credits over 3 cases"), "{text}");
+    assert!(text.contains("--max-credits 2"), "{text}");
+    assert!(
+        !dir.join("ledger").join("calls.jsonl").exists(),
+        "a refused eval writes no ledger row"
+    );
+}
+
+#[test]
+fn eval_refuses_a_bad_golden_file_with_the_usage_code() {
+    let (dir, profile) = scratch_with_profile("eval-bad-golden");
+    for (golden, expected) in [
+        (
+            r#"[{"query": "rust", "expectHosts": ["a.example"], "limit": 5}]"#,
+            "unknown field `limit`",
+        ),
+        (
+            r#"[{"query": "rust", "tool": "scrape", "expectHosts": ["a.example"]}]"#,
+            "case 1: tool scrape is not a search tool",
+        ),
+        (
+            r#"[{"query": "rust"}]"#,
+            "it needs expectUrls or expectHosts",
+        ),
+        ("[]", "holds no case"),
+    ] {
+        let output = run_eval(&dir, &profile, golden, "100");
+        assert_eq!(output.status.code(), Some(2), "{}", text_of(&output));
+        assert!(text_of(&output).contains(expected), "{}", text_of(&output));
+        assert!(output.stdout.is_empty(), "{}", text_of(&output));
+    }
+    assert!(!dir.join("ledger").join("calls.jsonl").exists());
+}
+
+#[test]
+fn passage_model_status_a_dry_run_sync_and_doctor_name_the_folder_and_download_nothing() {
+    let (dir, profile) = scratch_with_profile("passage-model");
+    let folder = dir
+        .join(".local/share")
+        .join("ownserp")
+        .join("passage-model");
+    let status = isolated(&dir)
+        .args(["passage-model", "status"])
+        .output()
+        .expect("run");
+    assert_eq!(status.status.code(), Some(0), "{}", text_of(&status));
+    let text = text_of(&status);
+    assert!(
+        text.contains("state: not installed; research picks passages by word match"),
+        "{text}"
+    );
+    assert!(
+        text.contains(&format!("folder: {}", folder.display())),
+        "{text}"
+    );
+
+    let planned = isolated(&dir)
+        .args(["passage-model", "sync", "--dry-run"])
+        .output()
+        .expect("run");
+    assert_eq!(planned.status.code(), Some(0), "{}", text_of(&planned));
+    let text = text_of(&planned);
+    assert!(
+        text.contains("model.onnx: would be downloaded and verified (127737036 bytes)"),
+        "{text}"
+    );
+    assert!(text.contains("dry run: nothing was downloaded"), "{text}");
+    assert!(!folder.exists(), "a dry run creates nothing");
+
+    let doctor = isolated(&dir)
+        .args(["doctor", "--json"])
+        .args(profile_flags(&dir, &profile))
+        .env("OWNSERP_ENABLE_BATCH", "maybe")
+        .output()
+        .expect("run");
+    let value = parse_json(&doctor.stdout);
+    assert_eq!(value["passageModel"]["state"], "notInstalled", "{value}");
+    assert_eq!(
+        value["passageModel"]["folder"],
+        folder.display().to_string(),
+        "{value}"
+    );
 }

@@ -91,6 +91,25 @@ expression: contract
           "credits",
           "sessionCredits"
         ]
+      },
+      "Note": {
+        "type": "object",
+        "properties": {
+          "code": {
+            "type": "string"
+          },
+          "message": {
+            "type": "string"
+          },
+          "nextStep": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "code",
+          "message",
+          "nextStep"
+        ]
       }
     },
     "type": "object",
@@ -115,6 +134,12 @@ expression: contract
       "truncated": {
         "type": "boolean",
         "default": false
+      },
+      "notes": {
+        "type": "array",
+        "items": {
+          "$ref": "#/$defs/Note"
+        }
       }
     }
   }

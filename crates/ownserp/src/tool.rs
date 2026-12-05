@@ -6,13 +6,13 @@ use std::time::Duration;
 use anyhow::Context;
 use clap::builder::PossibleValuesParser;
 use clap::{Arg, ArgAction, ArgMatches, Command, value_parser};
-use ownserp_core::serde_json::{self, Map, Number, Value};
+use ownserp_core::serde_json::{self, Map, Number, Value, json};
 use ownserp_core::{
     CallIdentity, CancellationToken, Ledger, Overrides, OwnserpHandler, Settings, ToolContext,
-    stop_signal,
+    ToolSpec, stop_signal,
 };
 
-use crate::cli::{LEDGER_DIR_HELP, PROFILE_HELP};
+use crate::cli::{LEDGER_DIR_HELP, PROFILE_HELP, ToolsArgs};
 use crate::exit::{self, CommandExit};
 use crate::output::{json_line, write_output};
 use crate::runtime;
@@ -25,6 +25,7 @@ const COMMON_FLAGS: [&str; 4] = [ARGS_FLAG, PROFILE_FLAG, LEDGER_DIR_FLAG, SUMMA
 const ROOT_FLAGS: [&str; 5] = ["help", "version", "verbose", "quiet", "log-level"];
 const COMMON_HEADING: &str = "Common options";
 const INTERRUPT_GRACE: Duration = Duration::from_secs(2);
+const MAX_ARGS_BYTES: u64 = 1024 * 1024;
 const UNFLUSHED_RESULT: &str = "rows still queued may be lost, and the credits this process still holds are recorded as an abandoned row once its claim goes unrenewed for 10 minutes";
 
 fn is_reserved(flag: &str) -> bool {
@@ -48,6 +49,8 @@ struct Argument {
     flag: String,
     value_name: String,
     help: String,
+    description: String,
+    required: bool,
     shape: Shape,
 }
 
@@ -56,6 +59,9 @@ pub(crate) struct ToolEntry {
     pub(crate) name: String,
     title: String,
     description: String,
+    spec: &'static ToolSpec,
+    after_help: String,
+    input_schema: Map<String, Value>,
     arguments: Vec<Argument>,
     positional: Option<usize>,
 }
@@ -79,6 +85,10 @@ fn build_catalog() -> anyhow::Result<Vec<ToolEntry>> {
         .into_iter()
         .map(|tool| {
             let name = tool.name.to_string();
+            let spec = ownserp_core::SPECS
+                .iter()
+                .find(|spec| spec.name == name)
+                .with_context(|| format!("{name} has no entry in the tool registry"))?;
             let (arguments, positional) = arguments_from_schema(&tool.input_schema)
                 .with_context(|| format!("reading the input schema of {name}"))?;
             Ok(ToolEntry {
@@ -88,6 +98,13 @@ fn build_catalog() -> anyhow::Result<Vec<ToolEntry>> {
                     .as_deref()
                     .map(str::to_owned)
                     .unwrap_or_default(),
+                after_help: format!(
+                    "REST: {} {}\nMCP tool: {name}",
+                    spec.rest_methods().join(", "),
+                    spec.rest_path()
+                ),
+                input_schema: tool.input_schema.as_ref().clone(),
+                spec,
                 name,
                 arguments,
                 positional,
@@ -259,13 +276,16 @@ fn arguments_from_schema(
                 .or_else(|| resolved.get("description"))
                 .and_then(Value::as_str);
             let mut help = help_text(name, description, &shape, &flag);
-            if required.contains(&name.as_str()) {
+            let is_required = required.contains(&name.as_str());
+            if is_required {
                 help.insert_str(0, "Required. ");
             }
             Ok(Argument {
                 name: name.clone(),
                 value_name: value_name(&flag),
                 help,
+                description: description.map(str::to_owned).unwrap_or_default(),
+                required: is_required,
                 flag,
                 shape,
             })
@@ -304,8 +324,8 @@ fn apply_shape(arg: Arg, shape: &'static Shape) -> Arg {
 pub(crate) fn tool_command(entry: &'static ToolEntry) -> Command {
     let mut command = Command::new(entry.name.as_str())
         .about(entry.title.as_str())
-        .long_about(entry.description.as_str());
-    let mut flag_ids: Vec<&'static str> = Vec::new();
+        .long_about(entry.description.as_str())
+        .after_help(entry.after_help.as_str());
     for (position, argument) in entry.arguments.iter().enumerate() {
         let mut arg = Arg::new(argument.flag.as_str())
             .value_name(argument.value_name.as_str())
@@ -318,7 +338,6 @@ pub(crate) fn tool_command(entry: &'static ToolEntry) -> Command {
         } else {
             arg = apply_shape(arg.long(argument.flag.as_str()), &argument.shape);
         }
-        flag_ids.push(argument.flag.as_str());
         command = command.arg(arg);
     }
     command
@@ -326,10 +345,9 @@ pub(crate) fn tool_command(entry: &'static ToolEntry) -> Command {
             Arg::new(ARGS_FLAG)
                 .long(ARGS_FLAG)
                 .value_name("JSON")
-                .conflicts_with_all(flag_ids)
                 .help_heading(COMMON_HEADING)
                 .help(
-                    "The whole argument object as JSON, or - to read it from stdin, in place of the flags",
+                    "The whole argument object as JSON, - to read it from stdin, or @FILE to read it from a file; a flag given beside it overrides the same field",
                 ),
         )
         .arg(path_arg(PROFILE_FLAG, "PATH", PROFILE_HELP))
@@ -434,13 +452,32 @@ fn arguments_from_flags(
     Ok(arguments)
 }
 
+fn unreadable(origin: &str, error: &std::io::Error) -> anyhow::Error {
+    CommandExit::usage(format!("--args could not read {origin} ({error})"))
+}
+
+fn read_capped(reader: impl Read, origin: &str) -> anyhow::Result<String> {
+    let mut bytes = Vec::new();
+    reader
+        .take(MAX_ARGS_BYTES.saturating_add(1))
+        .read_to_end(&mut bytes)
+        .map_err(|error| unreadable(origin, &error))?;
+    if u64::try_from(bytes.len()).unwrap_or(u64::MAX) > MAX_ARGS_BYTES {
+        return Err(CommandExit::usage(format!(
+            "--args {origin} holds more than {MAX_ARGS_BYTES} bytes; send a smaller argument object"
+        )));
+    }
+    String::from_utf8(bytes)
+        .map_err(|_| CommandExit::usage(format!("--args {origin} is not valid UTF-8")))
+}
+
 fn arguments_from_args_flag(source: &str) -> anyhow::Result<Map<String, Value>> {
     let text = if source == "-" {
-        let mut text = String::new();
-        std::io::stdin()
-            .read_to_string(&mut text)
-            .context("reading the argument object from stdin")?;
-        text
+        read_capped(std::io::stdin().lock(), "stdin")?
+    } else if let Some(path) = source.strip_prefix('@') {
+        let origin = format!("@{path}");
+        let file = std::fs::File::open(path).map_err(|error| unreadable(&origin, &error))?;
+        read_capped(file, &origin)?
     } else {
         source.to_owned()
     };
@@ -448,9 +485,167 @@ fn arguments_from_args_flag(source: &str) -> anyhow::Result<Map<String, Value>> 
         Ok(Value::Object(object)) => Ok(object),
         Ok(_) => Err(CommandExit::usage("--args must hold one JSON object")),
         Err(error) => Err(CommandExit::usage(format!(
-            "--args must be a JSON object or - for stdin ({error})"
+            "--args must be a JSON object or - for stdin, or @FILE to read a file ({error})"
         ))),
     }
+}
+
+fn merged_arguments(entry: &ToolEntry, matches: &ArgMatches) -> anyhow::Result<Map<String, Value>> {
+    let mut arguments = match matches.get_one::<String>(ARGS_FLAG) {
+        Some(source) => arguments_from_args_flag(source)?,
+        None => Map::new(),
+    };
+    arguments.extend(arguments_from_flags(entry, matches)?);
+    Ok(arguments)
+}
+
+fn refusal_body(message: &str) -> Value {
+    ownserp_core::Error::InvalidArgs(message.to_owned()).to_json()
+}
+
+pub(crate) fn refusal(message: &str) -> anyhow::Error {
+    let stderr = std::io::stderr();
+    let body = json_line(&refusal_body(message), stderr.is_terminal());
+    let _ = write_output(stderr.lock(), &body);
+    CommandExit::silent(exit::USAGE)
+}
+
+fn json_refusal(error: anyhow::Error) -> anyhow::Error {
+    let message = error
+        .downcast_ref::<CommandExit>()
+        .filter(|command_exit| command_exit.code == exit::USAGE)
+        .and_then(|command_exit| command_exit.message.clone());
+    match message {
+        Some(message) => refusal(&message),
+        None => error,
+    }
+}
+
+const fn type_label(shape: &Shape) -> &'static str {
+    match shape {
+        Shape::Text => "text",
+        Shape::Integer => "integer",
+        Shape::Number => "number",
+        Shape::Boolean => "boolean",
+        Shape::Choice(_) => "choice",
+        Shape::List(_) => "list",
+        Shape::Json { .. } => "json",
+    }
+}
+
+fn choices_of(shape: &Shape) -> &[String] {
+    match shape {
+        Shape::Choice(choices) => choices,
+        Shape::List(item) => choices_of(item),
+        Shape::Text | Shape::Integer | Shape::Number | Shape::Boolean | Shape::Json { .. } => &[],
+    }
+}
+
+fn value_hint(shape: &Shape) -> String {
+    match shape {
+        Shape::Choice(choices) => choices.join("|"),
+        Shape::Boolean => "true|false".to_owned(),
+        Shape::List(item) => format!("{}...", value_hint(item)),
+        Shape::Text | Shape::Integer | Shape::Number | Shape::Json { .. } => {
+            type_label(shape).to_owned()
+        }
+    }
+}
+
+fn argument_usage(argument: &Argument, positional: bool) -> String {
+    let hint = value_hint(&argument.shape);
+    let mut usage = if positional {
+        format!("{} <{hint}>", argument.value_name)
+    } else if argument.shape == Shape::Boolean {
+        format!("--{}[=<{hint}>]", argument.flag)
+    } else {
+        format!("--{} <{hint}>", argument.flag)
+    };
+    if argument.required {
+        usage.push_str(" (required)");
+    }
+    usage
+}
+
+fn tool_line(entry: &ToolEntry) -> String {
+    let arguments: Vec<String> = entry
+        .arguments
+        .iter()
+        .enumerate()
+        .map(|(position, argument)| argument_usage(argument, entry.positional == Some(position)))
+        .collect();
+    let arguments = if arguments.is_empty() {
+        "none".to_owned()
+    } else {
+        arguments.join(", ")
+    };
+    format!(
+        "{}: {}. {} {}. {} Arguments: {arguments}.",
+        entry.name,
+        entry.title,
+        entry.spec.rest_methods().join(", "),
+        entry.spec.rest_path(),
+        entry.spec.price()
+    )
+}
+
+fn tool_json(entry: &ToolEntry) -> Value {
+    let arguments: Vec<Value> = entry
+        .arguments
+        .iter()
+        .enumerate()
+        .map(|(position, argument)| {
+            let positional = entry.positional == Some(position);
+            let item_type = match &argument.shape {
+                Shape::List(item) => Some(type_label(item)),
+                _ => None,
+            };
+            json!({
+                "name": argument.name,
+                "flag": (!positional).then(|| format!("--{}", argument.flag)),
+                "positional": positional,
+                "valueType": type_label(&argument.shape),
+                "itemType": item_type,
+                "isRequired": argument.required,
+                "choices": choices_of(&argument.shape),
+                "description": argument.description,
+            })
+        })
+        .collect();
+    json!({
+        "name": entry.name,
+        "title": entry.title,
+        "description": entry.description,
+        "mcpTool": entry.name,
+        "restPath": entry.spec.rest_path(),
+        "restMethods": entry.spec.rest_methods(),
+        "credits": entry.spec.estimated_credits(),
+        "price": entry.spec.price(),
+        "arguments": arguments,
+        "inputSchema": entry.input_schema,
+    })
+}
+
+fn enabled_entries(settings: &Settings) -> anyhow::Result<Vec<&'static ToolEntry>> {
+    let enabled = ownserp_core::tool_definitions(settings)?;
+    Ok(catalog()?
+        .iter()
+        .filter(|entry| enabled.iter().any(|tool| tool.name == entry.name.as_str()))
+        .collect())
+}
+
+pub(crate) fn list(args: ToolsArgs) -> anyhow::Result<()> {
+    let overrides = Overrides {
+        profile: args.profile,
+        ..Overrides::default()
+    };
+    let settings =
+        Settings::load_with_keychain(overrides, |name| std::env::var(name).ok(), || Ok(None))?;
+    let entries = enabled_entries(&settings)?;
+    let tools: Vec<Value> = entries.iter().copied().map(tool_json).collect();
+    let lines: Vec<String> = entries.iter().copied().map(tool_line).collect();
+    let value = json!({ "tools": tools });
+    Ok(crate::output::print(args.json, &value, &lines)?)
 }
 
 #[derive(Debug)]
@@ -590,10 +785,7 @@ pub(crate) fn run(name: &str, matches: &ArgMatches) -> anyhow::Result<()> {
         .iter()
         .find(|entry| entry.name == name)
         .ok_or_else(|| CommandExit::usage(format!("{name} is not a tool")))?;
-    let arguments = match matches.get_one::<String>(ARGS_FLAG) {
-        Some(source) => arguments_from_args_flag(source)?,
-        None => arguments_from_flags(entry, matches)?,
-    };
+    let arguments = merged_arguments(entry, matches).map_err(json_refusal)?;
     let settings = Settings::load(overrides_from(matches))?;
     let context = ToolContext::new(settings)?;
     let ledger = context.ledger().clone();
@@ -993,6 +1185,120 @@ mod tests {
         assert_usage(&error, "--args must hold one JSON object");
         let error = arguments_from_args_flag("{").expect_err("broken");
         assert_usage(&error, "--args must be a JSON object or - for stdin");
+    }
+
+    #[test]
+    fn a_flag_beside_args_overrides_the_same_field() {
+        let object = r#"{"q":"x","num":20,"gl":"bd"}"#;
+        let matches = parse("search", &["--args", object, "--num", "5"]).expect("parse");
+        let arguments = merged_arguments(entry("search"), &matches).expect("arguments");
+        assert_eq!(arguments.get("num"), Some(&Value::from(5)));
+        assert_eq!(arguments.get("gl"), Some(&Value::from("bd")));
+        assert_eq!(arguments.get("q"), Some(&Value::from("x")));
+        let matches = parse("search", &["y", "--args", r#"{"q":"x"}"#]).expect("parse");
+        let arguments = merged_arguments(entry("search"), &matches).expect("arguments");
+        assert_eq!(arguments.get("q"), Some(&Value::from("y")));
+    }
+
+    #[test]
+    fn an_args_file_is_read_and_an_oversized_or_missing_one_is_refused() {
+        let dir = crate::scratch::scratch_folder("tool", "args-file");
+        let file = dir.join("args.json");
+        std::fs::write(&file, r#"{"q":"from file"}"#).expect("file");
+        let source = format!("@{}", file.display());
+        let arguments = arguments_from_args_flag(&source).expect("file object");
+        assert_eq!(arguments.get("q"), Some(&Value::from("from file")));
+        let missing = format!("@{}", dir.join("absent.json").display());
+        let error = arguments_from_args_flag(&missing).expect_err("missing");
+        assert_usage(&error, "--args could not read @");
+        let limit = usize::try_from(MAX_ARGS_BYTES).expect("limit");
+        let fits = format!("{{\"q\":\"{}\"}}", "a".repeat(limit - 10));
+        assert!(read_capped(fits.as_bytes(), "stdin").is_ok());
+        let oversized = std::io::repeat(b' ').take(MAX_ARGS_BYTES + 1);
+        let error = read_capped(oversized, "stdin").expect_err("oversized");
+        assert_usage(&error, "--args stdin holds more than 1048576 bytes");
+    }
+
+    #[test]
+    fn a_usage_refusal_carries_the_bad_request_body() {
+        let body = refusal_body("--num takes an integer");
+        assert_eq!(body["code"], "ownserp.bad_request");
+        assert!(
+            body["message"]
+                .as_str()
+                .is_some_and(|message| message.contains("--num takes an integer")),
+            "{body}"
+        );
+        assert!(body["remedy"].is_string(), "{body}");
+        assert_eq!(body["isRetryable"], false);
+        let other = json_refusal(anyhow::anyhow!("not a usage error"));
+        assert!(other.downcast_ref::<CommandExit>().is_none());
+        let failure = json_refusal(CommandExit::silent(exit::FAILURE));
+        assert_eq!(
+            failure.downcast_ref::<CommandExit>().map(|exit| exit.code),
+            Some(exit::FAILURE)
+        );
+    }
+
+    #[test]
+    fn every_tool_help_ends_with_its_rest_route_and_mcp_tool() {
+        for entry in catalog().expect("catalog") {
+            let help = tool_command(entry).render_long_help().to_string();
+            let expected = format!(
+                "REST: {} {}\nMCP tool: {}",
+                entry.spec.rest_methods().join(", "),
+                entry.spec.rest_path(),
+                entry.name
+            );
+            assert!(help.trim_end().ends_with(&expected), "{help}");
+        }
+        let help = tool_command(entry("usage")).render_help().to_string();
+        assert!(help.contains("REST: GET, POST /v1/usage"), "{help}");
+    }
+
+    #[test]
+    fn the_listing_names_the_route_the_price_and_every_flag() {
+        let search = entry("search");
+        let value = tool_json(search);
+        assert_eq!(value["restPath"], "/v1/search");
+        assert_eq!(value["restMethods"], json!(["POST"]));
+        assert_eq!(value["mcpTool"], "search");
+        assert_eq!(value["credits"], 1);
+        assert_eq!(value["price"], "Costs 1 credit.");
+        assert!(
+            value["inputSchema"]["properties"]["q"].is_object(),
+            "{value}"
+        );
+        let arguments = value["arguments"].as_array().expect("arguments");
+        assert_eq!(arguments.len(), search.arguments.len());
+        let query = arguments
+            .iter()
+            .find(|argument| argument["name"] == "q")
+            .expect("q");
+        assert_eq!(query["positional"], true);
+        assert_eq!(query["flag"], Value::Null);
+        assert_eq!(query["isRequired"], true);
+        let num = arguments
+            .iter()
+            .find(|argument| argument["name"] == "num")
+            .expect("num");
+        assert_eq!(num["flag"], "--num");
+        assert_eq!(num["valueType"], "integer");
+        let fields = arguments
+            .iter()
+            .find(|argument| argument["name"] == "fields")
+            .expect("fields");
+        assert_eq!(fields["valueType"], "choice");
+        assert_ne!(fields["choices"], json!([]));
+        let line = tool_line(search);
+        assert!(!line.contains('\n'), "{line}");
+        assert!(line.starts_with("search: "), "{line}");
+        assert!(line.contains("POST /v1/search. Costs 1 credit."), "{line}");
+        assert!(line.contains("Q <text> (required)"), "{line}");
+        assert!(line.contains("--num <integer>"), "{line}");
+        let status = tool_json(entry("status"));
+        assert_eq!(status["credits"], 0);
+        assert_eq!(status["restMethods"], json!(["GET", "POST"]));
     }
 
     #[test]

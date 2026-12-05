@@ -47,6 +47,8 @@ pub struct ToolTotals {
 pub struct Totals {
     /// Calls recorded.
     pub calls: u64,
+    #[serde(default)]
+    pub(crate) errors: u64,
     /// Credits spent.
     pub credits: u64,
     pub(crate) tokens: u64,

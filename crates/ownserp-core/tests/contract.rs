@@ -1706,3 +1706,282 @@ async fn a_service_unavailable_answer_on_a_paid_search_books_nothing() {
     let requests = server.received_requests().await.expect("recording");
     assert_eq!(requests.len(), 2, "a 503 must leave the budget untouched");
 }
+
+fn note_with_code<'a>(body: &'a Value, code: &str) -> Option<&'a Value> {
+    body.pointer("/structuredContent/notes")
+        .and_then(Value::as_array)
+        .and_then(|notes| {
+            notes
+                .iter()
+                .find(|note| note.get("code").and_then(Value::as_str) == Some(code))
+        })
+}
+
+fn note_text<'a>(note: &'a Value, field: &str) -> &'a str {
+    note.get(field).and_then(Value::as_str).unwrap_or_default()
+}
+
+fn organic_page(count: usize) -> Value {
+    let organic: Vec<Value> = (1..=count)
+        .map(|position| {
+            json!({
+                "title": format!("result {position}"),
+                "link": format!("https://example.org/{position}"),
+                "position": position
+            })
+        })
+        .collect();
+    json!({ "organic": organic, "credits": 1 })
+}
+
+#[tokio::test]
+async fn a_raised_result_count_is_named_in_a_note() {
+    let server = serve(
+        "POST",
+        "/search",
+        ResponseTemplate::new(200).set_body_json(organic_page(3)),
+    )
+    .await;
+    let ctx = context("note-adjusted", &server.uri(), 0);
+    let value = call(&ctx, "search", json!({"q": "apple", "num": 5})).await;
+    let note = note_with_code(&value, "input_adjusted").expect("an input_adjusted note");
+    let message = note_text(note, "message");
+    assert!(
+        message.contains("num") && message.contains("10"),
+        "{message}"
+    );
+    assert!(!note_text(note, "nextStep").is_empty(), "{note}");
+    let text = value
+        .pointer("/content/0/text")
+        .and_then(Value::as_str)
+        .expect("summary");
+    assert!(text.contains(message), "{text}");
+    let requests = server.received_requests().await.expect("recording");
+    let sent: Value = serde_json::from_slice(&requests[0].body).expect("sent body");
+    assert_eq!(sent["num"], 10);
+}
+
+#[tokio::test]
+async fn a_full_page_names_the_next_page_and_its_price() {
+    let server = serve(
+        "POST",
+        "/search",
+        ResponseTemplate::new(200).set_body_json(organic_page(10)),
+    )
+    .await;
+    let ctx = context("note-next-page", &server.uri(), 0);
+    let full = call(&ctx, "search", json!({"q": "apple", "resolveLinks": false})).await;
+    let note = note_with_code(&full, "next_page").expect("a next_page note");
+    let next_step = note_text(note, "nextStep");
+    assert!(next_step.contains("page 2"), "{next_step}");
+    assert!(next_step.contains("1 credit"), "{next_step}");
+
+    let short = serve(
+        "POST",
+        "/search",
+        ResponseTemplate::new(200).set_body_json(organic_page(4)),
+    )
+    .await;
+    let ctx = context("note-short-page", &short.uri(), 0);
+    let partial = call(&ctx, "search", json!({"q": "apple", "resolveLinks": false})).await;
+    assert!(note_with_code(&partial, "next_page").is_none(), "{partial}");
+}
+
+#[tokio::test]
+async fn a_scrape_read_on_from_its_offset_is_served_from_memory_for_free() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(json!({"markdown": "0123456789abcdefghij", "credits": 2})),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
+    let ctx = context("scrape-offset", &server.uri(), 0);
+    let first = call(
+        &ctx,
+        "scrape",
+        json!({"url": "https://example.org/long", "maxChars": 8}),
+    )
+    .await;
+    let body = first.get("structuredContent").expect("structured content");
+    assert_eq!(body["markdown"], "01234567", "{body}");
+    assert_eq!(body["nextOffset"], 8, "{body}");
+    assert_eq!(
+        body.pointer("/cost/credits").and_then(Value::as_u64),
+        Some(2)
+    );
+    let note = note_with_code(&first, "page_text_cut").expect("a page_text_cut note");
+    assert!(note_text(note, "message").contains("8"), "{note}");
+    assert!(note_text(note, "nextStep").contains("offset 8"), "{note}");
+
+    let second = call(
+        &ctx,
+        "scrape",
+        json!({"url": "https://example.org/long", "maxChars": 8, "offset": 8}),
+    )
+    .await;
+    let body = second.get("structuredContent").expect("structured content");
+    assert_eq!(body["markdown"], "89abcdef", "{body}");
+    assert_eq!(body["nextOffset"], 16, "{body}");
+    assert_eq!(
+        body.pointer("/cost/credits").and_then(Value::as_u64),
+        Some(0)
+    );
+    assert_eq!(
+        body.pointer("/cost/cacheHit").and_then(Value::as_bool),
+        Some(true)
+    );
+
+    let last = call(
+        &ctx,
+        "scrape",
+        json!({"url": "https://example.org/long", "maxChars": 8, "offset": 16}),
+    )
+    .await;
+    let body = last.get("structuredContent").expect("structured content");
+    assert_eq!(body["markdown"], "ghij", "{body}");
+    assert!(body.get("nextOffset").is_none(), "{body}");
+    assert!(note_with_code(&last, "page_text_cut").is_none(), "{last}");
+
+    let usage = call(&ctx, "usage", json!({})).await;
+    assert_eq!(usage.pointer("/structuredContent/credits"), Some(&json!(2)));
+    assert_eq!(
+        usage.pointer("/structuredContent/cacheHits"),
+        Some(&json!(2))
+    );
+}
+
+#[tokio::test]
+async fn a_shaped_query_reaches_serper_as_one_operator_string() {
+    let server = serve(
+        "POST",
+        "/news",
+        ResponseTemplate::new(200).set_body_json(json!({"news": []})),
+    )
+    .await;
+    let ctx = context("query-shaping", &server.uri(), 0);
+    let value = call(
+        &ctx,
+        "news",
+        json!({
+            "q": "rate cut",
+            "exactPhrases": ["central bank"],
+            "sites": ["reuters.com"],
+            "publishedAfter": "2026-01-01"
+        }),
+    )
+    .await;
+    assert_eq!(value.get("isError"), Some(&Value::Bool(false)), "{value}");
+    let requests = server.received_requests().await.expect("recording");
+    let sent: Value = serde_json::from_slice(&requests[0].body).expect("sent body");
+    assert_eq!(
+        sent["q"],
+        "rate cut \"central bank\" site:reuters.com after:2026-01-01"
+    );
+
+    let refused = call(&ctx, "news", json!({"q": "x", "filetypes": ["exe"]})).await;
+    assert_eq!(error_code(&refused), Some("ownserp.bad_request"));
+}
+
+#[tokio::test]
+async fn places_maps_and_shopping_refuse_a_query_shaping_argument_before_any_request() {
+    for (route, tool) in [
+        ("/places", "places"),
+        ("/maps", "maps"),
+        ("/shopping", "shopping"),
+    ] {
+        let server = serve(
+            "POST",
+            route,
+            ResponseTemplate::new(200).set_body_json(json!({})),
+        )
+        .await;
+        let ctx = context(&format!("plain{tool}"), &server.uri(), 0);
+        let refused = call(&ctx, tool, json!({"q": "coffee", "sites": ["example.com"]})).await;
+        assert_eq!(
+            error_code(&refused),
+            Some("ownserp.bad_request"),
+            "{tool}: {refused}"
+        );
+        assert!(
+            error_message(&refused).contains("sites"),
+            "{tool}: {refused}"
+        );
+        let requests = server.received_requests().await.expect("recording");
+        assert!(requests.is_empty(), "{tool} sent a request");
+    }
+}
+
+#[tokio::test]
+async fn an_unbilled_service_outage_offers_a_timed_retry_and_a_gateway_failure_does_not() {
+    let unavailable = serve(
+        "POST",
+        "/search",
+        ResponseTemplate::new(503).set_body_json(json!({"message": "unavailable"})),
+    )
+    .await;
+    let ctx = context("retry-503", &unavailable.uri(), 0);
+    let failed = call(&ctx, "search", json!({"q": "x"})).await;
+    let calls = failed
+        .pointer("/structuredContent/nextCalls")
+        .and_then(Value::as_array)
+        .expect("nextCalls");
+    let retry = calls
+        .iter()
+        .find(|entry| entry.get("afterSecs").is_some())
+        .expect("a 503 carries a timed retry");
+    assert_eq!(retry["tool"], "search");
+    assert_eq!(retry["arguments"], json!({"q": "x"}));
+    assert_eq!(
+        failed.pointer("/structuredContent/upstreamStatus"),
+        Some(&json!(503))
+    );
+
+    let gateway = serve(
+        "POST",
+        "/search",
+        ResponseTemplate::new(502).set_body_json(json!({"message": "bad gateway"})),
+    )
+    .await;
+    let ctx = context("retry-502", &gateway.uri(), 0);
+    let failed = call(&ctx, "search", json!({"q": "x"})).await;
+    let calls = failed
+        .pointer("/structuredContent/nextCalls")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    assert!(
+        calls.iter().all(|entry| entry.get("afterSecs").is_none()),
+        "{failed}"
+    );
+    assert_eq!(calls[0]["tool"], "usage", "{failed}");
+    assert_eq!(
+        failed.pointer("/structuredContent/upstreamStatus"),
+        Some(&json!(502))
+    );
+}
+
+#[tokio::test]
+async fn usage_reports_the_server_version_and_the_failed_calls() {
+    let server = serve(
+        "POST",
+        "/search",
+        ResponseTemplate::new(400).set_body_json(json!({"message": "bad"})),
+    )
+    .await;
+    let ctx = context("usage-errors", &server.uri(), 0);
+    let failed = call(&ctx, "search", json!({"q": "x"})).await;
+    assert_eq!(error_code(&failed), Some("ownserp.bad_request"));
+    let usage = call(&ctx, "usage", json!({})).await;
+    assert_eq!(
+        usage.pointer("/structuredContent/version"),
+        Some(&json!(ownserp_core::VERSION))
+    );
+    assert_eq!(
+        usage.pointer("/structuredContent/errorCount"),
+        Some(&json!(1))
+    );
+}

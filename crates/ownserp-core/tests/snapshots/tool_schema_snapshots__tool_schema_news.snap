@@ -43,6 +43,9 @@ expression: contract
       "q": {
         "description": "Search query, 1 to 2048 characters.",
         "type": "string",
+        "examples": [
+          "apple inc"
+        ],
         "minLength": 1,
         "maxLength": 2048
       },
@@ -67,7 +70,7 @@ expression: contract
         "default": null
       },
       "num": {
-        "description": "Number of results to ask for, 1 to 100; a count below 10 is raised to 10 because the price is the same; web search defaults to 10.",
+        "description": "Number of results; a number below 10 is raised to 10, which costs the same.",
         "type": [
           "integer",
           "null"
@@ -108,7 +111,7 @@ expression: contract
         "default": null
       },
       "resolveLinks": {
-        "description": "Set false to keep Google redirect links as sent; the server setting decides by default.",
+        "description": "Set false to keep Google redirect links; the server setting decides by default.",
         "type": [
           "boolean",
           "null"
@@ -116,17 +119,20 @@ expression: contract
         "default": null
       },
       "location": {
-        "description": "Location name from the locations tool, such as Dhaka, Bangladesh; up to 256 characters.",
+        "description": "Location name from the locations tool.",
         "type": [
           "string",
           "null"
+        ],
+        "examples": [
+          "Dhaka, Bangladesh"
         ],
         "minLength": 1,
         "maxLength": 256,
         "default": null
       },
       "ll": {
-        "description": "Map viewport as @latitude,longitude,zoomz with zoom 1 to 21, such as @40.75,-73.98,14z.",
+        "description": "Map viewport as @lat,lng,zoomz with zoom 1 to 21.",
         "anyOf": [
           {
             "$ref": "#/$defs/MapViewport"
@@ -135,10 +141,135 @@ expression: contract
             "type": "null"
           }
         ],
+        "examples": [
+          "@40.75,-73.98,14z"
+        ],
+        "default": null
+      },
+      "exactPhrases": {
+        "description": "Exact phrases, added as \"phrase\".",
+        "type": [
+          "array",
+          "null"
+        ],
+        "items": {
+          "type": "string"
+        },
+        "maxItems": 32,
+        "default": null
+      },
+      "anyWords": {
+        "description": "Any of these words, added as (a OR b).",
+        "type": [
+          "array",
+          "null"
+        ],
+        "items": {
+          "type": "string"
+        },
+        "maxItems": 32,
+        "default": null
+      },
+      "excludeWords": {
+        "description": "Words to leave out, added as -word.",
+        "type": [
+          "array",
+          "null"
+        ],
+        "items": {
+          "type": "string"
+        },
+        "maxItems": 32,
+        "default": null
+      },
+      "sites": {
+        "description": "Hosts to search within, added as site:host.",
+        "type": [
+          "array",
+          "null"
+        ],
+        "items": {
+          "type": "string"
+        },
+        "maxItems": 32,
+        "default": null
+      },
+      "excludeSites": {
+        "description": "Hosts to leave out, added as -site:host.",
+        "type": [
+          "array",
+          "null"
+        ],
+        "items": {
+          "type": "string"
+        },
+        "maxItems": 32,
+        "default": null
+      },
+      "filetypes": {
+        "description": "File types, added as filetype:pdf; pdf, doc, docx, xls, xlsx, ppt, pptx, odt, ods, odp, rtf, txt, csv, xml, kml, kmz, ps, tex, or svg.",
+        "type": [
+          "array",
+          "null"
+        ],
+        "items": {
+          "type": "string"
+        },
+        "maxItems": 32,
+        "default": null
+      },
+      "titleTerms": {
+        "description": "Title words, added as intitle:word.",
+        "type": [
+          "array",
+          "null"
+        ],
+        "items": {
+          "type": "string"
+        },
+        "maxItems": 32,
+        "default": null
+      },
+      "urlTerms": {
+        "description": "URL words, added as inurl:word.",
+        "type": [
+          "array",
+          "null"
+        ],
+        "items": {
+          "type": "string"
+        },
+        "maxItems": 32,
+        "default": null
+      },
+      "publishedAfter": {
+        "description": "Earliest date, YYYY-MM-DD, added as after:date; it replaces the default time window.",
+        "type": [
+          "string",
+          "null"
+        ],
+        "examples": [
+          "2026-01-01"
+        ],
+        "minLength": 10,
+        "maxLength": 10,
+        "default": null
+      },
+      "publishedBefore": {
+        "description": "Latest date, YYYY-MM-DD, added as before:date; it replaces the default time window.",
+        "type": [
+          "string",
+          "null"
+        ],
+        "examples": [
+          "2026-06-30"
+        ],
+        "minLength": 10,
+        "maxLength": 10,
         "default": null
       },
       "fields": {
-        "description": "How much of each result to return: minimal, standard (the default), or full.",
+        "description": "How much of each result to return; standard by default.",
         "anyOf": [
           {
             "$ref": "#/$defs/Preset"
@@ -150,7 +281,7 @@ expression: contract
         "default": null
       },
       "resultText": {
-        "description": "Text part of the answer: summary, a one-line default, or full, the whole JSON.",
+        "description": "Answer text: summary, one line and the default, or full JSON.",
         "anyOf": [
           {
             "$ref": "#/$defs/TextMode"
@@ -272,6 +403,25 @@ expression: contract
           "credits",
           "sessionCredits"
         ]
+      },
+      "Note": {
+        "type": "object",
+        "properties": {
+          "code": {
+            "type": "string"
+          },
+          "message": {
+            "type": "string"
+          },
+          "nextStep": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "code",
+          "message",
+          "nextStep"
+        ]
       }
     },
     "type": "object",
@@ -295,6 +445,12 @@ expression: contract
       "truncated": {
         "type": "boolean",
         "default": false
+      },
+      "notes": {
+        "type": "array",
+        "items": {
+          "$ref": "#/$defs/Note"
+        }
       }
     }
   }

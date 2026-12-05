@@ -1,25 +1,62 @@
 use serde_json::{Map, Value, json};
 
+use crate::cost::SCRAPE_RESERVATION_CREDITS;
 use crate::error::Error;
 use crate::tools::specs::{STATUS_TOOL, ToolKind, ToolSpec, USAGE_TOOL};
 
 const MAX_NEXT_CALLS: usize = 3;
 const SMALLER_RESULT_COUNT: u8 = 10;
+const DEFAULT_RETRY_AFTER_SECS: u64 = 5;
 
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct NextCall {
     pub(crate) tool: &'static str,
     pub(crate) arguments: Value,
     pub(crate) reason: String,
+    pub(crate) after_secs: Option<u64>,
 }
 
 impl NextCall {
     pub(crate) fn to_value(&self) -> Value {
-        json!({
+        let mut call = json!({
             "tool": self.tool,
             "arguments": self.arguments,
             "reason": self.reason,
-        })
+        });
+        if let Some(seconds) = self.after_secs
+            && let Some(object) = call.as_object_mut()
+        {
+            object.insert("afterSecs".to_owned(), json!(seconds));
+        }
+        call
+    }
+}
+
+pub(crate) fn retry_call(
+    spec: &ToolSpec,
+    arguments: Option<&Map<String, Value>>,
+    error: &Error,
+) -> Option<NextCall> {
+    if !retry_is_free(error) {
+        return None;
+    }
+    let after_secs = error.retry_after_secs().unwrap_or(DEFAULT_RETRY_AFTER_SECS);
+    Some(NextCall {
+        tool: spec.name,
+        arguments: Value::Object(arguments.cloned().unwrap_or_default()),
+        reason: format!(
+            "The failed call was not billed: send the same call again after {after_secs} seconds."
+        ),
+        after_secs: Some(after_secs),
+    })
+}
+
+fn retry_is_free(error: &Error) -> bool {
+    match error {
+        Error::RateLimited { .. } | Error::ConnectFailed { .. } => true,
+        Error::Upstream { status, .. } => matches!(status, 429 | 500 | 503),
+        Error::Refused { code, .. } => *code == crate::error::code::BUSY,
+        _ => false,
     }
 }
 
@@ -36,6 +73,7 @@ pub(crate) fn next_calls(
                 "Free: shows the credits spent and the budget left.",
             ));
             calls.extend(smaller_result_count(spec, arguments));
+            calls.extend(fewer_page_reads(spec, arguments));
         }
         Error::CreditsExhausted { .. } => calls.extend(status_check(
             spec,
@@ -68,6 +106,7 @@ fn usage_check(spec: &ToolSpec, reason: &str) -> Option<NextCall> {
         tool: USAGE_TOOL,
         arguments: json!({}),
         reason: reason.to_owned(),
+        after_secs: None,
     })
 }
 
@@ -76,6 +115,7 @@ fn status_check(spec: &ToolSpec, reason: &str) -> Option<NextCall> {
         tool: STATUS_TOOL,
         arguments: json!({}),
         reason: reason.to_owned(),
+        after_secs: None,
     })
 }
 
@@ -105,6 +145,28 @@ fn smaller_result_count(
         reason: format!(
             "Asks for {SMALLER_RESULT_COUNT} results, which costs {smaller} credits instead of {current}."
         ),
+        after_secs: None,
+    })
+}
+
+fn fewer_page_reads(spec: &ToolSpec, arguments: Option<&Map<String, Value>>) -> Option<NextCall> {
+    if spec.kind != ToolKind::Research {
+        return None;
+    }
+    let arguments = arguments?;
+    if arguments.get("maxPages").and_then(Value::as_u64) == Some(0) {
+        return None;
+    }
+    let mut retry = arguments.clone();
+    retry.insert("maxPages".to_owned(), json!(0));
+    retry.remove("isPlanOnly");
+    Some(NextCall {
+        tool: spec.name,
+        arguments: Value::Object(retry),
+        reason: format!(
+            "Runs the searches without page reads, which reserve {SCRAPE_RESERVATION_CREDITS} credits each."
+        ),
+        after_secs: None,
     })
 }
 
@@ -219,6 +281,123 @@ mod tests {
         }
         let usage = find("usage").expect("usage spec");
         assert!(next_calls(usage, None, &Error::DeadlineExceeded).is_empty());
+    }
+
+    #[test]
+    fn an_unbilled_retryable_failure_offers_the_same_call_after_a_wait() {
+        let search = find("search").expect("search spec");
+        let asked = arguments(json!({"q": "apple", "num": 20}));
+        let unavailable = Error::Upstream {
+            status: 503,
+            message: String::new(),
+        };
+        let retry = retry_call(search, Some(&asked), &unavailable).expect("a 503 is retried");
+        assert_eq!(retry.tool, "search");
+        assert_eq!(retry.arguments, Value::Object(asked.clone()));
+        assert_eq!(retry.after_secs, Some(DEFAULT_RETRY_AFTER_SECS));
+        assert_eq!(
+            retry.to_value().get("afterSecs").and_then(Value::as_u64),
+            Some(DEFAULT_RETRY_AFTER_SECS)
+        );
+        let busy = Error::Refused {
+            code: "ownserp.busy",
+            message: "busy".to_owned(),
+            remedy: "Retry after one second.",
+        };
+        let waited = retry_call(search, None, &busy).expect("busy is retried");
+        assert_eq!(waited.after_secs, Some(1));
+        assert_eq!(waited.arguments, json!({}));
+        for free in [
+            Error::RateLimited {
+                message: String::new(),
+            },
+            Error::connect_failed(std::io::Error::other("refused")),
+            Error::Upstream {
+                status: 429,
+                message: String::new(),
+            },
+            Error::Upstream {
+                status: 500,
+                message: String::new(),
+            },
+        ] {
+            assert!(retry_call(search, None, &free).is_some(), "{free:?}");
+        }
+    }
+
+    #[test]
+    fn a_rate_limit_retry_waits_as_long_as_the_error_says() {
+        let search = find("search").expect("search spec");
+        for limited in [
+            Error::RateLimited {
+                message: String::new(),
+            },
+            Error::Upstream {
+                status: 429,
+                message: String::new(),
+            },
+        ] {
+            let retry = retry_call(search, None, &limited).expect("a rate limit is retried");
+            assert_eq!(retry.after_secs, limited.retry_after_secs(), "{limited:?}");
+            assert_eq!(retry.after_secs, Some(60), "{limited:?}");
+        }
+    }
+
+    #[test]
+    fn a_billed_or_final_failure_offers_no_retry() {
+        let search = find("search").expect("search spec");
+        for error in [
+            Error::Upstream {
+                status: 502,
+                message: String::new(),
+            },
+            Error::Upstream {
+                status: 504,
+                message: String::new(),
+            },
+            Error::Upstream {
+                status: 401,
+                message: String::new(),
+            },
+            Error::network("calling Serper", std::io::Error::other("reset")),
+            Error::DeadlineExceeded,
+            Error::Cancelled,
+            Error::BudgetRefused("2 credits".to_owned()),
+            Error::InvalidArgs("q".to_owned()),
+            Error::CreditsExhausted {
+                message: String::new(),
+            },
+        ] {
+            assert!(retry_call(search, None, &error).is_none(), "{error:?}");
+        }
+        let gateway = Error::Upstream {
+            status: 502,
+            message: String::new(),
+        };
+        assert!(
+            next_calls(search, None, &gateway)
+                .iter()
+                .all(|call| call.after_secs.is_none())
+        );
+    }
+
+    #[test]
+    fn a_refused_research_run_offers_usage_and_a_run_without_page_reads() {
+        let research = find("research").expect("research spec");
+        let refused = Error::BudgetRefused("10 credits".to_owned());
+        let asked = arguments(json!({"question": "tides", "effort": "deep", "isPlanOnly": false}));
+        let calls = next_calls(research, Some(&asked), &refused);
+        assert_eq!(tools(&calls), vec!["usage", "research"]);
+        let retry = calls.get(1).expect("retry");
+        assert_eq!(
+            retry.arguments,
+            json!({"question": "tides", "effort": "deep", "maxPages": 0})
+        );
+        let without_reads = arguments(json!({"question": "tides", "maxPages": 0}));
+        assert_eq!(
+            tools(&next_calls(research, Some(&without_reads), &refused)),
+            vec!["usage"]
+        );
     }
 
     #[test]

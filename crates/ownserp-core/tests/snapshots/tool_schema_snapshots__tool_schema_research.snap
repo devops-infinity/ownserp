@@ -1,0 +1,686 @@
+---
+source: crates/ownserp-core/tests/tool_schema_snapshots.rs
+expression: contract
+---
+{
+  "inputSchema": {
+    "required": [
+      "question"
+    ],
+    "$defs": {
+      "ResearchEffort": {
+        "type": "string",
+        "enum": [
+          "quick",
+          "standard",
+          "deep"
+        ]
+      },
+      "ResearchAngle": {
+        "type": "string",
+        "enum": [
+          "search",
+          "news",
+          "scholar",
+          "patents",
+          "videos"
+        ]
+      },
+      "Preset": {
+        "type": "string",
+        "enum": [
+          "minimal",
+          "standard",
+          "full"
+        ]
+      },
+      "TextMode": {
+        "type": "string",
+        "enum": [
+          "summary",
+          "full"
+        ]
+      }
+    },
+    "type": "object",
+    "properties": {
+      "question": {
+        "description": "Question to research, 1 to 2048 characters; its words pick the search angles.",
+        "type": "string",
+        "examples": [
+          "what did recent papers find about transformer attention"
+        ],
+        "minLength": 1,
+        "maxLength": 2048
+      },
+      "effort": {
+        "description": "quick, standard (the default), or deep: 1, 2, or 3 search angles and 3, 6, or 10 page reads.",
+        "anyOf": [
+          {
+            "$ref": "#/$defs/ResearchEffort"
+          },
+          {
+            "type": "null"
+          }
+        ],
+        "default": null
+      },
+      "angles": {
+        "description": "Endpoints to search, 1 to 4 of search, news, scholar, patents, or videos; they replace the angles the effort and the question words pick.",
+        "type": [
+          "array",
+          "null"
+        ],
+        "items": {
+          "$ref": "#/$defs/ResearchAngle"
+        },
+        "minItems": 1,
+        "maxItems": 4,
+        "default": null
+      },
+      "maxPages": {
+        "description": "Pages to read through scrape, 0 to 10; the effort sets it when not given. Each read reserves 10 credits and usually costs 2.",
+        "type": [
+          "integer",
+          "null"
+        ],
+        "format": "uint8",
+        "minimum": 0,
+        "maximum": 10,
+        "default": null
+      },
+      "maxSources": {
+        "description": "Most sources to return, 1 to 30; 15 when not set.",
+        "type": [
+          "integer",
+          "null"
+        ],
+        "format": "uint8",
+        "minimum": 1,
+        "maximum": 30,
+        "default": null
+      },
+      "gl": {
+        "description": "Two-letter country code the results come from; us when not set.",
+        "type": [
+          "string",
+          "null"
+        ],
+        "minLength": 2,
+        "maxLength": 2,
+        "default": null
+      },
+      "hl": {
+        "description": "Language code for the results, such as fil or pt-br; en when not set.",
+        "type": [
+          "string",
+          "null"
+        ],
+        "minLength": 2,
+        "maxLength": 7,
+        "default": null
+      },
+      "exactPhrases": {
+        "description": "Exact phrases, added as \"phrase\".",
+        "type": [
+          "array",
+          "null"
+        ],
+        "items": {
+          "type": "string"
+        },
+        "maxItems": 32,
+        "default": null
+      },
+      "anyWords": {
+        "description": "Any of these words, added as (a OR b).",
+        "type": [
+          "array",
+          "null"
+        ],
+        "items": {
+          "type": "string"
+        },
+        "maxItems": 32,
+        "default": null
+      },
+      "excludeWords": {
+        "description": "Words to leave out, added as -word.",
+        "type": [
+          "array",
+          "null"
+        ],
+        "items": {
+          "type": "string"
+        },
+        "maxItems": 32,
+        "default": null
+      },
+      "sites": {
+        "description": "Hosts to search within, added as site:host.",
+        "type": [
+          "array",
+          "null"
+        ],
+        "items": {
+          "type": "string"
+        },
+        "maxItems": 32,
+        "default": null
+      },
+      "excludeSites": {
+        "description": "Hosts to leave out, added as -site:host.",
+        "type": [
+          "array",
+          "null"
+        ],
+        "items": {
+          "type": "string"
+        },
+        "maxItems": 32,
+        "default": null
+      },
+      "filetypes": {
+        "description": "File types, added as filetype:pdf; pdf, doc, docx, xls, xlsx, ppt, pptx, odt, ods, odp, rtf, txt, csv, xml, kml, kmz, ps, tex, or svg.",
+        "type": [
+          "array",
+          "null"
+        ],
+        "items": {
+          "type": "string"
+        },
+        "maxItems": 32,
+        "default": null
+      },
+      "titleTerms": {
+        "description": "Title words, added as intitle:word.",
+        "type": [
+          "array",
+          "null"
+        ],
+        "items": {
+          "type": "string"
+        },
+        "maxItems": 32,
+        "default": null
+      },
+      "urlTerms": {
+        "description": "URL words, added as inurl:word.",
+        "type": [
+          "array",
+          "null"
+        ],
+        "items": {
+          "type": "string"
+        },
+        "maxItems": 32,
+        "default": null
+      },
+      "publishedAfter": {
+        "description": "Earliest date, YYYY-MM-DD, added as after:date; it replaces the default time window.",
+        "type": [
+          "string",
+          "null"
+        ],
+        "examples": [
+          "2026-01-01"
+        ],
+        "minLength": 10,
+        "maxLength": 10,
+        "default": null
+      },
+      "publishedBefore": {
+        "description": "Latest date, YYYY-MM-DD, added as before:date; it replaces the default time window.",
+        "type": [
+          "string",
+          "null"
+        ],
+        "examples": [
+          "2026-06-30"
+        ],
+        "minLength": 10,
+        "maxLength": 10,
+        "default": null
+      },
+      "isPlanOnly": {
+        "description": "Set true to return the plan and its credit estimate without any paid call.",
+        "type": [
+          "boolean",
+          "null"
+        ],
+        "default": null
+      },
+      "fields": {
+        "description": "How much of each result to return; standard by default.",
+        "anyOf": [
+          {
+            "$ref": "#/$defs/Preset"
+          },
+          {
+            "type": "null"
+          }
+        ],
+        "default": null
+      },
+      "resultText": {
+        "description": "Answer text: summary, one line and the default, or full JSON.",
+        "anyOf": [
+          {
+            "$ref": "#/$defs/TextMode"
+          },
+          {
+            "type": "null"
+          }
+        ],
+        "default": null
+      }
+    },
+    "additionalProperties": false
+  },
+  "outputSchema": {
+    "required": [
+      "question",
+      "isPlanOnly",
+      "plan",
+      "nextCalls",
+      "cost",
+      "truncated"
+    ],
+    "$defs": {
+      "ResearchPlan": {
+        "type": "object",
+        "properties": {
+          "effort": {
+            "$ref": "#/$defs/ResearchEffort"
+          },
+          "angles": {
+            "type": "array",
+            "items": {
+              "$ref": "#/$defs/PlannedAngle"
+            }
+          },
+          "resultsPerAngle": {
+            "type": "integer",
+            "format": "uint8",
+            "minimum": 0,
+            "maximum": 255
+          },
+          "maxPages": {
+            "type": "integer",
+            "format": "uint8",
+            "minimum": 0,
+            "maximum": 255
+          },
+          "maxSources": {
+            "type": "integer",
+            "format": "uint8",
+            "minimum": 0,
+            "maximum": 255
+          },
+          "usualCredits": {
+            "type": "integer",
+            "format": "uint32",
+            "minimum": 0
+          },
+          "reservedCredits": {
+            "type": "integer",
+            "format": "uint32",
+            "minimum": 0
+          }
+        },
+        "required": [
+          "effort",
+          "angles",
+          "resultsPerAngle",
+          "maxPages",
+          "maxSources",
+          "usualCredits",
+          "reservedCredits"
+        ]
+      },
+      "ResearchEffort": {
+        "type": "string",
+        "enum": [
+          "quick",
+          "standard",
+          "deep"
+        ]
+      },
+      "PlannedAngle": {
+        "type": "object",
+        "properties": {
+          "endpoint": {
+            "$ref": "#/$defs/ResearchAngle"
+          },
+          "reason": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "endpoint",
+          "reason"
+        ]
+      },
+      "ResearchAngle": {
+        "type": "string",
+        "enum": [
+          "search",
+          "news",
+          "scholar",
+          "patents",
+          "videos"
+        ]
+      },
+      "ResearchSource": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "url": {
+            "type": "string"
+          },
+          "title": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "endpoint": {
+            "$ref": "#/$defs/ResearchAngle"
+          },
+          "date": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "snippet": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "page": {
+            "$ref": "#/$defs/PageState"
+          },
+          "passages": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "foundBy": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "$ref": "#/$defs/ResearchAngle"
+            }
+          }
+        },
+        "required": [
+          "id",
+          "url",
+          "endpoint",
+          "page"
+        ]
+      },
+      "PageState": {
+        "type": "string",
+        "enum": [
+          "read",
+          "failed",
+          "notRead"
+        ]
+      },
+      "ResearchCoverage": {
+        "type": "object",
+        "properties": {
+          "anglesPlanned": {
+            "type": "integer",
+            "format": "uint",
+            "minimum": 0
+          },
+          "anglesAnswered": {
+            "type": "integer",
+            "format": "uint",
+            "minimum": 0
+          },
+          "anglesFailed": {
+            "type": "integer",
+            "format": "uint",
+            "minimum": 0
+          },
+          "resultsSeen": {
+            "type": "integer",
+            "format": "uint",
+            "minimum": 0
+          },
+          "distinctSources": {
+            "type": "integer",
+            "format": "uint",
+            "minimum": 0
+          },
+          "keptSources": {
+            "type": "integer",
+            "format": "uint",
+            "minimum": 0
+          },
+          "filteredOut": {
+            "type": "integer",
+            "format": "uint",
+            "minimum": 0
+          },
+          "hosts": {
+            "type": "integer",
+            "format": "uint",
+            "minimum": 0
+          },
+          "datedSources": {
+            "type": "integer",
+            "format": "uint",
+            "minimum": 0
+          },
+          "pagesRead": {
+            "type": "integer",
+            "format": "uint",
+            "minimum": 0
+          },
+          "pagesFailed": {
+            "type": "integer",
+            "format": "uint",
+            "minimum": 0
+          },
+          "pagesWithPassages": {
+            "type": "integer",
+            "format": "uint",
+            "minimum": 0
+          }
+        },
+        "required": [
+          "anglesPlanned",
+          "anglesAnswered",
+          "anglesFailed",
+          "resultsSeen",
+          "distinctSources",
+          "keptSources",
+          "filteredOut",
+          "hosts",
+          "datedSources",
+          "pagesRead",
+          "pagesFailed",
+          "pagesWithPassages"
+        ]
+      },
+      "Assessment": {
+        "type": "object",
+        "properties": {
+          "verdict": {
+            "$ref": "#/$defs/Verdict"
+          },
+          "reasons": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          }
+        },
+        "required": [
+          "verdict",
+          "reasons"
+        ]
+      },
+      "Verdict": {
+        "type": "string",
+        "enum": [
+          "empty",
+          "thin",
+          "sufficient"
+        ]
+      },
+      "ResearchNextCall": {
+        "type": "object",
+        "properties": {
+          "tool": {
+            "type": "string"
+          },
+          "arguments": true,
+          "reason": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "tool",
+          "arguments",
+          "reason"
+        ]
+      },
+      "CostInfo": {
+        "type": "object",
+        "properties": {
+          "credits": {
+            "type": "integer",
+            "format": "uint32",
+            "minimum": 0
+          },
+          "usd": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "format": "double"
+          },
+          "sessionCredits": {
+            "type": "integer",
+            "format": "uint64",
+            "minimum": 0
+          },
+          "sessionUsd": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "format": "double"
+          },
+          "cacheHit": {
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "cachedAgeSecs": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "uint64",
+            "minimum": 0
+          }
+        },
+        "required": [
+          "credits",
+          "sessionCredits"
+        ]
+      },
+      "Note": {
+        "type": "object",
+        "properties": {
+          "code": {
+            "type": "string"
+          },
+          "message": {
+            "type": "string"
+          },
+          "nextStep": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "code",
+          "message",
+          "nextStep"
+        ]
+      }
+    },
+    "type": "object",
+    "properties": {
+      "question": {
+        "type": "string"
+      },
+      "isPlanOnly": {
+        "type": "boolean"
+      },
+      "plan": {
+        "$ref": "#/$defs/ResearchPlan"
+      },
+      "sources": {
+        "type": "array",
+        "items": {
+          "$ref": "#/$defs/ResearchSource"
+        }
+      },
+      "coverage": {
+        "anyOf": [
+          {
+            "$ref": "#/$defs/ResearchCoverage"
+          },
+          {
+            "type": "null"
+          }
+        ]
+      },
+      "assessment": {
+        "anyOf": [
+          {
+            "$ref": "#/$defs/Assessment"
+          },
+          {
+            "type": "null"
+          }
+        ]
+      },
+      "nextCalls": {
+        "type": "array",
+        "items": {
+          "$ref": "#/$defs/ResearchNextCall"
+        },
+        "default": []
+      },
+      "cost": {
+        "$ref": "#/$defs/CostInfo"
+      },
+      "truncated": {
+        "type": "boolean",
+        "default": false
+      },
+      "notes": {
+        "type": "array",
+        "items": {
+          "$ref": "#/$defs/Note"
+        }
+      }
+    }
+  }
+}

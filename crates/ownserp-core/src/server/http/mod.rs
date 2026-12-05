@@ -30,6 +30,7 @@ use tokio_util::sync::CancellationToken;
 use tower_http::timeout::RequestBodyDeadlineLayer;
 
 use super::{Metrics, OwnserpHandler, lock, rest, shutdown_signal};
+use crate::caller_policy::CallerPolicy;
 use crate::client::call_deadline;
 use crate::config::{Settings, bind_is_loopback, spend_cap_problem};
 use crate::error::{Error, Result, code};
@@ -100,6 +101,13 @@ pub(super) struct HttpState {
     request_deadline: Duration,
     body_deadline: Duration,
     pub(super) handler: OwnserpHandler,
+}
+
+impl HttpState {
+    pub(super) fn requires_token(&self) -> bool {
+        let view = self.credentials.store_view(self.clock.now());
+        self.credentials.enforced(view.as_ref())
+    }
 }
 
 #[derive(Clone)]
@@ -376,8 +384,16 @@ async fn start_handler(settings: &Settings) -> Result<OwnserpHandler> {
     if let Some(refusal) = joined_refusal(settings.http_refusals()) {
         return Err(refusal);
     }
+    let loading = settings.clone();
+    let callers = tokio::task::spawn_blocking(move || CallerPolicy::load(&loading))
+        .await
+        .map_err(|error| Error::Io {
+            context: "loading the caller policy",
+            source: std::io::Error::other(error),
+        })??;
     let request_deadline = call_deadline(settings.request_timeout_secs());
-    OwnserpHandler::start(settings.clone(), request_deadline).await
+    let handler = OwnserpHandler::start(settings.clone(), request_deadline).await?;
+    Ok(handler.with_callers(callers))
 }
 
 fn joined_refusal(refusals: Vec<Error>) -> Option<Error> {
@@ -1730,5 +1746,36 @@ mod tests {
             stopping.elapsed()
         );
         assert_eq!(ledger_rows(&ledger).len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_caller_policy_naming_an_unknown_caller_refuses_startup() {
+        let scratch = ScratchDir::new("policy-startup");
+        let policy = r#"{"callers": {"gamma": {"callsPerDay": 5}}}"#;
+        crate::caller_policy::write_policy(&scratch, policy);
+        let store = scratch.join("tokens.json");
+        let tokens = format!("alpha:{ALPHA}");
+        let env = [
+            ("OWNSERP_BEARER_TOKENS", tokens.as_str()),
+            ("OWNSERP_TOKEN_STORE", store.to_str().expect("utf-8 path")),
+        ];
+        let settings = test_settings(&scratch, &env, false);
+        let error = start_handler(&settings)
+            .await
+            .expect_err("an unknown caller refuses startup");
+        assert_eq!(error.code(), "ownserp.config_error");
+        assert!(error.to_string().contains("gamma"), "{error}");
+        crate::caller_policy::write_policy(
+            &scratch,
+            r#"{"callers": {"alpha": {"tools": ["search"]}}}"#,
+        );
+        let handler = start_handler(&settings)
+            .await
+            .expect("a valid policy starts");
+        assert_eq!(
+            handler.tools_for(Some("alpha")).len(),
+            1,
+            "the policy reaches the handler"
+        );
     }
 }

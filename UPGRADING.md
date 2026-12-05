@@ -47,6 +47,24 @@ After: the entry follows the new tool name, such as `mcp__ownserp__search`, `mcp
 
 Fix: rewrite every allow or deny entry in the client's settings, for example in Claude Code's `permissions.allow`, with the names from the list above. An entry with an old name matches nothing, so the client asks for approval again or blocks the call.
 
+## serve installs the skill
+
+Before: the server wrote no file outside its ledger and config folders.
+
+After: `ownserp serve`, over stdio and HTTP, installs or refreshes the skill at startup in the user skills folder of each client whose folder exists under the home folder: `.claude`, `.agents` or `.codex`, and `.commandcode`. It replaces a copy that differs from this build, keeps a copy a newer build wrote, and never stops the server on a failure.
+
+Fix: when you keep your own edited copy of the skill there, run `ownserp skill auto-install off` once before you start the new server. `ownserp skill auto-install status` shows the switch, and `ownserp doctor` shows each copy.
+
+## The Overrides struct of ownserp-core
+
+Only code that depends on the `ownserp-core` crate needs this step.
+
+Before: `Overrides` had no `allowed_tools` field.
+
+After: it has the public field `allowed_tools: Option<Vec<String>>`.
+
+Fix: build `Overrides` with `..Default::default()` or `..Overrides::default()` after the fields you set, or set `allowed_tools: None`.
+
 ## Error codes
 
 Before: every error code started with `serper.`, such as `serper.budget_refused`.
@@ -437,3 +455,5 @@ Stop `ownserp serve`, install the earlier release through the same channel, and 
 - Restore the clients' tool names, allowlists, argument names, and error codes.
 - Give `/readyz` probes the bearer token again.
 - Move each client from its store token to a static `name:token` entry in `OWNSERP_BEARER_TOKENS`, because the earlier release does not read the token store. The store file can stay; the earlier release ignores it.
+
+To roll back to 3.0.0 only, remove the `allowed_tools` key from the profile, because 3.0.0 refuses a key it does not know, and replace `skill install --to` with `--dir` in scripts. `callers.json` and the `skill-auto-install` file can stay; 3.0.0 does not read them, so every bearer token may call every tool again.
