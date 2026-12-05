@@ -52,7 +52,64 @@ The server is one binary and needs no language runtime. It speaks MCP revision 2
 
 ## Installation
 
-Every install path uses a prebuilt binary: no Rust toolchain and no compile step.
+The first path builds from a checkout, so it needs no release and suits a test machine. Every other path uses a prebuilt binary: no Rust toolchain and no compile step.
+
+### From a checkout
+
+This path installs the code of any branch or commit on a machine, with no release, no registry, and no archive. Run it on each machine you test on.
+
+It needs:
+
+- macOS or Linux. The installer refuses Windows.
+- Rust through rustup. `rust-toolchain.toml` pins 1.100.1, and the build uses it when rustup has it.
+- `cargo-auditable`: `cargo install --locked cargo-auditable`.
+- Bash 4.4 or later. On macOS, run `brew install bash`.
+- `git` and `jq`.
+
+1. Clone the repository.
+
+   ```sh
+   git clone https://github.com/devops-infinity/ownserp.git
+   cd ownserp
+   ```
+
+2. Switch to the branch or commit to test, when it is not `main`, then build and install.
+
+   ```sh
+   tools/install-local.sh
+   ```
+
+3. Confirm the installed copy.
+
+   ```sh
+   command -v ownserp
+   ownserp --version
+   ```
+
+The installer does these things:
+
+- It builds the `dist` profile with the locked dependencies and `cargo auditable`, for this machine only.
+- It installs the binary into `~/.local/bin`, or into the folder given with `--dir`.
+- It removes an `ownserp` Homebrew formula after the binary is in place, unless you pass `--keep-brew`, and it warns when another `ownserp` comes first on `PATH`, such as an npm or `cargo install` copy.
+- It installs the agent skill into every client folder under the home folder, unless `ownserp skill auto-install off` is set.
+- It runs `tools/set-up-machine.sh`, unless you pass `--skip-setup`.
+- It runs `ownserp doctor` last. A problem that doctor reports, such as a missing API key, exits 1 with the binary already installed.
+
+The machine setup does these things, and each step is safe to run again:
+
+- It downloads the passage model that `research` uses, about 132 MB.
+- It writes the bash, zsh, and fish completions and the manual page.
+- It adds the `ownserp` MCP entry to Claude Code, Codex, and Command Code where it is missing. An existing entry stays.
+- It names each running `ownserp` process that still runs an older build, so you can restart it.
+
+A step that cannot finish is a warning, and the last line repeats the command that finishes it. `tools/install-local.sh --help` lists every option, and `--check` prints the plan and builds nothing. Store the API key on each machine with `ownserp config set-api-key`.
+
+To update a machine, pull and install again, then restart any running `ownserp serve`:
+
+```sh
+git pull --ff-only
+tools/install-local.sh
+```
 
 Release archives cover macOS ARM64 and x86_64, Linux x86_64 with glibc, Linux ARM64 with glibc, Linux x86_64 and ARM64 with static musl, and Windows x86_64.
 
@@ -415,14 +472,14 @@ Every tool also runs as a command, so `ownserp search "rust async"` makes the sa
 The other commands:
 
 - `ownserp serve` serves MCP over stdio, or over Streamable HTTP and the REST API with `--http`. Its flags are `--http`, `--no-http`, `--bind`, `--profile`, `--ledger-dir`, `--pack`, `--cache-ttl <SECONDS>`, `--enable-batch`, `--no-batch`, `--bearer-token-file`, `--token-store`, and `--allowed-tools <TOOLS>`. `--pack` takes `starter`, `standard`, `scale`, `ultimate`, or `custom`. At startup it installs or refreshes the agent skill in each client folder under the home folder, unless `ownserp skill auto-install off` turned that off.
-- `ownserp doctor` prints every resolved setting with its source, lists every problem, lists warnings, and probes api.serper.dev and the account balance. It previews what `serve` would refuse: the HTTP checks run when the profile sets `http = true` or when `--http` or `--bind` is given; `--bearer-token-file` and `--token-store` only name the files to check, and the ledger directory, the ledger file, the reservation file, the arguments key, and the token store are checked every time. A note counts the active, expired, and revoked store tokens, a warning names each store token that expires within 7 days, and another warns when `require_token` is off and no token is configured, because the HTTP server then runs open. A damaged ledger or a damaged reservation file is a problem. The warnings section names any old `OWN_SERPER_*` variable, `SERPER_USD_PER_1K`, or other removed variable still set, a ledger file above 64 MiB, a ledger with a partial last line that the next write trims, `spending is not capped; set session_budget_credits to cap what all callers spend together, because per_call_credit_ceiling alone caps only one call` when no session budget is set, and a missing `per_call_credit_ceiling` when an HTTP server that callers beyond this machine reach has a session budget but no ceiling. The warnings also name a write probe in the ledger directory that could not be removed. A notes section lists the live claims in the reservation file, the credits held in `abandoned` rows, and the caller policy file with the callers it names; a broken caller policy is a problem with `--http` and a warning without it. A skill section shows the auto install switch and the state of the skill copy of each client, and a passage model row shows whether the model is installed and its folder, as `passageModel` in `--json`. The same lists appear under `warnings` and `notes` in `--json`, and neither changes the exit code.
+- `ownserp doctor` prints every resolved setting with its source, lists every problem, lists warnings, and probes api.serper.dev and the account balance. It previews what `serve` would refuse: the HTTP checks run when the profile sets `http = true` or when `--http` or `--bind` is given; `--bearer-token-file` and `--token-store` only name the files to check, and the ledger directory, the ledger file, the reservation file, the arguments key, and the token store are checked every time. A note counts the active, expired, and revoked store tokens, a warning names each store token that expires within 7 days, and another warns when `require_token` is off and no token is configured, because the HTTP server then runs open. A damaged ledger or a damaged reservation file is a problem. The warnings section names any old `OWN_SERPER_*` variable, `SERPER_USD_PER_1K`, or other removed variable still set, a ledger file above 64 MiB, a ledger with a partial last line that the next write trims, `spending is not capped; set session_budget_credits to cap what all callers spend together, because per_call_credit_ceiling alone caps only one call` when no session budget is set, and a missing `per_call_credit_ceiling` when an HTTP server that callers beyond this machine reach has a session budget but no ceiling. The warnings also name a write probe in the ledger directory that could not be removed. A notes section lists the live claims in the reservation file, the credits held in `abandoned` rows, and the caller policy file with the callers it names; a broken caller policy is a problem with `--http` and a warning without it. A skill section shows the auto install switch and the state of the skill copy of each client and of each project copy in the current folder, and a passage model row shows whether the model is installed and its folder, as `passageModel` in `--json`. The same lists appear under `warnings` and `notes` in `--json`, and neither changes the exit code.
 - `ownserp token create <name>`, `ownserp token list`, `ownserp token revoke <id-or-name>`, and `ownserp token remove <id-or-name> --yes` manage the bearer tokens of the HTTP server, as described in [HTTP deployment](#http-deployment). Each takes `--profile` and `--token-store`; `create`, `list`, and `revoke` take `--json`, and `create` takes `--expires-in-days <DAYS>` and `--bearer-token-file <PATH>`. Give `create` the same file as the server's `serve --bearer-token-file`, so a new name cannot repeat a static token name in it. An unknown id or name, a taken or malformed name, and `remove` without `--yes` exit 2.
 - `ownserp config set-api-key`, `ownserp config show`, and `ownserp config delete-api-key` store, show, and remove the key. `set-api-key` reads the key from a pipe and exits 2 when standard input is a terminal or the key is empty, longer than 512 characters, holds whitespace or a control character, or is not UTF-8.
 - `ownserp audit verify`, `ownserp audit rotate`, and `ownserp audit remove` check, archive, and delete the ledger. `audit verify` also checks the reservation file. `audit remove` without `--yes` lists the files it would delete and exits 2.
 - `ownserp audit clear-reservations` deletes `calls.reservations.jsonl` and its `.tmp` file under the ledger lock, so paid calls that a damaged reservation file refuses can run again. Without `--yes` it lists the files and the claims they hold and exits 2. It takes `--ledger-file` and `--json`, and the dry run and the real run print one JSON shape: `removed`, `wouldRemove`, `note`, and `claims`.
-- `ownserp skill show` prints the built-in agent skill. `ownserp skill install` writes it into a client's skills folder: `--tool claude-code` (the default), `codex`, or `command-code`, and `--scope user` (the default) or `project`. `--to <PATH>` names a skills folder instead, and `--to auto` writes into every client folder under the home folder. `--dry-run` prints what it would write. An existing file with other content is replaced only with `--force`. It exits 2 when `HOME` (or `USERPROFILE` on Windows) is missing or relative and no `--to` is given, when the target is a symbolic link or not a regular file, when it holds other content and `--force` is not given, and when the folder cannot be written, naming `--to`. `ownserp skill auto-install on`, `off`, and `status` set and show the switch that lets `serve` install the skill.
+- `ownserp skill show` prints the built-in agent skill. `ownserp skill install` writes it into a client's skills folder: `--tool claude-code` (the default), `codex`, or `command-code`, and `--scope user` (the default) or `project`. `--to <PATH>` names a skills folder instead, and `--to auto` writes into every client folder under the home folder. `--dry-run` prints what it would write, and `--if-enabled` writes nothing while `ownserp skill auto-install off` is set. An existing file with other content is replaced only with `--force`. It exits 2 when `HOME` (or `USERPROFILE` on Windows) is missing or relative and no `--to` is given, when the target is a symbolic link or not a regular file, when it holds other content and `--force` is not given, and when the folder cannot be written, naming `--to`. `ownserp skill auto-install on`, `off`, and `status` set and show the switch that lets `serve` install the skill.
 - `ownserp sbom` writes a CycloneDX 1.6 bill of materials from the `Cargo.lock` of the matching ownserp source, to stdout or to `--output`. It lists the runtime and build dependencies only, so dev-dependencies such as `wiremock` are absent. It refuses a lockfile from another project or another version, and it replaces an existing `--output` file only with `--force`. It marks each value its inputs cannot supply, such as a third-party license, as `unknown`.
-- `ownserp mcp-config --client <client>` prints a client entry, as described in [Connect a client](#connect-a-client). `--write` merges it into the client's config file in place, for `codex`, `command-code`, `claude-desktop`, and `cursor`, and `--scope user` (the default) or `--scope project` picks the file.
+- `ownserp mcp-config --client <client>` prints a client entry, as described in [Connect a client](#connect-a-client). `--write` merges it into the client's config file in place, for `codex`, `command-code`, `claude-desktop`, and `cursor`, and `--scope user` (the default) or `--scope project` picks the file. `--only-if-missing` keeps an existing entry of that name as it is.
 - `ownserp eval --file <golden.json> --max-credits <CREDITS>` scores search quality against a golden file: a JSON array of cases, each with `query`, an optional search `tool`, `gl`, `hl`, `expectUrls` or `expectHosts`, and `maxAgeDays`. Every case is a paid call, reserved and recorded like a tool command, and the command refuses to start when the cases plan to spend more than `--max-credits`. It reports the hit rate, recall, reciprocal rank, freshness, and latency, and exits 1 when `--min-hit-rate`, `--min-recall`, `--min-reciprocal-rank`, `--min-freshness`, or `--max-p95-ms` is missed. `--json` prints the report as JSON.
 - `ownserp passage-model sync` downloads the passage model that `research` uses to rank passages: `cross-encoder/ettin-reranker-32m-v1`, under the Apache-2.0 license, about 132 MB from huggingface.co at a pinned revision, into `passage-model` in the data folder. Each file is checked against its pinned size and SHA-256 before it is saved, and a file already saved and verified is kept. `--dry-run` lists each file and whether it would be downloaded, and downloads nothing. `ownserp passage-model status` shows whether the model is installed, and its folder. The server never downloads the model. [docs/operations.md](docs/operations.md) covers it.
 - `ownserp update`, `ownserp completions <shell>`, and `ownserp man [command]` check for a release, print completions, and print a manual page.
@@ -602,8 +659,8 @@ OWNSERP_PER_CALL_CREDIT_CEILING=100 \
 
 The HTTP server also answers plain JSON under `/v1`, behind the same token, Host check, and limits:
 
-- `GET /v1/tools` lists every enabled tool with its REST path, methods, input schema, output schema, and annotations, and `GET /v1/tools/<tool>` returns one of them.
-- `GET /v1/capabilities` returns the version, the price of each tool, the budget and rate limits, the argument bounds, and the routes.
+- `GET /v1/tools` answers `{"data": [...], "meta": {"count": N}}`: every enabled tool with its REST path, methods, input schema, output schema, and annotations. `GET /v1/tools/<tool>` returns one of them.
+- `GET /v1/capabilities` returns the price of each tool, the budget and rate limits, the argument bounds, and the routes. The version is in `GET /v1/openapi.json` as `info.version`.
 - `GET /v1/skill` returns the agent skill as Markdown.
 - `GET /v1/openapi.json` returns an OpenAPI document for the routes, with an example body for each tool.
 - `POST /v1/<tool>` runs one tool with a JSON object of arguments as the body, sent with `Content-Type: application/json`; an empty body means no arguments. `status` and `usage` also answer `GET`, and `locations` and `resolve` answer `GET` with query parameters, such as `/v1/locations?q=dhaka`.
@@ -614,9 +671,9 @@ curl -sS -H "Authorization: Bearer $TOKEN" -H 'content-type: application/json' \
   -d '{"q":"rust async"}' http://127.0.0.1:8777/v1/search
 ```
 
-A success answers 200 with the `structuredContent` of the tool. A failure answers `application/problem+json` (RFC 9457) with `type`, `title`, `status`, `detail`, `instance` set to the request id, and the same `code`, `remedy`, and other members a tool error carries; `Retry-After` is set when a wait helps. The status follows the code:
+A success answers 200 with the `structuredContent` of the tool. A failure answers `application/problem+json` (RFC 9457) with `type`, `title`, `status`, `detail`, `instance` set to `urn:uuid:<request id>`, and the same `code`, `remedy`, and other members a tool error carries; `Retry-After` is set when a wait helps. The request id is a UUIDv7 in the `X-Request-Id` header, and a client's own id is kept only when it is a UUID. The status follows the code:
 
-- 400: `ownserp.bad_request`. A wrong method answers 405, an `Accept` header that allows no JSON or text answers 406, a body above 1 MiB answers 413, and a body without `Content-Type: application/json` or with a `Content-Encoding` answers 415, all with this code.
+- 400: `ownserp.bad_request`. An argument the tool refuses in a POST body answers 422 with an `errors` array of `detail` and `pointer`, and a bad query parameter answers 400 with `errors` entries of `detail` and `parameter`. A wrong method answers 405, an `Accept` header that allows no JSON or text answers 406, a body that misses its 30 second deadline answers 408, a body above 1 MiB answers 413, and a body without `Content-Type: application/json` or with a `Content-Encoding` answers 415, all with this code.
 - 401: `ownserp.unauthorized`.
 - 403: `ownserp.tool_disabled`, `ownserp.caller_refused`, `ownserp.origin_refused`, `ownserp.host_refused`.
 - 404: `ownserp.tool_not_found`, also for a path that matches no route.
@@ -669,16 +726,17 @@ cargo install --path crates/ownserp --locked
 tools/verify.sh
 ```
 
-`tools/verify.sh` runs the whole gate locally: shell syntax, ShellCheck, the bats shell tests, shfmt, ruff, formatting, the version stamps, suppression recheck dates, unused dependencies, a secret scan of the tree and of the git history, advisories, dependency policy, check, clippy with warnings denied, tests, the MSRV build, a semver check of `ownserp-core` against its last crates.io release, the 80 percent line coverage floor, doc tests, and docs. It needs bash 4.4 or later. It stops at once when bash is older, or when `cargo`, `jq`, `python3`, `shellcheck`, `shfmt`, `cargo-audit`, `cargo-deny`, `cargo-machete`, or `gitleaks` is missing. It skips a check and says so when `bats`, `ruff`, `cargo-llvm-cov`, `cargo-semver-checks`, or the Rust toolchain named by `rust-version` is missing, and it skips the semver check when crates.io cannot be reached, when there is neither a crates.io release nor a `v*` tag to compare against, or when `cargo semver-checks` fails with `failed to update dependencies`, a dependency resolution failure in the tool's scratch project, not an API break. While the manifest version equals the baseline, the semver check passes `--release-type major`. It runs the tests with `cargo-nextest` when installed and with `cargo test` otherwise. `--strict` or `OWNSERP_STRICT_GATE=1` turns any skip into a failure; the release runs that way.
+`tools/verify.sh` runs the whole gate locally: shell syntax, ShellCheck, the bats shell tests, shfmt, ruff, formatting, the version stamps, suppression recheck dates, unused dependencies, a secret scan of the tree and of the git history, advisories, dependency policy, clippy with warnings denied, the tests once under the 80 percent line coverage floor, the MSRV build, a semver check of `ownserp-core` against its last crates.io release, doc tests, and docs. A slow step that passed within 24 hours with nothing it reads changed is skipped, `--fresh` runs every step again, and `--build-limit-gb <n|off>` empties build data above that size first. It needs bash 4.4 or later. It stops at once when bash is older, or when `cargo`, `jq` 1.6 or later, `python3` 3.11 or later, `shellcheck`, `shfmt`, `cargo-audit`, `cargo-deny`, `cargo-machete`, or `gitleaks` 8.19.0 or later is missing, and names the install command for this system. It skips a check and says so when `bats`, `ruff`, `cargo-llvm-cov`, `cargo-semver-checks`, or the Rust toolchain named by `rust-version` is missing, and it skips the semver check when crates.io cannot be reached, when there is neither a crates.io release nor a `v*` tag to compare against, or when `cargo semver-checks` fails with `failed to update dependencies`, a dependency resolution failure in the tool's scratch project, not an API break. While the manifest version equals the baseline, the semver check passes `--release-type major`. It runs the tests with `cargo-nextest` when installed and with `cargo test` otherwise. `--strict` or `OWNSERP_STRICT_GATE=1` turns any skip into a failure; the release runs that way.
 
-`tools/smoke.sh [base-url]` probes a running server: `/healthz`, `/startupz`, `/readyz`, `/metrics`, the REST tool list, `usage`, OpenAPI, capabilities, and skill routes, the MCP handshake, and `tools/list`. It sends the bare token in `OWNSERP_BEARER_TOKEN`, such as one that `ownserp token create` printed, or else the first entry's token from `OWNSERP_BEARER_TOKEN_FILE` or `OWNSERP_BEARER_TOKENS`. Plain `http` is allowed for a loopback host or a private IP literal only. Run it after a deployment.
+`tools/smoke.sh [base-url]` probes a running server: `/healthz`, `/startupz`, `/readyz`, `/metrics`, the REST tool list, `usage`, `status`, OpenAPI, capabilities, and skill routes, the MCP handshake, and `tools/list`. It sends the bare token in `OWNSERP_BEARER_TOKEN`, such as one that `ownserp token create` printed, or else the first entry's token from `OWNSERP_BEARER_TOKEN_FILE` or `OWNSERP_BEARER_TOKENS`. Plain `http` is allowed for a loopback host or a private IP literal only. Run it after a deployment.
 
 The release build itself runs in `.github/workflows/release.yml` on a matrix of native runners when a `v*` tag is pushed.
 
 The local lifecycle:
 
-- `tools/install-local.sh` builds the `dist` profile from this checkout with `cargo auditable`, installs it into `~/.local/bin` or `--dir`, installs the agent skill with `ownserp skill install`, and runs the installed `ownserp doctor`. It runs on macOS and Linux, refuses Windows, and never publishes, pushes, or starts a hosted pipeline. `--gate` runs `tools/verify.sh` first, `--check` or `--dry-run` prints the plan and changes nothing, `--prune-only` and `--stale-days <n>` control the build cache, and `-V` names the commit it would build. It needs `cargo-auditable` (`cargo install --locked cargo-auditable`). A skill file with other content is kept, with a warning that names the `--force` command. When `doctor` fails, for example with no API key, the script says the binary is installed and exits 1.
-- `tools/reinstall.sh` builds and installs the binary into `~/.local/bin`: the release profile, or `--debug`, or `--dist`.
+- `tools/install-local.sh` builds the `dist` profile from this checkout with `cargo auditable`, installs it into `~/.local/bin` or `--dir`, removes a Homebrew `ownserp` formula unless `--keep-brew` is given, installs the agent skill with `ownserp skill install --to auto --if-enabled`, runs `tools/set-up-machine.sh` unless `--skip-setup` is given, and runs the installed `ownserp doctor`, as [From a checkout](#from-a-checkout) describes. It runs on macOS and Linux, refuses Windows, and never publishes, pushes, or starts a hosted pipeline. `--gate` runs `tools/verify.sh` first, `--check` or `--dry-run` prints the plan and changes nothing, `--prune-only` and `--stale-days <n>` control the build cache, and `-V` names the commit it would build. When `doctor` fails, for example with no API key, the script says the binary is installed and exits 1.
+- `tools/set-up-machine.sh` downloads the passage model, writes the shell completions and the manual page, and adds the MCP entry to Claude Code, Codex, and Command Code where it is missing. `--binary <path>` names the installed copy, and `--check` prints the steps and changes nothing.
+- `tools/reinstall.sh` builds and installs the binary into `~/.local/bin`: the release profile, or `--debug`, or `--dist`. It checks the install folder first, and the new binary must answer `--version` within 30 seconds before it replaces the old one. `--dry-run` prints the plan, and `--build-limit-gb <n|off>` caps the build data.
 - `tools/release.sh --prepare` sets the next version; `--package` builds the archives, checksums, SBOM, and bundle, then signs the checksums when the minisign key is present; `--tag` creates the annotated tag.
 - `tools/publish-npm.sh` publishes the npm package from the signed release archive, after it checks the minisign signature and the archive hash; `tools/npm-auth-setup.sh` stores the token that makes it OTP-free.
 - `tools/registry-auth.sh` refreshes the GitHub, npm, crates.io, MCP Registry, and ghcr sessions from the environment variables already in your shell, so no registry asks for a login during a release.

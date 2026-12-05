@@ -1,6 +1,6 @@
 use std::time::Duration;
 
-use ownserp_core::{Overrides, Settings, serve_http_on};
+use ownserp_core::{Settings, serve_http_on};
 use serde_json::Value;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
@@ -46,11 +46,12 @@ pub(crate) fn serving_settings<F>(
 where
     F: Fn(&str) -> Option<String>,
 {
-    settings_in(scratch, env, |overrides| Overrides {
-        http: Some(true),
-        bind: Some(format!("127.0.0.1:{port}")),
-        enable_batch: Some(enable_batch),
-        ..overrides
+    settings_in(scratch, env, |overrides| {
+        let mut built = overrides;
+        built.http = Some(true);
+        built.bind = Some(format!("127.0.0.1:{port}"));
+        built.enable_batch = Some(enable_batch);
+        built
     })
 }
 

@@ -41,12 +41,11 @@ impl SharedScratch {
 
 #[allow(dead_code, reason = "some test binaries never call it")]
 pub(crate) fn overrides(scratch: &ScratchDir) -> Overrides {
-    Overrides {
-        profile: Some(scratch.profile()),
-        ledger_dir: Some(scratch.path().to_path_buf()),
-        cache_ttl_secs: Some(0),
-        ..Overrides::default()
-    }
+    let mut overrides = Overrides::default();
+    overrides.profile = Some(scratch.profile());
+    overrides.ledger_dir = Some(scratch.path().to_path_buf());
+    overrides.cache_ttl_secs = Some(0);
+    overrides
 }
 
 #[allow(dead_code, reason = "some test binaries never call it")]
@@ -81,15 +80,14 @@ pub(crate) fn settings(scratch: &ScratchDir) -> Settings {
 
 #[allow(dead_code, reason = "some test binaries never call it")]
 pub(crate) fn ledger_record(tool: &str) -> CallRecord {
-    CallRecord {
-        tool: tool.to_owned(),
-        endpoint: format!("/{tool}"),
-        args_hash: "0".repeat(64),
-        credits_estimated: 1,
-        batch_multiplier: 1,
-        status: "ok".to_owned(),
-        ..CallRecord::default()
-    }
+    let mut record = CallRecord::default();
+    record.tool = tool.to_owned();
+    record.endpoint = format!("/{tool}");
+    record.args_hash = "0".repeat(64);
+    record.credits_estimated = 1;
+    record.batch_multiplier = 1;
+    record.status = "ok".to_owned();
+    record
 }
 
 #[allow(dead_code, reason = "some test binaries never call it")]

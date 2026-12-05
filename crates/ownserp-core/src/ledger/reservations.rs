@@ -15,16 +15,28 @@ const REFRESH_AFTER: Duration = Duration::from_secs(60);
 const MAX_FILE_BYTES: u64 = 1024 * 1024;
 const FILE_SUFFIX: &str = ".reservations.jsonl";
 const TEMP_SUFFIX: &str = ".tmp";
+const CLAIM_FORMAT: u64 = 1;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Claim {
+    #[serde(default)]
+    v: u64,
     pub(super) owner: String,
     pub(super) credits: u64,
     pub(super) ts_unix_ms: u64,
 }
 
 impl Claim {
+    pub(super) fn new(owner: impl Into<String>, credits: u64, ts_unix_ms: u64) -> Self {
+        Self {
+            v: CLAIM_FORMAT,
+            owner: owner.into(),
+            credits,
+            ts_unix_ms,
+        }
+    }
+
     pub(super) fn ledger_id(&self) -> String {
         let mut hasher = Sha256::new();
         hasher.update(format!("claim\u{1f}{}\u{1f}{}", self.owner, self.ts_unix_ms).as_bytes());
@@ -60,6 +72,7 @@ pub(super) struct Board {
 #[derive(Debug)]
 pub(super) enum BoardFault {
     Damaged(String),
+    Newer(u64),
     Unreadable(Error),
 }
 
@@ -67,6 +80,10 @@ impl BoardFault {
     pub(super) fn into_error(self, path: &Path) -> Error {
         match self {
             Self::Damaged(detail) => damaged(path, &detail),
+            Self::Newer(version) => Error::Ledger(format!(
+                "{} was written by a newer ownserp build (claim format {version}), so this build cannot count the credits it holds; run the newest ownserp build on this ledger",
+                file_label(path)
+            )),
             Self::Unreadable(error) => error,
         }
     }
@@ -74,6 +91,9 @@ impl BoardFault {
     pub(super) fn reason(&self) -> String {
         match self {
             Self::Damaged(detail) => detail.clone(),
+            Self::Newer(version) => {
+                format!("it was written by a newer ownserp build (claim format {version})")
+            }
             Self::Unreadable(error) => {
                 let mut reason = error.to_string();
                 for cause in error.causes() {
@@ -106,7 +126,7 @@ impl Board {
         timing: Timing,
     ) -> std::result::Result<Self, BoardFault> {
         let claims = match read_text(path)? {
-            Some(text) => parse(&text).map_err(BoardFault::Damaged)?,
+            Some(text) => parse(&text)?,
             None => Vec::new(),
         };
         Ok(Self {
@@ -186,11 +206,11 @@ impl Board {
     ) -> Result<()> {
         let mut next: Vec<Claim> = others.cloned().collect();
         if credits > 0 {
-            next.push(Claim {
-                owner: owner.to_owned(),
+            next.push(Claim::new(
+                owner.to_owned(),
                 credits,
-                ts_unix_ms: self.now_ms.unwrap_or(0),
-            });
+                self.now_ms.unwrap_or(0),
+            ));
         }
         write(path, &next)
     }
@@ -320,9 +340,19 @@ fn read_text(path: &Path) -> std::result::Result<Option<String>, BoardFault> {
         .map_err(|_| BoardFault::Damaged("it is not UTF-8 text".to_owned()))
 }
 
-fn parse(text: &str) -> std::result::Result<Vec<Claim>, String> {
+fn newer_format(line: &str) -> Option<u64> {
+    serde_json::from_str::<serde_json::Value>(line)
+        .ok()?
+        .get("v")
+        .and_then(serde_json::Value::as_u64)
+        .filter(|version| *version > CLAIM_FORMAT)
+}
+
+fn parse(text: &str) -> std::result::Result<Vec<Claim>, BoardFault> {
     if !text.is_empty() && !text.ends_with('\n') {
-        return Err("it ends with a partial line".to_owned());
+        return Err(BoardFault::Damaged(
+            "it ends with a partial line".to_owned(),
+        ));
     }
     let mut claims: Vec<Claim> = Vec::new();
     for (index, line) in text.lines().enumerate() {
@@ -330,10 +360,18 @@ fn parse(text: &str) -> std::result::Result<Vec<Claim>, String> {
         if line.trim().is_empty() {
             continue;
         }
-        let claim: Claim = serde_json::from_str(line)
-            .map_err(|error| format!("line {number} is not a reservation record: {error}"))?;
+        if let Some(version) = newer_format(line) {
+            return Err(BoardFault::Newer(version));
+        }
+        let claim: Claim = serde_json::from_str(line).map_err(|error| {
+            BoardFault::Damaged(format!(
+                "line {number} is not a reservation record: {error}"
+            ))
+        })?;
         if claim.owner.is_empty() || claims.iter().any(|held| held.owner == claim.owner) {
-            return Err(format!("line {number} lacks its owner or repeats one"));
+            return Err(BoardFault::Damaged(format!(
+                "line {number} lacks its owner or repeats one"
+            )));
         }
         claims.push(claim);
     }
@@ -416,7 +454,9 @@ mod tests {
         let path = scratch.join("calls.jsonl");
         let first = open_timed(&path, SHORT);
         let second = open_timed(&path, SHORT);
-        let held = first.reserve(6, 10).expect("first reservation");
+        let held = first
+            .reserve(crate::Credits::new(6), crate::Credits::new(10))
+            .expect("first reservation");
         let stamped = stamp_of(&path, 6).expect("the record is written");
         std::thread::sleep(SHORT.stale_after.saturating_add(Duration::from_millis(300)));
         let refreshed = stamp_of(&path, 6).expect("the record is still there");
@@ -424,9 +464,9 @@ mod tests {
             refreshed > stamped,
             "the heartbeat must move the stamp forward: {stamped} then {refreshed}"
         );
-        let refused = second.reserve(6, 10);
+        let refused = second.reserve(crate::Credits::new(6), crate::Credits::new(10));
         assert!(
-            matches!(refused, Err(Error::BudgetRefused(_))),
+            matches!(refused, Err(Error::BudgetRefused { .. })),
             "a call held past the stale window must still count: {refused:?}"
         );
         held.disarm();
@@ -441,14 +481,18 @@ mod tests {
         let ledger = open_timed(&path, SHORT);
         let running = || ledger.inner.heartbeat.load(Ordering::Acquire);
         assert!(!running(), "no thread before the first reservation");
-        let held = ledger.reserve(2, 10).expect("reservation");
+        let held = ledger
+            .reserve(crate::Credits::new(2), crate::Credits::new(10))
+            .expect("reservation");
         assert!(running());
         drop(held);
         assert!(
             wait_until(Duration::from_secs(1), || !running()),
             "the heartbeat must exit once the reservation settles"
         );
-        let again = ledger.reserve(2, 10).expect("second reservation");
+        let again = ledger
+            .reserve(crate::Credits::new(2), crate::Credits::new(10))
+            .expect("second reservation");
         assert!(running(), "a new reservation starts the heartbeat again");
         drop(again);
         assert!(wait_until(Duration::from_secs(1), || !running()));
@@ -503,7 +547,9 @@ mod tests {
         let scratch = ScratchDir::new("ledger-board-heartbeat-damaged");
         let path = scratch.join("calls.jsonl");
         let ledger = open_timed(&path, SHORT);
-        let held = ledger.reserve(4, 10).expect("reservation");
+        let held = ledger
+            .reserve(crate::Credits::new(4), crate::Credits::new(10))
+            .expect("reservation");
         let damaged = scratch.join("damaged");
         std::fs::write(&damaged, b"{not a record}\n").expect("damage");
         std::fs::rename(&damaged, board_path(&path)).expect("swap in the damage");
@@ -526,10 +572,12 @@ mod tests {
         let scratch = ScratchDir::new("ledger-board-shared");
         let path = scratch.join("calls.jsonl");
         let (first, second) = open_pair(&path);
-        let held = first.reserve(6, 10).expect("first reservation");
-        let refused = second.reserve(6, 10);
+        let held = first
+            .reserve(crate::Credits::new(6), crate::Credits::new(10))
+            .expect("first reservation");
+        let refused = second.reserve(crate::Credits::new(6), crate::Credits::new(10));
         assert!(
-            matches!(refused, Err(Error::BudgetRefused(_))),
+            matches!(refused, Err(Error::BudgetRefused { .. })),
             "6 held elsewhere plus 6 passes a budget of 10: {refused:?}"
         );
         held.disarm();
@@ -538,7 +586,7 @@ mod tests {
             "a settled reservation must leave the file"
         );
         let second_held = second
-            .reserve(6, 10)
+            .reserve(crate::Credits::new(6), crate::Credits::new(10))
             .expect("the budget frees once settled");
         second
             .append_reserved(record_cost(6), Some(second_held))
@@ -548,10 +596,17 @@ mod tests {
             "the write and the void share one lock"
         );
         assert!(
-            first.reserve(5, 10).is_err(),
+            first
+                .reserve(crate::Credits::new(5), crate::Credits::new(10))
+                .is_err(),
             "6 spent and 5 more passes 10"
         );
-        assert!(first.reserve(4, 10).is_ok(), "6 spent and 4 more fits 10");
+        assert!(
+            first
+                .reserve(crate::Credits::new(4), crate::Credits::new(10))
+                .is_ok(),
+            "6 spent and 4 more fits 10"
+        );
         drop((first, second));
     }
 
@@ -560,7 +615,9 @@ mod tests {
         let scratch = ScratchDir::new("ledger-board-drop");
         let path = scratch.join("calls.jsonl");
         let ledger = Ledger::open(&path).expect("ledger");
-        let held = ledger.reserve(3, 100).expect("reservation");
+        let held = ledger
+            .reserve(crate::Credits::new(3), crate::Credits::new(100))
+            .expect("reservation");
         let claims = claims_on_disk(&path);
         assert_eq!(claims.len(), 1, "{claims:?}");
         assert_eq!(claims.first().map(|claim| claim.credits), Some(3));
@@ -590,7 +647,10 @@ mod tests {
         let ledger = Ledger::open(&path).expect("ledger");
         plant_claim(&path, "elsewhere", 9, unix_millis());
         assert!(
-            matches!(ledger.reserve(6, 10), Err(Error::BudgetRefused(_))),
+            matches!(
+                ledger.reserve(crate::Credits::new(6), crate::Credits::new(10)),
+                Err(Error::BudgetRefused { .. })
+            ),
             "a live record from another process must count"
         );
         assert_eq!(claims_on_disk(&path).len(), 1, "a live record stays");
@@ -612,7 +672,10 @@ mod tests {
         plant_claim(&path, "killed", 6, expired_stamp());
         let second = Ledger::open(&path).expect("second handle");
         assert!(
-            matches!(second.reserve(5, 10), Err(Error::BudgetRefused(_))),
+            matches!(
+                second.reserve(crate::Credits::new(5), crate::Credits::new(10)),
+                Err(Error::BudgetRefused { .. })
+            ),
             "1 spent and 6 abandoned leave no room for 5 in 10"
         );
         assert!(board_is_empty(&path), "the expired record is dropped");
@@ -627,7 +690,9 @@ mod tests {
             (1, 7),
             "the abandoned row adds its credits but is not a call"
         );
-        let held = second.reserve(3, 10).expect("3 still fits");
+        let held = second
+            .reserve(crate::Credits::new(3), crate::Credits::new(10))
+            .expect("3 still fits");
         assert_eq!(verify(&path).expect("no second abandoned row"), 2);
         drop(held);
         assert!(wait_until(Duration::from_secs(5), || board_is_empty(&path)));
@@ -638,7 +703,10 @@ mod tests {
             unix_millis().saturating_add(window.saturating_add(1_000)),
         );
         assert!(
-            matches!(first.reserve(1, 10), Err(Error::BudgetRefused(_))),
+            matches!(
+                first.reserve(crate::Credits::new(1), crate::Credits::new(10)),
+                Err(Error::BudgetRefused { .. })
+            ),
             "a record stamped past the window ahead of the clock is counted as abandoned too"
         );
         assert_eq!(verify(&path).expect("chain verifies"), 3);
@@ -653,11 +721,14 @@ mod tests {
         ledger.append(record()).expect("one recorded credit");
         plant_claim(&path, "killed", 6, expired_stamp());
         let held = ledger
-            .reserve(3, 10)
+            .reserve(crate::Credits::new(3), crate::Credits::new(10))
             .expect("1 recorded and 6 abandoned leave exactly 3 of 10");
         assert_eq!(verify(&path).expect("chain verifies"), 2);
         assert!(
-            matches!(ledger.reserve(1, 10), Err(Error::BudgetRefused(_))),
+            matches!(
+                ledger.reserve(crate::Credits::new(1), crate::Credits::new(10)),
+                Err(Error::BudgetRefused { .. })
+            ),
             "the budget is full"
         );
         drop(held);
@@ -671,7 +742,7 @@ mod tests {
         let ledger = Ledger::open(&path).expect("ledger");
         std::fs::write(board_path(&path), b"{not a record}\n").expect("damage");
         let message = ledger
-            .reserve(1, 100)
+            .reserve(crate::Credits::new(1), crate::Credits::new(100))
             .expect_err("a damaged file must refuse")
             .to_string();
         assert!(
@@ -682,7 +753,11 @@ mod tests {
         std::fs::remove_file(board_path(&path)).expect("remove");
         assert!(ledger.recover_if_unhealthy(), "a removed file heals");
         assert!(ledger.healthy());
-        assert!(ledger.reserve(1, 100).is_ok());
+        assert!(
+            ledger
+                .reserve(crate::Credits::new(1), crate::Credits::new(100))
+                .is_ok()
+        );
         drop(ledger);
     }
 
@@ -696,13 +771,15 @@ mod tests {
         let cut = whole.get(..whole.len().saturating_sub(1)).expect("cut");
         std::fs::write(board_path(&path), cut).expect("truncate");
         let message = ledger
-            .reserve(1, 100)
+            .reserve(crate::Credits::new(1), crate::Credits::new(100))
             .expect_err("a truncated file must refuse")
             .to_string();
         assert!(message.contains("partial line"), "{message}");
         std::fs::write(board_path(&path), &whole).expect("repair");
         assert!(
-            ledger.reserve(1, 100).is_ok(),
+            ledger
+                .reserve(crate::Credits::new(1), crate::Credits::new(100))
+                .is_ok(),
             "the next reservation heals once the file is whole"
         );
         assert!(ledger.healthy());
@@ -719,7 +796,12 @@ mod tests {
         let target = scratch.join("target");
         std::fs::write(&target, b"").expect("target");
         symlink(&target, board_path(&path)).expect("link");
-        assert!(ledger.reserve(1, 100).is_err(), "a link must be refused");
+        assert!(
+            ledger
+                .reserve(crate::Credits::new(1), crate::Credits::new(100))
+                .is_err(),
+            "a link must be refused"
+        );
         assert_eq!(std::fs::read(&target).expect("read"), b"");
         drop(ledger);
     }
@@ -731,7 +813,9 @@ mod tests {
         let ledger = Ledger::open(&path).expect("ledger");
         ledger.append(record()).expect("row");
         plant_claim(&path, "elsewhere", 4, unix_millis());
-        let held = ledger.reserve(2, 100).expect("reservation");
+        let held = ledger
+            .reserve(crate::Credits::new(2), crate::Credits::new(100))
+            .expect("reservation");
         assert_eq!(claims_on_disk(&path).len(), 2);
         rotate(&path).expect("rotate");
         assert_eq!(claims_on_disk(&path).len(), 2, "rotate keeps every record");
@@ -750,7 +834,7 @@ mod tests {
     fn spend_until_refused(ledger: &Ledger, worker: usize, budget: u64, admitted: &AtomicU64) {
         let mut refusals = 0u32;
         for round in 0..60usize {
-            match ledger.reserve(2, budget) {
+            match ledger.reserve(crate::Credits::new(2), crate::Credits::new(budget)) {
                 Ok(held) if (worker + round).is_multiple_of(4) => drop(held),
                 Ok(held) => {
                     admitted.fetch_add(2, Ordering::SeqCst);
@@ -758,7 +842,7 @@ mod tests {
                         .append_reserved(record_cost(2), Some(held))
                         .expect("append");
                 }
-                Err(Error::BudgetRefused(_)) => {
+                Err(Error::BudgetRefused { .. }) => {
                     refusals = refusals.saturating_add(1);
                     if refusals >= 8 {
                         break;

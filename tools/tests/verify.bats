@@ -12,15 +12,29 @@ gate_repository() {
 	mkdir -p "$repository/tools/tests" "$repository/.githooks"
 	cp "$REPO"/tools/*.sh "$repository/tools/"
 	cp "$REPO"/.githooks/* "$repository/.githooks/"
-	cp "$REPO/tools/tests/helpers.bash" "$repository/tools/tests/"
+	cp "$REPO/tools/tests/helpers.bash" "$REPO"/tools/tests/*.bats "$repository/tools/tests/"
 	printf '[workspace.package]\nversion = "1.0.0"\nrust-version = "1.89"\n' >"$repository/Cargo.toml"
 	printf 'VERSION=1.0.0\n' >"$repository/README.md"
 	printf '%s\n' "$repository"
 }
 
+gate_git_repository() {
+	local repository
+	repository="$(gate_repository)"
+	printf '/target\n' >"$repository/.gitignore"
+	link_tools "$BATS_TEST_TMPDIR/bare" git
+	commit_all "$repository" first
+	printf '%s\n' "$repository"
+}
+
 fake_gate_tools() {
 	export GATE_LOG="$BATS_TEST_TMPDIR/gate.log"
-	fake_tool cargo 'echo "cargo $*" >>"$GATE_LOG"
+	fake_tool cargo '[ "$1 $2" != "nextest --version" ] || { echo "cargo-nextest ${FAKE_NEXTEST_VERSION:-0.9.150}"; exit 0; }
+echo "cargo $*" >>"$GATE_LOG"
+[ "$1" != clippy ] || echo "incremental ${CARGO_INCREMENTAL:-unset}" >>"$GATE_LOG"
+[ "$1" != llvm-cov ] || echo "build-dir ${CARGO_BUILD_BUILD_DIR:-unset}" >>"$GATE_LOG"
+[ "$1" != doc ] || [ -z "${FAKE_DOC_WRITES:-}" ] || : >written-during-the-gate
+[ "$1" != llvm-cov ] || [ "$2" = clean ] || [ -z "${FAKE_COVERAGE_FAILS:-}" ] || { echo "coverage is 79 percent"; exit 1; }
 [ "$1" != "${FAKE_CARGO_FAILS_ON:-none}" ] || { echo "the $1 step broke"; exit 1; }
 [ "$1" != semver-checks ] || [ -z "${FAKE_SEMVER_RESOLVE:-}" ] || { echo "error: failed to update dependencies for crate ownserp-core v1.0.0" >&2; exit 101; }
 if [ "$1" = search ]; then
@@ -37,17 +51,20 @@ printf "%s\n" "'"$BATS_TEST_TMPDIR"'/toolchains/$3/cargo"'
 		chmod +x "$BATS_TEST_TMPDIR/toolchains/$toolchain/cargo"
 	done
 	fake_tool gitleaks 'case "$1" in
---help) if [ -n "${FAKE_GITLEAKS_OLD:-}" ]; then printf "Available Commands:\n  detect      detect secrets\n"; else printf "Available Commands:\n  detect      detect secrets\n  dir         scan directories\n  git         scan git\n"; fi ;;
+version) echo "${FAKE_GITLEAKS_VERSION:-8.24.2}" ;;
 *) echo "gitleaks $*" >>"$GATE_LOG" ;;
 esac'
 	fake_tool bats 'echo "bats $*" >>"$GATE_LOG"'
 	fake_tool ruff 'echo "ruff $*" >>"$GATE_LOG"'
-	fake_tool python3 '[ -z "${FAKE_SUPPRESSION_WARNING:-}" ] || echo "WARNING: $FAKE_SUPPRESSION_WARNING" >&2'
+	fake_tool python3 '[ "$1" != --version ] || { echo "${FAKE_PYTHON_VERSION:-Python 3.12.4}"; exit 0; }
+[ -z "${FAKE_SUPPRESSION_WARNING:-}" ] || echo "WARNING: $FAKE_SUPPRESSION_WARNING" >&2'
+	fake_tool jq '[ "$1" != --version ] || { echo "${FAKE_JQ_VERSION:-jq-1.7.1}"; exit 0; }
+echo "jq $*" >>"$GATE_LOG"'
 	local tool
-	for tool in cargo-nextest cargo-llvm-cov cargo-semver-checks cargo-audit cargo-deny cargo-machete shellcheck shfmt jq; do
+	for tool in cargo-nextest cargo-llvm-cov cargo-semver-checks cargo-audit cargo-deny cargo-machete shellcheck shfmt; do
 		fake_tool "$tool" 'echo "'"$tool"' $*" >>"$GATE_LOG"'
 	done
-	link_tools "$BATS_TEST_TMPDIR/bare" awk basename cat cp date dirname env grep head mkdir mktemp rm sed tail uname
+	link_tools "$BATS_TEST_TMPDIR/bare" awk basename cat cp date dirname env find grep head mkdir mktemp mv rm sed tail uname xargs
 }
 
 gate() {
@@ -66,7 +83,19 @@ line_of() {
 	[[ "$output" == *"Usage: tools/verify.sh [--strict]"* ]]
 	[[ "$output" == *"OWNSERP_STRICT_GATE=1"* ]]
 	[[ "$output" == *"target/verify-failed.log"* ]]
+	[[ "$output" == *"--fresh"* ]]
+	[[ "$output" == *"--build-limit-gb <n|off>"* ]]
+	[[ "$output" == *".git/ownserp-gate-passed"* ]]
+	[[ "$output" == *".git/ownserp-step-passes"* ]]
 	[[ "$output" == *"Exit codes:"* ]]
+}
+
+@test "verify exits 2 on a missing or unreadable build limit" {
+	run "$REPO/tools/verify.sh" --build-limit-gb
+	[ "$status" -eq 2 ]
+	run "$REPO/tools/verify.sh" --build-limit-gb lots
+	[ "$status" -eq 2 ]
+	[[ "$output" == *"--build-limit-gb must be a whole number of gigabytes or off (default 200), got: lots"* ]]
 }
 
 @test "verify exits 2 on an unknown option" {
@@ -95,14 +124,16 @@ line_of() {
 	[ -z "$(ls -A "$BATS_TEST_TMPDIR/tmp")" ]
 }
 
-@test "verify names a brew install for a missing gitleaks, never a cargo install" {
-	local repository
+@test "verify names the install step of this system for a missing gitleaks, never a cargo install" {
+	local repository hint
 	repository="$(gate_repository)"
 	fake_gate_tools
 	rm "$FAKE_BIN/gitleaks"
 	run gate "$repository"
 	[ "$status" -eq 1 ]
-	[[ "$output" == *"gitleaks is not installed; run: brew install gitleaks"* ]]
+	hint="$(PATH="$FAKE_BIN:$BATS_TEST_TMPDIR/bare" call_library install_hint gitleaks)"
+	[ -n "$hint" ]
+	[[ "$output" == *"gitleaks is not installed; $hint"* ]]
 	[[ "$output" != *"cargo install --locked gitleaks"* ]]
 }
 
@@ -175,7 +206,7 @@ line_of() {
 	[ "$status" -eq 1 ]
 	[[ "$output" == *"README.md does not show VERSION=1.0.0"* ]]
 	[[ "$output" == *"the version stamp did not reach every file for 1.0.0"* ]]
-	run grep -q '^cargo check ' "$GATE_LOG"
+	run grep -q '^cargo clippy ' "$GATE_LOG"
 	[ "$status" -ne 0 ]
 }
 
@@ -224,7 +255,7 @@ line_of() {
 	run gate "$repository" --strict
 	[ "$status" -eq 0 ]
 	grep -q '^ruff check tools$' "$GATE_LOG"
-	[ "$(line_of '^ruff check tools$')" -lt "$(line_of '^cargo check ')" ]
+	[ "$(line_of '^ruff check tools$')" -lt "$(line_of '^cargo clippy ')" ]
 }
 
 @test "verify runs both secret scans before the cargo build steps" {
@@ -233,25 +264,25 @@ line_of() {
 	fake_gate_tools
 	run gate "$repository" --strict
 	[ "$status" -eq 0 ]
-	[ "$(line_of '^gitleaks dir ')" -lt "$(line_of '^cargo check ')" ]
-	[ "$(line_of '^gitleaks git ')" -lt "$(line_of '^cargo check ')" ]
+	[ "$(line_of '^gitleaks dir ')" -lt "$(line_of '^cargo clippy ')" ]
+	[ "$(line_of '^gitleaks git ')" -lt "$(line_of '^cargo clippy ')" ]
 }
 
-@test "verify prefers gitleaks dir and falls back to detect for an older gitleaks" {
+@test "verify scans with gitleaks dir and git, names each finding with the secret redacted, and refuses an older gitleaks" {
 	local repository
 	repository="$(gate_repository)"
 	fake_gate_tools
 	run gate "$repository"
 	[ "$status" -eq 0 ]
-	grep -q '^gitleaks dir \. --redact --exit-code 1 --config .gitleaks.toml$' "$GATE_LOG"
+	grep -q '^gitleaks dir \. --redact --verbose --exit-code 1 --config .gitleaks.toml$' "$GATE_LOG"
+	grep -q '^gitleaks git --redact --verbose --exit-code 1 --config .gitleaks.toml$' "$GATE_LOG"
 	run grep -q '^gitleaks detect ' "$GATE_LOG"
 	[ "$status" -ne 0 ]
 	: >"$GATE_LOG"
-	FAKE_GITLEAKS_OLD=1 run gate "$repository"
-	[ "$status" -eq 0 ]
-	grep -q '^gitleaks detect --source \. --no-git --redact' "$GATE_LOG"
-	grep -q '^gitleaks detect --source \. --redact' "$GATE_LOG"
-	run grep -q '^gitleaks dir ' "$GATE_LOG"
+	FAKE_GITLEAKS_VERSION=8.18.4 run gate "$repository"
+	[ "$status" -eq 1 ]
+	[[ "$output" == *"gitleaks 8.19.0 or newer is required, found 8.18.4"* ]]
+	run grep -q '^gitleaks ' "$GATE_LOG"
 	[ "$status" -ne 0 ]
 }
 
@@ -264,10 +295,10 @@ line_of() {
 	run gate "$repository"
 	[ "$status" -eq 0 ]
 	[ ! -e "$repository/target/verify-failed.log" ]
-	FAKE_CARGO_FAILS_ON=check run gate "$repository"
+	FAKE_CARGO_FAILS_ON=clippy run gate "$repository"
 	[ "$status" -eq 1 ]
 	[[ "$output" == *"full output: $repository/target/verify-failed.log"* ]]
-	grep -q 'the check step broke' "$repository/target/verify-failed.log"
+	grep -q 'the clippy step broke' "$repository/target/verify-failed.log"
 	[ -z "$(ls -A "$BATS_TEST_TMPDIR/tmp")" ]
 }
 
@@ -280,36 +311,59 @@ line_of() {
 	[[ "$output" == *"[WARNING] recheck date due within 14 days (soonest in 3): RUSTSEC-2000-0001; recheck each advisory"* ]]
 }
 
-@test "verify denies clippy warnings and holds coverage at the 80 percent floor" {
+@test "verify denies clippy warnings and runs the tests once, through nextest under the 80 percent coverage floor" {
 	local repository
 	repository="$(gate_repository)"
 	fake_gate_tools
 	run gate "$repository" --strict
 	[ "$status" -eq 0 ]
 	grep -q '^cargo clippy .* -- -D warnings$' "$GATE_LOG"
-	grep -q '^cargo llvm-cov --workspace --all-features --fail-under-lines 80 --summary-only$' "$GATE_LOG"
+	[ "$(grep '^cargo llvm-cov' "$GATE_LOG" | head -n 1)" = "cargo llvm-cov clean --workspace" ]
+	grep -q '^cargo llvm-cov nextest --workspace --all-features --locked --fail-under-lines 80 --summary-only$' "$GATE_LOG"
+	[ "$(grep -c '^build-dir .*/target/llvm-cov-build$' "$GATE_LOG")" -eq 2 ]
+	run grep -q '^cargo nextest run ' "$GATE_LOG"
+	[ "$status" -ne 0 ]
+	run grep -q '^cargo test --workspace --all-features --locked --color=never$' "$GATE_LOG"
+	[ "$status" -ne 0 ]
+	[ "$(grep -c '^cargo check ' "$GATE_LOG")" -eq 1 ]
+	grep -q '^toolchain 1.89 cargo check ' "$GATE_LOG"
+	[ "$(line_of '^cargo clippy ')" -lt "$(line_of '^cargo llvm-cov nextest ')" ]
 }
 
 @test "verify names the coverage floor in the hint when coverage fails" {
 	local repository
 	repository="$(gate_repository)"
 	fake_gate_tools
+	FAKE_COVERAGE_FAILS=1 run gate "$repository"
+	[ "$status" -eq 1 ]
+	[[ "$output" == *"FAILED] tests and coverage"* ]]
+	[[ "$output" == *"a test failed or ran too long, or line coverage is below the 80 percent floor"* ]]
 	FAKE_CARGO_FAILS_ON=llvm-cov run gate "$repository"
 	[ "$status" -eq 1 ]
-	[[ "$output" == *"line coverage is below the 80 percent floor"* ]]
+	[[ "$output" == *"FAILED] coverage cleanup"* ]]
+	[[ "$output" == *"old coverage data could not be removed"* ]]
 }
 
-@test "verify runs nextest when it is installed and cargo test when it is not" {
+@test "verify runs coverage through cargo test without nextest, and the plain test runners without cargo-llvm-cov" {
 	local repository
 	repository="$(gate_repository)"
 	fake_gate_tools
+	rm "$FAKE_BIN/cargo-nextest"
 	run gate "$repository"
 	[ "$status" -eq 0 ]
-	grep -q '^cargo nextest run --workspace --all-features --locked ' "$GATE_LOG"
-	run grep -q '^cargo test --workspace --all-features --locked --color=never$' "$GATE_LOG"
+	grep -q '^cargo llvm-cov --workspace --all-features --locked --fail-under-lines 80 --summary-only$' "$GATE_LOG"
+	run grep -q '^cargo nextest ' "$GATE_LOG"
 	[ "$status" -ne 0 ]
+	fake_tool cargo-nextest 'exit 0'
+	rm "$FAKE_BIN/cargo-llvm-cov"
 	: >"$GATE_LOG"
+	run gate "$repository"
+	[ "$status" -eq 0 ]
+	grep -q '^cargo nextest run --workspace --all-features --locked --no-tests=warn --color=never$' "$GATE_LOG"
+	run grep -q '^cargo llvm-cov ' "$GATE_LOG"
+	[ "$status" -ne 0 ]
 	rm "$FAKE_BIN/cargo-nextest"
+	: >"$GATE_LOG"
 	run gate "$repository"
 	[ "$status" -eq 0 ]
 	grep -q '^cargo test --workspace --all-features --locked --color=never$' "$GATE_LOG"
@@ -340,7 +394,7 @@ line_of() {
 	run gate "$repository" --strict
 	[ "$status" -eq 0 ]
 	grep -q '^ruff format --check tools$' "$GATE_LOG"
-	[ "$(line_of '^ruff format --check tools$')" -lt "$(line_of '^cargo check ')" ]
+	[ "$(line_of '^ruff format --check tools$')" -lt "$(line_of '^cargo clippy ')" ]
 	: >"$GATE_LOG"
 	rm "$FAKE_BIN/ruff"
 	run gate "$repository"
@@ -349,7 +403,7 @@ line_of() {
 	[ "$status" -ne 0 ]
 }
 
-@test "verify runs the semver check after the MSRV build and before coverage, and allows a major change while the version is already released" {
+@test "verify runs the semver check after the tests and the MSRV build and before the doc tests, and allows a major change while the version is already released" {
 	local repository
 	repository="$(gate_repository)"
 	fake_gate_tools
@@ -358,8 +412,9 @@ line_of() {
 	[[ "$output" == *"SUCCESS] semver"* ]]
 	[[ "$output" == *"ownserp-core 1.0.0 is already released, so the semver check allows a major change until tools/release.sh --prepare sets the next version"* ]]
 	grep -q '^cargo semver-checks check-release --package ownserp-core --color never --baseline-version 1.0.0 --release-type major$' "$GATE_LOG"
+	[ "$(line_of '^cargo llvm-cov nextest ')" -lt "$(line_of '^toolchain 1.89 cargo check ')" ]
 	[ "$(line_of '^toolchain 1.89 cargo check ')" -lt "$(line_of '^cargo semver-checks ')" ]
-	[ "$(line_of '^cargo semver-checks ')" -lt "$(line_of '^cargo llvm-cov ')" ]
+	[ "$(line_of '^cargo semver-checks ')" -lt "$(line_of '^cargo test .*--doc$')" ]
 }
 
 @test "verify drops the major override once the manifest version moves past the published release" {
@@ -381,7 +436,7 @@ line_of() {
 	[[ "$output" == *"FAILED] semver"* ]]
 	[[ "$output" == *"the public API of ownserp-core breaks semver against 1.0.0"* ]]
 	grep -q 'the semver-checks step broke' "$repository/target/verify-failed.log"
-	run grep -q '^cargo llvm-cov ' "$GATE_LOG"
+	run grep -q '^cargo test .*--doc$' "$GATE_LOG"
 	[ "$status" -ne 0 ]
 }
 
@@ -446,4 +501,223 @@ line_of() {
 	[[ "$output" == *"ownserp-core has no crates.io release and no v* tag to compare against"* ]]
 	run grep -q '^cargo semver-checks ' "$GATE_LOG"
 	[ "$status" -ne 0 ]
+}
+
+@test "verify refuses a python3, jq, or cargo-nextest older than its floor" {
+	local repository
+	repository="$(gate_repository)"
+	fake_gate_tools
+	FAKE_PYTHON_VERSION="Python 3.10.14" run gate "$repository"
+	[ "$status" -eq 1 ]
+	[[ "$output" == *"python3 3.11 or newer is required, found 3.10.14"* ]]
+	FAKE_JQ_VERSION="jq-1.5" run gate "$repository"
+	[ "$status" -eq 1 ]
+	[[ "$output" == *"jq 1.6 or newer is required, found 1.5"* ]]
+	FAKE_NEXTEST_VERSION="0.9.100" run gate "$repository"
+	[ "$status" -eq 1 ]
+	[[ "$output" == *"cargo-nextest 0.9.150 or newer is required, found 0.9.100"* ]]
+	run grep -q '^cargo clippy ' "$GATE_LOG"
+	[ "$status" -ne 0 ]
+}
+
+@test "verify turns incremental compiling off for the cargo steps" {
+	local repository
+	repository="$(gate_repository)"
+	fake_gate_tools
+	CARGO_INCREMENTAL=1 run gate "$repository"
+	[ "$status" -eq 0 ]
+	grep -qx 'incremental 0' "$GATE_LOG"
+}
+
+@test "verify runs each Bats file on its own and checks the Bats files with shfmt" {
+	local repository count
+	repository="$(gate_repository)"
+	fake_gate_tools
+	run gate "$repository"
+	[ "$status" -eq 0 ]
+	count="$(find "$repository/tools/tests" -name '*.bats' | wc -l)"
+	[ "$count" -gt 1 ]
+	[ "$(grep -c '^bats tools/tests/[a-z-]*\.bats$' "$GATE_LOG")" -eq "$count" ]
+	grep -q '^shfmt -ln bats -d tools/tests/.*\.bats$' "$GATE_LOG"
+	grep -q '^shfmt -d tools/.*\.sh .*tools/tests/helpers.bash .githooks/pre-commit .githooks/pre-push$' "$GATE_LOG"
+}
+
+@test "verify fails the shell tests when one Bats file fails and shows its output" {
+	local repository
+	repository="$(gate_repository)"
+	fake_gate_tools
+	fake_tool bats 'echo "bats $*" >>"$GATE_LOG"
+case "$1" in *smoke.bats) echo "not ok 1 the smoke file broke"; exit 1 ;; esac'
+	run gate "$repository"
+	[ "$status" -eq 1 ]
+	[[ "$output" == *"FAILED] shell tests"* ]]
+	[[ "$output" == *"not ok 1 the smoke file broke"* ]]
+}
+
+@test "verify gives every step an empty stdin and prints how long each step took" {
+	local repository
+	repository="$(gate_repository)"
+	fake_gate_tools
+	fake_tool shellcheck 'if read -r line; then echo "stdin $line" >>"$GATE_LOG"; fi'
+	run gate "$repository" <<<"leaked"
+	[ "$status" -eq 0 ]
+	run grep -q '^stdin ' "$GATE_LOG"
+	[ "$status" -ne 0 ]
+	run gate "$repository"
+	[[ "$output" =~ \[SUCCESS\]\ shellcheck\ \([0-9]+s\) ]]
+	[[ "$output" =~ \[SUCCESS\]\ docs\ \([0-9]+s\) ]]
+}
+
+@test "verify removes the earlier pass record when a run starts, so a failed run leaves none" {
+	local repository
+	repository="$(gate_git_repository)"
+	fake_gate_tools
+	printf '%s %s strict\n' "$(git -C "$repository" rev-parse 'HEAD^{tree}')" "$(date +%s)" >"$repository/.git/ownserp-gate-passed"
+	FAKE_CARGO_FAILS_ON=clippy run gate "$repository"
+	[ "$status" -eq 1 ]
+	[ ! -e "$repository/.git/ownserp-gate-passed" ]
+}
+
+@test "verify records a clean pass as plain or strict, and none for uncommitted changes, a change during the gate, or a skip" {
+	local repository tree mode
+	repository="$(gate_git_repository)"
+	fake_gate_tools
+	run gate "$repository"
+	[ "$status" -eq 0 ]
+	read -r tree _ mode <"$repository/.git/ownserp-gate-passed"
+	[ "$tree" = "$(git -C "$repository" rev-parse 'HEAD^{tree}')" ]
+	[ "$mode" = plain ]
+	run gate "$repository" --strict
+	[ "$status" -eq 0 ]
+	read -r _ _ mode <"$repository/.git/ownserp-gate-passed"
+	[ "$mode" = strict ]
+
+	: >"$repository/not-committed"
+	run gate "$repository"
+	[ "$status" -eq 0 ]
+	[[ "$output" == *"the tree has uncommitted changes; commit them, then run the gate again"* ]]
+	[ ! -e "$repository/.git/ownserp-gate-passed" ]
+	rm "$repository/not-committed"
+
+	FAKE_DOC_WRITES=1 run gate "$repository" --fresh
+	[ "$status" -eq 0 ]
+	[[ "$output" == *"the tree changed during the gate"* ]]
+	[ ! -e "$repository/.git/ownserp-gate-passed" ]
+	rm "$repository/written-during-the-gate"
+
+	rm "$FAKE_BIN/ruff"
+	run gate "$repository"
+	[ "$status" -eq 0 ]
+	[[ "$output" == *"no pass is recorded because checks were skipped"* ]]
+	[ ! -e "$repository/.git/ownserp-gate-passed" ]
+}
+
+@test "verify sweeps staged gate records older than an hour and keeps newer ones" {
+	local repository record
+	repository="$(gate_git_repository)"
+	fake_gate_tools
+	record="$repository/.git/ownserp-gate-passed"
+	: >"$record.AbCdEf"
+	touch -t 202001010000 "$record.AbCdEf"
+	: >"$record.ZyXwVu"
+	run gate "$repository"
+	[ "$status" -eq 0 ]
+	[ ! -e "$record.AbCdEf" ]
+	[ -e "$record.ZyXwVu" ]
+	[ -e "$record" ]
+}
+
+@test "verify reports a gate record it cannot write before it says the gate passed" {
+	[ "$(id -u)" -ne 0 ] || skip "root can write into a read-only folder"
+	local repository
+	repository="$(gate_git_repository)"
+	fake_gate_tools
+	chmod 500 "$repository/.git"
+	run gate "$repository"
+	chmod 755 "$repository/.git"
+	[ "$status" -eq 1 ]
+	[[ "$output" == *"cannot write the gate pass record $repository/.git/ownserp-gate-passed; give this user write access to its folder"* ]]
+	[[ "$output" != *"gate passed"* ]]
+}
+
+slow_step_runs() {
+	grep -c '^cargo llvm-cov nextest ' "$GATE_LOG"
+}
+
+@test "verify does not run a slow step again when nothing it reads has changed" {
+	local repository
+	repository="$(gate_git_repository)"
+	fake_gate_tools
+	run gate "$repository"
+	[ "$status" -eq 0 ]
+	run gate "$repository"
+	[ "$status" -eq 0 ]
+	[[ "$output" == *"tests and coverage (not run again: nothing it reads changed since it passed)"* ]]
+	[[ "$output" == *"shell tests (not run again"* ]]
+	[[ "$output" == *"lint (not run again"* ]]
+	[[ "$output" == *"msrv (not run again"* ]]
+	[[ "$output" == *"doc tests (not run again"* ]]
+	[[ "$output" == *"docs (not run again"* ]]
+	[[ "$output" == *"SUCCESS] semver ("* ]]
+	[ "$(slow_step_runs)" -eq 1 ]
+	[ "$(grep -c '^cargo clippy ' "$GATE_LOG")" -eq 1 ]
+	[ -e "$repository/.git/ownserp-gate-passed" ]
+}
+
+@test "verify keeps a pass through a documentation edit and drops it for a source edit or a doc a test reads" {
+	local repository
+	repository="$(gate_git_repository)"
+	fake_gate_tools
+	run gate "$repository"
+	mkdir -p "$repository/docs" "$repository/crates/core/src"
+	printf 'a guide\n' >"$repository/docs/operations.md"
+	commit_all "$repository" guide
+	run gate "$repository"
+	[ "$status" -eq 0 ]
+	[ "$(slow_step_runs)" -eq 1 ]
+	printf 'fn main() {}\n' >"$repository/crates/core/src/lib.rs"
+	run gate "$repository"
+	[ "$status" -eq 0 ]
+	[ "$(slow_step_runs)" -eq 2 ]
+	printf 'a tool\n' >"$repository/docs/tools.md"
+	run gate "$repository"
+	[ "$(slow_step_runs)" -eq 3 ]
+}
+
+@test "verify runs the slow steps again when a tool version changes" {
+	local repository
+	repository="$(gate_git_repository)"
+	fake_gate_tools
+	run gate "$repository"
+	[ "$status" -eq 0 ]
+	FAKE_PYTHON_VERSION="Python 3.13.1" run gate "$repository"
+	[ "$status" -eq 0 ]
+	[ "$(slow_step_runs)" -eq 2 ]
+	FAKE_PYTHON_VERSION="Python 3.13.1" FAKE_NEXTEST_VERSION=0.9.151 run gate "$repository"
+	[ "$status" -eq 0 ]
+	[ "$(slow_step_runs)" -eq 3 ]
+}
+
+@test "verify --fresh runs every step again" {
+	local repository
+	repository="$(gate_git_repository)"
+	fake_gate_tools
+	run gate "$repository"
+	run gate "$repository" --fresh
+	[ "$status" -eq 0 ]
+	[[ "$output" != *"not run again"* ]]
+	[ "$(slow_step_runs)" -eq 2 ]
+}
+
+@test "verify repeats only the failed step and the ones after it" {
+	local repository
+	repository="$(gate_git_repository)"
+	fake_gate_tools
+	FAKE_CARGO_FAILS_ON=doc run gate "$repository"
+	[ "$status" -eq 1 ]
+	run gate "$repository"
+	[ "$status" -eq 0 ]
+	[[ "$output" == *"tests and coverage (not run again"* ]]
+	[[ "$output" == *"SUCCESS] docs ("* ]]
+	[ "$(slow_step_runs)" -eq 1 ]
 }

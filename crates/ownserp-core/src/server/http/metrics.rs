@@ -10,14 +10,16 @@ use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use serde_json::{Map, Value, json};
 
-use super::{HttpState, LogLimiter, full_path, readiness_problem};
-use crate::error::Result;
+use super::auth::{Caller, current_view};
+use super::{HttpState, LogLimiter, full_path, readiness_problem, refusal, request_id_of};
+use crate::error::{Error, Result, code};
 use crate::ledger::{BudgetView, Ledger, ReservationState, Totals};
 use crate::server::{lock, rest};
 use crate::token_store::TokenStatus;
 
 const BUDGET_VIEW_LOG: Duration = Duration::from_secs(60);
 const LEDGER_REUSE: Duration = Duration::from_secs(1);
+const METRICS_POLICY_REMEDY: &str = "/metrics lists every caller with its counters, so a bearer token whose caller has an entry in callers.json may not read it. Read /metrics with a token that has no entry there; only the operator can change callers.json.";
 
 #[derive(Debug, Clone)]
 struct LedgerRead {
@@ -310,17 +312,42 @@ pub(super) async fn track_route(
     response
 }
 
-pub(super) async fn metrics_handler(State(state): State<HttpState>) -> Response {
+pub(super) async fn metrics_handler(State(state): State<HttpState>, request: Request) -> Response {
+    if let Some(caller) = request.extensions().get::<Caller>()
+        && state.handler.callers.has_rule(caller.name())
+    {
+        let refused = Error::Refused {
+            code: code::CALLER_REFUSED,
+            message: format!(
+                "the caller {} has an entry in callers.json, and /metrics lists every caller",
+                caller.name()
+            ),
+            remedy: METRICS_POLICY_REMEDY,
+        };
+        state.handler.callers.note_refusal(&refused);
+        return refusal(refused, request_id_of(&request).as_deref(), None);
+    }
     let (calls, errors, inflight) = state.metrics.snapshot();
     let mut body = Map::new();
     body.insert("calls".to_owned(), json!(calls));
     body.insert("errors".to_owned(), json!(errors));
     body.insert("inflight".to_owned(), json!(inflight));
     body.insert("byTool".to_owned(), json!(state.metrics.per_tool()));
+    let (running_tasks, kept_tasks) = state.handler.task_counts();
+    body.insert(
+        "tasks".to_owned(),
+        json!({
+            "running": running_tasks,
+            "kept": kept_tasks,
+            "progressDropped": state.metrics.dropped_progress(),
+        }),
+    );
     body.extend(state.http_metrics.to_json());
+    let token_store = token_store_metrics(&state).await;
     if let Some(Value::Object(auth)) = body.get_mut("auth") {
-        auth.insert("tokenStore".to_owned(), token_store_metrics(&state));
+        auth.insert("tokenStore".to_owned(), token_store);
     }
+    body.insert("callerPolicy".to_owned(), caller_policy_metrics(&state));
     let problem = readiness_problem(&state).await;
     body.insert(
         "readiness".to_owned(),
@@ -330,8 +357,20 @@ pub(super) async fn metrics_handler(State(state): State<HttpState>) -> Response 
     (StatusCode::OK, Json(Value::Object(body))).into_response()
 }
 
-fn token_store_metrics(state: &HttpState) -> Value {
-    let Some(view) = state.credentials.store_view(state.clock.now()) else {
+fn caller_policy_metrics(state: &HttpState) -> Value {
+    let Some(health) = state.handler.callers.health(state.clock.now()) else {
+        return Value::Null;
+    };
+    json!({
+        "reloadFailing": health.reload_failing,
+        "lastGoodAgeSecs": health.last_good_age.map(|age| age.as_secs()),
+        "refusedCalls": health.refused_calls,
+        "rateLimitedCalls": health.rate_limited_calls,
+    })
+}
+
+async fn token_store_metrics(state: &HttpState) -> Value {
+    let Some(view) = current_view(&state.credentials, state.clock.now()).await else {
         return Value::Null;
     };
     json!({
@@ -389,7 +428,10 @@ async fn read_ledger(state: &HttpState, budget: Option<u64>) -> LedgerRead {
 
 async fn ledger_metrics(state: &HttpState) -> Value {
     let context = &state.handler.context;
-    let budget = context.settings.session_budget_credits();
+    let budget = context
+        .settings
+        .session_budget_credits()
+        .map(crate::Credits::get);
     let now = state.clock.now();
     let reuse = &state.http_metrics.ledger_reuse;
     let read = match reuse.recent(now) {
@@ -473,6 +515,15 @@ fn reservation_metrics(state: &ReservationState) -> Value {
         }
         ReservationState::Damaged { reason, .. } => {
             body.insert("reason".to_owned(), json!(reason));
+            body.insert("nextStep".to_owned(), json!(state.next_step()));
+        }
+        ReservationState::Newer { version, .. } => {
+            body.insert(
+                "reason".to_owned(),
+                json!(format!(
+                    "the reservation file was written by a newer ownserp build (claim format {version})"
+                )),
+            );
             body.insert("nextStep".to_owned(), json!(state.next_step()));
         }
         ReservationState::Absent => {}
@@ -639,6 +690,9 @@ mod tests {
         for member in ["calls", "errors", "inflight", "byTool"] {
             assert!(body.get(member).is_some(), "{member}");
         }
+        assert_eq!(body["tasks"]["running"], 0, "{body}");
+        assert_eq!(body["tasks"]["kept"], 0, "{body}");
+        assert_eq!(body["tasks"]["progressDropped"], 0, "{body}");
         for member in [
             "overCap",
             "perIpCap",
@@ -715,7 +769,9 @@ mod tests {
         );
         let path = crate::ledger::ledger_file_path(scratch.path());
         let other = Ledger::open(&path).expect("another handle");
-        let held = other.reserve(15, 40).expect("reservation elsewhere");
+        let held = other
+            .reserve(crate::Credits::new(15), crate::Credits::new(40))
+            .expect("reservation elsewhere");
         let metrics = router
             .oneshot(get_with("/metrics", None))
             .await
@@ -727,6 +783,24 @@ mod tests {
         assert_eq!(body["ledger"]["reservations"]["liveCredits"], 15);
         drop(held);
         drop(other);
+    }
+
+    #[test]
+    fn a_newer_reservation_file_shows_its_format_and_no_path() {
+        let state = ReservationState::Newer {
+            version: 9,
+            path: std::path::PathBuf::from("/private/ledger/calls.reservations.jsonl"),
+        };
+        let body = reservation_metrics(&state);
+        assert_eq!(body["state"], "newer", "{body}");
+        assert!(
+            body["reason"]
+                .as_str()
+                .is_some_and(|reason| reason.contains("format 9")),
+            "{body}"
+        );
+        assert!(!body.to_string().contains("/private/ledger"), "{body}");
+        assert!(body["nextStep"].is_string(), "{body}");
     }
 
     #[tokio::test]
@@ -758,5 +832,74 @@ mod tests {
                 .is_some_and(|step| step.contains("clear-reservations")),
             "{body}"
         );
+    }
+
+    #[tokio::test]
+    async fn a_caller_with_a_policy_entry_may_not_read_metrics_and_the_refusal_is_counted() {
+        let scratch = ScratchDir::new("metrics-policy");
+        crate::caller_policy::write_policy(
+            &scratch,
+            r#"{"callers": {"alpha": {"tools": ["search"]}}}"#,
+        );
+        let store = scratch.join("tokens.json");
+        let tokens = format!("alpha:{ALPHA},beta:{BETA}");
+        let settings = crate::server::test_support::test_settings(
+            &scratch,
+            &[
+                ("OWNSERP_BEARER_TOKENS", tokens.as_str()),
+                ("OWNSERP_TOKEN_STORE", store.to_str().expect("utf-8 path")),
+            ],
+            false,
+        );
+        let callers = crate::caller_policy::CallerPolicy::load(&settings).expect("policy");
+        let handler = crate::server::OwnserpHandler::new(settings.clone())
+            .expect("handler")
+            .with_callers(callers);
+        let router = super::super::build_app(
+            handler,
+            &settings,
+            super::super::Shared::new(MAX_CONCURRENT_REQUESTS),
+        );
+        let refused = router
+            .clone()
+            .oneshot(get_with("/metrics", Some(ALPHA)))
+            .await
+            .expect("response");
+        assert_eq!(refused.status(), StatusCode::FORBIDDEN);
+        assert!(
+            refused
+                .headers()
+                .get(axum::http::header::RETRY_AFTER)
+                .is_none()
+        );
+        let problem = json_of(refused).await;
+        assert_eq!(problem["code"], "ownserp.caller_refused");
+        assert_eq!(problem["isRetryable"], false);
+        assert!(!problem.to_string().contains("beta"), "{problem}");
+        let allowed = router
+            .oneshot(get_with("/metrics", Some(BETA)))
+            .await
+            .expect("response");
+        assert_eq!(allowed.status(), StatusCode::OK);
+        let body = json_of(allowed).await;
+        let policy = &body["callerPolicy"];
+        assert_eq!(policy["refusedCalls"], 1, "{body}");
+        assert_eq!(policy["rateLimitedCalls"], 0, "{body}");
+        assert_eq!(policy["reloadFailing"], false, "{body}");
+        assert!(policy["lastGoodAgeSecs"].is_u64(), "{body}");
+    }
+
+    #[tokio::test]
+    async fn the_caller_policy_block_is_null_without_a_policy_source() {
+        let scratch = ScratchDir::new("metrics-no-policy");
+        let (router, _) = full_app(&scratch, &[], MAX_CONCURRENT_REQUESTS);
+        let body = json_of(
+            router
+                .oneshot(get_with("/metrics", None))
+                .await
+                .expect("response"),
+        )
+        .await;
+        assert_eq!(body.get("callerPolicy"), Some(&Value::Null), "{body}");
     }
 }

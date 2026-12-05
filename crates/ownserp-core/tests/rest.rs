@@ -68,8 +68,10 @@ fn assert_problem(reply: &Reply, status: u16, code: &str) {
     assert!(body["message"].is_string());
     assert!(body["remedy"].is_string());
     assert_eq!(
-        body["instance"].as_str(),
-        reply.header("x-request-id"),
+        body["instance"].as_str().map(str::to_owned),
+        reply
+            .header("x-request-id")
+            .map(|id| format!("urn:uuid:{id}")),
         "the instance names the request id"
     );
 }
@@ -191,4 +193,78 @@ async fn usage_answers_over_get_and_post_without_a_key() {
     }
     let metrics = send(server.port, "GET", "/metrics", &[], "").await;
     assert_eq!(metrics.json()["byTool"]["usage"], 2);
+}
+
+#[tokio::test]
+async fn the_tool_list_is_data_with_a_count_and_capabilities_name_no_version() {
+    let server = serve("tool-list-shape", true).await;
+    let listed = authorized(server.port, "GET", "/v1/tools", "").await;
+    assert_eq!(listed.status, 200, "{}", listed.text());
+    let body = listed.json();
+    let tools = body["data"].as_array().expect("data");
+    assert!(!tools.is_empty());
+    assert_eq!(body["meta"]["count"], tools.len());
+    assert!(body.get("tools").is_none());
+    let capabilities = authorized(server.port, "GET", "/v1/capabilities", "").await;
+    assert_eq!(capabilities.status, 200, "{}", capabilities.text());
+    assert!(capabilities.json().get("version").is_none());
+}
+
+#[tokio::test]
+async fn a_request_id_is_a_uuid_and_only_a_uuid_is_reused() {
+    let server = serve("request-id-uuid", true).await;
+    let given = "0199c1d2-7c3e-7b4a-9f10-5e2d8a4b6c01";
+    let reused = send(
+        server.port,
+        "GET",
+        "/healthz",
+        &[("X-Request-Id", given)],
+        "",
+    )
+    .await;
+    assert_eq!(reused.header("x-request-id"), Some(given));
+    let replaced = send(
+        server.port,
+        "GET",
+        "/healthz",
+        &[("X-Request-Id", "abc-1")],
+        "",
+    )
+    .await;
+    let minted = replaced.header("x-request-id").expect("an id");
+    assert_ne!(minted, "abc-1");
+    assert_eq!(minted.len(), 36, "{minted}");
+    assert_eq!(minted.split('-').nth(2).map(|group| &group[..1]), Some("7"));
+}
+
+#[tokio::test]
+async fn a_malformed_authorization_header_is_a_bad_request_and_a_wrong_token_an_invalid_token() {
+    let server = serve("authorization-shapes", true).await;
+    let port = server.port;
+    let malformed = send(
+        port,
+        "GET",
+        "/v1/tools",
+        &[("Authorization", "Bearer two words")],
+        "",
+    )
+    .await;
+    assert_problem(&malformed, 400, "ownserp.bad_request");
+    assert_eq!(
+        malformed.header("www-authenticate"),
+        Some("Bearer error=\"invalid_request\"")
+    );
+    let wrong = send(
+        port,
+        "GET",
+        "/v1/tools",
+        &[("Authorization", "Bearer wrong")],
+        "",
+    )
+    .await;
+    assert_problem(&wrong, 401, "ownserp.unauthorized");
+    assert_eq!(
+        wrong.header("www-authenticate"),
+        Some("Bearer error=\"invalid_token\"")
+    );
 }

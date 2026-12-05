@@ -23,7 +23,13 @@ fake_cargo() {
 	fake_tool cargo 'echo "cargo $*" >>"$CALL_LOG"
 target="${CARGO_TARGET_DIR:-$RI_ROOT/target}"
 case "$1" in
-metadata) printf "{\"target_directory\":\"%s\"}\n" "$target" ;;
+metadata)
+	if [ -n "${FAKE_BUILD_DIRECTORY:-}" ]; then
+		printf "{\"target_directory\":\"%s\",\"build_directory\":\"%s\"}\n" "$target" "$FAKE_BUILD_DIRECTORY"
+	else
+		printf "{\"target_directory\":\"%s\"}\n" "$target"
+	fi
+	;;
 build | auditable)
 	[ -z "${FAKE_BUILD_EXIT:-}" ] || exit "$FAKE_BUILD_EXIT"
 	profile=debug
@@ -34,10 +40,11 @@ build | auditable)
 		previous="$argument"
 	done
 	mkdir -p "$target/$profile"
-	printf "#!/bin/sh\necho ownserp 9.9.9\nexit ${FAKE_BINARY_EXIT:-0}\n" >"$target/$profile/ownserp"
+	printf "#!/bin/sh\nsleep \${FAKE_VERSION_SLEEP:-0}\necho ownserp 9.9.9\nexit ${FAKE_BINARY_EXIT:-0}\n" >"$target/$profile/ownserp"
 	chmod "${FAKE_BINARY_MODE:-755}" "$target/$profile/ownserp"
 	;;
 esac'
+	fake_tool pgrep 'exit 1'
 }
 
 reinstall_run() {
@@ -155,7 +162,7 @@ fake_tree() {
 	run --separate-stderr in_build "$BUILD" stale_hashes_by_toolchain "$BUILD/release/.fingerprint"
 	[ "$status" -eq 0 ]
 	[ "$output" = "2222222222222222" ]
-	[[ "$stderr" == *"dropping build data left by an older toolchain"* ]]
+	[[ "$stderr" == *"dropping build data from toolchains not used for 7 days"* ]]
 }
 
 @test "stale_hashes_by_toolchain names nothing when every unit comes from the newest compiler" {
@@ -335,7 +342,7 @@ fake_tree() {
 	printf 'previous\n' >"$install/ownserp"
 	FAKE_BINARY_EXIT=1 run reinstall_run --skip-gate --keep-build --dir "$install"
 	[ "$status" -eq 1 ]
-	[[ "$output" == *"the built binary cannot run: --version failed"* ]]
+	[[ "$output" == *"the new binary does not run, so $install/ownserp was left as it was: ownserp 9.9.9"* ]]
 	[[ "$output" != *"[SUCCESS] installed"* ]]
 	[ "$(<"$install/ownserp")" = "previous" ]
 	[ -z "$(find "$install" -name '.ownserp.new.*')" ]
@@ -391,4 +398,204 @@ fake_tree() {
 	run reinstall_run --skip-gate --keep-build --dir "$BATS_TEST_TMPDIR/bin"
 	[ "$status" -eq 0 ]
 	grep -qx 'pinned cargo build' "$CALL_LOG"
+}
+
+@test "stale_hashes_by_toolchain keeps every toolchain used within the stale days, such as the MSRV build" {
+	fake_tree
+	touch "$BUILD/release/.fingerprint/old-2222222222222222/lib-old.json"
+	run --separate-stderr in_build "$BUILD" stale_hashes_by_toolchain "$BUILD/release/.fingerprint"
+	[ "$status" -eq 0 ]
+	[ -z "$output" ]
+	run reinstall_run --prune-only
+	[ "$status" -eq 0 ]
+	[ -d "$BUILD/release/.fingerprint/old-2222222222222222" ]
+	[ -d "$BUILD/release/.fingerprint/new-1111111111111111" ]
+}
+
+@test "reinstall skips the prune while a cargo process runs" {
+	fake_tree
+	mkdir -p "$BUILD/debug"
+	printf 'x\n' >"$BUILD/debug/old.rlib"
+	age "$BUILD/debug"
+	fake_tool pgrep 'exit 0'
+	run reinstall_run --prune-only
+	[ "$status" -eq 0 ]
+	[[ "$output" == *"a cargo process is running, so the prune is skipped this time"* ]]
+	[ -d "$BUILD/debug" ]
+	[ -d "$BUILD/release/.fingerprint/old-2222222222222222" ]
+}
+
+@test "reinstall --prune-only needs neither cargo nor jq" {
+	local bare="$BATS_TEST_TMPDIR/bare"
+	fake_tree
+	mkdir -p "$BUILD/debug"
+	printf 'x\n' >"$BUILD/debug/old.rlib"
+	age "$BUILD/debug"
+	link_tools "$bare" awk comm date dirname du find grep head paste rm sed sort stat tail
+	rm "$FAKE_BIN/cargo"
+	PATH="$FAKE_BIN:$bare" run "$BASH" "$RI_ROOT/tools/reinstall.sh" --prune-only
+	[ "$status" -eq 0 ]
+	[ ! -e "$BUILD/debug" ]
+	[ ! -e "$BUILD/release/.fingerprint/old-2222222222222222" ]
+	[ -d "$BUILD/release/.fingerprint/live-aaaaaaaaaaaaaaaa" ]
+}
+
+@test "reinstall --dry-run says what it would drop and build and changes nothing" {
+	local install="$BATS_TEST_TMPDIR/bin"
+	fake_tree
+	mkdir -p "$BUILD/debug"
+	printf 'x\n' >"$BUILD/debug/old.rlib"
+	age "$BUILD/debug"
+	run reinstall_run --dry-run --dir "$install"
+	[ "$status" -eq 0 ]
+	[[ "$output" == *"would remove debug"* ]]
+	[[ "$output" == *"entries would be dropped from the build directory"* ]]
+	[[ "$output" == *"dry run: would run tools/verify.sh --build-limit-gb 200"* ]]
+	[[ "$output" == *"dry run: would build the release binary and install it into $install/ownserp"* ]]
+	[ -d "$BUILD/debug" ]
+	[ -d "$BUILD/release/.fingerprint/old-2222222222222222" ]
+	[ -f "$BUILD/release/deps/libgone-6666666666666666.rlib" ]
+	[ ! -e "$install" ]
+	run grep -q -E '^(verify|cargo build)' "$CALL_LOG"
+	[ "$status" -ne 0 ]
+	run reinstall_run --dry-run --full-clean --skip-gate --dir "$install"
+	[ "$status" -eq 0 ]
+	[[ "$output" == *"dry run: would empty"*"with cargo clean"* ]]
+	[[ "$output" != *"would run tools/verify.sh"* ]]
+	[ -d "$BUILD/release" ]
+	run grep -q '^cargo clean' "$CALL_LOG"
+	[ "$status" -ne 0 ]
+}
+
+@test "reinstall exits 2 on a missing or unreadable build limit" {
+	run --separate-stderr reinstall_run --build-limit-gb
+	[ "$status" -eq 2 ]
+	run --separate-stderr reinstall_run --build-limit-gb lots
+	[ "$status" -eq 2 ]
+	[[ "$stderr" == *"--build-limit-gb must be a whole number of gigabytes or off (default 200), got: lots"* ]]
+	[ ! -e "$CALL_LOG" ]
+}
+
+external_build_data() {
+	export FAKE_BUILD_DIRECTORY="$BATS_TEST_TMPDIR/cache/ab12"
+	mkdir -p "$FAKE_BUILD_DIRECTORY/debug"
+	head -c 8192 /dev/zero >"$FAKE_BUILD_DIRECTORY/debug/unit"
+}
+
+@test "reinstall empties build data over the limit with cargo clean when the build folder belongs to this repository" {
+	external_build_data
+	export CARGO_BUILD_BUILD_DIR="$BATS_TEST_TMPDIR/cache/{workspace-path-hash}"
+	run reinstall_run --prune-only --build-limit-gb 1
+	[ "$status" -eq 0 ]
+	run grep -q '^cargo clean' "$CALL_LOG"
+	[ "$status" -ne 0 ]
+	run reinstall_run --prune-only --build-limit-gb 0 --dry-run
+	[ "$status" -eq 0 ]
+	[[ "$output" == *"would run cargo clean"* ]]
+	run grep -q '^cargo clean' "$CALL_LOG"
+	[ "$status" -ne 0 ]
+	run reinstall_run --prune-only --build-limit-gb 0
+	[ "$status" -eq 0 ]
+	[[ "$output" == *"over the 0 GB limit"* ]]
+	grep -qx 'cargo clean --color=never' "$CALL_LOG"
+}
+
+@test "reinstall leaves build data alone for a shared folder, a running cargo, a set target folder, or the off switch" {
+	external_build_data
+	CARGO_BUILD_BUILD_DIR="$BATS_TEST_TMPDIR/cache/ab12" run reinstall_run --prune-only --build-limit-gb 0
+	[ "$status" -eq 0 ]
+	[[ "$output" == *"may be shared with other projects"* ]]
+	export CARGO_BUILD_BUILD_DIR="$BATS_TEST_TMPDIR/cache/{workspace-path-hash}"
+	CARGO_TARGET_DIR="$BATS_TEST_TMPDIR/elsewhere" run reinstall_run --prune-only --build-limit-gb 0
+	[ "$status" -eq 0 ]
+	run reinstall_run --prune-only --build-limit-gb off
+	[ "$status" -eq 0 ]
+	fake_tool pgrep 'exit 0'
+	run reinstall_run --prune-only --build-limit-gb 0
+	[ "$status" -eq 0 ]
+	[[ "$output" == *"a cargo process is running, so the build data is left alone this time"* ]]
+	run grep -q '^cargo clean' "$CALL_LOG"
+	[ "$status" -ne 0 ]
+	[ -e "$FAKE_BUILD_DIRECTORY/debug/unit" ]
+}
+
+@test "reinstall hands the gate its build limit, and off when the build data is kept" {
+	local options wanted
+	local -a argv
+	printf '#!/bin/sh\necho "verify $*" >>"$CALL_LOG"\n' >"$RI_ROOT/tools/verify.sh"
+	while IFS='|' read -r options wanted; do
+		read -r -a argv <<<"$options"
+		rm -f "$CALL_LOG"
+		run reinstall_run "${argv[@]}" --dir "$BATS_TEST_TMPDIR/bin"
+		[ "$status" -eq 0 ]
+		[ "$(grep '^verify ' "$CALL_LOG")" = "verify --build-limit-gb $wanted" ] || {
+			echo "[$options] gave the gate: $(grep '^verify ' "$CALL_LOG")"
+			return 1
+		}
+	done <<'CASES'
+--stale-days 7|200
+--build-limit-gb 50|50
+--build-limit-gb off|off
+--keep-build|off
+--keep-build --build-limit-gb 50|off
+--keep-build --full-clean --build-limit-gb 50|50
+--full-clean|200
+CASES
+}
+
+@test "reinstall checks the install folder before the gate and the build" {
+	local install="$BATS_TEST_TMPDIR/bin"
+	mkdir -p "$install/ownserp"
+	run reinstall_run --keep-build --dir "$install"
+	[ "$status" -eq 1 ]
+	[[ "$output" == *"$install/ownserp is a folder, so no binary can be installed there; move that folder away, or pass --dir with a folder you own"* ]]
+	run grep -q -E '^(verify|cargo build)' "$CALL_LOG"
+	[ "$status" -ne 0 ]
+	[ "$(id -u)" -ne 0 ] || skip "root can write into a read-only folder"
+	mkdir -p "$BATS_TEST_TMPDIR/locked"
+	chmod 500 "$BATS_TEST_TMPDIR/locked"
+	run reinstall_run --keep-build --dir "$BATS_TEST_TMPDIR/locked/bin"
+	chmod 755 "$BATS_TEST_TMPDIR/locked"
+	[ "$status" -eq 1 ]
+	[[ "$output" == *"cannot write to $BATS_TEST_TMPDIR/locked/bin; pass --dir with a folder you own"* ]]
+	run grep -q -E '^(verify|cargo build)' "$CALL_LOG"
+	[ "$status" -ne 0 ]
+}
+
+@test "reinstall refuses CARGO_BUILD_TARGET before it builds" {
+	CARGO_BUILD_TARGET=x86_64-unknown-linux-gnu run reinstall_run --skip-gate --keep-build --dir "$BATS_TEST_TMPDIR/bin"
+	[ "$status" -eq 1 ]
+	[[ "$output" == *"CARGO_BUILD_TARGET is set, so the binary would not land where this script looks; unset it for a native install"* ]]
+	run grep -q '^cargo build' "$CALL_LOG"
+	[ "$status" -ne 0 ]
+}
+
+@test "reinstall stops a new binary that hangs on --version and keeps the old one" {
+	local install="$BATS_TEST_TMPDIR/bin"
+	mkdir -p "$install"
+	printf 'old\n' >"$install/ownserp"
+	fake_tool timeout 'exit 124'
+	run reinstall_run --skip-gate --keep-build --dir "$install"
+	[ "$status" -eq 1 ]
+	[[ "$output" == *"the new binary did not answer --version within 30 seconds, so $install/ownserp was left as it was"* ]]
+	[ "$(<"$install/ownserp")" = "old" ]
+	[ -z "$(find "$install" -name '.ownserp.new.*')" ]
+}
+
+@test "reinstall removes the staged binary when a termination signal stops it" {
+	local install="$BATS_TEST_TMPDIR/bin" pid waited=0 exit_code=0
+	mkdir -p "$install"
+	export FAKE_VERSION_SLEEP=3
+	(cd "$BATS_TEST_TMPDIR" && exec env PATH="$FAKE_BIN:$PATH" "$BASH" "$RI_ROOT/tools/reinstall.sh" --skip-gate --keep-build --dir "$install") >"$BATS_TEST_TMPDIR/signal.log" 2>&1 3>&- &
+	pid=$!
+	while [ -z "$(find "$install" -name '.ownserp.new.*')" ] && [ "$waited" -lt 100 ]; do
+		sleep 0.1
+		waited=$((waited + 1))
+	done
+	[ -n "$(find "$install" -name '.ownserp.new.*')" ]
+	kill -TERM "$pid"
+	wait "$pid" || exit_code=$?
+	[ "$exit_code" -eq 143 ]
+	[ -z "$(find "$install" -name '.ownserp.new.*')" ]
+	[ ! -e "$install/ownserp" ]
 }

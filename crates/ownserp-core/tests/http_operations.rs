@@ -9,7 +9,7 @@
 
 use std::time::Duration;
 
-use ownserp_core::{Overrides, Settings, serve_http, serve_http_on};
+use ownserp_core::{Settings, serve_http, serve_http_on};
 use tokio::net::TcpListener;
 
 mod common;
@@ -214,10 +214,11 @@ fn open_bind_settings(
     port: u16,
     env: &[(&str, String)],
 ) -> ownserp_core::Result<Settings> {
-    settings_in(scratch, env_lookup(env), |overrides| Overrides {
-        http: Some(true),
-        bind: Some(format!("0.0.0.0:{port}")),
-        ..overrides
+    settings_in(scratch, env_lookup(env), |overrides| {
+        let mut built = overrides;
+        built.http = Some(true);
+        built.bind = Some(format!("0.0.0.0:{port}"));
+        built
     })
 }
 

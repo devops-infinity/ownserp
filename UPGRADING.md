@@ -165,6 +165,16 @@ After: each entry is a string or an object, and the output schema allows any ite
 
 Fix: a client that assumes strings must check the type.
 
+## Scrape page text and metadata
+
+This change is breaking.
+
+Before: `scrape` passed Serper's Markdown and its `images` and `links` lists through as sent, and `fields: full` added Serper's raw `metadata` map.
+
+After: the Markdown is tidied, with links made absolute and free of tracking parameters, and with images left out unless `includeImages` is `true` or `fields` is `full`. `images` and `links` hold each `http` or `https` address once. `metadata` is the page-facts object under `fields: standard` and `full`, and the raw meta tags sit in `metadata.tags` under `fields: full`.
+
+Fix: a client that read `metadata["og:title"]` or another raw tag reads `metadata.tags["og:title"]` under `fields: full`, or the matching page fact, such as `metadata.description`. A client that needs the images inside the Markdown sends `includeImages: true`. A client that counted characters of the raw Markdown reads `outline` for section offsets.
+
 ## Bearer tokens
 
 Before: `OWN_SERPER_BEARER_TOKENS` held bare tokens.
@@ -436,6 +446,43 @@ After:
 - `tools/install-hooks.sh --remove` fails when git cannot unset `core.hooksPath`.
 
 Fix: add a recheck date to each ignore's `reason`, which needs the table form of the entry. For the other cases, clear the cause the script names and run it again.
+
+## Research coverage
+
+- The `research` verdict counts independent origins, the registrable domains of the sources, instead of hosts, so `docs.python.org` and `wiki.python.org` count once. Coverage adds `independentOrigins`, `readOrigins`, and `newestDate`; sources add `publishedAt`, `dateSource`, and `mirrorOf`. Fix: a client that checked `coverage.hosts` against 3 reads `assessment.verdict` instead, and cites the first source of a `mirrorOf` pair.
+
+## REST and HTTP answers
+
+Every change here is breaking for a client or a probe that read the old answer.
+
+- `GET /v1/tools` answers `{"data": [...], "meta": {"count": N}}`. Fix: read `data`, not `tools`.
+- `GET /v1/capabilities` carries no `version`. Fix: read the version from `GET /v1/openapi.json` (`info.version`) or the MCP `serverInfo`.
+- A POST argument error answers 422 with `errors[].pointer`, and a bad query parameter answers 400 with `errors[].parameter`. Fix: treat 422 like 400, and read the field from `errors`.
+- `X-Request-Id` is a UUIDv7, and a client id is kept only when it is a UUID. A problem's `instance` is `urn:uuid:<id>`. Fix: send a UUID when you need your own id back, and match `instance` as a URN.
+- A malformed or repeated `Authorization` header answers 400, and a 401 for a sent token carries `error="invalid_token"`. Fix: send exactly one `Authorization: Bearer <token>` header.
+- While the token store is unreadable, a store token answers 503 `ownserp.token_store_unreadable` with `Retry-After`. Fix: retry after that wait, as for any 503.
+- A request with `Sec-Fetch-Site` other than `same-origin` or `none` is refused with 403. Fix: call the server from a program, not from a web page.
+- An `MCP-Protocol-Version` the server does not serve answers 400 with `supportedVersions`. Fix: send one of those versions, or let the MCP client library pick it.
+- A call whose hold alone passes `creditsPerDay` answers 403 `ownserp.caller_refused`, not retryable, where it answered 429. Fix: stop retrying it; send a cheaper call, or raise `creditsPerDay`.
+- A request body that misses its 30 second deadline answers 408. Fix: retry it like a 400 from a slow upload.
+- A caller with an entry in `callers.json` gets 403 from `/metrics`. Fix: read `/metrics` with a token that has no entry, such as an operator token.
+
+## Budget refusals and the ledger
+
+- `ownserp.budget_refused` carries `budgetCause`. A refusal for credits held by calls in flight (`heldHere`, `heldElsewhere`) is retryable with `retryAfterSecs` and a REST `Retry-After`. Fix: a client that treated every budget refusal as final retries those two causes after the wait, and stops on `ceiling`, `spent`, and `aboveBudget`.
+- A ledger lock held past the wait answers `ownserp.ledger_busy` (REST 503, retryable) instead of `ownserp.ledger_fault`. Fix: retry `ledger_busy` after `retryAfterSecs`, and alert on `ledger_fault` alone.
+- The reservation file's claims carry a format version. An older build reads a file a newer build wrote as damaged. Fix: run one ownserp version on a shared ledger, and upgrade every process that shares it together.
+
+## The ownserp-core Rust API in 3.0.0
+
+This section matters only to code that depends on the `ownserp-core` crate.
+
+- `Error::BudgetRefused` is a struct variant `{ cause, message, retry_after_secs }`. Fix: build it with `Error::budget(cause, detail)`, and match it as `Error::BudgetRefused { .. }` or read `budget_cause()`.
+- `Error::InvalidField { message, pointer }` and `Error::Busy { message, remedy, retry_after_secs }` are new, and `Error::LedgerBusy` now reports `ownserp.ledger_busy`. Fix: a `match` with a `_` arm needs no change; a check of `code()` for `ownserp.ledger_fault` on a busy lock moves to `ownserp.ledger_busy`.
+- `inspect_skill_copy(skill_folder, record_folder, document)` takes the skill folder, the folder that holds the build record or `None`, and the text to compare, and returns the new `SkillCopy::Link` for a `SKILL.md` that is a symbolic link. `read_skill_auto_install` takes `Option<&Path>`. Fix: pass the new arguments, and handle `SkillCopy::Link` or keep a `_` arm.
+- `ReservationState::Newer { version, path }` is new. Fix: a `match` with a `_` arm needs no change.
+- `Overrides`, `TokenSources`, `SettingRow`, `CaseScore`, `EvalThresholds`, `CallRecord`, `LedgerInspection`, `LedgerCheck`, and `PassageModelFileReport` are `#[non_exhaustive]`, so code outside the crate cannot build them with a struct literal, even with `..Default::default()`. Fix: start from `Default::default()`, or from a value the crate returns such as `Ledger::check`, and set each public field, as in `let mut overrides = Overrides::default(); overrides.profile = Some(path);`. A pattern that names fields needs `..`.
+- `Ledger::reserve(credits, budget)` takes `Credits` for both, `Ledger::queued_credits` returns `Credits`, `Ledger::expired_reservation_credits` returns `Option<Credits>`, and `Settings::session_budget_credits` returns `Option<Credits>`. Fix: wrap a count with `Credits::new(n)` or `Credits::from(n)` for a `u32`, and read one with `.get()`.
 
 ## Verify the upgrade
 

@@ -6,6 +6,7 @@ use crate::text;
 
 const ERROR_MESSAGE_CHARS: usize = 500;
 const RATE_LIMIT_RETRY_SECS: u64 = 60;
+const RUN_ONCE_RETRY_SECS: u64 = 2;
 pub(crate) const CALLING_SERPER: &str = "calling Serper";
 pub(crate) const READING_SERPER: &str = "reading the Serper response";
 pub(crate) const HEALTH_RETRY_REMEDY: &str = "The health route is free, so nothing was billed. Wait, call `status` again, and check https://serper.betteruptime.com if it repeats.";
@@ -30,9 +31,12 @@ pub(crate) mod code {
     pub(crate) const HOST_REFUSED: &str = "ownserp.host_refused";
     pub(crate) const INTERNAL_ERROR: &str = "ownserp.internal_error";
     pub(crate) const KEYCHAIN_ERROR: &str = "ownserp.keychain_error";
+    pub(crate) const LEDGER_BUSY: &str = "ownserp.ledger_busy";
     pub(crate) const LEDGER_FAULT: &str = "ownserp.ledger_fault";
     pub(crate) const ORIGIN_REFUSED: &str = "ownserp.origin_refused";
     pub(crate) const RATE_LIMITED: &str = "ownserp.rate_limited";
+    pub(crate) const RUN_ONCE_IN_FLIGHT: &str = "ownserp.run_once_in_flight";
+    pub(crate) const RUN_ONCE_KEY_REUSED: &str = "ownserp.run_once_key_reused";
     pub(crate) const SHUTTING_DOWN: &str = "ownserp.shutting_down";
     pub(crate) const TOKEN_STORE_UNREADABLE: &str = "ownserp.token_store_unreadable";
     pub(crate) const TOOL_DISABLED: &str = "ownserp.tool_disabled";
@@ -57,9 +61,12 @@ pub(crate) mod code {
         HOST_REFUSED,
         INTERNAL_ERROR,
         KEYCHAIN_ERROR,
+        LEDGER_BUSY,
         LEDGER_FAULT,
         ORIGIN_REFUSED,
         RATE_LIMITED,
+        RUN_ONCE_IN_FLIGHT,
+        RUN_ONCE_KEY_REUSED,
         SHUTTING_DOWN,
         TOKEN_STORE_UNREADABLE,
         TOOL_DISABLED,
@@ -88,26 +95,56 @@ pub(crate) fn file_label(path: &std::path::Path) -> String {
         .to_owned()
 }
 
+/// Which limit refused a paid call.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum BudgetCause {
+#[non_exhaustive]
+pub enum BudgetCause {
+    /// The call's reservation is above the per-call ceiling.
     Ceiling,
+    /// The recorded spend leaves too little of the session budget.
     Spent,
+    /// The call alone reserves more than the whole session budget.
+    AboveBudget,
+    /// Calls in flight in this process hold the rest of the budget.
     HeldHere,
+    /// Calls in flight in other processes hold the rest of the budget.
     HeldElsewhere,
 }
 
+const HELD_HERE_RETRY_SECS: u64 = 5;
+const HELD_ELSEWHERE_RETRY_CAP_SECS: u64 = 600;
+
 impl BudgetCause {
-    const ALL: [Self; 4] = [
+    /// Every cause, in a fixed order.
+    pub const ALL: [Self; 5] = [
         Self::Ceiling,
         Self::Spent,
+        Self::AboveBudget,
         Self::HeldHere,
         Self::HeldElsewhere,
     ];
+
+    /// The name of the cause in an error body.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Ceiling => "ceiling",
+            Self::Spent => "spent",
+            Self::AboveBudget => "aboveBudget",
+            Self::HeldHere => "heldHere",
+            Self::HeldElsewhere => "heldElsewhere",
+        }
+    }
+
+    /// Whether waiting can free the credits the call needs.
+    pub const fn frees_by_waiting(self) -> bool {
+        matches!(self, Self::HeldHere | Self::HeldElsewhere)
+    }
 
     const fn lead(self) -> &'static str {
         match self {
             Self::Ceiling => "per-call ceiling: ",
             Self::Spent => "ledger chain spent: ",
+            Self::AboveBudget => "above the whole budget: ",
             Self::HeldHere => "held by this process: ",
             Self::HeldElsewhere => "held by other processes: ",
         }
@@ -121,8 +158,11 @@ impl BudgetCause {
             Self::Spent => {
                 "The credits recorded in the current ledger chain use up session_budget_credits, and waiting does not free them. The caller cannot act on this beyond a cheaper call: tell the operator. The operator raises session_budget_credits in the profile or the server's environment and restarts the server. Abandoned rows, written for calls whose process stopped before they finished, count like any other row: only `ownserp audit rotate` clears them, and it archives the chain and starts the whole count again at zero, so the operator runs it only when a fresh budget is intended."
             }
+            Self::AboveBudget => {
+                "This call alone reserves more credits than session_budget_credits allows in total, so it can never run under this budget, whatever was spent. Pick a cheaper call: a lower num, a smaller batch, or research with maxPages 0. Only the operator can raise session_budget_credits in the profile or the server's environment and restart the server; a caller that cannot change the settings tells the operator."
+            }
             Self::HeldHere => {
-                "Calls still in flight in this process hold the rest of the budget. Wait for them to finish, then call again; a held credit is freed or recorded when its call ends."
+                "Calls still in flight in this process hold the rest of the budget. Wait the seconds in retryAfterSecs for them to finish, then call again; a held credit is freed or recorded when its call ends."
             }
             Self::HeldElsewhere => {
                 "Another ownserp process on the same ledger holds the rest of the budget for its calls in flight. Wait the seconds the message names and call again: the credits come back when those calls end, or when the claim expires if that process died. Only the operator can stop the other process or give each server its own ledger directory."
@@ -131,18 +171,25 @@ impl BudgetCause {
     }
 }
 
-pub(crate) fn budget_refused(cause: BudgetCause, detail: &str) -> Error {
-    Error::BudgetRefused(format!("{}{detail}", cause.lead()))
-}
-
-fn budget_remedy(message: &str) -> &'static str {
-    BudgetCause::ALL
-        .into_iter()
-        .find(|cause| message.starts_with(cause.lead()))
-        .map_or(
-            "The call would pass per_call_credit_ceiling or session_budget_credits, which count every credit recorded in the current ledger chain plus the credits running processes hold. The caller can lower num, split the batch, or pick a cheaper tool. Only the operator can raise the limits and restart the server, or run `ownserp audit rotate`, which archives the chain and starts the count again at zero.",
-            BudgetCause::remedy,
-        )
+pub(crate) fn budget_refused(
+    cause: BudgetCause,
+    detail: &str,
+    held_for_secs: Option<u64>,
+) -> Error {
+    let retry_after_secs = match cause {
+        BudgetCause::HeldHere => Some(HELD_HERE_RETRY_SECS),
+        BudgetCause::HeldElsewhere => Some(
+            held_for_secs
+                .unwrap_or(HELD_HERE_RETRY_SECS)
+                .clamp(1, HELD_ELSEWHERE_RETRY_CAP_SECS),
+        ),
+        _ => None,
+    };
+    Error::BudgetRefused {
+        cause,
+        message: format!("{}{detail}", cause.lead()),
+        retry_after_secs,
+    }
 }
 
 /// Every failure in the crate; each maps to a stable ownserp.* code and a remedy.
@@ -158,6 +205,14 @@ pub enum Error {
     /// The caller's arguments were refused.
     #[error("invalid arguments: {0}")]
     InvalidArgs(String),
+    /// The caller's arguments were refused at a known field.
+    #[error("invalid arguments: {message}")]
+    InvalidField {
+        /// What is wrong with the field.
+        message: String,
+        /// JSON Pointer to the field in the arguments, such as /num.
+        pointer: String,
+    },
     /// Serper answered with an error status, or with a 2xx body that cannot be used.
     #[error("upstream returned {status}: {message}")]
     Upstream {
@@ -179,8 +234,15 @@ pub enum Error {
         message: String,
     },
     /// The call would pass the per-call ceiling or the session budget.
-    #[error("budget refused: {0}")]
-    BudgetRefused(String),
+    #[error("budget refused: {message}")]
+    BudgetRefused {
+        /// Which limit refused the call.
+        cause: BudgetCause,
+        /// What was refused and why.
+        message: String,
+        /// Seconds after which held credits may be free, when waiting can help.
+        retry_after_secs: Option<u64>,
+    },
     /// A request failed in transit to Serper or in the GitHub release lookup, or an HTTP client could not be built.
     #[error("network failure while {context}")]
     Network {
@@ -267,6 +329,16 @@ pub enum Error {
         #[source]
         source: Box<dyn StdError + Send + Sync + 'static>,
     },
+    /// The server is full, and room frees after a known wait.
+    #[error("{message}")]
+    Busy {
+        /// What is full.
+        message: String,
+        /// Step that clears the error.
+        remedy: &'static str,
+        /// Seconds until room is expected to free.
+        retry_after_secs: u64,
+    },
     /// A request was refused with its own code and remedy.
     #[error("{message}")]
     Refused {
@@ -280,6 +352,19 @@ pub enum Error {
 }
 
 impl Error {
+    /// A budget refusal for `cause` with `detail` as its message.
+    pub fn budget(cause: BudgetCause, detail: &str) -> Self {
+        budget_refused(cause, detail, None)
+    }
+
+    /// The limit that refused a paid call, for a budget refusal.
+    pub const fn budget_cause(&self) -> Option<BudgetCause> {
+        match self {
+            Self::BudgetRefused { cause, .. } => Some(*cause),
+            _ => None,
+        }
+    }
+
     /// Wraps a transport error with what the request was doing.
     pub fn network(context: &'static str, source: impl StdError + Send + Sync + 'static) -> Self {
         Self::Network {
@@ -307,7 +392,7 @@ impl Error {
     pub const fn code(&self) -> &'static str {
         match self {
             Self::MissingApiKey { .. } => code::AUTH_MISSING,
-            Self::InvalidArgs(_) => code::BAD_REQUEST,
+            Self::InvalidArgs(_) | Self::InvalidField { .. } => code::BAD_REQUEST,
             Self::Upstream { status, .. } => match status {
                 400 | 422 => code::BAD_REQUEST,
                 401 | 403 => code::AUTH_FAILED,
@@ -316,11 +401,12 @@ impl Error {
             },
             Self::RateLimited { .. } => code::RATE_LIMITED,
             Self::CreditsExhausted { .. } => code::CREDITS_EXHAUSTED,
-            Self::BudgetRefused(_) => code::BUDGET_REFUSED,
+            Self::BudgetRefused { .. } => code::BUDGET_REFUSED,
             Self::Network { .. } => code::UPSTREAM_FAILED,
             Self::Config(_) => code::CONFIG_ERROR,
             Self::Keychain { .. } => code::KEYCHAIN_ERROR,
-            Self::Ledger(_) | Self::LedgerBusy(_) => code::LEDGER_FAULT,
+            Self::Ledger(_) => code::LEDGER_FAULT,
+            Self::LedgerBusy(_) => code::LEDGER_BUSY,
             Self::Io { .. } => code::INTERNAL_ERROR,
             Self::Json { .. } | Self::Projection(_) => code::INTERNAL_ERROR,
             Self::UnknownTool { .. } => code::TOOL_NOT_FOUND,
@@ -330,6 +416,7 @@ impl Error {
             Self::Cancelled => code::CANCELLED,
             Self::DeadlineExceeded => code::DEADLINE_EXCEEDED,
             Self::ConnectFailed { .. } => code::UPSTREAM_FAILED,
+            Self::Busy { .. } => code::BUSY,
             Self::Refused { code, .. } => code,
         }
     }
@@ -355,7 +442,9 @@ impl Error {
             Self::RateLimited { .. }
             | Self::CallerRateLimited { .. }
             | Self::LedgerBusy(_)
+            | Self::Busy { .. }
             | Self::ConnectFailed { .. } => true,
+            Self::BudgetRefused { cause, .. } => cause.frees_by_waiting(),
             Self::Refused { code, remedy, .. } => {
                 matches!(
                     *code,
@@ -363,12 +452,13 @@ impl Error {
                         | code::AUTH_RATE_LIMITED
                         | code::UPDATE_RATE_LIMITED
                         | code::TOKEN_STORE_UNREADABLE
+                        | code::RUN_ONCE_IN_FLIGHT
                 ) || matches!(*remedy, HEALTH_RETRY_REMEDY | GITHUB_RETRY_REMEDY)
             }
             Self::MissingApiKey { .. }
             | Self::InvalidArgs(_)
+            | Self::InvalidField { .. }
             | Self::CreditsExhausted { .. }
-            | Self::BudgetRefused(_)
             | Self::Network { .. }
             | Self::Config(_)
             | Self::Keychain { .. }
@@ -399,7 +489,15 @@ impl Error {
         match self {
             Self::Refused {
                 code: code::BUSY, ..
-            } => Some(1),
+            }
+            | Self::LedgerBusy(_) => Some(1),
+            Self::Refused {
+                code: code::RUN_ONCE_IN_FLIGHT,
+                ..
+            } => Some(RUN_ONCE_RETRY_SECS),
+            Self::BudgetRefused {
+                retry_after_secs, ..
+            } => *retry_after_secs,
             Self::RateLimited { .. }
             | Self::Upstream { status: 429, .. }
             | Self::Refused {
@@ -407,6 +505,9 @@ impl Error {
                 ..
             } => Some(RATE_LIMIT_RETRY_SECS),
             Self::CallerRateLimited {
+                retry_after_secs, ..
+            }
+            | Self::Busy {
                 retry_after_secs, ..
             } => Some(*retry_after_secs),
             _ => None,
@@ -422,7 +523,7 @@ impl Error {
             Self::MissingApiKey { cause: Some(_) } => {
                 "The OS keychain could not be read. Set SERPER_API_KEY in the server's environment, or start a keyring service and run `ownserp config set-api-key`, then restart the server; a CLI command reads the key on its next run."
             }
-            Self::InvalidArgs(_) => {
+            Self::InvalidArgs(_) | Self::InvalidField { .. } => {
                 "Fix the argument the message describes and call the tool again."
             }
             Self::Upstream { status, .. } => match status {
@@ -447,7 +548,7 @@ impl Error {
             Self::CreditsExhausted { .. } => {
                 "Top up the account at https://serper.dev/dashboard, then call the tool again."
             }
-            Self::BudgetRefused(message) => budget_remedy(message),
+            Self::BudgetRefused { cause, .. } => cause.remedy(),
             Self::Network { context, .. } => match *context {
                 CALLING_SERPER | READING_SERPER => {
                     "The request had already left for Serper, so the call may already have been billed. Do not repeat it unchanged: call `usage` first, then check network reachability and retry."
@@ -470,7 +571,7 @@ impl Error {
                 "The answer was read but could not be shaped. Report the tool and the arguments."
             }
             Self::Ledger(_) => {
-                "Run `ownserp audit verify`: it names the ledger's state and the exact next step. Common causes are directory permissions, a full disk, or a damaged hash chain."
+                "The cost ledger cannot be read or written, so paid calls stop until it can. A caller cannot fix this: tell the operator. The operator runs `ownserp audit verify`, which names the ledger's state and the exact next step; common causes are directory permissions, a full disk, or a damaged hash chain."
             }
             Self::Io { context, .. } => io_remedy(context),
             Self::UnknownTool { .. } => {
@@ -492,7 +593,7 @@ impl Error {
                 "The call may already have been billed, so do not repeat it unchanged. Check `usage` first, then retry with a narrower request, or raise request_timeout_secs and restart the server or run the command again."
             }
             Self::ConnectFailed { .. } => "Check network reachability, then retry.",
-            Self::Refused { remedy, .. } => remedy,
+            Self::Busy { remedy, .. } | Self::Refused { remedy, .. } => remedy,
         }
     }
 
@@ -509,6 +610,12 @@ impl Error {
         }
         if let Self::Upstream { status, .. } = self {
             body.insert("upstreamStatus".to_owned(), json!(status));
+        }
+        if let Self::BudgetRefused { cause, .. } = self {
+            body.insert("budgetCause".to_owned(), json!(cause.as_str()));
+        }
+        if let Self::InvalidField { pointer, .. } = self {
+            body.insert("pointer".to_owned(), json!(pointer));
         }
         if matches!(
             self,
@@ -813,7 +920,10 @@ mod tests {
                 },
                 false,
             ),
-            (Error::BudgetRefused("10 credits".to_owned()), false),
+            (
+                Error::budget(crate::error::BudgetCause::Spent, "10 credits"),
+                false,
+            ),
             (
                 Error::network("calling Serper", std::io::Error::other("timed out")),
                 false,
@@ -992,7 +1102,7 @@ mod tests {
 
     #[test]
     fn a_budget_refused_error_carries_a_code_and_a_remedy() {
-        let error = Error::BudgetRefused("10 credits".to_owned());
+        let error = Error::budget(crate::error::BudgetCause::Spent, "10 credits");
         let body = error.to_json();
         assert_eq!(
             body.get("code").and_then(Value::as_str),
@@ -1004,7 +1114,7 @@ mod tests {
     #[test]
     fn a_busy_ledger_and_a_bad_request_carry_their_own_advice() {
         let busy = Error::LedgerBusy("held".to_owned());
-        assert_eq!(busy.code(), "ownserp.ledger_fault");
+        assert_eq!(busy.code(), "ownserp.ledger_busy");
         assert!(busy.remedy().contains("Another ownserp process"));
 
         let bad_request = Error::Upstream {
@@ -1088,7 +1198,7 @@ mod tests {
                 message: String::new(),
             },
             Error::connect_failed(std::io::Error::other("refused")),
-            Error::BudgetRefused("10 credits".to_owned()),
+            Error::budget(crate::error::BudgetCause::Spent, "10 credits"),
             Error::InvalidArgs("q".to_owned()),
         ];
         for error in unbilled {
@@ -1247,7 +1357,7 @@ mod tests {
 
     #[test]
     fn a_budget_refusal_names_rotation_and_the_per_chain_count() {
-        let remedy = Error::BudgetRefused("10 credits".to_owned()).remedy();
+        let remedy = Error::budget(crate::error::BudgetCause::Spent, "10 credits").remedy();
         assert!(remedy.contains("ownserp audit rotate"), "{remedy}");
         assert!(remedy.contains("ledger chain"), "{remedy}");
         assert!(remedy.contains("operator"), "{remedy}");
@@ -1256,14 +1366,14 @@ mod tests {
     #[test]
     fn a_budget_refusal_remedy_follows_its_cause() {
         for cause in BudgetCause::ALL {
-            let error = budget_refused(cause, "6 more");
+            let error = budget_refused(cause, "6 more", None);
             assert_eq!(error.code(), "ownserp.budget_refused");
             assert_eq!(error.remedy(), cause.remedy(), "{cause:?}");
             assert!(error.to_string().contains("6 more"), "{error}");
         }
-        let ceiling = budget_refused(BudgetCause::Ceiling, "x").remedy();
+        let ceiling = budget_refused(BudgetCause::Ceiling, "x", None).remedy();
         assert!(ceiling.contains("10 credits") && ceiling.contains("usually costs 2"));
-        let spent = budget_refused(BudgetCause::Spent, "x").remedy();
+        let spent = budget_refused(BudgetCause::Spent, "x", None).remedy();
         assert!(spent.contains("raises session_budget_credits"), "{spent}");
         assert!(
             spent.contains("starts the whole count again at zero"),
@@ -1274,7 +1384,7 @@ mod tests {
                 && spent.contains("only `ownserp audit rotate` clears them"),
             "{spent}"
         );
-        let elsewhere = budget_refused(BudgetCause::HeldElsewhere, "x").remedy();
+        let elsewhere = budget_refused(BudgetCause::HeldElsewhere, "x", None).remedy();
         assert!(elsewhere.contains("Wait the seconds"), "{elsewhere}");
         assert!(!elsewhere.contains("audit rotate"), "{elsewhere}");
         for remedy in [ceiling, spent, elsewhere] {
@@ -1282,6 +1392,56 @@ mod tests {
                 assert!(remedy.contains("operator"), "{remedy}");
             }
         }
+    }
+
+    #[test]
+    fn only_held_credits_are_worth_waiting_for() {
+        for cause in BudgetCause::ALL {
+            let error = budget_refused(cause, "x", Some(42));
+            let body = error.to_json();
+            assert_eq!(body["budgetCause"], cause.as_str());
+            assert_eq!(error.budget_cause(), Some(cause));
+            assert_eq!(error.is_retryable(), cause.frees_by_waiting(), "{cause:?}");
+            assert_eq!(
+                error.retry_after_secs().is_some(),
+                cause.frees_by_waiting(),
+                "{cause:?}"
+            );
+        }
+        assert_eq!(
+            budget_refused(BudgetCause::HeldElsewhere, "x", Some(42)).retry_after_secs(),
+            Some(42)
+        );
+        assert_eq!(
+            budget_refused(BudgetCause::HeldElsewhere, "x", Some(100_000)).retry_after_secs(),
+            Some(600)
+        );
+        assert_eq!(
+            budget_refused(BudgetCause::HeldHere, "x", None).retry_after_secs(),
+            Some(5)
+        );
+        let above = budget_refused(BudgetCause::AboveBudget, "x", None).remedy();
+        assert!(above.contains("can never run under this budget"), "{above}");
+        assert_eq!(
+            Error::LedgerBusy("x".to_owned()).code(),
+            "ownserp.ledger_busy"
+        );
+        assert_eq!(
+            Error::LedgerBusy("x".to_owned()).retry_after_secs(),
+            Some(1)
+        );
+        let field = Error::InvalidField {
+            message: "num must be at most 100".to_owned(),
+            pointer: "/num".to_owned(),
+        };
+        assert_eq!(field.code(), "ownserp.bad_request");
+        assert_eq!(field.to_json()["pointer"], "/num");
+        assert!(
+            Error::InvalidArgs("x".to_owned())
+                .to_json()
+                .get("pointer")
+                .is_none()
+        );
     }
 
     #[test]
@@ -1575,7 +1735,7 @@ mod tests {
 
     #[test]
     fn the_public_code_registry_holds_every_code_once() {
-        assert_eq!(ERROR_CODES.len(), 25);
+        assert_eq!(ERROR_CODES.len(), 28);
         let unique: std::collections::BTreeSet<&str> = ERROR_CODES.iter().copied().collect();
         assert_eq!(unique.len(), ERROR_CODES.len());
         assert!(ERROR_CODES.iter().all(|code| code.starts_with("ownserp.")));

@@ -59,8 +59,9 @@ impl GoldenCase {
 }
 
 /// Score of one golden case.
-#[derive(Debug, Clone, PartialEq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Default)]
 #[serde(rename_all = "camelCase")]
+#[non_exhaustive]
 pub struct CaseScore {
     /// Position of the case in the golden file, from 1.
     pub case: usize,
@@ -127,6 +128,7 @@ pub struct EvalSummary {
 
 /// Bars a golden file run must meet; an unset bar is not checked.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
+#[non_exhaustive]
 pub struct EvalThresholds {
     /// Lowest hit rate allowed.
     pub min_hit_rate: Option<f64>,
@@ -398,7 +400,7 @@ fn calendar_day(text: &str) -> Option<(i64, i64, i64)> {
     }
 }
 
-fn age_days(date: &str, now_unix: u64) -> Option<i64> {
+pub(crate) fn age_days(date: &str, now_unix: u64) -> Option<i64> {
     let lowered = date.trim().to_ascii_lowercase();
     match lowered.as_str() {
         "today" | "just now" => return Some(0),

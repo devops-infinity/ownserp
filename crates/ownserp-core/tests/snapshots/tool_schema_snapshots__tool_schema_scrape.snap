@@ -112,6 +112,11 @@ expression: contract
           }
         ],
         "default": null
+      },
+      "runOnceKey": {
+        "type": "string",
+        "pattern": "^[A-Za-z0-9._:-]{8,128}$",
+        "description": "A repeat with this key within 24 hours replays the answer at 0 credits."
       }
     },
     "additionalProperties": false
@@ -122,32 +127,130 @@ expression: contract
       "cost"
     ],
     "$defs": {
+      "OutlineEntry": {
+        "type": "object",
+        "properties": {
+          "level": {
+            "type": "integer",
+            "maximum": 255
+          },
+          "text": {
+            "type": "string"
+          },
+          "offset": {
+            "type": "integer"
+          },
+          "charCount": {
+            "type": "integer"
+          }
+        },
+        "required": [
+          "level",
+          "text",
+          "offset",
+          "charCount"
+        ]
+      },
+      "PageMetadata": {
+        "type": "object",
+        "properties": {
+          "description": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "canonical": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "language": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "published": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "modified": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "authors": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "siteName": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "keywords": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "image": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "type": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "robots": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "tags": {
+            "type": [
+              "object",
+              "null"
+            ],
+            "additionalProperties": {
+              "type": "string"
+            }
+          }
+        }
+      },
       "CostInfo": {
         "type": "object",
         "properties": {
           "credits": {
-            "type": "integer",
-            "format": "uint32",
-            "minimum": 0
+            "type": "integer"
           },
           "usd": {
             "type": [
               "number",
               "null"
-            ],
-            "format": "double"
+            ]
           },
           "sessionCredits": {
-            "type": "integer",
-            "format": "uint64",
-            "minimum": 0
+            "type": "integer"
           },
           "sessionUsd": {
             "type": [
               "number",
               "null"
-            ],
-            "format": "double"
+            ]
           },
           "cacheHit": {
             "type": [
@@ -159,9 +262,7 @@ expression: contract
             "type": [
               "integer",
               "null"
-            ],
-            "format": "uint64",
-            "minimum": 0
+            ]
           }
         },
         "required": [
@@ -213,9 +314,7 @@ expression: contract
         "type": [
           "integer",
           "null"
-        ],
-        "format": "uint32",
-        "minimum": 0
+        ]
       },
       "images": {
         "type": [
@@ -246,9 +345,33 @@ expression: contract
         "type": [
           "integer",
           "null"
+        ]
+      },
+      "outline": {
+        "type": [
+          "array",
+          "null"
         ],
-        "format": "uint64",
-        "minimum": 0
+        "items": {
+          "$ref": "#/$defs/OutlineEntry"
+        }
+      },
+      "metadata": {
+        "anyOf": [
+          {
+            "$ref": "#/$defs/PageMetadata"
+          },
+          {
+            "type": "null"
+          }
+        ]
+      },
+      "structuredData": {
+        "type": [
+          "array",
+          "null"
+        ],
+        "items": true
       },
       "truncated": {
         "type": "boolean",

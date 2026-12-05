@@ -103,10 +103,30 @@ fn clean_key(raw: &str) -> anyhow::Result<String> {
 
 fn show(args: ConfigShowArgs) -> anyhow::Result<()> {
     let json = args.json;
-    let settings = Settings::load(args.into_overrides()).context("resolving settings")?;
-    let (value, lines) = show_with(&settings, keychain_lookup);
+    let (settings, problems) =
+        Settings::load_tolerant(args.into_overrides()).context("resolving settings")?;
+    let (value, lines) = with_problems(show_with(&settings, keychain_lookup), &problems);
     print(json, &value, &lines)?;
-    Ok(())
+    if problems.is_empty() {
+        return Ok(());
+    }
+    Err(CommandExit::silent(crate::exit::FAILURE))
+}
+
+fn with_problems(shown: (Value, Vec<String>), problems: &[String]) -> (Value, Vec<String>) {
+    let (mut value, mut lines) = shown;
+    if problems.is_empty() {
+        return (value, lines);
+    }
+    if let Value::Object(fields) = &mut value {
+        fields.insert("problems".to_owned(), json!(problems));
+    }
+    lines.push(format!(
+        "problems: {}; each shows its default above until it is fixed",
+        problems.len()
+    ));
+    lines.extend(problems.iter().map(|problem| format!("  - {problem}")));
+    (value, lines)
 }
 
 fn show_with(settings: &Settings, lookup: impl FnOnce() -> KeychainLookup) -> (Value, Vec<String>) {
@@ -170,11 +190,12 @@ mod tests {
             .into_iter()
             .collect();
         let settings = Settings::load_with_keychain(
-            Overrides {
-                profile: Some(profile),
-                ledger_dir: Some(dir.join("ledger")),
-                cache_ttl_secs: Some(0),
-                ..Overrides::default()
+            {
+                let mut overrides = Overrides::default();
+                overrides.profile = Some(profile);
+                overrides.ledger_dir = Some(dir.join("ledger"));
+                overrides.cache_ttl_secs = Some(0);
+                overrides
             },
             |name| map.get(name).cloned(),
             move || Ok(keychain_key.map(|key| SecretString::from(key.to_owned()))),
@@ -399,5 +420,19 @@ mod tests {
         assert_eq!(settings.api_key_source(), ApiKeySource::Keychain);
         let (_, lines) = show_with(&settings, || panic!("the keychain was read again"));
         assert!(!lines.join("\n").contains("abcdefgh-chain-key"));
+    }
+    #[test]
+    fn config_show_lists_each_problem_after_the_rows() {
+        let shown = (json!({"rows": []}), vec!["row".to_owned()]);
+        let (value, lines) = with_problems(shown.clone(), &[]);
+        assert_eq!(value, json!({"rows": []}));
+        assert_eq!(lines, ["row"]);
+        let (value, lines) = with_problems(shown, &["OWNSERP_PACK: unknown pack gold".to_owned()]);
+        assert_eq!(value["problems"][0], "OWNSERP_PACK: unknown pack gold");
+        assert_eq!(
+            lines[1],
+            "problems: 1; each shows its default above until it is fixed"
+        );
+        assert_eq!(lines[2], "  - OWNSERP_PACK: unknown pack gold");
     }
 }

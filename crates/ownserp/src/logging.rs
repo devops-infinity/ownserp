@@ -50,13 +50,26 @@ fn flag_filter(level: &str) -> tracing_subscriber::EnvFilter {
     }
 }
 
+fn capped_rmcp(directives: &str) -> String {
+    let parts = || directives.split(',').map(str::trim);
+    let names_rmcp = parts().any(|directive| directive.starts_with("rmcp"));
+    let verbose_default = parts().any(|directive| {
+        directive.eq_ignore_ascii_case("debug") || directive.eq_ignore_ascii_case("trace")
+    });
+    if verbose_default && !names_rmcp {
+        format!("{directives},rmcp=info")
+    } else {
+        directives.to_owned()
+    }
+}
+
 fn tracing_filter(
     rust_log: Option<&str>,
     fallback: &str,
 ) -> (tracing_subscriber::EnvFilter, Option<String>) {
     match rust_log.map(str::trim).filter(|value| !value.is_empty()) {
         None => (flag_filter(fallback), None),
-        Some(directives) => match tracing_subscriber::EnvFilter::try_new(directives) {
+        Some(directives) => match tracing_subscriber::EnvFilter::try_new(capped_rmcp(directives)) {
             Ok(filter) => (filter, None),
             Err(error) => (
                 flag_filter(fallback),
@@ -128,7 +141,7 @@ mod tests {
         assert_eq!(directives(&filter), set_of(&["debug", "rmcp=info"]));
         assert!(warning.is_none());
         let (filter, _) = tracing_filter(Some("debug"), "info");
-        assert_eq!(directives(&filter), set_of(&["debug"]));
+        assert_eq!(directives(&filter), set_of(&["debug", "rmcp=info"]));
         let (filter, _) = tracing_filter(Some("  "), "error");
         assert_eq!(filter.to_string(), "error");
     }
@@ -187,5 +200,21 @@ mod tests {
         let _ = std::panic::catch_unwind(|| panic!("hook test"));
         std::panic::set_hook(previous);
         assert!(CALLED.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn rust_log_keeps_rmcp_at_info_unless_it_names_rmcp() {
+        assert_eq!(capped_rmcp("debug"), "debug,rmcp=info");
+        assert_eq!(
+            capped_rmcp("hyper=warn,TRACE"),
+            "hyper=warn,TRACE,rmcp=info"
+        );
+        assert_eq!(capped_rmcp("warn"), "warn");
+        assert_eq!(
+            capped_rmcp("ownserp=trace,hyper=warn"),
+            "ownserp=trace,hyper=warn"
+        );
+        assert_eq!(capped_rmcp("debug,rmcp=debug"), "debug,rmcp=debug");
+        assert_eq!(capped_rmcp("rmcp::service=trace"), "rmcp::service=trace");
     }
 }

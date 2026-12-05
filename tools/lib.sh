@@ -35,9 +35,17 @@ remove_temp_files() {
 	fi
 }
 
-remove_stale_install_temps() {
-	[[ -d "$1" ]] || return 0
-	find "$1" -maxdepth 1 -type f -name '.ownserp.new.*' -mmin +60 -exec rm -f -- {} +
+readonly DEFAULT_BUILD_LIMIT_GB=200
+readonly GATE_PASS_MAX_AGE_SECS=86400
+
+minimum_version() {
+	case "$1" in
+	python3) printf '3.11\n' ;;
+	jq) printf '1.6\n' ;;
+	gitleaks) printf '8.19.0\n' ;;
+	cargo-nextest) printf '0.9.150\n' ;;
+	*) return 1 ;;
+	esac
 }
 
 file_mode() {
@@ -88,25 +96,329 @@ require_bash() {
 	if version_at_least "${BASH_VERSINFO[0]}.${BASH_VERSINFO[1]}" "$1"; then
 		return 0
 	fi
-	die "bash $1 or newer is required, but this shell is $BASH_VERSION"
+	die "bash $1 or newer is required, but this shell is $BASH_VERSION; $(install_hint bash), then put it first on PATH"
 }
 
 require_tool() {
-	local tool="$1" hint="$2"
+	local tool="$1" hint="${2:-}"
 	command -v "$tool" >/dev/null 2>&1 && return 0
+	[[ -n "$hint" ]] || hint="$(install_hint "$tool")"
 	die "$tool is not installed; $hint"
 }
 
+require_version() {
+	local tool="$1" minimum="$2" reported="$3" found=""
+	if [[ "$reported" =~ [0-9]+\.[0-9]+(\.[0-9]+)? ]]; then
+		found="${BASH_REMATCH[0]}"
+	fi
+	version_at_least "$found" "$minimum" ||
+		die "$tool $minimum or newer is required, found ${found:-no version number}; $(install_hint "$tool")"
+}
+
+require_minimum_version() {
+	local tool="$1" reported="$2" minimum
+	minimum="$(minimum_version "$tool")" || die "no minimum version is set for $tool"
+	require_version "$tool" "$minimum" "$reported"
+}
+
 require_cargo() {
-	require_tool cargo "install Rust from https://rustup.rs"
+	require_tool cargo
 }
 
 require_jq() {
-	require_tool jq "run: brew install jq"
+	require_tool jq
 }
 
 require_stale_days() {
 	[[ "$1" =~ ^[0-9]+$ ]] || usage_error "stale days must be a whole number, got: $1"
+}
+
+require_build_limit() {
+	[[ "$1" == off || "$1" =~ ^[0-9]{1,6}$ ]] || usage_error "--build-limit-gb must be a whole number of gigabytes or off (default $DEFAULT_BUILD_LIMIT_GB), got: $1"
+}
+
+system_package_installer() {
+	if [[ "${1:-$(uname -s)}" == Darwin ]]; then
+		printf 'brew\n'
+		return 0
+	fi
+	local installer
+	for installer in apt-get dnf pacman zypper apk; do
+		if command -v "$installer" >/dev/null 2>&1; then
+			printf '%s\n' "${installer/apt-get/apt}"
+			return 0
+		fi
+	done
+	printf 'none\n'
+}
+
+package_name() {
+	case "$1:$2" in
+	brew:bats) printf 'bats-core\n' ;;
+	brew:python3 | pacman:python3) printf 'python\n' ;;
+	dnf:shellcheck | zypper:shellcheck) printf 'ShellCheck\n' ;;
+	*) printf '%s\n' "$2" ;;
+	esac
+}
+
+install_hint() {
+	local tool="$1" system="${2:-$(uname -s)}" installer package
+	case "$tool" in
+	cargo | rustup)
+		printf 'install Rust from https://rustup.rs\n'
+		return 0
+		;;
+	cargo-*)
+		printf 'run: cargo install --locked %s\n' "$tool"
+		return 0
+		;;
+	ruff)
+		printf 'run: brew install ruff, or: uv tool install ruff\n'
+		return 0
+		;;
+	gitleaks)
+		if [[ "$system" != Darwin ]]; then
+			printf 'install a release from https://github.com/gitleaks/gitleaks/releases\n'
+			return 0
+		fi
+		;;
+	esac
+	installer="$(system_package_installer "$system")"
+	package="$(package_name "$installer" "$tool")"
+	case "$installer" in
+	brew) homebrew_hint "$package" ;;
+	apt) printf 'run: sudo apt install %s\n' "$package" ;;
+	dnf) printf 'run: sudo dnf install %s\n' "$package" ;;
+	pacman) printf 'run: sudo pacman -S %s\n' "$package" ;;
+	zypper) printf 'run: sudo zypper install %s\n' "$package" ;;
+	apk) printf 'run: sudo apk add %s\n' "$package" ;;
+	*) printf 'install %s with your package manager or from its website\n' "$tool" ;;
+	esac
+}
+
+homebrew_hint() {
+	if command -v brew >/dev/null 2>&1; then
+		printf 'run: brew install %s\n' "$1"
+		return 0
+	fi
+	printf 'install Homebrew from https://brew.sh, then run: brew install %s\n' "$1"
+}
+
+gate_record_path() {
+	local root="$1" path
+	path="$(git -C "$root" rev-parse --git-path ownserp-gate-passed 2>/dev/null)" || return 1
+	[[ -n "$path" ]] || return 1
+	absolute_path "$path" "$root"
+}
+
+gate_record_verdict() {
+	local start_tree="$1" start_status="$2" end_tree="$3" end_status="$4"
+	if [[ -z "$end_tree" || "$end_tree" != "$start_tree" || "$end_status" != "$start_status" ]]; then
+		printf 'changed\n'
+	elif [[ -n "$end_status" ]]; then
+		printf 'uncommitted\n'
+	else
+		printf 'record\n'
+	fi
+}
+
+gate_pass_recorded() {
+	local root="$1" record tree passed_tree="" passed_at="" passed_mode="" now mode
+	shift
+	record="$(gate_record_path "$root")" || return 1
+	[[ -f "$record" ]] || return 1
+	read -r passed_tree passed_at passed_mode <"$record" || true
+	tree="$(git -C "$root" rev-parse 'HEAD^{tree}' 2>/dev/null)" || return 1
+	now="$(date +%s)"
+	[[ -n "$tree" && "$passed_tree" == "$tree" && "$passed_at" =~ ^[0-9]+$ ]] || return 1
+	((passed_at <= now && now - passed_at < GATE_PASS_MAX_AGE_SECS)) || return 1
+	for mode in "$@"; do
+		[[ "$passed_mode" != "$mode" ]] || return 0
+	done
+	return 1
+}
+
+gate_reads_path() {
+	case "$1" in
+	skills/* | tools/* | crates/* | README.md | docs/configuration.md | docs/tools.md | docs/troubleshooting.md) return 0 ;;
+	*.md) return 1 ;;
+	esac
+}
+
+working_tree_id() {
+	local repository="$1" scratch_index="$2" index
+	index="$(git -C "$repository" rev-parse --path-format=absolute --git-path index)" || return 1
+	[[ -n "$index" ]] || return 1
+	rm -f -- "$scratch_index"
+	[[ ! -f "$index" ]] || cp -p -- "$index" "$scratch_index" || return 1
+	GIT_INDEX_FILE="$scratch_index" git -C "$repository" add -A >/dev/null 2>&1 || return 1
+	GIT_INDEX_FILE="$scratch_index" git -C "$repository" write-tree
+}
+
+gate_inputs_key() {
+	local repository="$1" scratch_index="$2" tree entry
+	shift 2
+	tree="$(working_tree_id "$repository" "$scratch_index")" || return 1
+	[[ -n "$tree" ]] || return 1
+	{
+		printf '%s\n' "$@"
+		git -C "$repository" ls-tree -r --full-tree "$tree" | while IFS= read -r entry; do
+			if gate_reads_path "${entry#*$'\t'}"; then
+				printf '%s\n' "$entry"
+			fi
+		done
+	} | git -C "$repository" hash-object --stdin
+}
+
+step_already_passed() {
+	local record="$1" key="$2" saved_key="" saved_epoch="" now
+	[[ -n "$key" && -f "$record" ]] || return 1
+	read -r saved_key saved_epoch <"$record" || return 1
+	[[ "$saved_key" == "$key" && "$saved_epoch" =~ ^[0-9]+$ ]] || return 1
+	now="$(date +%s)"
+	((saved_epoch <= now && now - saved_epoch <= GATE_PASS_MAX_AGE_SECS))
+}
+
+record_step_pass() {
+	local record="$1" key="$2"
+	[[ -n "$key" ]] || return 1
+	mkdir -p -- "${record%/*}" 2>/dev/null || return 1
+	printf '%s %s\n' "$key" "$(date +%s)" 2>/dev/null >"$record"
+}
+
+existing_tag_advice() {
+	local tag="$1" tag_commit="$2" head_commit="$3" origin_state="$4" place="elsewhere" found
+	found="tag $tag already exists at ${tag_commit:0:12}"
+	if [[ "$tag_commit" == "$head_commit" ]]; then
+		place="head"
+	fi
+	case "$origin_state:$place" in
+	same:head)
+		printf '%s, which is HEAD, and is on origin, so it is released; the release workflow publishes it, or prepare a new version with tools/release.sh --prepare\n' "$found"
+		;;
+	same:elsewhere)
+		printf '%s: that version is already released; run git pull, or prepare a new version with tools/release.sh --prepare\n' "$found"
+		;;
+	absent:head)
+		printf '%s, which is HEAD, and is not on origin; push it with: git push origin %s (to redo it on purpose, run: git tag -d %s)\n' "$found" "$tag" "$tag"
+		;;
+	absent:elsewhere)
+		printf '%s, which is not HEAD, and is not on origin; prepare a new version, or to redo this unpushed tag on purpose, run: git tag -d %s\n' "$found" "$tag"
+		;;
+	different:*)
+		printf '%s here, and origin holds a different %s; take the tag from origin with: git tag -d %s && git fetch --tags, then prepare a new version\n' "$found" "$tag" "$tag"
+		;;
+	*)
+		printf '%s, and origin could not be asked about it; check with: git ls-remote --tags origin %s. If that shows nothing, the tag is unpushed: push it, or redo it with: git tag -d %s\n' "$found" "$tag" "$tag"
+		;;
+	esac
+}
+
+STAGED_BINARY=""
+
+discard_staged_binary() {
+	[[ -z "$STAGED_BINARY" ]] || rm -f -- "$STAGED_BINARY"
+	STAGED_BINARY=""
+}
+
+require_install_directory() {
+	local directory="$1" hint="${2:-pass --dir with a folder you own}" existing="$1"
+	while [[ ! -e "$existing" && "$existing" != / ]]; do
+		existing="$(dirname -- "$existing")"
+	done
+	[[ -d "$existing" && -w "$existing" ]] || die "cannot write to $directory; $hint"
+	[[ ! -d "$directory/ownserp" ]] || die "$directory/ownserp is a folder, so no binary can be installed there; move that folder away, or $hint"
+}
+
+install_binary() {
+	local binary="$1" directory="$2" version version_status=0
+	[[ -x "$binary" ]] || die "the build did not produce $binary; if cargo wrote it to target/TRIPLE/PROFILE because CARGO_BUILD_TARGET or build.target in .cargo/config.toml is set, unset that setting and run this again"
+	require_install_directory "$directory"
+	mkdir -p -- "$directory" || die "cannot create $directory; pass --dir with a folder you own"
+	find "$directory" -maxdepth 1 -type f -name '.ownserp.new.*' -mmin +60 -exec rm -f -- {} + 2>/dev/null || true
+	find_timeout_runner
+	STAGED_BINARY="$(mktemp "$directory/.ownserp.new.XXXXXX")" || die "cannot stage the binary in $directory"
+	install -m 0755 -- "$binary" "$STAGED_BINARY" || {
+		discard_staged_binary
+		die "could not copy $binary into $directory"
+	}
+	version="$(with_timeout 30 "$STAGED_BINARY" --version 2>&1)" || version_status=$?
+	if [[ $version_status -ne 0 ]]; then
+		discard_staged_binary
+		if command_timed_out "$version_status"; then
+			die "the new binary did not answer --version within 30 seconds, so $directory/ownserp was left as it was; run $(shell_command "$binary" --version) by hand to see why"
+		fi
+		die "the new binary does not run, so $directory/ownserp was left as it was: ${version:-no output}"
+	fi
+	mv -f -- "$STAGED_BINARY" "$directory/ownserp" || {
+		discard_staged_binary
+		die "could not replace $directory/ownserp"
+	}
+	STAGED_BINARY=""
+	log_line SUCCESS "installed $version to $directory/ownserp"
+}
+
+warn_unless_first_on_path() {
+	local directory="$1" path_binary
+	case ":$PATH:" in
+	*":$directory:"*) ;;
+	*) warn "$directory is not on PATH; add this line to your shell profile: export PATH=\"$directory:\$PATH\"" ;;
+	esac
+	path_binary="$(command -v ownserp 2>/dev/null || true)"
+	if [[ -n "$path_binary" && ! "$path_binary" -ef "$directory/ownserp" ]]; then
+		warn "the shell runs $path_binary, not $directory/ownserp; remove that copy, or put $directory first on PATH"
+	fi
+}
+
+cargo_running() {
+	pgrep -x cargo >/dev/null 2>&1
+}
+
+trim_build_artifacts() {
+	local repository="$1" limit_gb="$2" dry_run="${3:-0}"
+	local metadata build_directory target_directory resolved_repository used_kb=0 directory_kb directory
+	[[ "$limit_gb" != off ]] || return 0
+	[[ -z "${CARGO_TARGET_DIR:-}${CARGO_BUILD_TARGET_DIR:-}" ]] || return 0
+	command -v cargo >/dev/null 2>&1 && command -v jq >/dev/null 2>&1 || return 0
+	resolved_repository="$(cd -- "$repository" && pwd -P)" || return 0
+	metadata="$(cd -- "$repository" && cargo metadata --format-version 1 --no-deps 2>/dev/null)" || return 0
+	build_directory="$(jq -r '.build_directory // empty' <<<"$metadata" 2>/dev/null)" || return 0
+	target_directory="$(jq -r '.target_directory // empty' <<<"$metadata" 2>/dev/null)" || return 0
+	[[ -n "$build_directory" && -n "$target_directory" ]] || return 0
+	case "$target_directory/" in
+	"$repository"/* | "$resolved_repository"/*) ;;
+	*) return 0 ;;
+	esac
+	case "$build_directory/" in
+	"$repository"/* | "$resolved_repository"/*) ;;
+	*)
+		case "${CARGO_BUILD_BUILD_DIR:-}" in
+		*"{workspace-path-hash}"* | *"{workspace-root}"*) ;;
+		*)
+			warn "the build folder $build_directory may be shared with other projects, so it is left alone; clean it by hand"
+			return 0
+			;;
+		esac
+		;;
+	esac
+	for directory in "$build_directory" "$target_directory"; do
+		[[ -d "$directory" ]] || continue
+		[[ "$directory" == "$build_directory" || "$directory/" != "$build_directory"/* ]] || continue
+		directory_kb="$(du -sk "$directory" 2>/dev/null | awk 'NR == 1 { print $1 + 0 }')" || true
+		used_kb=$((used_kb + ${directory_kb:-0}))
+		[[ "$build_directory" != "$target_directory" ]] || break
+	done
+	((used_kb > limit_gb * 1048576)) || return 0
+	if cargo_running; then
+		warn "a cargo process is running, so the build data is left alone this time"
+		return 0
+	fi
+	if [[ "$dry_run" -eq 1 ]]; then
+		log_line INFO "would run cargo clean: the build data holds $((used_kb / 1048576)) GB, over the $limit_gb GB limit"
+		return 0
+	fi
+	log_line INFO "the build data holds $((used_kb / 1048576)) GB, over the $limit_gb GB limit; emptying $build_directory and $target_directory with cargo clean"
+	(cd -- "$repository" && cargo clean --color=never) || warn "cargo clean did not finish"
 }
 
 # rustup run leaves a cargo and rustc installed outside rustup first on PATH, so use the toolchain folder itself
@@ -351,10 +663,6 @@ keep_log() {
 	fi
 }
 
-gitleaks_has_dir_command() {
-	grep -Eq '^[[:space:]]+dir[[:space:]]' <<<"$(gitleaks --help 2>&1 || true)"
-}
-
 check_shell_syntax() {
 	local file
 	for file in "$@"; do
@@ -382,4 +690,72 @@ host_target() {
 
 sbom_file_name() {
 	printf 'ownserp-%s.cdx.json\n' "$1"
+}
+
+TIMEOUT_RUNNER=""
+TIMEOUT_RUNNER_CHECKED=0
+TIMED_COMMAND_PID=""
+
+find_timeout_runner() {
+	local candidate
+	[[ $TIMEOUT_RUNNER_CHECKED -eq 0 ]] || return 0
+	TIMEOUT_RUNNER_CHECKED=1
+	for candidate in timeout gtimeout; do
+		if command -v "$candidate" >/dev/null 2>&1; then
+			TIMEOUT_RUNNER="$candidate"
+			return 0
+		fi
+	done
+	warn "neither timeout nor gtimeout is installed, so a command that hangs is never stopped; $(install_hint coreutils)"
+}
+
+wait_for_timed_command() {
+	local status=0
+	if ((BASH_SUBSHELL > 0)); then
+		trap 'stop_timed_command; exit 130' INT
+		trap 'stop_timed_command; exit 143' TERM
+	fi
+	"$@" <&0 &
+	TIMED_COMMAND_PID=$!
+	wait "$TIMED_COMMAND_PID" || status=$?
+	TIMED_COMMAND_PID=""
+	return "$status"
+}
+
+with_timeout() {
+	local seconds="$1"
+	shift
+	find_timeout_runner
+	if [[ -z "$TIMEOUT_RUNNER" ]]; then
+		"$@"
+		return
+	fi
+	wait_for_timed_command "$TIMEOUT_RUNNER" --kill-after=10s "${seconds}s" "$@"
+}
+
+stop_timed_command() {
+	[[ -n "$TIMED_COMMAND_PID" ]] || return 0
+	kill -TERM "$TIMED_COMMAND_PID" 2>/dev/null || true
+	wait "$TIMED_COMMAND_PID" 2>/dev/null || true
+	TIMED_COMMAND_PID=""
+}
+
+command_timed_out() {
+	[[ "$1" -eq 124 || "$1" -eq 137 ]]
+}
+
+shell_command() {
+	local line
+	printf -v line '%q ' "$@"
+	printf '%s\n' "${line% }"
+}
+
+absolute_path() {
+	local path="$1" base="${2:-$PWD}"
+	case "$path" in
+	/*) ;;
+	*) path="${base%/}/${path#./}" ;;
+	esac
+	[[ "$path" == / ]] || path="${path%/}"
+	printf '%s\n' "$path"
 }

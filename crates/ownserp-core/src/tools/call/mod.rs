@@ -96,21 +96,50 @@ pub async fn call(
     arguments: Option<&Map<String, Value>>,
     cancellation: &CancellationToken,
 ) -> CallToolResult {
+    let stripped = arguments
+        .filter(|given| given.contains_key(crate::tools::RUN_ONCE_KEY))
+        .map(|given| {
+            let mut copy = given.clone();
+            copy.remove(crate::tools::RUN_ONCE_KEY);
+            copy
+        });
+    let arguments = stripped.as_ref().or(arguments);
     match dispatch(ctx, tool_name, arguments, cancellation).await {
         Ok(result) => result,
         Err(error) => {
-            tracing::warn!(
-                tool = %text::tool_label(tool_name),
-                code = error.code(),
-                causes = ?error.causes(),
-                "tool call failed"
-            );
-            CallToolResult::structured_error(error_body(tool_name, arguments, &error))
+            if is_own_fault(&error) {
+                tracing::error!(
+                    tool = %text::tool_label(tool_name),
+                    code = error.code(),
+                    causes = ?error.causes(),
+                    "tool call failed"
+                );
+            } else {
+                tracing::warn!(
+                    tool = %text::tool_label(tool_name),
+                    code = error.code(),
+                    causes = ?error.causes(),
+                    "tool call failed"
+                );
+            }
+            let mut body = error_body(tool_name, arguments, &error);
+            recovery::drop_refused_calls(&mut body, tool_name, |tool| {
+                specs::find(tool).is_some_and(|spec| specs::enabled(spec, &ctx.settings))
+            });
+            CallToolResult::structured_error(body)
         }
     }
 }
 
-fn error_body(tool_name: &str, arguments: Option<&Map<String, Value>>, error: &Error) -> Value {
+fn is_own_fault(error: &Error) -> bool {
+    error.code() == crate::error::code::INTERNAL_ERROR
+}
+
+pub(crate) fn error_body(
+    tool_name: &str,
+    arguments: Option<&Map<String, Value>>,
+    error: &Error,
+) -> Value {
     let mut body = error.to_json();
     let next_calls = specs::find(tool_name)
         .map(|spec| {
@@ -207,7 +236,7 @@ mod tests {
         let body = error_body(
             "images",
             arguments.as_object(),
-            &Error::BudgetRefused("2 credits".to_owned()),
+            &Error::budget(crate::error::BudgetCause::Spent, "2 credits"),
         );
         let calls = body
             .get("nextCalls")

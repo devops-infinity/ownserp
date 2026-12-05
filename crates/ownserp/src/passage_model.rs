@@ -1,3 +1,4 @@
+use std::future::Future;
 use std::path::Path;
 
 use anyhow::Context;
@@ -8,12 +9,13 @@ use ownserp_core::{
     passage_model_state, sync_passage_model,
 };
 
+use crate::exit::CommandExit;
 use crate::output::emit_lines;
 use crate::runtime;
 
 const MODEL_NAME: &str = "cross-encoder/ettin-reranker-32m-v1 (Apache-2.0)";
-const WORD_MATCH_FALLBACK: &str =
-    "research picks passages by word match until ownserp passage-model sync runs";
+const WORD_MATCH_FALLBACK: &str = "research picks passages by word match";
+const INTERRUPTED: &str = "the passage model sync was interrupted, and the file it was downloading was removed; run ownserp passage-model sync again, and it keeps every file already verified";
 
 #[derive(Debug, Args)]
 pub(crate) struct PassageModelArgs {
@@ -46,26 +48,39 @@ pub(crate) fn run(args: PassageModelArgs) -> anyhow::Result<()> {
             file_lines(&passage_model_plan(&directory), &directory, true)
         }
         PassageModelCommand::Sync { dry_run: false } => {
+            let synced = async {
+                sync_passage_model(&directory)
+                    .await
+                    .context("downloading the passage model")
+            };
             let reports = runtime::block_on_and_stop(
                 runtime::current_thread()?,
-                sync_passage_model(&directory),
-            )
-            .context("downloading the passage model")?;
+                until_stopped(synced, ownserp_core::stop_signal()),
+            )?;
             file_lines(&reports, &directory, false)
         }
     };
     Ok(emit_lines(&lines)?)
 }
 
+// Dropping the sync on a stop signal removes the temporary file it was writing.
+async fn until_stopped<T>(
+    work: impl Future<Output = anyhow::Result<T>>,
+    stop: impl Future<Output = u8>,
+) -> anyhow::Result<T> {
+    tokio::select! {
+        outcome = work => outcome,
+        code = stop => Err(CommandExit::error(code, INTERRUPTED)),
+    }
+}
+
 fn state_words(state: &PassageModelState) -> (&'static str, String) {
-    let (name, fault) = match state {
-        PassageModelState::Ready => return ("installed", "installed".to_owned()),
-        PassageModelState::Absent => ("notInstalled", "not installed".to_owned()),
-        PassageModelState::Partial => ("incomplete", "incomplete".to_owned()),
-        PassageModelState::Damaged { reason } => ("damaged", format!("damaged ({reason})")),
-        _ => ("unknown", "unknown".to_owned()),
+    let detail = state.detail();
+    let words = match state.next_step() {
+        None => detail,
+        Some(step) => format!("{detail}; {WORD_MATCH_FALLBACK}; {step}"),
     };
-    (name, format!("{fault}; {WORD_MATCH_FALLBACK}"))
+    (state.name(), words)
 }
 
 pub(crate) fn doctor_lines(state: &PassageModelState, directory: &Path) -> Vec<String> {
@@ -82,6 +97,16 @@ pub(crate) fn doctor_json(state: &PassageModelState, directory: &Path) -> Value 
         "detail": detail,
         "folder": directory.display().to_string(),
     })
+}
+
+pub(crate) fn doctor_warning(state: &PassageModelState, directory: &Path) -> Option<String> {
+    let is_fault = !matches!(state, PassageModelState::Absent | PassageModelState::Ready);
+    let step = state.next_step().filter(|_| is_fault)?;
+    Some(format!(
+        "the passage model at {} is {}, so {WORD_MATCH_FALLBACK}; {step}",
+        directory.display(),
+        state.detail()
+    ))
 }
 
 fn status_lines(state: &PassageModelState, directory: &Path) -> Vec<String> {
@@ -119,11 +144,11 @@ mod tests {
     use super::*;
 
     fn report(name: &'static str, needs_download: bool) -> PassageModelFileReport {
-        PassageModelFileReport {
-            name,
-            byte_count: 7,
-            needs_download,
-        }
+        let mut report = PassageModelFileReport::default();
+        report.name = name;
+        report.byte_count = 7;
+        report.needs_download = needs_download;
+        report
     }
 
     #[test]
@@ -148,6 +173,62 @@ mod tests {
             planned.last().map(String::as_str),
             Some("dry run: nothing was downloaded")
         );
+    }
+
+    #[tokio::test]
+    async fn a_stop_signal_ends_the_sync_with_the_signal_exit_code() {
+        let stopped = until_stopped(std::future::pending::<anyhow::Result<()>>(), async { 130 })
+            .await
+            .expect_err("stopped");
+        let exit = stopped.downcast_ref::<CommandExit>().expect("exit");
+        assert_eq!(exit.code, 130);
+        assert!(
+            exit.message
+                .as_deref()
+                .is_some_and(|message| message.contains("removed")),
+            "{stopped}"
+        );
+        let finished = until_stopped(async { Ok(7) }, std::future::pending::<u8>()).await;
+        assert_eq!(finished.expect("finished"), 7);
+    }
+
+    #[test]
+    fn a_model_that_cannot_load_or_is_outdated_warns_with_its_own_step() {
+        let folder = Path::new("/data/passage-model");
+        let outdated = doctor_warning(&PassageModelState::Outdated, folder).expect("outdated");
+        assert!(outdated.contains("older pinned revision"), "{outdated}");
+        assert!(
+            outdated.contains("ownserp passage-model sync"),
+            "{outdated}"
+        );
+        let unloadable = PassageModelState::Unloadable {
+            reason: "the network cannot be loaded".to_owned(),
+        };
+        let warning = doctor_warning(&unloadable, folder).expect("unloadable");
+        assert!(warning.contains("verified but cannot load"), "{warning}");
+        assert!(
+            warning.contains("https://github.com/devops-infinity/ownserp/issues"),
+            "{warning}"
+        );
+        assert!(!warning.contains("passage-model sync"), "{warning}");
+        let (name, detail) = state_words(&unloadable);
+        assert_eq!(name, "cannotLoad");
+        assert!(detail.contains(ownserp_core::VERSION), "{detail}");
+    }
+
+    #[test]
+    fn doctor_warns_only_about_an_incomplete_or_damaged_model() {
+        let folder = Path::new("/data/passage-model");
+        assert_eq!(doctor_warning(&PassageModelState::Ready, folder), None);
+        assert_eq!(doctor_warning(&PassageModelState::Absent, folder), None);
+        let partial = doctor_warning(&PassageModelState::Partial, folder).expect("partial");
+        assert!(partial.contains("incomplete"), "{partial}");
+        assert!(partial.contains("ownserp passage-model sync"), "{partial}");
+        let damaged = PassageModelState::Damaged {
+            reason: "model.onnx does not match its pinned SHA-256".to_owned(),
+        };
+        let damaged = doctor_warning(&damaged, folder).expect("damaged");
+        assert!(damaged.contains("pinned SHA-256"), "{damaged}");
     }
 
     #[test]

@@ -133,6 +133,27 @@ fn is_hidden(previous: Option<char>, character: char, next: Option<char>) -> boo
     is_invisible(character) && !is_needed_joiner(previous, character, next)
 }
 
+fn is_space_like(character: char) -> bool {
+    matches!(
+        character,
+        '\u{00A0}' | '\u{1680}' | '\u{2000}'..='\u{200A}' | '\u{202F}' | '\u{205F}' | '\u{3000}'
+    )
+}
+
+pub(crate) fn hidden_char_count(text: &str) -> usize {
+    let mut count = 0_usize;
+    let mut previous = None;
+    let mut characters = text.chars().peekable();
+    while let Some(character) = characters.next() {
+        if is_hidden(previous, character, characters.peek().copied()) {
+            count = count.saturating_add(1);
+        } else {
+            previous = Some(character);
+        }
+    }
+    count
+}
+
 fn is_break(character: char) -> bool {
     matches!(
         character,
@@ -162,7 +183,11 @@ pub fn sanitize(text: &str) -> String {
         ) {
             continue;
         }
-        let character = if character == '\n' || character == '\t' || is_break(character) {
+        let character = if character == '\n'
+            || character == '\t'
+            || is_break(character)
+            || is_space_like(character)
+        {
             ' '
         } else if character.is_control() {
             continue;
@@ -202,6 +227,7 @@ pub(crate) fn sanitize_multiline(text: &str) -> String {
             }
             '\n' | '\t' => out.push(character),
             _ if is_break(character) => out.push('\n'),
+            _ if is_space_like(character) => out.push(' '),
             _ if character.is_control() => {}
             _ => out.push(character),
         }
@@ -379,6 +405,23 @@ mod tests {
         assert_eq!(
             tool_label("se\u{202E}ar\u{2028}c\u{200B}h\u{2029}"),
             "search"
+        );
+    }
+
+    #[test]
+    fn odd_spaces_become_plain_spaces() {
+        assert_eq!(sanitize("a\u{00A0}\u{3000}b\u{2009}c"), "a b c");
+        assert_eq!(sanitize_multiline("a\u{00A0}b\nc\u{202F}d"), "a b\nc d");
+    }
+
+    #[test]
+    fn hidden_characters_are_counted_and_needed_joiners_are_not() {
+        assert_eq!(hidden_char_count("plain text"), 0);
+        assert_eq!(hidden_char_count("ig\u{200B}nore\u{2060}\u{E0041}"), 3);
+        let word = "\u{0915}\u{094D}\u{200D}\u{0937}";
+        assert_eq!(
+            hidden_char_count(word),
+            usize::from(sanitize_multiline(word) != word)
         );
     }
 }

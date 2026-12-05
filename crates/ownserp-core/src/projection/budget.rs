@@ -5,7 +5,7 @@ use serde_json::Value;
 use crate::text::cap;
 
 const SHRINK_ITEM_BUDGET: usize = 20;
-// Every other top-level key of a content answer is an unmapped section that fields=full passed on.
+// Every other top-level key of a content answer, such as an unmapped section or the scrape page facts, goes before the page text.
 const SHAPED_KEYS: [&str; 20] = [
     "results",
     "cost",
@@ -732,12 +732,16 @@ mod tests {
             "markdown": "m".repeat(200_000),
             "jsonld": {"rows": rows},
             "metadata": {"title": "t"},
+            "structuredData": [{"@type": "Thing"}],
+            "outline": [{"level": 1, "text": "m", "offset": 0, "charCount": 200_000}],
             "cost": {"credits": 2}
         });
         let fitted = fit_to_budget(value, MAX_RESULT_BYTES);
         let markdown = fitted.get("markdown").and_then(Value::as_str);
         assert_eq!(markdown.map(str::len), Some(200_000));
-        assert!(fitted.get("jsonld").is_none() && fitted.get("metadata").is_none());
+        for gone in ["jsonld", "metadata", "structuredData", "outline"] {
+            assert!(fitted.get(gone).is_none(), "{gone} stayed");
+        }
         assert_eq!(fitted.get("truncated"), Some(&Value::Bool(true)));
     }
 

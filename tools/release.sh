@@ -6,11 +6,14 @@ cd "$REPO"
 source "$REPO/tools/lib.sh"
 require_bash 4.4
 shopt -s inherit_errexit
+trap 'stop_timed_command; exit 130' INT
+trap 'stop_timed_command; exit 143' TERM
 
 MODE=""
 VERSION=""
 BUMP=""
 DRY_RUN=0
+UNSIGNED=0
 DIST_DIR="$REPO/dist"
 STAGE=""
 OUT_DIR=""
@@ -19,9 +22,30 @@ TARGETS=()
 BUILT=()
 SKIPPED=()
 PREPARING=0
+PREPARE_MARKER="./.stamp.prepare"
+PREPARE_FILES=()
+for prepare_file in Cargo.toml crates/ownserp/Cargo.toml Cargo.lock README.md server.json mcpb/manifest.json Dockerfile CHANGELOG.md; do
+	[[ ! -f "$prepare_file" ]] || PREPARE_FILES+=("$prepare_file")
+done
+
+restore_prepared_files() {
+	local staged_file
+	remove_temp_files
+	for staged_file in ./.stamp.* ./mcpb/.stamp.*; do
+		[[ "$staged_file" == "$PREPARE_MARKER" || ! -e "$staged_file" ]] || rm -f -- "$staged_file"
+	done
+	if git checkout -- "${PREPARE_FILES[@]}" 2>/dev/null; then
+		rm -f -- "$PREPARE_MARKER"
+		log_line INFO "prepare stopped before it finished, so the files it touched were restored"
+	else
+		log_line FAILED "prepare stopped before it finished and could not restore the files it touched; restore them with: git checkout -- ${PREPARE_FILES[*]}, then remove ${PREPARE_MARKER#./}"
+	fi
+}
+
 cleanup() {
+	discard_staged_binary
 	if [[ $PREPARING -eq 1 ]]; then
-		log_line FAILED "prepare stopped before it finished; undo the partial change with: git checkout -- ."
+		restore_prepared_files
 	fi
 	if [[ -n "$STAGE" ]]; then
 		rm -rf "$STAGE"
@@ -42,9 +66,9 @@ trap cleanup EXIT
 
 usage() {
 	cat <<'USAGE'
-Usage: tools/release.sh --prepare (--patch | --minor | --major | --version X.Y.Z)
+Usage: tools/release.sh --prepare (--patch | --minor | --major | --version X.Y.Z) [--dry-run]
        tools/release.sh --package [--dry-run]
-       tools/release.sh --tag [--dry-run]
+       tools/release.sh --tag [--unsigned] [--dry-run]
 
 Everything runs on this machine. Nothing is committed, pushed, or published.
 
@@ -53,8 +77,12 @@ Everything runs on this machine. Nothing is committed, pushed, or published.
                    the Dockerfile label, and the README install snippet, add
                    the CHANGELOG heading and its compare link, and move any
                    notes under [Unreleased] to the new heading. The diff is
-                   left in the working tree for review.
-  --package        require a clean tree, run tools/verify.sh, build every
+                   left in the working tree for review. A failure restores
+                   the files it touched, and files an interrupted run left
+                   behind stop it.
+  --package        require a clean tree, run the strict tools/verify.sh
+                   unless a strict pass is recorded for this exact tree in
+                   the last 24 hours, build every
                    cargo-dist target this host supports, write the archives,
                    installers, Homebrew formula, and npm package into a temp
                    folder, and swap it into dist/ only when every step worked,
@@ -72,15 +100,20 @@ Everything runs on this machine. Nothing is committed, pushed, or published.
                    Needs cargo-dist, cargo-auditable, cargo-zigbuild, zig,
                    zip, jq, and tar; dist builds every binary with
                    cargo auditable, as the release workflow does.
-  --tag            require a clean tree on main equal to origin/main and a
-                   dist/ packaged for the current version at HEAD, run the
-                   strict gate, then create vX.Y.Z at HEAD
-                   (signed when user.signingkey is set); never pushed. The
-                   release workflow is the only publisher.
+  --tag            require a clean tree on main equal to origin/main, a
+                   dist/ packaged for the current version at HEAD, no
+                   existing tag for it, and a git signing key. Then reuse a
+                   strict gate pass recorded for this exact tree in the last
+                   24 hours, or run the strict gate once; a gate run that
+                   moves HEAD, changes the tree, or records no strict pass
+                   tags nothing. Last, create the signed tag vX.Y.Z at the
+                   checked commit and verify it with git tag -v. Never
+                   pushed. The release workflow is the only publisher.
   --patch          bump the patch number (with --prepare)
   --minor          bump the minor number (with --prepare)
   --major          bump the major number (with --prepare)
   --version X.Y.Z  use this exact version instead of a computed one
+  --unsigned       make an annotated tag when no signing key is configured
   --dry-run        print every action and change nothing
   -h, --help       show this
 
@@ -91,6 +124,13 @@ Release order on this machine:
   4. tools/release.sh --tag, then push the tag; the release workflow checks
      the tag, builds, waits for approval of the release environment, signs,
      and publishes the release
+
+Exit codes:
+  0      the step finished
+  1      a check failed
+  2      the command line was wrong
+  130    interrupted
+  143    stopped by a termination signal
 USAGE
 }
 
@@ -99,6 +139,11 @@ set_mode() {
 		usage_error "choose one mode: --prepare, --package, or --tag; --tag runs after --package, so run --package, then --tag"
 	fi
 	MODE="$1"
+}
+
+set_bump() {
+	[[ -z "$BUMP" && -z "$VERSION" ]] || usage_error "choose one of --patch, --minor, --major, or --version"
+	BUMP="$1"
 }
 
 while [[ $# -gt 0 ]]; do
@@ -116,16 +161,21 @@ while [[ $# -gt 0 ]]; do
 		shift
 		;;
 	--patch | --minor | --major)
-		BUMP="${1#--}"
+		set_bump "${1#--}"
 		shift
 		;;
 	--version)
 		[[ $# -ge 2 ]] || usage_error "--version needs X.Y.Z"
+		[[ -z "$BUMP" && -z "$VERSION" ]] || usage_error "choose one of --patch, --minor, --major, or --version"
 		VERSION="$2"
 		shift 2
 		;;
 	--dry-run)
 		DRY_RUN=1
+		shift
+		;;
+	--unsigned)
+		UNSIGNED=1
 		shift
 		;;
 	-h | --help)
@@ -139,6 +189,7 @@ while [[ $# -gt 0 ]]; do
 done
 
 [[ -n "$MODE" ]] || usage_error "choose --prepare, --package, or --tag"
+[[ $UNSIGNED -eq 0 || "$MODE" == tag ]] || usage_error "--unsigned applies to --tag only"
 require_cargo
 require_jq
 
@@ -149,9 +200,9 @@ bump_version() {
 	local current="$1" kind="$2" major minor patch
 	IFS=. read -r major minor patch <<<"$current"
 	case "$kind" in
-	patch) patch=$((patch + 1)) ;;
-	minor) minor=$((minor + 1)) && patch=0 ;;
-	major) major=$((major + 1)) && minor=0 && patch=0 ;;
+	patch) patch=$((10#$patch + 1)) ;;
+	minor) minor=$((10#$minor + 1)) && patch=0 ;;
+	major) major=$((10#$major + 1)) && minor=0 && patch=0 ;;
 	*) die "unknown bump: $kind" ;;
 	esac
 	printf '%s.%s.%s\n' "$major" "$minor" "$patch"
@@ -172,8 +223,29 @@ changelog_has_entries() {
 	' CHANGELOG.md
 }
 
+require_no_leftovers() {
+	local file
+	local -a leftovers=()
+	for file in ./.stamp.* ./mcpb/.stamp.* ./Cargo.toml.bak ./crates/ownserp/Cargo.toml.bak ./README.md.bak ./Dockerfile.bak; do
+		if [[ -e "$file" ]]; then
+			leftovers+=("${file#./}")
+		fi
+	done
+	((${#leftovers[@]} == 0)) ||
+		die "an interrupted --prepare left ${leftovers[*]}; remove them, check git diff, restore with: git checkout -- ${PREPARE_FILES[*]}, then run --prepare again"
+}
+
+claim_prepare_marker() {
+	(
+		set -o noclobber
+		: >"$PREPARE_MARKER"
+	) 2>/dev/null ||
+		die "${PREPARE_MARKER#./} exists, so another --prepare is running or one was interrupted; wait for it, or check git diff, restore with: git checkout -- ${PREPARE_FILES[*]}, and remove ${PREPARE_MARKER#./}"
+}
+
 prepare() {
 	local new="$1" date
+	require_no_leftovers
 	require_clean_tree
 	version_gt "$new" "$CURRENT" || die "$new is not newer than $CURRENT"
 	date="$(date +%F)"
@@ -183,12 +255,14 @@ prepare() {
 		log_line INFO "dry run: would add the CHANGELOG heading ## [$new] - $date, move the [Unreleased] notes under it, and add its compare link"
 		return 0
 	fi
+	claim_prepare_marker
 	PREPARING=1
 	stamp_version "$REPO" "$CURRENT" "$new"
 	cargo metadata --format-version 1 >/dev/null
 	insert_changelog_heading "$REPO" "$new" "$date"
 	add_changelog_link "$REPO" "$new" "$CURRENT"
 	verify_version_stamps "$REPO" "$new"
+	rm -f -- "$PREPARE_MARKER"
 	PREPARING=0
 	log_line SUCCESS "prepared $new"
 	log_line INFO "next: write the CHANGELOG entries, commit on a release branch, and merge into main"
@@ -203,7 +277,7 @@ write_sbom() {
 	if [[ -f "$OUT_DIR/ownserp-$host.tar.gz" ]]; then
 		tar -xzf "$OUT_DIR/ownserp-$host.tar.gz" -C "$sbom_stage"
 	elif [[ -f "$OUT_DIR/ownserp-$host.zip" ]]; then
-		require_tool unzip "install unzip"
+		require_tool unzip
 		unzip -q "$OUT_DIR/ownserp-$host.zip" -d "$sbom_stage"
 	else
 		die "missing the $host archive in $OUT_DIR; the SBOM step runs the binary built for this host"
@@ -226,10 +300,10 @@ require_package_tools() {
 	require_tool dist "run: cargo install --locked cargo-dist --version 0.34.0"
 	require_tool cargo-auditable "run: cargo install --locked cargo-auditable; Cargo.toml sets cargo-auditable = true, so dist builds with cargo auditable"
 	require_tool cargo-zigbuild "run: cargo install --locked cargo-zigbuild"
-	require_tool zig "run: brew install zig"
-	require_tool zip "run: brew install zip"
+	require_tool zig
+	require_tool zip
 	require_jq
-	require_tool tar "install tar"
+	require_tool tar
 }
 
 plan_targets() {
@@ -326,30 +400,35 @@ swap_dist() {
 	log_line SUCCESS "swapped the finished build into $DIST_DIR"
 }
 
+install_directory() {
+	absolute_path "${OWNSERP_INSTALL_DIR:-$HOME/.local/bin}" "$REPO"
+}
+
 install_host_binary() {
-	local host="$1" archive install_dir stage installed_binary version_line
+	local host="$1" archive install_dir stage
 	archive="$DIST_DIR/ownserp-$host.tar.gz"
 	if [[ "$host" == *windows* || ! -f "$archive" ]]; then
 		log_line WARNING "no host archive for $host; the local binary was not replaced"
 		return 0
 	fi
-	install_dir="${OWNSERP_INSTALL_DIR:-$HOME/.local/bin}"
+	install_dir="$(install_directory)"
 	stage="$REPO/target/install-stage"
 	STAGE="$stage"
 	rm -rf "$stage"
 	mkdir -p "$stage"
 	tar -xzf "$archive" -C "$stage"
-	mkdir -p "$install_dir"
-	remove_stale_install_temps "$install_dir"
-	installed_binary="$(mktemp "$install_dir/.ownserp.new.XXXXXX")"
-	TEMP_FILES+=("$installed_binary")
-	install -m 0755 "$stage/ownserp-$host/ownserp" "$installed_binary"
-	version_line="$("$installed_binary" --version)" ||
-		die "the $host binary cannot run: --version failed, so $install_dir/ownserp was not replaced"
-	mv -f "$installed_binary" "$install_dir/ownserp"
+	install_binary "$stage/ownserp-$host/ownserp" "$install_dir"
 	rm -rf "$stage"
 	STAGE=""
-	log_line SUCCESS "installed $version_line to $install_dir/ownserp"
+	warn_unless_first_on_path "$install_dir"
+}
+
+run_strict_gate() {
+	if gate_pass_recorded "$REPO" strict; then
+		log_line SUCCESS "a strict gate pass is recorded for this exact tree in the last 24 hours; not running the gate again"
+		return 0
+	fi
+	OWNSERP_STRICT_GATE=1 "$REPO/tools/verify.sh"
 }
 
 package() {
@@ -362,8 +441,9 @@ package() {
 		return 0
 	fi
 	require_package_tools
+	require_install_directory "$(install_directory)" "set OWNSERP_INSTALL_DIR to a folder you own"
 	use_pinned_toolchain "$REPO" "builds the release"
-	OWNSERP_STRICT_GATE=1 "$REPO/tools/verify.sh"
+	run_strict_gate
 	plan_targets
 	build_targets "$host"
 	write_sbom "$host"
@@ -381,30 +461,85 @@ require_dist_matches_head() {
 	local branch head remote
 	branch="$(git symbolic-ref --short -q HEAD || true)"
 	[[ "$branch" == "main" ]] || die "HEAD is on ${branch:-a detached commit}, not main; tag the merged release commit on main"
-	git fetch --quiet origin main || die "could not fetch origin/main to compare it with HEAD"
+	with_timeout 60 env GIT_TERMINAL_PROMPT=0 git fetch --quiet origin main </dev/null || die "could not fetch origin/main within 60 seconds to compare it with HEAD; check the network and the origin remote"
 	head="$(git rev-parse HEAD)"
 	remote="$(git rev-parse refs/remotes/origin/main)"
 	[[ "$head" == "$remote" ]] || die "main is not equal to origin/main; pull or push main first"
 	require_dist_commit_at_head "$DIST_DIR"
 }
 
+origin_tag_state() {
+	local tag="$1" listing remote_object
+	listing="$(with_timeout 30 env GIT_TERMINAL_PROMPT=0 git ls-remote origin "refs/tags/$tag" 2>/dev/null </dev/null)" || {
+		printf 'unknown\n'
+		return 0
+	}
+	remote_object="${listing%%[[:space:]]*}"
+	if [[ -z "$remote_object" ]]; then
+		printf 'absent\n'
+	elif [[ "$remote_object" == "$(git rev-parse "refs/tags/$tag")" ]]; then
+		printf 'same\n'
+	else
+		printf 'different\n'
+	fi
+}
+
+require_no_tag() {
+	local tag="v$CURRENT" tag_commit head_commit origin_state
+	tag_commit="$(git rev-parse -q --verify "refs/tags/$tag^{commit}")" || return 0
+	head_commit="$(git rev-parse HEAD)"
+	origin_state="$(origin_tag_state "$tag")"
+	die "$(existing_tag_advice "$tag" "$tag_commit" "$head_commit" "$origin_state")"
+}
+
+require_gate_held() {
+	local gated_commit="$1" problem=""
+	if [[ "$(git rev-parse HEAD)" != "$gated_commit" ]]; then
+		problem="HEAD moved while the gate ran"
+	elif [[ -n "$(git status --porcelain)" ]]; then
+		problem="the working tree changed while the gate ran"
+	elif ! gate_pass_recorded "$REPO" strict; then
+		problem="the gate recorded no strict pass for this tree"
+	fi
+	[[ -z "$problem" ]] || die "$problem, so nothing was tagged; rerun tools/release.sh --tag"
+}
+
 tag_release() {
+	local signing_key head_commit verify_error
 	require_clean_tree
 	changelog_has_entries "$CURRENT" || die "CHANGELOG.md has no entries under ## [$CURRENT]; write them before tagging"
 	require_packaged_dist "$CURRENT" "$DIST_DIR"
+	find_timeout_runner
 	require_dist_matches_head
-	git rev-parse -q --verify "refs/tags/v$CURRENT" >/dev/null && die "tag v$CURRENT already exists; push it with: git push origin v$CURRENT, or delete it with git tag -d v$CURRENT and run --tag again"
+	require_no_tag
+	head_commit="$(git rev-parse HEAD)"
+	signing_key="$(git config user.signingkey || true)"
+	if [[ -z "$signing_key" && $UNSIGNED -eq 0 ]]; then
+		die "no git signing key is configured; set user.signingkey (RELEASING.md, Signing key), or pass --unsigned for an annotated tag"
+	fi
 	if [[ "$DRY_RUN" -eq 1 ]]; then
-		log_line INFO "dry run: would run the strict gate and create v$CURRENT at HEAD"
+		if gate_pass_recorded "$REPO" strict; then
+			log_line INFO "dry run: a strict gate pass is recorded for this tree, so it would be reused; would create v$CURRENT at HEAD"
+		else
+			log_line INFO "dry run: would run the strict gate and create v$CURRENT at HEAD"
+		fi
 		return 0
 	fi
-	OWNSERP_STRICT_GATE=1 "$REPO/tools/verify.sh"
-	if [[ -n "$(git config user.signingkey || true)" ]]; then
-		git tag -s "v$CURRENT" -m "OwnSERP $CURRENT"
+	if gate_pass_recorded "$REPO" strict; then
+		log_line SUCCESS "a strict gate pass is recorded for this exact tree in the last 24 hours; not running the gate again"
 	else
-		git tag -a "v$CURRENT" -m "OwnSERP $CURRENT"
+		OWNSERP_STRICT_GATE=1 "$REPO/tools/verify.sh"
+		require_gate_held "$head_commit"
 	fi
-	log_line SUCCESS "created tag v$CURRENT (not pushed)"
+	if [[ -n "$signing_key" ]]; then
+		git tag -s "v$CURRENT" -m "OwnSERP $CURRENT" "$head_commit"
+		if ! verify_error="$(git tag -v "v$CURRENT" 2>&1 >/dev/null)"; then
+			warn "git could not verify the signature of v$CURRENT: $verify_error; for an SSH key set gpg.ssh.allowedSignersFile (RELEASING.md, Signing key), then run: git tag -v v$CURRENT"
+		fi
+	else
+		git tag -a "v$CURRENT" -m "OwnSERP $CURRENT" "$head_commit"
+	fi
+	log_line SUCCESS "created tag v$CURRENT at ${head_commit:0:12} (not pushed)"
 	log_line INFO "push the tag with: git push origin v$CURRENT; .github/workflows/release.yml is the only publisher and builds, signs, and releases from the tag"
 }
 

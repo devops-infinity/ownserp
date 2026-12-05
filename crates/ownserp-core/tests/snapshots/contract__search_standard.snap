@@ -109,6 +109,11 @@ expression: body
       "code": "fields_shortened",
       "message": "long text or related lists are shortened",
       "nextStep": "use fields=full to see them whole"
+    },
+    {
+      "code": "next_page",
+      "message": "the page holds 8 of the 10 results asked for, as when an answer box takes a slot, so more may follow",
+      "nextStep": "call search again with the same arguments and page 2 for the next results; it costs 1 credit"
     }
   ]
 }

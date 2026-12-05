@@ -604,7 +604,7 @@ pub(super) fn accumulate(totals: &mut Totals, row: &LedgerRow) {
     let credits = u64::from(row.credits_actual.unwrap_or(row.credits_estimated));
     if !is_bookkeeping(&row.tool, &row.status) {
         totals.calls = totals.calls.saturating_add(1);
-        if row.status.starts_with("error:") {
+        if super::CallStatus::is_error_text(&row.status) {
             totals.errors = totals.errors.saturating_add(1);
         }
     }
@@ -692,7 +692,12 @@ mod tests {
         let lines = lines_of(&path);
         rewrite_in_place(&path, lines[..2].concat().as_bytes());
         assert_eq!(ledger.totals().expect("totals").calls, 2);
-        assert!(ledger.reserve(1, 100).is_ok(), "the shorter chain reserves");
+        assert!(
+            ledger
+                .reserve(crate::Credits::new(1), crate::Credits::new(100))
+                .is_ok(),
+            "the shorter chain reserves"
+        );
         assert_eq!(ledger.append(record()).expect("append").seq, 3);
         assert!(ledger.healthy());
         drop(ledger);
@@ -721,7 +726,9 @@ mod tests {
         );
         rewrite_in_place(&path, text.as_bytes());
         assert!(
-            ledger.reserve(1, 100).is_ok(),
+            ledger
+                .reserve(crate::Credits::new(1), crate::Credits::new(100))
+                .is_ok(),
             "the rewritten chain reserves"
         );
         let totals = ledger.totals().expect("totals");
@@ -742,7 +749,7 @@ mod tests {
         }
         let lines = lines_of(&path);
         rewrite_in_place(&path, format!("{}{}", lines[0], lines[2]).as_bytes());
-        match ledger.reserve(1, 100) {
+        match ledger.reserve(crate::Credits::new(1), crate::Credits::new(100)) {
             Err(Error::Ledger(message)) => {
                 assert!(message.contains("calls.jsonl"), "{message}");
                 assert!(message.contains("hash chain broken"), "{message}");
@@ -949,5 +956,23 @@ mod tests {
         assert_eq!(ledger.totals().expect("totals").calls, 2);
         assert_eq!(verify(&path).expect("chain still valid"), 2);
         drop(ledger);
+    }
+
+    #[test]
+    fn every_stored_status_is_classified_by_one_rule() {
+        use crate::ledger::CallStatus;
+        assert!(!CallStatus::is_error_text(&CallStatus::Ok.to_string()));
+        assert!(!CallStatus::is_error_text(&CallStatus::Cache.to_string()));
+        for code in crate::error::ERROR_CODES {
+            assert!(
+                CallStatus::is_error_text(&CallStatus::Error(code).to_string()),
+                "{code}"
+            );
+        }
+        for bookkeeping in ["error:ownserp.abandoned", "error:ownserp.rows_lost"] {
+            assert!(CallStatus::is_error_text(bookkeeping), "{bookkeeping}");
+        }
+        assert!(!CallStatus::is_error_text("error:"));
+        assert!(!CallStatus::is_error_text("errors"));
     }
 }

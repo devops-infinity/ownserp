@@ -5,7 +5,7 @@ Everything is prepared on this machine, and the release build runs on GitHub's n
 ## One-time setup
 
 - Rust 1.100.1 or newer, which `rust-toolchain.toml` pins, plus the toolchain named by `rust-version` in `Cargo.toml` for the MSRV check: `rustup toolchain install 1.94`.
-- The gate tools: `cargo install --locked cargo-audit cargo-deny cargo-machete cargo-nextest cargo-llvm-cov cargo-semver-checks`, plus bash 4.4 or later, `shellcheck`, `shfmt`, `gitleaks`, `jq`, `bats-core`, `ruff`, and `python` (for `python3`) from Homebrew. The release runs the gate in strict mode, so a missing `bats`, `ruff`, `cargo-llvm-cov`, `cargo-semver-checks`, or MSRV toolchain, an unreachable crates.io, a crate with neither a crates.io release nor a `v*` tag, or a semver run that fails with `failed to update dependencies`, fails it instead of being skipped.
+- The gate tools in [Gate tools](#gate-tools). The release runs the gate in strict mode, so a missing `bats`, `ruff`, `cargo-llvm-cov`, `cargo-semver-checks`, or MSRV toolchain, an unreachable crates.io, a crate with neither a crates.io release nor a `v*` tag, or a semver run that fails with `failed to update dependencies`, fails it instead of being skipped.
 - cargo-dist 0.34.0, which builds the archives and installers: `cargo install --locked cargo-dist --version 0.34.0`.
 - cargo-auditable, because `Cargo.toml` sets `cargo-auditable = true` and dist builds every binary with `cargo auditable`, locally and in the release workflow: `cargo install --locked cargo-auditable`. `tools/release.sh --package` stops when it is missing.
 - minisign with the secret key at `~/.minisign/minisign.key`. The matching public key is `minisign.pub` at the repository root. The release workflow requires the `MINISIGN_KEY` secret of the `release` environment, which holds the same secret key and which [GitHub settings the release needs](#github-settings-the-release-needs) sets up: without it the signing step fails and nothing is published, and a key that does not match `minisign.pub` fails the run too. The local package signs `sha256.sum` when the key is present and warns otherwise, because it is only a check.
@@ -15,8 +15,46 @@ Everything is prepared on this machine, and the release build runs on GitHub's n
 - `gh auth login` with push access to `devops-infinity/ownserp`, or `GITHUB_TOKEN` in the environment.
 - `CARGO_REGISTRY_TOKEN` in the environment for crates.io.
 - `MCP_GITHUB_TOKEN`, `GITHUB_PAT`, or `GITHUB_PERSONAL_ACCESS_TOKEN` with the `read:org` scope, so the MCP Registry login needs no browser.
-- Optional: a signing key in `git config user.signingkey`, so `--tag` creates a signed tag instead of an annotated one.
-- Local hooks, once per checkout: `tools/install-hooks.sh`. The pre-commit hook scans staged content for secrets, and the pre-push hook runs `tools/verify.sh`.
+- A git signing key, set up as [Signing key](#signing-key) shows. `--tag` refuses to make an unsigned tag unless you pass `--unsigned`.
+- Local hooks, once per checkout: `tools/install-hooks.sh`. The pre-commit hook scans staged content for secrets, and the pre-push hook runs `tools/verify.sh` unless a gate pass is recorded for the same tree in the last 24 hours.
+
+## Gate tools
+
+The gate stops when one of these is missing or older than its floor:
+
+- Bash 4.4 or later. macOS ships 3.2, so install a newer one with `brew install bash` and put it first on `PATH`.
+- `cargo`, from https://rustup.rs. `rust-toolchain.toml` pins Rust 1.100.1 with `clippy`, `llvm-tools`, and `rustfmt`, so rustup installs the coverage tools with the toolchain.
+- `jq` 1.6 or later.
+- `python3` 3.11 or later, because `tools/check-suppressions.py` reads TOML with `tomllib`.
+- `shellcheck` and `shfmt`.
+- `cargo-audit`, `cargo-deny`, and `cargo-machete`: `cargo install --locked cargo-audit cargo-deny cargo-machete`.
+- `gitleaks` 8.19.0 or later, the first release with the `dir` and `git` commands.
+
+These are optional. A missing one is a skipped check, and `--strict` fails on it:
+
+- `cargo-llvm-cov`, for the 80 percent line coverage floor: `cargo install --locked cargo-llvm-cov`.
+- `cargo-semver-checks`, for the public API check of `ownserp-core`: `cargo install --locked cargo-semver-checks`.
+- `bats`, for the shell tests: `brew install bats-core`, or `sudo apt install bats`.
+- `ruff`, for the Python scripts under `tools/`: `brew install ruff`, or `uv tool install ruff`.
+- The minimum Rust version, 1.94: `rustup toolchain install 1.94`.
+
+`cargo-nextest` 0.9.150 or later runs the tests with the per-test time limit in `.config/nextest.toml`: `cargo install --locked cargo-nextest`. Without it the tests run through `cargo test`, and an installed copy below 0.9.150 stops the gate. `git` lets the gate record its passes and skip a slow step that nothing changed. `timeout` or `gtimeout` stops a command that hangs; on macOS `brew install coreutils` provides `gtimeout`.
+
+A missing tool's error names the install command for this system: Homebrew on macOS, and `apt`, `dnf`, `pacman`, `zypper`, or `apk` on Linux.
+
+## Signing key
+
+`tools/release.sh --tag` signs the tag with `git tag -s` and checks it with `git tag -v`. Set the key once on the machine that creates tags. For an SSH key:
+
+```sh
+git config --global user.signingkey ~/.ssh/id_ed25519
+git config --global gpg.format ssh
+mkdir -p ~/.config/git
+printf '%s %s\n' "$(git config user.email)" "$(cut -d' ' -f1,2 ~/.ssh/id_ed25519.pub)" >>~/.config/git/allowed_signers
+git config --global gpg.ssh.allowedSignersFile ~/.config/git/allowed_signers
+```
+
+Use the path of your own key. `git tag -v` verifies an SSH signature only with an allowed signers file, so without one the script creates the tag and warns that it could not verify it. To verify a pushed tag on another machine, add the same line to that machine's allowed signers file. Without a signing key, `--tag` stops; pass `--unsigned` to make an annotated tag on purpose.
 
 ## GitHub settings the release needs
 
@@ -47,7 +85,7 @@ git switch -c prepare-x-y-z
 tools/release.sh --prepare --patch
 ```
 
-Use `--minor`, `--major`, or `--version X.Y.Z` instead of `--patch` as needed, and `--dry-run` to see the changes first. It sets the version in `Cargo.toml`, the `ownserp-core` requirement, `Cargo.lock`, `server.json`, `mcpb/manifest.json`, the Dockerfile label, and the README install snippet, adds the `## [X.Y.Z] - DATE` heading to `CHANGELOG.md`, moves the notes under `[Unreleased]` below it, and adds the compare link. When a step fails partway it prints `git checkout -- .` to undo the change.
+Use `--minor`, `--major`, or `--version X.Y.Z` instead of `--patch` as needed, and `--dry-run` to see the changes first. Give only one of them; two exit with code 2. It sets the version in `Cargo.toml`, the `ownserp-core` requirement, `Cargo.lock`, `server.json`, `mcpb/manifest.json`, the Dockerfile label, and the README install snippet, adds the `## [X.Y.Z] - DATE` heading to `CHANGELOG.md`, moves the notes under `[Unreleased]` below it, and adds the compare link. When a step fails partway, it puts back every file it touched. A run that was killed leaves `.stamp.prepare` or a `.stamp.*` or `.bak` file behind, and the next `--prepare` stops, names them, and prints the `git checkout` line that restores the stamped files.
 
 2. Review the changelog entries under the new heading, then commit and merge.
 
@@ -57,7 +95,7 @@ git push -u origin prepare-x-y-z
 gh pr create --fill --base main
 ```
 
-3. Package the merged commit on macOS. This runs the strict gate, builds every target this host supports into a temporary folder, writes the archives, installers, Homebrew formula, npm package, `sha256.sum`, the CycloneDX SBOM `ownserp-X.Y.Z.cdx.json`, and the MCPB bundle, adds the lines that cargo-dist leaves out of `sha256.sum` (the shell and PowerShell installers, `ownserp.rb`, and `ownserp-npm-package.tar.gz`), lists the SBOM and the bundle there too, and then signs the list when the key is present, as the workflow does, swaps the result into `dist/` only when every step worked, writes `dist/COMMIT` with the commit it was built from, and installs the host binary into `~/.local/bin`. It stops when one of those installer files is missing. It also fails when the host binary cannot run `--version`, and leaves the installed copy in place.
+3. Package the merged commit on macOS. This checks the install folder, runs the strict gate unless a strict pass is recorded for this exact tree in the last 24 hours, builds every target this host supports into a temporary folder, writes the archives, installers, Homebrew formula, npm package, `sha256.sum`, the CycloneDX SBOM `ownserp-X.Y.Z.cdx.json`, and the MCPB bundle, adds the lines that cargo-dist leaves out of `sha256.sum` (the shell and PowerShell installers, `ownserp.rb`, and `ownserp-npm-package.tar.gz`), lists the SBOM and the bundle there too, and then signs the list when the key is present, as the workflow does, swaps the result into `dist/` only when every step worked, writes `dist/COMMIT` with the commit it was built from, and installs the host binary into `~/.local/bin`. It stops when one of those installer files is missing. It also fails when the host binary does not answer `--version` within 30 seconds, and leaves the installed copy in place.
 
 ```bash
 git switch main && git pull
@@ -66,7 +104,7 @@ OWNSERP_ALLOW_PARTIAL=1 tools/release.sh --package
 
 A macOS host builds the Apple and Linux targets and skips the Windows one, which needs a Windows host, and a set that skips a target is refused unless `OWNSERP_ALLOW_PARTIAL=1` is set. The release workflow builds every target and its own SBOM on its own runners, so the local package serves as the check before the tag.
 
-4. Create the tag with the script, then push it. `--tag` only runs after `--package`: it requires a clean tree on `main` equal to `origin/main`, changelog entries for the version, a `dist/` packaged for this version, and `dist/COMMIT` equal to `HEAD`. It runs the strict gate again and creates the annotated tag `vX.Y.Z`, signed when `user.signingkey` is set. It never pushes. The `release` environment must exist before this push; see [GitHub settings the release needs](#github-settings-the-release-needs).
+4. Create the tag with the script, then push it. `--tag` only runs after `--package`: it requires a clean tree on `main` equal to `origin/main` (the fetch gives up after 60 seconds and never asks for a password), changelog entries for the version, a `dist/` packaged for this version, `dist/COMMIT` equal to `HEAD`, no existing `vX.Y.Z` tag, and a signing key. An existing tag stops it with the next step for that tag: push it when origin lacks it, prepare a new version when origin has it, or take origin's copy when the two differ. It reuses the strict gate pass that `--package` recorded for the same tree, or runs the strict gate once; a gate run that moves `HEAD`, changes the tree, or records no strict pass tags nothing. Then it creates the signed tag `vX.Y.Z` at the commit it checked and verifies it with `git tag -v`. `--unsigned` makes an annotated tag when no signing key is set. It never pushes. The `release` environment must exist before this push; see [GitHub settings the release needs](#github-settings-the-release-needs).
 
 ```bash
 tools/release.sh --tag
@@ -129,23 +167,48 @@ After that, `tools/publish-npm.sh` publishes the cargo-dist package from the sig
 
 ```bash
 tools/install-local.sh --check   # print the platform and the plan, change nothing
-tools/install-local.sh --gate    # gate, dist build, install, agent skill, doctor
+tools/install-local.sh --gate    # gate, dist build, install, agent skill, machine setup, doctor
+tools/set-up-machine.sh          # passage model, shell help, MCP entries; safe to run again
 tools/reinstall.sh               # gate, release build, install to ~/.local/bin
 tools/reinstall.sh --debug       # debug build, faster to iterate
+tools/reinstall.sh --dry-run     # show what the prune would drop and what would be built
 tools/reinstall.sh --skip-gate --dir /usr/local/bin
 ```
 
 `tools/install-local.sh` gets a real build onto this machine without the GitHub release workflow. It builds the host target only, with the `dist` profile and `cargo auditable`, and writes no archive, installer, checksum, or signature; `tools/release.sh --package` does that.
 
+### Test a build on other machines before a release
+
+Each test machine builds its own binary from the same commit, so nothing is published and no registry is touched. On each machine:
+
+```bash
+git clone https://github.com/devops-infinity/ownserp.git   # once
+cd ownserp
+git fetch origin
+git switch --detach <commit or branch to test>
+tools/install-local.sh
+command -v ownserp && ownserp --version && ownserp doctor
+```
+
+[From a checkout](README.md#from-a-checkout) lists what each machine needs and what the installer does. Restart a running `ownserp serve` after the install. To return a machine to `main`, run `git switch main`, `git pull --ff-only`, and `tools/install-local.sh` again.
+
 ## The gate by hand
 
-`tools/verify.sh` is the gate the release runs, in strict mode: shell syntax, ShellCheck, the bats shell tests, shfmt, ruff, `cargo fmt --check`, the version stamps, suppression recheck dates, `cargo machete`, a `gitleaks` scan of the tree and of the commit history, `cargo audit` with the three reasoned suppressions, `cargo deny check`, check, clippy with warnings denied, tests through `cargo-nextest` or `cargo test`, the MSRV build, the semver check of `ownserp-core`, the 80 percent line coverage floor, doc tests, and docs. Without `--strict` or `OWNSERP_STRICT_GATE=1` it skips the bats tests, ruff, the MSRV build, the semver check, or coverage when their tool is missing, and says so. It also skips the semver check when crates.io cannot be reached, when there is neither a crates.io release nor a `v*` tag to compare against, or when `cargo semver-checks` fails with `failed to update dependencies`. That last one is a resolution failure in the tool's scratch project, not an API break. A failing step keeps its full output in `target/verify-failed.log`. Run it before any push.
+`tools/verify.sh` is the gate the release runs, in strict mode: shell syntax, ShellCheck, the bats shell tests four files at a time, shfmt over the scripts and the Bats files, ruff, `cargo fmt --check`, the version stamps, suppression recheck dates, `cargo machete`, a `gitleaks` scan of the tree and of the commit history, `cargo audit` with the three reasoned suppressions, `cargo deny check`, clippy with warnings denied, one test run through `cargo llvm-cov nextest` under the 80 percent line coverage floor, the MSRV build, the semver check of `ownserp-core`, doc tests, and docs. Without `cargo-llvm-cov` the tests run alone through `cargo-nextest` or `cargo test`. Without `--strict` or `OWNSERP_STRICT_GATE=1` it skips the bats tests, ruff, the MSRV build, the semver check, or coverage when their tool is missing, and says so. It also skips the semver check when crates.io cannot be reached, when there is neither a crates.io release nor a `v*` tag to compare against, or when `cargo semver-checks` fails with `failed to update dependencies`. That last one is a resolution failure in the tool's scratch project, not an API break. A failing step keeps its full output in `target/verify-failed.log`. Run it before any push.
+
+A slow step is not run again when nothing it reads has changed since it passed in the last 24 hours; `--fresh` runs every step. A run with no skipped check, a clean tree, and no change during the run records its tree in `.git/ownserp-gate-passed`, which `--package`, `--tag`, and the pre-push hook reuse. Build data over `--build-limit-gb` (default 200 GB) is emptied with `cargo clean` before the cargo steps.
 
 The gate puts the toolchain pinned in `rust-toolchain.toml`, as installed through rustup, first on `PATH`. It runs the MSRV build with that version's own toolchain folder first on `PATH`. When the pinned toolchain is not installed through rustup, it warns and uses the `cargo` on `PATH`.
 
 ## Check the library API before a tag
 
 `ownserp-core` is a published library, and the gate's semver step runs `cargo semver-checks check-release --package ownserp-core` against its latest crates.io release (the latest `v*` tag when the crate is not on crates.io). While `Cargo.toml` still carries the released version, the step adds `--release-type major` and prints a line saying so, because the unreleased work may break the API on purpose. Once `tools/release.sh --prepare` sets the next version, the step runs without the override, so the version you named decides what may change: a break in a minor or patch release fails the strict gate. Restore the public item, or name a major version and record the break in the changelog. When the tool fails with `failed to update dependencies`, the gate reports a skipped check, not an API break, because the tool could not resolve the dependencies of its scratch project. The strict gate fails on that skip, as it does on every other.
+
+`cargo semver-checks` does not see every break. Before a tag, also read `git diff vPREVIOUS -- crates/ownserp-core/src/lib.rs` and the public items it exports for a changed function signature, a new required field, a changed trait bound, a removed `Default`, or a changed `#[non_exhaustive]`, and read the REST, MCP, and command-line surfaces for a changed error code, status, exit code, argument, or answer field. Each break needs a `**Breaking:**` line in the changelog and its steps in `UPGRADING.md`.
+
+## Release candidate
+
+The release tools accept only a plain `X.Y.Z` version, so there is no published candidate. A release with a breaking change, or one that changes the ledger or the reservation file, is tried first from its branch: install it on each machine that runs the server with the steps under [Test a build on other machines before a release](#test-a-build-on-other-machines-before-a-release), use it for at least two days, and then prepare the version.
 
 ## What a release does not do
 

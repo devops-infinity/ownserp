@@ -5,6 +5,7 @@ mod listener;
 mod metrics;
 #[cfg(test)]
 mod test_support;
+mod watchdog;
 
 use std::collections::HashMap;
 use std::future::Future;
@@ -14,6 +15,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use axum::extract::{OriginalUri, Request, State};
+use axum::http::header::{ALLOW, CONTENT_TYPE, RETRY_AFTER, WWW_AUTHENTICATE};
 use axum::http::{HeaderValue, StatusCode};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
@@ -29,7 +31,7 @@ use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 use tower_http::timeout::RequestBodyDeadlineLayer;
 
-use super::{Metrics, OwnserpHandler, lock, rest, shutdown_signal};
+use super::{Metrics, OwnserpHandler, PROTOCOL_VERSIONS, lock, rest, shutdown_signal};
 use crate::caller_policy::CallerPolicy;
 use crate::client::call_deadline;
 use crate::config::{Settings, bind_is_loopback, spend_cap_problem};
@@ -48,7 +50,7 @@ pub(super) use gate::request_id_of;
 pub(super) const MAX_BODY_BYTES: usize = 1024 * 1024;
 const HEADER_READ_SECS: u64 = 10;
 const MAX_CONCURRENT_REQUESTS: usize = 128;
-const BODY_DEADLINE_SECS: u64 = 30;
+pub(super) const BODY_DEADLINE_SECS: u64 = 30;
 const READY_DRAIN_SECS: u64 = 3;
 const SHUTDOWN_GRACE_SECS: u64 = 10;
 const SHUTDOWN_CLOSE_SECS: u64 = 3;
@@ -56,6 +58,19 @@ const IDLE_POLL_MS: u64 = 50;
 const READINESS_LOG_SECS: u64 = 60;
 const TOKEN_STORE_UNREADABLE_MESSAGE: &str = "the token store has not been read for over 60 seconds, so store tokens are refused; static tokens still work";
 const TOKEN_STORE_UNREADABLE_REMEDY: &str = "The operator runs `ownserp doctor` on the server host: it names why the token store does not read. Check that the store file is owner-only (chmod 600), owned by the user that runs the server, in a folder only that user can write (chmod 700), and holds valid token store JSON, and that no store token has the name of a static token in OWNSERP_BEARER_TOKENS or the bearer token file. The server rereads the store every second, and /readyz answers 200 again once it reads; static tokens keep working meanwhile.";
+const PROTOCOL_VERSION_HEADER: &str = "mcp-protocol-version";
+const PROTOCOL_VERSION_REMEDY: &str = "Send one of the versions in supportedVersions as the MCP-Protocol-Version header, or leave the header out and let initialize agree on a version.";
+const PROTOCOL_BODY_REMEDY: &str = "Send one complete JSON-RPC 2.0 message as the body with POST, and send MCP-Protocol-Version only with a version this server supports.";
+const PROTOCOL_METHOD_REMEDY: &str = "Send MCP messages to this endpoint with POST.";
+const PROTOCOL_ACCEPT_REMEDY: &str =
+    "Send Accept: application/json, text/event-stream with every MCP request.";
+const PROTOCOL_MEDIA_REMEDY: &str =
+    "Send the JSON-RPC message with Content-Type: application/json.";
+const PROTOCOL_OTHER_REMEDY: &str = "Fix the request the message names and send it again.";
+const INTERNAL_REMEDY: &str = "The server failed while handling this request. Send it again later, and quote the id in instance when you report it to the operator.";
+const PROTOCOL_DETAIL_CHARS: usize = 300;
+const STALL_EXIT_SECS: u64 = 60;
+static REQUEST_ID_FALLBACK: AtomicU64 = AtomicU64::new(0);
 
 type McpService = StreamableHttpService<OwnserpHandler, NeverSessionManager>;
 
@@ -93,7 +108,6 @@ pub(super) struct HttpState {
     caller_gate: Option<Arc<CallerGate>>,
     rate_limiter: Option<Arc<RateLimiter>>,
     clock: Clock,
-    request_seq: Arc<AtomicU64>,
     readiness_failure: Option<Arc<Value>>,
     readiness_log: Arc<LogLimiter>,
     draining: Arc<AtomicBool>,
@@ -104,8 +118,8 @@ pub(super) struct HttpState {
 }
 
 impl HttpState {
-    pub(super) fn requires_token(&self) -> bool {
-        let view = self.credentials.store_view(self.clock.now());
+    pub(super) async fn requires_token(&self) -> bool {
+        let view = auth::current_view(&self.credentials, self.clock.now()).await;
         self.credentials.enforced(view.as_ref())
     }
 }
@@ -244,6 +258,55 @@ fn unix_nanos() -> u128 {
         .unwrap_or(0)
 }
 
+pub(super) fn mint_request_id() -> String {
+    let mut bytes = [0_u8; 16];
+    let random = if getrandom::fill(&mut bytes).is_ok() {
+        u128::from_be_bytes(bytes)
+    } else {
+        let sequence = REQUEST_ID_FALLBACK.fetch_add(1, Ordering::Relaxed);
+        (unix_nanos() << 64) ^ u128::from(sequence)
+    };
+    uuid_v7(unix_nanos() / 1_000_000, random)
+}
+
+fn uuid_v7(unix_millis: u128, random: u128) -> String {
+    const MILLIS: u128 = 0xFFFF_FFFF_FFFF;
+    const RAND_A: u128 = 0xFFF;
+    const RAND_B: u128 = (1 << 62) - 1;
+    let value = ((unix_millis & MILLIS) << 80)
+        | (0x7 << 76)
+        | (((random >> 64) & RAND_A) << 64)
+        | (0b10 << 62)
+        | (random & RAND_B);
+    format!(
+        "{:08x}-{:04x}-{:04x}-{:04x}-{:012x}",
+        value >> 96,
+        (value >> 80) & 0xFFFF,
+        (value >> 64) & 0xFFFF,
+        (value >> 48) & 0xFFFF,
+        value & MILLIS
+    )
+}
+
+pub(super) fn is_uuid(value: &str) -> bool {
+    value.len() == 36
+        && value.char_indices().all(|(index, character)| {
+            if matches!(index, 8 | 13 | 18 | 23) {
+                character == '-'
+            } else {
+                character.is_ascii_hexdigit()
+            }
+        })
+}
+
+fn token_store_refusal() -> Error {
+    Error::Refused {
+        code: code::TOKEN_STORE_UNREADABLE,
+        message: TOKEN_STORE_UNREADABLE_MESSAGE.to_owned(),
+        remedy: TOKEN_STORE_UNREADABLE_REMEDY,
+    }
+}
+
 #[cfg(test)]
 pub(super) fn app(handler: OwnserpHandler, settings: &Settings) -> Router {
     build_app(handler, settings, Shared::new(MAX_CONCURRENT_REQUESTS))
@@ -258,10 +321,8 @@ fn build_app(handler: OwnserpHandler, settings: &Settings, shared: Shared) -> Ro
         .route("/readyz", get(readyz).fallback(refuse_method))
         .with_state(state.clone())
         .merge(protected_router(state.clone(), service))
-        .layer(middleware::from_fn_with_state(
-            state.clone(),
-            gate::assign_request_id,
-        ))
+        .layer(middleware::from_fn(problem_fallback))
+        .layer(middleware::from_fn(gate::assign_request_id))
         .layer(middleware::from_fn_with_state(state, metrics::track_route))
         .layer(middleware::from_fn(security_headers))
 }
@@ -289,7 +350,6 @@ fn build_state(settings: &Settings, handler: OwnserpHandler, shared: Shared) -> 
         caller_gate,
         rate_limiter: RateLimiter::new(settings.rate_limit_per_minute()).map(Arc::new),
         clock: Clock::system(),
-        request_seq: Arc::new(AtomicU64::new(0)),
         readiness_failure,
         readiness_log: Arc::new(LogLimiter::new(Duration::from_secs(READINESS_LOG_SECS))),
         draining: shared.draining,
@@ -327,6 +387,7 @@ fn protected_router(state: HttpState, service: McpService) -> Router {
         .nest(rest::REST_PREFIX, rest::router())
         .route(rest::REST_ROOT_SLASH_PATH, any(rest::no_route))
         .fallback_service(service)
+        .layer(middleware::from_fn(require_protocol_version))
         .layer(middleware::from_fn_with_state(
             state.clone(),
             gate::count_mcp_tool_calls,
@@ -392,8 +453,11 @@ async fn start_handler(settings: &Settings) -> Result<OwnserpHandler> {
             source: std::io::Error::other(error),
         })??;
     let request_deadline = call_deadline(settings.request_timeout_secs());
-    let handler = OwnserpHandler::start(settings.clone(), request_deadline).await?;
-    Ok(handler.with_callers(callers))
+    let handler = OwnserpHandler::start(settings.clone(), request_deadline)
+        .await?
+        .with_callers(callers);
+    crate::caller_policy::keep_fresh(&handler.callers);
+    Ok(handler)
 }
 
 fn joined_refusal(refusals: Vec<Error>) -> Option<Error> {
@@ -469,6 +533,7 @@ async fn serve_listener(
         calls: handler.metrics(),
     };
     let flusher = handler.clone();
+    let _watchdog = watchdog::Watchdog::start(Duration::from_secs(STALL_EXIT_SECS));
     let app = build_app(handler, settings, shared.clone());
     let (stop_tx, mut stop_rx) = watch::channel(false);
     let listener = LimitedListener::new(
@@ -647,14 +712,119 @@ async fn token_store_problem(state: &HttpState) -> Option<Value> {
         tracing::warn!(%error, "the token store reload task failed; readiness stays off");
         true
     });
-    refusing.then(|| {
-        Error::Refused {
-            code: code::TOKEN_STORE_UNREADABLE,
-            message: TOKEN_STORE_UNREADABLE_MESSAGE.to_owned(),
-            remedy: TOKEN_STORE_UNREADABLE_REMEDY,
+    refusing.then(|| token_store_refusal().to_json())
+}
+
+async fn require_protocol_version(request: Request, next: Next) -> Response {
+    if !gate::is_mcp_path(full_path(&request)) {
+        return next.run(request).await;
+    }
+    let Some(value) = request.headers().get(PROTOCOL_VERSION_HEADER) else {
+        return next.run(request).await;
+    };
+    let requested = value.to_str().ok();
+    let served = requested.is_some_and(|requested| {
+        PROTOCOL_VERSIONS
+            .iter()
+            .any(|version| version.as_str() == requested)
+    });
+    if served {
+        return next.run(request).await;
+    }
+    unsupported_protocol_version(requested, request_id_of(&request).as_deref())
+}
+
+fn unsupported_protocol_version(requested: Option<&str>, instance: Option<&str>) -> Response {
+    let supported: Vec<&str> = PROTOCOL_VERSIONS
+        .iter()
+        .map(rmcp::model::ProtocolVersion::as_str)
+        .collect();
+    let named = requested.map_or_else(
+        || "a value that is not text".to_owned(),
+        |requested| crate::text::clean(requested, 64),
+    );
+    let mut body = Error::Refused {
+        code: code::BAD_REQUEST,
+        message: format!(
+            "the MCP-Protocol-Version header names {named}, which this server does not serve; it serves {}",
+            supported.join(", ")
+        ),
+        remedy: PROTOCOL_VERSION_REMEDY,
+    }
+    .to_json();
+    if let Value::Object(members) = &mut body {
+        members.insert("supportedVersions".to_owned(), json!(supported));
+    }
+    rest::problem_with_status(StatusCode::BAD_REQUEST, "Bad request", &body, instance)
+}
+
+async fn problem_fallback(request: Request, next: Next) -> Response {
+    let instance = request_id_of(&request);
+    let response = next.run(request).await;
+    let status = response.status();
+    if !(status.is_client_error() || status.is_server_error()) {
+        return response;
+    }
+    let media = response
+        .headers()
+        .get(CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.split(';').next())
+        .map(|value| value.trim().to_ascii_lowercase())
+        .unwrap_or_default();
+    if media == rest::PROBLEM_CONTENT_TYPE || media == "application/json" {
+        return response;
+    }
+    protocol_problem(response, instance.as_deref()).await
+}
+
+async fn protocol_problem(answer: Response, instance: Option<&str>) -> Response {
+    let status = answer.status();
+    let (parts, body) = answer.into_parts();
+    let bytes = axum::body::to_bytes(body, 2048).await.unwrap_or_default();
+    let said = crate::text::clean(
+        String::from_utf8_lossy(&bytes).trim(),
+        PROTOCOL_DETAIL_CHARS,
+    );
+    let (code, title, remedy) = protocol_refusal(status, &said);
+    let message = if said.is_empty() || status.is_server_error() {
+        title.to_ascii_lowercase()
+    } else {
+        said
+    };
+    let error = Error::Refused {
+        code,
+        message,
+        remedy,
+    };
+    let mut rewritten = rest::problem_with_status(status, title, &error.to_json(), instance);
+    for name in [ALLOW, RETRY_AFTER, WWW_AUTHENTICATE] {
+        for value in parts.headers.get_all(&name) {
+            rewritten.headers_mut().append(name.clone(), value.clone());
         }
-        .to_json()
-    })
+    }
+    rewritten
+}
+
+fn protocol_refusal(status: StatusCode, said: &str) -> (&'static str, &'static str, &'static str) {
+    if status.is_server_error() {
+        return (code::INTERNAL_ERROR, "Internal error", INTERNAL_REMEDY);
+    }
+    if status == StatusCode::FORBIDDEN {
+        return if said.to_ascii_lowercase().contains("origin") {
+            (code::ORIGIN_REFUSED, "Origin refused", hosts::ORIGIN_REMEDY)
+        } else {
+            (code::HOST_REFUSED, "Host refused", hosts::HOST_REMEDY)
+        };
+    }
+    let remedy = match status {
+        StatusCode::BAD_REQUEST => PROTOCOL_BODY_REMEDY,
+        StatusCode::METHOD_NOT_ALLOWED => PROTOCOL_METHOD_REMEDY,
+        StatusCode::NOT_ACCEPTABLE => PROTOCOL_ACCEPT_REMEDY,
+        StatusCode::UNSUPPORTED_MEDIA_TYPE => PROTOCOL_MEDIA_REMEDY,
+        _ => PROTOCOL_OTHER_REMEDY,
+    };
+    (code::BAD_REQUEST, rest::request_title(status), remedy)
 }
 
 fn minimal_problem(problem: &Value) -> Response {
@@ -708,6 +878,7 @@ mod tests {
     use tower::ServiceExt;
 
     const CORRUPT_ROW: &[u8] = b"{not a row}\n";
+    const PROBE_ID: &str = "0199c1d2-7c3e-7b4a-9f10-5e2d8a4b6c01";
     const MINIMAL_PROBLEM_KEYS: [&str; 5] = ["code", "detail", "status", "title", "type"];
     const BUDGET_ENV: (&str, &str) = ("OWNSERP_SESSION_BUDGET_CREDITS", "1000");
     const SPEND_CAP_TOKENS: (&str, &str) = (
@@ -1014,27 +1185,30 @@ mod tests {
         ] {
             let echoed = router
                 .clone()
-                .oneshot(probe_request("GET", path, Some("probe-7")))
+                .oneshot(probe_request("GET", path, Some(PROBE_ID)))
                 .await
                 .expect("response");
             assert_eq!(echoed.status(), status, "{path}");
             assert_eq!(
                 echoed.headers().get("x-request-id"),
-                Some(&HeaderValue::from_static("probe-7")),
+                Some(&HeaderValue::from_static(PROBE_ID)),
                 "{path}"
             );
-            let assigned = router
-                .clone()
-                .oneshot(probe_request("GET", path, None))
-                .await
-                .expect("response");
-            assert!(
-                assigned
-                    .headers()
-                    .get("x-request-id")
-                    .is_some_and(|id| !id.is_empty()),
-                "{path}"
-            );
+            for sent in [None, Some("probe-7")] {
+                let assigned = router
+                    .clone()
+                    .oneshot(probe_request("GET", path, sent))
+                    .await
+                    .expect("response");
+                assert!(
+                    assigned
+                        .headers()
+                        .get("x-request-id")
+                        .and_then(|id| id.to_str().ok())
+                        .is_some_and(is_uuid),
+                    "{path}"
+                );
+            }
         }
     }
 
@@ -1045,7 +1219,7 @@ mod tests {
         for path in ["/healthz", "/startupz", "/readyz", "/metrics"] {
             let response = router
                 .clone()
-                .oneshot(probe_request("POST", path, Some("probe-405")))
+                .oneshot(probe_request("POST", path, Some(PROBE_ID)))
                 .await
                 .expect("response");
             assert_eq!(response.status(), StatusCode::METHOD_NOT_ALLOWED, "{path}");
@@ -1067,7 +1241,7 @@ mod tests {
                 body["message"], "invalid arguments: this route answers GET, HEAD only",
                 "{path}"
             );
-            assert_eq!(body["instance"], "probe-405", "{path}");
+            assert_eq!(body["instance"], format!("urn:uuid:{PROBE_ID}"), "{path}");
         }
     }
 
@@ -1227,7 +1401,7 @@ mod tests {
                 message: "no origin".to_owned(),
                 remedy: "Connect over stdio.",
             },
-            Some("req-7"),
+            Some(PROBE_ID),
             Some(7),
         );
         assert_eq!(response.status(), StatusCode::FORBIDDEN);
@@ -1244,7 +1418,7 @@ mod tests {
         assert_eq!(value["type"], "tag:DevOps,2026:ownserp:origin_refused");
         assert_eq!(value["status"], 403);
         assert_eq!(value["detail"], "no origin");
-        assert_eq!(value["instance"], "req-7");
+        assert_eq!(value["instance"], format!("urn:uuid:{PROBE_ID}"));
         assert!(
             value["title"]
                 .as_str()
@@ -1334,7 +1508,14 @@ mod tests {
                     let ledger = ledger_file(&settings);
                     if !healthy {
                         corrupt_tail(&ledger);
-                        assert!(handler.context.ledger.reserve(1, 100).is_err(), "{class}");
+                        assert!(
+                            handler
+                                .context
+                                .ledger
+                                .reserve(crate::Credits::new(1), crate::Credits::new(100))
+                                .is_err(),
+                            "{class}"
+                        );
                         assert!(!handler.context.ledger.healthy(), "{class}");
                     }
                     shared.draining.store(draining, Ordering::SeqCst);
@@ -1559,14 +1740,178 @@ mod tests {
             .await
             .expect("the body deadline must end the request");
         let text = String::from_utf8_lossy(&received);
-        assert!(text.starts_with("HTTP/1.1 400"), "{text}");
+        assert!(text.starts_with("HTTP/1.1 408"), "{text}");
         assert!(text.contains("ownserp.bad_request"), "{text}");
+        assert!(text.contains("Request timeout"), "{text}");
+        assert!(text.contains("within 30 seconds"), "{text}");
         wait_until(Duration::from_secs(5), || {
             shared.gate.available_permits() == MAX_CONCURRENT_REQUESTS
         })
         .await;
         assert_eq!(upstream_count(&upstream).await, 0);
         server.abort();
+    }
+
+    #[tokio::test]
+    async fn a_body_cut_off_mid_frame_is_a_bad_request_that_asks_for_a_complete_body() {
+        let scratch = ScratchDir::new("broken-body");
+        let upstream = delayed_search_upstream(Duration::ZERO, 200).await;
+        let (handler, settings) = handler_against(&scratch, &[KEY_ENV], &upstream.uri());
+        let (address, server) = start(
+            handler,
+            settings,
+            std::future::pending(),
+            ShutdownTiming::default(),
+        )
+        .await;
+        let mut stream = TcpStream::connect(address).await.expect("connect");
+        let partial = format!(
+            "POST {}/search HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: 64\r\nConnection: close\r\n\r\n{{\"q\":",
+            rest::REST_PREFIX
+        );
+        stream.write_all(partial.as_bytes()).await.expect("write");
+        stream.shutdown().await.expect("half close");
+        let received = read_until_closed(&mut stream, Duration::from_secs(5))
+            .await
+            .expect("the server must answer a cut-off body");
+        let text = String::from_utf8_lossy(&received);
+        assert!(text.starts_with("HTTP/1.1 400"), "{text}");
+        assert!(text.contains("complete JSON body"), "{text}");
+        assert_eq!(upstream_count(&upstream).await, 0);
+        server.abort();
+    }
+
+    fn mcp_post(headers: &[(&str, &str)], body: &str) -> HttpRequest<Body> {
+        let mut builder = HttpRequest::builder()
+            .method("POST")
+            .uri("/mcp")
+            .header(axum::http::header::HOST, "localhost")
+            .header(axum::http::header::CONTENT_TYPE, "application/json");
+        for (name, value) in headers {
+            builder = builder.header(*name, *value);
+        }
+        builder.body(Body::from(body.to_owned())).expect("request")
+    }
+
+    #[tokio::test]
+    async fn a_plain_transport_refusal_becomes_a_problem_and_a_json_rpc_error_stays() {
+        let scratch = ScratchDir::new("mcp-problem-fallback");
+        let (router, _) = full_app(&scratch, &[KEY_ENV], MAX_CONCURRENT_REQUESTS);
+        let ping = r#"{"jsonrpc": "2.0", "id": 1, "method": "ping"}"#;
+        let refused = router
+            .clone()
+            .oneshot(mcp_post(&[("accept", "text/html")], ping))
+            .await
+            .expect("response");
+        assert_eq!(refused.status(), StatusCode::NOT_ACCEPTABLE);
+        assert_eq!(
+            refused.headers().get(CONTENT_TYPE),
+            Some(&HeaderValue::from_static(rest::PROBLEM_CONTENT_TYPE))
+        );
+        let id = refused
+            .headers()
+            .get("x-request-id")
+            .and_then(|value| value.to_str().ok())
+            .map(str::to_owned)
+            .expect("a request id");
+        let body = json_of(refused).await;
+        assert_eq!(body["code"], code::BAD_REQUEST, "{body}");
+        assert_eq!(body["title"], "Not acceptable", "{body}");
+        assert_eq!(body["remedy"], PROTOCOL_ACCEPT_REMEDY, "{body}");
+        assert_eq!(body["instance"], format!("urn:uuid:{id}"), "{body}");
+        let unknown = router
+            .oneshot(mcp_post(
+                &[("accept", "application/json, text/event-stream")],
+                r#"{"jsonrpc": "2.0", "id": 2, "method": "no/such/method"}"#,
+            ))
+            .await
+            .expect("response");
+        let media = unknown
+            .headers()
+            .get(CONTENT_TYPE)
+            .and_then(|value| value.to_str().ok())
+            .unwrap_or_default()
+            .to_owned();
+        assert!(media.starts_with("application/json"), "{media}");
+        assert_eq!(json_of(unknown).await["jsonrpc"], "2.0");
+    }
+
+    #[tokio::test]
+    async fn an_unsupported_protocol_version_header_is_refused_with_the_supported_versions() {
+        let scratch = ScratchDir::new("mcp-protocol-version");
+        let (router, _) = full_app(&scratch, &[KEY_ENV], MAX_CONCURRENT_REQUESTS);
+        let ping = r#"{"jsonrpc": "2.0", "id": 1, "method": "ping"}"#;
+        let refused = router
+            .clone()
+            .oneshot(mcp_post(
+                &[
+                    ("accept", "application/json, text/event-stream"),
+                    ("mcp-protocol-version", "1999-01-01"),
+                ],
+                ping,
+            ))
+            .await
+            .expect("response");
+        assert_eq!(refused.status(), StatusCode::BAD_REQUEST);
+        let body = json_of(refused).await;
+        assert_eq!(body["code"], code::BAD_REQUEST, "{body}");
+        let supported: Vec<&str> = PROTOCOL_VERSIONS
+            .iter()
+            .map(rmcp::model::ProtocolVersion::as_str)
+            .collect();
+        assert_eq!(body["supportedVersions"], json!(supported), "{body}");
+        assert!(
+            body["detail"]
+                .as_str()
+                .is_some_and(|detail| detail.contains("1999-01-01")),
+            "{body}"
+        );
+        let rest_route = router
+            .oneshot(
+                HttpRequest::builder()
+                    .uri("/v1/usage")
+                    .header(axum::http::header::HOST, "localhost")
+                    .header("mcp-protocol-version", "1999-01-01")
+                    .body(Body::empty())
+                    .expect("request"),
+            )
+            .await
+            .expect("response");
+        assert_eq!(
+            rest_route.status(),
+            StatusCode::OK,
+            "only the MCP path reads the header"
+        );
+    }
+
+    #[tokio::test]
+    async fn the_served_caller_policy_rereads_its_file_off_the_request_path() {
+        let scratch = ScratchDir::new("policy-keep-fresh");
+        crate::caller_policy::write_policy(
+            &scratch,
+            r#"{"callers": {"alpha": {"tools": ["search"]}}}"#,
+        );
+        let store = scratch.join("tokens.json");
+        let tokens = format!("alpha:{ALPHA}");
+        let env = [
+            ("OWNSERP_BEARER_TOKENS", tokens.as_str()),
+            ("OWNSERP_TOKEN_STORE", store.to_str().expect("utf-8 path")),
+        ];
+        let settings = test_settings(&scratch, &env, false);
+        let handler = start_handler(&settings).await.expect("handler");
+        assert_eq!(handler.tools_for(Some("alpha")).len(), 1);
+        crate::caller_policy::write_policy(
+            &scratch,
+            r#"{"callers": {"alpha": {"tools": ["search", "news"]}}}"#,
+        );
+        let changed = Instant::now();
+        while handler.tools_for(Some("alpha")).len() != 2 {
+            assert!(
+                changed.elapsed() < Duration::from_secs(5),
+                "the background reload never ran"
+            );
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
     }
 
     #[tokio::test]
@@ -1600,7 +1945,13 @@ mod tests {
             } else {
                 corrupt_tail(&ledger);
             }
-            assert!(handler.context.ledger.reserve(1, 100).is_err());
+            assert!(
+                handler
+                    .context
+                    .ledger
+                    .reserve(crate::Credits::new(1), crate::Credits::new(100))
+                    .is_err()
+            );
             let metrics = ask(&router, "/metrics").await.json();
             let remedy = metrics["readiness"]["problem"]["remedy"]
                 .as_str()

@@ -12,6 +12,7 @@ pub use skill_copy::{
 };
 pub use switch::{
     SkillAutoInstall, SkillAutoInstallReading, read_skill_auto_install, skill_auto_install_file,
+    switch_file_obstacle,
 };
 pub use toml_merge::merge_toml_table;
 

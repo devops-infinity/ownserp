@@ -13,7 +13,9 @@ use super::file::{
     open_read_only, remove_if_present, sync_dir, sync_parent_dir, wait_for_lock,
 };
 use super::inner::{book_abandoned, is_abandoned, unrecorded_expired};
-use super::reservations::{Board, Timing, board_path, clock_millis, temp_fault, temp_path};
+use super::reservations::{
+    Board, BoardFault, Timing, board_path, clock_millis, temp_fault, temp_path,
+};
 use super::{
     ARGS_KEY_FILE, ARGS_KEY_LOCK_FILE, LEDGER_FILE, LOCK_WAIT_LIMIT, LedgerInspection, LedgerRow,
     LedgerState, ReservationState, ledger_stem, unix_seconds,
@@ -297,6 +299,7 @@ pub(super) fn inspect_reservations(ledger: &Path, timing: Timing) -> Reservation
                 soonest_expiry_secs: claims.soonest_expiry_secs,
             }
         }
+        Err(BoardFault::Newer(version)) => ReservationState::Newer { version, path },
         Err(fault) => ReservationState::Damaged {
             reason: fault.reason(),
             path,
@@ -658,6 +661,28 @@ mod tests {
             inspect_reservations(&path, Timing::STANDARD),
             ReservationState::Absent
         );
+        std::fs::write(
+            board_path(&path),
+            "{\"v\":9,\"owner\":\"future\",\"credits\":3,\"ts_unix_ms\":1,\"lane\":\"x\"}\n",
+        )
+        .expect("a newer claim");
+        let newer = inspect_reservations(&path, Timing::STANDARD);
+        assert!(
+            matches!(newer, ReservationState::Newer { version: 9, .. }),
+            "{newer:?}"
+        );
+        assert!(!newer.is_usable());
+        assert!(
+            newer.next_step().contains("newest ownserp build"),
+            "{}",
+            newer.next_step()
+        );
+        std::fs::write(
+            board_path(&path),
+            "{\"owner\":\"older\",\"credits\":3,\"ts_unix_ms\":1}\n",
+        )
+        .expect("a claim from before the format field");
+        assert!(inspect_reservations(&path, Timing::STANDARD).is_usable());
     }
 
     #[test]
@@ -670,7 +695,7 @@ mod tests {
         plant_claim(&path, "killed", 6, expired_stamp());
         drop(
             ledger
-                .reserve(1, 100)
+                .reserve(crate::Credits::new(1), crate::Credits::new(100))
                 .expect("the reservation records the claim"),
         );
         drop(ledger);
@@ -701,11 +726,26 @@ mod tests {
         plant_claim(&path, "killed", 6, expired_stamp());
         let blocker = temp_path(&board_path(&path));
         std::fs::create_dir(&blocker).expect("block the rewrite");
-        assert!(first.reserve(1, 100).is_err(), "the rewrite is blocked");
-        assert!(second.reserve(1, 100).is_err(), "the rewrite is blocked");
+        assert!(
+            first
+                .reserve(crate::Credits::new(1), crate::Credits::new(100))
+                .is_err(),
+            "the rewrite is blocked"
+        );
+        assert!(
+            second
+                .reserve(crate::Credits::new(1), crate::Credits::new(100))
+                .is_err(),
+            "the rewrite is blocked"
+        );
         drop((first, second));
         let restarted = Ledger::open(&path).expect("a restarted process");
-        assert!(restarted.reserve(1, 100).is_err(), "the rewrite is blocked");
+        assert!(
+            restarted
+                .reserve(crate::Credits::new(1), crate::Credits::new(100))
+                .is_err(),
+            "the rewrite is blocked"
+        );
         drop(restarted);
         let inspection = Ledger::inspect(&path);
         assert_eq!(
@@ -722,7 +762,11 @@ mod tests {
         );
         std::fs::remove_dir(&blocker).expect("unblock");
         let fresh = Ledger::open(&path).expect("the fresh chain");
-        drop(fresh.reserve(1, 100).expect("the rewrite works again"));
+        drop(
+            fresh
+                .reserve(crate::Credits::new(1), crate::Credits::new(100))
+                .expect("the rewrite works again"),
+        );
         drop(fresh);
         let renewed = Ledger::inspect(&path);
         assert_eq!(
@@ -746,7 +790,9 @@ mod tests {
         let path = scratch.join("calls.jsonl");
         let short = SHORT;
         let ledger = open_timed(&path, short);
-        let held = ledger.reserve(4, 10).expect("reservation");
+        let held = ledger
+            .reserve(crate::Credits::new(4), crate::Credits::new(10))
+            .expect("reservation");
         std::fs::write(board_path(&path), b"{not a record}\n").expect("damage");
         std::fs::write(temp_path(&board_path(&path)), b"x").expect("temp");
         let removed = clear_reservations(&path).expect("clear");
@@ -1003,7 +1049,9 @@ mod tests {
         let path = scratch.join("calls.jsonl");
         let ledger = Ledger::open(&path).expect("ledger");
         ledger.append(record()).expect("row");
-        let held = ledger.reserve(4, 10).expect("reservation");
+        let held = ledger
+            .reserve(crate::Credits::new(4), crate::Credits::new(10))
+            .expect("reservation");
         let board = crate::ledger::reservations::board_path(&path);
         let before = std::fs::read(&board).expect("the claim is on disk");
         rotate(&path).expect("rotate");
@@ -1013,7 +1061,9 @@ mod tests {
         );
         let other = Ledger::open(&path).expect("a handle on the new chain");
         assert!(
-            other.reserve(7, 10).is_err(),
+            other
+                .reserve(crate::Credits::new(7), crate::Credits::new(10))
+                .is_err(),
             "a claim held across the rotate still counts in the new chain"
         );
         drop(held);
@@ -1026,16 +1076,8 @@ mod tests {
         let path = scratch.join("calls.jsonl");
         write_rows(&path, 1);
         let claims = [
-            Claim {
-                owner: "live".to_owned(),
-                credits: 4,
-                ts_unix_ms: unix_millis(),
-            },
-            Claim {
-                owner: "killed".to_owned(),
-                credits: 6,
-                ts_unix_ms: expired_stamp(),
-            },
+            Claim::new("live".to_owned(), 4, unix_millis()),
+            Claim::new("killed".to_owned(), 6, expired_stamp()),
         ];
         let lines: String = claims
             .iter()
@@ -1190,7 +1232,9 @@ mod tests {
             match Ledger::open_within(&path, short) {
                 Ok(ledger) => {
                     assert!(state.is_usable(), "{state} must not open");
-                    ledger.reserve(1, 100).expect("a usable ledger reserves");
+                    ledger
+                        .reserve(crate::Credits::new(1), crate::Credits::new(100))
+                        .expect("a usable ledger reserves");
                     drop(ledger);
                 }
                 Err(error) => {

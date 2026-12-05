@@ -219,14 +219,24 @@ pub(super) async fn reserve_budget_at(
     {
         return Err(ceiling_refusal(credits, usual, ceiling));
     }
-    let Some(budget) = ctx.settings.session_budget_credits() else {
-        return Ok(None);
-    };
+    let budget = ctx.settings.session_budget_credits();
     let ledger = ctx.ledger.clone();
-    let reservation = tokio::task::spawn_blocking(move || ledger.reserve(credits, budget))
-        .await
-        .map_err(|error| Error::Ledger(error.to_string()))??;
-    Ok(Some(reservation))
+    let reserved = tokio::task::spawn_blocking(move || {
+        ledger.reserve(
+            crate::Credits::from(credits),
+            budget.unwrap_or(crate::Credits::new(u64::MAX)),
+        )
+    })
+    .await
+    .map_err(|error| Error::Ledger(error.to_string()))?;
+    match (reserved, budget) {
+        (Ok(reservation), _) => Ok(Some(reservation)),
+        (Err(error), Some(_)) => Err(error),
+        (Err(error), None) => {
+            tracing::warn!(%error, "no claim was published for a paid call; with no session budget the call still runs");
+            Ok(None)
+        }
+    }
 }
 
 fn ceiling_refusal(credits: u32, usual: u32, ceiling: u32) -> Error {
@@ -236,7 +246,7 @@ fn ceiling_refusal(credits: u32, usual: u32, ceiling: u32) -> Error {
             "; the call is checked at its worst price of {credits} credits, and it usually costs {usual}"
         ));
     }
-    budget_refused(BudgetCause::Ceiling, &detail)
+    budget_refused(BudgetCause::Ceiling, &detail, None)
 }
 
 async fn append_call_record(
@@ -337,6 +347,16 @@ mod tests {
         std::fs::write(scratch.profile(), profile).expect("profile");
         let settings = settings_in(&scratch, &[], |overrides| overrides);
         (ToolContext::new(settings).expect("context"), scratch)
+    }
+
+    #[tokio::test]
+    async fn a_paid_call_holds_a_claim_even_without_a_session_budget() {
+        let (ctx, _scratch) = context("record-claim-no-budget", "");
+        let reservation = reserve_budget(&ctx, 3).await.expect("reservation");
+        assert!(reservation.is_some(), "a crash mid-call must leave a claim");
+        assert_eq!(ctx.ledger.pending(), 3);
+        drop(reservation);
+        assert_eq!(ctx.ledger.pending(), 0);
     }
 
     #[tokio::test]

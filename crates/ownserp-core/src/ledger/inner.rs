@@ -931,7 +931,9 @@ mod tests {
         let scratch = ScratchDir::new("ledger-heartbeat-queued");
         let path = scratch.join("calls.jsonl");
         let ledger = open_timed(&path, SHORT);
-        let held = ledger.reserve(6, 10).expect("reservation");
+        let held = ledger
+            .reserve(crate::Credits::new(6), crate::Credits::new(10))
+            .expect("reservation");
         append_raw(&path, b"{not a row}\n");
         assert!(
             ledger
@@ -1000,7 +1002,9 @@ mod tests {
             "the marker row carries credits but is not a call"
         );
         assert!(
-            reopened.reserve(1, 10_000).is_ok(),
+            reopened
+                .reserve(crate::Credits::new(1), crate::Credits::new(10_000))
+                .is_ok(),
             "a marker row does not refuse calls after a restart"
         );
         drop(reopened);
@@ -1023,7 +1027,7 @@ mod tests {
             "an unwritten marker must show in readiness"
         );
         let message = ledger
-            .reserve(1, 10_000)
+            .reserve(crate::Credits::new(1), crate::Credits::new(10_000))
             .expect_err("the marker cannot be written while the lock is held")
             .to_string();
         assert!(message.contains("1 earlier calls (2 credits)"), "{message}");
@@ -1040,7 +1044,11 @@ mod tests {
             .flush()
             .expect("the queue and the marker are written");
         assert!(ledger.healthy(), "a written marker lifts the refusal");
-        assert!(ledger.reserve(1, 10_000).is_ok());
+        assert!(
+            ledger
+                .reserve(crate::Credits::new(1), crate::Credits::new(10_000))
+                .is_ok()
+        );
         assert_eq!(ledger.lost(), 1, "the loss stays reported");
         ledger.inner.flusher.store(false, Ordering::Release);
         drop(ledger);
@@ -1110,7 +1118,9 @@ mod tests {
         assert!(ledger.append(record()).is_err());
         let _ = holder.unlock();
         assert!(
-            ledger.reserve(1, 1).is_err(),
+            ledger
+                .reserve(crate::Credits::new(1), crate::Credits::new(1))
+                .is_err(),
             "a queued credit is still going to be spent"
         );
         drop(ledger);
@@ -1159,7 +1169,7 @@ mod tests {
         assert_eq!(ledger.lost(), 1);
         assert_eq!(ledger.lost_credits(), 2);
         let message = ledger
-            .reserve(1, 10_000)
+            .reserve(crate::Credits::new(1), crate::Credits::new(10_000))
             .expect_err("a lost row must stop budget checks until it is marked")
             .to_string();
         assert!(message.contains("could not be recorded"), "{message}");
@@ -1184,7 +1194,7 @@ mod tests {
         assert_eq!((ledger.lost(), ledger.lost_credits()), (1, 4));
         assert!(!ledger.healthy());
         let held = ledger
-            .reserve(1, 100)
+            .reserve(crate::Credits::new(1), crate::Credits::new(100))
             .expect("the marker row is written first, so the budget counts again");
         assert_eq!(
             ledger.totals().expect("totals").credits,
@@ -1193,7 +1203,10 @@ mod tests {
         );
         assert!(ledger.healthy());
         assert!(
-            matches!(ledger.reserve(96, 100), Err(Error::BudgetRefused(_))),
+            matches!(
+                ledger.reserve(crate::Credits::new(96), crate::Credits::new(100)),
+                Err(Error::BudgetRefused { .. })
+            ),
             "4 lost, 1 held, and 96 more pass 100"
         );
         ledger
@@ -1228,7 +1241,9 @@ mod tests {
         let blocker = temp_path(&board_path(&path));
         std::fs::create_dir(&blocker).expect("block the temporary file");
         assert!(
-            ledger.reserve(3, 10).is_err(),
+            ledger
+                .reserve(crate::Credits::new(3), crate::Credits::new(10))
+                .is_err(),
             "the claim cannot be written"
         );
         assert_eq!(ledger.pending(), 0, "a failed reservation holds nothing");
@@ -1236,7 +1251,7 @@ mod tests {
         assert!(claims_on_disk(&path).is_empty());
         std::fs::remove_dir(&blocker).expect("unblock");
         let whole = ledger
-            .reserve(10, 10)
+            .reserve(crate::Credits::new(10), crate::Credits::new(10))
             .expect("the whole budget is free once the file can be written");
         drop(whole);
         drop(ledger);
@@ -1249,7 +1264,11 @@ mod tests {
         let ledger = Ledger::open(&path).expect("ledger");
         let blocker = temp_path(&board_path(&path));
         std::fs::create_dir(&blocker).expect("block the temporary file");
-        assert!(ledger.reserve(3, 10).is_err());
+        assert!(
+            ledger
+                .reserve(crate::Credits::new(3), crate::Credits::new(10))
+                .is_err()
+        );
         assert!(
             !ledger.recover_if_unhealthy(),
             "a recovery with nothing to publish must still probe the write"
@@ -1273,7 +1292,11 @@ mod tests {
         plant_expired(&path, 6);
         inject(&ledger, WriteFault::Sync);
         inject(&ledger, WriteFault::Sync);
-        assert!(ledger.reserve(1, 100).is_err());
+        assert!(
+            ledger
+                .reserve(crate::Credits::new(1), crate::Credits::new(100))
+                .is_err()
+        );
         assert!(
             !ledger.recover_if_unhealthy(),
             "the claim still cannot be recorded"
@@ -1311,15 +1334,15 @@ mod tests {
         let ledger = Ledger::open(&path).expect("ledger");
         ledger.inner.flusher.store(true, Ordering::Release);
         plant_expired(&path, 6);
-        let live = Claim {
-            owner: "elsewhere".to_owned(),
-            credits: 1,
-            ts_unix_ms: unix_millis(),
-        };
+        let live = Claim::new("elsewhere".to_owned(), 1, unix_millis());
         append_claim(&path, &live);
         let blocker = temp_path(&board_path(&path));
         std::fs::create_dir(&blocker).expect("block the temporary file");
-        assert!(ledger.reserve(1, 100).is_err());
+        assert!(
+            ledger
+                .reserve(crate::Credits::new(1), crate::Credits::new(100))
+                .is_err()
+        );
         for _ in 0..3 {
             let left = ledger
                 .flush()

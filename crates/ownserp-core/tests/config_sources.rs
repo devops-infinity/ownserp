@@ -20,10 +20,11 @@ const SPEND_CAP_PROFILE: &str = "session_budget_credits = 500\n";
 fn overrides(dir: &Path, profile_body: &str) -> Overrides {
     let profile = dir.join("profile.toml");
     std::fs::write(&profile, profile_body).expect("profile");
-    Overrides {
-        profile: Some(profile),
-        ledger_dir: Some(dir.join("ledger")),
-        ..Overrides::default()
+    {
+        let mut overrides = Overrides::default();
+        overrides.profile = Some(profile);
+        overrides.ledger_dir = Some(dir.join("ledger"));
+        overrides
     }
 }
 
@@ -59,9 +60,10 @@ fn write_private(path: &Path, body: &str, mode: u32) {
 fn each_value_names_where_it_came_from() {
     let dir = ScratchDir::new("sources");
     let settings = strict(
-        Overrides {
-            pack: Some(PackTier::Scale),
-            ..overrides(&dir, "cache_ttl_secs = 30\nbind = \"127.0.0.1:1111\"\n")
+        {
+            let mut built = overrides(&dir, "cache_ttl_secs = 30\nbind = \"127.0.0.1:1111\"\n");
+            built.pack = Some(PackTier::Scale);
+            built
         },
         &[
             ("SERPER_API_KEY", "abcdefgh-test-key"),
@@ -253,10 +255,11 @@ fn the_environment_ranks_between_the_flag_and_the_profile() {
         assert_eq!(settings.source(name), SettingSource::Environment, "{name}");
     }
     let flagged = strict(
-        Overrides {
-            pack: Some(PackTier::Scale),
-            enable_batch: Some(false),
-            ..overrides(&dir, body)
+        {
+            let mut built = overrides(&dir, body);
+            built.pack = Some(PackTier::Scale);
+            built.enable_batch = Some(false);
+            built
         },
         &env,
     )
@@ -403,10 +406,11 @@ fn the_serve_checks_refuse_an_open_bind_a_short_token_and_a_missing_required_tok
     let dir = ScratchDir::new("refusals");
     let base = overrides(&dir, SPEND_CAP_PROFILE);
     let open = strict(
-        Overrides {
-            http: Some(true),
-            bind: Some("0.0.0.0:8777".to_owned()),
-            ..base.clone()
+        {
+            let mut overrides = base.clone();
+            overrides.http = Some(true);
+            overrides.bind = Some("0.0.0.0:8777".to_owned());
+            overrides
         },
         &[("SERPER_API_KEY", "test-key")],
     )
@@ -420,9 +424,10 @@ fn the_serve_checks_refuse_an_open_bind_a_short_token_and_a_missing_required_tok
     );
 
     let short = strict(
-        Overrides {
-            http: Some(true),
-            ..base.clone()
+        {
+            let mut overrides = base.clone();
+            overrides.http = Some(true);
+            overrides
         },
         &[("OWNSERP_BEARER_TOKENS", "ci:tiny-secret")],
     )
@@ -437,9 +442,10 @@ fn the_serve_checks_refuse_an_open_bind_a_short_token_and_a_missing_required_tok
     assert!(!text.contains("tiny-secret"), "{text}");
 
     let required = strict(
-        Overrides {
-            http: Some(true),
-            ..base.clone()
+        {
+            let mut overrides = base.clone();
+            overrides.http = Some(true);
+            overrides
         },
         &[("SERPER_API_KEY", "test-key")],
     )
@@ -452,10 +458,11 @@ fn the_serve_checks_refuse_an_open_bind_a_short_token_and_a_missing_required_tok
     assert!(text.contains("ownserp token create <name>"), "{text}");
 
     let loopback = strict(
-        Overrides {
-            http: Some(true),
-            bind: Some("[::1]:8777".to_owned()),
-            ..base.clone()
+        {
+            let mut overrides = base.clone();
+            overrides.http = Some(true);
+            overrides.bind = Some("[::1]:8777".to_owned());
+            overrides
         },
         &[
             ("SERPER_API_KEY", "test-key"),
@@ -474,9 +481,10 @@ fn a_non_ascii_bearer_token_is_refused_at_startup() {
     let dir = ScratchDir::new("non-ascii-token");
     let token = format!("ci:{}", "é".repeat(32));
     let settings = strict(
-        Overrides {
-            http: Some(true),
-            ..overrides(&dir, "")
+        {
+            let mut built = overrides(&dir, "");
+            built.http = Some(true);
+            built
         },
         &[("OWNSERP_BEARER_TOKENS", token.as_str())],
     )
@@ -506,9 +514,10 @@ fn a_token_file_ranks_above_the_token_variable() {
         ),
     ];
     let settings = strict(
-        Overrides {
-            bearer_token_file: Some(file.clone()),
-            ..overrides(&dir, "")
+        {
+            let mut built = overrides(&dir, "");
+            built.bearer_token_file = Some(file.clone());
+            built
         },
         &env,
     )
@@ -550,9 +559,10 @@ fn a_shared_or_linked_token_file_is_refused() {
     let file = dir.join("tokens");
     write_private(&file, "ci:cccccccccccccccccccccccccccccccccccc\n", 0o640);
     let error = strict(
-        Overrides {
-            bearer_token_file: Some(file.clone()),
-            ..overrides(&dir, "")
+        {
+            let mut built = overrides(&dir, "");
+            built.bearer_token_file = Some(file.clone());
+            built
         },
         &[("SERPER_API_KEY", "test-key")],
     )
@@ -566,9 +576,10 @@ fn a_shared_or_linked_token_file_is_refused() {
     let link = dir.join("tokens-link");
     std::os::unix::fs::symlink(&file, &link).expect("link");
     let error = strict(
-        Overrides {
-            bearer_token_file: Some(link),
-            ..overrides(&dir, "")
+        {
+            let mut built = overrides(&dir, "");
+            built.bearer_token_file = Some(link);
+            built
         },
         &[("SERPER_API_KEY", "test-key")],
     )
@@ -581,9 +592,10 @@ fn a_shared_or_linked_token_file_is_refused() {
         0o600,
     );
     let error = strict(
-        Overrides {
-            bearer_token_file: Some(file),
-            ..overrides(&dir, "")
+        {
+            let mut built = overrides(&dir, "");
+            built.bearer_token_file = Some(file);
+            built
         },
         &[("SERPER_API_KEY", "test-key")],
     )
@@ -593,9 +605,10 @@ fn a_shared_or_linked_token_file_is_refused() {
     assert!(!text.contains("naked-secret"), "{text}");
 
     let missing = strict(
-        Overrides {
-            bearer_token_file: Some(dir.join("absent")),
-            ..overrides(&dir, "")
+        {
+            let mut built = overrides(&dir, "");
+            built.bearer_token_file = Some(dir.join("absent"));
+            built
         },
         &[("SERPER_API_KEY", "test-key")],
     )
@@ -622,9 +635,10 @@ fn two_names_with_one_token_are_refused_without_echoing_it() {
 #[test]
 fn require_token_reads_the_variable_and_the_profile_and_defaults_to_on() {
     let dir = ScratchDir::new("require-token");
-    let http = |body: &str| Overrides {
-        http: Some(true),
-        ..overrides(&dir, body)
+    let http = |body: &str| {
+        let mut built = overrides(&dir, body);
+        built.http = Some(true);
+        built
     };
     let from_profile = strict(http("require_token = true\n"), &[]).expect("settings");
     assert!(from_profile.require_token());
@@ -722,10 +736,11 @@ fn the_ledger_directory_resolves_without_tokens_or_a_key() {
         pairs.extend_from_slice(extra);
         let map = environment(&pairs);
         Settings::ledger_dir_only_with(
-            Overrides {
-                profile: Some(profile.clone()),
-                ledger_dir: flag.map(PathBuf::from),
-                ..Overrides::default()
+            {
+                let mut overrides = Overrides::default();
+                overrides.profile = Some(profile.clone());
+                overrides.ledger_dir = flag.map(PathBuf::from);
+                overrides
             },
             |name| map.get(name).cloned(),
         )
@@ -1001,11 +1016,12 @@ fn every_token_set_meets_every_bind() {
                 }
                 let uses_file = !matches!(set, TokenSet::None | TokenSet::Variable);
                 let (settings, problems) = tolerant(
-                    Overrides {
-                        http: Some(true),
-                        bind: Some(bind.to_owned()),
-                        bearer_token_file: uses_file.then(|| file.clone()),
-                        ..overrides(&dir, SPEND_CAP_PROFILE)
+                    {
+                        let mut built = overrides(&dir, SPEND_CAP_PROFILE);
+                        built.http = Some(true);
+                        built.bind = Some(bind.to_owned());
+                        built.bearer_token_file = uses_file.then(|| file.clone());
+                        built
                     },
                     &env,
                 );
@@ -1066,11 +1082,10 @@ fn every_token_set_meets_every_bind() {
 }
 
 fn open_bind(dir: &Path, profile_body: &str) -> Overrides {
-    Overrides {
-        http: Some(true),
-        bind: Some("0.0.0.0:8777".to_owned()),
-        ..overrides(dir, profile_body)
-    }
+    let mut built = overrides(dir, profile_body);
+    built.http = Some(true);
+    built.bind = Some("0.0.0.0:8777".to_owned());
+    built
 }
 
 const SPEND_CAP_TOKEN: (&str, &str) = (
@@ -1165,10 +1180,11 @@ fn spend_cap_a_loopback_bind_and_stdio_may_run_uncapped() {
     let dir = ScratchDir::new("spend-cap-loopback");
     for bind in ["127.0.0.1:8777", "[::1]:8777", "localhost:8777"] {
         let loopback = strict(
-            Overrides {
-                http: Some(true),
-                bind: Some(bind.to_owned()),
-                ..overrides(&dir, "")
+            {
+                let mut built = overrides(&dir, "");
+                built.http = Some(true);
+                built.bind = Some(bind.to_owned());
+                built
             },
             &[("SERPER_API_KEY", "test-key"), SPEND_CAP_TOKEN],
         )
@@ -1178,9 +1194,10 @@ fn spend_cap_a_loopback_bind_and_stdio_may_run_uncapped() {
         assert!(loopback.per_call_ceiling_warning().is_none(), "{bind}");
     }
     let stdio = strict(
-        Overrides {
-            bind: Some("0.0.0.0:8777".to_owned()),
-            ..overrides(&dir, "")
+        {
+            let mut built = overrides(&dir, "");
+            built.bind = Some("0.0.0.0:8777".to_owned());
+            built
         },
         &[("SERPER_API_KEY", "test-key")],
     )
@@ -1200,10 +1217,11 @@ fn refusal_texts(settings: &Settings) -> Vec<String> {
 #[test]
 fn review_a_loopback_bind_with_an_outside_host_needs_a_token_and_a_budget() {
     let dir = ScratchDir::new("review-reach");
-    let loopback = || Overrides {
-        http: Some(true),
-        bind: Some("127.0.0.1:8777".to_owned()),
-        ..overrides(&dir, "")
+    let loopback = || {
+        let mut built = overrides(&dir, "");
+        built.http = Some(true);
+        built.bind = Some("127.0.0.1:8777".to_owned());
+        built
     };
     let named = "OWNSERP_ALLOWED_HOSTS names the host search.example.com";
     let pairs = [("OWNSERP_ALLOWED_HOSTS", "localhost,search.example.com")];
@@ -1243,10 +1261,11 @@ fn review_a_loopback_bind_with_an_outside_host_needs_a_token_and_a_budget() {
 #[test]
 fn the_removed_trusted_proxies_setting_never_changes_the_access_rules() {
     let dir = ScratchDir::new("removed-proxies");
-    let loopback = || Overrides {
-        http: Some(true),
-        bind: Some("127.0.0.1:8777".to_owned()),
-        ..overrides(&dir, "")
+    let loopback = || {
+        let mut built = overrides(&dir, "");
+        built.http = Some(true);
+        built.bind = Some("127.0.0.1:8777".to_owned());
+        built
     };
     let settings = strict(
         loopback(),
@@ -1276,9 +1295,10 @@ fn review_a_bearer_token_with_few_distinct_characters_is_refused() {
     let ten = "0918273645AKBLCMDNEOFPGQHRxwyvzu";
     let weak = format!("ci:{nine}");
     let strong = format!("ci:{ten}");
-    let http = || Overrides {
-        http: Some(true),
-        ..overrides(&dir, "")
+    let http = || {
+        let mut built = overrides(&dir, "");
+        built.http = Some(true);
+        built
     };
     let refusals = refusal_texts(
         &strict(http(), &[("OWNSERP_BEARER_TOKENS", weak.as_str())]).expect("settings"),
@@ -1298,9 +1318,10 @@ fn review_a_bearer_token_with_few_distinct_characters_is_refused() {
 fn token_refusals(dir: &ScratchDir, token: &str) -> Vec<String> {
     let entry = format!("ci:{token}");
     let settings = strict(
-        Overrides {
-            http: Some(true),
-            ..overrides(dir, "")
+        {
+            let mut built = overrides(dir, "");
+            built.http = Some(true);
+            built
         },
         &[("OWNSERP_BEARER_TOKENS", entry.as_str())],
     )
@@ -1374,11 +1395,10 @@ fn review_a_per_call_ceiling_alone_leaves_spending_uncapped() {
 }
 
 fn store_overrides(dir: &Path, store: &Path) -> Overrides {
-    Overrides {
-        http: Some(true),
-        token_store: Some(store.to_path_buf()),
-        ..overrides(dir, "")
-    }
+    let mut built = overrides(dir, "");
+    built.http = Some(true);
+    built.token_store = Some(store.to_path_buf());
+    built
 }
 
 #[test]
@@ -1421,9 +1441,10 @@ fn the_token_store_path_comes_from_the_flag_the_variable_the_profile_or_the_conf
     );
     let flag_path = dir.join("flag-store.json");
     let from_flag = strict(
-        Overrides {
-            token_store: Some(flag_path.clone()),
-            ..overrides(&dir, "")
+        {
+            let mut built = overrides(&dir, "");
+            built.token_store = Some(flag_path.clone());
+            built
         },
         &[("OWNSERP_TOKEN_STORE", &env_text)],
     )

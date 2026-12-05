@@ -41,6 +41,7 @@ const ALLOWED_TOOLS_SETTING: &str = "allowed_tools";
 
 /// Settings given as command-line flags; each one wins over the environment and the profile.
 #[derive(Debug, Clone, Default)]
+#[non_exhaustive]
 pub struct Overrides {
     /// Serve Streamable HTTP instead of stdio.
     pub http: Option<bool>,
@@ -66,6 +67,7 @@ pub struct Overrides {
 
 /// Where bearer tokens come from: the managed store and the static tokens.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct TokenSources {
     /// Path of the managed token store file.
     pub store: PathBuf,
@@ -120,6 +122,7 @@ impl SettingSource {
 /// One row of the settings report: a value and where it came from.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
+#[non_exhaustive]
 pub struct SettingRow {
     /// Setting name in snake_case.
     pub name: &'static str,
@@ -620,8 +623,8 @@ impl Settings {
     }
 
     /// Most credits all callers may spend together in the current ledger chain, when a cap is set.
-    pub fn session_budget_credits(&self) -> Option<u64> {
-        self.costs.session_budget_credits
+    pub fn session_budget_credits(&self) -> Option<crate::Credits> {
+        self.costs.session_budget_credits.map(crate::Credits::new)
     }
 
     /// Warning shown when no session budget caps spending.

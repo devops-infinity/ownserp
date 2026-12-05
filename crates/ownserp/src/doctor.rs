@@ -1,4 +1,5 @@
-use std::path::Path;
+use std::ffi::OsStr;
+use std::path::{Path, PathBuf};
 
 use anyhow::Context;
 use ownserp_core::serde_json::{Value, json};
@@ -97,7 +98,7 @@ pub(crate) struct Findings {
 
 pub(crate) fn run(args: DoctorArgs) -> anyhow::Result<()> {
     let json = args.json;
-    let report = match resolve(args.into_overrides(), Settings::load_tolerant) {
+    let mut report = match resolve(args.into_overrides(), Settings::load_tolerant) {
         Resolved::Ready(settings, report) => Report {
             upstream: probe(&settings)?,
             ..report
@@ -105,7 +106,13 @@ pub(crate) fn run(args: DoctorArgs) -> anyhow::Result<()> {
         Resolved::Done(report) => report,
     };
     let skill = crate::skill::current_skill_state();
+    report.problems.extend(skill.problems());
     let passage_model = passage_model_rows();
+    report.warnings.extend(passage_model.2);
+    report.warnings.extend(shadowing_binary_warning(
+        std::env::var_os("PATH").as_deref(),
+        std::env::current_exe().ok().as_deref(),
+    ));
     let mut extra_lines = skill.text_lines();
     extra_lines.extend(passage_model.0);
     let lines = with_skill_lines(report.text_lines(), extra_lines);
@@ -126,13 +133,14 @@ fn with_skill_lines(mut lines: Vec<String>, skill: Vec<String>) -> Vec<String> {
     lines
 }
 
-fn passage_model_rows() -> (Vec<String>, Value) {
+fn passage_model_rows() -> (Vec<String>, Value, Option<String>) {
     match ownserp_core::passage_model_directory() {
         Ok(directory) => {
             let state = ownserp_core::passage_model_state(&directory);
             (
                 crate::passage_model::doctor_lines(&state, &directory),
                 crate::passage_model::doctor_json(&state, &directory),
+                crate::passage_model::doctor_warning(&state, &directory),
             )
         }
         Err(error) => (
@@ -141,8 +149,40 @@ fn passage_model_rows() -> (Vec<String>, Value) {
                 format!("  not checked; {error}"),
             ],
             json!({"state": "notChecked", "detail": error.to_string()}),
+            None,
         ),
     }
+}
+
+fn first_on_path(path: &OsStr) -> Option<PathBuf> {
+    let name = format!("ownserp{}", std::env::consts::EXE_SUFFIX);
+    std::env::split_paths(path)
+        .filter(|folder| folder.is_absolute())
+        .map(|folder| folder.join(&name))
+        .find(|candidate| candidate.is_file())
+}
+
+fn shadowing_binary_warning(path: Option<&OsStr>, current: Option<&Path>) -> Option<String> {
+    let current = current?;
+    let first = first_on_path(path?)?;
+    let same = match (
+        std::fs::canonicalize(&first),
+        std::fs::canonicalize(current),
+    ) {
+        (Ok(first), Ok(current)) => first == current,
+        _ => first == current,
+    };
+    if same {
+        return None;
+    }
+    let folder = current
+        .parent()
+        .map_or_else(String::new, |folder| folder.display().to_string());
+    Some(format!(
+        "the shell runs {}, not this ownserp at {}, so a client that starts ownserp gets the other build; remove that copy, or put the folder first on PATH: export PATH=\"{folder}:$PATH\"",
+        first.display(),
+        current.display()
+    ))
 }
 
 fn with_skill_json(mut document: Value, skill: Value) -> Value {
@@ -185,6 +225,15 @@ fn resolve(
         warnings.push(UNCAPPED_SPEND_WARNING.to_owned());
     }
     warnings.extend(settings.per_call_ceiling_warning());
+    warnings.extend(
+        ownserp_core::tools_closed_by_limits(&settings)
+            .into_iter()
+            .map(|(tool, reason)| {
+                format!(
+                    "{tool} {reason}, so every {tool} call is refused before it is sent; raise the limit, or turn {tool} off with allowed_tools"
+                )
+            }),
+    );
     let ledger_dir = settings.ledger_dir();
     let mut notes = Vec::new();
     if !ledger_dir.as_os_str().is_empty() {
@@ -382,11 +431,13 @@ pub(crate) fn ledger_findings(ledger: &Path, check: &LedgerCheck, flag: Option<&
     let reservations = &check.reservations;
     match reservations {
         ReservationState::Absent => {}
-        ReservationState::Damaged { .. } => findings.problems.push(format!(
-            "reservation file {}; {}",
-            scoped(&reservations.detail(), flag),
-            scoped(reservations.next_step(), flag)
-        )),
+        ReservationState::Damaged { .. } | ReservationState::Newer { .. } => {
+            findings.problems.push(format!(
+                "reservation file {}; {}",
+                scoped(&reservations.detail(), flag),
+                scoped(reservations.next_step(), flag)
+            ))
+        }
         _ => findings
             .notes
             .push(format!("reservation file: {}", reservations.detail())),
@@ -584,10 +635,11 @@ mod tests {
         let dir = scratch_folder("doctor", label);
         let profile = dir.join("profile.toml");
         std::fs::write(&profile, "").expect("profile");
-        let overrides = Overrides {
-            profile: Some(profile),
-            ledger_dir: Some(dir.join("ledger")),
-            ..overrides
+        let overrides = {
+            let mut built = overrides;
+            built.profile = Some(profile);
+            built.ledger_dir = Some(dir.join("ledger"));
+            built
         };
         resolve(overrides, |overrides| {
             Settings::load_tolerant_with_keychain(
@@ -608,6 +660,35 @@ mod tests {
             Resolved::Done(report) => report,
             Resolved::Ready(_, report) => report,
         }
+    }
+
+    #[test]
+    fn another_ownserp_first_on_path_is_a_warning() {
+        let base = crate::scratch::scratch_folder("doctor", "shadowing");
+        let early = base.join("early");
+        let late = base.join("late");
+        std::fs::create_dir_all(&early).expect("early");
+        std::fs::create_dir_all(&late).expect("late");
+        let name = format!("ownserp{}", std::env::consts::EXE_SUFFIX);
+        std::fs::write(early.join(&name), "old").expect("old");
+        std::fs::write(late.join(&name), "new").expect("new");
+        let path = std::env::join_paths([&early, &late]).expect("path");
+        let warning =
+            shadowing_binary_warning(Some(&path), Some(&late.join(&name))).expect("warning");
+        assert!(
+            warning.contains(&early.join(&name).display().to_string()),
+            "{warning}"
+        );
+        assert!(warning.contains("export PATH="), "{warning}");
+        assert_eq!(
+            shadowing_binary_warning(Some(&path), Some(&early.join(&name))),
+            None
+        );
+        let empty = std::env::join_paths([base.join("none")]).expect("path");
+        assert_eq!(
+            shadowing_binary_warning(Some(&empty), Some(&late.join(&name))),
+            None
+        );
     }
 
     #[test]
@@ -644,10 +725,11 @@ mod tests {
                 ("SERPER_API_KEY", "abcdefgh-test-key"),
                 ("OWNSERP_BEARER_TOKENS", "ci:short-secret-value"),
             ],
-            Overrides {
-                http: Some(true),
-                bind: Some("0.0.0.0:8777".to_owned()),
-                ..Overrides::default()
+            {
+                let mut overrides = Overrides::default();
+                overrides.http = Some(true);
+                overrides.bind = Some("0.0.0.0:8777".to_owned());
+                overrides
             },
         ));
         let joined = report.problems.join("\n");
@@ -807,10 +889,11 @@ mod tests {
         let profile = dir.join("profile.toml");
         std::fs::write(&profile, "").expect("profile");
         finished(resolve(
-            Overrides {
-                profile: Some(profile),
-                ledger_dir: Some(dir.join("ledger")),
-                ..Overrides::default()
+            {
+                let mut overrides = Overrides::default();
+                overrides.profile = Some(profile);
+                overrides.ledger_dir = Some(dir.join("ledger"));
+                overrides
             },
             |overrides| Settings::load_tolerant_with_keychain(overrides, |_| None, keychain),
         ))
@@ -842,8 +925,8 @@ mod tests {
             &[
                 ("SERPER_API_KEY", "abcdefgh-test-key"),
                 ("OWN_SERPER_BIND", "0.0.0.0:1"),
-                ("OWN_SERPER_SESSION_BUDGET_CREDITS", "5"),
-                ("OWNSERP_SESSION_BUDGET_CREDITS", "5"),
+                ("OWN_SERPER_SESSION_BUDGET_CREDITS", "50"),
+                ("OWNSERP_SESSION_BUDGET_CREDITS", "50"),
             ],
             Overrides::default(),
         ));
@@ -913,15 +996,12 @@ mod tests {
     fn open_bind_report(label: &str, extra: &[(&str, &str)]) -> Report {
         let mut pairs = vec![("SERPER_API_KEY", "abcdefgh-test-key"), CI_TOKEN];
         pairs.extend_from_slice(extra);
-        finished(report(
-            label,
-            &pairs,
-            Overrides {
-                http: Some(true),
-                bind: Some("0.0.0.0:8777".to_owned()),
-                ..Overrides::default()
-            },
-        ))
+        finished(report(label, &pairs, {
+            let mut overrides = Overrides::default();
+            overrides.http = Some(true);
+            overrides.bind = Some("0.0.0.0:8777".to_owned());
+            overrides
+        }))
     }
 
     #[test]
@@ -971,9 +1051,10 @@ mod tests {
         let loopback = finished(report(
             "spend-cap-loopback",
             &[("SERPER_API_KEY", "abcdefgh-test-key"), DOCTOR_TOKEN],
-            Overrides {
-                http: Some(true),
-                ..Overrides::default()
+            {
+                let mut overrides = Overrides::default();
+                overrides.http = Some(true);
+                overrides
             },
         ));
         assert!(loopback.problems.is_empty(), "{:?}", loopback.problems);
@@ -990,9 +1071,10 @@ mod tests {
                 ("OWNSERP_TRUSTED_PROXIES", "10.0.0.0/8"),
                 DOCTOR_TOKEN,
             ],
-            Overrides {
-                http: Some(true),
-                ..Overrides::default()
+            {
+                let mut overrides = Overrides::default();
+                overrides.http = Some(true);
+                overrides
             },
         ));
         assert!(report.problems.is_empty(), "{:?}", report.problems);
@@ -1062,17 +1144,15 @@ mod tests {
     }
 
     fn check_of(state: LedgerState, reservations: ReservationState) -> LedgerCheck {
-        LedgerCheck {
-            chain: ownserp_core::LedgerInspection {
-                state,
-                rows: 1,
-                detail: format!("{state} detail"),
-                next_step: state.next_step().to_owned(),
-                abandoned_rows: 0,
-                abandoned_credits: 0,
-            },
-            reservations,
-        }
+        let mut check = ownserp_core::Ledger::check(Path::new("/ledger/calls.jsonl"));
+        check.chain.state = state;
+        check.chain.rows = 1;
+        check.chain.detail = format!("{state} detail");
+        check.chain.next_step = state.next_step().to_owned();
+        check.chain.abandoned_rows = 0;
+        check.chain.abandoned_credits = 0;
+        check.reservations = reservations;
+        check
     }
 
     #[test]
@@ -1206,10 +1286,11 @@ mod tests {
         let bad = finished(report(
             "bad-bind",
             &[("SERPER_API_KEY", "abcdefgh-test-key")],
-            Overrides {
-                http: Some(true),
-                bind: Some("127.0.0.1:notaport".to_owned()),
-                ..Overrides::default()
+            {
+                let mut overrides = Overrides::default();
+                overrides.http = Some(true);
+                overrides.bind = Some("127.0.0.1:notaport".to_owned());
+                overrides
             },
         ));
         assert!(
@@ -1238,10 +1319,11 @@ mod tests {
         let tokens = folder.join("tokens");
         let secret = format!("{}-0918273645AKBLCMDNEOFPGQHR", "c".repeat(8));
         std::fs::write(&tokens, format!("ci:{secret}\n")).expect("tokens");
-        let with_file = || Overrides {
-            http: Some(true),
-            bearer_token_file: Some(tokens.clone()),
-            ..Overrides::default()
+        let with_file = || {
+            let mut overrides = Overrides::default();
+            overrides.http = Some(true);
+            overrides.bearer_token_file = Some(tokens.clone());
+            overrides
         };
         std::fs::set_permissions(&tokens, std::fs::Permissions::from_mode(0o600)).expect("chmod");
         let private = finished(report(
@@ -1276,10 +1358,11 @@ mod tests {
         let report = finished(report(
             "store-counts",
             &[("SERPER_API_KEY", "abcdefgh-test-key")],
-            Overrides {
-                http: Some(true),
-                token_store: Some(store.clone()),
-                ..Overrides::default()
+            {
+                let mut overrides = Overrides::default();
+                overrides.http = Some(true);
+                overrides.token_store = Some(store.clone());
+                overrides
             },
         ));
         assert!(report.problems.is_empty(), "{:?}", report.problems);
@@ -1311,10 +1394,11 @@ mod tests {
         let report = finished(report(
             "store-empty",
             &[("SERPER_API_KEY", "abcdefgh-test-key")],
-            Overrides {
-                http: Some(true),
-                token_store: Some(store.clone()),
-                ..Overrides::default()
+            {
+                let mut overrides = Overrides::default();
+                overrides.http = Some(true);
+                overrides.token_store = Some(store.clone());
+                overrides
             },
         ));
         let joined = report.problems.join("\n");
@@ -1343,10 +1427,11 @@ mod tests {
         let http = finished(report(
             "store-unreadable-http",
             &[("SERPER_API_KEY", "abcdefgh-test-key")],
-            Overrides {
-                http: Some(true),
-                token_store: Some(store.clone()),
-                ..Overrides::default()
+            {
+                let mut overrides = Overrides::default();
+                overrides.http = Some(true);
+                overrides.token_store = Some(store.clone());
+                overrides
             },
         ));
         let problem = http
@@ -1377,14 +1462,11 @@ mod tests {
     }
 
     fn report_stdio(store: &Path) -> Resolved {
-        report(
-            "store-stdio",
-            &[("SERPER_API_KEY", "abcdefgh-test-key")],
-            Overrides {
-                token_store: Some(store.to_path_buf()),
-                ..Overrides::default()
-            },
-        )
+        report("store-stdio", &[("SERPER_API_KEY", "abcdefgh-test-key")], {
+            let mut overrides = Overrides::default();
+            overrides.token_store = Some(store.to_path_buf());
+            overrides
+        })
     }
 
     #[test]
@@ -1395,9 +1477,10 @@ mod tests {
                 ("SERPER_API_KEY", "abcdefgh-test-key"),
                 ("OWNSERP_REQUIRE_TOKEN", "false"),
             ],
-            Overrides {
-                http: Some(true),
-                ..Overrides::default()
+            {
+                let mut overrides = Overrides::default();
+                overrides.http = Some(true);
+                overrides
             },
         ));
         assert!(report.problems.is_empty(), "{:?}", report.problems);
@@ -1422,9 +1505,10 @@ mod tests {
                 ("SERPER_API_KEY", "abcdefgh-test-key"),
                 ("OWNSERP_REQUIRE_TOKEN", "false"),
             ],
-            Overrides {
-                token_store: Some(store),
-                ..Overrides::default()
+            {
+                let mut overrides = Overrides::default();
+                overrides.token_store = Some(store);
+                overrides
             },
         ));
         assert!(
@@ -1455,10 +1539,11 @@ mod tests {
             finished(report(
                 label,
                 &[("SERPER_API_KEY", "abcdefgh-test-key"), DOCTOR_TOKEN],
-                Overrides {
-                    http: Some(true),
-                    token_store: Some(store.clone()),
-                    ..Overrides::default()
+                {
+                    let mut overrides = Overrides::default();
+                    overrides.http = Some(true);
+                    overrides.token_store = Some(store.clone());
+                    overrides
                 },
             ))
         };

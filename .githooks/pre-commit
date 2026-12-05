@@ -5,16 +5,11 @@ REPO="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
 source "$REPO/tools/lib.sh"
 
 if ! command -v gitleaks >/dev/null 2>&1; then
-	log_line FAILED "gitleaks is required for the commit secret scan; install it with: brew install gitleaks"
+	log_line FAILED "gitleaks is required for the commit secret scan; $(install_hint gitleaks)"
 	exit 1
 fi
 
-if gitleaks_has_dir_command; then
-	SCAN=(gitleaks git --staged)
-else
-	SCAN=(gitleaks protect --staged)
-fi
-SCAN+=(--redact --config "$REPO/.gitleaks.toml" --exit-code 2)
+SCAN=(gitleaks git --staged --redact --config "$REPO/.gitleaks.toml" --exit-code 2)
 
 scan_status=0
 scan_output="$("${SCAN[@]}" 2>&1)" || scan_status=$?

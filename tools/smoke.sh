@@ -12,9 +12,13 @@ Usage: tools/smoke.sh [BASE_URL]
 
 Call a running OwnSERP server (default http://127.0.0.1:8777) and check its
 health routes, its metrics route, the REST tool list, usage report, OpenAPI
-document, capabilities, and agent skill, the MCP handshake, and tools/list. It
-starts no server. When a probe fails, the first 400 bytes of the answer are
-printed, because the server puts its remedy there.
+document, capabilities, and agent skill, the MCP handshake, tools/list, and a
+POST to /v1/status, the free tool that reaches Serper. The status probe passes
+on HTTP 200, or on an upstream refusal (ownserp.upstream_failed,
+ownserp.deadline_exceeded, or ownserp.rate_limited), because the server
+answered in its own shape and only Serper failed. It starts no server. When a
+probe fails, the first 400 bytes of the answer are printed, because the server
+puts its remedy there.
 
 A bearer token goes over plain http only to a loopback host or a private IP
 literal (10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 169.254.0.0/16, fc00::/7,
@@ -169,18 +173,22 @@ if [[ -n "$TOKEN_ENTRY" ]]; then
 	BEARER="${BEARER//\"/\\\"}"
 fi
 
-CURL_COMMAND=(curl -q --fail-with-body -sS --connect-timeout 3 --max-time 30 --proto '=http,https' --noproxy '*')
+CURL_COMMAND=(curl -q -sS --connect-timeout 3 --max-time 30 --proto '=http,https' --noproxy '*')
 
 curl_public() {
-	"${CURL_COMMAND[@]}" "$@"
+	"${CURL_COMMAND[@]}" --fail-with-body "$@"
 }
 
-curl_authorized() {
+curl_with_token() {
 	if [[ -n "$BEARER" ]]; then
 		"${CURL_COMMAND[@]}" --config <(printf 'header = "Authorization: Bearer %s"\n' "$BEARER") "$@"
 	else
 		"${CURL_COMMAND[@]}" "$@"
 	fi
+}
+
+curl_authorized() {
+	curl_with_token --fail-with-body "$@"
 }
 
 body_excerpt() {
@@ -211,8 +219,9 @@ fail_with_body() {
 
 INITIALIZE_BODY="$(mktemp)"
 TOOLS_BODY="$(mktemp)"
+STATUS_BODY="$(mktemp)"
 CURL_ERRORS="$(mktemp)"
-trap 'rm -f -- "$INITIALIZE_BODY" "$TOOLS_BODY" "$CURL_ERRORS"' EXIT
+trap 'rm -f -- "$INITIALIZE_BODY" "$TOOLS_BODY" "$STATUS_BODY" "$CURL_ERRORS"' EXIT
 
 check "healthz" curl_public "$BASE/healthz"
 check "startupz" curl_public "$BASE/startupz"
@@ -257,5 +266,46 @@ check "openapi document" curl_authorized "$BASE/v1/openapi.json"
 check "rest capabilities" curl_authorized "$BASE/v1/capabilities"
 check "agent skill" curl_authorized "$BASE/v1/skill"
 log_line SUCCESS "rest tool list, usage report, and openapi document"
+
+STATUS_CODE="$(curl_with_token -o "$STATUS_BODY" -w '%{http_code}' -X POST \
+	-H 'content-type: application/json' \
+	-d '{}' \
+	"$BASE/v1/status" 2>"$CURL_ERRORS")" || {
+		curl_error="$(head -n 1 "$CURL_ERRORS" | tr -c '[:print:]\n' '?')"
+		die "rest status failed against $BASE${curl_error:+: $curl_error}"
+	}
+STATUS_CHECK=0
+env -u OWNSERP_BEARER_TOKEN -u OWNSERP_BEARER_TOKENS -u OWNSERP_BEARER_TOKEN_FILE python3 -I - "$STATUS_BODY" "$STATUS_CODE" <<'PYJSON' || STATUS_CHECK=$?
+import json
+import sys
+
+UPSTREAM_REFUSALS = (
+    "ownserp.upstream_failed",
+    "ownserp.deadline_exceeded",
+    "ownserp.rate_limited",
+)
+
+try:
+    with open(sys.argv[1], encoding="utf-8") as handle:
+        body = json.load(handle)
+except ValueError:
+    raise SystemExit("the status answer is not JSON")
+status = int(sys.argv[2])
+if not isinstance(body, dict):
+    raise SystemExit("the status answer is not a JSON object")
+if status == 200:
+    raise SystemExit(0)
+code = body.get("code", "")
+if code in UPSTREAM_REFUSALS:
+    print(f"status: HTTP {status} {code}")
+    raise SystemExit(10)
+raise SystemExit(f"the status answer is HTTP {status} {code or 'with no code'}")
+PYJSON
+case "$STATUS_CHECK" in
+0) ;;
+10) log_line WARNING "rest status reached the server, but its call to Serper was refused; the server itself answered" ;;
+*) fail_with_body "$STATUS_BODY" "rest status answered HTTP $STATUS_CODE with neither a status nor an upstream refusal from $BASE" ;;
+esac
+log_line SUCCESS "rest status"
 
 log_line SUCCESS "smoke test passed against $BASE"

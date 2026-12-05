@@ -149,11 +149,12 @@ The API key and the bearer tokens never go in the profile. `token_store` names o
 - `--scope` picks the folder under the home folder (`user`, the default) or under the current folder (`project`).
 - `--to <PATH>` writes into that skills folder instead, and `--to auto` writes into the user skills folder of every client whose folder exists under the home folder: `.claude`, `.agents` or `.codex`, and `.commandcode`. `--to` cannot go with `--tool` or `--scope`.
 - `--dry-run` prints what would be written and writes nothing.
+- `--if-enabled` writes nothing while the switch below is off, as `serve` does. `tools/install-local.sh` installs with `--to auto --if-enabled`.
 - `--force` replaces a `SKILL.md` that holds other content. Without it a named install refuses such a file and exits 2. `--to auto` refuses `--force`.
-- The install creates the folder at mode `0700` and writes the file owner-only through a temporary file and a rename. It never writes through a symbolic link.
+- The install creates the folder at mode `0700` and writes the file owner-only through a temporary file and a rename. It never writes through a symbolic link: a named install refuses a `SKILL.md` that is a link and exits 2, and `--to auto` and `serve` leave the link alone and say so.
 - An install into a client folder records the build that wrote it in `.ownserp-skill-build` in the skills folder. An older build never replaces a copy a newer build wrote: `--to auto` keeps it, and a named install refuses it unless `--force` is given.
 
-`ownserp serve` runs the same install as `--to auto` at startup, over stdio and HTTP, while the switch is on. It installs a missing copy, replaces a copy that differs, keeps a copy a newer build wrote, and logs a warning for a failure, which never stops the server.
+`ownserp serve` runs the same install as `--to auto` at startup, over stdio and HTTP, while the switch is on. It installs a missing copy, replaces a copy that differs, keeps a copy a newer build wrote, leaves a copy that is a symbolic link alone, and logs a warning for a failure, which never stops the server. When it cannot write a skills folder, the warning says to fix the folder permissions or to run `ownserp skill auto-install off`. It also checks the project copies in the folder it starts in and warns about one that differs from this build, naming `ownserp skill install --tool <client> --scope project --force`. It never writes a project copy.
 
 ```sh
 ownserp skill auto-install status
@@ -161,7 +162,9 @@ ownserp skill auto-install off
 ownserp skill auto-install on
 ```
 
-`status` prints the switch and the path of its file. `off` and `on` write the file. `ownserp doctor` shows the switch and the state of each client copy: missing, current, written by a newer build, or different from this build.
+`status` prints the switch and the path of its file, and `status --json` prints it as JSON. `off` and `on` write the file. `ownserp doctor` shows the switch and the state of each user copy: missing, current, written by a newer build, different from this build, a symbolic link that ownserp leaves alone, or unreadable, with the step for each. When the current folder is not the home folder, it also lists each project copy there as `<client> (project)` and names `ownserp skill install --tool <client> --scope project --force` for one that differs. In `--json` the skill object gains `projectCopies`, and a copy's `state` can be `link`. A copy that cannot be read is a problem.
+
+When the switch file is a folder, or a file sits where the config folder belongs, every message that names `ownserp skill auto-install on` or `off` first says to move that folder or file away.
 
 ## Bearer tokens
 

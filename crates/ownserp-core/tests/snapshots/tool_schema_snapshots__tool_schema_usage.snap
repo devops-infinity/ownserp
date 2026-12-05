@@ -36,24 +36,16 @@ expression: contract
             "type": "string"
           },
           "calls": {
-            "type": "integer",
-            "format": "uint64",
-            "minimum": 0
+            "type": "integer"
           },
           "credits": {
-            "type": "integer",
-            "format": "uint64",
-            "minimum": 0
+            "type": "integer"
           },
           "tokens": {
-            "type": "integer",
-            "format": "uint64",
-            "minimum": 0
+            "type": "integer"
           },
           "cacheHits": {
-            "type": "integer",
-            "format": "uint64",
-            "minimum": 0
+            "type": "integer"
           }
         },
         "required": [
@@ -71,27 +63,19 @@ expression: contract
             "type": "boolean"
           },
           "queued": {
-            "type": "integer",
-            "format": "uint64",
-            "minimum": 0
+            "type": "integer"
           },
           "queuedOldestSecs": {
             "type": [
               "integer",
               "null"
-            ],
-            "format": "uint64",
-            "minimum": 0
+            ]
           },
           "lost": {
-            "type": "integer",
-            "format": "uint64",
-            "minimum": 0
+            "type": "integer"
           },
           "lostCredits": {
             "type": "integer",
-            "format": "uint64",
-            "minimum": 0,
             "default": 0
           },
           "creditsStale": {
@@ -132,41 +116,28 @@ expression: contract
         "type": "string"
       },
       "calls": {
-        "type": "integer",
-        "format": "uint64",
-        "minimum": 0
+        "type": "integer"
       },
       "errorCount": {
-        "type": "integer",
-        "format": "uint64",
-        "minimum": 0
+        "type": "integer"
       },
       "credits": {
-        "type": "integer",
-        "format": "uint64",
-        "minimum": 0
+        "type": "integer"
       },
       "usd": {
         "type": [
           "number",
           "null"
-        ],
-        "format": "double"
+        ]
       },
       "tokens": {
-        "type": "integer",
-        "format": "uint64",
-        "minimum": 0
+        "type": "integer"
       },
       "tokensSaved": {
-        "type": "integer",
-        "format": "uint64",
-        "minimum": 0
+        "type": "integer"
       },
       "cacheHits": {
-        "type": "integer",
-        "format": "uint64",
-        "minimum": 0
+        "type": "integer"
       },
       "perTool": {
         "type": "array",
@@ -178,25 +149,19 @@ expression: contract
         "type": [
           "integer",
           "null"
-        ],
-        "format": "uint64",
-        "minimum": 0
+        ]
       },
       "budgetRemaining": {
         "type": [
           "integer",
           "null"
-        ],
-        "format": "uint64",
-        "minimum": 0
+        ]
       },
       "liveBalance": {
         "type": [
           "integer",
           "null"
-        ],
-        "format": "uint64",
-        "minimum": 0
+        ]
       },
       "liveBalanceError": {
         "type": [

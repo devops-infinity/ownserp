@@ -203,7 +203,7 @@ log_position() {
 	printf 'previous\n' >"$OWNSERP_INSTALL_DIR/ownserp"
 	FAKE_VERSION_FAILS=1 run release_run --package
 	[ "$status" -eq 1 ]
-	[[ "$output" == *"binary cannot run: --version failed"* ]]
+	[[ "$output" == *"the new binary does not run, so $OWNSERP_INSTALL_DIR/ownserp was left as it was"* ]]
 	[[ "$output" != *"[SUCCESS] installed"* ]]
 	[ "$(<"$OWNSERP_INSTALL_DIR/ownserp")" = "previous" ]
 	[ -z "$(find "$OWNSERP_INSTALL_DIR" -name '.ownserp.new.*')" ]
@@ -309,22 +309,81 @@ log_position() {
 	grep -q '^cargo metadata ' "$CALL_LOG"
 }
 
-@test "prepare prints the undo hint and exits non-zero when a step fails halfway" {
+@test "prepare puts every touched file back when a step fails halfway" {
 	package_repository
 	FAKE_CARGO_FAILS_ON=metadata run release_run --prepare --patch
 	[ "$status" -ne 0 ]
-	[[ "$output" == *"prepare stopped before it finished; undo the partial change with: git checkout -- ."* ]]
+	[[ "$output" == *"prepare stopped before it finished, so the files it touched were restored"* ]]
 	[[ "$output" != *"prepared 1.2.4"* ]]
+	[ -z "$(git -C "$PKG_ROOT" status --porcelain)" ]
+	grep -qx 'version = "1.2.3"' "$PKG_ROOT/Cargo.toml"
+	[ -z "$(find "$PKG_ROOT" -path "$PKG_ROOT/.git" -prune -o \( -name '.stamp.*' -o -name '*.bak' \) -print)" ]
 }
 
-@test "prepare prints the undo hint once when a step stops the script with die" {
+@test "prepare restores the files once when a step stops the script with die" {
 	package_repository
 	printf 'not json\n' >"$PKG_ROOT/server.json"
 	commit_all "$PKG_ROOT" broken
 	run release_run --prepare --patch
 	[ "$status" -eq 1 ]
 	[[ "$output" == *"could not rewrite $PKG_ROOT/server.json"* ]]
-	[ "$(grep -c 'prepare stopped before it finished; undo the partial change with: git checkout -- .' <<<"$output")" -eq 1 ]
+	[ "$(grep -c 'prepare stopped before it finished, so the files it touched were restored' <<<"$output")" -eq 1 ]
+	[ -z "$(git -C "$PKG_ROOT" status --porcelain)" ]
+}
+
+@test "prepare names the files an interrupted run left behind and changes nothing" {
+	package_repository
+	: >"$PKG_ROOT/.stamp.ABC123"
+	: >"$PKG_ROOT/Cargo.toml.bak"
+	run release_run --prepare --patch
+	[ "$status" -eq 1 ]
+	[[ "$output" == *"an interrupted --prepare left .stamp.ABC123 Cargo.toml.bak"* ]]
+	[[ "$output" == *"git checkout -- Cargo.toml server.json mcpb/manifest.json Dockerfile CHANGELOG.md"* ]]
+	grep -qx 'version = "1.2.3"' "$PKG_ROOT/Cargo.toml"
+	rm "$PKG_ROOT/.stamp.ABC123" "$PKG_ROOT/Cargo.toml.bak"
+	: >"$PKG_ROOT/.stamp.prepare"
+	run release_run --prepare --patch
+	[ "$status" -eq 1 ]
+	[[ "$output" == *"an interrupted --prepare left .stamp.prepare"* ]]
+	grep -qx 'version = "1.2.3"' "$PKG_ROOT/Cargo.toml"
+}
+
+@test "release refuses two bump choices and --unsigned outside --tag with the usage code" {
+	package_repository
+	local arguments
+	for arguments in "--prepare --patch --version 9.9.9" "--prepare --version 9.9.9 --patch" "--prepare --patch --minor" "--prepare --unsigned --patch" "--package --unsigned"; do
+		# shellcheck disable=SC2086 # each case is split into its flags on purpose
+		run --separate-stderr release_run $arguments
+		[ "$status" -eq 2 ]
+		[[ "$stderr" == *"Usage: tools/release.sh"* ]]
+	done
+	run --separate-stderr release_run --prepare --patch --version 9.9.9
+	[[ "$stderr" == *"choose one of --patch, --minor, --major, or --version"* ]]
+	[ -z "$(git -C "$PKG_ROOT" status --porcelain)" ]
+}
+
+@test "package reuses a strict gate pass recorded for this exact tree" {
+	package_repository
+	printf '%s %s strict\n' "$(git -C "$PKG_ROOT" rev-parse 'HEAD^{tree}')" "$(date +%s)" >"$PKG_ROOT/.git/ownserp-gate-passed"
+	run release_run --package
+	[ "$status" -eq 0 ]
+	[[ "$output" == *"a strict gate pass is recorded for this exact tree in the last 24 hours; not running the gate again"* ]]
+	run grep -q '^verify ' "$CALL_LOG"
+	[ "$status" -ne 0 ]
+	printf '%s %s plain\n' "$(git -C "$PKG_ROOT" rev-parse 'HEAD^{tree}')" "$(date +%s)" >"$PKG_ROOT/.git/ownserp-gate-passed"
+	run release_run --package
+	[ "$status" -eq 0 ]
+	grep -q '^verify strict=1$' "$CALL_LOG"
+}
+
+@test "package checks the install folder before the gate runs" {
+	package_repository
+	mkdir -p "$OWNSERP_INSTALL_DIR/ownserp"
+	run release_run --package
+	[ "$status" -eq 1 ]
+	[[ "$output" == *"$OWNSERP_INSTALL_DIR/ownserp is a folder, so no binary can be installed there; move that folder away, or set OWNSERP_INSTALL_DIR to a folder you own"* ]]
+	run grep -q '^verify ' "$CALL_LOG"
+	[ "$status" -ne 0 ]
 }
 
 @test "prepare dry run changes nothing and refuses a version that is not newer" {
@@ -423,6 +482,17 @@ tag_fixture() {
 	printf 'sum\n' >"$root/dist/sha256.sum"
 	printf 'bundle\n' >"$root/dist/ownserp-1.2.3.mcpb"
 	printf '/dist\n' >"$root/.gitignore"
+	cat >"$root/tools/verify.sh" <<STUB
+#!/usr/bin/env bash
+cd "\$(dirname "\$0")/.."
+echo "strict=\${OWNSERP_STRICT_GATE:-0}" >>"$BATS_TEST_TMPDIR/gate-runs"
+[ -z "\${STUB_FAILS:-}" ] || exit 1
+[ -z "\${STUB_MOVES_HEAD:-}" ] || git -c user.name=t -c user.email=t@example.test -c commit.gpgsign=false commit -q --allow-empty -m moved
+[ -z "\${STUB_WRITES:-}" ] || echo late >late-file
+[ -n "\${STUB_RECORDS_NOTHING:-}" ] || printf '%s %s strict\n' "\$(git rev-parse 'HEAD^{tree}')" "\$(date +%s)" >"\$(git rev-parse --git-path ownserp-gate-passed)"
+STUB
+	chmod +x "$root/tools/verify.sh"
+	export GIT_COMMITTER_NAME=t GIT_COMMITTER_EMAIL=t@example.test GIT_AUTHOR_NAME=t GIT_AUTHOR_EMAIL=t@example.test
 	git init -q --bare "$origin"
 	commit_all "$root"
 	git -C "$root" remote add origin "$origin"
@@ -435,7 +505,7 @@ tag_fixture() {
 
 @test "tag accepts a dist packaged from HEAD on main equal to origin/main" {
 	tag_fixture
-	run "$TAG_ROOT/tools/release.sh" --tag --dry-run
+	run "$TAG_ROOT/tools/release.sh" --tag --unsigned --dry-run
 	[ "$status" -eq 0 ]
 	[[ "$output" == *"dry run: would run the strict gate and create v1.2.3"* ]]
 }
@@ -476,10 +546,113 @@ tag_fixture() {
 @test "tag names the push and the delete when the tag already exists" {
 	tag_fixture
 	git -C "$TAG_ROOT" tag v1.2.3
+	run "$TAG_ROOT/tools/release.sh" --tag --unsigned --dry-run
+	[ "$status" -eq 1 ]
+	[[ "$output" == *"tag v1.2.3 already exists at $(git -C "$TAG_ROOT" rev-parse --short=12 HEAD), which is HEAD, and is not on origin; push it with: git push origin v1.2.3"* ]]
+	[[ "$output" == *"git tag -d v1.2.3"* ]]
+	git -C "$TAG_ROOT" push -q origin v1.2.3
+	run "$TAG_ROOT/tools/release.sh" --tag --unsigned --dry-run
+	[ "$status" -eq 1 ]
+	[[ "$output" == *"which is HEAD, and is on origin, so it is released"* ]]
+	[[ "$output" != *"git tag -d"* ]]
+}
+
+record_strict_pass() {
+	local root="$1" age="${2:-0}" mode="${3:-strict}"
+	printf '%s %s %s\n' "$(git -C "$root" rev-parse 'HEAD^{tree}')" "$(($(date +%s) - age))" "$mode" >"$root/.git/ownserp-gate-passed"
+}
+
+@test "tag runs the strict gate once and creates an annotated tag at the checked commit when unsigned is allowed" {
+	tag_fixture
+	run "$TAG_ROOT/tools/release.sh" --tag --unsigned
+	[ "$status" -eq 0 ]
+	[ "$(cat "$BATS_TEST_TMPDIR/gate-runs")" = "strict=1" ]
+	[ "$(git -C "$TAG_ROOT" cat-file -t v1.2.3)" = "tag" ]
+	[ "$(git -C "$TAG_ROOT" rev-parse 'v1.2.3^{commit}')" = "$(git -C "$TAG_ROOT" rev-parse HEAD)" ]
+	[[ "$output" == *"created tag v1.2.3 at $(git -C "$TAG_ROOT" rev-parse --short=12 HEAD) (not pushed)"* ]]
+	[[ "$output" == *"git push origin v1.2.3"* ]]
+}
+
+@test "tag reuses a strict pass recorded for this exact tree and does not run the gate" {
+	tag_fixture
+	record_strict_pass "$TAG_ROOT"
+	run "$TAG_ROOT/tools/release.sh" --tag --unsigned --dry-run
+	[ "$status" -eq 0 ]
+	[[ "$output" == *"a strict gate pass is recorded for this tree, so it would be reused"* ]]
+	run "$TAG_ROOT/tools/release.sh" --tag --unsigned
+	[ "$status" -eq 0 ]
+	[[ "$output" == *"not running the gate again"* ]]
+	[ ! -e "$BATS_TEST_TMPDIR/gate-runs" ]
+	[ "$(git -C "$TAG_ROOT" tag -l)" = "v1.2.3" ]
+}
+
+@test "tag runs the gate again when the recorded pass is plain, old, from the future, or for another tree" {
+	tag_fixture
+	local wanted="dry run: would run the strict gate"
+	record_strict_pass "$TAG_ROOT" 0 plain
+	run "$TAG_ROOT/tools/release.sh" --tag --unsigned --dry-run
+	[[ "$output" == *"$wanted"* ]]
+	record_strict_pass "$TAG_ROOT" 90000
+	run "$TAG_ROOT/tools/release.sh" --tag --unsigned --dry-run
+	[[ "$output" == *"$wanted"* ]]
+	record_strict_pass "$TAG_ROOT" -100000
+	run "$TAG_ROOT/tools/release.sh" --tag --unsigned --dry-run
+	[[ "$output" == *"$wanted"* ]]
+	printf '0000000000000000000000000000000000000000 %s strict\n' "$(date +%s)" >"$TAG_ROOT/.git/ownserp-gate-passed"
+	run "$TAG_ROOT/tools/release.sh" --tag --unsigned --dry-run
+	[[ "$output" == *"$wanted"* ]]
+	[ -z "$(git -C "$TAG_ROOT" tag -l)" ]
+}
+
+@test "tag creates nothing when the gate fails, moves HEAD, changes the tree, or records no strict pass" {
+	tag_fixture
+	STUB_FAILS=1 run "$TAG_ROOT/tools/release.sh" --tag --unsigned
+	[ "$status" -eq 1 ]
+	[ -z "$(git -C "$TAG_ROOT" tag -l)" ]
+	STUB_RECORDS_NOTHING=1 run "$TAG_ROOT/tools/release.sh" --tag --unsigned
+	[ "$status" -eq 1 ]
+	[[ "$output" == *"the gate recorded no strict pass for this tree, so nothing was tagged; rerun tools/release.sh --tag"* ]]
+	[ -z "$(git -C "$TAG_ROOT" tag -l)" ]
+	STUB_WRITES=1 run "$TAG_ROOT/tools/release.sh" --tag --unsigned
+	[ "$status" -eq 1 ]
+	[[ "$output" == *"the working tree changed while the gate ran"* ]]
+	[ -z "$(git -C "$TAG_ROOT" tag -l)" ]
+	rm "$TAG_ROOT/late-file" "$TAG_ROOT/.git/ownserp-gate-passed"
+	STUB_MOVES_HEAD=1 run "$TAG_ROOT/tools/release.sh" --tag --unsigned
+	[ "$status" -eq 1 ]
+	[[ "$output" == *"HEAD moved while the gate ran, so nothing was tagged"* ]]
+	[ -z "$(git -C "$TAG_ROOT" tag -l)" ]
+}
+
+@test "tag refuses to make an unsigned tag unless --unsigned is given" {
+	tag_fixture
 	run "$TAG_ROOT/tools/release.sh" --tag --dry-run
 	[ "$status" -eq 1 ]
-	[[ "$output" == *"tag v1.2.3 already exists; push it with: git push origin v1.2.3"* ]]
-	[[ "$output" == *"git tag -d v1.2.3"* ]]
+	[[ "$output" == *"no git signing key is configured; set user.signingkey (RELEASING.md, Signing key), or pass --unsigned for an annotated tag"* ]]
+	run "$TAG_ROOT/tools/release.sh" --tag
+	[ "$status" -eq 1 ]
+	[ ! -e "$BATS_TEST_TMPDIR/gate-runs" ]
+	[ -z "$(git -C "$TAG_ROOT" tag -l)" ]
+}
+
+@test "tag signs with the configured SSH key and warns when git cannot verify the signature" {
+	command -v ssh-keygen >/dev/null || skip "ssh-keygen is not installed"
+	tag_fixture
+	ssh-keygen -q -t ed25519 -N '' -C t@example.test -f "$BATS_TEST_TMPDIR/signing" >/dev/null
+	git -C "$TAG_ROOT" config gpg.format ssh
+	git -C "$TAG_ROOT" config user.signingkey "$BATS_TEST_TMPDIR/signing"
+	run "$TAG_ROOT/tools/release.sh" --tag
+	[ "$status" -eq 0 ]
+	[[ "$output" == *"git could not verify the signature of v1.2.3"* ]]
+	[[ "$output" == *"gpg.ssh.allowedSignersFile"* ]]
+	git -C "$TAG_ROOT" cat-file -p v1.2.3 | grep -q 'BEGIN SSH SIGNATURE'
+	git -C "$TAG_ROOT" tag -d v1.2.3 >/dev/null
+	printf 't@example.test %s\n' "$(cut -d' ' -f1,2 "$BATS_TEST_TMPDIR/signing.pub")" >"$BATS_TEST_TMPDIR/allowed_signers"
+	git -C "$TAG_ROOT" config gpg.ssh.allowedSignersFile "$BATS_TEST_TMPDIR/allowed_signers"
+	run "$TAG_ROOT/tools/release.sh" --tag
+	[ "$status" -eq 0 ]
+	[[ "$output" != *"could not verify"* ]]
+	git -C "$TAG_ROOT" tag -v v1.2.3
 }
 
 @test "a stamp that stops halfway leaves no temp file behind" {

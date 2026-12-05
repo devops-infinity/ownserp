@@ -1,6 +1,6 @@
 use std::net::SocketAddr;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64};
+use std::sync::atomic::AtomicBool;
 use std::time::{Duration, Instant};
 
 use axum::body::Body;
@@ -140,7 +140,6 @@ pub(super) fn state_with(scratch: &ScratchDir, credentials: Credentials) -> Http
         caller_gate: None,
         rate_limiter: None,
         clock: Clock::system(),
-        request_seq: Arc::new(AtomicU64::new(0)),
         readiness_failure: None,
         readiness_log: Arc::new(LogLimiter::new(Duration::from_secs(READINESS_LOG_SECS))),
         draining: Arc::new(AtomicBool::new(false)),
@@ -159,10 +158,7 @@ pub(super) fn probe_app(state: HttpState) -> Router {
             state.clone(),
             require_bearer,
         ))
-        .layer(middleware::from_fn_with_state(
-            state.clone(),
-            assign_request_id,
-        ))
+        .layer(middleware::from_fn(assign_request_id))
         .with_state(state)
 }
 

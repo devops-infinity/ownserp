@@ -33,6 +33,7 @@ The boundary is the central rule. Behavior lives in `ownserp-core`. The binary p
 - `tools/progress.rs` carries a progress sink into a running call, so `batch` reports each finished query.
 - `tools/recovery.rs` builds the typed `nextCalls` that a failed call carries, including the same call with `afterSecs` when the failure was not billed.
 - `projection/` shapes each Serper answer into the `minimal`, `standard`, or `full` result, caps text, and sanitizes every string.
+- `page/` reads a scraped page: `markdown.rs` tidies the Markdown, makes its links absolute without tracking parameters, and builds the outline; `linked_data.rs` flattens and simplifies the JSON-LD and ranks its entities for page facts; `meta.rs` turns the meta tags and that ranking into `metadata` and the title. `research` reads its page dates from the same facts.
 - `response.rs` holds the result types, including the `cost` object, the research output, and the `notes` list. `NOTE_CODES` is the registry of note codes.
 - `types.rs` holds the shared value types: `PackTier`, `TimeFilter`, `Preset`, `TextMode`, `MapViewport`, and `LocationQuery`.
 
@@ -107,13 +108,26 @@ The boundary is the central rule. Behavior lives in `ownserp-core`. The binary p
 
 `Error::to_json()` gives the body every surface shares: `code`, `message`, `remedy`, `isRetryable`, `retryAfterSecs` when a wait is known, and `upstreamStatus` for a Serper error status. A failed tool call adds `nextCalls` when a next step is known. MCP returns that body as `structuredContent` with `isError: true`. REST wraps it in an RFC 9457 problem body with the status from `STATUS_TABLE`. The command line prints it on standard error and exits with the code from `exit.rs`. Messages pass a path redactor, so a client sees a file name and not a full path, and ledger and key errors are built with the file name alone.
 
+### Background work
+
+Each piece of work that runs outside a request, with what starts it and what stops it:
+
+- `ownserp-ledger-flush`, a thread, writes queued ledger rows. A pending row starts it, and it ends when the queue is empty or the ledger is dropped. `flush_ledger` waits for it at shutdown.
+- `ownserp-ledger-heartbeat`, a thread, renews this process's reservation claim every 60 seconds while it holds credits, and ends when it holds none.
+- Detached tool calls run on the handler's `TaskTracker`. A call keeps running after its client leaves only when it carries a `runOnceKey` or runs as an MCP task. At shutdown the server cancels them, waits up to 3 seconds for their ledger rows, and then flushes the ledger.
+- MCP tasks live in `server/tasks.rs`. Each is kept at least 1 hour after it ends, and a full store refuses new tasks with `ownserp.busy` and a real wait.
+- The progress forwarder of a call ends with the call, and is stopped once the cancel grace period passes.
+- The caller policy reload, under `serve --http` with a `callers.json`, checks the file once a second and stops when the server drops the policy.
+- The stdio session runs three pumps: the input screener, the output forwarder, and the line writer. They end when the session ends, or after the cancel grace period.
+- At start, `serve` removes passage model downloads that an interrupted sync left more than an hour ago, and writes the skill into each client folder unless `ownserp skill auto-install off` is set.
+
 ### Configuration
 
 `config/` resolves one value per setting. A flag wins over an environment variable, which wins over the profile, which wins over the default. `serve`, `config show`, and the tool commands refuse a bad value with `ownserp.config_error`. `doctor` loads the settings in tolerant mode: it lists each problem and shows the default with the source `default, after a problem`.
 
 ### Testing
 
-- `tools/verify.sh` is the gate. It runs formatting, a workspace check, Clippy at `-D warnings`, the tests, the MSRV check, a `cargo semver-checks` comparison of `ownserp-core` with its last crates.io release, an 80 percent line coverage floor, the doc tests, rustdoc at `-D warnings`, the shell checks, the Bats tests, `ruff` and `ruff format` on the Python helpers, `cargo audit`, `cargo deny`, `cargo machete`, and two Gitleaks scans.
+- `tools/verify.sh` is the gate. It runs formatting, Clippy at `-D warnings`, the tests once under an 80 percent line coverage floor, the MSRV build, a `cargo semver-checks` comparison of `ownserp-core` with its last crates.io release, the doc tests, rustdoc at `-D warnings`, the shell checks, the Bats tests, `ruff` and `ruff format` on the Python helpers, `cargo audit`, `cargo deny`, `cargo machete`, and two Gitleaks scans.
 - HTTP behavior is tested against `wiremock`. The contract test keeps an `insta` snapshot. `proptest` covers the ledger chain and the text sanitizer.
 - `tests/docs_match_code.rs` checks that the settings, error codes, note codes, and tool names in the docs match the code.
 - `tests/skill.rs` checks that the skill names every tool and only codes the server returns.

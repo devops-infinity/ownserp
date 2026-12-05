@@ -69,7 +69,10 @@ pub(super) async fn usage(
     args: UsageArgs,
     cancellation: &CancellationToken,
 ) -> Result<CallToolResult> {
-    let budget = ctx.settings.session_budget_credits();
+    let budget = ctx
+        .settings
+        .session_budget_credits()
+        .map(crate::Credits::get);
     let reads = read_totals(ctx, budget).await;
     let per_tool = tool_usage(&reads.totals);
     let (live_balance, live_balance_error) = if args.live.unwrap_or(false) {
@@ -345,7 +348,7 @@ mod tests {
         .expect("plant an expired claim");
         drop(
             ctx.ledger
-                .reserve(1, 10)
+                .reserve(crate::Credits::new(1), crate::Credits::new(10))
                 .expect("the claim becomes an abandoned row"),
         );
         let attempt = Attempt::new("search", "/search", "hash", 1);
@@ -386,7 +389,7 @@ mod tests {
         );
         drop(
             ctx.ledger
-                .reserve(1, 10)
+                .reserve(crate::Credits::new(1), crate::Credits::new(10))
                 .expect("the reservation records the claim"),
         );
         let (text, body) = usage_of(&ctx).await;

@@ -9,7 +9,10 @@ shopt -s inherit_errexit
 
 STEP="startup"
 STRICT=0
+FRESH=0
+BUILD_LIMIT_GB="$DEFAULT_BUILD_LIMIT_GB"
 COVERAGE_FLOOR=80
+SHELL_TEST_JOBS=4
 CHECK_OUTPUT=""
 FAILED_LOG="$REPO/target/verify-failed.log"
 if [[ "${OWNSERP_STRICT_GATE:-0}" == "1" ]]; then
@@ -18,26 +21,46 @@ fi
 
 usage() {
 	cat <<'USAGE'
-Usage: tools/verify.sh [--strict]
+Usage: tools/verify.sh [--strict] [--fresh] [--build-limit-gb <n|off>]
 
 Run the local quality gate. The cheap checks run first so a mistake fails in
-seconds: shell syntax, ShellCheck, shell tests, shfmt, ruff and its format
-check, cargo fmt, version stamps, suppression dates, unused dependencies,
-secret scans, advisories and policy. Then come check, clippy, tests, the MSRV
-build, the semver check of ownserp-core against its last crates.io release,
-coverage, doc tests, and docs. While the manifest version still equals that
-release, the semver check runs with --release-type major; once
-tools/release.sh --prepare sets the next version, an unplanned break fails.
+seconds: shell syntax, ShellCheck, shell tests, shfmt over the scripts and the
+Bats files, ruff and its format check, cargo fmt, version stamps, suppression
+dates, unused dependencies, secret scans, advisories and policy. Then come
+clippy, the tests with the coverage floor in one run, the MSRV build, the
+semver check of ownserp-core against its last crates.io release, doc tests,
+and docs. Without cargo-llvm-cov the tests run alone through cargo-nextest or
+cargo test. While the manifest version still equals the crates.io release, the
+semver check runs with --release-type major; once tools/release.sh --prepare
+sets the next version, an unplanned break fails.
 
-  --strict    fail on a skipped check
-  -h, --help  show this
+The gate needs python3 3.11 or newer, jq 1.6 or newer, gitleaks 8.19.0 or
+newer, and, when it is installed, cargo-nextest 0.9.150 or newer.
+
+A slow step is not run again when nothing it reads has changed since it passed
+in the last 24 hours: every file but the documentation no test reads, and the
+tool versions. The passes are kept in .git/ownserp-step-passes. The cheap
+checks, the secret scans, the advisories, and the semver check run every time.
+
+  --strict                fail on a skipped check
+  --fresh                 run every step, whatever passed before
+  --build-limit-gb <n|off>
+                          build data limit in GB before cargo clean (default 200,
+                          off to disable)
+  -h, --help              show this
 
 Environment:
   OWNSERP_STRICT_GATE=1  the same as --strict; tools/release.sh sets it
 
 A failing step prints its last 40 lines and keeps the full output in
-target/verify-failed.log. Every run removes the earlier failure log when it
-starts.
+target/verify-failed.log. Every run removes the earlier pass record and the
+earlier failure log when it starts. A pass with no skipped check, a clean
+tree, and no change during the run is recorded as "<tree> <epoch> strict|plain"
+in .git/ownserp-gate-passed. tools/release.sh reuses a strict pass for the same
+tree, and the pre-push hook reuses a strict or plain one.
+
+Before the cargo steps, build data over the --build-limit-gb limit is emptied
+with cargo clean, and incremental compiling is off so it does not pile up.
 
 Exit codes:
   0      every check passed (skipped checks are listed in a warning)
@@ -53,6 +76,16 @@ while [[ $# -gt 0 ]]; do
 		STRICT=1
 		shift
 		;;
+	--fresh)
+		FRESH=1
+		shift
+		;;
+	--build-limit-gb)
+		[[ $# -ge 2 ]] || usage_error "--build-limit-gb needs a whole number of gigabytes or off"
+		BUILD_LIMIT_GB="$2"
+		require_build_limit "$BUILD_LIMIT_GB"
+		shift 2
+		;;
 	-h | --help)
 		usage
 		exit 0
@@ -63,30 +96,87 @@ while [[ $# -gt 0 ]]; do
 	esac
 done
 
-LOG="$(mktemp)"
+GATE_TEMP_DIRECTORY="$(mktemp -d)"
+LOG="$GATE_TEMP_DIRECTORY/step.log"
+STAGED_RECORD=""
+
+cleanup() {
+	[[ -z "$STAGED_RECORD" ]] || rm -f -- "$STAGED_RECORD"
+	rm -rf -- "$GATE_TEMP_DIRECTORY"
+}
 
 on_signal() {
 	log_line FAILED "interrupted during: $STEP"
-	rm -f "$LOG"
+	cleanup
 	trap - INT TERM
 	kill -s "$1" "$$"
 }
 trap 'on_signal INT' INT
 trap 'on_signal TERM' TERM
-trap 'rm -f "$LOG"' EXIT
+trap cleanup EXIT
 
 run_check() {
 	STEP="$1"
-	local hint="$2"
+	local hint="$2" started="$SECONDS"
 	shift 2
-	if ! "$@" >"$LOG" 2>&1; then
+	if ! "$@" >"$LOG" 2>&1 </dev/null; then
 		log_line FAILED "$STEP"
 		tail -n 40 "$LOG" >&2
 		keep_log "$LOG" "$FAILED_LOG"
 		die "$hint"
 	fi
 	CHECK_OUTPUT="$(<"$LOG")"
-	log_line SUCCESS "$STEP"
+	log_line SUCCESS "$STEP ($((SECONDS - started))s)"
+}
+
+STEP_PASS_DIRECTORY=""
+INPUT_FACTS=()
+PENDING_STEP=""
+PENDING_KEY=""
+
+inputs_key() {
+	gate_inputs_key "$REPO" "$GATE_TEMP_DIRECTORY/inputs-index" "$1" "${INPUT_FACTS[@]}"
+}
+
+step_is_unchanged() {
+	PENDING_STEP="" PENDING_KEY=""
+	[[ -n "$STEP_PASS_DIRECTORY" ]] || return 1
+	PENDING_KEY="$(inputs_key "$1")" || return 1
+	[[ -n "$PENDING_KEY" ]] || return 1
+	PENDING_STEP="$1"
+	if [[ $FRESH -eq 0 ]] && step_already_passed "$STEP_PASS_DIRECTORY/${1// /-}" "$PENDING_KEY"; then
+		log_line SUCCESS "$1 (not run again: nothing it reads changed since it passed)"
+		return 0
+	fi
+	rm -f -- "$STEP_PASS_DIRECTORY/${1// /-}" 2>/dev/null || true
+	return 1
+}
+
+remember_step_pass() {
+	[[ -n "$PENDING_STEP" ]] || return 0
+	[[ "$(inputs_key "$PENDING_STEP")" == "$PENDING_KEY" ]] || return 0
+	record_step_pass "$STEP_PASS_DIRECTORY/${PENDING_STEP// /-}" "$PENDING_KEY" || warn "could not keep the pass of $PENDING_STEP, so the next run repeats it"
+}
+
+run_cached_check() {
+	! step_is_unchanged "$1" || return 0
+	run_check "$@"
+	remember_step_pass
+}
+
+run_shell_tests() {
+	local results file status=0
+	if ! command -v xargs >/dev/null 2>&1; then
+		bats "$@"
+		return
+	fi
+	results="$(mktemp -d "$GATE_TEMP_DIRECTORY/shell-tests.XXXXXX")" || return 1
+	# shellcheck disable=SC2016 # the child bash expands $1 and $2, not this shell
+	printf '%s\0' "$@" | xargs -0 -n 1 -P "$SHELL_TEST_JOBS" "$BASH" -c 'bats "$2" >"$1/${2##*/}.log" 2>&1' _ "$results" || status=1
+	for file in "$@"; do
+		cat -- "$results/${file##*/}.log"
+	done
+	return "$status"
 }
 
 SKIPPED=()
@@ -111,10 +201,10 @@ latest_release_tag() {
 }
 
 check_semver() {
-	local baseline tag
+	local baseline tag started
 	local -a semver=(cargo semver-checks check-release --package ownserp-core --color never)
 	if ! command -v cargo-semver-checks >/dev/null 2>&1; then
-		skip_check "semver" "cargo-semver-checks is not installed, so the public API check was skipped; run: cargo install --locked cargo-semver-checks"
+		skip_check "semver" "cargo-semver-checks is not installed, so the public API check was skipped; $(install_hint cargo-semver-checks)"
 		return 0
 	fi
 	if ! baseline="$(published_core_version)"; then
@@ -137,8 +227,9 @@ check_semver() {
 		semver+=(--release-type major)
 	fi
 	STEP="semver"
-	if "${semver[@]}" >"$LOG" 2>&1; then
-		log_line SUCCESS "$STEP"
+	started="$SECONDS"
+	if "${semver[@]}" >"$LOG" 2>&1 </dev/null; then
+		log_line SUCCESS "$STEP ($((SECONDS - started))s)"
 		return
 	fi
 	keep_log "$LOG" "$FAILED_LOG"
@@ -151,7 +242,14 @@ check_semver() {
 	die "the public API of ownserp-core breaks semver against $baseline; restore the item, or ship the change in a major release"
 }
 
+START_TREE="$(git rev-parse 'HEAD^{tree}' 2>/dev/null || true)"
+START_STATUS="$(git status --porcelain 2>/dev/null || true)"
+GATE_RECORD="$(gate_record_path "$REPO" || true)"
 rm -f -- "$FAILED_LOG" || die "cannot remove the old failure log $FAILED_LOG; remove it by hand, or give this user write access to target/"
+if [[ -n "$GATE_RECORD" ]]; then
+	rm -f -- "$GATE_RECORD" || die "cannot remove the earlier gate pass record $GATE_RECORD; remove it by hand"
+	find "$(dirname -- "$GATE_RECORD")" -maxdepth 1 -type f -name "$(basename -- "$GATE_RECORD").??????" -mmin +60 -exec rm -f -- {} + 2>/dev/null || true
+fi
 
 SHELL_FILES=(tools/*.sh tools/tests/helpers.bash .githooks/pre-commit .githooks/pre-push)
 BATS_FILES=(tools/tests/*.bats)
@@ -160,32 +258,90 @@ log_line SUCCESS "shell syntax"
 
 use_pinned_toolchain "$REPO" "runs the gate"
 
-require_cargo
-require_jq
-require_tool python3 "run: brew install python"
-require_tool shellcheck "run: brew install shellcheck"
-require_tool shfmt "run: brew install shfmt"
-for tool in cargo-audit cargo-deny cargo-machete; do
-	require_tool "$tool" "run: cargo install --locked $tool, or brew install $tool"
+for tool in cargo jq python3 shellcheck shfmt cargo-audit cargo-deny cargo-machete gitleaks; do
+	require_tool "$tool"
 done
-require_tool gitleaks "run: brew install gitleaks"
+require_minimum_version gitleaks "$(gitleaks version 2>&1 </dev/null || true)"
+PYTHON_REPORT="$(python3 --version 2>&1 </dev/null || true)"
+require_minimum_version python3 "$PYTHON_REPORT"
+JQ_REPORT="$(jq --version 2>&1 </dev/null || true)"
+require_minimum_version jq "$JQ_REPORT"
 
+export CARGO_INCREMENTAL=0
+trim_build_artifacts "$REPO" "$BUILD_LIMIT_GB"
 VERSION="$(workspace_version "$REPO")"
 MSRV="$(workspace_rust_version "$REPO")"
 [[ "$MSRV" =~ ^[0-9]+\.[0-9]+(\.[0-9]+)?$ ]] || die "could not read rust-version from Cargo.toml, got: $MSRV"
 
-run_check "shellcheck" "fix the reported shell problem" shellcheck -x "${SHELL_FILES[@]}"
-if command -v bats >/dev/null 2>&1; then
-	run_check "shell tests" "fix the failing shell test" bats "${BATS_FILES[@]}"
-else
-	skip_check "shell tests" "bats is not installed, so the shell tests were skipped"
+HAVE_NEXTEST=0
+HAVE_COVERAGE=0
+HAVE_BATS=0
+HAVE_RUFF=0
+HAVE_MSRV=0
+MSRV_BIN=""
+NEXTEST_REPORT=""
+if command -v cargo-nextest >/dev/null 2>&1; then
+	NEXTEST_REPORT="$(cargo nextest --version 2>&1 </dev/null || true)"
+	require_minimum_version cargo-nextest "$NEXTEST_REPORT"
+	HAVE_NEXTEST=1
 fi
-run_check "shfmt" "run: shfmt -w tools" shfmt -d "${SHELL_FILES[@]}"
+if command -v cargo-llvm-cov >/dev/null 2>&1; then
+	HAVE_COVERAGE=1
+else
+	skip_check "coverage" "cargo-llvm-cov is not installed, so the coverage floor was skipped; $(install_hint cargo-llvm-cov)"
+fi
+if command -v bats >/dev/null 2>&1; then
+	HAVE_BATS=1
+else
+	skip_check "shell tests" "bats is not installed, so the shell tests were skipped; $(install_hint bats)"
+fi
 if command -v ruff >/dev/null 2>&1; then
+	HAVE_RUFF=1
+else
+	skip_check "ruff" "ruff is not installed, so the Python lint was skipped; $(install_hint ruff)"
+fi
+if MSRV_BIN="$(toolchain_bin "$MSRV")"; then
+	HAVE_MSRV=1
+else
+	skip_check "msrv" "Rust $MSRV is not installed through rustup, so the MSRV check was skipped; run: rustup toolchain install $MSRV"
+fi
+
+STEP_PASS_DIRECTORY="$(git rev-parse --git-path ownserp-step-passes 2>/dev/null || true)"
+if [[ -n "$STEP_PASS_DIRECTORY" ]]; then
+	STEP_PASS_DIRECTORY="$(absolute_path "$STEP_PASS_DIRECTORY" "$REPO")"
+	COVERAGE_REPORT=""
+	BATS_REPORT=""
+	if [[ $HAVE_COVERAGE -eq 1 ]]; then
+		COVERAGE_REPORT="$(cargo llvm-cov --version 2>/dev/null </dev/null || true)"
+	fi
+	if [[ $HAVE_BATS -eq 1 ]]; then
+		BATS_REPORT="$(bats --version 2>/dev/null </dev/null || true)"
+	fi
+	INPUT_FACTS=(
+		"$(uname -sm)"
+		"$(rustc -vV 2>/dev/null </dev/null || true)"
+		"msrv $HAVE_MSRV $MSRV $MSRV_BIN"
+		"nextest $HAVE_NEXTEST $NEXTEST_REPORT"
+		"coverage $HAVE_COVERAGE $COVERAGE_REPORT"
+		"bats $HAVE_BATS $BATS_REPORT"
+		"$PYTHON_REPORT"
+		"$JQ_REPORT"
+		"${RUSTFLAGS:-} ${RUSTDOCFLAGS:-}"
+	)
+fi
+
+run_check "shellcheck" "fix the reported shell problem" shellcheck -x "${SHELL_FILES[@]}"
+if [[ $HAVE_BATS -eq 1 ]] && ! step_is_unchanged "shell tests"; then
+	run_check "shell tests" "fix the failing shell test" run_shell_tests "${BATS_FILES[@]}"
+	if ! grep -q '# skip' "$LOG"; then
+		remember_step_pass
+	fi
+fi
+run_check "shfmt" "run: shfmt -w tools .githooks" shfmt -d "${SHELL_FILES[@]}"
+run_check "shfmt (bats)" "run: shfmt -ln bats -w tools/tests" shfmt -ln bats -d "${BATS_FILES[@]}"
+if [[ $HAVE_RUFF -eq 1 ]]; then
 	run_check "ruff" "fix what ruff reported in the Python scripts under tools" ruff check tools
 	run_check "ruff format" "run: ruff format tools" ruff format --check tools
-else
-	skip_check "ruff" "ruff is not installed, so the Python lint was skipped; run: brew install ruff, or: uv tool install ruff"
 fi
 run_check "formatting" "run: cargo fmt --all" cargo fmt --all -- --check
 STEP="version stamps"
@@ -198,41 +354,68 @@ while IFS= read -r suppression_line; do
 	fi
 done <<<"$CHECK_OUTPUT"
 run_check "unused dependencies" "remove the dependency machete reports" cargo machete
-if gitleaks_has_dir_command; then
-	TREE_SCAN=(gitleaks dir . --redact --exit-code 1 --config .gitleaks.toml)
-	HISTORY_SCAN=(gitleaks git --redact --exit-code 1 --config .gitleaks.toml)
-else
-	TREE_SCAN=(gitleaks detect --source . --no-git --redact --exit-code 1 --config .gitleaks.toml)
-	HISTORY_SCAN=(gitleaks detect --source . --redact --exit-code 1 --config .gitleaks.toml)
-fi
-run_check "secret scan" "a credential pattern is in the tree" "${TREE_SCAN[@]}"
-run_check "secret scan (history)" "a credential pattern is in the commit history" "${HISTORY_SCAN[@]}"
+run_check "secret scan" "gitleaks found a credential pattern in the tree, or could not scan" gitleaks dir . --redact --verbose --exit-code 1 --config .gitleaks.toml
+run_check "secret scan (history)" "gitleaks found a credential pattern in the commit history, or could not scan" gitleaks git --redact --verbose --exit-code 1 --config .gitleaks.toml
 run_check "advisories" "a dependency advisory is open; see deny.toml" cargo audit --deny warnings
 run_check "policy" "cargo deny failed" cargo deny check
 
-run_check "check" "cargo check failed" cargo check --workspace --all-targets --all-features --locked --color=never
-run_check "lint" "clippy found problems" cargo clippy --workspace --all-targets --all-features --locked --color=never -- -D warnings
-if command -v cargo-nextest >/dev/null 2>&1; then
-	run_check "tests" "tests failed" cargo nextest run --workspace --all-features --locked --no-tests=warn --color=never
+run_cached_check "lint" "clippy found problems" cargo clippy --workspace --all-targets --all-features --locked --color=never -- -D warnings
+if [[ $HAVE_COVERAGE -eq 1 ]]; then
+	COVERAGE_RUNNER=()
+	if [[ $HAVE_NEXTEST -eq 1 ]]; then
+		COVERAGE_RUNNER=(nextest)
+	fi
+	COVERAGE_ENV=(env "CARGO_BUILD_BUILD_DIR=$REPO/target/llvm-cov-build")
+	if ! step_is_unchanged "tests and coverage"; then
+		run_check "coverage cleanup" "old coverage data could not be removed, so the coverage figure would be wrong" "${COVERAGE_ENV[@]}" cargo llvm-cov clean --workspace
+		run_check "tests and coverage" "a test failed or ran too long, or line coverage is below the $COVERAGE_FLOOR percent floor; read the log, and add a test for the changed code only when the floor is the cause" "${COVERAGE_ENV[@]}" cargo llvm-cov "${COVERAGE_RUNNER[@]}" --workspace --all-features --locked --fail-under-lines "$COVERAGE_FLOOR" --summary-only
+		remember_step_pass
+	fi
+elif [[ $HAVE_NEXTEST -eq 1 ]]; then
+	run_cached_check "tests" "tests failed" cargo nextest run --workspace --all-features --locked --no-tests=warn --color=never
 else
-	run_check "tests" "tests failed" cargo test --workspace --all-features --locked --color=never
+	run_cached_check "tests" "tests failed" cargo test --workspace --all-features --locked --color=never
 fi
-if MSRV_BIN="$(toolchain_bin "$MSRV")"; then
-	run_check "msrv" "the declared minimum Rust version does not build; fix the code or raise rust-version" env PATH="$MSRV_BIN:$PATH" cargo check --workspace --all-targets --all-features --locked --color=never
-else
-	skip_check "msrv" "Rust $MSRV is not installed through rustup, so the MSRV check was skipped; run: rustup toolchain install $MSRV"
+if [[ $HAVE_MSRV -eq 1 ]]; then
+	run_cached_check "msrv" "the declared minimum Rust version does not build; fix the code or raise rust-version" env PATH="$MSRV_BIN:$PATH" cargo check --workspace --all-targets --all-features --locked --color=never
 fi
 check_semver
-if command -v cargo-llvm-cov >/dev/null 2>&1; then
-	run_check "coverage" "line coverage is below the $COVERAGE_FLOOR percent floor, or the coverage run itself failed; read the log, and add a test for the changed code only when the floor is the cause" cargo llvm-cov --workspace --all-features --fail-under-lines "$COVERAGE_FLOOR" --summary-only
-else
-	skip_check "coverage" "cargo-llvm-cov is not installed, so the coverage floor was skipped"
-fi
-run_check "doc tests" "doc tests failed" cargo test --workspace --all-features --locked --doc
-run_check "docs" "the docs do not build" env RUSTDOCFLAGS="-D warnings" cargo doc --workspace --all-features --no-deps --locked
+run_cached_check "doc tests" "doc tests failed" cargo test --workspace --all-features --locked --doc
+run_cached_check "docs" "the docs do not build" env RUSTDOCFLAGS="-D warnings" cargo doc --workspace --all-features --no-deps --locked
 
+stage_gate_record() {
+	local end_tree end_status verdict mode=plain
+	if ((${#SKIPPED[@]})); then
+		log_line INFO "no pass is recorded because checks were skipped"
+		return 0
+	fi
+	end_tree="$(git rev-parse 'HEAD^{tree}' 2>/dev/null || true)"
+	end_status="$(git status --porcelain 2>/dev/null || true)"
+	verdict="$(gate_record_verdict "$START_TREE" "$START_STATUS" "$end_tree" "$end_status")"
+	case "$verdict" in
+	changed)
+		log_line INFO "no pass is recorded because the tree changed during the gate"
+		return 0
+		;;
+	uncommitted)
+		log_line INFO "no pass is recorded because the tree has uncommitted changes; commit them, then run the gate again"
+		return 0
+		;;
+	esac
+	[[ $STRICT -eq 0 ]] || mode=strict
+	STAGED_RECORD="$(mktemp "$GATE_RECORD.XXXXXX")" || die "cannot write the gate pass record $GATE_RECORD; give this user write access to its folder"
+	printf '%s %s %s\n' "$end_tree" "$(date +%s)" "$mode" >"$STAGED_RECORD"
+}
+
+if [[ -n "$GATE_RECORD" ]]; then
+	stage_gate_record
+fi
 if ((${#SKIPPED[@]})); then
 	log_line WARNING "gate passed with skipped checks: ${SKIPPED[*]}"
 else
 	log_line SUCCESS "gate passed: $REPO"
+fi
+if [[ -n "$STAGED_RECORD" ]]; then
+	mv -f -- "$STAGED_RECORD" "$GATE_RECORD" || die "cannot place the gate pass record at $GATE_RECORD; give this user write access to its folder"
+	STAGED_RECORD=""
 fi

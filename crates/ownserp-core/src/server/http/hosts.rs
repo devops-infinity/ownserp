@@ -6,21 +6,45 @@ use super::{HttpState, refusal, request_id_of};
 use crate::config::{HostIdentity, bind_host, bind_is_loopback, parse_host};
 use crate::error::{Error, code};
 
-const HOST_REMEDY: &str = "The operator must add this Host to OWNSERP_ALLOWED_HOSTS or the profile's allowed_hosts and restart the server.";
+pub(super) const HOST_REMEDY: &str = "The operator must add this Host to OWNSERP_ALLOWED_HOSTS or the profile's allowed_hosts and restart the server.";
+pub(super) const ORIGIN_REMEDY: &str = "Connect over stdio, or call the server from a non-browser client that sends no Origin header and no cross-site Sec-Fetch-Site header.";
+const SEC_FETCH_SITE: &str = "sec-fetch-site";
 
 pub(super) async fn reject_origin(request: Request, next: Next) -> Response {
-    if request.headers().contains_key(axum::http::header::ORIGIN) {
+    let message = if request.headers().contains_key(axum::http::header::ORIGIN) {
+        Some("this server refuses requests that carry an Origin header")
+    } else if is_cross_site(&request) {
+        Some(
+            "this server refuses a browser request whose Sec-Fetch-Site is not same-origin or none",
+        )
+    } else {
+        None
+    };
+    if let Some(message) = message {
         return refusal(
             Error::Refused {
                 code: code::ORIGIN_REFUSED,
-                message: "this server refuses requests that carry an Origin header".to_owned(),
-                remedy: "Connect over stdio, or call the server from a non-browser client that sends no Origin header.",
+                message: message.to_owned(),
+                remedy: ORIGIN_REMEDY,
             },
             request_id_of(&request).as_deref(),
             None,
         );
     }
     next.run(request).await
+}
+
+fn is_cross_site(request: &Request) -> bool {
+    request
+        .headers()
+        .get_all(SEC_FETCH_SITE)
+        .iter()
+        .any(|value| {
+            value.to_str().ok().is_none_or(|site| {
+                let site = site.trim();
+                !(site.eq_ignore_ascii_case("same-origin") || site.eq_ignore_ascii_case("none"))
+            })
+        })
 }
 
 fn host_refusal(message: &str, request: &Request) -> Response {
@@ -175,6 +199,40 @@ mod tests {
             .expect("request");
         let response = router.oneshot(request).await.expect("response");
         assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    }
+
+    #[tokio::test]
+    async fn a_fetch_site_other_than_same_origin_or_none_is_refused() {
+        let router = Router::new()
+            .route("/probe", get(|| async { "ok" }))
+            .layer(middleware::from_fn(reject_origin));
+        for (site, expected) in [
+            (Some("cross-site"), StatusCode::FORBIDDEN),
+            (Some("same-site"), StatusCode::FORBIDDEN),
+            (Some("same-origin"), StatusCode::OK),
+            (Some("none"), StatusCode::OK),
+            (None, StatusCode::OK),
+        ] {
+            let mut builder = HttpRequest::builder()
+                .uri("/probe")
+                .header(axum::http::header::HOST, "localhost");
+            if let Some(site) = site {
+                builder = builder.header(SEC_FETCH_SITE, site);
+            }
+            let request = builder.body(Body::empty()).expect("request");
+            let response = router.clone().oneshot(request).await.expect("response");
+            assert_eq!(response.status(), expected, "{site:?}");
+            if expected == StatusCode::FORBIDDEN {
+                let body = json_of(response).await;
+                assert_eq!(body["code"], "ownserp.origin_refused");
+                assert!(
+                    body["detail"]
+                        .as_str()
+                        .is_some_and(|detail| detail.contains("Sec-Fetch-Site")),
+                    "{body}"
+                );
+            }
+        }
     }
 
     #[tokio::test]

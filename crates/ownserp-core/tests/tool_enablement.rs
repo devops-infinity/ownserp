@@ -93,7 +93,7 @@ async fn rest_lists(port: u16, name: &str) -> bool {
     .await
     .expect("http exchange");
     assert_eq!(reply.status, 200, "{}", reply.text());
-    reply.json()["tools"]
+    reply.json()["data"]
         .as_array()
         .expect("tools")
         .iter()

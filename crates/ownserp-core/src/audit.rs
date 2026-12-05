@@ -6,6 +6,7 @@ use crate::trace::TraceContext;
 const MAX_ARGUMENT_NAMES: usize = 32;
 const MAX_ARGUMENT_NAME_CHARS: usize = 40;
 const MAX_LABEL_CHARS: usize = 128;
+const MAX_TRACESTATE_CHARS: usize = 512;
 const OK_OUTCOME: &str = "ok";
 const UNNAMED_FAILURE: &str = crate::error::code::INTERNAL_ERROR;
 
@@ -38,6 +39,7 @@ pub struct CallIdentity {
     caller: Option<String>,
     request_id: Option<String>,
     trace: Option<TraceContext>,
+    trace_state: Option<String>,
 }
 
 impl CallIdentity {
@@ -87,6 +89,26 @@ impl CallIdentity {
     pub(crate) fn with_traceparent(mut self, traceparent: Option<&str>) -> Self {
         self.trace = traceparent.and_then(TraceContext::from_traceparent);
         self
+    }
+
+    #[must_use]
+    pub(crate) fn with_tracestate(mut self, tracestate: Option<&str>) -> Self {
+        self.trace_state = tracestate
+            .map(str::trim)
+            .filter(|value| {
+                !value.is_empty()
+                    && value.len() <= MAX_TRACESTATE_CHARS
+                    && value
+                        .chars()
+                        .all(|character| matches!(character, ' '..='~'))
+            })
+            .map(str::to_owned);
+        self
+    }
+
+    #[must_use]
+    pub(crate) fn tracestate(&self) -> Option<&str> {
+        self.trace.as_ref().and(self.trace_state.as_deref())
     }
 
     #[must_use]
@@ -360,7 +382,7 @@ mod tests {
         let ok = CallToolResult::structured(json!({"results": []}));
         assert_eq!(outcome_of(&ok), "ok");
         let refused = CallToolResult::structured_error(
-            crate::error::Error::BudgetRefused("2 credits".to_owned()).to_json(),
+            crate::error::Error::budget(crate::error::BudgetCause::Spent, "2 credits").to_json(),
         );
         assert_eq!(outcome_of(&refused), "ownserp.budget_refused");
         let unnamed = CallToolResult::structured_error(json!({"code": "other"}));

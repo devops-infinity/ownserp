@@ -11,7 +11,7 @@ use axum::response::Response;
 use secrecy::{ExposeSecret, SecretString};
 use sha2::{Digest, Sha256};
 
-use super::{HttpState, LogLimiter, refusal, request_id_of};
+use super::{HttpState, LogLimiter, refusal, request_id_of, token_store_refusal};
 use crate::config::Settings;
 use crate::error::{Error, code};
 use crate::server::lock;
@@ -25,7 +25,11 @@ const LOCKOUT_SECS: u64 = 30;
 const MAX_FAILED_AUTH_ENTRIES: usize = 1024;
 const AUTH_LOG_SECS: u64 = 60;
 const LOCKOUT_REMEDY: &str = "Send an active token that ownserp token create printed, or the token part of an entry in OWNSERP_BEARER_TOKENS or in the file named by --bearer-token-file or OWNSERP_BEARER_TOKEN_FILE, as an Authorization: Bearer header; a correct token is admitted during the lock, and any other request is refused until the seconds in Retry-After pass.";
-const UNAUTHORIZED_REMEDY: &str = "Send an active token that ownserp token create printed, or the token part of an entry in OWNSERP_BEARER_TOKENS or in the file named by --bearer-token-file or OWNSERP_BEARER_TOKEN_FILE, as an Authorization: Bearer header; ownserp token list shows which store tokens are active.";
+const UNAUTHORIZED_REMEDY: &str = "Send an active token that ownserp token create printed, or the token part of an entry in OWNSERP_BEARER_TOKENS or in the file named by --bearer-token-file or OWNSERP_BEARER_TOKEN_FILE, as an Authorization: Bearer header. A token holder who believes the token should work asks the operator, who runs ownserp token list on the server host to see which store tokens are active.";
+const AUTHORIZATION_HEADER_REMEDY: &str = "Send exactly one Authorization header of the form Bearer <token>, with the token as one word and nothing after it; this refusal does not count toward the lock on failed attempts.";
+const CHALLENGE: &str = "Bearer";
+const INVALID_TOKEN_CHALLENGE: &str = "Bearer error=\"invalid_token\"";
+const INVALID_REQUEST_CHALLENGE: &str = "Bearer error=\"invalid_request\"";
 
 pub(super) struct NamedToken {
     name: Arc<str>,
@@ -84,6 +88,10 @@ impl Credentials {
         self.store.as_ref().map(|live| live.current(now))
     }
 
+    fn last_known_view(&self, now: Instant) -> Option<StoreView> {
+        self.store.as_ref().map(|live| live.last_known(now))
+    }
+
     pub(super) fn enforced(&self, view: Option<&StoreView>) -> bool {
         self.always_enforced || view.is_some_and(|view| view.requires_token)
     }
@@ -101,6 +109,34 @@ impl Credentials {
             None => from_store,
         }
     }
+}
+
+pub(super) async fn current_view(
+    credentials: &Arc<Credentials>,
+    now: Instant,
+) -> Option<StoreView> {
+    let live = credentials.store.as_ref()?;
+    if let Some(view) = live.cached(now) {
+        return Some(view);
+    }
+    let reading = Arc::clone(credentials);
+    match tokio::task::spawn_blocking(move || reading.store_view(now)).await {
+        Ok(view) => view,
+        Err(error) => {
+            tracing::warn!(
+                %error,
+                "the token store reload task failed; this request uses the last known copy"
+            );
+            credentials.last_known_view(now)
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Presented<'a> {
+    Nothing,
+    Malformed,
+    Token(&'a str),
 }
 
 #[derive(Debug, Clone)]
@@ -255,13 +291,21 @@ pub(super) async fn require_bearer(
     next: Next,
 ) -> Response {
     let now = state.clock.now();
-    let view = state.credentials.store_view(now);
+    let view = current_view(&state.credentials, now).await;
     if !state.credentials.enforced(view.as_ref()) {
         return next.run(request).await;
     }
     let instance = request_id_of(&request);
     let client = client_ip(&request);
-    let presented = bearer_token(&request);
+    let presented = match bearer_token(&request) {
+        Presented::Malformed => {
+            state.http_metrics.count_auth_failure();
+            log_bad_credentials(&state, client, now);
+            return malformed_credential(instance.as_deref());
+        }
+        Presented::Nothing => None,
+        Presented::Token(token) => Some(token),
+    };
     let store_shaped = presented.is_some_and(looks_like_store_token);
     let locked = client
         .filter(|_| !store_shaped)
@@ -281,6 +325,9 @@ pub(super) async fn require_bearer(
         Some(StoreVerdict::Refused { id, status }) => note_store_refusal(&state, &id, status, now),
         Some(StoreVerdict::Unknown) | None => {}
     }
+    if store_shaped && view.as_ref().is_some_and(|view| view.refuse_store_tokens) {
+        return refusal(token_store_refusal(), instance.as_deref(), None);
+    }
     if let Some(remaining) = locked {
         log_bad_credentials(&state, client, now);
         return refuse_locked(&state, instance.as_deref(), remaining);
@@ -290,7 +337,7 @@ pub(super) async fn require_bearer(
     if !locked_now && !store_refused {
         log_bad_credentials(&state, client, now);
     }
-    unauthorized(instance.as_deref())
+    unauthorized(instance.as_deref(), presented.is_some())
 }
 
 async fn admit(state: &HttpState, request: Request, next: Next, caller: &Caller) -> Response {
@@ -364,7 +411,7 @@ fn note_bad_credentials(
     false
 }
 
-fn unauthorized(instance: Option<&str>) -> Response {
+fn unauthorized(instance: Option<&str>, token_sent: bool) -> Response {
     let mut response = refusal(
         Error::Refused {
             code: code::UNAUTHORIZED,
@@ -374,17 +421,55 @@ fn unauthorized(instance: Option<&str>) -> Response {
         instance,
         None,
     );
+    let challenge = if token_sent {
+        INVALID_TOKEN_CHALLENGE
+    } else {
+        CHALLENGE
+    };
     response.headers_mut().insert(
         axum::http::header::WWW_AUTHENTICATE,
-        HeaderValue::from_static("Bearer"),
+        HeaderValue::from_static(challenge),
     );
     response
 }
 
-fn bearer_token(request: &Request) -> Option<&str> {
-    let value = request.headers().get(AUTHORIZATION)?.to_str().ok()?;
-    let (scheme, token) = value.split_once(' ')?;
-    scheme.eq_ignore_ascii_case("bearer").then_some(token)
+fn malformed_credential(instance: Option<&str>) -> Response {
+    let mut response = refusal(
+        Error::Refused {
+            code: code::BAD_REQUEST,
+            message: "the Authorization header is malformed or repeated".to_owned(),
+            remedy: AUTHORIZATION_HEADER_REMEDY,
+        },
+        instance,
+        None,
+    );
+    response.headers_mut().insert(
+        axum::http::header::WWW_AUTHENTICATE,
+        HeaderValue::from_static(INVALID_REQUEST_CHALLENGE),
+    );
+    response
+}
+
+fn bearer_token(request: &Request) -> Presented<'_> {
+    let mut values = request.headers().get_all(AUTHORIZATION).iter();
+    let Some(value) = values.next() else {
+        return Presented::Nothing;
+    };
+    if values.next().is_some() {
+        return Presented::Malformed;
+    }
+    let Ok(value) = value.to_str() else {
+        return Presented::Malformed;
+    };
+    let (scheme, token) = value.split_once(' ').unwrap_or((value, ""));
+    if !scheme.eq_ignore_ascii_case("bearer") {
+        return Presented::Nothing;
+    }
+    let token = token.trim();
+    if token.is_empty() || token.contains(char::is_whitespace) {
+        return Presented::Malformed;
+    }
+    Presented::Token(token)
 }
 
 fn token_matches(presented: &str, expected: &str) -> bool {
@@ -828,7 +913,7 @@ mod tests {
                 .headers()
                 .get(axum::http::header::WWW_AUTHENTICATE)
                 .and_then(|value| value.to_str().ok()),
-            Some("Bearer")
+            Some(INVALID_TOKEN_CHALLENGE)
         );
         let mut body = json_of(response).await;
         if let Some(members) = body.as_object_mut() {
@@ -1101,12 +1186,99 @@ mod tests {
             "the last good copy serves while the reload has failed for under a minute"
         );
         setup.clock.advance(Duration::from_secs(61));
-        let refused = refusal_body(&setup.router, &token).await;
-        assert_eq!(refused["code"], "ownserp.unauthorized");
+        let refused = setup
+            .router
+            .clone()
+            .oneshot(peer(probe_with_token(&token), address))
+            .await
+            .expect("response");
+        assert_eq!(refused.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert!(refused.headers().contains_key(RETRY_AFTER));
+        let refused = json_of(refused).await;
+        assert_eq!(refused["code"], "ownserp.token_store_unreadable");
+        assert_eq!(refused["isRetryable"], true);
+        assert!(!refused.to_string().contains("tokens.json"), "{refused}");
+        assert_eq!(
+            status_of(&setup.router, "wrong", address).await,
+            StatusCode::UNAUTHORIZED,
+            "a token that is not store-shaped still gets the 401"
+        );
         assert_eq!(
             status_of(&setup.router, "secret-static-token", address).await,
             StatusCode::OK
         );
+    }
+
+    #[tokio::test]
+    async fn a_malformed_or_repeated_authorization_header_is_a_bad_request_that_never_locks() {
+        let scratch = ScratchDir::new("malformed-authorization");
+        let clock = ManualClock::new();
+        let mut state = state(&scratch, &[("ci", "secret")]);
+        state.clock = clock.clock();
+        let metrics = Arc::clone(&state.http_metrics);
+        let router = probe_app(state);
+        let address = SocketAddr::from(([198, 51, 100, 90], 4000));
+        let malformed = |values: &[&[u8]]| {
+            let mut request = probe();
+            for value in values {
+                request.headers_mut().append(
+                    AUTHORIZATION,
+                    HeaderValue::from_bytes(value).expect("header"),
+                );
+            }
+            peer(request, address)
+        };
+        let shapes: [&[&[u8]]; 5] = [
+            &[b"Bearer secret", b"Bearer secret"],
+            &[b"Bearer"],
+            &[b"Bearer  "],
+            &[b"Bearer two words"],
+            &[b"Bearer caf\xc3\xa9"],
+        ];
+        for _ in 0..3 {
+            for shape in shapes {
+                let response = router
+                    .clone()
+                    .oneshot(malformed(shape))
+                    .await
+                    .expect("response");
+                assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{shape:?}");
+                assert_eq!(
+                    response
+                        .headers()
+                        .get(axum::http::header::WWW_AUTHENTICATE)
+                        .and_then(|value| value.to_str().ok()),
+                    Some(INVALID_REQUEST_CHALLENGE)
+                );
+                let body = json_of(response).await;
+                assert_eq!(body["code"], "ownserp.bad_request");
+                assert_eq!(body["remedy"], AUTHORIZATION_HEADER_REMEDY);
+            }
+        }
+        assert_eq!(metrics.to_json()["auth"]["lockouts"], 0);
+        assert_eq!(
+            status_of(&router, "secret", address).await,
+            StatusCode::OK,
+            "fifteen malformed headers locked nothing"
+        );
+        let missing = router
+            .clone()
+            .oneshot(peer(probe(), address))
+            .await
+            .expect("response");
+        assert_eq!(
+            missing
+                .headers()
+                .get(axum::http::header::WWW_AUTHENTICATE)
+                .and_then(|value| value.to_str().ok()),
+            Some(CHALLENGE),
+            "no token sent, so no invalid_token"
+        );
+    }
+
+    #[test]
+    fn the_unauthorized_remedy_names_the_operator_as_the_one_who_lists_tokens() {
+        assert!(UNAUTHORIZED_REMEDY.contains("the operator, who runs ownserp token list"));
     }
 
     #[test]
