@@ -131,6 +131,21 @@ log_position() {
 	[ "$output" = "ownserp-3.0.0-rc.1.cdx.json" ]
 }
 
+@test "package builds with the toolchain that rust-toolchain.toml pins" {
+	package_repository
+	local pinned="$BATS_TEST_TMPDIR/toolchains/9.9.9"
+	mkdir -p "$pinned"
+	printf '[toolchain]\nchannel = "9.9.9"\n' >"$PKG_ROOT/rust-toolchain.toml"
+	commit_all "$PKG_ROOT" pinned
+	printf '#!/bin/sh\n' >"$pinned/cargo"
+	printf '#!/bin/sh\necho "pinned dist $*" >>"$CALL_LOG"\nexec "%s/dist" "$@"\n' "$FAKE_BIN" >"$pinned/dist"
+	chmod +x "$pinned/cargo" "$pinned/dist"
+	fake_tool rustup 'printf "%s\n" "'"$pinned"'/cargo"'
+	run release_run --package
+	[ "$status" -eq 0 ]
+	grep -q '^pinned dist build ' "$CALL_LOG"
+}
+
 @test "package stops on a missing tool before the gate runs" {
 	local tool
 	for tool in dist cargo-auditable cargo-zigbuild zig zip; do
