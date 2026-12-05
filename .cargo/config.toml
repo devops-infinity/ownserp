@@ -1,5 +1,2 @@
 [resolver]
 incompatible-rust-versions = "fallback"
-
-[registry]
-global-min-publish-age = "3 days"

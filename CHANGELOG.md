@@ -183,6 +183,8 @@ The minimum supported Rust version is 1.94. Raising it is recorded in this file 
 - The container image creates group 10001 for the `ownserp` user and runs as `USER 10001:10001`.
 - The minimum supported Rust version is now 1.94, needed by the `rten` crates of the passage model.
 - Dependencies: `rten`, `rten-tensor`, `rten-text`, and `safetensors` are new, for the passage model.
+- TLS uses the `aws-lc-rs` crypto provider of `rustls`, with post-quantum key exchange, in place of the `ring` provider that `rustls` 0.23.48 deprecates. `aws-lc-rs` and `aws-lc-sys` are new.
+- Every dependency is on its newest release, and the repository no longer holds a new release back for three days before it can be locked.
 
 ### Fixed
 
