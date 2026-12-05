@@ -104,8 +104,52 @@ pub(crate) fn run(args: DoctorArgs) -> anyhow::Result<()> {
         },
         Resolved::Done(report) => report,
     };
-    let printed = print(json, &report.to_json(), &report.text_lines());
+    let skill = crate::skill::current_skill_state();
+    let passage_model = passage_model_rows();
+    let mut extra_lines = skill.text_lines();
+    extra_lines.extend(passage_model.0);
+    let lines = with_skill_lines(report.text_lines(), extra_lines);
+    let mut document = with_skill_json(report.to_json(), skill.to_json());
+    if let Value::Object(fields) = &mut document {
+        fields.insert("passageModel".to_owned(), passage_model.1);
+    }
+    let printed = print(json, &document, &lines);
     finish_after_print(report.outcome(), printed)
+}
+
+fn with_skill_lines(mut lines: Vec<String>, skill: Vec<String>) -> Vec<String> {
+    let at = lines
+        .iter()
+        .position(|line| line.starts_with("problems:"))
+        .unwrap_or(lines.len());
+    lines.splice(at..at, skill);
+    lines
+}
+
+fn passage_model_rows() -> (Vec<String>, Value) {
+    match ownserp_core::passage_model_directory() {
+        Ok(directory) => {
+            let state = ownserp_core::passage_model_state(&directory);
+            (
+                crate::passage_model::doctor_lines(&state, &directory),
+                crate::passage_model::doctor_json(&state, &directory),
+            )
+        }
+        Err(error) => (
+            vec![
+                "passage model:".to_owned(),
+                format!("  not checked; {error}"),
+            ],
+            json!({"state": "notChecked", "detail": error.to_string()}),
+        ),
+    }
+}
+
+fn with_skill_json(mut document: Value, skill: Value) -> Value {
+    if let Value::Object(fields) = &mut document {
+        fields.insert("skill".to_owned(), skill);
+    }
+    document
 }
 
 enum Resolved {
@@ -153,6 +197,13 @@ fn resolve(
     problems.extend(tokens.problems);
     warnings.extend(tokens.warnings);
     notes.extend(tokens.notes);
+    match ownserp_core::caller_policy_note(&settings) {
+        Ok(note) => notes.push(note),
+        Err(error) if settings.http() => problems.push(error.to_string()),
+        Err(error) => warnings.push(format!(
+            "{error}; serve --http refuses to start until it is fixed"
+        )),
+    }
     let key_missing = settings.api_key_source() == ApiKeySource::Missing;
     let report = Report {
         rows: settings.describe(),
@@ -656,6 +707,26 @@ mod tests {
             .expect("key row");
         assert_eq!(key["value"], "****-key");
         assert_eq!(key["setBy"], "SERPER_API_KEY");
+    }
+
+    #[test]
+    fn the_skill_rows_sit_before_the_problems_and_in_the_json_document() {
+        let report = finished(report("skill-rows", &[], Overrides::default()));
+        let skill = vec!["skill:".to_owned(), "  codex: current".to_owned()];
+        let lines = with_skill_lines(report.text_lines(), skill.clone());
+        let at = lines
+            .iter()
+            .position(|line| line == "skill:")
+            .expect("skill");
+        assert_eq!(lines.get(at + 1), skill.get(1));
+        assert!(
+            lines
+                .get(at + 2)
+                .is_some_and(|line| line.starts_with("problems:"))
+        );
+        let document = with_skill_json(report.to_json(), json!({"autoInstall": "off"}));
+        assert_eq!(document["skill"]["autoInstall"], "off");
+        assert!(document["settings"].is_array());
     }
 
     #[test]
@@ -1364,5 +1435,40 @@ mod tests {
             "a store that holds any entry is enforced: {:?}",
             report.warnings
         );
+    }
+
+    #[test]
+    fn the_caller_policy_is_a_note_when_it_reads_and_a_problem_for_http_when_it_does_not() {
+        let dir = scratch_folder("doctor", "caller-policy");
+        let store = dir.join("tokens.json");
+        let policy = dir.join("callers.json");
+        let write = |body: &str| {
+            std::fs::write(&policy, body).expect("policy");
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(&policy, std::fs::Permissions::from_mode(0o600))
+                    .expect("owner-only policy");
+            }
+        };
+        let http = |label: &str| {
+            finished(report(
+                label,
+                &[("SERPER_API_KEY", "abcdefgh-test-key"), DOCTOR_TOKEN],
+                Overrides {
+                    http: Some(true),
+                    token_store: Some(store.clone()),
+                    ..Overrides::default()
+                },
+            ))
+        };
+        write(r#"{"callers": {"ci": {"tools": ["search"], "creditsPerDay": 50}}}"#);
+        let good = http("caller-policy-good");
+        let notes = good.notes.join("\n");
+        assert!(notes.contains("callers.json: rules for 1 (ci)"), "{notes}");
+        write(r#"{"callers": {"gamma": {"callsPerDay": 5}}}"#);
+        let bad = http("caller-policy-bad");
+        let problems = bad.problems.join("\n");
+        assert!(problems.contains("gamma"), "{problems}");
     }
 }

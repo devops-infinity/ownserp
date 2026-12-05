@@ -8,8 +8,8 @@ OwnSERP serves the Serper.dev search API as MCP tools, as REST routes, and as co
 
 The workspace holds two crates.
 
-- `crates/ownserp-core` is the library. It owns the tool registry, argument checks, the Serper client, the cost table, result shaping, the response cache, the ledger, the audit line, and the stdio, HTTP, and REST servers.
-- `crates/ownserp` is the binary. It owns the command tree, terminal output, exit codes, and the setup commands: `doctor`, `config`, `audit`, `token`, `update`, `skill`, `sbom`, `mcp-config`, `completions`, and `man`.
+- `crates/ownserp-core` is the library. It owns the tool registry, argument checks, the Serper client, the cost table, result shaping, the response cache, the research run, the passage model, the ledger, the caller policy, the audit line, the client setup helpers, the search evaluation, and the stdio, HTTP, and REST servers.
+- `crates/ownserp` is the binary. It owns the command tree, terminal output, exit codes, and the setup commands: `tools`, `eval`, `doctor`, `config`, `audit`, `token`, `update`, `skill`, `passage-model`, `sbom`, `mcp-config`, `completions`, and `man`.
 
 The boundary is the central rule. Behavior lives in `ownserp-core`. The binary parses arguments, calls the library, and renders the answer. A command that needs behavior the library does not expose adds it to the library first.
 
@@ -24,38 +24,44 @@ The boundary is the central rule. Behavior lives in `ownserp-core`. The binary p
 
 ### Tools and the registry
 
-- `tools/specs.rs` holds `SPECS`, the one list of the 18 tools: name, title, description, kind, an optional Serper endpoint, and the output schema. A longer timeout, such as the 90 seconds of `resolve`, comes from the endpoint. `enabled_specs` drops `batch` unless `enable_batch` is on, and `free` marks the tools that cost nothing.
-- `tools/args.rs` holds one argument struct per tool kind. Each uses camelCase names and refuses unknown fields. Each builds the body Serper receives and checks every bound.
+- `tools/specs.rs` holds `SPECS`, the one list of the 19 tools: name, title, description, kind, an optional Serper endpoint, the output schema, and an example argument object that a test checks against the tool's own arguments. A longer timeout, such as the 90 seconds of `resolve`, comes from the endpoint, and `research` gets 4 times the configured timeout. `enabled_specs` drops `batch` unless `enable_batch` is on and every tool `allowed_tools` leaves out, and `free` marks the tools that cost nothing.
+- `tools/args.rs` holds one argument struct per tool kind. Each uses camelCase names and refuses unknown fields. Each builds the body Serper receives and checks every bound. The query-shaping arguments compile into operators on `q` here, and `ScrapeArgs::window` turns `maxChars` and `offset` into the page window.
 - `tools/mod.rs` builds the MCP `Tool` list from `SPECS`: input schema, output schema, title, and annotations.
-- `tools/call/` runs one call: it checks the arguments, reads the cache, reserves the budget, calls Serper, resolves redirect links, shapes the result, and records the ledger row. Each ledger read and write runs on a blocking thread, off the async runtime.
-- `tools/recovery.rs` builds the typed `nextCalls` that a failed call carries.
+- `tools/call/` runs one call: it checks the arguments, reads the cache, reserves the budget, calls Serper, resolves redirect links, shapes the result, adds its notes, and records the ledger row. Each ledger read and write runs on a blocking thread, off the async runtime. `tools/call/research.rs` runs a research plan: each search angle and page read goes through the same search and scrape paths, so each is reserved and recorded on its own, and a budget refusal or a short deadline stops the run with what it gathered.
+- `tools/research/` plans and judges a research run: `routing.rs` picks the lead angle from the question words, `sources.rs` merges results by URL and picks the pages to read, at most 2 per host, `passages.rs` splits each read page into passages, keeps those that share words with the question, and ranks up to 16 of them with the passage model, or by the words they share when the model is missing or fails, and `verdict.rs` sets the verdict and the next calls.
+- `passage_model/` holds the local passage model, `cross-encoder/ettin-reranker-32m-v1`, run through `rten`. `files.rs` pins each model file by URL, size, and SHA-256, reports its state, and downloads and verifies the files for `passage-model sync`. `mod.rs` loads the verified files once per process on a blocking thread, scores at most 2 calls at a time, and stops on a cancel or after its time budget. `tokens.rs` builds the paired question and passage tokens with `rten-text`, and `head.rs` reads the scoring layers from `safetensors` files and turns the network output into one score per passage. The server never downloads the model.
+- `tools/progress.rs` carries a progress sink into a running call, so `batch` reports each finished query.
+- `tools/recovery.rs` builds the typed `nextCalls` that a failed call carries, including the same call with `afterSecs` when the failure was not billed.
 - `projection/` shapes each Serper answer into the `minimal`, `standard`, or `full` result, caps text, and sanitizes every string.
-- `response.rs` holds the result types, including the `cost` object.
+- `response.rs` holds the result types, including the `cost` object, the research output, and the `notes` list. `NOTE_CODES` is the registry of note codes.
 - `types.rs` holds the shared value types: `PackTier`, `TimeFilter`, `Preset`, `TextMode`, `MapViewport`, and `LocationQuery`.
 
 ### Serper client and cost
 
 - `client.rs` is the HTTP client. It connects directly and ignores every proxy setting, attaches `X-API-KEY` only for the three Serper hosts and loopback, retries a failed connection, retries a 5xx answer only on a `GET`, scrubs the key from upstream text, and caps an answer at 4 MiB.
 - `cost.rs` maps each endpoint to its host, path, and price, and turns credits into dollars by pack.
-- `cache.rs` is the in-memory response cache. Identical calls in flight at the same time share one upstream call.
+- `cache.rs` is the in-memory response cache. Identical calls in flight at the same time share one upstream call. The same type backs the scrape cache, which keeps each page read for 600 seconds so an `offset` read costs nothing.
 
 ### Ledger, audit, and the arguments key
 
 - `ledger/` writes `calls.jsonl`: one JSON row per call, chained by SHA-256, under a file lock. It reserves credits against the session budget and shares each process's held credits through `calls.reservations.jsonl` under the same lock (`ledger/reservations.rs`). `BudgetView` is the one count that the reservation check, the `usage` tool, and `/metrics` share, and it names the cause of a refusal. `ledger/inner.rs` queues a row when a write fails, reads the chain again after a failed write, writes an expired claim of another process once as an `abandoned` row and lost rows as one `rows_lost` marker that carries their credits, and heals itself once a write works again. `ledger/chain.rs` reads the chain again from the start when the file was shortened, or rewritten past the part already read, in place, and leaves `abandoned` and marker rows out of the call count. `ledger/maintenance.rs` rotates, recording expired claims into the archived chain, verifies, inspects, and removes ledger files, inspects the reservation file, and clears it under the lock.
 - `hash_key.rs` creates and checks `args.key` inside the ledger directory. On Unix it refuses a key that the user running ownserp does not own, read through `rustix`. The ledger stores an HMAC of the arguments under that key, never the arguments.
 - `audit.rs` writes the `ownserp::audit` log line for every tool call: surface, caller, tool, outcome, duration, and argument names.
-- `trace.rs` reads a W3C `traceparent` header and carries its trace id into the audit line.
+- `trace.rs` parses a W3C `traceparent`, taken from the request `_meta` or else the HTTP header, carries its trace id into the audit line, and builds the child `traceparent` with a new span id that a tool result echoes.
+- `caller_policy.rs` reads `callers.json` beside the token store: each bearer token name's allowed tools and its calls per minute, calls per day, and credits per day. It checks every entry against the token names and the tool registry, reloads a changed file at most once a second, and counts the windows in memory per process.
 - `token_store/` owns the managed bearer tokens. `mod.rs` makes a token as `ownserp_<id>_<secret>` from `getrandom`, keeps only its SHA-256 hash, and checks a presented token by id and hash in constant time, comparing against a dummy for an unknown id. `file.rs` reads `tokens.json` through the same private-file checks as the bearer token file, refuses a folder others can write, and writes under a lock file through a synced temporary file and a rename. `live.rs` holds the copy the HTTP server uses and reloads it when the file's identity changes, at most once a second, keeping the last good copy when a reload fails.
 - `utc.rs` formats and parses the RFC 3339 UTC times the token store and `ownserp sbom` write.
 
 ### Serving
 
-- `server/mod.rs` holds `OwnserpHandler`, the MCP handler shared by every transport. At startup it builds the handler on a blocking thread, which opens the ledger, loads the arguments key, and loads the TLS roots, and at shutdown it writes the ledger rows still queued. It lists tools, prompts, and the skill resource, gives each call its deadline, and runs each call in its own task, so a client that drops the connection cancels the call and its ledger row is still written. An unknown or disabled tool is refused before the call starts.
-- `server/stdio.rs` serves MCP over standard input and output.
+- `server/mod.rs` holds `OwnserpHandler`, the MCP handler shared by every transport. At startup it builds the handler on a blocking thread, which opens the ledger, loads the arguments key, and loads the TLS roots, and at shutdown it writes the ledger rows still queued. It builds the server instructions and the server info from `SPECS`, lists tools, prompts, and the skill resource, filters the tool list by the caller policy, completes prompt arguments, gives each call its deadline, forwards progress notifications, echoes the `traceparent`, and runs each call in its own task, so a client that drops the connection cancels the call and its ledger row is still written. An unknown or disabled tool is refused before the call starts, and an unknown method answers `-32601`.
+- `server/tasks.rs` runs `batch`, `scrape`, `resolve`, and `research` as MCP tasks for a client that declares the extension: a 1 hour keep time, a 2 second poll interval, caps on running and kept tasks per server and per caller, and tasks visible only to the caller that started them.
+- `server/skills.rs` serves the skill through the MCP skills extension and the `skill://ownserp` directory read.
+- `server/stdio.rs` serves MCP over standard input and output. It screens each input line first and answers a line that is not JSON, or one over 16 MiB, with `-32700`.
 - `server/http/` serves Streamable HTTP: connection limits, the header timer, Host and Origin checks, bearer tokens from the live token store and the static sources, the `require_token` rule, and lockout keyed on the TCP peer address, the in-flight gate, the health routes, `/metrics`, security headers, and graceful shutdown.
-- `server/rest.rs` serves `/v1/<tool>`, `/v1/tools`, and `/v1/openapi.json`, and turns an error into an RFC 9457 problem body through `STATUS_TABLE`.
-- `server/openapi.rs` builds the OpenAPI 3.1.1 document from the enabled tools.
-- `prompts.rs` holds the three MCP prompts: `find_sources`, `local_business_lookup`, and `check_budget`.
+- `server/rest.rs` serves `/v1/<tool>`, `/v1/tools`, `/v1/tools/{name}`, `/v1/capabilities`, `/v1/skill`, and `/v1/openapi.json`. It reads `GET` query parameters for `locations` and `resolve`, refuses a body that is not plain JSON with `415`, picks JSON or the text summary from `Accept`, and turns an error into an RFC 9457 problem body through `STATUS_TABLE`, with `Retry-After` on a retryable `429` or `503`.
+- `server/openapi.rs` builds the OpenAPI 3.1.1 document from the tools a caller may call, with one example body per tool.
+- `prompts.rs` holds the three MCP prompts, `find_sources`, `local_business_lookup`, and `check_budget`, and completes the `family` argument of `find_sources`.
 - `skill.rs` embeds `skill/SKILL.md` and serves it as the resource `skill://ownserp/SKILL.md`.
 
 ### Configuration and errors
@@ -64,17 +70,21 @@ The boundary is the central rule. Behavior lives in `ownserp-core`. The binary p
 - `fs_read.rs` reads a file up to a size cap, for the profile, the bearer token file, the token store, and the reservation file.
 - `error.rs` holds the one `Error` type: its `ownserp.*` code, its remedy, whether it is retryable, and its JSON body. `ERROR_CODES` lists every code, and the tests of `STATUS_TABLE` and `exit.rs` check that each one has a REST status and an exit code.
 - `update.rs` asks GitHub for the latest release over a direct connection and names the upgrade command for this install.
+- `client_setup/` knows the client folders and config files: the skills folder of each client, the skill copy and the build record beside it, the `skill-auto-install` switch file, and the JSON and TOML merges behind `mcp-config --write`.
+- `eval.rs` loads a golden file of search cases, plans their credits, runs each case through the handler, and scores hit rate, recall, reciprocal rank, freshness, and latency.
 
 ### The binary
 
-- `tool.rs` builds one command per tool from the registry, turns flags or `--args` into arguments, prints the result or the error body, and flushes the ledger before it returns, or for up to 2 seconds after a second stop signal.
-- `doctor.rs` prints every setting, lists every problem `serve` would raise, checks the ledger, the reservation file, `args.key`, and the token store, and probes the Serper API.
+- `tool.rs` builds one command per tool from the registry, merges `--args` with the flags, which win, prints the result or the error body, prints a refused command line as a JSON error body, and flushes the ledger before it returns, or for up to 2 seconds after a second stop signal. It also prints `ownserp tools`.
+- `eval.rs` runs `ownserp eval` and maps a missed threshold to exit 1.
+- `doctor.rs` prints every setting, lists every problem `serve` would raise, checks the ledger, the reservation file, `args.key`, the token store, and the caller policy, shows the skill switch and copies and the passage model state, and probes the Serper API.
 - `config.rs` stores, shows, and removes the API key in the OS keychain.
 - `audit.rs` runs `audit verify`, `audit rotate`, `audit remove`, and `audit clear-reservations`.
 - `token.rs` runs `token create`, `token list`, `token revoke`, and `token remove` against the token store, and prints a new token once.
-- `skill.rs` prints the skill or installs it into a skill folder.
+- `skill.rs` prints the skill, installs it into a client's skills folder, sets the auto install switch, and runs the install that `serve` starts with.
+- `passage_model.rs` runs `passage-model sync`, with `--dry-run`, and `passage-model status`, and renders the passage model row of `doctor`.
 - `sbom.rs` writes a CycloneDX bill of materials from `Cargo.lock`.
-- `mcp_config.rs` prints the client entry for eight MCP clients.
+- `mcp_config.rs` prints the client entry for eight MCP clients, or merges it into the config file of four of them.
 - `update.rs` prints the answer of the update check.
 - `output.rs` prints lines and JSON, and treats a closed pipe as success.
 - `exit.rs` maps each error code to an exit code through one table, and its test checks every code in `ERROR_CODES`. A refused setup command, such as `config set-api-key` with a terminal on standard input, exits with the usage code 2.
@@ -95,7 +105,7 @@ The boundary is the central rule. Behavior lives in `ownserp-core`. The binary p
 
 ### Errors
 
-`Error::to_json()` gives the body every surface shares: `code`, `message`, `remedy`, `isRetryable`, and `retryAfterSecs` when a wait is known. A failed tool call adds `nextCalls` when a next step is known. MCP returns that body as `structuredContent` with `isError: true`. REST wraps it in an RFC 9457 problem body with the status from `STATUS_TABLE`. The command line prints it on standard error and exits with the code from `exit.rs`. Messages pass a path redactor, so a client sees a file name and not a full path, and ledger and key errors are built with the file name alone.
+`Error::to_json()` gives the body every surface shares: `code`, `message`, `remedy`, `isRetryable`, `retryAfterSecs` when a wait is known, and `upstreamStatus` for a Serper error status. A failed tool call adds `nextCalls` when a next step is known. MCP returns that body as `structuredContent` with `isError: true`. REST wraps it in an RFC 9457 problem body with the status from `STATUS_TABLE`. The command line prints it on standard error and exits with the code from `exit.rs`. Messages pass a path redactor, so a client sees a file name and not a full path, and ledger and key errors are built with the file name alone.
 
 ### Configuration
 
@@ -105,7 +115,7 @@ The boundary is the central rule. Behavior lives in `ownserp-core`. The binary p
 
 - `tools/verify.sh` is the gate. It runs formatting, a workspace check, Clippy at `-D warnings`, the tests, the MSRV check, a `cargo semver-checks` comparison of `ownserp-core` with its last crates.io release, an 80 percent line coverage floor, the doc tests, rustdoc at `-D warnings`, the shell checks, the Bats tests, `ruff` and `ruff format` on the Python helpers, `cargo audit`, `cargo deny`, `cargo machete`, and two Gitleaks scans.
 - HTTP behavior is tested against `wiremock`. The contract test keeps an `insta` snapshot. `proptest` covers the ledger chain and the text sanitizer.
-- `tests/docs_match_code.rs` checks that the settings, error codes, and tool names in the docs match the code.
+- `tests/docs_match_code.rs` checks that the settings, error codes, note codes, and tool names in the docs match the code.
 - `tests/skill.rs` checks that the skill names every tool and only codes the server returns.
 
 ### Releases

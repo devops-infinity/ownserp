@@ -3,6 +3,7 @@ mod arguments;
 mod batch;
 mod pages;
 mod record;
+mod research;
 mod search;
 
 use std::time::Instant;
@@ -12,14 +13,14 @@ use secrecy::SecretBox;
 use serde_json::{Map, Value};
 use tokio_util::sync::CancellationToken;
 
-use crate::cache::ResponseCache;
+use crate::cache::{ResponseCache, SCRAPE_CACHE_MAX_BYTES, SCRAPE_CACHE_TTL_SECS};
 use crate::client::SerperClient;
 use crate::config::Settings;
 use crate::cost::Endpoint;
 use crate::error::{Error, Result};
 use crate::ledger::Ledger;
 use crate::text;
-use crate::tools::args::{AutocompleteArgs, SearchArgs};
+use crate::tools::args::{AutocompleteArgs, PlainSearchArgs, SearchArgs};
 use crate::tools::recovery;
 use crate::tools::specs::{self, ToolKind};
 
@@ -31,6 +32,7 @@ pub struct ToolContext {
     pub(crate) settings: Settings,
     pub(crate) ledger: Ledger,
     pub(crate) cache: ResponseCache,
+    pub(crate) scrape_cache: ResponseCache,
     hash_key: SecretBox<[u8; 32]>,
 }
 
@@ -60,12 +62,14 @@ impl ToolContext {
     fn assemble(settings: Settings, client: SerperClient) -> Result<Self> {
         let ledger = Ledger::open(crate::ledger::ledger_file_path(settings.ledger_dir()))?;
         let cache = ResponseCache::new(settings.cache_ttl_secs(), settings.cache_max_bytes());
+        let scrape_cache = ResponseCache::new(SCRAPE_CACHE_TTL_SECS, SCRAPE_CACHE_MAX_BYTES);
         let hash_key = crate::hash_key::load_hash_key(settings.ledger_dir())?;
         Ok(Self {
             client,
             settings,
             ledger,
             cache,
+            scrape_cache,
             hash_key,
         })
     }
@@ -79,6 +83,7 @@ impl std::fmt::Debug for ToolContext {
             .field("settings", &self.settings)
             .field("ledger", &self.ledger)
             .field("cache", &self.cache)
+            .field("scrape_cache", &self.scrape_cache)
             .field("hash_key", &"<redacted>")
             .finish()
     }
@@ -108,7 +113,11 @@ pub async fn call(
 fn error_body(tool_name: &str, arguments: Option<&Map<String, Value>>, error: &Error) -> Value {
     let mut body = error.to_json();
     let next_calls = specs::find(tool_name)
-        .map(|spec| recovery::next_calls(spec, arguments, error))
+        .map(|spec| {
+            let mut calls = recovery::next_calls(spec, arguments, error);
+            calls.extend(recovery::retry_call(spec, arguments, error));
+            calls
+        })
         .unwrap_or_default();
     if !next_calls.is_empty()
         && let Some(object) = body.as_object_mut()
@@ -137,9 +146,7 @@ async fn dispatch(
             name: text::tool_label(tool_name),
         });
     };
-    if let Some(switch) = specs::switch(spec)
-        && !specs::enabled(spec, &ctx.settings)
-    {
+    if let Some(switch) = ctx.settings.disabled_by(spec.name, specs::switch(spec)) {
         return Err(Error::ToolDisabled {
             name: tool_name.to_owned(),
             switch,
@@ -154,7 +161,12 @@ async fn dispatch(
             let endpoint = spec.endpoint.ok_or_else(|| {
                 Error::Config(format!("tool {} has no upstream endpoint", spec.name))
             })?;
-            search::search_from_args(ctx, endpoint, parse(arguments)?, deadline, cancellation).await
+            let args = if spec.takes_query_operators() {
+                parse::<SearchArgs>(arguments)?
+            } else {
+                SearchArgs::from(parse::<PlainSearchArgs>(arguments)?)
+            };
+            search::search_from_args(ctx, endpoint, args, deadline, cancellation).await
         }
         ToolKind::Autocomplete => {
             let args = SearchArgs::from(parse::<AutocompleteArgs>(arguments)?);
@@ -169,6 +181,10 @@ async fn dispatch(
         ToolKind::Batch => {
             batch::reject_oversized_queries(arguments)?;
             batch::batch(ctx, parse(arguments)?, cancellation).await
+        }
+        ToolKind::Research => {
+            let args = parse(arguments)?;
+            research::research(ctx, args, arguments, deadline, cancellation).await
         }
         ToolKind::Status => account::status(ctx, parse(arguments)?, cancellation).await,
         ToolKind::Usage => account::usage(ctx, parse(arguments)?, cancellation).await,
@@ -210,6 +226,44 @@ mod tests {
         );
         let plain = error_body("search", None, &Error::InvalidArgs("q".to_owned()));
         assert!(plain.get("nextCalls").is_none());
+    }
+
+    fn retry_entry(body: &Value) -> Option<&Value> {
+        body.get("nextCalls")
+            .and_then(Value::as_array)
+            .and_then(|calls| calls.iter().find(|call| call.get("afterSecs").is_some()))
+    }
+
+    #[test]
+    fn only_an_unbilled_upstream_failure_carries_a_timed_retry() {
+        let arguments = serde_json::json!({"q": "cats"});
+        let upstream = |status| Error::Upstream {
+            status,
+            message: String::new(),
+        };
+        let unavailable = error_body("search", arguments.as_object(), &upstream(503));
+        let retry = retry_entry(&unavailable).expect("a 503 carries a retry");
+        assert_eq!(retry.get("tool").and_then(Value::as_str), Some("search"));
+        assert_eq!(retry.get("arguments"), Some(&arguments));
+        assert!(retry.get("afterSecs").and_then(Value::as_u64).is_some());
+        assert_eq!(
+            unavailable
+                .pointer("/nextCalls/0/tool")
+                .and_then(Value::as_str),
+            Some("status"),
+            "the free status check still comes first"
+        );
+        let gateway = error_body("search", arguments.as_object(), &upstream(502));
+        assert!(retry_entry(&gateway).is_none(), "{gateway}");
+        assert_eq!(
+            gateway.pointer("/nextCalls/0/tool").and_then(Value::as_str),
+            Some("usage"),
+            "a billed failure keeps usage before status"
+        );
+        assert_eq!(
+            gateway.get("upstreamStatus").and_then(Value::as_u64),
+            Some(502)
+        );
     }
 
     #[tokio::test(flavor = "current_thread")]

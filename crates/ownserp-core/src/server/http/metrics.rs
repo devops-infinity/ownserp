@@ -273,8 +273,11 @@ fn route_label(path: &str) -> String {
         | "/readyz"
         | "/metrics"
         | rest::TOOLS_PATH
-        | rest::OPENAPI_PATH => path.to_owned(),
+        | rest::OPENAPI_PATH
+        | rest::CAPABILITIES_PATH
+        | rest::SKILL_PATH => path.to_owned(),
         rest::REST_PREFIX => unknown(),
+        _ if names_one_tool(path) => rest::TOOL_PATH.to_owned(),
         _ => match path
             .strip_prefix(rest::REST_PREFIX)
             .and_then(|rest| rest.strip_prefix('/'))
@@ -285,6 +288,12 @@ fn route_label(path: &str) -> String {
             None => "mcp".to_owned(),
         },
     }
+}
+
+fn names_one_tool(path: &str) -> bool {
+    path.strip_prefix(rest::TOOLS_PATH)
+        .and_then(|rest| rest.strip_prefix('/'))
+        .is_some_and(|name| !name.is_empty() && !name.contains('/'))
 }
 
 pub(super) async fn track_route(
@@ -561,6 +570,16 @@ mod tests {
         assert_eq!(route_label("/v1/a/b"), "/v1/unknown");
         assert_eq!(route_label("/mcp"), "mcp");
         assert_eq!(route_label("/anything"), "mcp");
+    }
+
+    #[test]
+    fn the_capability_skill_and_single_tool_routes_get_their_own_labels() {
+        assert_eq!(route_label("/v1/capabilities"), "/v1/capabilities");
+        assert_eq!(route_label("/v1/skill"), "/v1/skill");
+        assert_eq!(route_label("/v1/tools/search"), "/v1/tools/{name}");
+        assert_eq!(route_label("/v1/tools/no_such_tool"), "/v1/tools/{name}");
+        assert_eq!(route_label("/v1/tools/"), "/v1/unknown");
+        assert_eq!(route_label("/v1/tools/a/b"), "/v1/unknown");
     }
 
     #[tokio::test]

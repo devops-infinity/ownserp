@@ -213,7 +213,7 @@ async fn resources_list_and_read_serve_the_skill() {
             json!({"uri": "skill://ownserp/other.md"}),
         )
         .await;
-    assert_eq!(missing["error"]["code"], -32602);
+    assert_eq!(missing["error"]["code"], -32002);
 }
 
 #[tokio::test]

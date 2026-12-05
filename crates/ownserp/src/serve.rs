@@ -13,6 +13,7 @@ pub(crate) fn run(args: ServeArgs) -> anyhow::Result<()> {
             "--bind is ignored because the transport is stdio; pass --http to serve Streamable HTTP"
         );
     }
+    crate::skill::auto_install_on_serve();
     let runtime = if http {
         runtime::multi_thread()?
     } else {

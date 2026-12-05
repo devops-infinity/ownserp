@@ -16,7 +16,7 @@ This document covers the OwnSERP server as shipped in this repository. It states
 ## Actors and boundaries
 
 - The MCP client and its model, trusted to send requests, not trusted to send safe content.
-- HTTP callers, over MCP or the REST API under `/v1`, each identified by the name of the token it sends. A caller with a valid token is trusted to spend credits within the server's limits.
+- HTTP callers, over MCP or the REST API under `/v1`, each identified by the name of the token it sends. A caller with a valid token is trusted to spend credits within the server's limits and its own entry in `callers.json`.
 - Anyone who can reach the HTTP port without a token. They reach only `/healthz`, `/startupz`, and `/readyz`.
 - The network between HTTP clients and the server. The server speaks plain HTTP and is reached directly, so this network is trusted only when it is loopback or a private network that admits trusted clients alone.
 - The open web, reached only through Serper. Everything it returns is untrusted.
@@ -31,7 +31,7 @@ The server crosses four boundaries: client to server over stdio, or directly ove
 
 ### Hidden tools
 
-Control: `tools/list` omits `batch` while it is disabled, and a call to that name is refused with `ownserp.tool_disabled`, naming `enable_batch`, over MCP, REST, and the command line. Any other name outside the catalog is refused with `ownserp.tool_not_found`. Residual risk: none known.
+Control: `tools/list` omits `batch` while it is disabled and every tool `allowed_tools` leaves out, and a call to such a tool is refused with `ownserp.tool_disabled`, naming the setting, over MCP, REST, and the command line. Over HTTP, a bearer token that `callers.json` limits sees only its own tools in `tools/list`, `GET /v1/tools`, the capabilities, and the OpenAPI document, and a call to another tool is refused with `ownserp.caller_refused`. Any other name outside the catalog is refused with `ownserp.tool_not_found`. Residual risk: none known.
 
 ### Prompt injection through results
 
@@ -59,7 +59,7 @@ Control: `/healthz`, `/startupz`, and `/readyz` need no token and skip the Host 
 
 ### Direct connections
 
-Control: clients connect straight to the server, and the server connects straight to Serper and GitHub. The outbound HTTP clients ignore `HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY`, `NO_PROXY`, and the system proxy settings, so an environment variable cannot route the API key or the queries through another host. Inbound, the TCP peer address is the client address for the lockout, the rate limit, the connection cap, and the audit log, and no forwarding header is read. Residual risk: clients that share one address, such as several agents behind one NAT, share one lockout, one connection cap, and, without tokens, one rate bucket.
+Control: clients connect straight to the server, and the server connects straight to Serper and GitHub. The outbound HTTP clients ignore `HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY`, `NO_PROXY`, and the system proxy settings, so an environment variable cannot route the API key or the queries through another host. `ownserp passage-model sync` connects straight to huggingface.co the same way and saves a model file only when its pinned size and SHA-256 match, so a changed or swapped file is refused; the server itself never downloads the model. Inbound, the TCP peer address is the client address for the lockout, the rate limit, the connection cap, and the audit log, and no forwarding header is read. Residual risk: clients that share one address, such as several agents behind one NAT, share one lockout, one connection cap, and, without tokens, one rate bucket.
 
 ### The profile file
 
@@ -89,7 +89,7 @@ Why the chain is not keyed: the hash chain detects accidental damage and any edi
 
 ### Files the commands write
 
-Control: `ownserp skill install` writes `SKILL.md` owner-only through a temporary file and a rename, refuses a path that is a link or not a regular file, and replaces a file with other content only with `--force`. `ownserp sbom --output` writes the same way with mode 0644 and replaces an existing file only with `--force`. `ownserp audit rotate` renames the ledger beside itself and deletes nothing. `ownserp audit remove` deletes only `calls.jsonl`, `calls-*.jsonl` archives, `calls.reservations.jsonl` and `calls.reservations.jsonl.tmp`, `args.key`, `args.key.lock`, and temporary key files named exactly `args.key.<pid>-<16 hex digits>` in the ledger directory, and only with `--yes`; a file such as `args.key.old` is kept. The key loader sweeps only those exact temporary names too. It also removes `args.key.lock` once the key exists. `ownserp audit clear-reservations` deletes only `calls.reservations.jsonl` and its `.tmp` file beside the ledger, and only with `--yes`. Both take the ledger lock first and delete nothing while a running process holds it. Without `--yes` each lists the files and exits 2. `ownserp doctor` writes one probe file to test the ledger folder and warns, naming it, when it cannot remove it. Residual risk: `--dir` and `--output` write wherever the operator points them.
+Control: `ownserp skill install` writes `SKILL.md` owner-only through a temporary file and a rename, refuses a path that is a link or not a regular file, and replaces a file with other content only with `--force`. `ownserp serve` runs the same install at startup into the user skills folder of each client whose folder exists under the home folder, replaces a copy that differs from its build, never replaces a copy a newer build recorded, and writes nothing once `ownserp skill auto-install off` is set. `ownserp sbom --output` writes the same way with mode 0644 and replaces an existing file only with `--force`. `ownserp audit rotate` renames the ledger beside itself and deletes nothing. `ownserp audit remove` deletes only `calls.jsonl`, `calls-*.jsonl` archives, `calls.reservations.jsonl` and `calls.reservations.jsonl.tmp`, `args.key`, `args.key.lock`, and temporary key files named exactly `args.key.<pid>-<16 hex digits>` in the ledger directory, and only with `--yes`; a file such as `args.key.old` is kept. The key loader sweeps only those exact temporary names too. It also removes `args.key.lock` once the key exists. `ownserp audit clear-reservations` deletes only `calls.reservations.jsonl` and its `.tmp` file beside the ledger, and only with `--yes`. Both take the ledger lock first and delete nothing while a running process holds it. Without `--yes` each lists the files and exits 2. `ownserp doctor` writes one probe file to test the ledger folder and warns, naming it, when it cannot remove it. Residual risk: `--to` and `--output` write wherever the operator points them, and while auto install is on, `serve` replaces a hand-edited skill copy in a client folder.
 
 ### Oversized or malformed upstream data
 
@@ -123,7 +123,7 @@ Control: errors carry a stable code, a short message, and a remedy. An upstream 
 
 ## Residual risks
 
-- No spending cap is set by default on stdio or a plain loopback bind, and every token on one server shares one budget. A server that callers beyond this machine reach (a bind beyond loopback or an outside allowed host) must have a session budget, but its per-call ceiling stays optional.
+- No spending cap is set by default on stdio or a plain loopback bind, and every token on one server shares one budget. `creditsPerDay` in `callers.json` caps one token's spend per server process, but the windows live in memory, so they start again when the process restarts and two servers on one ledger count apart. A server that callers beyond this machine reach (a bind beyond loopback or an outside allowed host) must have a session budget, but its per-call ceiling stays optional.
 - The ledger chain is not keyed, so a local writer can rewrite it without detection.
 - Any valid token can read every caller's counts in `/metrics`.
 - The server has no TLS. Bearer tokens, queries, and results cross the network in clear text, so it must be bound to loopback or to a private network that only trusted clients reach. `ownserp mcp-config --url` and `tools/smoke.sh` send a token over plain `http://` only to a loopback address or a private IP literal (`10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`, `169.254.0.0/16`, `fc00::/7`, `fe80::/10`) and refuse every hostname but `localhost`, but they cannot tell whether that private network admits only trusted clients.

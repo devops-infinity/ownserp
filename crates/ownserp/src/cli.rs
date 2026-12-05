@@ -1,8 +1,10 @@
+use std::ffi::OsString;
 use std::path::PathBuf;
 
 use clap::builder::{PossibleValuesParser, TypedValueParser};
+use clap::error::ErrorKind;
 use clap::{ArgMatches, Args, CommandFactory, FromArgMatches, Parser, Subcommand};
-use ownserp_core::{Overrides, PackTier};
+use ownserp_core::{EvalThresholds, Overrides, PackTier};
 
 pub(crate) const PROFILE_HELP: &str = "Path to a TOML profile file";
 pub(crate) const LEDGER_DIR_HELP: &str = "Directory that holds the call ledger";
@@ -61,8 +63,45 @@ pub(crate) fn command() -> anyhow::Result<clap::Command> {
     Ok(command)
 }
 
+fn subcommand_word(words: &[OsString]) -> Option<&str> {
+    let mut rest = words.iter().skip(1);
+    while let Some(word) = rest.next() {
+        let word = word.to_str()?;
+        if word == "--log-level" {
+            let _ = rest.next();
+        } else if !word.starts_with('-') {
+            return Some(word);
+        }
+    }
+    None
+}
+
+fn clap_message(error: &clap::Error) -> String {
+    let text = error.to_string();
+    let lines: Vec<&str> = text
+        .lines()
+        .take_while(|line| !line.trim().is_empty())
+        .map(str::trim)
+        .collect();
+    let joined = lines.join(" ");
+    joined.strip_prefix("error: ").unwrap_or(&joined).to_owned()
+}
+
+fn is_tool_refusal(error: &clap::Error, words: &[OsString]) -> bool {
+    error.use_stderr()
+        && error.kind() != ErrorKind::DisplayHelpOnMissingArgumentOrSubcommand
+        && subcommand_word(words).is_some_and(crate::tool::is_tool)
+}
+
 pub(crate) fn parse() -> anyhow::Result<Invocation> {
-    let matches = command()?.get_matches();
+    let words: Vec<OsString> = std::env::args_os().collect();
+    let matches = match command()?.try_get_matches_from(&words) {
+        Ok(matches) => matches,
+        Err(error) if is_tool_refusal(&error, &words) => {
+            return Err(crate::tool::refusal(&clap_message(&error)));
+        }
+        Err(error) => error.exit(),
+    };
     if let Some((name, subcommand)) = matches.subcommand()
         && crate::tool::is_tool(name)
     {
@@ -143,6 +182,15 @@ pub(crate) enum Command {
     #[command(about = "Serve the MCP tools over stdio, or over Streamable HTTP with --http")]
     Serve(ServeArgs),
     #[command(
+        about = "List every enabled tool with its flags, value types, REST route, price, and input schema"
+    )]
+    Tools(ToolsArgs),
+    #[command(
+        about = "Score search quality against a golden file of queries and expected results",
+        long_about = "Score search quality against a golden file of queries and expected results. Every case is a paid call that is reserved against the budget and written to the ledger like a tool command. The command refuses to start when the credits the cases plan pass --max-credits, and exits 1 when a threshold is missed."
+    )]
+    Eval(EvalArgs),
+    #[command(
         about = "Print every resolved setting with its source, list every problem, and probe the Serper API"
     )]
     Doctor(DoctorArgs),
@@ -189,6 +237,10 @@ pub(crate) enum Command {
     Sbom(crate::sbom::SbomArgs),
     #[command(about = "Print the MCP server entry for a client, in that client's config format")]
     McpConfig(crate::mcp_config::McpConfigArgs),
+    #[command(
+        about = "Download or check the local passage model that research uses to pick passages"
+    )]
+    PassageModel(crate::passage_model::PassageModelArgs),
 }
 
 #[derive(Debug, Default, Args)]
@@ -205,6 +257,89 @@ impl PathArgs {
             profile: self.profile,
             ledger_dir: self.ledger_dir,
             ..Overrides::default()
+        }
+    }
+}
+
+#[derive(Debug, Args)]
+pub(crate) struct ToolsArgs {
+    #[arg(long, value_name = "PATH", help = PROFILE_HELP)]
+    pub(crate) profile: Option<PathBuf>,
+    #[arg(long, help = JSON_HELP)]
+    pub(crate) json: bool,
+}
+
+fn parse_rate(raw: &str) -> Result<f64, String> {
+    let rate: f64 = raw.parse().map_err(|_| format!("{raw} is not a number"))?;
+    if (0.0..=1.0).contains(&rate) {
+        Ok(rate)
+    } else {
+        Err(format!("{raw} is outside 0 to 1"))
+    }
+}
+
+#[derive(Debug, Args)]
+pub(crate) struct EvalArgs {
+    #[arg(
+        long = "file",
+        value_name = "PATH",
+        help = "Golden file: a JSON array of cases, each with a query and expectUrls or expectHosts"
+    )]
+    pub(crate) file: PathBuf,
+    #[arg(
+        long = "max-credits",
+        value_name = "CREDITS",
+        help = "Refuse to start when the cases plan to spend more than this many credits"
+    )]
+    pub(crate) max_credits: u64,
+    #[arg(
+        long = "min-hit-rate",
+        value_name = "RATE",
+        value_parser = parse_rate,
+        help = "Exit 1 when the hit rate is below this, from 0 to 1"
+    )]
+    pub(crate) min_hit_rate: Option<f64>,
+    #[arg(
+        long = "min-recall",
+        value_name = "RATE",
+        value_parser = parse_rate,
+        help = "Exit 1 when the mean recall is below this, from 0 to 1"
+    )]
+    pub(crate) min_recall: Option<f64>,
+    #[arg(
+        long = "min-reciprocal-rank",
+        value_name = "RATE",
+        value_parser = parse_rate,
+        help = "Exit 1 when the mean reciprocal rank is below this, from 0 to 1"
+    )]
+    pub(crate) min_reciprocal_rank: Option<f64>,
+    #[arg(
+        long = "min-freshness",
+        value_name = "RATE",
+        value_parser = parse_rate,
+        help = "Exit 1 when the mean share of dated results within maxAgeDays is below this, from 0 to 1"
+    )]
+    pub(crate) min_freshness: Option<f64>,
+    #[arg(
+        long = "max-p95-ms",
+        value_name = "MS",
+        help = "Exit 1 when the 95th percentile call latency passes this many milliseconds"
+    )]
+    pub(crate) max_p95_ms: Option<u64>,
+    #[command(flatten)]
+    pub(crate) paths: PathArgs,
+    #[arg(long, help = JSON_HELP)]
+    pub(crate) json: bool,
+}
+
+impl EvalArgs {
+    pub(crate) const fn thresholds(&self) -> EvalThresholds {
+        EvalThresholds {
+            min_hit_rate: self.min_hit_rate,
+            min_recall: self.min_recall,
+            min_reciprocal_rank: self.min_reciprocal_rank,
+            min_freshness: self.min_freshness,
+            max_p95_ms: self.max_p95_ms,
         }
     }
 }
@@ -259,6 +394,13 @@ pub(crate) struct ServeArgs {
     pub(crate) bearer_token_file: Option<PathBuf>,
     #[arg(long = "token-store", value_name = "PATH", help = TOKEN_STORE_HELP)]
     pub(crate) token_store: Option<PathBuf>,
+    #[arg(
+        long = "allowed-tools",
+        value_name = "TOOLS",
+        value_delimiter = ',',
+        help = "Serve only these tools, as a comma-separated list such as search,usage; OWNSERP_ALLOWED_TOOLS and the allowed_tools profile key set the same"
+    )]
+    pub(crate) allowed_tools: Vec<String>,
 }
 
 const fn flag_pair_choice(enabled: bool, disabled: bool) -> Option<bool> {
@@ -281,6 +423,7 @@ impl ServeArgs {
             enable_batch: flag_pair_choice(self.enable_batch, self.no_batch),
             bearer_token_file: self.bearer_token_file,
             token_store: self.token_store,
+            allowed_tools: (!self.allowed_tools.is_empty()).then_some(self.allowed_tools),
             ..self.paths.into_overrides()
         }
     }
@@ -568,6 +711,15 @@ mod tests {
             Command::Serve(args) => assert_eq!(args.pack, Some(PackTier::Ultimate)),
             _ => panic!("parsed the wrong command"),
         }
+        let parsed = Cli::try_parse_from(["ownserp", "serve", "--allowed-tools", "search,usage"])
+            .expect("parse");
+        match parsed.command {
+            Command::Serve(args) => assert_eq!(
+                args.into_overrides().allowed_tools,
+                Some(vec!["search".to_owned(), "usage".to_owned()])
+            ),
+            _ => panic!("parsed the wrong command"),
+        }
         let error = parse_error(&["ownserp", "serve", "--pack", "gold"]);
         assert_eq!(error.kind(), ErrorKind::InvalidValue);
         assert!(error.to_string().contains("gold"), "{error}");
@@ -626,6 +778,7 @@ mod tests {
         assert_eq!(overrides.token_store, None);
         assert_eq!(overrides.bearer_token_file, None);
         assert_eq!(overrides.profile, None);
+        assert_eq!(overrides.allowed_tools, None);
         let overrides = ServeArgs {
             paths: paths(),
             ..ServeArgs::default()
@@ -864,7 +1017,90 @@ mod tests {
             }
             pending.extend(current.get_subcommands());
         }
-        assert_eq!(found, 8);
+        assert_eq!(found, 10);
+    }
+
+    #[test]
+    fn eval_takes_the_golden_file_the_credit_cap_and_the_thresholds() {
+        let parsed = Cli::try_parse_from([
+            "ownserp",
+            "eval",
+            "--file",
+            "/tmp/golden.json",
+            "--max-credits",
+            "12",
+            "--min-hit-rate",
+            "0.8",
+            "--min-recall",
+            "1",
+            "--max-p95-ms",
+            "900",
+            "--json",
+        ])
+        .expect("parse");
+        match parsed.command {
+            Command::Eval(args) => {
+                assert_eq!(args.file, PathBuf::from("/tmp/golden.json"));
+                assert_eq!(args.max_credits, 12);
+                assert!(args.json);
+                let thresholds = args.thresholds();
+                assert_eq!(thresholds.min_hit_rate, Some(0.8));
+                assert_eq!(thresholds.min_recall, Some(1.0));
+                assert_eq!(thresholds.min_reciprocal_rank, None);
+                assert_eq!(thresholds.max_p95_ms, Some(900));
+            }
+            other => panic!("parsed {other:?}"),
+        }
+        let missing = parse_error(&["ownserp", "eval", "--file", "/tmp/golden.json"]);
+        assert_eq!(missing.kind(), ErrorKind::MissingRequiredArgument);
+        for rate in ["1.5", "-0.1", "NaN", "most"] {
+            let flag = format!("--min-recall={rate}");
+            let error = parse_error(&[
+                "ownserp",
+                "eval",
+                "--file",
+                "g.json",
+                "--max-credits",
+                "1",
+                flag.as_str(),
+            ]);
+            assert_eq!(error.kind(), ErrorKind::ValueValidation, "{rate}");
+        }
+    }
+
+    fn os_words(list: &[&str]) -> Vec<OsString> {
+        list.iter().map(OsString::from).collect()
+    }
+
+    #[test]
+    fn the_subcommand_word_skips_the_root_options() {
+        let found = os_words(&["ownserp", "--log-level", "warn", "-v", "search", "rust"]);
+        assert_eq!(subcommand_word(&found), Some("search"));
+        let found = os_words(&["ownserp", "--log-level=warn", "usage", "--num", "1"]);
+        assert_eq!(subcommand_word(&found), Some("usage"));
+        assert_eq!(subcommand_word(&os_words(&["ownserp", "-q"])), None);
+    }
+
+    #[test]
+    fn only_a_tool_command_error_becomes_a_json_refusal() {
+        let refused = |list: &[&str]| {
+            let words = os_words(list);
+            let error = command()
+                .expect("command")
+                .try_get_matches_from(&words)
+                .expect_err("refused");
+            (is_tool_refusal(&error, &words), clap_message(&error))
+        };
+        let (is_tool, message) = refused(&["ownserp", "search", "rust", "--num", "many"]);
+        assert!(is_tool);
+        assert!(message.starts_with("invalid value 'many'"), "{message}");
+        assert!(!message.contains('\n'), "{message}");
+        let (is_tool, missing) = refused(&["ownserp", "search"]);
+        assert!(is_tool);
+        assert!(missing.contains("<Q>"), "{missing}");
+        assert!(refused(&["ownserp", "search", "--bogus", "x"]).0);
+        assert!(!refused(&["ownserp", "serve", "--bogus"]).0);
+        assert!(!refused(&["ownserp", "search", "--help"]).0);
     }
 
     #[test]

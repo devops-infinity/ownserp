@@ -28,6 +28,7 @@ pub(super) struct Profile {
     pub(super) per_call_credit_ceiling: Option<u32>,
     pub(super) session_budget_credits: Option<u64>,
     pub(super) enable_batch: Option<bool>,
+    pub(super) allowed_tools: Option<Vec<String>>,
     pub(super) http: Option<bool>,
     pub(super) bind: Option<String>,
     pub(super) require_token: Option<bool>,

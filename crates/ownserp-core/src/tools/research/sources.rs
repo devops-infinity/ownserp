@@ -1,0 +1,281 @@
+use std::collections::{BTreeMap, BTreeSet};
+
+use url::Url;
+
+use super::passages::{keyword_hits, keywords, required_hits};
+use crate::projection::ResearchHit;
+use crate::tools::args::ResearchAngle;
+
+const FUSION_RANK_OFFSET: f64 = 60.0;
+const PAGES_PER_HOST: usize = 2;
+const GOOGLE_REDIRECT_PATH: &str = "/goto";
+
+#[derive(Debug, Clone)]
+pub(crate) struct Candidate {
+    pub(crate) hit: ResearchHit,
+    pub(crate) angle: ResearchAngle,
+    pub(crate) found_by: Vec<ResearchAngle>,
+    score: f64,
+}
+
+#[derive(Debug)]
+pub(crate) struct Merged {
+    pub(crate) candidates: Vec<Candidate>,
+    pub(crate) results_seen: usize,
+}
+
+pub(crate) fn merge(found: &[(ResearchAngle, Vec<ResearchHit>)]) -> Merged {
+    let mut order: Vec<String> = Vec::new();
+    let mut by_key: BTreeMap<String, Candidate> = BTreeMap::new();
+    let mut results_seen = 0usize;
+    for (angle, hits) in found {
+        for (rank, hit) in hits.iter().enumerate() {
+            results_seen = results_seen.saturating_add(1);
+            let weight = 1.0 / (FUSION_RANK_OFFSET + rank as f64 + 1.0);
+            let key = url_key(&hit.url);
+            if let Some(existing) = by_key.get_mut(&key) {
+                existing.score += weight;
+                if !existing.found_by.contains(angle) {
+                    existing.found_by.push(*angle);
+                }
+                fill_gaps(&mut existing.hit, hit);
+                continue;
+            }
+            order.push(key.clone());
+            by_key.insert(
+                key,
+                Candidate {
+                    hit: hit.clone(),
+                    angle: *angle,
+                    found_by: vec![*angle],
+                    score: weight,
+                },
+            );
+        }
+    }
+    let mut ranked: Vec<(usize, Candidate)> = order
+        .into_iter()
+        .enumerate()
+        .filter_map(|(position, key)| by_key.remove(&key).map(|candidate| (position, candidate)))
+        .collect();
+    ranked.sort_by(|(left_position, left), (right_position, right)| {
+        right
+            .score
+            .total_cmp(&left.score)
+            .then(left_position.cmp(right_position))
+    });
+    Merged {
+        candidates: ranked.into_iter().map(|(_, candidate)| candidate).collect(),
+        results_seen,
+    }
+}
+
+fn fill_gaps(kept: &mut ResearchHit, other: &ResearchHit) {
+    for (slot, offered) in [
+        (&mut kept.title, &other.title),
+        (&mut kept.snippet, &other.snippet),
+        (&mut kept.date, &other.date),
+    ] {
+        if slot.is_none() {
+            slot.clone_from(offered);
+        }
+    }
+}
+
+fn url_key(raw: &str) -> String {
+    let Ok(parsed) = Url::parse(raw.trim()) else {
+        return raw.trim().to_lowercase();
+    };
+    let host = bare_host(&parsed);
+    let path = parsed.path().trim_end_matches('/');
+    match parsed.query().filter(|query| !query.is_empty()) {
+        Some(query) => format!("{host}{path}?{query}"),
+        None => format!("{host}{path}"),
+    }
+}
+
+fn bare_host(parsed: &Url) -> String {
+    let host = parsed.host_str().unwrap_or_default().to_ascii_lowercase();
+    if let Some(bare) = host.strip_prefix("www.") {
+        return bare.to_owned();
+    }
+    host
+}
+
+pub(crate) fn host_of(url: &str) -> String {
+    Url::parse(url.trim())
+        .map(|parsed| bare_host(&parsed))
+        .unwrap_or_default()
+}
+
+pub(crate) fn host_count(candidates: &[Candidate]) -> usize {
+    candidates
+        .iter()
+        .map(|candidate| host_of(&candidate.hit.url))
+        .filter(|host| !host.is_empty())
+        .collect::<BTreeSet<String>>()
+        .len()
+}
+
+pub(crate) fn keep_related(
+    question: &str,
+    candidates: Vec<Candidate>,
+    max_sources: usize,
+) -> (Vec<Candidate>, usize) {
+    let words = keywords(question);
+    let total = candidates.len();
+    let hits: Vec<usize> = candidates
+        .iter()
+        .map(|candidate| keyword_hits(&haystack(&candidate.hit), &words))
+        .collect();
+    let related_at = |needed: usize| hits.iter().filter(|count| **count >= needed).count();
+    let needed = [required_hits(words.len()), 1]
+        .into_iter()
+        .find(|needed| related_at(*needed) > 0)
+        .unwrap_or(1);
+    let related = related_at(needed);
+    let is_filtering = !words.is_empty() && related > 0 && related < total;
+    let mut kept: Vec<Candidate> = if is_filtering {
+        candidates
+            .into_iter()
+            .zip(hits)
+            .filter(|(_, count)| *count >= needed)
+            .map(|(candidate, _)| candidate)
+            .collect()
+    } else {
+        candidates
+    };
+    kept.truncate(max_sources);
+    let filtered_out = if is_filtering { total - related } else { 0 };
+    (kept, filtered_out)
+}
+
+fn haystack(hit: &ResearchHit) -> String {
+    format!(
+        "{} {} {}",
+        hit.title.as_deref().unwrap_or_default(),
+        hit.snippet.as_deref().unwrap_or_default(),
+        hit.url
+    )
+}
+
+pub(crate) fn pick_pages(candidates: &[Candidate], budget: usize) -> Vec<usize> {
+    let mut per_host: BTreeMap<String, usize> = BTreeMap::new();
+    let mut picked = Vec::new();
+    for (index, candidate) in candidates.iter().enumerate() {
+        if picked.len() >= budget {
+            break;
+        }
+        if !is_readable(&candidate.hit.url) {
+            continue;
+        }
+        let count = per_host.entry(host_of(&candidate.hit.url)).or_default();
+        if *count >= PAGES_PER_HOST {
+            continue;
+        }
+        *count += 1;
+        picked.push(index);
+    }
+    picked
+}
+
+fn is_readable(url: &str) -> bool {
+    let Ok(parsed) = Url::parse(url.trim()) else {
+        return false;
+    };
+    let is_redirect = bare_host(&parsed) == "google.com" && parsed.path() == GOOGLE_REDIRECT_PATH;
+    matches!(parsed.scheme(), "http" | "https")
+        && parsed.host_str().is_some()
+        && parsed.username().is_empty()
+        && parsed.password().is_none()
+        && !is_redirect
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn hit(url: &str, title: &str) -> ResearchHit {
+        ResearchHit {
+            url: url.to_owned(),
+            title: Some(title.to_owned()),
+            snippet: None,
+            date: None,
+        }
+    }
+
+    #[test]
+    fn results_merge_by_url_and_a_url_two_angles_found_ranks_first() {
+        let found = vec![
+            (
+                ResearchAngle::Search,
+                vec![
+                    hit("https://a.example/one", "a"),
+                    hit("https://b.example/two/", "b"),
+                ],
+            ),
+            (
+                ResearchAngle::News,
+                vec![
+                    hit("https://www.B.example/two", "b again"),
+                    ResearchHit {
+                        date: Some("2026-03-01".to_owned()),
+                        ..hit("https://a.example/one#part", "a again")
+                    },
+                ],
+            ),
+        ];
+        let merged = merge(&found);
+        assert_eq!(merged.results_seen, 4);
+        assert_eq!(merged.candidates.len(), 2);
+        let first = merged.candidates.first().expect("first");
+        assert_eq!(first.hit.url, "https://a.example/one");
+        assert_eq!(first.angle, ResearchAngle::Search);
+        let both = [ResearchAngle::Search, ResearchAngle::News];
+        assert_eq!(first.found_by, both);
+        assert_eq!(first.hit.title.as_deref(), Some("a"));
+        assert_eq!(first.hit.date.as_deref(), Some("2026-03-01"));
+    }
+
+    #[test]
+    fn unrelated_results_are_dropped_only_when_some_are_related() {
+        let candidates = merge(&[(
+            ResearchAngle::Search,
+            vec![
+                hit("https://a.example/1", "Solid state battery chemistry"),
+                hit("https://b.example/2", "Celebrity gossip"),
+                hit("https://c.example/3", "Battery recycling"),
+            ],
+        )])
+        .candidates;
+        let (kept, dropped) = keep_related("solid state battery", candidates.clone(), 10);
+        assert_eq!(dropped, 1);
+        assert_eq!(kept.len(), 2);
+        let (kept, dropped) = keep_related("volcanic ash", candidates.clone(), 10);
+        assert_eq!(dropped, 0, "nothing related drops nothing");
+        assert_eq!(kept.len(), 3);
+        let (kept, _) = keep_related("solid state battery", candidates, 1);
+        assert_eq!(kept.len(), 1);
+    }
+
+    #[test]
+    fn page_picks_take_at_most_two_per_host_and_skip_unreadable_links() {
+        let candidates = merge(&[(
+            ResearchAngle::Search,
+            vec![
+                hit("https://a.example/1", "a"),
+                hit("https://www.a.example/2", "a"),
+                hit("https://a.example/3", "a"),
+                hit("https://www.google.com/goto?url=x", "redirect"),
+                hit("ftp://files.example/x", "ftp"),
+                hit("https://b.example/1", "b"),
+                hit("https://c.example/1", "c"),
+            ],
+        )])
+        .candidates;
+        assert_eq!(pick_pages(&candidates, 10), [0, 1, 5, 6]);
+        assert_eq!(pick_pages(&candidates, 3), [0, 1, 5]);
+        assert!(pick_pages(&candidates, 0).is_empty());
+        assert_eq!(host_count(&candidates), 5);
+    }
+}

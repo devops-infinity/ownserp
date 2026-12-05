@@ -37,6 +37,10 @@ rustls-native-certs.workspace = true
 webpki-roots.workspace = true
 hmac.workspace = true
 getrandom.workspace = true
+rten.workspace = true
+rten-tensor.workspace = true
+rten-text.workspace = true
+safetensors.workspace = true
 
 [target.'cfg(unix)'.dependencies]
 rustix.workspace = true

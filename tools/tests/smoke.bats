@@ -47,7 +47,11 @@ class StubRequestHandler(http.server.BaseHTTPRequestHandler):
             self.send_body(200, "ok", "text/plain")
         elif self.path == "/v1/usage" and MODE == "nousage":
             self.send_body(404, "{}")
-        elif self.path in ("/metrics", "/v1/tools", "/v1/usage", "/v1/openapi.json"):
+        elif self.path == "/v1/capabilities" and MODE == "nocapabilities":
+            self.send_body(404, "{}")
+        elif self.path == "/v1/skill" and MODE == "noskill":
+            self.send_body(404, "{}")
+        elif self.path in ("/metrics", "/v1/tools", "/v1/usage", "/v1/openapi.json", "/v1/capabilities", "/v1/skill"):
             if self.authorized():
                 self.send_body(200, "ok", "text/plain")
             else:
@@ -253,6 +257,28 @@ CURL
 	OWNSERP_BEARER_TOKENS=smoke:secret run "$REPO/tools/smoke.sh" "$BASE_URL"
 	[ "$status" -eq 1 ]
 	[[ "$output" == *"rest usage failed against $BASE_URL"* ]]
+}
+
+@test "smoke probes the capabilities and skill routes" {
+	start_server ok
+	OWNSERP_BEARER_TOKENS=smoke:secret run "$REPO/tools/smoke.sh" "$BASE_URL"
+	[ "$status" -eq 0 ]
+	[[ "$output" == *"[SUCCESS] rest capabilities"* ]]
+	[[ "$output" == *"[SUCCESS] agent skill"* ]]
+}
+
+@test "smoke reports the capabilities probe when the route is missing" {
+	start_server nocapabilities
+	OWNSERP_BEARER_TOKENS=smoke:secret run "$REPO/tools/smoke.sh" "$BASE_URL"
+	[ "$status" -eq 1 ]
+	[[ "$output" == *"rest capabilities failed against $BASE_URL"* ]]
+}
+
+@test "smoke reports the skill probe when the route is missing" {
+	start_server noskill
+	OWNSERP_BEARER_TOKENS=smoke:secret run "$REPO/tools/smoke.sh" "$BASE_URL"
+	[ "$status" -eq 1 ]
+	[[ "$output" == *"agent skill failed against $BASE_URL"* ]]
 }
 
 @test "smoke reads the first entry of OWNSERP_BEARER_TOKEN_FILE and skips comments and blank lines" {

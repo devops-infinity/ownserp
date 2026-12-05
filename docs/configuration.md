@@ -83,6 +83,11 @@ Each entry lists the environment variable, the profile key, the flag, the defaul
 - enable_batch: turn on the `batch` tool.
   - Environment variable: `OWNSERP_ENABLE_BATCH`. Profile key: `enable_batch`. Flag: `--enable-batch`, or `--no-batch` to turn it off when the profile turns it on.
   - Default: `false`. The variable takes `true` or `false`.
+- allowed_tools: the only tools the server lists and runs.
+  - Environment variable: `OWNSERP_ALLOWED_TOOLS`, a comma list such as `search,usage`. Profile key: `allowed_tools`, a list of strings. Flag: `--allowed-tools`, on `serve`.
+  - Default: unset, so every tool the other settings turn on is served.
+  - Bounds: each entry is a tool name, matched exactly. Spaces around a name and repeated names are dropped. An unknown name, or a list with no name, is refused with `ownserp.config_error`.
+  - A tool left out is missing from `tools/list`, `GET /v1/tools`, the OpenAPI document, the server instructions, and `ownserp tools`, and a call to it is refused with `ownserp.tool_disabled`, naming `allowed_tools`. `batch` still needs `enable_batch` too.
 - request_timeout_secs: the time one upstream attempt may take.
   - Environment variable: `OWNSERP_REQUEST_TIMEOUT_SECS`. Profile key: `request_timeout_secs`. Flag: none.
   - Default: `30`. Bounds: 1 to 600. The `resolve` tool waits at least 90 seconds per attempt.
@@ -122,7 +127,7 @@ The API key and the bearer tokens never go in the profile. `token_store` names o
 ## Files and directories
 
 - The config folder is `$XDG_CONFIG_HOME/ownserp`. Without `XDG_CONFIG_HOME` it is `$HOME/.config/ownserp`. On Windows with no `HOME`, it is `%APPDATA%\ownserp`. The profile is `profile.toml` in that folder.
-- The data folder is `$XDG_DATA_HOME/ownserp`. Without `XDG_DATA_HOME` it is `$HOME/.local/share/ownserp`. On Windows with no `HOME`, it is `%LOCALAPPDATA%\ownserp`. The default ledger folder is `ledger` inside it.
+- The data folder is `$XDG_DATA_HOME/ownserp`. Without `XDG_DATA_HOME` it is `$HOME/.local/share/ownserp`. On Windows with no `HOME`, it is `%LOCALAPPDATA%\ownserp`. The default ledger folder is `ledger` inside it, and the passage model that `research` uses lives in `passage-model` inside it. `--ledger-dir` and `OWNSERP_LEDGER_DIR` move the ledger only. `docs/operations.md` covers the passage model.
 - A relative `XDG_*` or `HOME` value is ignored. A `HOME`, `XDG_CONFIG_HOME`, `XDG_DATA_HOME`, `APPDATA`, or `LOCALAPPDATA` value that is not UTF-8 is refused by name. When no absolute base is left, the ledger folder cannot be resolved; set `OWNSERP_LEDGER_DIR` or pass `--ledger-dir`.
 - The ledger folder holds:
   - `calls.jsonl`, the live ledger.
@@ -133,7 +138,30 @@ The API key and the bearer tokens never go in the profile. `token_store` names o
 - A ledger folder under the default data folder is set to mode `0700` on Linux and macOS.
 - The token store is `tokens.json` in the config folder unless `token_store` names another file. `ownserp token create` makes the folder at mode `0700` when it is missing and writes the store at mode `0600`. Each write takes the lock file `tokens.json.lock` beside it, writes `.tokens.json.<pid>.<nanoseconds>.tmp`, syncs it, renames it over the store, and syncs the folder. See Bearer tokens.
 - The token file is any path you name. See Bearer tokens.
-- `ownserp skill install` writes `SKILL.md` into `~/.claude/skills/ownserp`, or into the folder `--dir` names. It creates the folder at mode `0700` and the file owner-only. It refuses to replace a different file unless `--force` is given, and it never writes through a symbolic link.
+- `callers.json` sits beside the token store and holds the caller policy of the HTTP server: the tools and the call and credit limits of each bearer token name. It must be owner-only, owned by the user that runs ownserp, not a link, and at most 64 KiB. `docs/operations.md` describes its fields.
+- `skill-auto-install` in the config folder is the switch that lets `serve` install the agent skill. It holds `on` or `off`. A missing file means on, and a file that cannot be read or holds anything else also means on, with a warning. See The agent skill, below.
+
+## The agent skill
+
+`ownserp skill install` writes the built-in skill as `ownserp/SKILL.md` into a client's skills folder.
+
+- `--tool` picks the client: `claude-code` (the default) for `.claude/skills`, `codex` for `.agents/skills`, or `command-code` for `.commandcode/skills`.
+- `--scope` picks the folder under the home folder (`user`, the default) or under the current folder (`project`).
+- `--to <PATH>` writes into that skills folder instead, and `--to auto` writes into the user skills folder of every client whose folder exists under the home folder: `.claude`, `.agents` or `.codex`, and `.commandcode`. `--to` cannot go with `--tool` or `--scope`.
+- `--dry-run` prints what would be written and writes nothing.
+- `--force` replaces a `SKILL.md` that holds other content. Without it a named install refuses such a file and exits 2. `--to auto` refuses `--force`.
+- The install creates the folder at mode `0700` and writes the file owner-only through a temporary file and a rename. It never writes through a symbolic link.
+- An install into a client folder records the build that wrote it in `.ownserp-skill-build` in the skills folder. An older build never replaces a copy a newer build wrote: `--to auto` keeps it, and a named install refuses it unless `--force` is given.
+
+`ownserp serve` runs the same install as `--to auto` at startup, over stdio and HTTP, while the switch is on. It installs a missing copy, replaces a copy that differs, keeps a copy a newer build wrote, and logs a warning for a failure, which never stops the server.
+
+```sh
+ownserp skill auto-install status
+ownserp skill auto-install off
+ownserp skill auto-install on
+```
+
+`status` prints the switch and the path of its file. `off` and `on` write the file. `ownserp doctor` shows the switch and the state of each client copy: missing, current, written by a newer build, or different from this build.
 
 ## Bearer tokens
 
@@ -203,7 +231,8 @@ The client address is always the TCP peer address of the connection, with an IPv
 - A connection must open within 5 seconds. One attempt may take `request_timeout_secs`.
 - A failed connection is retried, up to 3 attempts. A `5xx` answer is retried only for a `GET`, never for a paid `POST`, because Serper may already have billed it. A `429` is never retried.
 - Redirects are not followed.
-- Every outbound connection, to Serper and to GitHub for `ownserp update`, is direct. The client never uses a proxy: `HTTPS_PROXY`, `HTTP_PROXY`, `ALL_PROXY`, `NO_PROXY`, their lowercase forms, and the system proxy settings are ignored.
+- `ownserp passage-model sync` downloads the passage model from `https://huggingface.co` at a pinned revision, follows at most 5 redirects, and saves a file only when its pinned size and SHA-256 match. The server never makes this request.
+- Every outbound connection, to Serper, to GitHub for `ownserp update`, and to huggingface.co for `ownserp passage-model sync`, is direct. The client never uses a proxy: `HTTPS_PROXY`, `HTTP_PROXY`, `ALL_PROXY`, `NO_PROXY`, their lowercase forms, and the system proxy settings are ignored.
 
 ## Logging
 
@@ -222,6 +251,7 @@ All logs go to standard error.
 
 - `OWNSERP_IN_CONTAINER`, set to `1`, tells `ownserp update` that the binary runs in a container, so it prints the `docker pull` command. A `/.dockerenv` or `/run/.containerenv` file has the same effect. The image sets it.
 - `SOURCE_DATE_EPOCH` takes whole seconds since 1970. `ownserp sbom` writes it as the timestamp of the bill of materials, so a repeat run writes the same file. A value that is not whole seconds, or that falls after the year 9999, is refused with exit code 2. Without it, or when it is empty, the current time is used.
+- `RTEN_NUM_THREADS` sets how many threads the passage model uses, from 1 to the number of logical cores. Without it, the model uses one thread per physical core. The `rten` library reads it once per process.
 - `OWNSERP_BEARER_TOKEN` is not read by the server. `ownserp mcp-config --url <URL>` writes it into a client entry as the place where the client keeps its token.
 - The old `OWN_SERPER_*` names, `SERPER_USD_PER_1K`, and every other removed variable are not read. When one is set, `serve`, the tool commands, `config`, `audit`, `token`, and `doctor` print one warning that names it and its new `OWNSERP_*` name, or says it was removed with no replacement. `SERPER_USD_PER_1K` is now `OWNSERP_USD_PER_1K`. The other old names are `OWN_SERPER_PROFILE`, `OWN_SERPER_BIND`, `OWN_SERPER_BEARER_TOKENS`, `OWN_SERPER_ALLOWED_HOSTS`, `OWN_SERPER_CACHE_TTL_SECS`, `OWN_SERPER_LEDGER_DIR`, `OWN_SERPER_PER_CALL_CREDIT_CEILING`, `OWN_SERPER_SESSION_BUDGET_CREDITS`, `OWN_SERPER_DEFAULT_FRESHNESS`, `OWN_SERPER_AUTO_RESOLVE_LINKS`, `OWN_SERPER_LOG_FORMAT`, and `OWN_SERPER_IN_CONTAINER`.
 - The scripts under `tools/` read their own variables: `OWNSERP_STRICT_GATE` (`tools/verify.sh`), `OWNSERP_INSTALL_DIR` and `OWNSERP_STALE_DAYS` (`tools/reinstall.sh` and `tools/install-local.sh`; `tools/release.sh` reads `OWNSERP_INSTALL_DIR` too), `OWNSERP_PROTOCOL_VERSION` (`tools/smoke.sh`), and `OWNSERP_ALLOW_PARTIAL` (`tools/release.sh`).

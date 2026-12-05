@@ -25,7 +25,7 @@ tools/install-hooks.sh
 tools/reinstall.sh
 ```
 
-The build needs Rust 1.89 or later. `rust-toolchain.toml` pins the toolchain the gate uses. `tools/install-hooks.sh` turns on two hooks: a Gitleaks scan of the staged content before each commit, and the full gate before each push. `tools/reinstall.sh` runs the gate, builds the release profile, and installs the binary into `~/.local/bin`.
+The build needs Rust 1.94 or later. `rust-toolchain.toml` pins the toolchain the gate uses. `tools/install-hooks.sh` turns on two hooks: a Gitleaks scan of the staged content before each commit, and the full gate before each push. `tools/reinstall.sh` runs the gate, builds the release profile, and installs the binary into `~/.local/bin`.
 
 ## Tests and lint
 

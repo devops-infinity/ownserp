@@ -31,13 +31,13 @@ The report gets a reply on its private thread. No fixed acknowledgement or discl
 In scope: the code in this repository. That covers:
 
 - Tool argument validation, over MCP, the REST API under `/v1`, and the tool commands.
-- The HTTP bearer gate: the token store that `ownserp token create` fills, which keeps only token hashes, its permission, owner, and folder checks, token expiry and revocation, the default that requires a token on every bind, named `name:token` static tokens, the bearer token file and its permission and owner checks, and the lockout after repeated wrong tokens.
+- The HTTP bearer gate: the token store that `ownserp token create` fills, which keeps only token hashes, its permission, owner, and folder checks, token expiry and revocation, the default that requires a token on every bind, named `name:token` static tokens, the bearer token file and its permission and owner checks, the lockout after repeated wrong tokens, and the caller policy in `callers.json` that limits each token's tools, calls, and credits.
 - The Host check, the Origin refusal, the connection, request, and body limits, and the timeouts.
 - How the server picks the client address, always the TCP peer of the connection, and its direct outbound connections that ignore every proxy setting.
 - Credential handling for the Serper API key.
 - The profile file and its permission and owner checks.
 - The ledger, the arguments key, and the audit log.
-- The files the commands write or delete: `ownserp skill install`, `ownserp sbom --output`, and `ownserp audit rotate`, `audit remove`, and `audit clear-reservations`.
+- The files the commands write or delete: `ownserp skill install`, the skill install that `ownserp serve` runs at startup, `ownserp skill auto-install`, `ownserp mcp-config --write`, `ownserp sbom --output`, and `ownserp audit rotate`, `audit remove`, and `audit clear-reservations`.
 - The response shaping that treats upstream text as untrusted data.
 - The release scripts and the release workflow in `.github/workflows/release.yml`.
 

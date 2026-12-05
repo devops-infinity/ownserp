@@ -29,6 +29,9 @@ expression: contract
       "url": {
         "description": "Public http or https URL of the image, up to 2048 characters.",
         "type": "string",
+        "examples": [
+          "https://example.org/photo.jpg"
+        ],
         "minLength": 1,
         "maxLength": 2048
       },
@@ -53,7 +56,7 @@ expression: contract
         "default": null
       },
       "fields": {
-        "description": "How much of each result to return: minimal, standard (the default), or full.",
+        "description": "How much of each result to return; standard by default.",
         "anyOf": [
           {
             "$ref": "#/$defs/Preset"
@@ -65,7 +68,7 @@ expression: contract
         "default": null
       },
       "resultText": {
-        "description": "Text part of the answer: summary, a one-line default, or full, the whole JSON.",
+        "description": "Answer text: summary, one line and the default, or full JSON.",
         "anyOf": [
           {
             "$ref": "#/$defs/TextMode"
@@ -181,6 +184,25 @@ expression: contract
           "credits",
           "sessionCredits"
         ]
+      },
+      "Note": {
+        "type": "object",
+        "properties": {
+          "code": {
+            "type": "string"
+          },
+          "message": {
+            "type": "string"
+          },
+          "nextStep": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "code",
+          "message",
+          "nextStep"
+        ]
       }
     },
     "type": "object",
@@ -204,6 +226,12 @@ expression: contract
       "truncated": {
         "type": "boolean",
         "default": false
+      },
+      "notes": {
+        "type": "array",
+        "items": {
+          "$ref": "#/$defs/Note"
+        }
       }
     }
   }

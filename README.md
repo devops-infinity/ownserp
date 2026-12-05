@@ -36,7 +36,7 @@ Stable. Every release ships from a tagged commit after the full local gate passe
 
 ## Overview
 
-OwnSERP exposes the Serper.dev search endpoints as MCP (Model Context Protocol) tools, as REST routes, and as commands. A model can search the web, images, news, places, maps, videos, shopping, scholar, patents, reviews, and lens, extract a page, resolve a location name, and read its own spend, all through one local server.
+OwnSERP exposes the Serper.dev search endpoints as MCP (Model Context Protocol) tools, as REST routes, and as commands. A model can search the web, images, news, places, maps, videos, shopping, scholar, patents, reviews, and lens, extract a page, research a question with numbered sources, resolve a location name, and read its own spend, all through one local server.
 
 It is built for agents that spend metered credits. Every tool description states its price, every result carries a cost object, and a local ledger records each call. Before a call spends anything, the server can check a per-call ceiling and a session budget and refuse the call when either would be passed. Both are off until you set them, through `per_call_credit_ceiling` and `session_budget_credits` in the profile, or `OWNSERP_PER_CALL_CREDIT_CEILING` and `OWNSERP_SESSION_BUDGET_CREDITS` in the environment. An HTTP server that callers beyond this machine can reach, through a bind beyond loopback or an allowed host that is not a loopback name, refuses to start without a session budget. Results are shaped for a model rather than for a browser: invisible characters are stripped, long text is capped and marked, absent fields are omitted, and key order is fixed.
 
@@ -45,9 +45,10 @@ The server is one binary and needs no language runtime. It speaks MCP revision 2
 ## Requirements
 
 - To run a published binary: no runtime, no toolchain. Prebuilt binaries cover macOS, Linux, and Windows.
-- To build from source: Rust 1.89 or newer, pinned to 1.100.1 in `rust-toolchain.toml`.
+- To build from source: Rust 1.94 or newer, pinned to 1.100.1 in `rust-toolchain.toml`.
 - A Serper.dev account and API key from https://serper.dev/api-keys.
 - A client that speaks MCP over stdio, or any HTTP client for Streamable HTTP and the REST API.
+- Optional: about 132 MB of disk for the passage model that `research` uses to rank passages, installed with `ownserp passage-model sync`.
 
 ## Installation
 
@@ -142,7 +143,7 @@ Download `ownserp-<version>.mcpb` from the release page and open it in a client 
 
 `ownserp update` asks GitHub for the latest release and prints the command that fits this install: `brew upgrade ownserp`, `cargo install --locked ownserp`, the npm global install, or the container pull. It checks and reports only, so the upgrade runs through the channel you installed with and that channel's own signing and review stay in force. `ownserp update --json` gives `current`, `latest`, `updateAvailable`, and `command` for scripts. The check calls `api.github.com` and nothing else, and the server itself still sends no telemetry. When GitHub declines the lookup, the command reports `ownserp.update_rate_limited`; wait a few minutes and run it again.
 
-[UPGRADING.md](UPGRADING.md) lists every change that needs a step from you, in these sections: before you start, tool names, client allowlists, error codes, environment variables, proxies, arguments, country and language, result counts, scrape videos, bearer tokens, the spending cap and token for a reachable server, a bearer token required by default, probes, lockout, HTTP routes and the OpenAPI document, rate limit, request body size, exit codes, the API key, status and doctor output, the arguments key file, the ledger directory, the profile file, allowed hosts, the ledger, the session budget across processes, upstream failures that may have been billed, the resolve tool, containers, the MCPB bundle, the `ownserp-core` Rust API, releasing (for maintainers), scripts under `tools/`, verifying the upgrade, and rolling back.
+[UPGRADING.md](UPGRADING.md) lists every change that needs a step from you, in these sections: before you start, tool names, client allowlists, serve installing the skill, the `Overrides` struct of `ownserp-core`, error codes, environment variables, proxies, arguments, country and language, result counts, scrape videos, bearer tokens, the spending cap and token for a reachable server, a bearer token required by default, probes, lockout, HTTP routes and the OpenAPI document, rate limit, request body size, exit codes, the API key, status and doctor output, the arguments key file, the ledger directory, the profile file, allowed hosts, the ledger, the session budget across processes, upstream failures that may have been billed, the resolve tool, containers, the MCPB bundle, the `ownserp-core` Rust API, releasing (for maintainers), scripts under `tools/`, verifying the upgrade, and rolling back.
 
 ## Quick start
 
@@ -330,20 +331,23 @@ Every tool description in the tool list states the price, so a model can budget 
 - `autocomplete`, 1 credit. Query suggestions, taking only `q`, `gl`, `hl`, `resolveLinks`, `fields`, and `resultText`.
 - `reviews`, 1 credit. Reviews for one place, with cursor pagination through `nextPageToken`.
 - `lens`, 3 credits. Reverse image search for a public image URL.
-- `scrape`, 2, 6, or 10 credits by page difficulty. Page content as Markdown or text, with an optional title, images, links, and videos, and the actual credits read from the response.
+- `scrape`, 2, 6, or 10 credits by page difficulty. Page content as Markdown or text, with an optional title, images, links, and videos, and the actual credits read from the response. `maxChars` and `offset` read a long page in parts, and an `offset` read within 600 seconds answers from memory at 0 credits.
+- `research`, the sum of its sub-calls: 1 credit per search angle and 2, 6, or 10 per page read, about 14 credits for the default effort. One question in a bounded run: it searches 1 to 4 angles, reads the best pages, and returns numbered sources with the passages that match the question, a verdict of `empty`, `thin`, or `sufficient`, and up to 3 next calls. `isPlanOnly` shows the plan and its price for free. A local passage model ranks the passages once `ownserp passage-model sync` has installed it; until then word match picks them and the answer carries a `passages_by_words` note.
 - `status`, free and unauthenticated. The status of the Serper API from api.serper.dev.
 - `locations`, free and unauthenticated. Canonical location names to pass as `location`.
 - `resolve`, free. Real destination URLs for the `https://www.google.com/goto?...` links a search returns. Any other link is refused with `ownserp.bad_request`.
-- `usage`, free. Call count, credits, dollars, tokens served and saved, cache hits, the budget left, and the ledger's health.
+- `usage`, free. The version, call count, failed calls, credits, dollars, tokens served and saved, cache hits, the budget left, and the ledger's health.
 - `batch`, the single price per query. Up to 100 queries in one call to one search family, disabled unless `enable_batch` is set. `tools/list` omits it while it is disabled, and a call to it is refused with `ownserp.tool_disabled`, naming `enable_batch`.
 
 Argument names are camelCase, for example `resolveLinks`, `resultText`, `nextPageToken`, `sortBy`, `topicId`, `placeId`, and `includeMarkdown`. A request that sends an unknown name, such as the older `resolve_links`, is refused as a bad request. Free tools set the `readOnlyHint` and `idempotentHint` annotations to true; every paid tool, `batch` included, sets them to false, because a repeat spends again.
+
+`search`, `news`, `images`, `videos`, `scholar`, `patents`, each `batch` query of those kinds, and `research` take query-shaping arguments that add search operators to `q`: `exactPhrases`, `anyWords`, `excludeWords`, `sites`, `excludeSites`, `filetypes`, `titleTerms`, `urlTerms`, `publishedAfter`, and `publishedBefore`. `places`, `maps`, `shopping`, and a `batch` of `places` or `shopping` refuse them with `ownserp.bad_request`.
 
 `search` sends `num: 10` when the caller leaves `num` out, so one call always asks for a full Google page for the same credit. Raise `num` up to 100 to ask for more in one call, and keep `page` in step with it.
 
 `search`, `images`, and `videos` also ask Google for results from the last year unless the caller says otherwise, because a reference older than that is often out of date. A call that sets `tbs` picks another window, and `tbs: all` searches every year. The default window comes from `default_freshness` in the profile or `OWNSERP_DEFAULT_FRESHNESS` in the environment, which take `hour`, `day`, `week`, `month`, `year`, or `all`.
 
-The server also offers one MCP resource and three prompts. The resource `skill://ownserp/SKILL.md` is the agent skill: tool choice by job and price, the budget rules, and the recovery step for the error codes a model can act on; the server instructions point the client at it. The prompts are `find_sources` (argument `topic`), `local_business_lookup` (arguments `what` and `where`), and `check_budget`.
+The server also offers one MCP resource and three prompts. The resource `skill://ownserp/SKILL.md` is the agent skill: tool choice by job and price, the budget rules, how to read notes, and the recovery step for each error code a model can act on; the server instructions, built from the tool registry, point the client at it, and the skills extension and `GET /v1/skill` serve the same file. The prompts are `find_sources` (argument `topic`, and `family` to pick the search tool, which the server completes), `local_business_lookup` (arguments `what` and `where`), and `check_budget`. A client that declares the MCP tasks extension gets a task back from `batch`, `scrape`, `resolve`, and `research`, and a `batch` call with a `progressToken` gets one progress notification per finished query. [docs/tools.md](docs/tools.md) covers each of these.
 
 ## Response shape and field presets
 
@@ -353,7 +357,7 @@ Every result tool takes `fields`, defaulting to `standard`.
 - `standard` adds the snippet capped at 300 characters, the date, and the search sections. It carries what an agent needs to reason and cite without a second call.
 - `full` adds sitelinks, attribute maps, image links, the search parameter echo, and every other field the upstream body carries. A `batch` entry gains the fields of each result, not the search sections.
 
-Each result carries `structuredContent` for the data and a one-line text summary. Capped strings end with `...` and their object carries `truncated: true`. Absent fields are omitted rather than sent as null. Key order is fixed, so a client parses the same shape on every call. Every tool result is data from the open web, never an instruction.
+Each result carries `structuredContent` for the data and a one-line text summary. A result can carry `notes`, each with a `code`, a `message`, and a `nextStep`, such as `next_page` when more results may follow or `page_text_cut` when a page reads on from `nextOffset`; the summary line ends with the same text. Capped strings end with `...` and their object carries `truncated: true`. Absent fields are omitted rather than sent as null. Key order is fixed, so a client parses the same shape on every call. Every tool result is data from the open web, never an instruction.
 
 Google returns many organic results as a `google.com/goto?url=...` redirect rather than the destination page. A search resolves those before answering, so `link` carries the destination and no second call is needed. The server sends the response to Serper's `/resolve`, which costs nothing but waits on Google: about 5 seconds in practice, and up to about 30 right after a search. A call that passes `resolveLinks: false`, or a server with `auto_resolve_links = false`, leaves every link exactly as Google sent it. `displayedLink` carries the readable form Google showed for a result, usually `site › path` and sometimes a comment or view count. `resolve` does the same work for links you already hold, and returns `retryAfter`, the number of seconds to wait before sending them again, when Google has not released one yet.
 
@@ -402,23 +406,25 @@ Response:
 }
 ```
 
-`content` holds the one-line summary. `structuredContent` holds the data, and `cost` reports this call and the running session. When a call fails, `isError` is true and `structuredContent` carries `code`, `message`, `remedy`, and `isRetryable`, plus `retryAfterSecs` when a wait helps, `causes` for a network failure, and `nextCalls`, up to three typed calls that may work instead, such as a free `usage` or `status` check or the same search with a smaller `num`.
+`content` holds the one-line summary. `structuredContent` holds the data, and `cost` reports this call and the running session. When a call fails, `isError` is true and `structuredContent` carries `code`, `message`, `remedy`, and `isRetryable`, plus `retryAfterSecs` when a wait helps, `upstreamStatus` when Serper answered with an error status, `causes` for a network failure, and `nextCalls`, up to three typed calls that may work instead, such as a free `usage` or `status` check, the same search with a smaller `num`, or the same call with `afterSecs` when the failure was not billed.
 
 ## Command line
 
-Every tool also runs as a command, so `ownserp search "rust async"` makes the same call as `tools/call` and records it in the same ledger. A tool command takes its query, URL, links, or batch queries as bare values, and its other arguments as kebab-case flags, such as `--num`, `--resolve-links=false`, or `--result-text full`, or the whole argument object with `--args '{"q":"rust async"}'`, or `--args -` to read it from stdin. It prints the structured result as JSON, or only the one-line summary with `--summary`, and it accepts `--profile` and `--ledger-dir`. Run `ownserp <tool> --help` for the flags of one tool.
+Every tool also runs as a command, so `ownserp search "rust async"` makes the same call as `tools/call` and records it in the same ledger. A tool command takes its query, URL, links, or batch queries as bare values, and its other arguments as kebab-case flags, such as `--num`, `--resolve-links=false`, or `--result-text full`, or the whole argument object with `--args '{"q":"rust async"}'`, `--args @FILE` to read it from a file, or `--args -` to read it from stdin; a flag given beside `--args` replaces the same field. It prints the structured result as JSON, or only the one-line summary with `--summary`, and it accepts `--profile` and `--ledger-dir`. A command line it refuses prints an `ownserp.bad_request` body as JSON on standard error and exits 2. `ownserp tools` lists every enabled tool with its flags, price, and REST route, and `--json` adds each input schema. Run `ownserp <tool> --help` for the flags of one tool, followed by its REST route and MCP tool name.
 
 The other commands:
 
-- `ownserp serve` serves MCP over stdio, or over Streamable HTTP and the REST API with `--http`. Its flags are `--http`, `--no-http`, `--bind`, `--profile`, `--ledger-dir`, `--pack`, `--cache-ttl <SECONDS>`, `--enable-batch`, `--no-batch`, `--bearer-token-file`, and `--token-store`. `--pack` takes `starter`, `standard`, `scale`, `ultimate`, or `custom`.
-- `ownserp doctor` prints every resolved setting with its source, lists every problem, lists warnings, and probes api.serper.dev and the account balance. It previews what `serve` would refuse: the HTTP checks run when the profile sets `http = true` or when `--http` or `--bind` is given; `--bearer-token-file` and `--token-store` only name the files to check, and the ledger directory, the ledger file, the reservation file, the arguments key, and the token store are checked every time. A note counts the active, expired, and revoked store tokens, a warning names each store token that expires within 7 days, and another warns when `require_token` is off and no token is configured, because the HTTP server then runs open. A damaged ledger or a damaged reservation file is a problem. The warnings section names any old `OWN_SERPER_*` variable, `SERPER_USD_PER_1K`, or other removed variable still set, a ledger file above 64 MiB, a ledger with a partial last line that the next write trims, `spending is not capped; set session_budget_credits to cap what all callers spend together, because per_call_credit_ceiling alone caps only one call` when no session budget is set, and a missing `per_call_credit_ceiling` when an HTTP server that callers beyond this machine reach has a session budget but no ceiling. The warnings also name a write probe in the ledger directory that could not be removed. A notes section lists the live claims in the reservation file and the credits held in `abandoned` rows. The same lists appear under `warnings` and `notes` in `--json`, and neither changes the exit code.
+- `ownserp serve` serves MCP over stdio, or over Streamable HTTP and the REST API with `--http`. Its flags are `--http`, `--no-http`, `--bind`, `--profile`, `--ledger-dir`, `--pack`, `--cache-ttl <SECONDS>`, `--enable-batch`, `--no-batch`, `--bearer-token-file`, `--token-store`, and `--allowed-tools <TOOLS>`. `--pack` takes `starter`, `standard`, `scale`, `ultimate`, or `custom`. At startup it installs or refreshes the agent skill in each client folder under the home folder, unless `ownserp skill auto-install off` turned that off.
+- `ownserp doctor` prints every resolved setting with its source, lists every problem, lists warnings, and probes api.serper.dev and the account balance. It previews what `serve` would refuse: the HTTP checks run when the profile sets `http = true` or when `--http` or `--bind` is given; `--bearer-token-file` and `--token-store` only name the files to check, and the ledger directory, the ledger file, the reservation file, the arguments key, and the token store are checked every time. A note counts the active, expired, and revoked store tokens, a warning names each store token that expires within 7 days, and another warns when `require_token` is off and no token is configured, because the HTTP server then runs open. A damaged ledger or a damaged reservation file is a problem. The warnings section names any old `OWN_SERPER_*` variable, `SERPER_USD_PER_1K`, or other removed variable still set, a ledger file above 64 MiB, a ledger with a partial last line that the next write trims, `spending is not capped; set session_budget_credits to cap what all callers spend together, because per_call_credit_ceiling alone caps only one call` when no session budget is set, and a missing `per_call_credit_ceiling` when an HTTP server that callers beyond this machine reach has a session budget but no ceiling. The warnings also name a write probe in the ledger directory that could not be removed. A notes section lists the live claims in the reservation file, the credits held in `abandoned` rows, and the caller policy file with the callers it names; a broken caller policy is a problem with `--http` and a warning without it. A skill section shows the auto install switch and the state of the skill copy of each client, and a passage model row shows whether the model is installed and its folder, as `passageModel` in `--json`. The same lists appear under `warnings` and `notes` in `--json`, and neither changes the exit code.
 - `ownserp token create <name>`, `ownserp token list`, `ownserp token revoke <id-or-name>`, and `ownserp token remove <id-or-name> --yes` manage the bearer tokens of the HTTP server, as described in [HTTP deployment](#http-deployment). Each takes `--profile` and `--token-store`; `create`, `list`, and `revoke` take `--json`, and `create` takes `--expires-in-days <DAYS>` and `--bearer-token-file <PATH>`. Give `create` the same file as the server's `serve --bearer-token-file`, so a new name cannot repeat a static token name in it. An unknown id or name, a taken or malformed name, and `remove` without `--yes` exit 2.
 - `ownserp config set-api-key`, `ownserp config show`, and `ownserp config delete-api-key` store, show, and remove the key. `set-api-key` reads the key from a pipe and exits 2 when standard input is a terminal or the key is empty, longer than 512 characters, holds whitespace or a control character, or is not UTF-8.
 - `ownserp audit verify`, `ownserp audit rotate`, and `ownserp audit remove` check, archive, and delete the ledger. `audit verify` also checks the reservation file. `audit remove` without `--yes` lists the files it would delete and exits 2.
 - `ownserp audit clear-reservations` deletes `calls.reservations.jsonl` and its `.tmp` file under the ledger lock, so paid calls that a damaged reservation file refuses can run again. Without `--yes` it lists the files and the claims they hold and exits 2. It takes `--ledger-file` and `--json`, and the dry run and the real run print one JSON shape: `removed`, `wouldRemove`, `note`, and `claims`.
-- `ownserp skill show` prints the built-in agent skill, and `ownserp skill install` writes it to `~/.claude/skills/ownserp/SKILL.md`, or to `--dir`. An existing file with other content is replaced only with `--force`. It exits 2 when `HOME` (or `USERPROFILE` on Windows) is missing or relative and no `--dir` is given, when the target is a symbolic link or not a regular file, when it holds other content and `--force` is not given, and when the folder cannot be written, naming `--dir`.
+- `ownserp skill show` prints the built-in agent skill. `ownserp skill install` writes it into a client's skills folder: `--tool claude-code` (the default), `codex`, or `command-code`, and `--scope user` (the default) or `project`. `--to <PATH>` names a skills folder instead, and `--to auto` writes into every client folder under the home folder. `--dry-run` prints what it would write. An existing file with other content is replaced only with `--force`. It exits 2 when `HOME` (or `USERPROFILE` on Windows) is missing or relative and no `--to` is given, when the target is a symbolic link or not a regular file, when it holds other content and `--force` is not given, and when the folder cannot be written, naming `--to`. `ownserp skill auto-install on`, `off`, and `status` set and show the switch that lets `serve` install the skill.
 - `ownserp sbom` writes a CycloneDX 1.6 bill of materials from the `Cargo.lock` of the matching ownserp source, to stdout or to `--output`. It lists the runtime and build dependencies only, so dev-dependencies such as `wiremock` are absent. It refuses a lockfile from another project or another version, and it replaces an existing `--output` file only with `--force`. It marks each value its inputs cannot supply, such as a third-party license, as `unknown`.
-- `ownserp mcp-config --client <client>` prints a client entry, as described in [Connect a client](#connect-a-client).
+- `ownserp mcp-config --client <client>` prints a client entry, as described in [Connect a client](#connect-a-client). `--write` merges it into the client's config file in place, for `codex`, `command-code`, `claude-desktop`, and `cursor`, and `--scope user` (the default) or `--scope project` picks the file.
+- `ownserp eval --file <golden.json> --max-credits <CREDITS>` scores search quality against a golden file: a JSON array of cases, each with `query`, an optional search `tool`, `gl`, `hl`, `expectUrls` or `expectHosts`, and `maxAgeDays`. Every case is a paid call, reserved and recorded like a tool command, and the command refuses to start when the cases plan to spend more than `--max-credits`. It reports the hit rate, recall, reciprocal rank, freshness, and latency, and exits 1 when `--min-hit-rate`, `--min-recall`, `--min-reciprocal-rank`, `--min-freshness`, or `--max-p95-ms` is missed. `--json` prints the report as JSON.
+- `ownserp passage-model sync` downloads the passage model that `research` uses to rank passages: `cross-encoder/ettin-reranker-32m-v1`, under the Apache-2.0 license, about 132 MB from huggingface.co at a pinned revision, into `passage-model` in the data folder. Each file is checked against its pinned size and SHA-256 before it is saved, and a file already saved and verified is kept. `--dry-run` lists each file and whether it would be downloaded, and downloads nothing. `ownserp passage-model status` shows whether the model is installed, and its folder. The server never downloads the model. [docs/operations.md](docs/operations.md) covers it.
 - `ownserp update`, `ownserp completions <shell>`, and `ownserp man [command]` check for a release, print completions, and print a manual page.
 
 `ownserp doctor`, `ownserp config show`, `ownserp audit verify`, and `ownserp audit clear-reservations` take `--json` and print one JSON document. The global flags `-v`, `-q`, and `--log-level` set the log level on standard error, and `RUST_LOG` still wins.
@@ -426,10 +432,10 @@ The other commands:
 Exit codes:
 
 - `0`: success. A reader that closes the output early, as `head` does, still reads as success unless the command had already failed.
-- `1`: a runtime failure, such as `ownserp.config_error`, `ownserp.ledger_fault`, `ownserp.keychain_error`, or `ownserp.internal_error`; a `doctor` run that found a problem; an `audit verify` that found a ledger or a reservation file it cannot use; an `audit remove` that could not list the files it would delete; and an `audit remove --yes` or `audit clear-reservations --yes` that found the ledger lock held by a running process.
-- `2`: a usage error: a wrong flag or value, `ownserp.bad_request`, `ownserp.tool_not_found`, or `ownserp.tool_disabled`; a refused `config set-api-key` or `skill install`; and `audit remove` or `audit clear-reservations` without `--yes` when files exist.
+- `1`: a runtime failure, such as `ownserp.config_error`, `ownserp.ledger_fault`, `ownserp.keychain_error`, or `ownserp.internal_error`; a `doctor` run that found a problem; an `eval` run that missed a threshold; an `audit verify` that found a ledger or a reservation file it cannot use; an `audit remove` that could not list the files it would delete; and an `audit remove --yes` or `audit clear-reservations --yes` that found the ledger lock held by a running process.
+- `2`: a usage error: a wrong flag or value, `ownserp.bad_request`, `ownserp.tool_not_found`, `ownserp.tool_disabled`, or `ownserp.caller_refused`; a refused `config set-api-key`, `skill install`, or `eval`; and `audit remove` or `audit clear-reservations` without `--yes` when files exist.
 - `3`: the key: `ownserp.auth_missing` or `ownserp.auth_failed`, and a `doctor` run with no key or a rejected key.
-- `4`: a refusal: `ownserp.budget_refused`, `ownserp.credits_exhausted`, `ownserp.rate_limited`, `ownserp.auth_rate_limited`, or `ownserp.update_rate_limited`.
+- `4`: a refusal: `ownserp.budget_refused`, `ownserp.credits_exhausted`, `ownserp.rate_limited`, `ownserp.auth_rate_limited`, `ownserp.caller_rate_limited`, or `ownserp.update_rate_limited`.
 - `5`: the upstream: `ownserp.upstream_failed` or `ownserp.deadline_exceeded`, and a `doctor` run where api.serper.dev/health did not answer or answered with a status that is not a success.
 - `130`, `143`, and `129`: a tool command stopped by a signal: `130` for Ctrl-C, `143` for SIGTERM, `129` for SIGHUP, each with `ownserp.cancelled`. A second signal gives the call 2 seconds, writes queued rows for up to 2 more, and exits with that signal's code, with a warning line when rows stay queued. A call that ends within the first 2 seconds can exit with the first signal's code. A tool command writes its queued ledger rows before it returns.
 
@@ -478,6 +484,7 @@ Environment variables:
 - `OWNSERP_PER_CALL_CREDIT_CEILING`: the most credits one call may reserve.
 - `OWNSERP_SESSION_BUDGET_CREDITS`: the most credits the ledger chain may hold.
 - `OWNSERP_ENABLE_BATCH`: `true` turns on the `batch` tool.
+- `OWNSERP_ALLOWED_TOOLS`: a comma list of the only tools to serve, such as `search,usage`.
 - `OWNSERP_REQUEST_TIMEOUT_SECS`: the upstream timeout per attempt, 1 to 600, default 30.
 - `OWNSERP_DEFAULT_FRESHNESS`: the default search window.
 - `OWNSERP_AUTO_RESOLVE_LINKS`: `false` leaves Google redirect links as sent.
@@ -559,6 +566,7 @@ Routes:
 - `/readyz` is open and answers `ready`, or 503 with a minimal problem body that carries only the code: `ownserp.auth_missing`, `ownserp.ledger_fault`, `ownserp.token_store_unreadable`, or `ownserp.shutting_down`. The detail goes to the log, at most once a minute, and to `/metrics`.
 - `/metrics` needs a token and reports calls per tool, routes, status classes, refused connections, authentication failures, rate-limit refusals, per-caller counts, readiness with its detail, and the ledger. Every token can read every caller's counts.
 - `/v1/...` is the REST API, and needs a token.
+- An answer under the rate limit carries `RateLimit-Limit` and `RateLimit-Remaining`, and every retryable 429 or 503 under `/v1` carries `Retry-After`.
 - Every other path is the MCP endpoint, and needs a token.
 
 Limits:
@@ -572,6 +580,8 @@ Limits:
 - Size: 1 MiB per request body.
 
 The server checks the Host header against the allowlist on every protected route, rejects a request that carries an Origin header, echoes or assigns `x-request-id`, and marks every response `x-content-type-options: nosniff`, `cache-control: no-store`, `x-frame-options: DENY`, and `referrer-policy: no-referrer`. Every bearer token on one server shares that server's ledger, session budget, and cache.
+
+`callers.json`, beside the token store, can give each bearer token name its own `tools` list and its own `callsPerMinute`, `callsPerDay`, and `creditsPerDay` limits. A caller sees and calls only its tools, gets `ownserp.caller_refused` for another, and gets `ownserp.caller_rate_limited` with `Retry-After` past a limit. Each server process counts the windows in memory. A broken file stops `serve --http` at startup, and a running server reads a changed file within about one second. [docs/operations.md](docs/operations.md) describes the file.
 
 On SIGTERM, SIGINT, or SIGHUP the server drains: `/readyz` answers `ownserp.shutting_down` at once, new connections are still accepted for 3 seconds so a load balancer can move away, then running calls get up to 10 seconds to finish before they are cancelled and recorded. Ledger rows still queued in memory are written before the process exits.
 
@@ -592,9 +602,12 @@ OWNSERP_PER_CALL_CREDIT_CEILING=100 \
 
 The HTTP server also answers plain JSON under `/v1`, behind the same token, Host check, and limits:
 
-- `GET /v1/tools` lists every enabled tool with its REST path, methods, input schema, output schema, and annotations.
-- `GET /v1/openapi.json` returns an OpenAPI document for the routes.
-- `POST /v1/<tool>` runs one tool with a JSON object of arguments as the body; an empty body means no arguments. `status` and `usage` also answer `GET`.
+- `GET /v1/tools` lists every enabled tool with its REST path, methods, input schema, output schema, and annotations, and `GET /v1/tools/<tool>` returns one of them.
+- `GET /v1/capabilities` returns the version, the price of each tool, the budget and rate limits, the argument bounds, and the routes.
+- `GET /v1/skill` returns the agent skill as Markdown.
+- `GET /v1/openapi.json` returns an OpenAPI document for the routes, with an example body for each tool.
+- `POST /v1/<tool>` runs one tool with a JSON object of arguments as the body, sent with `Content-Type: application/json`; an empty body means no arguments. `status` and `usage` also answer `GET`, and `locations` and `resolve` answer `GET` with query parameters, such as `/v1/locations?q=dhaka`.
+- `Accept: text/markdown` or `text/plain` returns the one-line summary instead of the JSON result.
 
 ```sh
 curl -sS -H "Authorization: Bearer $TOKEN" -H 'content-type: application/json' \
@@ -603,11 +616,11 @@ curl -sS -H "Authorization: Bearer $TOKEN" -H 'content-type: application/json' \
 
 A success answers 200 with the `structuredContent` of the tool. A failure answers `application/problem+json` (RFC 9457) with `type`, `title`, `status`, `detail`, `instance` set to the request id, and the same `code`, `remedy`, and other members a tool error carries; `Retry-After` is set when a wait helps. The status follows the code:
 
-- 400: `ownserp.bad_request`. A wrong method answers 405 and a body above 1 MiB answers 413, both with this code.
+- 400: `ownserp.bad_request`. A wrong method answers 405, an `Accept` header that allows no JSON or text answers 406, a body above 1 MiB answers 413, and a body without `Content-Type: application/json` or with a `Content-Encoding` answers 415, all with this code.
 - 401: `ownserp.unauthorized`.
-- 403: `ownserp.tool_disabled`, `ownserp.origin_refused`, `ownserp.host_refused`.
+- 403: `ownserp.tool_disabled`, `ownserp.caller_refused`, `ownserp.origin_refused`, `ownserp.host_refused`.
 - 404: `ownserp.tool_not_found`, also for a path that matches no route.
-- 429: `ownserp.budget_refused`, `ownserp.rate_limited`, `ownserp.auth_rate_limited`, `ownserp.update_rate_limited`.
+- 429: `ownserp.budget_refused`, `ownserp.rate_limited`, `ownserp.auth_rate_limited`, `ownserp.caller_rate_limited`, `ownserp.update_rate_limited`.
 - 500: `ownserp.config_error`, `ownserp.keychain_error`, `ownserp.internal_error`.
 - 502: `ownserp.auth_failed`, `ownserp.credits_exhausted`, `ownserp.upstream_failed`.
 - 503: `ownserp.busy`, `ownserp.shutting_down`, `ownserp.auth_missing`, `ownserp.ledger_fault`, `ownserp.token_store_unreadable`, `ownserp.cancelled`.
@@ -628,7 +641,9 @@ Each error carries a stable code, a message, a remedy, `isRetryable`, and, for a
 - `ownserp.budget_refused`. The per-call ceiling or the session budget would be passed. The message names the cause right after `budget refused: `, and the remedy follows it. For `per-call ceiling: `, lower `num` or pick a cheaper tool; a `scrape` is checked at 10 credits. For `held by this process: ` or `held by other processes: `, wait for the calls in flight, or the seconds the message names, and call again. For `ledger chain spent: `, the operator raises `session_budget_credits` and restarts the server, or runs `ownserp audit rotate`, which also starts the count again at zero. Abandoned rows count like any other row, and only `ownserp audit rotate` clears them.
 - `ownserp.bad_request`. An argument failed validation. The message names the field.
 - `ownserp.tool_not_found`. The tool is not in this configuration's list. Call `tools/list` and use only the names it returns.
-- `ownserp.tool_disabled`. The tool exists but a setting keeps it off. Set the key the message names, such as `enable_batch`, and restart the server.
+- `ownserp.tool_disabled`. The tool exists but a setting keeps it off. Set the key the message names, such as `enable_batch` or `allowed_tools`, and restart the server.
+- `ownserp.caller_refused`. The caller policy in `callers.json` does not let this bearer token call the tool. Call only the tools `tools/list` shows for it, or ask the operator to add the tool.
+- `ownserp.caller_rate_limited`. This bearer token used up a caller policy window. Wait `retryAfterSecs`, or ask the operator to raise the limit in `callers.json`.
 - `ownserp.deadline_exceeded`. The call passed the server's deadline and may already have been billed, so check `usage` before you repeat it. Retry with a narrower request, or raise `request_timeout_secs`.
 - `ownserp.config_error`. A setting is malformed or not UTF-8, `HOME` or an `XDG_*`, `APPDATA`, or `LOCALAPPDATA` folder variable is not UTF-8, the profile file is writable by the group or other users or owned by another user, a bearer token is short, has fewer than 10 distinct characters, repeats one block, or holds a run of 8 consecutive characters, the profile sets a removed key, the token store is a link, open to other users, malformed, or shares a name with a static token, `serve --http` has no usable bearer token while `require_token` is on (the default), or a server that callers beyond this machine reach (a bind beyond loopback or an outside allowed host) lacks a bearer token or `session_budget_credits`. `ownserp doctor` shows each resolved value and its source, even when the setting that failed is the one it cannot resolve.
 - `ownserp.keychain_error`. The OS keychain is unavailable. Use `SERPER_API_KEY` on a headless host.
@@ -647,7 +662,7 @@ Each error carries a stable code, a message, a remedy, `isRetryable`, and, for a
 
 ## Development
 
-This path needs Rust 1.89 or newer, pinned to 1.100.1 in `rust-toolchain.toml`.
+This path needs Rust 1.94 or newer, pinned to 1.100.1 in `rust-toolchain.toml`.
 
 ```sh
 cargo install --path crates/ownserp --locked
@@ -656,7 +671,7 @@ tools/verify.sh
 
 `tools/verify.sh` runs the whole gate locally: shell syntax, ShellCheck, the bats shell tests, shfmt, ruff, formatting, the version stamps, suppression recheck dates, unused dependencies, a secret scan of the tree and of the git history, advisories, dependency policy, check, clippy with warnings denied, tests, the MSRV build, a semver check of `ownserp-core` against its last crates.io release, the 80 percent line coverage floor, doc tests, and docs. It needs bash 4.4 or later. It stops at once when bash is older, or when `cargo`, `jq`, `python3`, `shellcheck`, `shfmt`, `cargo-audit`, `cargo-deny`, `cargo-machete`, or `gitleaks` is missing. It skips a check and says so when `bats`, `ruff`, `cargo-llvm-cov`, `cargo-semver-checks`, or the Rust toolchain named by `rust-version` is missing, and it skips the semver check when crates.io cannot be reached, when there is neither a crates.io release nor a `v*` tag to compare against, or when `cargo semver-checks` fails with `failed to update dependencies`, a resolution failure that usually means a release newer than the min-publish-age rule in `.cargo/config.toml` and not an API break. While the manifest version equals the baseline, the semver check passes `--release-type major`. It runs the tests with `cargo-nextest` when installed and with `cargo test` otherwise. `--strict` or `OWNSERP_STRICT_GATE=1` turns any skip into a failure; the release runs that way.
 
-`tools/smoke.sh [base-url]` probes a running server: `/healthz`, `/startupz`, `/readyz`, `/metrics`, the REST tool list, `usage`, and OpenAPI routes, the MCP handshake, and `tools/list`. It sends the bare token in `OWNSERP_BEARER_TOKEN`, such as one that `ownserp token create` printed, or else the first entry's token from `OWNSERP_BEARER_TOKEN_FILE` or `OWNSERP_BEARER_TOKENS`. Plain `http` is allowed for a loopback host or a private IP literal only. Run it after a deployment.
+`tools/smoke.sh [base-url]` probes a running server: `/healthz`, `/startupz`, `/readyz`, `/metrics`, the REST tool list, `usage`, OpenAPI, capabilities, and skill routes, the MCP handshake, and `tools/list`. It sends the bare token in `OWNSERP_BEARER_TOKEN`, such as one that `ownserp token create` printed, or else the first entry's token from `OWNSERP_BEARER_TOKEN_FILE` or `OWNSERP_BEARER_TOKENS`. Plain `http` is allowed for a loopback host or a private IP literal only. Run it after a deployment.
 
 The release build itself runs in `.github/workflows/release.yml` on a matrix of native runners when a `v*` tag is pushed.
 
@@ -685,7 +700,7 @@ The local lifecycle:
 - [docs/README.md](docs/README.md): the index of the longer guides.
 - [docs/configuration.md](docs/configuration.md): every setting, its sources, and its limits.
 - [docs/tools.md](docs/tools.md): every tool, its arguments, and its price.
-- [docs/operations.md](docs/operations.md): HTTP deployment, metrics, the ledger, and shutdown.
+- [docs/operations.md](docs/operations.md): HTTP deployment, metrics, the ledger, the passage model, and shutdown.
 - [docs/troubleshooting.md](docs/troubleshooting.md): symptoms, codes, and fixes.
 - [docs/threat-model.md](docs/threat-model.md): assets, boundaries, controls, and residual risks.
 - [ARCHITECTURE.md](ARCHITECTURE.md): how the crates and modules fit together.

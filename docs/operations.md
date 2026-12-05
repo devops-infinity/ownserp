@@ -10,7 +10,11 @@ How to run OwnSERP, what each HTTP route does, the limits the server holds, the 
 ownserp serve
 ```
 
-An MCP client starts this command and talks over standard input and output. `ownserp mcp-config --client <client>` prints the entry for Claude Code, Claude Desktop, Codex, Cursor, VS Code, Windsurf, Zed, or Command Code.
+An MCP client starts this command and talks over standard input and output. `ownserp mcp-config --client <client>` prints the entry for Claude Code, Claude Desktop, Codex, Cursor, VS Code, Windsurf, Zed, or Command Code. `--write` merges it into the client's config file instead, for Codex, Command Code, Claude Desktop, and Cursor, and `--scope user` or `--scope project` picks the user's file or the current folder's.
+
+### The agent skill at startup
+
+Before it serves, over stdio or HTTP, `ownserp serve` writes the built-in skill into the user skills folder of each client it finds under the home folder: `~/.claude/skills/ownserp` when `~/.claude` exists, `~/.agents/skills/ownserp` when `~/.agents` or `~/.codex` exists, and `~/.commandcode/skills/ownserp` when `~/.commandcode` exists. It installs a missing copy, replaces a copy that differs from this build, and keeps a copy that a newer ownserp build wrote, with a warning. An install or a replacement is logged, and a failure is a warning that does not stop the server. `ownserp skill auto-install off` turns this off; `docs/configuration.md` covers the switch.
 
 ### Streamable HTTP
 
@@ -96,10 +100,17 @@ Every other route passes these checks, in this order:
 The protected routes:
 
 - `GET /metrics` returns the counters described below.
-- `/v1/<tool>`, `GET /v1/tools`, and `GET /v1/openapi.json` are the REST surface. `docs/tools.md` describes them.
+- `/v1/<tool>`, `GET /v1/tools`, `GET /v1/tools/<tool>`, `GET /v1/capabilities`, `GET /v1/skill`, and `GET /v1/openapi.json` are the REST surface. `docs/tools.md` describes them.
 - Every other path is the MCP endpoint.
 
-Every answer carries `X-Content-Type-Options: nosniff`, `Cache-Control: no-store`, `X-Frame-Options: DENY`, and `Referrer-Policy: no-referrer`. Every request gets an `X-Request-Id` answer header. A client may send its own `X-Request-Id` of 1 to 128 letters, digits, `-`, `_`, or `.`, and the server keeps it. A `traceparent` header is read, and its trace id goes into the audit line.
+Every answer carries `X-Content-Type-Options: nosniff`, `Cache-Control: no-store`, `X-Frame-Options: DENY`, and `Referrer-Policy: no-referrer`. Every request gets an `X-Request-Id` answer header. A client may send its own `X-Request-Id` of 1 to 128 letters, digits, `-`, `_`, or `.`, and the server keeps it. A `traceparent` header is read, and its trace id goes into the audit line; an MCP tool result echoes it in `_meta` with a new span id.
+
+Other answer headers:
+
+- `RateLimit-Limit` and `RateLimit-Remaining` on every answer from a route the rate limit covers, while the limit is on: the bucket size and the requests left in it. A refusal carries `RateLimit-Remaining: 0`.
+- `Retry-After` on every retryable `429` or `503` under `/v1`, with the same seconds as `retryAfterSecs`. A Serper rate limit waits 60 seconds, the same as the `afterSecs` of its retry in `nextCalls`. When the server knows no wait, it is 1.
+- `Vary: accept` on every REST tool answer, because the `Accept` header picks JSON or the text summary.
+- `415` for a REST body that is not `application/json` or that carries a `Content-Encoding`, the latter with `Accept-Encoding: identity`, and `406` for an `Accept` header that allows neither JSON nor text. Both carry `ownserp.bad_request`.
 
 A wrong method on `/healthz`, `/startupz`, `/readyz`, or `/metrics` answers `405` with `Allow: GET, HEAD` and a problem body with `ownserp.bad_request`.
 
@@ -130,9 +141,28 @@ A wrong method on `/healthz`, `/startupz`, `/readyz`, or `/metrics` answers `405
 - Every request to a protected route except `/metrics`, REST and MCP alike, takes one token from its caller's bucket. The open probes take none. Stdio has no rate limit.
 - The caller is the bearer token name. Without tokens it is the client address, the TCP peer address of the connection, with IPv6 addresses in one `/64` counted as one.
 - `rate_limit_per_minute` sets the refill rate, 600 by default. A bucket holds one tenth of the rate, at least 10, so a caller may send that many requests at once before the rate applies. `0` turns the limit off.
+- Each answer under the limit carries `RateLimit-Limit`, the bucket size, and `RateLimit-Remaining`, the requests left in it.
 - A caller over its rate gets `429` with `ownserp.rate_limited`, `isRetryable: true`, and a `Retry-After` header with the whole seconds until one token refills. The body repeats it as `retryAfterSecs`.
 - The free tools `status`, `locations`, and `resolve` write a ledger row each, so this limit is what keeps one caller from filling the disk with them. `usage` writes no row.
 - The server tracks at most 4,096 buckets. A full bucket is dropped first, because a new one starts full.
+
+## Caller policy
+
+An HTTP server can give each bearer token its own tools and limits through `callers.json`, in the folder of the token store (`tokens.json` in the config folder by default, or the folder of `OWNSERP_TOKEN_STORE`):
+
+```json
+{"callers": {"ci": {"tools": ["search", "usage"], "callsPerMinute": 60, "callsPerDay": 5000, "creditsPerDay": 2000}}}
+```
+
+- Each key under `callers` is a bearer token name: a store token from `ownserp token list`, or a static token name from `OWNSERP_BEARER_TOKENS` or the bearer token file. A name no token has is refused.
+- `tools` lists the only tools the caller may see and call. Leave it out to allow every enabled tool. An empty list or an unknown tool name is refused, and so is a list whose every tool this server keeps off through `allowed_tools` or `enable_batch`. `research` checks the same list, and `allowed_tools`, for each search and page read it makes: it leaves out an angle the caller may not call with an `angles_not_allowed` note, reads no page with a `reads_not_allowed` note when `scrape` is not allowed, and fails with the refusal that search tool would get when no angle is left.
+- `callsPerMinute` (1 to 100000), `callsPerDay` (1 to 10000000), and `creditsPerDay` (1 to 1000000000) cap the caller's tool calls and the credits its calls spend. Leave one out for no limit. A minute or a day window starts with the caller's first call and starts again once it has passed. Before a call runs, `creditsPerDay` holds the most that call can spend against the caller's day: its price, 10 credits for `scrape`, the sum of its queries for `batch`, and for `research` its searches plus 10 credits per page read, the plan's `reservedCredits`. A call whose hold, added to the credits spent and the holds of the caller's calls still running, would pass the cap is refused, so the day's total never passes `creditsPerDay`. When the call ends, its hold is replaced by what it spent: the `cost.credits` of its answer, or, for a failure that may have been billed, its hold. For a single call that hold is the estimate its ledger row counts; a failed `research` run counts its whole hold. A refusal caused only by calls still running gives a wait of 5 seconds; otherwise the wait runs to the end of the day window.
+- A caller with no entry, and stdio, have no caller limits.
+- `tools/list`, `GET /v1/tools`, `GET /v1/tools/<tool>`, `GET /v1/capabilities`, and `GET /v1/openapi.json` show only the caller's tools. A call to another tool answers `ownserp.caller_refused` (REST `403`). A call past a window answers `ownserp.caller_rate_limited` (REST `429`) with `retryAfterSecs` and `Retry-After` set to the seconds until the window opens.
+- Each server process counts the windows in memory. They start again when it restarts, and two servers on one ledger count apart. The session budget stays the cap on what all callers spend together.
+- The file must be owner-only (`chmod 600`), owned by the user that runs the server, not a link, and at most 64 KiB, as the bearer token file is. A missing file means no policy.
+- `serve --http` refuses to start with `ownserp.config_error` when the file does not parse or breaks a rule above. A running server checks the file at most once a second and loads it again when it changed. A changed file that fails to load keeps the last good copy in use and logs a warning at most once a minute.
+- `ownserp doctor` notes where the file is and which callers it names, and lists a broken file as a problem with `--http` and as a warning without it.
 
 ## Logs and the audit line
 
@@ -157,7 +187,7 @@ A refused connection is logged at most once every 10 seconds, and a `503` from `
 
 - `calls`, `errors`, and `inflight`: tool calls served, failed, and running.
 - `byTool`: calls per tool.
-- `routes`: per route, `requests`, `latencyMsSum`, and `latencyMsMax`.
+- `routes`: per route, `requests`, `latencyMsSum`, and `latencyMsMax`. `/v1/capabilities`, `/v1/skill`, and `/v1/tools/{name}` each have their own row.
 - `statusClasses`: answers counted by `1xx` to `5xx`.
 - `refusedConnections`: `overCap`, `perIpCap`, `headerTimeout`, `unanswered`, and `writeTimeout`.
 - `auth`: `failures`, `lockouts`, `lockedRefusals`, `expiredTokens`, `revokedTokens`, and `tokenStore`. `expiredTokens` and `revokedTokens` count requests that sent an expired or revoked store token; the log names the token id of each, never the token. `tokenStore` is `null` without a token store; otherwise it holds `tokens` (the entries in the copy in use), `reloadFailing` (the last check could not load the store), `storeTokensRefused` (loads have failed for over 60 seconds, so every store token is refused), and `lastGoodAgeSecs` (seconds since the copy in use was last confirmed, or `null` before the first good load). While `storeTokensRefused` is `true`, `/readyz` answers `503` with `ownserp.token_store_unreadable`, though static tokens still work.
@@ -214,6 +244,30 @@ The commands:
 
 Every audit command takes `--profile` and `--ledger-dir`, and reads only the ledger folder, so it works without an API key or a token.
 
+## The passage model
+
+`research` ranks the passages of each page it reads with a local passage model: `cross-encoder/ettin-reranker-32m-v1`, under the Apache-2.0 license, at a pinned revision. The model runs on this machine's CPU and sends no text anywhere. The server never downloads it. You install it once:
+
+```sh
+ownserp passage-model sync --dry-run
+ownserp passage-model sync
+ownserp passage-model status
+```
+
+- `ownserp passage-model sync` downloads five files, about 132 MB in all, from huggingface.co at the pinned revision: `model.onnx`, `tokenizer.json`, `dense.safetensors`, `norm.safetensors`, and `output.safetensors`. It prints one line per file, `downloaded and verified` or `already saved and verified`, with its size in bytes, then the folder.
+- Each file is written to a temporary file and checked against its pinned size and SHA-256 before it is renamed into place. A file that does not match, or that grows past its pinned size, is refused with `ownserp.upstream_failed`, and nothing is saved for it. A file already saved and verified is kept, so a sync that stopped partway goes on from there. A temporary file left over an hour by a killed sync is removed on the next run.
+- The download connects directly, ignores every proxy setting, follows at most 5 redirects, and gives each file 900 seconds.
+- `--dry-run` lists each file with `would be downloaded and verified` or `already saved and verified` and downloads nothing.
+- `ownserp passage-model status` prints the model name, its state, and its folder. The state is `installed`, `not installed`, `incomplete`, or `damaged`, the last with the file that failed and why.
+- The files live in the `passage-model` folder inside the data folder: `$XDG_DATA_HOME/ownserp/passage-model`, or `~/.local/share/ownserp/passage-model`. On Windows with no `HOME`, it is `%LOCALAPPDATA%\ownserp\passage-model`. `--ledger-dir` and `OWNSERP_LEDGER_DIR` do not move it. On Linux and macOS the folder is created at mode `0700` and each file at mode `0600`.
+- `ownserp doctor` shows a `passage model` row with the state and the folder, and `doctor --json` carries `passageModel` with `state` (`installed`, `notInstalled`, `incomplete`, `damaged`, or `notChecked` when no data folder can be found), `detail`, and `folder`. The row never changes the exit code.
+
+A running server loads the model on its first `research` call that reads a page, checks every file against its SHA-256 first, and keeps it in memory. A server that found no model loads it on its next `research` call after a sync, with no restart. Each process scores passages for at most 2 research calls at a time, and a call stops scoring after 30 seconds, or sooner when the call deadline is closer.
+
+Without the model, or when it cannot be loaded, scoring fails, or the 30 seconds run out, `research` picks passages by word match and adds a `passages_by_words` note that names the reason. A model that cannot be loaded is also logged as a warning. To repair an incomplete or damaged model, run `ownserp passage-model sync` again.
+
+`RTEN_NUM_THREADS` sets how many threads the model uses, from 1 to the number of logical cores. Without it, the model uses one thread per physical core. The `rten` library reads it once per process.
+
 ## Bill of materials
 
 ```sh
@@ -258,7 +312,7 @@ OWNSERP_BEARER_TOKEN_FILE=/etc/ownserp/tokens tools/smoke.sh http://127.0.0.1:87
 
 `tools/smoke.sh` calls a running server. It starts none. Remove the `smoke` token after the check, because `token create` refuses a name the store already holds, so the next check could not create it again.
 
-- It checks `/healthz`, `/startupz`, `/readyz`, `/metrics`, the MCP `initialize` and `tools/list` calls, `/v1/tools`, `/v1/usage`, and `/v1/openapi.json`.
+- It checks `/healthz`, `/startupz`, `/readyz`, `/metrics`, the MCP `initialize` and `tools/list` calls, `/v1/tools`, `/v1/usage`, `/v1/openapi.json`, `/v1/capabilities`, and `/v1/skill`.
 - The default base URL is `http://127.0.0.1:8777`. With a token set, plain `http` is allowed only for a loopback host or a private IP literal, such as `http://10.0.0.5:8777` or `http://[fd00::1]:8777`, by the same rule as `mcp-config --url`. It follows no redirect.
 - It sends the bare token in `OWNSERP_BEARER_TOKEN` when it is set, or else the token of the first entry in `OWNSERP_BEARER_TOKEN_FILE`, or in `OWNSERP_BEARER_TOKENS` when no file is set. It passes the token to curl through a file descriptor, never on the command line.
 - `OWNSERP_PROTOCOL_VERSION` sets the MCP version it announces, `2025-11-25` by default.

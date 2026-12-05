@@ -37,6 +37,7 @@ const BEARER_TOKEN_FILE_ENV: &str = "OWNSERP_BEARER_TOKEN_FILE";
 const TOKEN_STORE_ENV: &str = "OWNSERP_TOKEN_STORE";
 const SESSION_BUDGET_ENV: &str = "OWNSERP_SESSION_BUDGET_CREDITS";
 const PER_CALL_CEILING_ENV: &str = "OWNSERP_PER_CALL_CREDIT_CEILING";
+const ALLOWED_TOOLS_SETTING: &str = "allowed_tools";
 
 /// Settings given as command-line flags; each one wins over the environment and the profile.
 #[derive(Debug, Clone, Default)]
@@ -55,6 +56,8 @@ pub struct Overrides {
     pub cache_ttl_secs: Option<u64>,
     /// Turns on the batch search tool.
     pub enable_batch: Option<bool>,
+    /// Names of the only tools the server lists and runs.
+    pub allowed_tools: Option<Vec<String>>,
     /// File that lists the static bearer tokens for HTTP callers.
     pub bearer_token_file: Option<PathBuf>,
     /// Path of the managed bearer token store.
@@ -289,6 +292,13 @@ const KNOBS: &[Knob] = &[
         show_enable_batch,
     ),
     knob(
+        ALLOWED_TOOLS_SETTING,
+        Some("OWNSERP_ALLOWED_TOOLS"),
+        Some("allowed_tools"),
+        Some("--allowed-tools"),
+        show_allowed_tools,
+    ),
+    knob(
         "request_timeout_secs",
         Some("OWNSERP_REQUEST_TIMEOUT_SECS"),
         Some("request_timeout_secs"),
@@ -432,6 +442,13 @@ fn show_enable_batch(settings: &Settings) -> String {
     settings.tools.enable_batch.to_string()
 }
 
+fn show_allowed_tools(settings: &Settings) -> String {
+    settings.tools.allowed_tools.as_deref().map_or_else(
+        || "<every tool the other settings turn on>".to_owned(),
+        |names| names.join(", "),
+    )
+}
+
 fn show_request_timeout_secs(settings: &Settings) -> String {
     settings.tools.request_timeout_secs.to_string()
 }
@@ -501,6 +518,7 @@ struct Costs {
 #[derive(Clone)]
 struct ToolDefaults {
     enable_batch: bool,
+    allowed_tools: Option<Vec<String>>,
     request_timeout_secs: u64,
     default_freshness: Option<TimeFilter>,
     auto_resolve_links: bool,
@@ -651,6 +669,29 @@ impl Settings {
     /// Whether the batch search tool is turned on.
     pub fn enable_batch(&self) -> bool {
         self.tools.enable_batch
+    }
+
+    /// Names of the only tools the server lists and runs, or None when allowed_tools is unset.
+    pub fn allowed_tools(&self) -> Option<&[String]> {
+        self.tools.allowed_tools.as_deref()
+    }
+
+    pub(crate) fn allows_tool(&self, name: &str) -> bool {
+        self.tools
+            .allowed_tools
+            .as_ref()
+            .is_none_or(|names| names.iter().any(|allowed| allowed == name))
+    }
+
+    pub(crate) fn disabled_by(
+        &self,
+        name: &str,
+        switch: Option<&'static str>,
+    ) -> Option<&'static str> {
+        if !self.allows_tool(name) {
+            return Some(ALLOWED_TOOLS_SETTING);
+        }
+        switch.filter(|_| !self.tools.enable_batch)
     }
 
     /// Time limit for one request to Serper, in seconds.
@@ -1012,6 +1053,7 @@ impl std::fmt::Debug for Settings {
             )
             .field("session_budget_credits", &self.costs.session_budget_credits)
             .field("enable_batch", &self.tools.enable_batch)
+            .field("allowed_tools", &self.tools.allowed_tools)
             .field("request_timeout_secs", &self.tools.request_timeout_secs)
             .field("default_freshness", &self.tools.default_freshness)
             .field("auto_resolve_links", &self.tools.auto_resolve_links)

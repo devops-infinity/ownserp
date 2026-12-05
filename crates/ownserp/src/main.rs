@@ -7,11 +7,13 @@ mod audit;
 mod cli;
 mod config;
 mod doctor;
+mod eval;
 mod exit;
 mod logging;
 mod man;
 mod mcp_config;
 mod output;
+mod passage_model;
 mod runtime;
 mod sbom;
 #[cfg(test)]
@@ -71,6 +73,8 @@ fn run(invocation: cli::Invocation) -> anyhow::Result<()> {
     }
     match parsed.command {
         cli::Command::Serve(args) => serve::run(args),
+        cli::Command::Tools(args) => tool::list(args),
+        cli::Command::Eval(args) => eval::run(args),
         cli::Command::Doctor(args) => doctor::run(args),
         cli::Command::Config(args) => config::run(args),
         cli::Command::Audit(args) => audit::run(args),
@@ -80,6 +84,7 @@ fn run(invocation: cli::Invocation) -> anyhow::Result<()> {
         cli::Command::Skill(args) => skill::run(args),
         cli::Command::Sbom(args) => sbom::run(args),
         cli::Command::McpConfig(args) => mcp_config::run(args),
+        cli::Command::PassageModel(args) => passage_model::run(args),
         cli::Command::Man { command } => man::print_man(std::io::stdout().lock(), &command),
     }
 }
@@ -88,6 +93,8 @@ fn reads_settings(command: &cli::Command) -> bool {
     matches!(
         command,
         cli::Command::Serve(_)
+            | cli::Command::Tools(_)
+            | cli::Command::Eval(_)
             | cli::Command::Config(_)
             | cli::Command::Audit(_)
             | cli::Command::Token(_)

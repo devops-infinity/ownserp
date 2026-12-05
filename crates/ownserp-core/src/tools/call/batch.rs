@@ -4,15 +4,15 @@ use tokio_util::sync::CancellationToken;
 
 use super::ToolContext;
 use super::record::{
-    Attempt, Payload, append_call_or_log, append_failure, args_hash, cost_info, deliver,
-    kept_or_recorded, placeholder_cost, recorded, reported_credits, reserve_budget, shaped,
-    usd_text,
+    Attempt, Payload, answer_clipped, append_call_or_log, append_failure, args_hash, cost_info,
+    deliver, kept_or_recorded, placeholder_cost, recorded, reported_credits, reserve_budget,
+    shaped, usd_text,
 };
 use super::search::project;
 use crate::cost::Endpoint;
 use crate::error::{Error, Result};
 use crate::ledger::CallRecord;
-use crate::response::{BatchEntry, BatchOutput, CostInfo};
+use crate::response::{BatchEntry, BatchOutput, CostInfo, Note, note, note_clauses};
 use crate::text::{self, LABEL_CHARS, MESSAGE_CHARS};
 use crate::tools::args::{BatchArgs, MAX_BATCH_QUERIES, PresentedArgs};
 use crate::tools::specs::BATCH_TOOL;
@@ -71,11 +71,14 @@ pub(super) async fn batch(
             .take()
             .map(|message| ctx.client.scrub_key(&message));
     }
+    report_finished_queries(&entries);
     let total_queries = entries.len();
+    let adjusted = args.adjustments();
     let output = BatchOutput {
         entries,
         cost: placeholder_cost(),
         truncated: false,
+        notes: Vec::new(),
     };
     let paid = attempt.success(reported.then_some(charged), 0);
     let shaping = shaped(&output).and_then(Payload::fitted);
@@ -91,18 +94,36 @@ pub(super) async fn batch(
     )
     .await;
     let cost = cost_info(ctx, charged, None);
-    deliver(payload, &cost, args.text_mode(), |delivered| {
-        let entries = delivered.get("entries").and_then(Value::as_array);
-        let delivered_queries = entries.map_or(total_queries, Vec::len);
-        let failed = entries.map_or(0, |entries| {
-            entries
-                .iter()
-                .filter(|entry| entry.get("error").is_some_and(|error| !error.is_null()))
-                .count()
-        });
-        let clipped = delivered.get("truncated").and_then(Value::as_bool) == Some(true);
-        batch_summary(delivered_queries, total_queries, failed, clipped, &cost)
-    })
+    deliver(
+        payload,
+        &cost,
+        args.text_mode(),
+        |delivered| {
+            let entries = delivered.get("entries").and_then(Value::as_array);
+            let delivered_queries = entries.map_or(total_queries, Vec::len);
+            let failed = entries.map_or(0, |entries| {
+                entries
+                    .iter()
+                    .filter(|entry| entry.get("error").is_some_and(|error| !error.is_null()))
+                    .count()
+            });
+            let mut notes = batch_notes(
+                delivered_queries,
+                total_queries,
+                failed,
+                answer_clipped(delivered),
+            );
+            notes.extend(adjusted.iter().cloned());
+            notes
+        },
+        |delivered, notes| {
+            let delivered_queries = delivered
+                .get("entries")
+                .and_then(Value::as_array)
+                .map_or(total_queries, Vec::len);
+            batch_line(delivered_queries, &cost, notes)
+        },
+    )
 }
 
 fn batch_estimates(args: &BatchArgs, endpoint: Endpoint) -> (Vec<u32>, u32) {
@@ -206,6 +227,59 @@ fn batch_entry(query_response: &Value, endpoint: Endpoint, preset: Preset) -> Ba
     }
 }
 
+fn report_finished_queries(entries: &[BatchEntry]) {
+    let total = entries.len();
+    for (index, entry) in entries.iter().enumerate() {
+        let state = if entry.error.is_some() {
+            "failed"
+        } else {
+            "answered"
+        };
+        let position = index.saturating_add(1);
+        crate::tools::progress::step(Some(total), &format!("query {position} of {total} {state}"));
+    }
+}
+
+fn batch_notes(delivered: usize, total: usize, failed: usize, clipped: bool) -> Vec<Note> {
+    let mut notes = Vec::new();
+    if failed > 0 {
+        notes.push(Note::new(
+            note::QUERIES_FAILED,
+            format!("{failed} of them failed"),
+            "read each entry's error",
+        ));
+    }
+    if delivered < total {
+        notes.push(Note::new(
+            note::ANSWER_CLIPPED,
+            format!(
+                "{} queries were left out to fit the response budget",
+                total.saturating_sub(delivered)
+            ),
+            "re-run them in a smaller batch",
+        ));
+    } else if clipped {
+        notes.push(Note::new(
+            note::ANSWER_CLIPPED,
+            "clipped to fit the response budget",
+            "each query keeps its top results, so run fewer queries to see them all",
+        ));
+    }
+    notes
+}
+
+fn batch_line(delivered: usize, cost: &CostInfo, notes: &[Note]) -> String {
+    let mut line = format!(
+        "{} queries; cost: {} credits ({})",
+        delivered,
+        cost.credits,
+        usd_text(cost.usd)
+    );
+    line.push_str(&note_clauses(notes));
+    line
+}
+
+#[cfg(test)]
 fn batch_summary(
     delivered: usize,
     total: usize,
@@ -213,28 +287,11 @@ fn batch_summary(
     clipped: bool,
     cost: &CostInfo,
 ) -> String {
-    let mut line = format!(
-        "{} queries; cost: {} credits ({})",
+    batch_line(
         delivered,
-        cost.credits,
-        usd_text(cost.usd)
-    );
-    if failed > 0 {
-        line.push_str(&format!(
-            "; {failed} of them failed: read each entry's error"
-        ));
-    }
-    if delivered < total {
-        line.push_str(&format!(
-            "; {} queries were left out to fit the response budget: re-run them in a smaller batch",
-            total - delivered
-        ));
-    } else if clipped {
-        line.push_str(
-            "; clipped to fit the response budget: each query keeps its top results, so run fewer queries to see them all",
-        );
-    }
-    line
+        cost,
+        &batch_notes(delivered, total, failed, clipped),
+    )
 }
 
 fn reconcile_batch_credits(responses: &[Value], estimates: &[u32], sent: &[String]) -> (u32, bool) {
@@ -270,6 +327,40 @@ fn upstream_code_text(code: &Value) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn every_finished_query_sends_one_progress_step() {
+        use std::sync::{Arc, Mutex};
+
+        use crate::tools::progress::{Progress, ProgressSink, reporting};
+
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let recorder = Arc::clone(&seen);
+        let sink: ProgressSink = Arc::new(move |position, total, message: &str| {
+            recorder
+                .lock()
+                .expect("lock")
+                .push((position, total, message.to_owned()));
+        });
+        let responses = vec![
+            serde_json::json!({"searchParameters": {"q": "a"}, "organic": []}),
+            serde_json::json!({"statusCode": 502}),
+        ];
+        let sent = vec!["a".to_owned(), "b".to_owned(), "c".to_owned()];
+        let entries = batch_entries(&responses, sent, Endpoint::Search, Preset::default());
+        reporting(Progress::reporting_to(sink), async {
+            report_finished_queries(&entries);
+        })
+        .await;
+        let seen = seen.lock().expect("lock").clone();
+        assert_eq!(seen.len(), 3, "{seen:?}");
+        assert_eq!(
+            seen[0],
+            (1.0, Some(3.0), "query 1 of 3 answered".to_owned())
+        );
+        assert_eq!(seen[1].2, "query 2 of 3 failed");
+        assert_eq!(seen[2].0, 3.0);
+    }
 
     #[test]
     fn batch_credits_follow_each_reported_figure_and_fall_back_to_the_estimate() {
@@ -387,6 +478,29 @@ mod tests {
         let queries: Vec<Option<&str>> =
             entries.iter().map(|entry| entry.query.as_deref()).collect();
         assert_eq!(queries, [None, Some("a"), Some("b")]);
+    }
+
+    #[test]
+    fn a_batch_names_its_failures_and_cuts_as_notes() {
+        let codes = |notes: Vec<Note>| -> Vec<String> {
+            notes.into_iter().map(|found| found.code).collect()
+        };
+        assert_eq!(
+            codes(batch_notes(1, 3, 1, true)),
+            ["queries_failed", "answer_clipped"]
+        );
+        assert_eq!(codes(batch_notes(3, 3, 0, true)), ["answer_clipped"]);
+        assert!(batch_notes(3, 3, 0, false).is_empty());
+        let args: BatchArgs = serde_json::from_value(serde_json::json!({
+            "kind": "search",
+            "queries": [{"q": "a", "num": 5}, {"q": "b"}]
+        }))
+        .expect("parse");
+        let adjusted = args.adjustments();
+        let raised = adjusted.first().expect("num 5 was raised");
+        assert_eq!(raised.code, "input_adjusted");
+        assert!(raised.message.contains("num"), "{raised:?}");
+        assert!(raised.message.contains("10"), "{raised:?}");
     }
 
     #[test]

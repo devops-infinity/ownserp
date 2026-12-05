@@ -1,4 +1,4 @@
-msrv = "1.89"
+msrv = "1.94"
 avoid-breaking-exported-api = false
 cognitive-complexity-threshold = 25
 too-many-arguments-threshold = 8

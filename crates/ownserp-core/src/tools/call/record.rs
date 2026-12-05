@@ -12,8 +12,11 @@ use crate::cost::{usd_for_call, usd_for_credits};
 use crate::error::{BudgetCause, Error, Result, budget_refused, json};
 use crate::ledger::{CallRecord, CallStatus, Reservation};
 use crate::projection::{self, MAX_RESULT_BYTES};
-use crate::response::CostInfo;
+use crate::response::{CostInfo, Note};
 use crate::types::TextMode;
+
+const NOTE_FIT_ROUNDS: usize = 3;
+const NOTES_KEY_BYTES: usize = ",\"notes\":".len();
 
 #[derive(Clone, Copy)]
 pub(super) struct Attempt<'a> {
@@ -97,25 +100,58 @@ pub(super) fn deliver(
     payload: Payload,
     cost: &CostInfo,
     mode: TextMode,
-    summary: impl FnOnce(&Value) -> String,
+    notes: impl Fn(&Value) -> Vec<Note>,
+    summary: impl FnOnce(&Value, &[Note]) -> String,
 ) -> Result<CallToolResult> {
     let Payload { mut value, bytes } = payload;
     let cost_value = shaped(cost)?;
     let cost_bytes = measure(&cost_value)?;
-    value
-        .as_object_mut()
-        .ok_or_else(|| Error::Projection("envelope is not a JSON object".into()))?
-        .insert("cost".to_owned(), cost_value);
-    if bytes.saturating_add(cost_bytes) > MAX_RESULT_BYTES {
-        value = projection::fit_to_budget(value, MAX_RESULT_BYTES);
+    envelope_object(&mut value)?.insert("cost".to_owned(), cost_value);
+    let mut size = bytes.saturating_add(cost_bytes);
+    let mut found = notes(&value);
+    for _ in 0..NOTE_FIT_ROUNDS {
+        let limit = MAX_RESULT_BYTES.saturating_sub(notes_bytes(&found)?);
+        if size <= limit {
+            break;
+        }
+        value = projection::fit_to_budget(value, limit);
+        size = measure(&value)?;
+        found = notes(&value);
+    }
+    if !found.is_empty() {
+        envelope_object(&mut value)?.insert("notes".to_owned(), shaped(&found)?);
+        if measure(&value)? > MAX_RESULT_BYTES {
+            value = projection::fit_to_budget(value, MAX_RESULT_BYTES);
+        }
     }
     let text = match mode {
         TextMode::Full => {
             serde_json::to_string(&value).map_err(json("writing a result as text"))?
         }
-        TextMode::Summary => summary(&value),
+        TextMode::Summary => summary(&value, &found),
     };
     Ok(tool_result(value, text))
+}
+
+fn envelope_object(value: &mut Value) -> Result<&mut serde_json::Map<String, Value>> {
+    value
+        .as_object_mut()
+        .ok_or_else(|| Error::Projection("envelope is not a JSON object".into()))
+}
+
+fn notes_bytes(notes: &[Note]) -> Result<usize> {
+    if notes.is_empty() {
+        return Ok(0);
+    }
+    Ok(measure(&shaped(notes)?)?.saturating_add(NOTES_KEY_BYTES))
+}
+
+pub(super) fn no_notes(_: &Value) -> Vec<Note> {
+    Vec::new()
+}
+
+pub(super) fn answer_clipped(delivered: &Value) -> bool {
+    delivered.get("truncated").and_then(Value::as_bool) == Some(true)
 }
 
 pub(super) async fn finish_free(
@@ -127,7 +163,13 @@ pub(super) async fn finish_free(
 ) -> Result<CallToolResult> {
     append_call_or_log(ctx, attempt.success(Some(0), response_bytes), None).await;
     let cost = cost_info(ctx, 0, None);
-    deliver(payload, &cost, TextMode::Summary, summary)
+    deliver(
+        payload,
+        &cost,
+        TextMode::Summary,
+        no_notes,
+        |delivered, _| summary(delivered),
+    )
 }
 
 pub(super) fn tool_result(structured: Value, text: String) -> CallToolResult {
@@ -311,6 +353,68 @@ mod tests {
         let totals = ctx.ledger.totals().expect("totals");
         assert_eq!((totals.calls, totals.credits), (1, 2));
         assert_eq!(ctx.ledger.pending(), 0);
+    }
+
+    fn clipped_note(delivered: &Value) -> Vec<Note> {
+        if answer_clipped(delivered) {
+            vec![Note::new(
+                crate::response::note::ANSWER_CLIPPED,
+                "clipped to fit the response budget",
+                "ask for less",
+            )]
+        } else {
+            Vec::new()
+        }
+    }
+
+    #[test]
+    fn a_clipped_answer_carries_a_note_with_a_code_a_message_and_a_next_step() {
+        let (ctx, _scratch) = context("record-notes", "");
+        let items: Vec<Value> = (0..400)
+            .map(|index| {
+                serde_json::json!({"title": index.to_string(), "snippet": "s".repeat(1_000)})
+            })
+            .collect();
+        let payload = Payload::measured(serde_json::json!({"results": items, "truncated": false}))
+            .expect("payload");
+        let cost = cost_info(&ctx, 1, None);
+        let result = deliver(
+            payload,
+            &cost,
+            TextMode::Summary,
+            clipped_note,
+            |_, notes| crate::response::note_clauses(notes),
+        )
+        .expect("delivered");
+        let whole = serde_json::to_value(&result).expect("json");
+        let body = whole.get("structuredContent").expect("structured");
+        assert!(serde_json::to_vec(body).expect("bytes").len() <= MAX_RESULT_BYTES);
+        let note = body
+            .pointer("/notes/0")
+            .expect("a clipped answer carries a note");
+        assert_eq!(
+            note.get("code").and_then(Value::as_str),
+            Some("answer_clipped")
+        );
+        assert!(note.get("message").and_then(Value::as_str).is_some());
+        assert!(note.get("nextStep").and_then(Value::as_str).is_some());
+        let text = whole
+            .pointer("/content/0/text")
+            .and_then(Value::as_str)
+            .expect("text");
+        assert_eq!(text, "; clipped to fit the response budget: ask for less");
+        let small = Payload::measured(serde_json::json!({"results": []})).expect("payload");
+        let quiet = deliver(small, &cost, TextMode::Summary, clipped_note, |_, _| {
+            String::new()
+        })
+        .expect("delivered");
+        assert!(
+            quiet
+                .structured_content
+                .expect("structured")
+                .get("notes")
+                .is_none()
+        );
     }
 
     #[tokio::test]

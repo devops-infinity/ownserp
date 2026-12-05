@@ -3,11 +3,14 @@ use axum::Router;
 use axum::body::Bytes;
 use axum::extract::rejection::PathRejection;
 use axum::extract::{DefaultBodyLimit, FromRequest, OriginalUri, Path, Request, State};
-use axum::http::header::{ALLOW, CONTENT_LENGTH, CONTENT_TYPE, RETRY_AFTER};
-use axum::http::{HeaderValue, Method, StatusCode};
+use axum::http::header::{
+    ACCEPT, ACCEPT_ENCODING, ALLOW, CONTENT_ENCODING, CONTENT_LENGTH, CONTENT_TYPE, RETRY_AFTER,
+    VARY,
+};
+use axum::http::{HeaderMap, HeaderValue, Method, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::any;
-use rmcp::model::CallToolResult;
+use rmcp::model::{CallToolResult, JsonObject, Tool};
 use serde_json::{Map, Value, json};
 use tokio_util::sync::CancellationToken;
 
@@ -15,22 +18,45 @@ use super::http::{Caller, HttpState, MAX_BODY_BYTES, request_id_of};
 use super::openapi;
 use crate::audit::CallIdentity;
 use crate::error::{Error, code};
-use crate::tools::specs::{self, ToolKind};
+use crate::tools::args::{
+    MAX_BATCH_QUERIES, MAX_IDENTIFIER_CHARS, MAX_QUERY_CHARS, MAX_RESOLVE_LINKS, MAX_RESULT_NUM,
+    MAX_URL_CHARS, MIN_RESULT_NUM,
+};
+use crate::tools::specs::{self, ToolKind, ToolSpec};
+use crate::{APP_NAME, VERSION};
 
 pub(super) const REST_PREFIX: &str = "/v1";
 pub(super) const TOOLS_PATH: &str = "/v1/tools";
+pub(super) const TOOL_PATH: &str = "/v1/tools/{name}";
 pub(super) const OPENAPI_PATH: &str = "/v1/openapi.json";
+pub(super) const CAPABILITIES_PATH: &str = "/v1/capabilities";
+pub(super) const SKILL_PATH: &str = "/v1/skill";
+pub(super) const METRICS_PATH: &str = "/metrics";
+pub(super) const MCP_PATH: &str = "/mcp";
+const PROBE_PATHS: [&str; 3] = ["/healthz", "/startupz", "/readyz"];
 // Nesting under the prefix does not match its trailing-slash form, so the outer router names it.
 pub(super) const REST_ROOT_SLASH_PATH: &str = "/v1/";
 pub(super) const PROBLEM_TYPE_PREFIX: &str = "tag:DevOps,2026:ownserp:";
 pub(super) const PROBLEM_CONTENT_TYPE: &str = "application/problem+json";
+const MARKDOWN_CONTENT_TYPE: &str = "text/markdown; charset=utf-8";
+const PLAIN_CONTENT_TYPE: &str = "text/plain; charset=utf-8";
 const CODE_PREFIX: &str = "ownserp.";
 const FALLBACK_CODE: &str = code::INTERNAL_ERROR;
+const DEFAULT_RETRY_SECS: u64 = 1;
+const FULL_QUALITY: u16 = 1000;
+const TOOL_LIST_REMEDY: &str = "GET /v1/tools lists every tool route this server answers.";
+const BODY_REMEDY: &str = "Send the tool arguments as an uncompressed JSON object with Content-Type: application/json, or send no body to call a tool with no arguments.";
+const ACCEPT_REMEDY: &str = "Send Accept: application/json for the structured result, or text/markdown or text/plain for its text summary; leave Accept out to get JSON.";
 
 pub(super) const STATUS_TABLE: &[(&str, StatusCode, &str)] = &[
     (code::BAD_REQUEST, StatusCode::BAD_REQUEST, "Bad request"),
     (code::UNAUTHORIZED, StatusCode::UNAUTHORIZED, "Unauthorized"),
     (code::TOOL_DISABLED, StatusCode::FORBIDDEN, "Tool disabled"),
+    (
+        code::CALLER_REFUSED,
+        StatusCode::FORBIDDEN,
+        "Caller refused",
+    ),
     (
         code::ORIGIN_REFUSED,
         StatusCode::FORBIDDEN,
@@ -47,6 +73,11 @@ pub(super) const STATUS_TABLE: &[(&str, StatusCode, &str)] = &[
         code::RATE_LIMITED,
         StatusCode::TOO_MANY_REQUESTS,
         "Rate limited",
+    ),
+    (
+        code::CALLER_RATE_LIMITED,
+        StatusCode::TOO_MANY_REQUESTS,
+        "Caller rate limited",
     ),
     (
         code::AUTH_RATE_LIMITED,
@@ -144,8 +175,11 @@ fn problem_with_status(
     error: &Value,
     instance: Option<&str>,
 ) -> Response {
-    let body = problem_body(status, title, error, instance);
-    let retry_after = body.get("retryAfterSecs").and_then(Value::as_u64);
+    let mut body = problem_body(status, title, error, instance);
+    let retry_after = retry_after_secs(status, &body);
+    if let (Some(seconds), Value::Object(members)) = (retry_after, &mut body) {
+        members.insert("retryAfterSecs".to_owned(), json!(seconds));
+    }
     let mut response = (status, Json(body)).into_response();
     response
         .headers_mut()
@@ -156,6 +190,18 @@ fn problem_with_status(
             .insert(RETRY_AFTER, HeaderValue::from(seconds));
     }
     response
+}
+
+fn retry_after_secs(status: StatusCode, body: &Value) -> Option<u64> {
+    let known = body.get("retryAfterSecs").and_then(Value::as_u64);
+    let waits = matches!(
+        status,
+        StatusCode::TOO_MANY_REQUESTS | StatusCode::SERVICE_UNAVAILABLE
+    ) && body.get("isRetryable").and_then(Value::as_bool) == Some(true);
+    if !waits {
+        return known;
+    }
+    Some(known.unwrap_or(DEFAULT_RETRY_SECS))
 }
 
 pub(super) fn problem_body(
@@ -196,20 +242,35 @@ pub(super) fn problem_body(
     Value::Object(body)
 }
 
+pub(super) fn takes_query(name: &str) -> bool {
+    specs::find(name)
+        .is_some_and(|spec| matches!(spec.kind, ToolKind::Locations | ToolKind::Resolve))
+}
+
 pub(super) fn reads_by_get(name: &str) -> bool {
-    specs::find(name).is_some_and(|spec| matches!(spec.kind, ToolKind::Status | ToolKind::Usage))
+    tool_methods(name).contains(&"GET")
+}
+
+fn tool_methods(name: &str) -> &'static [&'static str] {
+    const POST_ONLY: &[&str] = &["POST"];
+    specs::find(name).map_or(POST_ONLY, ToolSpec::rest_methods)
 }
 
 pub(super) fn rest_path(name: &str) -> String {
-    specs::find(name).map_or_else(
-        || format!("{REST_PREFIX}/{name}"),
-        specs::ToolSpec::rest_path,
-    )
+    specs::find(name).map_or_else(|| format!("{REST_PREFIX}/{name}"), ToolSpec::rest_path)
 }
 
 pub(super) fn is_rest_path(path: &str) -> bool {
     path.strip_prefix(REST_PREFIX)
         .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+}
+
+pub(super) fn schema_types(schema: &Value) -> Vec<&str> {
+    match schema.get("type") {
+        Some(Value::String(single)) => vec![single.as_str()],
+        Some(Value::Array(several)) => several.iter().filter_map(Value::as_str).collect(),
+        _ => Vec::new(),
+    }
 }
 
 fn nested(path: &'static str) -> &'static str {
@@ -219,7 +280,10 @@ fn nested(path: &'static str) -> &'static str {
 pub(super) fn router() -> Router<HttpState> {
     Router::new()
         .route(nested(TOOLS_PATH), any(list_tools))
+        .route(nested(TOOL_PATH), any(describe_tool))
         .route(nested(OPENAPI_PATH), any(openapi_document))
+        .route(nested(CAPABILITIES_PATH), any(capabilities))
+        .route(nested(SKILL_PATH), any(skill_document))
         .route("/{tool}", any(dispatch))
         .fallback(no_route)
 }
@@ -233,10 +297,31 @@ pub(super) fn bad_request(status: StatusCode, message: String, instance: Option<
     )
 }
 
-fn request_title(status: StatusCode) -> &'static str {
+fn refused_request(
+    status: StatusCode,
+    message: String,
+    remedy: &'static str,
+    instance: Option<&str>,
+) -> Response {
+    problem_with_status(
+        status,
+        request_title(status),
+        &Error::Refused {
+            code: code::BAD_REQUEST,
+            message,
+            remedy,
+        }
+        .to_json(),
+        instance,
+    )
+}
+
+pub(super) fn request_title(status: StatusCode) -> &'static str {
     match status {
         StatusCode::METHOD_NOT_ALLOWED => "Method not allowed",
+        StatusCode::NOT_ACCEPTABLE => "Not acceptable",
         StatusCode::PAYLOAD_TOO_LARGE => "Payload too large",
+        StatusCode::UNSUPPORTED_MEDIA_TYPE => "Unsupported media type",
         _ => "Bad request",
     }
 }
@@ -257,55 +342,174 @@ fn is_read(method: &Method) -> bool {
     method == Method::GET || method == Method::HEAD
 }
 
+fn tool_entry(tool: &Tool) -> Value {
+    let name = tool.name.as_ref();
+    let mut entry = Map::new();
+    entry.insert("name".to_owned(), json!(name));
+    entry.insert("title".to_owned(), json!(tool.title));
+    entry.insert("description".to_owned(), json!(tool.description));
+    entry.insert("restPath".to_owned(), json!(rest_path(name)));
+    entry.insert("restMethods".to_owned(), json!(tool_methods(name)));
+    entry.insert(
+        "inputSchema".to_owned(),
+        Value::Object(tool.input_schema.as_ref().clone()),
+    );
+    if let Some(output) = &tool.output_schema {
+        entry.insert(
+            "outputSchema".to_owned(),
+            Value::Object(output.as_ref().clone()),
+        );
+    }
+    if let Some(annotations) = &tool.annotations
+        && let Ok(value) = serde_json::to_value(annotations)
+    {
+        entry.insert("annotations".to_owned(), value);
+    }
+    Value::Object(entry)
+}
+
 async fn list_tools(State(state): State<HttpState>, request: Request) -> Response {
     if !is_read(request.method()) {
         return method_refused("GET, HEAD", request_id_of(&request).as_deref());
     }
     let tools: Vec<Value> = state
         .handler
-        .tools()
+        .tools_for(caller_of(&request))
         .iter()
-        .map(|tool| {
-            let name = tool.name.as_ref();
-            let methods: &[&str] = if reads_by_get(name) {
-                &["GET", "POST"]
-            } else {
-                &["POST"]
-            };
-            let mut entry = Map::new();
-            entry.insert("name".to_owned(), json!(name));
-            entry.insert("title".to_owned(), json!(tool.title));
-            entry.insert("description".to_owned(), json!(tool.description));
-            entry.insert("restPath".to_owned(), json!(rest_path(name)));
-            entry.insert("restMethods".to_owned(), json!(methods));
-            entry.insert(
-                "inputSchema".to_owned(),
-                Value::Object(tool.input_schema.as_ref().clone()),
-            );
-            if let Some(output) = &tool.output_schema {
-                entry.insert(
-                    "outputSchema".to_owned(),
-                    Value::Object(output.as_ref().clone()),
-                );
-            }
-            if let Some(annotations) = &tool.annotations
-                && let Ok(value) = serde_json::to_value(annotations)
-            {
-                entry.insert("annotations".to_owned(), value);
-            }
-            Value::Object(entry)
-        })
+        .map(tool_entry)
         .collect();
     (StatusCode::OK, Json(json!({ "tools": tools }))).into_response()
+}
+
+fn caller_of(request: &Request) -> Option<&str> {
+    request.extensions().get::<Caller>().map(Caller::name)
+}
+
+async fn describe_tool(
+    State(state): State<HttpState>,
+    name: Result<Path<String>, PathRejection>,
+    request: Request,
+) -> Response {
+    if !is_read(request.method()) {
+        return method_refused("GET, HEAD", request_id_of(&request).as_deref());
+    }
+    let Ok(Path(name)) = name else {
+        return no_route(request).await;
+    };
+    match state
+        .handler
+        .tools_for(caller_of(&request))
+        .iter()
+        .find(|tool| tool.name == name.as_str())
+    {
+        Some(tool) => (StatusCode::OK, Json(tool_entry(tool))).into_response(),
+        None => problem(
+            &Error::Refused {
+                code: code::TOOL_NOT_FOUND,
+                message: format!(
+                    "no enabled tool is named {}",
+                    crate::text::tool_label(&name)
+                ),
+                remedy: TOOL_LIST_REMEDY,
+            }
+            .to_json(),
+            request_id_of(&request).as_deref(),
+        ),
+    }
 }
 
 async fn openapi_document(State(state): State<HttpState>, request: Request) -> Response {
     if !is_read(request.method()) {
         return method_refused("GET, HEAD", request_id_of(&request).as_deref());
     }
+    let tools = state.handler.tools_for(caller_of(&request));
+    let document = openapi::document(&tools, state.requires_token());
+    (StatusCode::OK, Json(document)).into_response()
+}
+
+async fn capabilities(State(state): State<HttpState>, request: Request) -> Response {
+    if !is_read(request.method()) {
+        return method_refused("GET, HEAD", request_id_of(&request).as_deref());
+    }
+    let tools = state.handler.tools_for(caller_of(&request));
+    (StatusCode::OK, Json(capabilities_body(&state, &tools))).into_response()
+}
+
+fn capabilities_body(state: &HttpState, tools: &[Tool]) -> Value {
+    let settings = &state.handler.context.settings;
+    let prices: Map<String, Value> = tools
+        .iter()
+        .filter_map(|tool| specs::find(tool.name.as_ref()))
+        .map(|spec| (spec.name.to_owned(), price(spec)))
+        .collect();
+    json!({
+        "name": APP_NAME,
+        "version": VERSION,
+        "prices": prices,
+        "limits": {
+            "sessionBudgetCredits": settings.session_budget_credits(),
+            "perCallCreditCeiling": settings.per_call_credit_ceiling(),
+            "rateLimitPerMinute": settings.rate_limit_per_minute(),
+            "maxBodyBytes": MAX_BODY_BYTES,
+        },
+        "argumentBounds": argument_bounds(),
+        "auth": { "bearerRequired": state.requires_token() },
+        "routes": route_map(tools),
+    })
+}
+
+fn price(spec: &ToolSpec) -> Value {
+    json!({
+        "credits": spec.estimated_credits(),
+        "free": specs::free(spec),
+        "pricing": spec.price(),
+    })
+}
+
+fn argument_bounds() -> Value {
+    json!({
+        "num": { "min": 1, "max": MAX_RESULT_NUM, "raisedTo": MIN_RESULT_NUM },
+        "q": { "minChars": 1, "maxChars": MAX_QUERY_CHARS },
+        "url": { "minChars": 1, "maxChars": MAX_URL_CHARS },
+        "identifier": { "minChars": 1, "maxChars": MAX_IDENTIFIER_CHARS },
+        "batchQueries": { "min": 1, "max": MAX_BATCH_QUERIES },
+        "resolveLinks": { "min": 1, "max": MAX_RESOLVE_LINKS },
+    })
+}
+
+fn route_map(tools: &[Tool]) -> Vec<Value> {
+    const READ: &[&str] = &["GET", "HEAD"];
+    let route = |path: &str, methods: &[&str], protected: bool| json!({ "path": path, "methods": methods, "protected": protected });
+    let mut routes: Vec<Value> = PROBE_PATHS
+        .into_iter()
+        .map(|path| route(path, READ, false))
+        .collect();
+    routes.push(route(METRICS_PATH, READ, true));
+    routes.push(route(MCP_PATH, &["POST"], true));
+    for path in [
+        TOOLS_PATH,
+        TOOL_PATH,
+        OPENAPI_PATH,
+        CAPABILITIES_PATH,
+        SKILL_PATH,
+    ] {
+        routes.push(route(path, READ, true));
+    }
+    for tool in tools {
+        let name = tool.name.as_ref();
+        routes.push(route(&rest_path(name), tool_methods(name), true));
+    }
+    routes
+}
+
+async fn skill_document(request: Request) -> Response {
+    if !is_read(request.method()) {
+        return method_refused("GET, HEAD", request_id_of(&request).as_deref());
+    }
     (
         StatusCode::OK,
-        Json(openapi::document(state.handler.tools())),
+        [(CONTENT_TYPE, MARKDOWN_CONTENT_TYPE)],
+        crate::skill::skill_markdown(),
     )
         .into_response()
 }
@@ -319,11 +523,164 @@ pub(super) async fn no_route(request: Request) -> Response {
         &Error::Refused {
             code: code::TOOL_NOT_FOUND,
             message: format!("no REST route matches {path}"),
-            remedy: "GET /v1/tools lists every tool route this server answers.",
+            remedy: TOOL_LIST_REMEDY,
         }
         .to_json(),
         request_id_of(&request).as_deref(),
     )
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Representation {
+    Json,
+    Markdown,
+    Plain,
+}
+
+impl Representation {
+    const PREFERENCE: [Self; 3] = [Self::Json, Self::Markdown, Self::Plain];
+
+    const fn media_type(self) -> (&'static str, &'static str) {
+        match self {
+            Self::Json => ("application", "json"),
+            Self::Markdown => ("text", "markdown"),
+            Self::Plain => ("text", "plain"),
+        }
+    }
+
+    const fn text_content_type(self) -> Option<&'static str> {
+        match self {
+            Self::Json => None,
+            Self::Markdown => Some(MARKDOWN_CONTENT_TYPE),
+            Self::Plain => Some(PLAIN_CONTENT_TYPE),
+        }
+    }
+}
+
+#[derive(Debug)]
+struct MediaRange {
+    kind: String,
+    subtype: String,
+    quality: u16,
+}
+
+fn negotiate(headers: &HeaderMap) -> Option<Representation> {
+    let ranges: Vec<MediaRange> = headers
+        .get_all(ACCEPT)
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .flat_map(|value| value.split(','))
+        .filter_map(media_range)
+        .collect();
+    if ranges.is_empty() {
+        return Some(Representation::Json);
+    }
+    let mut best: Option<(Representation, u16, u8)> = None;
+    for candidate in Representation::PREFERENCE {
+        let Some((quality, specificity)) = acceptance(&ranges, candidate) else {
+            continue;
+        };
+        let better =
+            best.is_none_or(|(_, top, precision)| (quality, specificity) > (top, precision));
+        if quality > 0 && better {
+            best = Some((candidate, quality, specificity));
+        }
+    }
+    best.map(|(chosen, _, _)| chosen)
+}
+
+fn acceptance(ranges: &[MediaRange], candidate: Representation) -> Option<(u16, u8)> {
+    let (kind, subtype) = candidate.media_type();
+    ranges
+        .iter()
+        .filter_map(|range| {
+            let specificity = match (range.kind.as_str(), range.subtype.as_str()) {
+                ("*", "*") => 0,
+                (found, "*") if found == kind => 1,
+                (found, named) if found == kind && named == subtype => 2,
+                _ => return None,
+            };
+            Some((specificity, range.quality))
+        })
+        .max_by_key(|(specificity, _)| *specificity)
+        .map(|(specificity, quality)| (quality, specificity))
+}
+
+fn media_range(text: &str) -> Option<MediaRange> {
+    let mut pieces = text.split(';');
+    let media = pieces.next()?.trim().to_ascii_lowercase();
+    let (kind, subtype) = media.split_once('/')?;
+    if kind.is_empty() || subtype.is_empty() {
+        return None;
+    }
+    let mut quality = FULL_QUALITY;
+    for parameter in pieces {
+        if let Some((name, value)) = parameter.split_once('=')
+            && name.trim().eq_ignore_ascii_case("q")
+        {
+            quality = quality_thousandths(value.trim())?;
+        }
+    }
+    Some(MediaRange {
+        kind: kind.to_owned(),
+        subtype: subtype.to_owned(),
+        quality,
+    })
+}
+
+fn quality_thousandths(text: &str) -> Option<u16> {
+    let (whole, fraction) = text.split_once('.').unwrap_or((text, ""));
+    if fraction.len() > 3 || !fraction.bytes().all(|digit| digit.is_ascii_digit()) {
+        return None;
+    }
+    let thousandths: u16 = format!("{fraction:0<3}").parse().ok()?;
+    match whole {
+        "0" => Some(thousandths),
+        "1" if thousandths == 0 => Some(FULL_QUALITY),
+        _ => None,
+    }
+}
+
+fn not_acceptable(instance: Option<&str>) -> Response {
+    refused_request(
+        StatusCode::NOT_ACCEPTABLE,
+        "the Accept header names no media type this route can send".to_owned(),
+        ACCEPT_REMEDY,
+        instance,
+    )
+}
+
+#[derive(Debug)]
+enum Refusal {
+    Request(StatusCode, String),
+    MediaType,
+    Encoding,
+}
+
+impl Refusal {
+    fn respond(self, instance: Option<&str>) -> Response {
+        match self {
+            Self::Request(status, message) => bad_request(status, message, instance),
+            Self::MediaType => refused_request(
+                StatusCode::UNSUPPORTED_MEDIA_TYPE,
+                "the request body must be sent with Content-Type: application/json".to_owned(),
+                BODY_REMEDY,
+                instance,
+            ),
+            Self::Encoding => {
+                let mut response = refused_request(
+                    StatusCode::UNSUPPORTED_MEDIA_TYPE,
+                    "the request body carries a Content-Encoding other than identity, and this route reads only an uncompressed body".to_owned(),
+                    BODY_REMEDY,
+                    instance,
+                );
+                response
+                    .headers_mut()
+                    .insert(ACCEPT_ENCODING, HeaderValue::from_static("identity"));
+                response
+            }
+        }
+    }
 }
 
 async fn dispatch(
@@ -334,6 +691,14 @@ async fn dispatch(
     let Ok(Path(tool)) = tool else {
         return no_route(request).await;
     };
+    let mut response = answer_tool(&state, &tool, request).await;
+    response
+        .headers_mut()
+        .insert(VARY, HeaderValue::from_static("accept"));
+    response
+}
+
+async fn answer_tool(state: &HttpState, tool: &str, request: Request) -> Response {
     let instance = request_id_of(&request);
     let identity = CallIdentity::rest()
         .with_caller(request.extensions().get::<Caller>().map(Caller::name))
@@ -344,47 +709,52 @@ async fn dispatch(
                 .get("traceparent")
                 .and_then(|value| value.to_str().ok()),
         );
-    let enabled = state
-        .handler
-        .tools()
-        .iter()
-        .any(|known| known.name == tool.as_str());
+    let enabled = state.handler.tools().iter().any(|known| known.name == tool);
     if !enabled {
-        return run(&state, &tool, None, instance.as_deref(), identity).await;
+        return run(
+            state,
+            tool,
+            None,
+            instance.as_deref(),
+            identity,
+            Representation::Json,
+        )
+        .await;
     }
-    let caller = request.extensions().get::<Caller>().cloned();
-    let count_call = || {
-        if let Some(caller) = &caller {
-            state.http_metrics.count_caller_tool_calls(caller.name(), 1);
-        }
-    };
-    let method = request.method().clone();
-    if method == Method::POST {
-        return match read_arguments(request).await {
-            Ok(arguments) => {
-                count_call();
-                run(
-                    &state,
-                    &tool,
-                    Some(arguments),
-                    instance.as_deref(),
-                    identity,
-                )
-                .await
-            }
-            Err((status, message)) => bad_request(status, message, instance.as_deref()),
+    let by_get = is_read(request.method()) && reads_by_get(tool);
+    if *request.method() != Method::POST && !by_get {
+        let allow = if reads_by_get(tool) {
+            "GET, HEAD, POST"
+        } else {
+            "POST"
         };
+        return method_refused(allow, instance.as_deref());
     }
-    if is_read(&method) && reads_by_get(&tool) {
-        count_call();
-        return run(&state, &tool, None, instance.as_deref(), identity).await;
-    }
-    let allow = if reads_by_get(&tool) {
-        "GET, HEAD, POST"
-    } else {
-        "POST"
+    let Some(representation) = negotiate(request.headers()) else {
+        return not_acceptable(instance.as_deref());
     };
-    method_refused(allow, instance.as_deref())
+    let caller = request.extensions().get::<Caller>().cloned();
+    let arguments = if by_get {
+        query_arguments(state, tool, request.uri().query())
+    } else {
+        read_arguments(request).await.map(Some)
+    };
+    let arguments = match arguments {
+        Ok(arguments) => arguments,
+        Err(refusal) => return refusal.respond(instance.as_deref()),
+    };
+    if let Some(caller) = &caller {
+        state.http_metrics.count_caller_tool_calls(caller.name(), 1);
+    }
+    run(
+        state,
+        tool,
+        arguments,
+        instance.as_deref(),
+        identity,
+        representation,
+    )
+    .await
 }
 
 pub(super) async fn read_limited_body(mut request: Request) -> Result<Bytes, (StatusCode, String)> {
@@ -413,30 +783,135 @@ fn body_too_large() -> (StatusCode, String) {
     )
 }
 
-async fn read_arguments(request: Request) -> Result<Map<String, Value>, (StatusCode, String)> {
+fn is_json_body(headers: &HeaderMap) -> bool {
+    headers
+        .get(CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.split(';').next())
+        .is_some_and(|media| media.trim().eq_ignore_ascii_case("application/json"))
+}
+
+fn is_encoded_body(headers: &HeaderMap) -> bool {
+    headers.get_all(CONTENT_ENCODING).iter().any(|value| {
+        value.to_str().ok().is_none_or(|codings| {
+            codings.split(',').any(|coding| {
+                let coding = coding.trim();
+                !coding.is_empty() && !coding.eq_ignore_ascii_case("identity")
+            })
+        })
+    })
+}
+
+async fn read_arguments(request: Request) -> Result<Map<String, Value>, Refusal> {
     let announced = request
         .headers()
         .get(CONTENT_LENGTH)
         .and_then(|value| value.to_str().ok())
         .and_then(|value| value.parse::<usize>().ok());
     if announced.is_some_and(|length| length > MAX_BODY_BYTES) {
-        return Err(body_too_large());
+        let (status, message) = body_too_large();
+        return Err(Refusal::Request(status, message));
     }
-    let bytes = read_limited_body(request).await?;
+    let encoded = is_encoded_body(request.headers());
+    let json_body = is_json_body(request.headers());
+    let bytes = read_limited_body(request)
+        .await
+        .map_err(|(status, message)| Refusal::Request(status, message))?;
     if bytes.iter().all(u8::is_ascii_whitespace) {
         return Ok(Map::new());
     }
+    if encoded {
+        return Err(Refusal::Encoding);
+    }
+    if !json_body {
+        return Err(Refusal::MediaType);
+    }
     match serde_json::from_slice::<Value>(&bytes) {
         Ok(Value::Object(arguments)) => Ok(arguments),
-        Ok(_) => Err((
+        Ok(_) => Err(Refusal::Request(
             StatusCode::BAD_REQUEST,
             "the request body must be a JSON object of tool arguments".to_owned(),
         )),
-        Err(error) => Err((
+        Err(error) => Err(Refusal::Request(
             StatusCode::BAD_REQUEST,
             format!("the request body is not valid JSON: {error}"),
         )),
     }
+}
+
+fn query_arguments(
+    state: &HttpState,
+    tool: &str,
+    query: Option<&str>,
+) -> Result<Option<Map<String, Value>>, Refusal> {
+    if !takes_query(tool) {
+        return Ok(None);
+    }
+    let schema = state
+        .handler
+        .tools()
+        .iter()
+        .find(|known| known.name == tool)
+        .map(|known| known.input_schema.as_ref());
+    query_object(schema, query.unwrap_or_default())
+        .map(Some)
+        .map_err(|message| Refusal::Request(StatusCode::BAD_REQUEST, message))
+}
+
+fn query_object(schema: Option<&JsonObject>, query: &str) -> Result<Map<String, Value>, String> {
+    let properties = schema
+        .and_then(|schema| schema.get("properties"))
+        .and_then(Value::as_object);
+    let mut arguments = Map::new();
+    for (name, raw) in url::form_urlencoded::parse(query.as_bytes()) {
+        let key: &str = &name;
+        let property = properties.and_then(|known| known.get(key));
+        let types = property.map(schema_types).unwrap_or_default();
+        if types.contains(&"array") {
+            let item_types = property
+                .and_then(|found| found.get("items"))
+                .map(schema_types)
+                .unwrap_or_default();
+            let item = query_value(key, &raw, &item_types)?;
+            if let Value::Array(items) = arguments
+                .entry(name.into_owned())
+                .or_insert_with(|| Value::Array(Vec::new()))
+            {
+                items.push(item);
+            }
+        } else if arguments.contains_key(key) {
+            return Err(format!(
+                "the query parameter {} is given more than once",
+                crate::text::tool_label(key)
+            ));
+        } else {
+            let value = query_value(key, &raw, &types)?;
+            arguments.insert(name.into_owned(), value);
+        }
+    }
+    Ok(arguments)
+}
+
+fn query_value(name: &str, raw: &str, types: &[&str]) -> Result<Value, String> {
+    if types.contains(&"integer") {
+        return raw.parse::<i64>().map(Value::from).map_err(|_| {
+            format!(
+                "the query parameter {} must be a whole number",
+                crate::text::tool_label(name)
+            )
+        });
+    }
+    if types.contains(&"boolean") {
+        return match raw {
+            "true" => Ok(Value::Bool(true)),
+            "false" => Ok(Value::Bool(false)),
+            _ => Err(format!(
+                "the query parameter {} must be true or false",
+                crate::text::tool_label(name)
+            )),
+        };
+    }
+    Ok(Value::String(raw.to_owned()))
 }
 
 async fn run(
@@ -445,6 +920,7 @@ async fn run(
     arguments: Option<Map<String, Value>>,
     instance: Option<&str>,
     identity: CallIdentity,
+    representation: Representation,
 ) -> Response {
     let result = state
         .handler
@@ -455,16 +931,28 @@ async fn run(
             &CancellationToken::new(),
         )
         .await;
-    tool_response(result, instance)
+    tool_response(result, instance, representation)
 }
 
-fn tool_response(result: CallToolResult, instance: Option<&str>) -> Response {
+fn tool_response(
+    result: CallToolResult,
+    instance: Option<&str>,
+    representation: Representation,
+) -> Response {
     if result.is_error.unwrap_or(false) {
         let error = result
             .structured_content
             .filter(Value::is_object)
             .unwrap_or_else(|| Error::Projection(content_text(&result.content)).to_json());
         return problem(&error, instance);
+    }
+    if let Some(content_type) = representation.text_content_type() {
+        return (
+            StatusCode::OK,
+            [(CONTENT_TYPE, content_type)],
+            content_text(&result.content),
+        )
+            .into_response();
     }
     let body = result
         .structured_content
@@ -494,7 +982,7 @@ mod tests {
     use axum::body::Body;
     use axum::http::Request as HttpRequest;
     use tower::ServiceExt;
-    use wiremock::matchers::{method, path};
+    use wiremock::matchers::{method, path, query_param};
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
     use super::*;
@@ -552,6 +1040,11 @@ mod tests {
                 name: String::new(),
                 switch: "enable_batch",
             },
+            Error::CallerRefused(String::new()),
+            Error::CallerRateLimited {
+                message: String::new(),
+                retry_after_secs: 1,
+            },
             Error::Cancelled,
             Error::DeadlineExceeded,
             Error::connect_failed(std::io::Error::other("refused")),
@@ -576,6 +1069,8 @@ mod tests {
             | Error::Projection(_)
             | Error::UnknownTool { .. }
             | Error::ToolDisabled { .. }
+            | Error::CallerRefused(_)
+            | Error::CallerRateLimited { .. }
             | Error::Cancelled
             | Error::DeadlineExceeded
             | Error::ConnectFailed { .. } => true,
@@ -610,11 +1105,13 @@ mod tests {
             ("ownserp.bad_request", 400),
             ("ownserp.unauthorized", 401),
             ("ownserp.tool_disabled", 403),
+            ("ownserp.caller_refused", 403),
             ("ownserp.origin_refused", 403),
             ("ownserp.host_refused", 403),
             ("ownserp.tool_not_found", 404),
             ("ownserp.budget_refused", 429),
             ("ownserp.rate_limited", 429),
+            ("ownserp.caller_rate_limited", 429),
             ("ownserp.auth_rate_limited", 429),
             ("ownserp.update_rate_limited", 429),
             ("ownserp.busy", 503),
@@ -679,15 +1176,23 @@ mod tests {
         upstream: &str,
         deadline_cap: Option<std::time::Duration>,
     ) -> Served {
+        served(label, upstream, deadline_cap, &[], true)
+    }
+
+    fn served(
+        label: &str,
+        upstream: &str,
+        deadline_cap: Option<std::time::Duration>,
+        extra: &[(&str, &str)],
+        tokens: bool,
+    ) -> Served {
         let scratch = ScratchDir::new(label);
-        let settings = test_settings(
-            &scratch,
-            &[
-                ("SERPER_API_KEY", "test-key"),
-                ("OWNSERP_BEARER_TOKENS", NAMED_TOKEN),
-            ],
-            false,
-        );
+        let mut env = vec![("SERPER_API_KEY", "test-key")];
+        if tokens {
+            env.push(("OWNSERP_BEARER_TOKENS", NAMED_TOKEN));
+        }
+        env.extend_from_slice(extra);
+        let settings = test_settings(&scratch, &env, false);
         let context =
             crate::tools::ToolContext::with_base_url(settings.clone(), upstream).expect("context");
         let mut handler = OwnserpHandler::new(settings.clone()).expect("handler");
@@ -972,6 +1477,881 @@ mod tests {
             document["components"]["securitySchemes"]["bearerAuth"]["scheme"],
             "bearer"
         );
+    }
+
+    fn request_with(
+        method: &str,
+        uri: &str,
+        headers: &[(&str, &str)],
+        body: &str,
+    ) -> HttpRequest<Body> {
+        let mut builder = HttpRequest::builder()
+            .method(method)
+            .uri(uri)
+            .header(axum::http::header::HOST, "localhost")
+            .header(axum::http::header::AUTHORIZATION, format!("Bearer {TOKEN}"));
+        for (name, value) in headers {
+            builder = builder.header(*name, *value);
+        }
+        builder.body(Body::from(body.to_owned())).expect("request")
+    }
+
+    fn header_text(response: &Response, name: axum::http::HeaderName) -> Option<String> {
+        response
+            .headers()
+            .get(name)
+            .and_then(|value| value.to_str().ok())
+            .map(str::to_owned)
+    }
+
+    async fn text_body(response: Response) -> String {
+        let bytes = axum::body::to_bytes(response.into_body(), 4 * 1024 * 1024)
+            .await
+            .expect("body");
+        String::from_utf8(bytes.to_vec()).expect("utf-8 body")
+    }
+
+    async fn search_upstream() -> MockServer {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/search"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "organic": [
+                    {"title": "Apple", "link": "https://www.apple.com", "snippet": "Phones.", "position": 1},
+                    {"title": "Apple Inc.", "link": "https://en.wikipedia.org/wiki/Apple_Inc.", "snippet": "A company.", "position": 2}
+                ]
+            })))
+            .mount(&server)
+            .await;
+        server
+    }
+
+    #[tokio::test]
+    async fn capabilities_name_the_version_a_price_per_enabled_tool_and_the_limits() {
+        let Served { router, _scratch } = served(
+            "capabilities",
+            "http://127.0.0.1:9",
+            None,
+            &[
+                ("OWNSERP_SESSION_BUDGET_CREDITS", "500"),
+                ("OWNSERP_PER_CALL_CREDIT_CEILING", "20"),
+                ("OWNSERP_RATE_LIMIT_PER_MINUTE", "120"),
+            ],
+            true,
+        );
+        let response = router
+            .oneshot(request("GET", CAPABILITIES_PATH, ""))
+            .await
+            .expect("response");
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = json_body(response).await;
+        assert_eq!(body["version"], VERSION);
+        let prices = body["prices"].as_object().expect("prices");
+        assert_eq!(prices.len(), specs::SPECS.len() - 1, "every tool but batch");
+        for spec in specs::SPECS
+            .iter()
+            .filter(|spec| spec.name != specs::BATCH_TOOL)
+        {
+            assert_eq!(
+                prices[spec.name]["credits"],
+                serde_json::json!(spec.estimated_credits()),
+                "{}",
+                spec.name
+            );
+            assert!(prices[spec.name]["pricing"].is_string(), "{}", spec.name);
+        }
+        assert_eq!(prices["search"]["credits"], 1);
+        assert_eq!(prices["maps"]["credits"], 3);
+        assert!(
+            prices["research"]["credits"].is_null(),
+            "research has no single price"
+        );
+        assert_eq!(prices["locations"]["credits"], 0);
+        assert_eq!(prices["locations"]["free"], true);
+        let limits = &body["limits"];
+        assert_eq!(limits["sessionBudgetCredits"], 500);
+        assert_eq!(limits["perCallCreditCeiling"], 20);
+        assert_eq!(limits["rateLimitPerMinute"], 120);
+        assert_eq!(body["argumentBounds"]["num"]["min"], 1);
+        assert_eq!(body["argumentBounds"]["num"]["max"], 100);
+        assert_eq!(body["argumentBounds"]["resolveLinks"]["max"], 100);
+        assert_eq!(body["auth"]["bearerRequired"], true);
+        let routes = body["routes"].as_array().expect("routes");
+        let route = |path: &str| {
+            routes
+                .iter()
+                .find(|route| route["path"] == path)
+                .cloned()
+                .unwrap_or_else(|| panic!("{path} is not in the route map"))
+        };
+        assert_eq!(route("/healthz")["protected"], false);
+        assert_eq!(route("/v1/search")["methods"], json!(["POST"]));
+        assert_eq!(route("/v1/locations")["methods"], json!(["GET", "POST"]));
+        for path in [
+            CAPABILITIES_PATH,
+            SKILL_PATH,
+            TOOL_PATH,
+            MCP_PATH,
+            METRICS_PATH,
+        ] {
+            assert_eq!(route(path)["protected"], true, "{path}");
+        }
+    }
+
+    #[tokio::test]
+    async fn one_tool_route_answers_the_entry_the_tool_list_builds() {
+        let Served { router, _scratch } = router_against("describe", "http://127.0.0.1:9");
+        let listed = router
+            .clone()
+            .oneshot(request("GET", TOOLS_PATH, ""))
+            .await
+            .expect("response");
+        let listed = json_body(listed).await;
+        let search = listed["tools"]
+            .as_array()
+            .expect("tools")
+            .iter()
+            .find(|tool| tool["name"] == "search")
+            .cloned()
+            .expect("search");
+        let single = router
+            .clone()
+            .oneshot(request("GET", "/v1/tools/search", ""))
+            .await
+            .expect("response");
+        assert_eq!(single.status(), StatusCode::OK);
+        assert_eq!(json_body(single).await, search);
+        let written = router
+            .oneshot(request("POST", "/v1/tools/search", "{}"))
+            .await
+            .expect("response");
+        assert_problem(written, StatusCode::METHOD_NOT_ALLOWED, code::BAD_REQUEST).await;
+    }
+
+    #[tokio::test]
+    async fn an_unknown_or_disabled_tool_name_is_a_not_found_problem() {
+        let Served { router, _scratch } = router_against("describe-missing", "http://127.0.0.1:9");
+        for name in ["nope", "batch"] {
+            let response = router
+                .clone()
+                .oneshot(request("GET", &format!("{TOOLS_PATH}/{name}"), ""))
+                .await
+                .expect("response");
+            let problem =
+                assert_problem(response, StatusCode::NOT_FOUND, code::TOOL_NOT_FOUND).await;
+            assert!(
+                problem["detail"]
+                    .as_str()
+                    .is_some_and(|detail| detail.contains(name)),
+                "{problem}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_rate_limited_problem_waits_as_long_as_its_retry_call() {
+        let server = MockServer::start().await;
+        let limited = ResponseTemplate::new(429).set_body_json(json!({"message": "slow down"}));
+        Mock::given(method("POST"))
+            .and(path("/search"))
+            .respond_with(limited)
+            .mount(&server)
+            .await;
+        let Served { router, _scratch } = router_against("rate-limited-wait", &server.uri());
+        let response = router
+            .oneshot(request("POST", "/v1/search", r#"{"q": "apple"}"#))
+            .await
+            .expect("response");
+        let header = response
+            .headers()
+            .get(RETRY_AFTER)
+            .and_then(|value| value.to_str().ok())
+            .and_then(|value| value.parse::<u64>().ok());
+        let problem =
+            assert_problem(response, StatusCode::TOO_MANY_REQUESTS, code::RATE_LIMITED).await;
+        assert_eq!(
+            header,
+            problem["nextCalls"][0]["afterSecs"].as_u64(),
+            "{problem}"
+        );
+        assert_eq!(header, problem["retryAfterSecs"].as_u64(), "{problem}");
+        assert_eq!(header, Some(60), "{problem}");
+    }
+
+    #[tokio::test]
+    async fn every_retryable_429_and_503_problem_names_a_wait() {
+        let limited = problem(
+            &Error::RateLimited {
+                message: String::new(),
+            }
+            .to_json(),
+            None,
+        );
+        assert_eq!(limited.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(
+            limited.headers().get(RETRY_AFTER),
+            Some(&HeaderValue::from_static("60"))
+        );
+        assert_eq!(json_body(limited).await["retryAfterSecs"], 60);
+        let ledger = problem(&Error::LedgerBusy(String::new()).to_json(), None);
+        assert_eq!(ledger.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(
+            ledger.headers().get(RETRY_AFTER),
+            Some(&HeaderValue::from_static("1"))
+        );
+        assert_eq!(json_body(ledger).await["retryAfterSecs"], 1);
+        let known = problem(
+            &json!({"code": code::AUTH_RATE_LIMITED, "isRetryable": true, "retryAfterSecs": 42}),
+            None,
+        );
+        assert_eq!(
+            known.headers().get(RETRY_AFTER),
+            Some(&HeaderValue::from_static("42"))
+        );
+        for refused in [
+            Error::BudgetRefused(String::new()).to_json(),
+            json!({ "code": code::SHUTTING_DOWN }),
+        ] {
+            let response = problem(&refused, None);
+            assert!(response.headers().get(RETRY_AFTER).is_none(), "{refused}");
+        }
+    }
+
+    #[test]
+    fn negotiation_follows_quality_and_precision() {
+        let pick = |accept: Option<&str>| {
+            let mut headers = HeaderMap::new();
+            if let Some(accept) = accept {
+                headers.insert(ACCEPT, HeaderValue::from_str(accept).expect("header"));
+            }
+            negotiate(&headers)
+        };
+        assert_eq!(pick(None), Some(Representation::Json));
+        assert_eq!(pick(Some("*/*")), Some(Representation::Json));
+        assert_eq!(
+            pick(Some("application/json, text/event-stream")),
+            Some(Representation::Json)
+        );
+        assert_eq!(pick(Some("text/plain")), Some(Representation::Plain));
+        assert_eq!(pick(Some("text/*")), Some(Representation::Markdown));
+        assert_eq!(pick(Some("text/plain, */*")), Some(Representation::Plain));
+        assert_eq!(
+            pick(Some("text/markdown;q=0.4, application/json;q=0.9")),
+            Some(Representation::Json)
+        );
+        assert_eq!(
+            pick(Some("text/markdown, application/json;q=0.9")),
+            Some(Representation::Markdown)
+        );
+        assert_eq!(pick(Some("image/png")), None);
+        assert_eq!(pick(Some("text/plain;q=0")), None);
+        assert_eq!(quality_thousandths("0.25"), Some(250));
+        assert_eq!(quality_thousandths("1.000"), Some(1000));
+        assert_eq!(quality_thousandths("1.5"), None);
+        assert_eq!(quality_thousandths("0.1234"), None);
+    }
+
+    #[tokio::test]
+    async fn a_text_accept_answers_the_summary_with_that_content_type() {
+        let server = search_upstream().await;
+        let Served { router, _scratch } = router_against("accept-text", &server.uri());
+        for (accept, content_type, query) in [
+            ("text/plain", "text/plain; charset=utf-8", "apple"),
+            (
+                "text/markdown, application/json;q=0.5",
+                "text/markdown; charset=utf-8",
+                "apple pie",
+            ),
+        ] {
+            let body = json!({ "q": query }).to_string();
+            let response = router
+                .clone()
+                .oneshot(request_with(
+                    "POST",
+                    "/v1/search",
+                    &[("content-type", "application/json"), ("accept", accept)],
+                    &body,
+                ))
+                .await
+                .expect("response");
+            assert_eq!(response.status(), StatusCode::OK, "{accept}");
+            assert_eq!(
+                header_text(&response, CONTENT_TYPE).as_deref(),
+                Some(content_type)
+            );
+            assert_eq!(header_text(&response, VARY).as_deref(), Some("accept"));
+            let text = text_body(response).await;
+            assert!(text.starts_with("2 results;"), "{text}");
+            assert!(text.contains("top: Apple"), "{text}");
+        }
+        let structured = router
+            .oneshot(request("POST", "/v1/search", r#"{"q": "apple tart"}"#))
+            .await
+            .expect("response");
+        assert_eq!(
+            header_text(&structured, CONTENT_TYPE).as_deref(),
+            Some("application/json")
+        );
+        assert_eq!(header_text(&structured, VARY).as_deref(), Some("accept"));
+        assert!(json_body(structured).await["results"].is_array());
+    }
+
+    #[tokio::test]
+    async fn an_accept_header_with_no_type_this_route_sends_is_not_acceptable() {
+        let server = MockServer::start().await;
+        let Served { router, _scratch } = router_against("accept-none", &server.uri());
+        for accept in ["image/png", "application/json;q=0, text/*;q=0"] {
+            let response = router
+                .clone()
+                .oneshot(request_with(
+                    "POST",
+                    "/v1/search",
+                    &[("content-type", "application/json"), ("accept", accept)],
+                    r#"{"q": "apple"}"#,
+                ))
+                .await
+                .expect("response");
+            assert_eq!(header_text(&response, VARY).as_deref(), Some("accept"));
+            let problem =
+                assert_problem(response, StatusCode::NOT_ACCEPTABLE, code::BAD_REQUEST).await;
+            assert_eq!(problem["title"], "Not acceptable");
+            assert!(
+                problem["remedy"]
+                    .as_str()
+                    .is_some_and(|remedy| remedy.contains("text/markdown")),
+                "{problem}"
+            );
+        }
+        let sent = server.received_requests().await.unwrap_or_default();
+        assert!(sent.is_empty(), "{sent:?}");
+    }
+
+    #[tokio::test]
+    async fn a_body_that_is_not_uncompressed_json_is_an_unsupported_media_type() {
+        let server = MockServer::start().await;
+        let Served { router, _scratch } = router_against("media-type", &server.uri());
+        let search = r#"{"q": "apple"}"#;
+        for content_type in [Some("text/plain"), None] {
+            let headers: Vec<(&str, &str)> = content_type
+                .map(|value| ("content-type", value))
+                .into_iter()
+                .collect();
+            let response = router
+                .clone()
+                .oneshot(request_with("POST", "/v1/search", &headers, search))
+                .await
+                .expect("response");
+            let problem = assert_problem(
+                response,
+                StatusCode::UNSUPPORTED_MEDIA_TYPE,
+                code::BAD_REQUEST,
+            )
+            .await;
+            assert_eq!(problem["title"], "Unsupported media type");
+            assert!(
+                problem["remedy"]
+                    .as_str()
+                    .is_some_and(|remedy| remedy.contains("application/json")),
+                "{problem}"
+            );
+        }
+        let compressed = router
+            .clone()
+            .oneshot(request_with(
+                "POST",
+                "/v1/search",
+                &[
+                    ("content-type", "application/json"),
+                    ("content-encoding", "gzip"),
+                ],
+                search,
+            ))
+            .await
+            .expect("response");
+        assert_eq!(
+            header_text(&compressed, ACCEPT_ENCODING).as_deref(),
+            Some("identity")
+        );
+        let problem = assert_problem(
+            compressed,
+            StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            code::BAD_REQUEST,
+        )
+        .await;
+        assert!(
+            problem["detail"]
+                .as_str()
+                .is_some_and(|detail| detail.contains("Content-Encoding")),
+            "{problem}"
+        );
+        let plain_headers: &[(&str, &str)] = &[
+            ("content-type", "application/json; charset=utf-8"),
+            ("content-encoding", "identity"),
+        ];
+        let no_headers: &[(&str, &str)] = &[];
+        for (headers, body) in [(no_headers, ""), (plain_headers, "{}")] {
+            let response = router
+                .clone()
+                .oneshot(request_with("POST", "/v1/usage", headers, body))
+                .await
+                .expect("response");
+            assert_eq!(response.status(), StatusCode::OK, "{headers:?}");
+        }
+        let sent = server.received_requests().await.unwrap_or_default();
+        assert!(sent.is_empty(), "{sent:?}");
+    }
+
+    #[tokio::test]
+    async fn a_free_lookup_reads_its_arguments_from_the_query() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/locations"))
+            .and(query_param("q", "Dhaka"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!([{
+                "name": "Dhaka, Bangladesh",
+                "canonicalName": "Dhaka,Bangladesh",
+                "googleId": "ChIJL6wWn9nKVTcR",
+                "countryCode": "BD",
+                "targetType": "City"
+            }])))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let Served { router, _scratch } = router_against("query", &server.uri());
+        let response = router
+            .clone()
+            .oneshot(request("GET", "/v1/locations?q=Dhaka", ""))
+            .await
+            .expect("response");
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = json_body(response).await;
+        assert_eq!(
+            body.pointer("/results/0/canonicalName")
+                .and_then(Value::as_str),
+            Some("Dhaka,Bangladesh"),
+            "{body}"
+        );
+        for uri in ["/v1/locations?q=a&q=b", "/v1/locations?q=a&limit=many"] {
+            let refused = router
+                .clone()
+                .oneshot(request("GET", uri, ""))
+                .await
+                .expect("response");
+            assert_problem(refused, StatusCode::BAD_REQUEST, code::BAD_REQUEST).await;
+        }
+        let paid = router
+            .oneshot(request("GET", "/v1/search?q=apple", ""))
+            .await
+            .expect("response");
+        assert_eq!(paid.status(), StatusCode::METHOD_NOT_ALLOWED);
+    }
+
+    #[test]
+    fn query_parameters_take_their_types_from_the_input_schema() {
+        let scratch = ScratchDir::new("query-object");
+        let settings = test_settings(&scratch, &[], false);
+        let tools = crate::tools::definitions(&settings).expect("definitions");
+        let schema = |name: &str| {
+            tools
+                .iter()
+                .find(|tool| tool.name == name)
+                .map(|tool| tool.input_schema.as_ref())
+        };
+        let links = query_object(
+            schema("resolve"),
+            "links=https%3A%2F%2Fwww.google.com%2Fgoto%3Furl%3Da&links=b",
+        )
+        .expect("resolve");
+        assert_eq!(
+            Value::Object(links),
+            json!({ "links": ["https://www.google.com/goto?url=a", "b"] })
+        );
+        let lookup = query_object(schema("locations"), "q=Dhaka&limit=3").expect("locations");
+        assert_eq!(Value::Object(lookup), json!({ "q": "Dhaka", "limit": 3 }));
+        assert!(query_object(schema("locations"), "q=a&q=b").is_err());
+        assert!(query_object(schema("locations"), "limit=many").is_err());
+        let empty = query_object(schema("locations"), "").expect("empty");
+        assert!(empty.is_empty());
+        assert!(takes_query("locations") && takes_query("resolve"));
+        assert!(!takes_query("search") && !takes_query("usage"));
+    }
+
+    #[tokio::test]
+    async fn the_skill_route_serves_the_markdown_behind_the_token() {
+        let Served { router, _scratch } = router_against("skill", "http://127.0.0.1:9");
+        let response = router
+            .clone()
+            .oneshot(request("GET", SKILL_PATH, ""))
+            .await
+            .expect("response");
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            header_text(&response, CONTENT_TYPE).as_deref(),
+            Some("text/markdown; charset=utf-8")
+        );
+        assert_eq!(text_body(response).await, crate::skill::skill_markdown());
+        let anonymous = HttpRequest::builder()
+            .uri(SKILL_PATH)
+            .header(axum::http::header::HOST, "localhost")
+            .body(Body::empty())
+            .expect("request");
+        let refused = router.oneshot(anonymous).await.expect("response");
+        assert_problem(refused, StatusCode::UNAUTHORIZED, code::UNAUTHORIZED).await;
+    }
+
+    #[tokio::test]
+    async fn the_openapi_security_follows_the_running_auth_mode() {
+        for (tokens, expected) in [(true, json!([{ "bearerAuth": [] }])), (false, json!([]))] {
+            let Served { router, _scratch } =
+                served("openapi-auth", "http://127.0.0.1:9", None, &[], tokens);
+            let response = router
+                .oneshot(request("GET", OPENAPI_PATH, ""))
+                .await
+                .expect("response");
+            assert_eq!(response.status(), StatusCode::OK);
+            assert_eq!(json_body(response).await["security"], expected, "{tokens}");
+        }
+    }
+
+    const SEARCHER_TOKEN: &str = "7q2w9e4r1t8y3u6i0o5pzxcvbnmlkjhgf";
+
+    fn served_with_policy(label: &str, upstream: &str, policy: &str) -> Served {
+        let scratch = ScratchDir::new(label);
+        crate::caller_policy::write_policy(&scratch, policy);
+        let store = scratch.join("tokens.json");
+        let tokens = format!("{NAMED_TOKEN},searcher:{SEARCHER_TOKEN}");
+        let env = [
+            ("SERPER_API_KEY", "test-key"),
+            ("OWNSERP_BEARER_TOKENS", tokens.as_str()),
+            ("OWNSERP_TOKEN_STORE", store.to_str().expect("utf-8 path")),
+        ];
+        let settings = test_settings(&scratch, &env, false);
+        let context =
+            crate::tools::ToolContext::with_base_url(settings.clone(), upstream).expect("context");
+        let callers =
+            crate::caller_policy::CallerPolicy::load(&settings).expect("the caller policy loads");
+        let mut handler = OwnserpHandler::new(settings.clone())
+            .expect("handler")
+            .with_callers(callers);
+        handler.context = Arc::new(context);
+        Served {
+            router: super::super::http::app(handler, &settings),
+            _scratch: scratch,
+        }
+    }
+
+    fn as_searcher(method: &str, uri: &str, body: &str) -> HttpRequest<Body> {
+        HttpRequest::builder()
+            .method(method)
+            .uri(uri)
+            .header(axum::http::header::HOST, "localhost")
+            .header(
+                axum::http::header::AUTHORIZATION,
+                format!("Bearer {SEARCHER_TOKEN}"),
+            )
+            .header(CONTENT_TYPE, "application/json")
+            .header(ACCEPT, "application/json, text/event-stream")
+            .body(Body::from(body.to_owned()))
+            .expect("request")
+    }
+
+    fn listed_names(tools: &Value) -> Vec<String> {
+        tools
+            .as_array()
+            .expect("a tool array")
+            .iter()
+            .filter_map(|tool| tool["name"].as_str().map(str::to_owned))
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn a_caller_limited_to_search_sees_only_search_and_is_refused_other_tools() {
+        let Served { router, _scratch } = served_with_policy(
+            "caller-search-only",
+            "http://127.0.0.1:9",
+            r#"{"callers": {"searcher": {"tools": ["search"]}}}"#,
+        );
+        let listed = router
+            .clone()
+            .oneshot(as_searcher("GET", TOOLS_PATH, ""))
+            .await
+            .expect("response");
+        assert_eq!(listed.status(), StatusCode::OK);
+        assert_eq!(listed_names(&json_body(listed).await["tools"]), ["search"]);
+        let unlimited = router
+            .clone()
+            .oneshot(request("GET", TOOLS_PATH, ""))
+            .await
+            .expect("response");
+        let everything = listed_names(&json_body(unlimited).await["tools"]);
+        assert!(
+            everything.iter().any(|name| name == "news"),
+            "{everything:?}"
+        );
+        let mcp_list = router
+            .clone()
+            .oneshot(as_searcher(
+                "POST",
+                MCP_PATH,
+                r#"{"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}}"#,
+            ))
+            .await
+            .expect("response");
+        assert_eq!(mcp_list.status(), StatusCode::OK);
+        let answer = json_body(mcp_list).await;
+        assert_eq!(
+            listed_names(&answer["result"]["tools"]),
+            ["search"],
+            "{answer}"
+        );
+        let hidden = router
+            .clone()
+            .oneshot(as_searcher("GET", "/v1/tools/news", ""))
+            .await
+            .expect("response");
+        assert_problem(hidden, StatusCode::NOT_FOUND, code::TOOL_NOT_FOUND).await;
+        let shown = router
+            .clone()
+            .oneshot(as_searcher("GET", "/v1/tools/search", ""))
+            .await
+            .expect("response");
+        assert_eq!(shown.status(), StatusCode::OK);
+        let capabilities = router
+            .clone()
+            .oneshot(as_searcher("GET", CAPABILITIES_PATH, ""))
+            .await
+            .expect("response");
+        let body = json_body(capabilities).await;
+        let priced: Vec<&String> = body["prices"].as_object().expect("prices").keys().collect();
+        assert_eq!(priced, ["search"], "{body}");
+        let document = router
+            .clone()
+            .oneshot(as_searcher("GET", OPENAPI_PATH, ""))
+            .await
+            .expect("response");
+        let paths = json_body(document).await["paths"].clone();
+        assert!(paths.get("/v1/search").is_some(), "{paths}");
+        assert!(paths.get("/v1/news").is_none(), "{paths}");
+        let refused = router
+            .oneshot(as_searcher("POST", "/v1/news", r#"{"q": "apple"}"#))
+            .await
+            .expect("response");
+        let problem = assert_problem(refused, StatusCode::FORBIDDEN, code::CALLER_REFUSED).await;
+        assert!(problem.get("retryAfterSecs").is_none(), "{problem}");
+    }
+
+    #[tokio::test]
+    async fn a_caller_past_calls_per_minute_gets_429_with_retry_after() {
+        let Served { router, _scratch } = served_with_policy(
+            "caller-minute",
+            "http://127.0.0.1:9",
+            r#"{"callers": {"searcher": {"callsPerMinute": 1}}}"#,
+        );
+        let first = router
+            .clone()
+            .oneshot(as_searcher("POST", "/v1/usage", "{}"))
+            .await
+            .expect("response");
+        assert_eq!(first.status(), StatusCode::OK);
+        let second = router
+            .clone()
+            .oneshot(as_searcher("POST", "/v1/usage", "{}"))
+            .await
+            .expect("response");
+        assert!(second.headers().get(RETRY_AFTER).is_some());
+        let problem = assert_problem(
+            second,
+            StatusCode::TOO_MANY_REQUESTS,
+            code::CALLER_RATE_LIMITED,
+        )
+        .await;
+        assert!(
+            problem["retryAfterSecs"]
+                .as_u64()
+                .is_some_and(|secs| (1..=60).contains(&secs)),
+            "{problem}"
+        );
+        assert!(
+            problem["remedy"]
+                .as_str()
+                .is_some_and(|remedy| remedy.contains("in memory"))
+        );
+        let other = router
+            .oneshot(request("POST", "/v1/usage", "{}"))
+            .await
+            .expect("response");
+        assert_eq!(
+            other.status(),
+            StatusCode::OK,
+            "another caller has its own window"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_caller_past_credits_per_day_gets_429_with_retry_after() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/search"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "organic": [
+                    {"title": "Apple", "link": "https://www.apple.com", "snippet": "Phones.", "position": 1}
+                ]
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let Served { router, _scratch } = served_with_policy(
+            "caller-credits",
+            &server.uri(),
+            r#"{"callers": {"searcher": {"creditsPerDay": 1}}}"#,
+        );
+        let first = router
+            .clone()
+            .oneshot(as_searcher("POST", "/v1/search", r#"{"q": "apple"}"#))
+            .await
+            .expect("response");
+        assert_eq!(first.status(), StatusCode::OK);
+        let body = json_body(first).await;
+        assert_eq!(body["cost"]["credits"], 1, "{body}");
+        let second = router
+            .oneshot(as_searcher("POST", "/v1/search", r#"{"q": "apple"}"#))
+            .await
+            .expect("response");
+        let problem = assert_problem(
+            second,
+            StatusCode::TOO_MANY_REQUESTS,
+            code::CALLER_RATE_LIMITED,
+        )
+        .await;
+        assert!(
+            problem["retryAfterSecs"]
+                .as_u64()
+                .is_some_and(|secs| secs > 60),
+            "{problem}"
+        );
+        assert!(
+            problem["detail"]
+                .as_str()
+                .is_some_and(|detail| detail.contains("creditsPerDay is 1")),
+            "{problem}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_billed_failure_counts_its_estimate_against_credits_per_day() {
+        let server = MockServer::start().await;
+        let gateway = ResponseTemplate::new(502).set_body_json(json!({"message": "bad gateway"}));
+        Mock::given(method("POST"))
+            .and(path("/search"))
+            .respond_with(gateway)
+            .expect(1)
+            .mount(&server)
+            .await;
+        let Served { router, _scratch } = served_with_policy(
+            "caller-billed-failure",
+            &server.uri(),
+            r#"{"callers": {"searcher": {"creditsPerDay": 1}}}"#,
+        );
+        let failed = router
+            .clone()
+            .oneshot(as_searcher("POST", "/v1/search", r#"{"q": "apple"}"#))
+            .await
+            .expect("response");
+        assert_problem(failed, StatusCode::BAD_GATEWAY, code::UPSTREAM_FAILED).await;
+        let second = router
+            .oneshot(as_searcher("POST", "/v1/search", r#"{"q": "apple"}"#))
+            .await
+            .expect("response");
+        let problem = assert_problem(
+            second,
+            StatusCode::TOO_MANY_REQUESTS,
+            code::CALLER_RATE_LIMITED,
+        )
+        .await;
+        assert!(
+            problem["detail"]
+                .as_str()
+                .is_some_and(|detail| detail.contains("spent 1 credit today")),
+            "{problem}"
+        );
+    }
+
+    async fn research_upstream() -> MockServer {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/search"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "organic": [
+                    {"title": "Tides explained", "link": "https://tides.example/how", "snippet": "How tides work.", "position": 1}
+                ]
+            })))
+            .mount(&server)
+            .await;
+        server
+    }
+
+    #[tokio::test]
+    async fn a_caller_limited_to_search_gets_research_without_other_angles_or_page_reads() {
+        let server = research_upstream().await;
+        let Served { router, _scratch } = served_with_policy(
+            "caller-research-search",
+            &server.uri(),
+            r#"{"callers": {"searcher": {"tools": ["research", "search"]}}}"#,
+        );
+        let response = router
+            .oneshot(as_searcher(
+                "POST",
+                "/v1/research",
+                r#"{"question": "how do tides work"}"#,
+            ))
+            .await
+            .expect("response");
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = json_body(response).await;
+        let angles = body["plan"]["angles"].as_array().expect("angles");
+        assert_eq!(angles.len(), 1, "{body}");
+        assert_eq!(angles[0]["endpoint"], "search", "{body}");
+        let codes: Vec<&str> = body["notes"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|note| note["code"].as_str())
+            .collect();
+        assert!(codes.contains(&"angles_not_allowed"), "{body}");
+        assert!(codes.contains(&"reads_not_allowed"), "{body}");
+        assert_eq!(body["coverage"]["pagesRead"], 0, "{body}");
+        let requests = server.received_requests().await.expect("recording");
+        assert!(
+            requests.iter().all(|sent| sent.url.path() == "/search"),
+            "{requests:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_caller_whose_tools_allow_no_research_angle_gets_the_caller_refusal() {
+        let server = research_upstream().await;
+        let Served { router, _scratch } = served_with_policy(
+            "caller-research-none",
+            &server.uri(),
+            r#"{"callers": {"searcher": {"tools": ["research", "search"]}}}"#,
+        );
+        let response = router
+            .oneshot(as_searcher(
+                "POST",
+                "/v1/research",
+                r#"{"question": "how do tides work", "angles": ["news"]}"#,
+            ))
+            .await
+            .expect("response");
+        let problem = assert_problem(response, StatusCode::FORBIDDEN, code::CALLER_REFUSED).await;
+        assert!(
+            problem["detail"]
+                .as_str()
+                .is_some_and(|detail| detail.contains("news")),
+            "{problem}"
+        );
+        let requests = server.received_requests().await.expect("recording");
+        assert!(requests.is_empty(), "{requests:?}");
     }
 
     #[test]

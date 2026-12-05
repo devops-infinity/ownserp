@@ -29,6 +29,9 @@ expression: contract
       "q": {
         "description": "Search query, 1 to 2048 characters.",
         "type": "string",
+        "examples": [
+          "how to"
+        ],
         "minLength": 1,
         "maxLength": 2048
       },
@@ -53,7 +56,7 @@ expression: contract
         "default": null
       },
       "resolveLinks": {
-        "description": "Set false to keep Google redirect links as sent; the server setting decides by default.",
+        "description": "Set false to keep Google redirect links; the server setting decides by default.",
         "type": [
           "boolean",
           "null"
@@ -61,7 +64,7 @@ expression: contract
         "default": null
       },
       "fields": {
-        "description": "How much of each result to return: minimal, standard (the default), or full.",
+        "description": "How much of each result to return; standard by default.",
         "anyOf": [
           {
             "$ref": "#/$defs/Preset"
@@ -73,7 +76,7 @@ expression: contract
         "default": null
       },
       "resultText": {
-        "description": "Text part of the answer: summary, a one-line default, or full, the whole JSON.",
+        "description": "Answer text: summary, one line and the default, or full JSON.",
         "anyOf": [
           {
             "$ref": "#/$defs/TextMode"
@@ -151,6 +154,25 @@ expression: contract
           "credits",
           "sessionCredits"
         ]
+      },
+      "Note": {
+        "type": "object",
+        "properties": {
+          "code": {
+            "type": "string"
+          },
+          "message": {
+            "type": "string"
+          },
+          "nextStep": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "code",
+          "message",
+          "nextStep"
+        ]
       }
     },
     "type": "object",
@@ -174,6 +196,12 @@ expression: contract
       "truncated": {
         "type": "boolean",
         "default": false
+      },
+      "notes": {
+        "type": "array",
+        "items": {
+          "$ref": "#/$defs/Note"
+        }
       }
     }
   }

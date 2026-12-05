@@ -7,10 +7,11 @@ mod unmapped;
 pub(crate) use budget::fit_to_budget;
 pub(crate) use fields::sanitize_value;
 pub(crate) use items::{
-    adopt_resolved_links, holds_goto_link, images, lens, locations, news, organic, patents, places,
-    resolved_links, reviews, scholar, shopping, suggestions, videos,
+    ResearchHit, adopt_resolved_links, holds_goto_link, images, lens, locations, news, organic,
+    patents, places, research_hits, resolved_links, reviews, scholar, shopping, suggestions,
+    videos,
 };
-pub(crate) use sections::{ScrapeLists, scrape_content};
+pub(crate) use sections::{PageWindow, ScrapeLists, scrape_window};
 pub(crate) use sections::{SearchSections, search_sections};
 pub(crate) use unmapped::{add_unmapped_fields, add_unmapped_page_fields};
 

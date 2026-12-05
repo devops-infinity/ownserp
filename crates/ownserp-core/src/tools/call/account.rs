@@ -44,6 +44,7 @@ pub(super) async fn status(
         status: service_status.clone(),
         info,
         cost: placeholder_cost(),
+        notes: Vec::new(),
     };
     let payload = Payload::measured(shaped(&output)?)?;
     finish_free(ctx, &attempt, response_bytes as u64, payload, |_| {
@@ -80,7 +81,9 @@ pub(super) async fn usage(
     let lost = ledger.lost;
     let totals = &reads.totals;
     let output = UsageOutput {
+        version: crate::VERSION.to_owned(),
         calls: totals.calls,
+        error_count: totals.errors,
         credits: totals.credits,
         usd: usd_for_credits(
             totals.credits,
@@ -96,6 +99,7 @@ pub(super) async fn usage(
         live_balance,
         live_balance_error,
         ledger: Some(ledger),
+        notes: Vec::new(),
     };
     let payload = shaped(&output)?;
     Ok(tool_result(payload, usage_text(&output, &reads, lost)))
@@ -323,6 +327,43 @@ mod tests {
         let (text, body) = usage_of(&ctx).await;
         assert!(!text.contains("could not be read"), "{text}");
         assert_eq!(body["ledger"]["creditsStale"], false, "{body}");
+    }
+
+    #[tokio::test]
+    async fn usage_reports_the_version_and_the_failed_calls_but_not_bookkeeping_rows() {
+        use super::super::record::{Attempt, append_call_or_log, append_failure};
+        let (scratch, ctx) = budgeted("usage-errors");
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("clock")
+            .as_millis()
+            - 700_000;
+        std::fs::write(
+            scratch.path().join("calls.reservations.jsonl"),
+            format!("{{\"owner\":\"killed\",\"credits\":2,\"ts_unix_ms\":{stamp}}}\n"),
+        )
+        .expect("plant an expired claim");
+        drop(
+            ctx.ledger
+                .reserve(1, 10)
+                .expect("the claim becomes an abandoned row"),
+        );
+        let attempt = Attempt::new("search", "/search", "hash", 1);
+        append_failure(&ctx, &attempt, &Error::InvalidArgs("q".to_owned())).await;
+        append_failure(
+            &ctx,
+            &attempt,
+            &Error::Upstream {
+                status: 502,
+                message: String::new(),
+            },
+        )
+        .await;
+        append_call_or_log(&ctx, attempt.success(Some(1), 0), None).await;
+        let (_, body) = usage_of(&ctx).await;
+        assert_eq!(body["version"], crate::VERSION, "{body}");
+        assert_eq!(body["errorCount"], 2, "{body}");
+        assert_eq!(body["calls"], 3, "{body}");
     }
 
     #[tokio::test]

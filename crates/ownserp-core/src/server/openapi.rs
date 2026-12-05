@@ -1,29 +1,48 @@
 use std::collections::BTreeSet;
 
+use axum::http::StatusCode;
 use rmcp::model::{JsonObject, Tool};
 use serde_json::{Map, Value, json};
 
 use super::rest::{
-    OPENAPI_PATH, PROBLEM_CONTENT_TYPE, STATUS_TABLE, TOOLS_PATH, reads_by_get, rest_path,
+    CAPABILITIES_PATH, MCP_PATH, METRICS_PATH, OPENAPI_PATH, PROBLEM_CONTENT_TYPE, SKILL_PATH,
+    STATUS_TABLE, TOOL_PATH, TOOLS_PATH, reads_by_get, request_title, rest_path, schema_types,
+    takes_query,
 };
+use crate::error::code;
+use crate::tools::specs;
 use crate::{APP_NAME, VERSION};
 
 const SCHEMA_REF_PREFIX: &str = "#/components/schemas/";
 const RESPONSE_REF_PREFIX: &str = "#/components/responses/";
 const PROBLEM_DESCRIPTION: &str = "The call failed. The body is an RFC 9457 problem document with the ownserp error code, message, and remedy.";
+const REQUIRED_BODY: &str =
+    "The tool arguments as an uncompressed JSON object sent with Content-Type: application/json.";
+const OPTIONAL_BODY: &str = "The tool arguments as an uncompressed JSON object sent with Content-Type: application/json. An empty body counts as an empty object.";
+const TOOL_RESULT: &str = "The tool's structured result, or its text summary when the Accept header prefers text/markdown or text/plain.";
 const DEFINITION_KEYS: [&str; 2] = ["$defs", "definitions"];
+const TOOL_POST_STATUSES: [u16; 4] = [405, 406, 413, 415];
+const TOOL_GET_STATUSES: [u16; 2] = [405, 406];
+const READ_STATUSES: [u16; 1] = [405];
 
-pub(super) fn document(tools: &[Tool]) -> Value {
+struct RequestBody {
+    schema: Value,
+    required: bool,
+    example: Option<Value>,
+}
+
+pub(super) fn document(tools: &[Tool], secured: bool) -> Value {
     let mut schemas = Map::new();
     schemas.insert("Problem".to_owned(), problem_schema());
     let mut paths = Map::new();
     for tool in tools {
         let name = tool.name.as_ref();
-        let input = hoist(
-            &mut schemas,
-            &format!("{name}.input"),
-            tool.input_schema.as_ref(),
-        );
+        let input_name = format!("{name}.input");
+        let body = RequestBody {
+            schema: hoist(&mut schemas, &input_name, tool.input_schema.as_ref()),
+            required: has_required(tool.input_schema.as_ref()),
+            example: example_for(name),
+        };
         let output = tool
             .output_schema
             .as_ref()
@@ -31,32 +50,49 @@ pub(super) fn document(tools: &[Tool]) -> Value {
         let mut item = Map::new();
         item.insert(
             "post".to_owned(),
-            operation(tool, name.to_owned(), Some(&input), output.as_ref()),
+            tool_operation(
+                tool,
+                name.to_owned(),
+                Some(&body),
+                output.as_ref(),
+                Vec::new(),
+            ),
         );
         if reads_by_get(name) {
+            let parameters = if takes_query(name) {
+                query_parameters(schemas.get(&input_name))
+            } else {
+                Vec::new()
+            };
             item.insert(
                 "get".to_owned(),
-                operation(tool, format!("{name}Read"), None, output.as_ref()),
+                tool_operation(
+                    tool,
+                    format!("{name}Read"),
+                    None,
+                    output.as_ref(),
+                    parameters,
+                ),
             );
         }
         paths.insert(rest_path(name), Value::Object(item));
     }
-    paths.insert(
-        TOOLS_PATH.to_owned(),
-        json!({ "get": meta_operation("listTools", "List the enabled tools with their schemas and REST paths.") }),
-    );
-    paths.insert(
-        OPENAPI_PATH.to_owned(),
-        json!({ "get": meta_operation("openapi", "This OpenAPI document, built from the enabled tools.") }),
-    );
+    insert_meta_paths(&mut paths);
+    insert_operations_paths(&mut paths);
+    let security = if secured {
+        json!([{ "bearerAuth": [] }])
+    } else {
+        json!([])
+    };
     json!({
         "openapi": "3.1.1",
         "info": {
             "title": APP_NAME,
             "version": VERSION,
-            "description": "REST access to the same tools the MCP endpoint serves. Every POST takes the tool arguments as a JSON object and answers with the tool's structured result; every failure is an RFC 9457 problem document.",
+            "description": "REST access to the same tools the MCP endpoint serves. Every POST takes the tool arguments as a JSON object and answers with the tool's structured result, or its text summary when the Accept header prefers text/markdown or text/plain; the free tools also answer GET, with their arguments as query parameters; every failure is an RFC 9457 problem document.",
         },
-        "security": [{ "bearerAuth": [] }],
+        "servers": [{ "url": "/", "description": "The server that serves this document." }],
+        "security": security,
         "paths": paths,
         "components": {
             "schemas": schemas,
@@ -72,11 +108,25 @@ pub(super) fn document(tools: &[Tool]) -> Value {
     })
 }
 
-fn operation(
+fn has_required(schema: &JsonObject) -> bool {
+    schema
+        .get("required")
+        .and_then(Value::as_array)
+        .is_some_and(|required| !required.is_empty())
+}
+
+fn example_for(name: &str) -> Option<Value> {
+    specs::find(name)
+        .and_then(|spec| serde_json::from_str::<Value>(spec.example).ok())
+        .filter(Value::is_object)
+}
+
+fn tool_operation(
     tool: &Tool,
     operation_id: String,
-    input: Option<&Value>,
+    body: Option<&RequestBody>,
     output: Option<&Value>,
+    parameters: Vec<Value>,
 ) -> Value {
     let mut operation = Map::new();
     operation.insert("operationId".to_owned(), json!(operation_id));
@@ -88,57 +138,282 @@ fn operation(
         operation.insert("description".to_owned(), json!(description));
     }
     operation.insert("tags".to_owned(), json!(["tools"]));
-    if let Some(input) = input {
-        operation.insert(
-            "requestBody".to_owned(),
-            json!({
-                "required": false,
-                "description": "The tool arguments. An empty body counts as an empty object.",
-                "content": { "application/json": { "schema": input } },
-            }),
-        );
+    if !parameters.is_empty() {
+        operation.insert("parameters".to_owned(), Value::Array(parameters));
+    }
+    if let Some(body) = body {
+        operation.insert("requestBody".to_owned(), request_body(body));
     }
     let result = output
         .cloned()
         .unwrap_or_else(|| json!({ "type": "object" }));
+    let content = json!({
+        "application/json": { "schema": result },
+        "text/markdown": { "schema": { "type": "string" } },
+        "text/plain": { "schema": { "type": "string" } },
+    });
+    let extra: &[u16] = if body.is_some() {
+        &TOOL_POST_STATUSES
+    } else {
+        &TOOL_GET_STATUSES
+    };
     operation.insert(
         "responses".to_owned(),
-        responses("The tool's structured result.", result, input.is_some()),
+        responses(TOOL_RESULT, content, extra),
     );
     Value::Object(operation)
 }
 
-fn meta_operation(operation_id: &str, summary: &str) -> Value {
+fn request_body(body: &RequestBody) -> Value {
+    let mut media = Map::new();
+    media.insert("schema".to_owned(), body.schema.clone());
+    if let Some(example) = &body.example {
+        media.insert("example".to_owned(), example.clone());
+    }
     json!({
-        "operationId": operation_id,
-        "summary": summary,
-        "tags": ["meta"],
-        "responses": responses(summary, json!({ "type": "object" }), false),
+        "required": body.required,
+        "description": if body.required { REQUIRED_BODY } else { OPTIONAL_BODY },
+        "content": { "application/json": media },
     })
 }
 
-fn responses(description: &str, schema: Value, takes_body: bool) -> Value {
+fn query_parameters(input: Option<&Value>) -> Vec<Value> {
+    let Some(root) = input else {
+        return Vec::new();
+    };
+    let required: Vec<&str> = root
+        .get("required")
+        .and_then(Value::as_array)
+        .map(|names| names.iter().filter_map(Value::as_str).collect())
+        .unwrap_or_default();
+    let Some(properties) = root.get("properties").and_then(Value::as_object) else {
+        return Vec::new();
+    };
+    properties
+        .iter()
+        .map(|(name, schema)| {
+            let mut parameter = Map::new();
+            parameter.insert("name".to_owned(), json!(name));
+            parameter.insert("in".to_owned(), json!("query"));
+            parameter.insert(
+                "required".to_owned(),
+                json!(required.contains(&name.as_str())),
+            );
+            if let Some(description) = schema.get("description") {
+                parameter.insert("description".to_owned(), description.clone());
+            }
+            if schema_types(schema).contains(&"array") {
+                parameter.insert("style".to_owned(), json!("form"));
+                parameter.insert("explode".to_owned(), json!(true));
+            }
+            parameter.insert("schema".to_owned(), schema.clone());
+            Value::Object(parameter)
+        })
+        .collect()
+}
+
+fn read_operation(
+    operation_id: &str,
+    summary: &str,
+    content: Value,
+    parameters: Option<Value>,
+) -> Value {
+    let mut operation = Map::new();
+    operation.insert("operationId".to_owned(), json!(operation_id));
+    operation.insert("summary".to_owned(), json!(summary));
+    operation.insert("tags".to_owned(), json!(["meta"]));
+    if let Some(parameters) = parameters {
+        operation.insert("parameters".to_owned(), parameters);
+    }
+    operation.insert(
+        "responses".to_owned(),
+        responses(summary, content, &READ_STATUSES),
+    );
+    json!({ "get": operation })
+}
+
+fn insert_meta_paths(paths: &mut Map<String, Value>) {
+    let object = json!({ "application/json": { "schema": { "type": "object" } } });
+    paths.insert(
+        TOOLS_PATH.to_owned(),
+        read_operation(
+            "listTools",
+            "List the enabled tools with their schemas and REST paths.",
+            object.clone(),
+            None,
+        ),
+    );
+    paths.insert(
+        TOOL_PATH.to_owned(),
+        read_operation(
+            "describeTool",
+            "One enabled tool, the same entry the tool list holds for it.",
+            object.clone(),
+            Some(json!([{
+                "name": "name",
+                "in": "path",
+                "required": true,
+                "description": "The tool name, as GET /v1/tools lists it.",
+                "schema": { "type": "string" },
+            }])),
+        ),
+    );
+    paths.insert(
+        OPENAPI_PATH.to_owned(),
+        read_operation(
+            "openapi",
+            "This OpenAPI document, built from the enabled tools.",
+            object.clone(),
+            None,
+        ),
+    );
+    paths.insert(
+        CAPABILITIES_PATH.to_owned(),
+        read_operation(
+            "capabilities",
+            "The server version, the price of each enabled tool, the budget and rate limits in force, the argument bounds, and the route map.",
+            object,
+            None,
+        ),
+    );
+    paths.insert(
+        SKILL_PATH.to_owned(),
+        read_operation(
+            "skill",
+            "The agent skill document, as Markdown.",
+            json!({ "text/markdown": { "schema": { "type": "string" } } }),
+            None,
+        ),
+    );
+}
+
+fn insert_operations_paths(paths: &mut Map<String, Value>) {
+    for (path, operation_id, summary, answer) in [
+        (
+            "/healthz",
+            "healthz",
+            "Answers ok while the process runs.",
+            "ok",
+        ),
+        (
+            "/startupz",
+            "startupz",
+            "Answers ok once the server has started.",
+            "ok",
+        ),
+        (
+            "/readyz",
+            "readyz",
+            "Answers ready while the server takes new work.",
+            "ready",
+        ),
+    ] {
+        let mut responses = Map::new();
+        responses.insert(
+            "200".to_owned(),
+            json!({
+                "description": summary,
+                "content": { "text/plain": { "schema": { "type": "string", "const": answer } } },
+            }),
+        );
+        responses.insert("405".to_owned(), status_response(405));
+        if answer == "ready" {
+            responses.insert("503".to_owned(), json!({
+                "$ref": format!("{RESPONSE_REF_PREFIX}Problem"),
+                "description": "The server takes no new work: it is shutting down, has no API key, or holds a ledger or token store fault. The body holds only the code; /metrics names the cause.",
+            }));
+        }
+        paths.insert(
+            path.to_owned(),
+            json!({ "get": {
+                "operationId": operation_id,
+                "summary": summary,
+                "tags": ["operations"],
+                "security": [],
+                "responses": responses,
+            } }),
+        );
+    }
+    let mut metrics = Map::new();
+    metrics.insert(
+        "200".to_owned(),
+        json!({
+            "description": "The server counters.",
+            "content": { "application/json": { "schema": { "type": "object" } } },
+        }),
+    );
+    for status in [401, 403, 405] {
+        metrics.insert(status.to_string(), status_response(status));
+    }
+    paths.insert(
+        METRICS_PATH.to_owned(),
+        json!({ "get": {
+            "operationId": "metrics",
+            "summary": "The request, caller, auth, readiness, and ledger counters.",
+            "tags": ["operations"],
+            "responses": metrics,
+        } }),
+    );
+    paths.insert(
+        MCP_PATH.to_owned(),
+        json!({ "post": {
+            "operationId": "mcp",
+            "summary": "The MCP endpoint over Streamable HTTP. Every other path that is not a health route, /metrics, or under /v1 answers the same way.",
+            "tags": ["mcp"],
+            "requestBody": {
+                "required": true,
+                "description": "One JSON-RPC 2.0 message. The Accept header names application/json and text/event-stream.",
+                "content": { "application/json": { "schema": { "type": "object" } } },
+            },
+            "responses": responses(
+                "The JSON-RPC answer.",
+                json!({
+                    "application/json": { "schema": { "type": "object" } },
+                    "text/event-stream": { "schema": { "type": "string" } },
+                }),
+                &[413],
+            ),
+        } }),
+    );
+}
+
+fn responses(description: &str, content: Value, extra: &[u16]) -> Value {
     let mut statuses: BTreeSet<u16> = STATUS_TABLE
         .iter()
         .map(|(_, status, _)| status.as_u16())
         .collect();
-    statuses.insert(405);
-    if takes_body {
-        statuses.insert(413);
-    }
+    statuses.extend(extra.iter().copied());
     let mut responses = Map::new();
     responses.insert(
         "200".to_owned(),
-        json!({
-            "description": description,
-            "content": { "application/json": { "schema": schema } },
-        }),
+        json!({ "description": description, "content": content }),
     );
     for status in statuses {
-        let reference = format!("{RESPONSE_REF_PREFIX}{}", problem_response_name(status));
-        responses.insert(status.to_string(), json!({ "$ref": reference }));
+        responses.insert(status.to_string(), status_response(status));
     }
     Value::Object(responses)
+}
+
+fn status_response(status: u16) -> Value {
+    json!({
+        "$ref": format!("{RESPONSE_REF_PREFIX}{}", problem_response_name(status)),
+        "description": status_description(status),
+    })
+}
+
+fn status_description(status: u16) -> String {
+    let named: Vec<String> = STATUS_TABLE
+        .iter()
+        .filter(|(_, known, _)| known.as_u16() == status)
+        .map(|(code, _, title)| format!("{title} ({code})"))
+        .collect();
+    let lead = if named.is_empty() {
+        let title = StatusCode::from_u16(status).map_or("Bad request", request_title);
+        format!("{title} ({})", code::BAD_REQUEST)
+    } else {
+        named.join("; ")
+    };
+    format!("{lead}. {PROBLEM_DESCRIPTION}")
 }
 
 fn problem_response_name(status: u16) -> &'static str {
@@ -169,7 +444,7 @@ fn problem_responses() -> Value {
         }))),
         "RetryableProblem": problem_response(Some(json!({
             "Retry-After": {
-                "description": "Seconds to wait before a retry, sent when the wait is known.",
+                "description": "Seconds to wait before a retry, sent with every answer that sending again can fix.",
                 "schema": { "type": "integer", "minimum": 1 },
             },
         }))),
@@ -204,6 +479,7 @@ fn problem_schema() -> Value {
             "remedy": { "type": "string" },
             "isRetryable": { "type": "boolean", "description": "Whether sending the same request again is safe and may succeed." },
             "retryAfterSecs": { "type": "integer", "minimum": 1, "description": "Seconds to wait before a retry, the same value as the Retry-After header." },
+            "upstreamStatus": { "type": "integer", "description": "The HTTP status the upstream search API answered, when the failure came from it." },
             "causes": { "type": "array", "items": { "type": "string" } },
             "nextCalls": {
                 "type": "array",
@@ -215,6 +491,7 @@ fn problem_schema() -> Value {
                         "tool": { "type": "string" },
                         "arguments": { "type": "object" },
                         "reason": { "type": "string" },
+                        "afterSecs": { "type": "integer", "minimum": 0, "description": "Seconds to wait before this call." },
                     },
                 },
             },
@@ -352,7 +629,7 @@ mod tests {
         let scratch = ScratchDir::new("openapi");
         let settings = test_settings(&scratch, &[], true);
         let tools = crate::tools::definitions(&settings).expect("definitions");
-        let document = document(&tools);
+        let document = document(&tools, true);
         assert_eq!(document["openapi"], "3.1.1");
         assert_eq!(document["info"]["title"], APP_NAME);
         assert_eq!(document["info"]["version"], VERSION);
@@ -377,7 +654,7 @@ mod tests {
         let scratch = ScratchDir::new("openapi-problem");
         let settings = test_settings(&scratch, &[], false);
         let tools = crate::tools::definitions(&settings).expect("definitions");
-        let document = document(&tools);
+        let document = document(&tools, true);
         let responses = &document["paths"]["/v1/search"]["post"]["responses"];
         for (status, name) in [
             ("400", "Problem"),
@@ -437,7 +714,7 @@ mod tests {
         }))
         .expect("schema");
         let tool = Tool::new("probe", "A probe.", Arc::new(schema));
-        let document = document(&[tool]);
+        let document = document(&[tool], true);
         assert!(
             document
                 .pointer("/components/schemas/probe.input.Item")
@@ -449,5 +726,136 @@ mod tests {
                 .is_some()
         );
         assert_refs_resolve(&document);
+    }
+
+    fn enabled_document(secured: bool) -> (Value, ScratchDir) {
+        let scratch = ScratchDir::new("openapi-routes");
+        let settings = test_settings(&scratch, &[], false);
+        let tools = crate::tools::definitions(&settings).expect("definitions");
+        (document(&tools, secured), scratch)
+    }
+
+    #[test]
+    fn the_document_lists_every_route_the_server_answers() {
+        let (document, _scratch) = enabled_document(true);
+        let paths = &document["paths"];
+        for path in ["/healthz", "/startupz", "/readyz", "/metrics"] {
+            assert!(paths[path]["get"].is_object(), "{path}");
+        }
+        for path in [
+            CAPABILITIES_PATH,
+            TOOL_PATH,
+            SKILL_PATH,
+            TOOLS_PATH,
+            OPENAPI_PATH,
+        ] {
+            assert!(paths[path]["get"].is_object(), "{path}");
+        }
+        assert!(paths[MCP_PATH]["post"].is_object());
+        assert_eq!(paths["/healthz"]["get"]["security"], json!([]));
+        assert_eq!(paths[TOOL_PATH]["get"]["parameters"][0]["in"], "path");
+        let skill = &paths[SKILL_PATH]["get"]["responses"]["200"]["content"];
+        assert!(skill["text/markdown"].is_object());
+        assert_eq!(document["servers"][0]["url"], "/");
+        assert_refs_resolve(&document);
+    }
+
+    #[test]
+    fn a_tool_with_required_arguments_requires_its_body() {
+        let (document, _scratch) = enabled_document(true);
+        let paths = &document["paths"];
+        assert_eq!(paths["/v1/search"]["post"]["requestBody"]["required"], true);
+        assert_eq!(paths["/v1/usage"]["post"]["requestBody"]["required"], false);
+        let search = &paths["/v1/search"]["post"]["responses"];
+        for status in ["406", "413", "415"] {
+            assert!(search[status].is_object(), "{status}");
+        }
+        assert!(search["200"]["content"]["text/plain"].is_object());
+    }
+
+    #[test]
+    fn every_status_carries_its_own_description() {
+        let (document, _scratch) = enabled_document(true);
+        let responses = document["paths"]["/v1/search"]["post"]["responses"]
+            .as_object()
+            .expect("responses");
+        let mut seen = BTreeSet::new();
+        for (status, response) in responses {
+            let description = response["description"].as_str().expect("description");
+            assert!(
+                seen.insert(description.to_owned()),
+                "{status} repeats {description}"
+            );
+        }
+        let limited = responses["429"]["description"].as_str().expect("429");
+        assert!(limited.contains(code::RATE_LIMITED), "{limited}");
+        assert!(limited.contains(code::BUDGET_REFUSED), "{limited}");
+        let unsupported = responses["415"]["description"].as_str().expect("415");
+        assert!(
+            unsupported.starts_with("Unsupported media type"),
+            "{unsupported}"
+        );
+    }
+
+    #[test]
+    fn the_security_follows_the_auth_mode() {
+        let (secured, _scratch) = enabled_document(true);
+        assert_eq!(secured["security"], json!([{ "bearerAuth": [] }]));
+        let (open, _scratch) = enabled_document(false);
+        assert_eq!(open["security"], json!([]));
+    }
+
+    #[test]
+    fn the_problem_schema_names_the_upstream_status_and_the_wait_before_a_next_call() {
+        let (document, _scratch) = enabled_document(true);
+        let problem = &document["components"]["schemas"]["Problem"];
+        assert_eq!(problem["properties"]["upstreamStatus"]["type"], "integer");
+        assert_eq!(
+            problem["properties"]["nextCalls"]["items"]["properties"]["afterSecs"]["type"],
+            "integer"
+        );
+        let required = problem["required"].as_array().expect("required");
+        assert!(!required.contains(&json!("upstreamStatus")));
+    }
+
+    #[test]
+    fn search_carries_its_request_example() {
+        let (document, _scratch) = enabled_document(true);
+        let body = &document["paths"]["/v1/search"]["post"]["requestBody"];
+        let example = &body["content"]["application/json"]["example"];
+        assert!(example.is_object(), "{example}");
+        let spec = specs::find("search").expect("search spec");
+        let expected: Value = serde_json::from_str(spec.example).expect("example json");
+        assert_eq!(example, &expected);
+    }
+
+    #[test]
+    fn the_free_lookups_list_their_query_parameters() {
+        let (document, _scratch) = enabled_document(true);
+        let locations = document["paths"]["/v1/locations"]["get"]["parameters"]
+            .as_array()
+            .expect("locations parameters");
+        let q = locations
+            .iter()
+            .find(|parameter| parameter["name"] == "q")
+            .expect("q");
+        assert_eq!(q["in"], "query");
+        assert_eq!(q["required"], true);
+        assert!(
+            locations
+                .iter()
+                .any(|parameter| parameter["name"] == "limit")
+        );
+        let resolve = document["paths"]["/v1/resolve"]["get"]["parameters"]
+            .as_array()
+            .expect("resolve parameters");
+        let links = resolve
+            .iter()
+            .find(|parameter| parameter["name"] == "links")
+            .expect("links");
+        assert_eq!(links["required"], true);
+        assert_eq!(links["explode"], true);
+        assert!(document["paths"]["/v1/usage"]["get"]["parameters"].is_null());
+        assert!(document["paths"]["/v1/search"]["get"].is_null());
     }
 }

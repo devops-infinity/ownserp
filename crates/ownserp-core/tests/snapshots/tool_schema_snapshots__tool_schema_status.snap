@@ -58,6 +58,25 @@ expression: contract
           "credits",
           "sessionCredits"
         ]
+      },
+      "Note": {
+        "type": "object",
+        "properties": {
+          "code": {
+            "type": "string"
+          },
+          "message": {
+            "type": "string"
+          },
+          "nextStep": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "code",
+          "message",
+          "nextStep"
+        ]
       }
     },
     "type": "object",
@@ -71,6 +90,12 @@ expression: contract
       "info": true,
       "cost": {
         "$ref": "#/$defs/CostInfo"
+      },
+      "notes": {
+        "type": "array",
+        "items": {
+          "$ref": "#/$defs/Note"
+        }
       }
     }
   }

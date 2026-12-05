@@ -103,5 +103,12 @@ expression: body
     "sessionCredits": 1,
     "sessionUsd": 0.001
   },
-  "truncated": true
+  "truncated": true,
+  "notes": [
+    {
+      "code": "fields_shortened",
+      "message": "long text or related lists are shortened",
+      "nextStep": "use fields=full to see them whole"
+    }
+  ]
 }

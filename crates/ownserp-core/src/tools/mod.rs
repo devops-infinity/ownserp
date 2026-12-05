@@ -1,6 +1,8 @@
 pub(crate) mod args;
 mod call;
+pub(crate) mod progress;
 mod recovery;
+mod research;
 pub(crate) mod specs;
 
 pub use call::{ToolContext, call};
@@ -16,8 +18,8 @@ use crate::config::Settings;
 use crate::error::{Error, Result};
 use crate::projection::MAX_RESULT_BYTES;
 use crate::tools::args::{
-    AutocompleteArgs, BatchArgs, LensArgs, LocationsArgs, ResolveArgs, ReviewsArgs, ScrapeArgs,
-    SearchArgs, StatusArgs, UsageArgs,
+    AutocompleteArgs, BatchArgs, LensArgs, LocationsArgs, PlainSearchArgs, ResearchArgs,
+    ResolveArgs, ReviewsArgs, ScrapeArgs, SearchArgs, StatusArgs, UsageArgs,
 };
 use crate::tools::specs::{ToolKind, ToolSpec};
 
@@ -38,7 +40,8 @@ pub fn catalog() -> Result<Vec<Tool>> {
 
 fn build_tool(spec: &'static ToolSpec) -> Result<Tool> {
     let schema = match spec.kind {
-        ToolKind::Search => input_schema::<SearchArgs>()?,
+        ToolKind::Search if spec.takes_query_operators() => input_schema::<SearchArgs>()?,
+        ToolKind::Search => input_schema::<PlainSearchArgs>()?,
         ToolKind::Autocomplete => input_schema::<AutocompleteArgs>()?,
         ToolKind::Reviews => input_schema::<ReviewsArgs>()?,
         ToolKind::Lens => input_schema::<LensArgs>()?,
@@ -46,6 +49,7 @@ fn build_tool(spec: &'static ToolSpec) -> Result<Tool> {
         ToolKind::Locations => input_schema::<LocationsArgs>()?,
         ToolKind::Resolve => input_schema::<ResolveArgs>()?,
         ToolKind::Batch => input_schema::<BatchArgs>()?,
+        ToolKind::Research => input_schema::<ResearchArgs>()?,
         ToolKind::Status => input_schema::<StatusArgs>()?,
         ToolKind::Usage => input_schema::<UsageArgs>()?,
     };

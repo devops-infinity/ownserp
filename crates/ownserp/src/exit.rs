@@ -43,11 +43,13 @@ const MAPPED: &[(&str, u8)] = &[
     ("ownserp.bad_request", USAGE),
     ("ownserp.tool_not_found", USAGE),
     ("ownserp.tool_disabled", USAGE),
+    ("ownserp.caller_refused", USAGE),
     ("ownserp.auth_missing", AUTH),
     ("ownserp.auth_failed", AUTH),
     ("ownserp.budget_refused", REFUSED),
     ("ownserp.credits_exhausted", REFUSED),
     ("ownserp.rate_limited", REFUSED),
+    ("ownserp.caller_rate_limited", REFUSED),
     ("ownserp.auth_rate_limited", REFUSED),
     ("ownserp.update_rate_limited", REFUSED),
     ("ownserp.upstream_failed", UPSTREAM),
@@ -96,6 +98,11 @@ mod tests {
         let rate_limited = code_for("ownserp.rate_limited");
         assert_eq!(code_for("ownserp.auth_rate_limited"), rate_limited);
         assert_eq!(code_for("ownserp.update_rate_limited"), rate_limited);
+        assert_eq!(code_for("ownserp.caller_rate_limited"), rate_limited);
+        assert_eq!(
+            code_for("ownserp.caller_refused"),
+            code_for("ownserp.tool_disabled")
+        );
     }
 
     #[test]

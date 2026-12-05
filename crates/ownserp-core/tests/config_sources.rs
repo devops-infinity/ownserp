@@ -141,6 +141,7 @@ fn every_knob_has_one_row() {
         "per_call_credit_ceiling",
         "session_budget_credits",
         "enable_batch",
+        "allowed_tools",
         "request_timeout_secs",
         "default_freshness",
         "auto_resolve_links",

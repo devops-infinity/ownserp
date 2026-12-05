@@ -604,6 +604,9 @@ pub(super) fn accumulate(totals: &mut Totals, row: &LedgerRow) {
     let credits = u64::from(row.credits_actual.unwrap_or(row.credits_estimated));
     if !is_bookkeeping(&row.tool, &row.status) {
         totals.calls = totals.calls.saturating_add(1);
+        if row.status.starts_with("error:") {
+            totals.errors = totals.errors.saturating_add(1);
+        }
     }
     totals.credits = totals.credits.saturating_add(credits);
     totals.tokens = totals.tokens.saturating_add(row.tokens);
