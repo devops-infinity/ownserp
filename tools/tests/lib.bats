@@ -588,7 +588,7 @@ STUB
 	for path in crates/ownserp-core/src/lib.rs tools/verify.sh skills/ownserp/SKILL.md README.md docs/tools.md docs/configuration.md docs/troubleshooting.md Cargo.toml deny.toml; do
 		call_library gate_reads_path "$path"
 	done
-	for path in CHANGELOG.md docs/operations.md RELEASING.md SUPPORT.md; do
+	for path in CHANGELOG.md docs/operations.md RELEASING.md UPGRADING.md; do
 		run call_library gate_reads_path "$path"
 		[ "$status" -eq 1 ]
 	done

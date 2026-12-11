@@ -8,19 +8,18 @@ The minimum supported Rust version is 1.94. Raising it is recorded in this file 
 
 ### Changed
 
-- **Breaking:** the binary no longer reads `OWNSERP_PACK`, `OWNSERP_USD_PER_1K`, `OWNSERP_CACHE_TTL_SECS`, `OWNSERP_CACHE_MAX_BYTES`, `OWNSERP_PER_CALL_CREDIT_CEILING`, `OWNSERP_SESSION_BUDGET_CREDITS`, `OWNSERP_RATE_LIMIT_PER_MINUTE`, `OWNSERP_ENABLE_BATCH`, `OWNSERP_ALLOWED_TOOLS`, `OWNSERP_DEFAULT_FRESHNESS`, `OWNSERP_AUTO_RESOLVE_LINKS`, `OWNSERP_REQUEST_TIMEOUT_SECS`, or `OWNSERP_REQUIRE_TOKEN`. Each setting comes only from its profile key of the same name in lowercase, such as `cache_ttl_secs`, or from its flag where one exists: `--pack`, `--cache-ttl`, `--enable-batch` and `--no-batch`, and `--allowed-tools`. A process that still sets one gets one warning line, such as `ignored removed variables: OWNSERP_CACHE_TTL_SECS is now the cache_ttl_secs profile key`, and the value has no effect, so a spending cap set through the environment stops applying. The environment keeps only what the process needs to start, reach Serper, or accept traffic: `SERPER_API_KEY`, `OWNSERP_PROFILE`, `OWNSERP_BIND`, `OWNSERP_LEDGER_DIR`, `OWNSERP_TOKEN_STORE`, `OWNSERP_BEARER_TOKENS`, `OWNSERP_BEARER_TOKEN_FILE`, `OWNSERP_ALLOWED_HOSTS`, `OWNSERP_IN_CONTAINER`, and `OWNSERP_LOG_FORMAT`. Every refusal, warning, and remedy that named one of the removed variables names the profile key instead. See `UPGRADING.md`.
-- **Breaking:** the scripts under `tools/` no longer read `OWNSERP_INSTALL_DIR`, `OWNSERP_STALE_DAYS`, or `OWNSERP_STRICT_GATE`. Pass `--dir <path>` to `tools/install-local.sh`, `tools/reinstall.sh`, and `tools/release.sh --package`, `--stale-days <n>` to the first two, and `--strict` to `tools/verify.sh`.
-- **Breaking:** a variable name from before 3.0.0 is no longer named in the warning or by `doctor`. It has no effect: give it the `OWNSERP_` prefix, or move a setting that only the profile sets into the profile.
-- Dependencies move to their newest releases: `serde` 1.0.230, `serde_json` 1.0.157, `rmcp` 3.13.0, `psl` 2.1.276, and `getrandom` 0.4.4, plus 26 transitive updates. `deny.toml` allows the build script of `cpufeatures`, added in 0.3.2, which only writes the rustc target features into `OUT_DIR`.
+- **Breaking:** the binary no longer reads `OWNSERP_PACK`, `OWNSERP_USD_PER_1K`, `OWNSERP_CACHE_TTL_SECS`, `OWNSERP_CACHE_MAX_BYTES`, `OWNSERP_PER_CALL_CREDIT_CEILING`, `OWNSERP_SESSION_BUDGET_CREDITS`, `OWNSERP_RATE_LIMIT_PER_MINUTE`, `OWNSERP_ENABLE_BATCH`, `OWNSERP_ALLOWED_TOOLS`, `OWNSERP_DEFAULT_FRESHNESS`, `OWNSERP_AUTO_RESOLVE_LINKS`, `OWNSERP_REQUEST_TIMEOUT_SECS`, or `OWNSERP_REQUIRE_TOKEN`. Each setting comes only from its profile key, such as `cache_ttl_secs`, or from its flag. A variable still set prints one warning and has no effect, so a spending cap set through the environment stops applying. See `UPGRADING.md`.
+- **Breaking:** the scripts under `tools/` no longer read `OWNSERP_INSTALL_DIR`, `OWNSERP_STALE_DAYS`, or `OWNSERP_STRICT_GATE`. Pass `--dir <path>`, `--stale-days <n>`, or `tools/verify.sh --strict` instead.
+- **Breaking:** the removed-variables warning and `ownserp doctor` no longer name a variable from before 3.0.0. Such a variable still has no effect.
 
 ### Fixed
 
-- A tool call with bad arguments and no API key now answers `ownserp.bad_request` for the arguments, instead of `ownserp.auth_missing`, so a client fixes the call before it looks for a key. A valid call with no key still answers `ownserp.auth_missing`, and neither one reaches Serper.
-- `tools/verify.sh` runs under umask 022, so the tests pass on a machine whose umask leaves new files writable by the group.
+- A tool call with bad arguments and no API key answers `ownserp.bad_request` instead of `ownserp.auth_missing`. A valid call with no key still answers `ownserp.auth_missing`.
+- `tools/verify.sh` passes on a machine whose umask lets the group write new files.
 
 ### Security
 
-- The move to `serde` 1.0.230 and `serde_json` 1.0.157 fixes RUSTSEC-2026-0649, RUSTSEC-2026-0650, and RUSTSEC-2026-0659. It also leaves `serde` 1.0.229, which was yanked.
+- RUSTSEC-2026-0649, RUSTSEC-2026-0650, and RUSTSEC-2026-0659: fixed by moving to `serde` 1.0.230 and `serde_json` 1.0.157, which also leaves the yanked `serde` 1.0.229.
 
 ## [3.0.0] - 2026-12-05
 
