@@ -6,6 +6,8 @@ The minimum supported Rust version is 1.94. Raising it is recorded in this file 
 
 ## [Unreleased]
 
+## [4.0.0] - 2026-12-12
+
 ### Added
 
 - On Linux and macOS, the ledger rotates by itself once a write leaves it larger than 64 MiB. The fresh chain carries the spent credits, abandoned credits, and each caller's last 24 hours, so budgets and caller limits keep counting.
@@ -771,7 +773,8 @@ The minimum supported Rust version is 1.94. Raising it is recorded in this file 
 - The workspace README in both packages, so crates.io renders it.
 - A registry manifest, a bundle manifest, and a Dockerfile.
 
-[Unreleased]: https://github.com/devops-infinity/ownserp/compare/v3.0.0...HEAD
+[Unreleased]: https://github.com/devops-infinity/ownserp/compare/v4.0.0...HEAD
+[4.0.0]: https://github.com/devops-infinity/ownserp/compare/v3.0.0...v4.0.0
 [3.0.0]: https://github.com/devops-infinity/ownserp/compare/v2.4.0...v3.0.0
 [2.4.0]: https://github.com/devops-infinity/ownserp/compare/v2.3.0...v2.4.0
 [2.3.0]: https://github.com/devops-infinity/ownserp/compare/v2.2.0...v2.3.0
