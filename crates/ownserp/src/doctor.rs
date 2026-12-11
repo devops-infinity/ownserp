@@ -113,6 +113,13 @@ pub(crate) fn run(args: DoctorArgs) -> anyhow::Result<()> {
         std::env::var_os("PATH").as_deref(),
         std::env::current_exe().ok().as_deref(),
     ));
+    if let Ok(binary) = std::env::current_exe() {
+        report
+            .warnings
+            .extend(crate::old_builds::warning(&crate::old_builds::running(
+                &binary,
+            )));
+    }
     let mut extra_lines = skill.text_lines();
     extra_lines.extend(passage_model.0);
     let lines = with_skill_lines(report.text_lines(), extra_lines);

@@ -9,6 +9,8 @@ shopt -s inherit_errexit
 BINARY="${HOME:+$HOME/.local/bin/ownserp}"
 CHECK_ONLY=0
 FAILED_STEPS=()
+OLD_PROCESSES=()
+readonly SERVER_STOP_TRIES=50
 CURRENT_STEP=""
 STEP_HAS_REASON=0
 STAGED_FILE=""
@@ -367,20 +369,58 @@ processes_on_another_build() {
 
 report_running_servers() {
 	local subject pronoun label listed
-	local -a process_ids=()
 	has_command pgrep || return 0
-	mapfile -t process_ids < <(processes_on_another_build)
-	((${#process_ids[@]})) || return 0
-	subject="${#process_ids[@]} running ownserp processes still run the build they started with"
+	mapfile -t OLD_PROCESSES < <(processes_on_another_build)
+	((${#OLD_PROCESSES[@]})) || return 0
+	subject="${#OLD_PROCESSES[@]} running ownserp processes still run the build they started with"
 	pronoun="them"
 	label="process IDs"
-	if ((${#process_ids[@]} == 1)); then
+	if ((${#OLD_PROCESSES[@]} == 1)); then
 		subject="1 running ownserp process still runs the build it started with"
 		pronoun="it"
 		label="process ID"
 	fi
-	listed="$(printf '%s, ' "${process_ids[@]}")"
-	log_line INFO "$subject; reconnect or restart $pronoun to use this one ($label ${listed%, })"
+	listed="$(printf '%s, ' "${OLD_PROCESSES[@]}")"
+	warn "$subject; reconnect or restart $pronoun to use this one ($label ${listed%, })"
+}
+
+is_own_server() {
+	local arguments owner
+	arguments="$(ps -o args= -p "$1" 2>/dev/null || true)"
+	[[ "$arguments" =~ (^|/)ownserp[[:space:]]+serve([[:space:]]|$) ]] || return 1
+	owner="$(ps -o uid= -p "$1" 2>/dev/null || true)"
+	[[ "${owner//[[:space:]]/}" == "$EUID" ]]
+}
+
+stop_old_servers() {
+	local process_id waited listed label
+	local -a stopping=() running=() stopped=()
+	for process_id in "${OLD_PROCESSES[@]}"; do
+		is_own_server "$process_id" || continue
+		kill -TERM "$process_id" 2>/dev/null && stopping+=("$process_id")
+	done
+	((${#stopping[@]})) || return 0
+	for ((waited = 0; waited < SERVER_STOP_TRIES; waited++)); do
+		running=()
+		for process_id in "${stopping[@]}"; do
+			kill -0 "$process_id" 2>/dev/null && running+=("$process_id")
+		done
+		((${#running[@]})) || break
+		sleep 0.1 2>/dev/null || true
+	done
+	for process_id in "${stopping[@]}"; do
+		[[ " ${running[*]} " == *" $process_id "* ]] || stopped+=("$process_id")
+	done
+	if ((${#stopped[@]})); then
+		listed="$(printf '%s, ' "${stopped[@]}")"
+		label="process IDs"
+		((${#stopped[@]} == 1)) && label="process ID"
+		log_line SUCCESS "stopped the old ownserp servers ($label ${listed%, }); a client starts this build on its next call, or after its session restarts when it does not start servers again"
+	fi
+	if ((${#running[@]})); then
+		listed="$(printf '%s, ' "${running[@]}")"
+		warn "these old ownserp servers did not stop within 5 seconds: ${listed%, }; stop them by hand"
+	fi
 }
 
 report_plan() {
@@ -400,6 +440,7 @@ main() {
 	run_step "shell help" write_shell_help
 	run_step "AI tools" register_with_ai_tools
 	report_running_servers
+	stop_old_servers
 	if ((${#FAILED_STEPS[@]})); then
 		die "these steps did not finish: $(printf '%s, ' "${FAILED_STEPS[@]}" | sed 's/, $//'); fix what is listed above, then run: $(rerun_command)"
 	fi

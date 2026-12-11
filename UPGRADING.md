@@ -17,7 +17,7 @@ The move takes a few minutes per machine.
 ## Before you start
 
 - Install the release through the channel you used before. `ownserp update` prints the command for your install.
-- Stop every running `ownserp serve` and every other ownserp process that uses the same ledger folder, and start them again after the install. A running process keeps the version it started with, and an older process reads the new ledger rows as a broken chain.
+- Stop every running `ownserp serve` and every other ownserp process that uses the same ledger folder, and start them again after the install. A running process keeps the version it started with, and an older process reads the new ledger rows as a broken chain. `tools/install-local.sh` stops the old `ownserp serve` processes for you, and `ownserp doctor` names any older ownserp process that still runs.
 - Run `ownserp doctor` with your usual environment. Its warnings section names every removed variable that is still set, and its problems section names anything `serve` would refuse.
 - This release doesn't name a variable from before 3.0.0 in any warning. Such a variable has no effect, so rename it as the v3.0.0 guide says before you install.
 
