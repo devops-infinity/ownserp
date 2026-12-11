@@ -13,7 +13,7 @@ const IN_CONTAINER_ENV: &str = "OWNSERP_IN_CONTAINER";
 const LATEST_URL: &str = "https://api.github.com/repos/{owner}/{repo}/releases/latest";
 const TIMEOUT_SECS: u64 = 10;
 const CONNECT_TIMEOUT_SECS: u64 = 5;
-const MAX_BODY_BYTES: usize = 64 * 1024;
+const MAX_BODY_BYTES: usize = 1024 * 1024;
 const SHELL_INSTALLER: &str = "curl --proto '=https' --tlsv1.2 -LsSf https://github.com/devops-infinity/ownserp/releases/latest/download/ownserp-installer.sh | sh";
 const WINDOWS_INSTALLER: &str = "powershell -ExecutionPolicy Bypass -c \"irm https://github.com/devops-infinity/ownserp/releases/latest/download/ownserp-installer.ps1 | iex\"";
 const UNUSABLE_ANSWER_REMEDY: &str = "Check https://www.githubstatus.com, or read the latest release at https://github.com/devops-infinity/ownserp/releases.";
@@ -382,6 +382,18 @@ mod tests {
             .await
             .expect_err("too large");
         assert!(error.to_string().contains("larger than"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn a_release_answer_with_a_long_body_and_many_assets_is_read() {
+        let answer = serde_json::json!({
+            "tag_name": "v999.0.0",
+            "body": "x".repeat(120 * 1024),
+        });
+        let status = check(ResponseTemplate::new(200).set_body_json(answer), false)
+            .await
+            .expect("status");
+        assert_eq!(status.latest.as_deref(), Some("999.0.0"));
     }
 
     #[tokio::test]

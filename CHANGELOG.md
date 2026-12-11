@@ -38,6 +38,7 @@ The minimum supported Rust version is 1.94. Raising it is recorded in this file 
 
 ### Fixed
 
+- `ownserp update` reads the latest release answer up to 1 MiB, because the real answer is about 120 KB and the old 64 KiB cap made every check fail.
 - A paid search whose answer cannot be measured after it arrives still writes its ledger row.
 - A process with no session budget refuses a paid call during a ledger fault when another process on the same ledger has a budget, instead of running it without a claim.
 - A keyed call that panics no longer leaves its `runOnceKey` stuck as in flight.
