@@ -6,8 +6,8 @@ mod recovery;
 mod research;
 pub(crate) mod specs;
 
-pub(crate) use call::error_body;
 pub use call::{ToolContext, call};
+pub(crate) use call::{check_arguments, error_body};
 pub(crate) use recovery::drop_refused_calls;
 
 use std::sync::Arc;

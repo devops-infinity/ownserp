@@ -1081,6 +1081,20 @@ impl OwnserpHandler {
         arguments: Option<Map<String, Value>>,
         span_id: Option<String>,
     ) -> TaskStart {
+        if let Err(error) = tools::check_arguments(&name, arguments.as_ref()) {
+            let started = Instant::now();
+            record_call(
+                &identity,
+                &name,
+                arguments.as_ref(),
+                error.code(),
+                started,
+                span_id.as_deref(),
+            );
+            let refused = self.refused_result(identity.caller(), &name, arguments.as_ref(), &error);
+            let answered = echo_trace(&identity, span_id.as_deref(), refused);
+            return TaskStart::Answered(Box::new(answered.into()));
+        }
         let ticket = match self.screen(&identity, &name, arguments.as_ref(), span_id.as_deref()) {
             Screened::Run(ticket) => ticket,
             Screened::Answered(call_result) => {
@@ -2149,6 +2163,32 @@ mod tests {
             None,
         ));
         assert_eq!(code_of(&in_flight), Some("ownserp.run_once_in_flight"));
+        assert_eq!(handler.task_counts(), (0, 0));
+    }
+
+    #[tokio::test]
+    async fn a_task_call_with_bad_arguments_answers_now_and_starts_no_task() {
+        let (handler, _scratch) = handler_at("task-bad-arguments", "http://127.0.0.1:9");
+        for (tool, arguments) in [
+            (
+                "resolve",
+                serde_json::json!({"links": ["https://example.org/page"]}),
+            ),
+            ("scrape", serde_json::json!({"url": "not a url"})),
+            ("research", serde_json::json!({"notAnArgument": 1})),
+            (
+                "batch",
+                serde_json::json!({"kind": "search", "queries": [{"q": 5}]}),
+            ),
+        ] {
+            let identity = CallIdentity::rest().with_caller(Some("reader"));
+            let Value::Object(arguments) = arguments else {
+                panic!("arguments are an object");
+            };
+            let refused =
+                answered(handler.start_task(identity, tool.to_owned(), Some(arguments), None));
+            assert_eq!(code_of(&refused), Some("ownserp.bad_request"), "{tool}");
+        }
         assert_eq!(handler.task_counts(), (0, 0));
     }
 

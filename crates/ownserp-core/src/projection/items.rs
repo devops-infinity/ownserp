@@ -111,15 +111,15 @@ pub(crate) fn places(raw: &Value, preset: Preset) -> (Vec<PlaceItem>, bool) {
             rating_count: unless_minimal(preset, || count_field(value, "ratingCount")),
             kind: unless_minimal(preset, || text_field(value, "type")),
             price_level: unless_minimal(preset, || text_field(value, "priceLevel")),
-            place_id: unless_minimal(preset, || text_field(value, "placeId")),
-            fid: unless_minimal(preset, || text_field(value, "fid")),
+            place_id: text_field(value, "placeId"),
+            fid: text_field(value, "fid"),
             opening_hours: full_only(preset, || sanitized_non_null(value, "openingHours")),
             thumbnail_url: full_only(preset, || text_field(value, "thumbnailUrl")),
             phone: unless_minimal(preset, || {
                 text_field(value, "phone").or_else(|| text_field(value, "phoneNumber"))
             }),
             website: unless_minimal(preset, || text_field(value, "website")),
-            cid: unless_minimal(preset, || text_field(value, "cid")),
+            cid: text_field(value, "cid"),
             category: full_only(preset, || text_field(value, "category")),
             description,
             types: full_only(preset, || text_array(value, "types")),
@@ -664,6 +664,11 @@ mod tests {
         let place = places_min.first().expect("place");
         assert!(place.phone.is_none());
         assert_eq!(place.address.as_deref(), Some("a"));
+        assert_eq!(
+            place.cid.as_deref(),
+            Some("c"),
+            "reviews needs the place id"
+        );
     }
 
     #[test]

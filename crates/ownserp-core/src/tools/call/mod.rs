@@ -22,7 +22,10 @@ use crate::cost::Endpoint;
 use crate::error::{Error, Result};
 use crate::ledger::Ledger;
 use crate::text;
-use crate::tools::args::{AutocompleteArgs, LensArgs, PlainSearchArgs, ScrapeArgs, SearchArgs};
+use crate::tools::args::{
+    AutocompleteArgs, BatchArgs, LensArgs, LocationsArgs, PlainSearchArgs, ResearchArgs,
+    ResolveArgs, ReviewsArgs, ScrapeArgs, SearchArgs, StatusArgs, UsageArgs,
+};
 use crate::tools::recovery;
 use crate::tools::specs::{self, ToolKind};
 
@@ -98,13 +101,7 @@ pub async fn call(
     arguments: Option<&Map<String, Value>>,
     cancellation: &CancellationToken,
 ) -> CallToolResult {
-    let stripped = arguments
-        .filter(|given| given.contains_key(crate::tools::RUN_ONCE_KEY))
-        .map(|given| {
-            let mut copy = given.clone();
-            copy.remove(crate::tools::RUN_ONCE_KEY);
-            copy
-        });
+    let stripped = without_run_once_key(arguments);
     let arguments = stripped.as_ref().or(arguments);
     match dispatch(ctx, tool_name, arguments, cancellation).await {
         Ok(result) => result,
@@ -183,6 +180,7 @@ async fn dispatch(
             switch,
         });
     }
+    check_spec_arguments(spec, arguments)?;
     record::check_caller_day(ctx, spec.name, arguments).await?;
     let deadline = Instant::now().checked_add(spec.call_deadline(&ctx.settings));
     match spec.kind {
@@ -210,15 +208,12 @@ async fn dispatch(
             search::reviews(ctx, args, cancellation).await
         }
         ToolKind::Lens => {
-            let args: LensArgs = parse(arguments)?;
-            args.body()?;
+            let args = parse(arguments)?;
             require_key_for(ctx, spec)?;
             search::lens(ctx, args, cancellation).await
         }
         ToolKind::Scrape => {
-            let args: ScrapeArgs = parse(arguments)?;
-            args.body()?;
-            args.window()?;
+            let args = parse(arguments)?;
             require_key_for(ctx, spec)?;
             pages::scrape(ctx, args, cancellation).await
         }
@@ -233,7 +228,6 @@ async fn dispatch(
             pages::resolve(ctx, args, cancellation).await
         }
         ToolKind::Batch => {
-            batch::reject_oversized_queries(arguments)?;
             let args = parse(arguments)?;
             require_key_for(ctx, spec)?;
             batch::batch(ctx, args, cancellation).await
@@ -254,6 +248,70 @@ async fn dispatch(
             account::usage(ctx, args, cancellation).await
         }
     }
+}
+
+pub(crate) fn check_arguments(name: &str, arguments: Option<&Map<String, Value>>) -> Result<()> {
+    let stripped = without_run_once_key(arguments);
+    let arguments = stripped.as_ref().or(arguments);
+    specs::find(name).map_or(Ok(()), |spec| check_spec_arguments(spec, arguments))
+}
+
+fn without_run_once_key(arguments: Option<&Map<String, Value>>) -> Option<Map<String, Value>> {
+    arguments
+        .filter(|given| given.contains_key(crate::tools::RUN_ONCE_KEY))
+        .map(|given| {
+            let mut copy = given.clone();
+            copy.remove(crate::tools::RUN_ONCE_KEY);
+            copy
+        })
+}
+
+fn check_spec_arguments(
+    spec: &specs::ToolSpec,
+    arguments: Option<&Map<String, Value>>,
+) -> Result<()> {
+    match spec.kind {
+        ToolKind::Search if spec.takes_query_operators() => {
+            parse::<SearchArgs>(arguments)?;
+        }
+        ToolKind::Search => {
+            parse::<PlainSearchArgs>(arguments)?;
+        }
+        ToolKind::Autocomplete => {
+            parse::<AutocompleteArgs>(arguments)?;
+        }
+        ToolKind::Reviews => {
+            parse::<ReviewsArgs>(arguments)?;
+        }
+        ToolKind::Lens => {
+            parse::<LensArgs>(arguments)?.body()?;
+        }
+        ToolKind::Scrape => {
+            let args = parse::<ScrapeArgs>(arguments)?;
+            args.body()?;
+            args.window()?;
+        }
+        ToolKind::Locations => {
+            parse::<LocationsArgs>(arguments)?;
+        }
+        ToolKind::Resolve => {
+            parse::<ResolveArgs>(arguments)?.body()?;
+        }
+        ToolKind::Batch => {
+            batch::reject_oversized_queries(arguments)?;
+            parse::<BatchArgs>(arguments)?;
+        }
+        ToolKind::Research => {
+            parse::<ResearchArgs>(arguments)?;
+        }
+        ToolKind::Status => {
+            parse::<StatusArgs>(arguments)?;
+        }
+        ToolKind::Usage => {
+            parse::<UsageArgs>(arguments)?;
+        }
+    }
+    Ok(())
 }
 
 fn require_key_for(ctx: &ToolContext, spec: &specs::ToolSpec) -> Result<()> {
@@ -686,6 +744,10 @@ mod tests {
                 serde_json::json!({"url": "https://example.org", "maxChars": 0}),
             ),
             ("lens", serde_json::json!({"url": "not a url"})),
+            (
+                "resolve",
+                serde_json::json!({"links": ["https://example.org/page"]}),
+            ),
         ] {
             let refused = call_once(&ctx, tool, arguments).await;
             assert_eq!(
