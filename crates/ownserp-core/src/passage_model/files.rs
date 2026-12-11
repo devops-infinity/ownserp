@@ -5,7 +5,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use sha2::{Digest, Sha256};
 
 use crate::error::{Error, Result, code, io};
-use crate::ledger::{no_follow, sync_dir};
+use crate::file_safety::{create_private_dir, no_follow, sync_dir};
 use crate::stale_files::{is_temporary_of, remove_stale_files, temporary_name};
 
 const MODEL_REPOSITORY_URL: &str =
@@ -115,7 +115,8 @@ pub fn remove_stale_passage_model_downloads(directory: &Path) {
 
 pub(super) fn remove_stale_temporaries(directory: &Path, files: &[ModelFile], now: SystemTime) {
     remove_stale_files(directory, now, STALE_TEMPORARY_AGE, |name| {
-        files.iter().any(|file| is_temporary_of(name, file.name))
+        is_temporary_of(name, REVISION_FILE)
+            || files.iter().any(|file| is_temporary_of(name, file.name))
     });
 }
 
@@ -218,8 +219,9 @@ fn recorded_revision(directory: &Path) -> Option<String> {
 }
 
 fn record_revision(directory: &Path, revision: &str) -> Result<()> {
+    let temporary = TemporaryFile::new(directory.join(temporary_name(REVISION_FILE, stamp())));
     let mut options = std::fs::OpenOptions::new();
-    options.write(true).create(true).truncate(true);
+    options.write(true).create_new(true);
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
@@ -227,14 +229,24 @@ fn record_revision(directory: &Path, revision: &str) -> Result<()> {
     }
     no_follow(&mut options);
     let mut output = options
-        .open(directory.join(REVISION_FILE))
+        .open(temporary.path())
         .map_err(io(RECORDING_REVISION))?;
     output
         .write_all(revision.as_bytes())
         .and_then(|()| output.sync_all())
         .map_err(io(RECORDING_REVISION))?;
+    drop(output);
+    std::fs::rename(temporary.path(), directory.join(REVISION_FILE))
+        .map_err(io(RECORDING_REVISION))?;
+    temporary.keep();
     sync_dir(directory);
     Ok(())
+}
+
+fn stamp() -> u128 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |elapsed| elapsed.as_nanos())
 }
 
 pub(super) fn plan_of(directory: &Path, files: &[ModelFile]) -> Vec<PassageModelFileReport> {
@@ -280,7 +292,7 @@ pub(super) async fn sync_files(
     files: &[ModelFile],
     revision: &str,
 ) -> Result<Vec<PassageModelFileReport>> {
-    create_private_directory(directory)?;
+    create_private_dir(directory).map_err(io("creating the passage model folder"))?;
     remove_stale_temporaries(directory, files, SystemTime::now());
     let mut reports = Vec::with_capacity(files.len());
     for file in files {
@@ -293,19 +305,6 @@ pub(super) async fn sync_files(
     }
     record_revision(directory, revision)?;
     Ok(reports)
-}
-
-fn create_private_directory(directory: &Path) -> Result<()> {
-    let mut builder = std::fs::DirBuilder::new();
-    builder.recursive(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::DirBuilderExt;
-        builder.mode(0o700);
-    }
-    builder
-        .create(directory)
-        .map_err(io("creating the passage model folder"))
 }
 
 async fn download(
@@ -329,10 +328,7 @@ async fn download(
     {
         return Err(larger_than_pinned(file));
     }
-    let stamp = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |elapsed| elapsed.as_nanos());
-    let temporary = TemporaryFile::new(directory.join(temporary_name(file.name, stamp)));
+    let temporary = TemporaryFile::new(directory.join(temporary_name(file.name, stamp())));
     save_verified(&mut response, temporary.path(), file).await?;
     std::fs::rename(temporary.path(), directory.join(file.name)).map_err(io(WRITING))?;
     temporary.keep();
@@ -422,5 +418,31 @@ fn refused(message: String) -> Error {
         code: code::UPSTREAM_FAILED,
         message: format!("the passage model download was refused: {message}"),
         remedy: RESYNC_REMEDY,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::scratch_dir::ScratchDir;
+
+    #[test]
+    fn a_revision_written_over_an_older_one_holds_exactly_the_new_revision() {
+        let folder = ScratchDir::new("passage-record-revision");
+        std::fs::write(
+            folder.join(REVISION_FILE),
+            "an-older-and-much-longer-revision",
+        )
+        .expect("older revision");
+        record_revision(&folder, "new").expect("record");
+        assert_eq!(
+            std::fs::read_to_string(folder.join(REVISION_FILE)).expect("revision"),
+            "new"
+        );
+        let names: Vec<std::ffi::OsString> = std::fs::read_dir(folder.path())
+            .expect("folder")
+            .map(|entry| entry.expect("entry").file_name())
+            .collect();
+        assert_eq!(names, [REVISION_FILE]);
     }
 }

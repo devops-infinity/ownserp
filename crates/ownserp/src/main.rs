@@ -9,9 +9,12 @@ mod config;
 mod doctor;
 mod eval;
 mod exit;
+mod help_text;
 mod logging;
 mod man;
+mod mcp_client;
 mod mcp_config;
+mod mcp_write;
 mod output;
 mod passage_model;
 mod runtime;
@@ -20,8 +23,10 @@ mod sbom;
 mod scratch;
 mod serve;
 mod skill;
+mod skill_state;
 mod token;
 mod tool;
+mod tool_flags;
 mod update;
 
 fn main() -> ExitCode {
@@ -71,7 +76,11 @@ fn run(invocation: cli::Invocation) -> anyhow::Result<()> {
     if reads_settings(&parsed.command) {
         output::warn_removed_variables();
     }
-    match parsed.command {
+    run_builtin(parsed.command)
+}
+
+fn run_builtin(command: cli::Command) -> anyhow::Result<()> {
+    match command {
         cli::Command::Serve(args) => serve::run(args),
         cli::Command::Tools(args) => tool::list(args),
         cli::Command::Eval(args) => eval::run(args),
@@ -90,15 +99,22 @@ fn run(invocation: cli::Invocation) -> anyhow::Result<()> {
 }
 
 fn reads_settings(command: &cli::Command) -> bool {
-    matches!(
-        command,
+    match command {
         cli::Command::Serve(_)
-            | cli::Command::Tools(_)
-            | cli::Command::Eval(_)
-            | cli::Command::Config(_)
-            | cli::Command::Audit(_)
-            | cli::Command::Token(_)
-    )
+        | cli::Command::Tools(_)
+        | cli::Command::Eval(_)
+        | cli::Command::Config(_)
+        | cli::Command::Audit(_)
+        | cli::Command::Token(_) => true,
+        cli::Command::Doctor(_)
+        | cli::Command::Update { .. }
+        | cli::Command::Completions { .. }
+        | cli::Command::Man { .. }
+        | cli::Command::Skill(_)
+        | cli::Command::Sbom(_)
+        | cli::Command::McpConfig(_)
+        | cli::Command::PassageModel(_) => false,
+    }
 }
 
 #[cfg(test)]

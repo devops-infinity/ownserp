@@ -29,7 +29,20 @@ pub(crate) async fn read_body_capped(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use wiremock::{Mock, MockServer, ResponseTemplate, matchers::method};
+
+    async fn get(url: &str) -> Response {
+        reqwest::Client::builder()
+            .tls_backend_preconfigured(crate::client::tls_client_config().expect("tls"))
+            .no_proxy()
+            .build()
+            .expect("client")
+            .get(url)
+            .send()
+            .await
+            .expect("response")
+    }
 
     async fn read(body: &str, cap: usize) -> CappedBody {
         let server = MockServer::start().await;
@@ -37,16 +50,51 @@ mod tests {
             .respond_with(ResponseTemplate::new(200).set_body_string(body))
             .mount(&server)
             .await;
-        let response = reqwest::Client::builder()
-            .tls_backend_preconfigured(crate::client::tls_client_config().expect("tls"))
-            .no_proxy()
-            .build()
-            .expect("client")
-            .get(server.uri())
-            .send()
+        read_body_capped(get(&server.uri()).await, cap)
+            .await
+            .expect("body")
+    }
+
+    async fn serve_chunked_once(
+        listener: tokio::net::TcpListener,
+        chunks: &'static [&'static str],
+    ) {
+        let (mut stream, _) = listener.accept().await.expect("accept");
+        let mut request = Vec::new();
+        let mut buffer = [0u8; 1024];
+        while !request.windows(4).any(|window| window == b"\r\n\r\n") {
+            let read = stream.read(&mut buffer).await.expect("request");
+            assert!(read > 0, "the client closed before its request ended");
+            request.extend_from_slice(buffer.get(..read).expect("read length"));
+        }
+        let body: String = chunks
+            .iter()
+            .map(|chunk| format!("{:x}\r\n{chunk}\r\n", chunk.len()))
+            .collect();
+        let response = format!(
+            "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n{body}0\r\n\r\n"
+        );
+        stream
+            .write_all(response.as_bytes())
             .await
             .expect("response");
-        read_body_capped(response, cap).await.expect("body")
+        let _ = stream.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn a_chunked_body_with_no_length_that_grows_past_the_cap_overran() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let address = listener.local_addr().expect("address");
+        let server = tokio::spawn(serve_chunked_once(listener, &["abcd", "efgh"]));
+        let response = get(&format!("http://{address}/")).await;
+        assert_eq!(response.content_length(), None);
+        assert_eq!(
+            read_body_capped(response, 6).await.expect("body"),
+            CappedBody::Overran
+        );
+        server.await.expect("server");
     }
 
     #[tokio::test]

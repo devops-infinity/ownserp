@@ -3,12 +3,13 @@
     clippy::unwrap_used,
     clippy::expect_used,
     clippy::panic,
-    clippy::indexing_slicing
+    clippy::indexing_slicing,
+    reason = "a test fails loudly on any value it did not expect"
 )]
 
 mod common;
 
-use common::{ScratchDir, write_rows};
+use common::{ScratchDir, ledger_record, write_rows};
 use ownserp_core::{Ledger, LedgerState, remove, rotate, verify};
 
 #[test]
@@ -183,4 +184,32 @@ fn remove_refuses_while_another_process_holds_the_ledger_lock() {
     let (removed, failed) = remove(&dir);
     assert!(failed.is_none(), "{failed:?}");
     assert_eq!(removed, vec![dir.join("args.key"), path]);
+}
+
+#[test]
+fn a_chain_with_rows_before_and_after_the_caller_field_verifies() {
+    let dir = ScratchDir::new("ledger-files-caller");
+    let path = dir.join("calls.jsonl");
+    write_rows(&path, 2);
+    let ledger = Ledger::open(&path).expect("ledger");
+    let mut called = ledger_record("search");
+    called.caller = Some("alpha".to_owned());
+    let row = ledger.append(called).expect("a row with a caller");
+    assert_eq!(row.seq, 3);
+    drop(ledger);
+    assert_eq!(verify(&path).expect("the mixed chain verifies"), 3);
+    let text = std::fs::read_to_string(&path).expect("read");
+    let lines: Vec<&str> = text.lines().collect();
+    assert_eq!(lines.len(), 3);
+    assert!(
+        lines[..2].iter().all(|line| !line.contains("\"caller\"")),
+        "rows with no caller store no caller field: {text}"
+    );
+    assert!(lines[2].contains(r#""caller":"alpha""#), "{text}");
+    let edited = text.replace(r#""caller":"alpha""#, r#""caller":"beta""#);
+    std::fs::write(&path, edited).expect("edit the caller");
+    assert!(
+        verify(&path).is_err(),
+        "the hash chain covers the caller, so an edited caller fails verification"
+    );
 }

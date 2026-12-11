@@ -51,6 +51,11 @@ class StubRequestHandler(http.server.BaseHTTPRequestHandler):
             self.send_body(404, "{}")
         elif self.path == "/v1/skill" and MODE == "noskill":
             self.send_body(404, "{}")
+        elif self.path.startswith("/v1/tasks/") and self.authorized():
+            if MODE == "taskfound":
+                self.send_body(200, json.dumps({"taskId": self.path.rsplit("/", 1)[-1], "status": "working"}))
+            else:
+                self.send_body(404, json.dumps({"status": 404, "code": "ownserp.bad_request", "remedy": "start the call again"}))
         elif self.path in ("/metrics", "/v1/tools", "/v1/usage", "/v1/openapi.json", "/v1/capabilities", "/v1/skill"):
             if self.authorized():
                 self.send_body(200, "ok", "text/plain")
@@ -116,6 +121,8 @@ PYSERVER
 	[[ "$output" == *"POST to /v1/status"* ]]
 	[[ "$output" == *"ownserp.upstream_failed"* ]]
 	[[ "$output" == *"only to a loopback host or a private IP"* ]]
+	[[ "$output" == *"/v1/tasks/<random id>"* ]]
+	[[ "$output" == *"exits 2 before it probes anything"* ]]
 	[[ "$output" == *"Exit codes:"* ]]
 }
 
@@ -202,17 +209,17 @@ CURL
 }
 
 @test "smoke says which probe failed when nothing listens" {
-	run "$REPO/tools/smoke.sh" http://127.0.0.1:1
+	OWNSERP_BEARER_TOKENS=smoke:secret run "$REPO/tools/smoke.sh" http://127.0.0.1:1
 	[ "$status" -eq 1 ]
 	[[ "$output" == *"healthz failed against http://127.0.0.1:1"* ]]
 }
 
 @test "smoke keeps the first line of the curl error in the failure message" {
-	run "$REPO/tools/smoke.sh" http://127.0.0.1:1
+	OWNSERP_BEARER_TOKENS=smoke:secret run "$REPO/tools/smoke.sh" http://127.0.0.1:1
 	[ "$status" -eq 1 ]
 	[[ "$output" == *"healthz failed against http://127.0.0.1:1: curl: ("* ]]
 	start_server ok
-	run "$REPO/tools/smoke.sh" "$BASE_URL"
+	OWNSERP_BEARER_TOKENS=smoke:wrong run "$REPO/tools/smoke.sh" "$BASE_URL"
 	[ "$status" -eq 1 ]
 	[[ "$output" == *"metrics failed against $BASE_URL: curl: (22) "*"401"* ]]
 }
@@ -245,9 +252,21 @@ CURL
 	[ "$status" -eq 0 ]
 }
 
-@test "smoke fails when the server wants a token and none is set" {
+@test "smoke exits 2 before any probe when no token is set and names the command that creates one" {
 	start_server ok
 	run "$REPO/tools/smoke.sh" "$BASE_URL"
+	[ "$status" -eq 2 ]
+	[[ "$output" == *"no bearer token is set"* ]]
+	[[ "$output" == *"ownserp token create <name>"* ]]
+	[[ "$output" != *"healthz"* ]]
+	OWNSERP_BEARER_TOKEN=" " run "$REPO/tools/smoke.sh" "$BASE_URL"
+	[ "$status" -eq 1 ]
+	[[ "$output" == *"OWNSERP_BEARER_TOKEN holds an empty token"* ]]
+}
+
+@test "smoke fails at metrics when the server refuses the token" {
+	start_server ok
+	OWNSERP_BEARER_TOKENS=smoke:wrong run "$REPO/tools/smoke.sh" "$BASE_URL"
 	[ "$status" -eq 1 ]
 	[[ "$output" == *"[SUCCESS] readyz"* ]]
 	[[ "$output" == *"metrics failed against $BASE_URL"* ]]
@@ -256,7 +275,7 @@ CURL
 
 @test "smoke prints the first 400 bytes of the body of a failed probe" {
 	start_server ok
-	run "$REPO/tools/smoke.sh" "$BASE_URL"
+	OWNSERP_BEARER_TOKENS=smoke:wrong run "$REPO/tools/smoke.sh" "$BASE_URL"
 	[ "$status" -eq 1 ]
 	[[ "$output" == *"the server answered: {\"remedy\": \"send the bearer token from your token file"* ]]
 	local filler
@@ -427,5 +446,21 @@ PYTHON
 	OWNSERP_BEARER_TOKENS=smoke:secret run "$REPO/tools/smoke.sh" "$BASE_URL"
 	[ "$status" -eq 1 ]
 	[[ "$output" == *"the status answer is not JSON"* ]]
+	[[ "$output" != *"smoke test passed"* ]]
+}
+
+@test "smoke reads a random task id and passes on the unknown-task problem" {
+	start_server ok
+	OWNSERP_BEARER_TOKENS=smoke:secret run "$REPO/tools/smoke.sh" "$BASE_URL"
+	[ "$status" -eq 0 ]
+	[[ "$output" == *"[SUCCESS] unknown task"* ]]
+}
+
+@test "smoke fails the task probe when an unknown task does not answer the 404 problem" {
+	start_server taskfound
+	OWNSERP_BEARER_TOKENS=smoke:secret run "$REPO/tools/smoke.sh" "$BASE_URL"
+	[ "$status" -eq 1 ]
+	[[ "$output" == *"the unknown task answer is HTTP 200"* ]]
+	[[ "$output" == *"an unknown task answered HTTP 200, not a 404 problem with ownserp.bad_request, from $BASE_URL"* ]]
 	[[ "$output" != *"smoke test passed"* ]]
 }

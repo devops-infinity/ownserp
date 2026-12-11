@@ -2,22 +2,22 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use rmcp::model::CallToolResult;
-use serde::Serialize;
 use serde_json::Value;
 use tokio_util::sync::CancellationToken;
 
 use super::ToolContext;
 use super::record::{
     Attempt, Payload, answer_clipped, append_call_or_log, args_hash, cost_info, deliver,
-    kept_or_recorded, measure, placeholder_cost, recorded, reported_credits, reserve_budget,
+    hold_caller_call, kept_or_recorded, measure, recorded, reported_credits, reserve_budget,
     shaped,
 };
+use super::search_shaping::{DateShaping, Projection, project, result_count, shape_dates};
 use crate::cache::{CachedBody, Joined};
 use crate::cost::Endpoint;
-use crate::error::{Error, Result};
+use crate::error::Result;
 use crate::ledger::{CallRecord, CallStatus, Reservation};
-use crate::projection::{self, MAX_RESULT_BYTES, SearchSections};
-use crate::response::{Envelope, ListOutput, Note, note, note_clauses};
+use crate::projection::{self, MAX_RESULT_BYTES};
+use crate::response::{Note, note, note_clauses};
 use crate::text;
 use crate::tools::args::{
     DEFAULT_RESULT_COUNT, LensArgs, MAX_PAGE_TOKEN_CHARS, PresentedArgs, ReviewsArgs, SearchArgs,
@@ -52,13 +52,6 @@ struct SearchPlan {
     paging: Option<Paging>,
     default_window: Option<String>,
     dates: DateShaping,
-}
-
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-struct DateShaping {
-    newest_first: bool,
-    after: Option<String>,
-    before: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -133,56 +126,6 @@ fn next_page_note(tool: &str, paging: Paging, result_count: usize) -> Option<Not
             ),
         )
     })
-}
-
-fn shape_dates(envelope: &mut Value, dates: &DateShaping, now: u64) -> Vec<Note> {
-    let Some(results) = envelope.get_mut("results").and_then(Value::as_array_mut) else {
-        return Vec::new();
-    };
-    let age_of = |item: &Value| {
-        item.get("date")
-            .and_then(Value::as_str)
-            .and_then(|date| crate::eval::age_days(date, now))
-    };
-    let mut notes = Vec::new();
-    let oldest = dates
-        .after
-        .as_deref()
-        .and_then(|date| crate::eval::age_days(date, now));
-    let newest = dates
-        .before
-        .as_deref()
-        .and_then(|date| crate::eval::age_days(date, now));
-    if oldest.is_some() || newest.is_some() {
-        let before = results.len();
-        results.retain(|item| {
-            age_of(item).is_none_or(|age| {
-                oldest.is_none_or(|limit| age <= limit) && newest.is_none_or(|limit| age >= limit)
-            })
-        });
-        let dropped = before.saturating_sub(results.len());
-        if dropped > 0 {
-            notes.push(Note::new(
-                note::DATE_FILTERED,
-                format!(
-                    "{dropped} results dated outside publishedAfter and publishedBefore were dropped; undated results were kept"
-                ),
-                "widen publishedAfter or publishedBefore to see them, and check the date on each page you cite",
-            ));
-        }
-    }
-    if dates.newest_first {
-        if results.iter().any(|item| age_of(item).is_some()) {
-            results.sort_by_key(|item| (age_of(item).is_none(), age_of(item)));
-        } else if !results.is_empty() {
-            notes.push(Note::new(
-                note::SORT_WITHOUT_DATES,
-                "no result on this page carries a date, so it keeps Google's order",
-                "call news for dated stories, or read the date on each page",
-            ));
-        }
-    }
-    notes
 }
 
 const GOOGLE_QUERY_WORDS: usize = 32;
@@ -324,20 +267,20 @@ struct Fetched {
 }
 
 impl Fetched {
-    fn shared(answer: CachedBody, age: u64) -> Self {
+    fn shared(answer: CachedBody, age: u64, hold: Option<Reservation>) -> Self {
         Self {
             raw: answer.body,
             raw_bytes: answer.bytes,
             cache_age: Some(age),
-            reservation: None,
+            reservation: hold,
             joined: false,
         }
     }
 
-    fn joined(answer: CachedBody) -> Self {
+    fn joined(answer: CachedBody, hold: Option<Reservation>) -> Self {
         Self {
             joined: true,
-            ..Self::shared(answer, 0)
+            ..Self::shared(answer, 0, hold)
         }
     }
 }
@@ -491,15 +434,17 @@ async fn fetch_or_join(
     let cacheable = plan.cache == CachePolicy::Use;
     let key = cache_key(attempt.tool, attempt.args_hash);
     if cacheable && let Some((answer, age)) = ctx.cache.get(&key) {
-        return Ok(Fetched::shared(answer, age));
+        return Ok(Fetched::shared(answer, age, hold_caller_call(ctx).await?));
     }
     let lead = match ctx.cache.join_flight(&key, cancellation).await? {
-        Joined::Shared(answer) => return Ok(Fetched::joined(answer)),
+        Joined::Shared(answer) => {
+            return Ok(Fetched::joined(answer, hold_caller_call(ctx).await?));
+        }
         Joined::Lead(lead) => lead,
     };
     if cacheable && let Some((answer, age)) = ctx.cache.get(&key) {
         lead.finish(&answer);
-        return Ok(Fetched::shared(answer, age));
+        return Ok(Fetched::shared(answer, age, hold_caller_call(ctx).await?));
     }
     let mut reservation = reserve_budget(ctx, plan.credits).await?;
     let outcome = ctx
@@ -675,146 +620,6 @@ fn adopt_resolution(
     }
 }
 
-pub(super) struct Projection {
-    pub(super) envelope: Value,
-    result_count: usize,
-    top_title: Option<String>,
-    next_token: Option<String>,
-}
-
-struct Shaped {
-    envelope: Value,
-    result_count: usize,
-    top_title: Option<String>,
-    cut: bool,
-}
-
-pub(super) fn project(endpoint: Endpoint, raw: &Value, preset: Preset) -> Result<Projection> {
-    // Only a web search shows these, so only a web search may be marked as shortened by them.
-    let sections = if endpoint == Endpoint::Search {
-        projection::search_sections(raw, preset)
-    } else {
-        SearchSections::default()
-    };
-    let truncated = sections.truncated;
-    let shaped = shape(endpoint, raw, preset, sections)?;
-    let next_token = raw
-        .get("nextPageToken")
-        .and_then(Value::as_str)
-        .map(text::sanitize);
-    let mut envelope = shaped.envelope;
-    if preset == Preset::Full {
-        projection::add_unmapped_fields(endpoint, raw, &mut envelope);
-    }
-    if preset != Preset::Minimal
-        && let Some(note) = raw.get("searchInformation").filter(|note| note.is_object())
-        && let Some(object) = envelope.as_object_mut()
-    {
-        object.insert(
-            "searchInformation".to_owned(),
-            projection::sanitize_value(note),
-        );
-    }
-    if let Some(token) = &next_token
-        && let Some(object) = envelope.as_object_mut()
-    {
-        object.insert("nextPageToken".to_owned(), Value::String(token.clone()));
-    }
-    if (truncated || shaped.cut)
-        && let Some(object) = envelope.as_object_mut()
-    {
-        object.insert("truncated".to_owned(), Value::Bool(true));
-    }
-    Ok(Projection {
-        envelope,
-        result_count: shaped.result_count,
-        top_title: shaped.top_title,
-        next_token,
-    })
-}
-
-fn shape(
-    endpoint: Endpoint,
-    raw: &Value,
-    preset: Preset,
-    sections: SearchSections,
-) -> Result<Shaped> {
-    match endpoint {
-        Endpoint::Search => {
-            let (items, cut) = projection::organic(raw, preset);
-            let top_title = items.first().and_then(|item| item.title.clone());
-            let envelope = with_sections(Envelope::new(items, placeholder_cost()), sections)?;
-            Ok(Shaped {
-                result_count: result_count(&envelope),
-                envelope,
-                top_title,
-                cut,
-            })
-        }
-        Endpoint::Images => list_shape(projection::images(raw, preset), |item| item.title.clone()),
-        Endpoint::News => list_shape(projection::news(raw, preset), |item| item.title.clone()),
-        Endpoint::Places | Endpoint::Maps => {
-            list_shape(projection::places(raw, preset), |item| item.title.clone())
-        }
-        Endpoint::Videos => list_shape(projection::videos(raw, preset), |item| item.title.clone()),
-        Endpoint::Shopping => {
-            list_shape(projection::shopping(raw, preset), |item| item.title.clone())
-        }
-        Endpoint::Scholar => {
-            list_shape(projection::scholar(raw, preset), |item| item.title.clone())
-        }
-        Endpoint::Patents => {
-            list_shape(projection::patents(raw, preset), |item| item.title.clone())
-        }
-        Endpoint::Autocomplete => list_shape((projection::suggestions(raw), false), |item| {
-            Some(item.value.clone())
-        }),
-        Endpoint::Reviews => {
-            list_shape(projection::reviews(raw, preset), |item| item.title.clone())
-        }
-        Endpoint::Lens => list_shape(projection::lens(raw, preset), |item| item.title.clone()),
-        Endpoint::Locations => list_shape((projection::locations(raw), false), |item| {
-            item.canonical_name.clone()
-        }),
-        Endpoint::Scrape | Endpoint::Resolve => Err(Error::InvalidArgs(format!(
-            "{} is not a search family endpoint",
-            endpoint.tool_name()
-        ))),
-    }
-}
-
-fn list_shape<T: Serialize>(
-    (items, cut): (Vec<T>, bool),
-    top_of: impl Fn(&T) -> Option<String>,
-) -> Result<Shaped> {
-    let top_title = items.first().and_then(top_of);
-    let envelope = shaped(&ListOutput::new(items, placeholder_cost()))?;
-    Ok(Shaped {
-        result_count: result_count(&envelope),
-        envelope,
-        top_title,
-        cut,
-    })
-}
-
-fn with_sections<T: Serialize>(envelope: Envelope<T>, sections: SearchSections) -> Result<Value> {
-    let mut envelope = envelope;
-    envelope.knowledge_graph = sections.knowledge_graph;
-    envelope.answer_box = sections.answer_box;
-    envelope.people_also_ask = sections.people_also_ask;
-    envelope.related_searches = sections.related_searches;
-    envelope.search_parameters = sections.search_parameters;
-    envelope.truncated |= sections.truncated;
-    shaped(&envelope)
-}
-
-pub(super) fn result_count(envelope: &Value) -> usize {
-    envelope
-        .get("results")
-        .and_then(Value::as_array)
-        .map_or(0, Vec::len)
-}
-
 fn first_title(envelope: &Value) -> Option<String> {
     envelope
         .get("results")
@@ -891,55 +696,6 @@ mod tests {
         assert!(thin_result_note("search", 9, Some(page), Some("qdr:y"), 1).is_none());
         assert!(thin_result_note("search", 3, Some(page), None, 1).is_none());
         assert!(thin_result_note("autocomplete", 3, None, None, 1).is_none());
-    }
-
-    #[test]
-    fn dates_filter_and_sort_only_what_they_can_prove() {
-        let now = crate::utc::unix_now();
-        let page = || {
-            serde_json::json!({"results": [
-                {"title": "old", "date": "400 days ago"},
-                {"title": "undated"},
-                {"title": "new", "date": "2 days ago"},
-                {"title": "mid", "date": "30 days ago"},
-            ]})
-        };
-        let titles = |envelope: &Value| -> Vec<String> {
-            envelope["results"]
-                .as_array()
-                .map(|items| {
-                    items
-                        .iter()
-                        .filter_map(|item| item["title"].as_str().map(str::to_owned))
-                        .collect()
-                })
-                .unwrap_or_default()
-        };
-        let mut sorted = page();
-        let sort = DateShaping {
-            newest_first: true,
-            ..DateShaping::default()
-        };
-        assert!(shape_dates(&mut sorted, &sort, now).is_empty());
-        assert_eq!(titles(&sorted), ["new", "mid", "old", "undated"]);
-        let mut filtered = page();
-        let window_start = crate::utc::rfc3339(now.saturating_sub(100 * 86_400));
-        let window = DateShaping {
-            after: window_start.get(..10).map(str::to_owned),
-            ..DateShaping::default()
-        };
-        let notes = shape_dates(&mut filtered, &window, now);
-        assert_eq!(titles(&filtered), ["undated", "new", "mid"]);
-        assert_eq!(
-            notes.first().map(|found| found.code.as_str()),
-            Some("date_filtered")
-        );
-        let mut undated = serde_json::json!({"results": [{"title": "a"}]});
-        let notes = shape_dates(&mut undated, &sort, now);
-        assert_eq!(
-            notes.first().map(|found| found.code.as_str()),
-            Some("sort_without_dates")
-        );
     }
 
     #[test]

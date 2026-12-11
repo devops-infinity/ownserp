@@ -4,6 +4,7 @@ use std::time::{Duration, Instant};
 
 pub(super) use crate::error::file_label;
 use crate::error::{Error, Result, io};
+use crate::file_safety::{create_private_dir, lock_down_dir, no_follow, sync_dir};
 
 const LOCK_WAIT_STEP: Duration = Duration::from_millis(10);
 const MAX_RELOADS: u8 = 8;
@@ -44,16 +45,7 @@ pub(super) fn prepare_dir(path: &Path) -> Result<()> {
         return Ok(());
     };
     let existed = parent.exists();
-    let mut builder = std::fs::DirBuilder::new();
-    builder.recursive(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::DirBuilderExt;
-        builder.mode(0o700);
-    }
-    builder
-        .create(parent)
-        .map_err(io("creating the ledger directory"))?;
+    create_private_dir(parent).map_err(io("creating the ledger directory"))?;
     if !existed || parent.starts_with(crate::config::default_data_dir()) {
         lock_down_dir(parent)?;
     }
@@ -64,17 +56,6 @@ pub(super) fn sync_parent_dir(path: &Path) {
     if let Some(parent) = path.parent() {
         sync_dir(parent);
     }
-}
-
-pub(crate) fn sync_dir(dir: &Path) {
-    #[cfg(unix)]
-    {
-        if let Err(error) = File::open(dir).and_then(|handle| handle.sync_all()) {
-            tracing::warn!(%error, path = %dir.display(), "could not sync the directory");
-        }
-    }
-    #[cfg(not(unix))]
-    let _ = dir;
 }
 
 pub(super) fn remove_if_present(path: &Path, context: &'static str) -> Result<bool> {
@@ -89,17 +70,6 @@ pub(super) fn file_len(file: &File) -> Result<u64> {
     file.metadata()
         .map(|metadata| metadata.len())
         .map_err(io("reading the ledger's metadata"))
-}
-
-pub(crate) fn no_follow(options: &mut OpenOptions) {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        // The open must not follow a symlink planted between the check and this call.
-        options.custom_flags(rustix::fs::OFlags::NOFOLLOW.bits().cast_signed());
-    }
-    #[cfg(not(unix))]
-    let _ = options;
 }
 
 fn read_and_write(options: &mut OpenOptions) {
@@ -279,23 +249,6 @@ pub(super) fn ensure_same_file(path: &Path, file: &File) -> Result<()> {
 }
 
 #[cfg(unix)]
-pub(crate) fn lock_down_dir(path: &Path) -> Result<()> {
-    use std::os::unix::fs::PermissionsExt;
-    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700)).map_err(|error| {
-        Error::Ledger(format!(
-            "cannot restrict {} to its owner: {}",
-            file_label(path),
-            error.kind()
-        ))
-    })
-}
-
-#[cfg(not(unix))]
-pub(crate) fn lock_down_dir(_path: &Path) -> Result<()> {
-    Ok(())
-}
-
-#[cfg(unix)]
 pub(super) fn lock_down_file(path: &Path, file: &File) -> Result<()> {
     use std::os::unix::fs::PermissionsExt;
     file.set_permissions(std::fs::Permissions::from_mode(0o600))
@@ -320,17 +273,6 @@ mod tests {
     use crate::ledger::testing::{Releaser, exclusive_holder};
     use crate::ledger::{Ledger, verify};
     use crate::scratch_dir::ScratchDir;
-
-    #[cfg(unix)]
-    #[test]
-    fn a_directory_that_cannot_be_opened_for_sync_is_warned() {
-        let scratch = ScratchDir::new("ledger-sync-open");
-        let absent = scratch.join("absent");
-        let warnings = crate::audit::capture::warnings_during(|| super::sync_dir(&absent));
-        assert_eq!(warnings.len(), 1, "{warnings:?}");
-        assert_eq!(warnings[0]["message"], "could not sync the directory");
-        assert_eq!(warnings[0]["path"], absent.display().to_string());
-    }
 
     #[test]
     fn opening_waits_for_an_exclusive_holder() {

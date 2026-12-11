@@ -12,13 +12,18 @@ Usage: tools/smoke.sh [BASE_URL]
 
 Call a running OwnSERP server (default http://127.0.0.1:8777) and check its
 health routes, its metrics route, the REST tool list, usage report, OpenAPI
-document, capabilities, and agent skill, the MCP handshake, tools/list, and a
-POST to /v1/status, the free tool that reaches Serper. The status probe passes
-on HTTP 200, or on an upstream refusal (ownserp.upstream_failed,
-ownserp.deadline_exceeded, or ownserp.rate_limited), because the server
-answered in its own shape and only Serper failed. It starts no server. When a
-probe fails, the first 400 bytes of the answer are printed, because the server
-puts its remedy there.
+document, capabilities, and agent skill, the MCP handshake, tools/list, a
+POST to /v1/status, the free tool that reaches Serper, and a GET of
+/v1/tasks/<random id>, which must answer a 404 problem with the code
+ownserp.bad_request. The status probe passes on HTTP 200, or on an upstream
+refusal (ownserp.upstream_failed, ownserp.deadline_exceeded, or
+ownserp.rate_limited), because the server answered in its own shape and only
+Serper failed. It starts no server. When a probe fails, the first 400 bytes of
+the answer are printed, because the server puts its remedy there.
+
+The server requires a bearer token on every route but the health routes, so
+the script exits 2 before it probes anything when none of the token settings
+below is set.
 
 A bearer token goes over plain http only to a loopback host or a private IP
 literal (10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 169.254.0.0/16, fc00::/7,
@@ -160,18 +165,20 @@ elif [[ -n "${OWNSERP_BEARER_TOKEN_FILE:-}" ]]; then
 elif [[ -n "${OWNSERP_BEARER_TOKENS:-}" ]]; then
 	TOKEN_SOURCE="OWNSERP_BEARER_TOKENS"
 	TOKEN_ENTRY="$OWNSERP_BEARER_TOKENS"
+else
+	log_line FAILED "no bearer token is set, and the server requires one on every route but the health routes; create one with ownserp token create <name>, then run OWNSERP_BEARER_TOKEN=<token> tools/smoke.sh $BASE"
+	exit 2
 fi
-if [[ -n "$TOKEN_ENTRY" ]]; then
-	BEARER="$(trim "${TOKEN_ENTRY%%,*}")"
-	[[ "$BEARER" == *:* ]] || die "$TOKEN_SOURCE must hold name:token entries"
-	BEARER="${BEARER#*:}"
-	[[ "$BEARER" != *[[:cntrl:]]* ]] || die "$TOKEN_SOURCE holds a control character"
-	if [[ "$BASE" == http://* && $PLAIN_HTTP_ALLOWED -eq 0 ]]; then
-		die "refusing to send a bearer token over plain http to $BASE; use https://, a loopback address, or a private IP literal such as 10.0.0.5 or [fd00::1]"
-	fi
-	BEARER="${BEARER//\\/\\\\}"
-	BEARER="${BEARER//\"/\\\"}"
+BEARER="$(trim "${TOKEN_ENTRY%%,*}")"
+[[ "$BEARER" == *:* ]] || die "$TOKEN_SOURCE must hold name:token entries"
+BEARER="${BEARER#*:}"
+[[ -n "$BEARER" ]] || die "$TOKEN_SOURCE holds an empty token"
+[[ "$BEARER" != *[[:cntrl:]]* ]] || die "$TOKEN_SOURCE holds a control character"
+if [[ "$BASE" == http://* && $PLAIN_HTTP_ALLOWED -eq 0 ]]; then
+	die "refusing to send a bearer token over plain http to $BASE; use https://, a loopback address, or a private IP literal such as 10.0.0.5 or [fd00::1]"
 fi
+BEARER="${BEARER//\\/\\\\}"
+BEARER="${BEARER//\"/\\\"}"
 
 CURL_COMMAND=(curl -q -sS --connect-timeout 3 --max-time 30 --proto '=http,https' --noproxy '*')
 
@@ -180,11 +187,7 @@ curl_public() {
 }
 
 curl_with_token() {
-	if [[ -n "$BEARER" ]]; then
-		"${CURL_COMMAND[@]}" --config <(printf 'header = "Authorization: Bearer %s"\n' "$BEARER") "$@"
-	else
-		"${CURL_COMMAND[@]}" "$@"
-	fi
+	"${CURL_COMMAND[@]}" --config <(printf 'header = "Authorization: Bearer %s"\n' "$BEARER") "$@"
 }
 
 curl_authorized() {
@@ -220,8 +223,9 @@ fail_with_body() {
 INITIALIZE_BODY="$(mktemp)"
 TOOLS_BODY="$(mktemp)"
 STATUS_BODY="$(mktemp)"
+TASK_BODY="$(mktemp)"
 CURL_ERRORS="$(mktemp)"
-trap 'rm -f -- "$INITIALIZE_BODY" "$TOOLS_BODY" "$STATUS_BODY" "$CURL_ERRORS"' EXIT
+trap 'rm -f -- "$INITIALIZE_BODY" "$TOOLS_BODY" "$STATUS_BODY" "$TASK_BODY" "$CURL_ERRORS"' EXIT
 
 check "healthz" curl_public "$BASE/healthz"
 check "startupz" curl_public "$BASE/startupz"
@@ -307,5 +311,26 @@ case "$STATUS_CHECK" in
 *) fail_with_body "$STATUS_BODY" "rest status answered HTTP $STATUS_CODE with neither a status nor an upstream refusal from $BASE" ;;
 esac
 log_line SUCCESS "rest status"
+
+TASK_ID="$(env -u OWNSERP_BEARER_TOKEN -u OWNSERP_BEARER_TOKENS -u OWNSERP_BEARER_TOKEN_FILE python3 -I -c 'import uuid; print(uuid.uuid4())')"
+TASK_CODE="$(curl_with_token -o "$TASK_BODY" -w '%{http_code}' "$BASE/v1/tasks/$TASK_ID" 2>"$CURL_ERRORS")" || {
+	curl_error="$(head -n 1 "$CURL_ERRORS" | tr -c '[:print:]\n' '?')"
+	die "unknown task failed against $BASE${curl_error:+: $curl_error}"
+}
+env -u OWNSERP_BEARER_TOKEN -u OWNSERP_BEARER_TOKENS -u OWNSERP_BEARER_TOKEN_FILE python3 -I - "$TASK_BODY" "$TASK_CODE" <<'PYJSON' || fail_with_body "$TASK_BODY" "an unknown task answered HTTP $TASK_CODE, not a 404 problem with ownserp.bad_request, from $BASE"
+import json
+import sys
+
+try:
+    with open(sys.argv[1], encoding="utf-8") as handle:
+        body = json.load(handle)
+except ValueError:
+    raise SystemExit("the unknown task answer is not JSON")
+if int(sys.argv[2]) != 404:
+    raise SystemExit(f"the unknown task answer is HTTP {sys.argv[2]}")
+if not isinstance(body, dict) or body.get("code") != "ownserp.bad_request":
+    raise SystemExit("the unknown task answer names no ownserp.bad_request code")
+PYJSON
+log_line SUCCESS "unknown task"
 
 log_line SUCCESS "smoke test passed against $BASE"

@@ -8,7 +8,8 @@ use std::time::{Duration, Instant};
 
 use super::chain::{WriteFault, chain_hash};
 use super::reservations::{Claim, RESERVATION_STALE_AFTER, Timing, board_path, unix_millis};
-use super::{CallRecord, CallStatus, LOCK_WAIT_LIMIT, Ledger, LedgerRow, guard};
+use super::{CallRecord, CallStatus, LOCK_WAIT_LIMIT, Ledger, LedgerRow};
+use crate::sync::lock;
 
 pub(super) const SHORT: Timing = Timing {
     refresh_after: Duration::from_millis(50),
@@ -59,7 +60,7 @@ pub(super) fn append_raw(path: &Path, bytes: &[u8]) {
 }
 
 pub(super) fn inject(ledger: &Ledger, fault: WriteFault) {
-    guard(&ledger.inner.faults).push_back(fault);
+    lock(&ledger.inner.faults).push_back(fault);
 }
 
 pub(super) fn record() -> CallRecord {
@@ -84,6 +85,13 @@ pub(super) fn record_cost(credits: u32) -> CallRecord {
     priced
 }
 
+pub(super) fn record_for(caller: &str, credits: u32) -> CallRecord {
+    CallRecord {
+        caller: Some(caller.to_owned()),
+        ..record_cost(credits)
+    }
+}
+
 pub(super) fn row_with(seq: u64, previous: &str, format_version: u64) -> LedgerRow {
     let mut row = LedgerRow {
         seq,
@@ -100,6 +108,7 @@ pub(super) fn row_with(seq: u64, previous: &str, format_version: u64) -> LedgerR
         tokens: 0,
         tokens_saved: 0,
         cache_hit: false,
+        caller: None,
         v: format_version,
         prev: previous.to_owned(),
         hash: String::new(),

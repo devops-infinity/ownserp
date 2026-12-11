@@ -10,7 +10,7 @@ use ownserp_core::{
 
 use crate::cli::{StoreArgs, TokenAction, TokenArgs};
 use crate::exit::{self, CommandExit};
-use crate::output::{emit_lines, print, report, write_output};
+use crate::output::{emit_lines, finish_after_print, print, report, write_output};
 
 const SHOWN_ONCE: &str = "this is the only time the token is shown, because the store keeps only its hash; copy it now into the client's secret store, such as OWNSERP_BEARER_TOKEN";
 const REFUSED_SOON: &str = "a running server refuses it within about one second once it can read the store; ownserp doctor and /metrics show when it cannot";
@@ -201,18 +201,21 @@ fn remove(store_path: &Path, wanted: &str, now: u64, yes: bool) -> anyhow::Resul
         let Some(entry) = store.find(wanted) else {
             return Err(not_found(store_path, wanted));
         };
-        emit_lines(&[format!(
+        let printed = emit_lines(&[format!(
             "would remove token {} ({}), {}",
             entry.name(),
             entry.id(),
             entry.status(now).label()
-        )])?;
+        )]);
         if let Some(warning) = policy_warning(store_path, entry.name()) {
             report(&warning);
         }
-        return Err(CommandExit::usage(
-            "nothing was removed; pass --yes to remove the token listed above",
-        ));
+        return finish_after_print(
+            Err(CommandExit::usage(
+                "nothing was removed; pass --yes to remove the token listed above",
+            )),
+            printed,
+        );
     }
     let removed = ownserp_core::remove_token(store_path, wanted)
         .with_context(|| format!("removing a token from {}", store_path.display()))?;

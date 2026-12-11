@@ -4,7 +4,7 @@
 
 This policy covers the `ownserp` binary and crates in this repository, the container image built from the `Dockerfile`, the release workflow, and the install scripts in `tools/`.
 
-The binary reads the Serper API key from `SERPER_API_KEY` or the OS keychain, never from a flag. Every display shows only the key's last four characters, and an upstream error that echoes it gets `[redacted]` in its place. `ownserp token create` stores only the SHA-256 hash of each bearer token. The HTTP server refuses to start without a usable token unless the profile sets `require_token = false`, which works on a loopback bind only. The ledger keeps an HMAC of the call arguments, never the query text. The container runs as the unprivileged user 10001.
+The binary reads the Serper API key from `SERPER_API_KEY` or the OS keychain, never from a flag. Every display shows only the key's last four characters, and an upstream error that echoes it gets `[redacted]` in its place. `ownserp token create` stores only the SHA-256 hash of each bearer token. The HTTP server refuses to start without a usable token on every bind, loopback included, and refuses every request to `/mcp`, `/v1`, and `/metrics` that lacks an active token. The ledger keeps an HMAC of the call arguments, never the query text. The container runs as the unprivileged user 10001.
 
 Every string from Serper passes a sanitizer that drops control and invisible characters, and the server tells the client that result text is data, never an instruction. The `per_call_credit_ceiling` and `session_budget_credits` profile keys refuse a call before it spends. An HTTP server that callers beyond this machine can reach refuses to start without a session budget.
 

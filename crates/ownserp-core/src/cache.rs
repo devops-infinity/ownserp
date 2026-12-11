@@ -7,6 +7,7 @@ use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 
 use crate::error::{Error, Result};
+use crate::sync::lock;
 
 const ENTRY_OVERHEAD_BYTES: usize = 128;
 pub(crate) const SCRAPE_CACHE_TTL_SECS: u64 = 600;
@@ -34,7 +35,7 @@ pub(crate) struct FlightLead<'a> {
 impl FlightLead<'_> {
     pub(crate) fn finish(mut self, answer: &CachedBody) {
         if let Some(key) = self.key.take()
-            && let Some(sender) = self.cache.lock_flights().remove(&key)
+            && let Some(sender) = lock(&self.cache.flights).remove(&key)
         {
             sender.send_replace(Some(answer.clone()));
         }
@@ -44,7 +45,7 @@ impl FlightLead<'_> {
 impl Drop for FlightLead<'_> {
     fn drop(&mut self) {
         if let Some(key) = self.key.take() {
-            self.cache.lock_flights().remove(&key);
+            lock(&self.cache.flights).remove(&key);
         }
     }
 }
@@ -118,22 +119,8 @@ impl ResponseCache {
         self.ttl > Duration::ZERO
     }
 
-    fn lock(&self) -> std::sync::MutexGuard<'_, CacheState> {
-        match self.state.lock() {
-            Ok(state) => state,
-            Err(poisoned) => poisoned.into_inner(),
-        }
-    }
-
-    fn lock_flights(&self) -> std::sync::MutexGuard<'_, Flights> {
-        match self.flights.lock() {
-            Ok(flights) => flights,
-            Err(poisoned) => poisoned.into_inner(),
-        }
-    }
-
     pub(crate) fn begin_flight(&self, key: &str) -> Flight<'_> {
-        let mut flights = self.lock_flights();
+        let mut flights = lock(&self.flights);
         if let Some(sender) = flights.get(key) {
             return Flight::Follower(FlightWait(sender.subscribe()));
         }
@@ -166,7 +153,7 @@ impl ResponseCache {
         if !self.enabled() {
             return None;
         }
-        let mut state = self.lock();
+        let mut state = lock(&self.state);
         let entry = state.entries.get(key)?;
         let age = entry.stored_at.elapsed();
         if age > self.ttl {
@@ -181,18 +168,13 @@ impl ResponseCache {
 
     #[cfg(test)]
     pub(crate) fn usage(&self) -> (usize, usize) {
-        match self.state.lock() {
-            Ok(state) => (state.entries.len(), state.bytes),
-            Err(_) => (0, 0),
-        }
+        let state = lock(&self.state);
+        (state.entries.len(), state.bytes)
     }
 
     #[cfg(test)]
     pub(crate) fn order_len(&self) -> usize {
-        match self.state.lock() {
-            Ok(state) => state.order.len(),
-            Err(_) => 0,
-        }
+        lock(&self.state).order.len()
     }
 
     pub(crate) fn put(&self, key: String, body: CachedBody) {
@@ -206,7 +188,7 @@ impl ResponseCache {
         if bytes > self.max_bytes {
             return;
         }
-        let mut state = self.lock();
+        let mut state = lock(&self.state);
         if let Some(replaced) = state.entries.remove(&key) {
             state.bytes = state.bytes.saturating_sub(replaced.bytes);
         }

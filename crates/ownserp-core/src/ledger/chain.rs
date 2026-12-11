@@ -5,7 +5,9 @@ use std::path::Path;
 use sha2::{Digest, Sha256};
 
 use crate::error::{Error, Result, io};
+use crate::utc::unix_now;
 
+use super::callers::{CallerBook, Spend};
 use super::file::{FileId, file_identity, file_label, file_len, lock_down_file};
 use super::inner::{Queued, is_abandoned, is_bookkeeping};
 use super::{LedgerRow, Totals, record_credits};
@@ -21,6 +23,7 @@ pub(super) struct Cursor {
     pub(super) last_hash: String,
     pub(super) totals: Totals,
     pub(super) recorded_claims: Vec<String>,
+    pub(super) callers: CallerBook,
 }
 
 impl Cursor {
@@ -31,6 +34,7 @@ impl Cursor {
             last_hash: String::from(GENESIS),
             totals: Totals::default(),
             recorded_claims: Vec::new(),
+            callers: CallerBook::default(),
         }
     }
 
@@ -38,6 +42,14 @@ impl Cursor {
         accumulate(&mut self.totals, row);
         if is_abandoned(&row.tool, &row.status) && !row.args_hash.is_empty() {
             self.recorded_claims.push(row.args_hash.clone());
+        }
+        if let Some(caller) = &row.caller {
+            let spend = Spend {
+                ts_unix: row.ts_unix,
+                credits: u64::from(row.credits_actual.unwrap_or(row.credits_estimated)),
+                call: !is_bookkeeping(&row.tool, &row.status),
+            };
+            self.callers.note(caller, spend, unix_now());
         }
     }
 }
@@ -271,6 +283,7 @@ fn encode_row(queued: &Queued, seq: u64, previous: &str) -> Result<(LedgerRow, S
         tokens: record.tokens,
         tokens_saved: record.tokens_saved,
         cache_hit: record.cache_hit,
+        caller: record.caller.clone(),
         v: LEDGER_VERSION,
         prev: previous.to_owned(),
         hash: String::new(),
@@ -646,6 +659,10 @@ pub(super) fn chain_hash(prev: &str, row: &LedgerRow) -> String {
         payload.push('\u{1f}');
         payload.push_str(&row.v.to_string());
     }
+    if let Some(caller) = &row.caller {
+        payload.push_str("\u{1f}caller:");
+        payload.push_str(caller);
+    }
     let mut hasher = Sha256::new();
     hasher.update(payload.as_bytes());
     hex::encode(hasher.finalize())
@@ -818,6 +835,7 @@ mod tests {
             tokens: 4,
             tokens_saved: 5,
             cache_hit: false,
+            caller: None,
             v: 0,
             prev: GENESIS.to_owned(),
             hash: String::new(),
@@ -833,6 +851,19 @@ mod tests {
             "1d30faa8b2b529fda0ddf6a806454b157eb9e4b6e29fd6f99fc7db85e07b2ee6",
             "a versioned row must cover its version"
         );
+        row.caller = Some("alpha".to_owned());
+        assert_eq!(
+            chain_hash(GENESIS, &row),
+            "42fa8e6e7fe3513207f23b9ab2a34d259f4e90d612ad8666142ff9fcecc1a980",
+            "a row with a caller must cover its caller"
+        );
+        let line = serde_json::to_string(&row).expect("row");
+        assert!(line.contains(r#""caller":"alpha""#), "{line}");
+        row.caller = None;
+        let without = serde_json::to_string(&row).expect("row");
+        assert!(!without.contains("caller"), "{without}");
+        let stored: LedgerRow = serde_json::from_str(&without).expect("a row without a caller");
+        assert_eq!(stored.caller, None);
     }
 
     #[test]

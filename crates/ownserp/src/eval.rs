@@ -2,14 +2,15 @@ use std::sync::{Arc, OnceLock};
 
 use ownserp_core::serde_json::{Value, json};
 use ownserp_core::{
-    CancellationToken, CaseScore, EvalSummary, GoldenCase, Ledger, OwnserpHandler, Settings,
-    ToolContext, stop_signal,
+    CancellationToken, CaseScore, EvalSummary, GoldenCase, OwnserpHandler, Settings, ToolContext,
+    stop_signal,
 };
 
 use crate::cli::EvalArgs;
 use crate::exit::{self, CommandExit};
 use crate::output;
 use crate::runtime;
+use crate::tool::flush_before_exit;
 
 #[derive(Debug)]
 struct Run {
@@ -74,14 +75,6 @@ fn run_cases(handler: &OwnserpHandler, cases: &[GoldenCase]) -> anyhow::Result<R
             stopped_by: stopped_by.get().copied(),
         }
     }))
-}
-
-fn flush_before_exit(ledger: &Ledger) {
-    if let Err(error) = ledger.flush() {
-        output::report(&format!(
-            "warning: the ledger could not be written before exit ({error}); rows still queued may be lost"
-        ));
-    }
 }
 
 fn verdict(

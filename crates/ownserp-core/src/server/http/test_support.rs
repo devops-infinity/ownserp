@@ -25,7 +25,8 @@ use super::{
 use crate::config::Settings;
 use crate::scratch_dir::ScratchDir;
 use crate::server::test_support::test_settings;
-use crate::server::{Metrics, OwnserpHandler, lock};
+use crate::server::{Metrics, OwnserpHandler};
+use crate::sync::lock;
 
 #[derive(Clone)]
 pub(super) struct ManualClock(Arc<std::sync::Mutex<(Instant, u64)>>);
@@ -124,7 +125,6 @@ pub(super) fn state(scratch: &ScratchDir, tokens: &[(&str, &str)]) -> HttpState 
                 .map(|(name, token)| NamedToken::new(name, SecretString::from(*token)))
                 .collect(),
             None,
-            !tokens.is_empty(),
         ),
     )
 }

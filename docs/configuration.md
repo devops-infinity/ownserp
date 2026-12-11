@@ -15,7 +15,10 @@ OwnSERP reads each setting from a command line flag, an environment variable, th
 
 - The profile is `profile.toml` in the config folder. That folder is `$XDG_CONFIG_HOME/ownserp`, else `$HOME/.config/ownserp`, and on Windows with no `HOME`, `%APPDATA%\ownserp`. A relative value is ignored.
 - `--profile` or `OWNSERP_PROFILE` names another file. A missing default profile is fine. A missing profile that you named is refused.
-- Every key is optional. An unknown key is refused, and so is the removed key `trusted_proxies`. `version = 1` is optional, and a higher version is refused. The file may be at most 64 KiB.
+- Every key is optional. An unknown key is refused. `version = 1` is optional, and a higher version is refused. The file may be at most 64 KiB.
+- Two removed keys are refused with `ownserp.config_error`, and the message says to delete the key:
+  - `trusted_proxies`: the server reads each client address from its own TCP connection.
+  - `require_token`: `serve --http` requires a bearer token on every bind. Delete the key, run `ownserp token create <name>`, and give the token to each HTTP client, or connect the client over stdio, which needs no token. `OWNSERP_REQUIRE_TOKEN` is removed with no replacement too, and a set value is named in the removed-variables warning.
 - On Linux and macOS the profile is refused when the group or other users can write it, or when its owner is neither the user that runs ownserp nor root. Mode `644` and `600` both pass. A symbolic link is followed, and the file it points at is checked. Windows skips these checks.
 - The API key and the bearer tokens never go in the profile.
 
@@ -42,10 +45,7 @@ Each entry starts with the profile key. A flag or a variable is listed only when
 - `bind`: the listen address in HTTP mode.
   - Flag: `--bind`. Variable: `OWNSERP_BIND`.
   - Default: `127.0.0.1:8777`.
-  - A bind beyond loopback needs a bearer token and `session_budget_credits`.
-- `require_token`: refuse to serve HTTP without a usable bearer token, on every bind.
-  - Default: `true`.
-  - `false` lets a loopback server run without a token. A bind beyond loopback still needs one.
+  - `serve --http` always needs a usable bearer token, on every bind, loopback included. A bind beyond loopback also needs `session_budget_credits`. The stdio transport needs no token.
 - `token_store`: the file of token hashes that `ownserp token create` writes.
   - Flag: `--token-store`, on `serve`, `doctor`, and every `token` command. Variable: `OWNSERP_TOKEN_STORE`.
   - Default: `tokens.json` in the config folder.
@@ -54,7 +54,7 @@ Each entry starts with the profile key. A flag or a variable is listed only when
   - Variable: `OWNSERP_ALLOWED_HOSTS`, a comma list.
   - Default: the bind host, the bind address, and the bind host with port 443. A loopback bind adds `localhost`, `127.0.0.1`, and `[::1]`.
   - Bounds: each entry is a host name, an IPv4 address, or an IPv6 address in brackets, with an optional port. A scheme, a path, or a wildcard is refused. The list replaces the default.
-  - An entry that is not a loopback name makes `serve --http` need a bearer token and `session_budget_credits`, even on a loopback bind.
+  - An entry that is not a loopback name makes `serve --http` need `session_budget_credits`, even on a loopback bind.
 - `rate_limit_per_minute`: the requests one HTTP caller may send a minute.
   - Default: `600`.
   - Bounds: 0 to 100000. `0` turns the limit off.
@@ -80,7 +80,7 @@ Each entry starts with the profile key. A flag or a variable is listed only when
   - Bounds: an absolute path.
 - `per_call_credit_ceiling`: the most credits one call may reserve.
   - Default: unset, so there is no ceiling.
-- `session_budget_credits`: the most credits the ledger chain may hold.
+- `session_budget_credits`: the most credits the ledger chain may hold. Processes that share a ledger are held to the lowest budget among this process and the processes holding credits in flight, and the refusal names both values, so set one value everywhere. A caller with `powerCredits` in `callers.json` is held to that cap instead.
   - Default: unset, so there is no budget.
   - `serve --http` requires it on a bind beyond loopback, or with an `allowed_hosts` entry that is not a loopback name. Without it, `doctor` and `serve --http` warn that spending is not capped.
 

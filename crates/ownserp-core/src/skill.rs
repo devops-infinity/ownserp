@@ -33,11 +33,7 @@ pub fn skill_resources() -> Vec<Resource> {
 /// Reads the skill resource; refuses any other address.
 pub fn read_skill_resource(uri: &str) -> Result<ReadResourceResult, McpError> {
     if uri != SKILL_URI {
-        let shown: String = uri
-            .chars()
-            .filter(|character| !character.is_control())
-            .take(128)
-            .collect();
+        let shown = crate::text::clean(uri, crate::text::LABEL_CHARS);
         return Err(McpError::invalid_params(
             format!("no resource is served at {shown}; the only resource is {SKILL_URI}"),
             None,
@@ -46,4 +42,24 @@ pub fn read_skill_resource(uri: &str) -> Result<ReadResourceResult, McpError> {
     Ok(ReadResourceResult::new(vec![
         ResourceContents::text(SKILL_DOCUMENT, SKILL_URI).with_mime_type(SKILL_MIME_TYPE),
     ]))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_unknown_uri_is_echoed_cleaned_and_capped_at_the_label_length() {
+        let uri = format!("skill://other/\u{202e}{}\u{7}", "x".repeat(200));
+        let error = read_skill_resource(&uri).expect_err("unknown uri");
+        let shown = crate::text::clean(&uri, crate::text::LABEL_CHARS);
+        assert_eq!(shown.chars().count(), crate::text::LABEL_CHARS);
+        assert!(
+            error.message.contains(&format!("served at {shown};")),
+            "{}",
+            error.message
+        );
+        assert!(!error.message.contains('\u{202e}'), "{}", error.message);
+        assert!(!error.message.contains('\u{7}'), "{}", error.message);
+    }
 }

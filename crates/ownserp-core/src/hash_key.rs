@@ -5,9 +5,9 @@ use std::time::{Duration, Instant, SystemTime};
 
 use secrecy::SecretBox;
 
-use crate::config::file_shared_with_others;
-use crate::error::{Error, Result, file_label, io};
-use crate::ledger::{ARGS_KEY_LOCK_FILE, args_key_path, lock_down_dir, no_follow, sync_dir};
+use crate::error::{Error, Result, code, file_label, io};
+use crate::file_safety::{file_shared_with_others, lock_down_dir, no_follow, sync_dir};
+use crate::ledger::{ARGS_KEY_LOCK_FILE, args_key_path};
 use crate::stale_files::remove_stale_files;
 
 const KEY_BYTES: usize = 32;
@@ -17,6 +17,7 @@ const TAG_HEX_LEN: usize = TAG_BYTES * 2;
 const STALE_TEMPORARY_AGE: Duration = Duration::from_secs(60);
 const LOCK_WAIT: Duration = Duration::from_secs(5);
 const LOCK_STEP: Duration = Duration::from_millis(10);
+const RANDOM_SOURCE_REMEDY: &str = "Let this process read the OS random source: allow the getrandom system call or /dev/urandom in the sandbox or seccomp profile, or run on a kernel that provides it, then start ownserp again.";
 const REMOVE_ON_PURPOSE: &str =
     "the ledger chain goes on, but argument hashes from before the new key stop matching new calls";
 
@@ -228,8 +229,16 @@ fn inspect_key(ledger_dir: &Path, data_dir: &Path) -> Result<()> {
 
 fn random_bytes<const N: usize>() -> Result<[u8; N]> {
     let mut bytes = [0u8; N];
-    getrandom::fill(&mut bytes).map_err(|error| Error::Config(format!("os random: {error}")))?;
+    getrandom::fill(&mut bytes).map_err(random_source_failed)?;
     Ok(bytes)
+}
+
+fn random_source_failed(error: getrandom::Error) -> Error {
+    Error::Refused {
+        code: code::INTERNAL_ERROR,
+        message: format!("the operating system random source failed: {error}"),
+        remedy: RANDOM_SOURCE_REMEDY,
+    }
 }
 
 fn read_checked(path: &Path, metadata: &Metadata) -> Result<[u8; KEY_BYTES]> {
@@ -259,7 +268,7 @@ fn read_checked(path: &Path, metadata: &Metadata) -> Result<[u8; KEY_BYTES]> {
 #[cfg(unix)]
 fn check_owner(path: &Path, metadata: &Metadata) -> Result<()> {
     use std::os::unix::fs::MetadataExt;
-    let runner = crate::config::effective_uid();
+    let runner = crate::file_safety::effective_uid();
     if metadata.uid() == runner {
         Ok(())
     } else {
@@ -358,6 +367,19 @@ mod tests {
                 .expect("owner-only dir");
         }
         dir
+    }
+
+    #[test]
+    fn a_failed_random_source_is_an_internal_refusal_that_names_the_source() {
+        let error = random_source_failed(getrandom::Error::UNSUPPORTED);
+        assert_eq!(error.code(), "ownserp.internal_error");
+        assert!(
+            error.to_string().contains("random source failed"),
+            "{error}"
+        );
+        let remedy = error.remedy();
+        assert!(remedy.contains("sandbox"), "{remedy}");
+        assert!(remedy.contains("kernel"), "{remedy}");
     }
 
     #[test]
@@ -506,10 +528,10 @@ mod tests {
         let path = args_key_path(&ledger_dir);
         std::fs::write(&path, [0u8; KEY_BYTES]).expect("key file");
         let own_key = std::fs::metadata(&path).expect("key metadata");
-        assert_eq!(own_key.uid(), crate::config::effective_uid());
+        assert_eq!(own_key.uid(), crate::file_safety::effective_uid());
         assert!(check_owner(&path, &own_key).is_ok());
         let foreign = std::fs::metadata("/").expect("root metadata");
-        if foreign.uid() != crate::config::effective_uid() {
+        if foreign.uid() != crate::file_safety::effective_uid() {
             let Err(error) = check_owner(&path, &foreign) else {
                 panic!("a key owned by uid {} was accepted", foreign.uid());
             };

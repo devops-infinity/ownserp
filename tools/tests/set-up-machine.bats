@@ -20,7 +20,8 @@ mcp-config) exit "${FAKE_MCP_CONFIG_EXIT:-0}" ;;
 esac
 FAKE
 	chmod +x "$BINARY"
-	link_tools "$FAKE_BIN" jq
+	SYSTEM_BIN="$BATS_TEST_TMPDIR/system"
+	link_tools "$SYSTEM_BIN" awk cat chmod date dirname find jq mkdir mktemp mv ps rm sed stat
 	fake_tool timeout 'shift 2
 exec "$@"'
 	fake_tool pgrep 'exit 1'
@@ -29,7 +30,7 @@ exec "$@"'
 }
 
 setup_run() {
-	PATH="$FAKE_BIN:/usr/bin:/bin" "$BASH" "$REPO/tools/set-up-machine.sh" "$@"
+	PATH="$FAKE_BIN:$SYSTEM_BIN" "$BASH" "$REPO/tools/set-up-machine.sh" "$@"
 }
 
 # shellcheck disable=SC2016 # the fake tool body expands in its own shell
@@ -37,6 +38,10 @@ fake_claude() {
 	fake_tool claude 'echo "claude $*" >>"$CALL_LOG"
 case "$2" in
 get)
+	if [ -n "${FAKE_CLAUDE_URL:-}" ]; then
+		printf "ownserp:\n  Type: http\n  URL: %s\n" "$FAKE_CLAUDE_URL"
+		exit 0
+	fi
 	[ -n "${FAKE_CLAUDE_ENTRY:-}" ] || { echo "No MCP server found with name: ownserp"; exit 1; }
 	printf "ownserp:\n  Type: stdio\n  Command: %s\n" "$FAKE_CLAUDE_ENTRY"
 	;;
@@ -132,6 +137,29 @@ esac'
 	[ "$status" -ne 0 ]
 }
 
+# shellcheck disable=SC2016 # the entry holds a literal variable reference
+@test "set-up-machine warns when a kept Claude Code HTTP entry sends no Authorization header" {
+	fake_claude
+	printf '{"mcpServers":{"ownserp":{"type":"http","url":"http://127.0.0.1:8777/mcp"}}}\n' >"$HOME/.claude.json"
+	run setup_run --binary "$BINARY"
+	[ "$status" -eq 0 ]
+	[[ "$output" == *"reaches http://127.0.0.1:8777/mcp with no Authorization header"* ]]
+	[[ "$output" == *"ownserp mcp-config --client claude-code --url http://127.0.0.1:8777/mcp"* ]]
+	[[ "$output" == *"OWNSERP_BEARER_TOKEN"* ]]
+	[[ "$output" == *"kept the existing ownserp entry: Claude Code"* ]]
+	printf '{"mcpServers":{"ownserp":{"type":"http","url":"http://127.0.0.1:8777/mcp","headers":{"Authorization":"Bearer ${OWNSERP_BEARER_TOKEN}"}}}}\n' >"$HOME/.claude.json"
+	run setup_run --binary "$BINARY"
+	[ "$status" -eq 0 ]
+	[[ "$output" != *"no Authorization header"* ]]
+	[[ "$output" != *'${OWNSERP_BEARER_TOKEN}'* ]]
+	rm -f "$HOME/.claude.json"
+	FAKE_CLAUDE_URL="http://127.0.0.1:9000/mcp" run setup_run --binary "$BINARY"
+	[ "$status" -eq 0 ]
+	[[ "$output" == *"reaches http://127.0.0.1:9000/mcp with no Authorization header"* ]]
+	run grep -q 'add-json' "$CALL_LOG"
+	[ "$status" -ne 0 ]
+}
+
 @test "set-up-machine fails the AI tools step when the Claude Code entry starts a missing file, and still runs the rest" {
 	fake_claude
 	FAKE_CLAUDE_ENTRY="/gone/ownserp" run setup_run --binary "$BINARY"
@@ -169,4 +197,29 @@ esac'
 	run setup_run --binary "$BINARY"
 	[ "$status" -eq 0 ]
 	[[ "$output" == *"1 running ownserp process still runs the build it started with; reconnect or restart it to use this one (process ID 4242)"* ]]
+}
+
+@test "set-up-machine names the step and the rerun command when a termination signal stops it, and removes its staged file" {
+	local pid status=0
+	export STEP_STARTED="$BATS_TEST_TMPDIR/step-started" STEP_RELEASE="$BATS_TEST_TMPDIR/step-release"
+	link_tools "$FAKE_BIN" sleep
+	{
+		printf '#!/bin/sh\ncase "$1" in\ncompletions)\n'
+		held_step
+		printf ';;\nesac\n'
+	} >"$BINARY"
+	PATH="$FAKE_BIN:$SYSTEM_BIN" "$BASH" "$REPO/tools/set-up-machine.sh" --binary "$BINARY" >"$BATS_TEST_TMPDIR/run.log" 2>&1 3>&- &
+	pid=$!
+	wait_for_file "$STEP_STARTED" || {
+		kill "$pid"
+		false
+	}
+	[ -n "$(find "$XDG_DATA_HOME" -name '.ownserp.new.*')" ]
+	kill -TERM "$pid"
+	wait "$pid" || status=$?
+	: >"$STEP_RELEASE"
+	[ "$status" -eq 143 ]
+	grep -qF "interrupted during: shell help; the machine setup did not finish; run: $REPO/tools/set-up-machine.sh --binary $BINARY" "$BATS_TEST_TMPDIR/run.log"
+	[ -z "$(find "$XDG_DATA_HOME" -name '.ownserp.new.*')" ]
+	[ ! -e "$XDG_DATA_HOME/bash-completion/completions/ownserp" ]
 }

@@ -1,7 +1,7 @@
 use serde_json::{Map, Value, json};
 
 use crate::cost::SCRAPE_RESERVATION_CREDITS;
-use crate::error::Error;
+use crate::error::{Error, code};
 use crate::tools::specs::{STATUS_TOOL, ToolKind, ToolSpec, USAGE_TOOL};
 
 const MAX_NEXT_CALLS: usize = 3;
@@ -104,7 +104,7 @@ pub(crate) fn next_calls(
             spec,
             "Free: shows whether the stopped call was billed before you repeat it.",
         )),
-        _ if error.code() == "ownserp.upstream_failed" => {
+        _ if error.code() == code::UPSTREAM_FAILED => {
             if !error.is_unbilled() {
                 calls.extend(usage_check(
                     spec,
@@ -430,11 +430,7 @@ mod tests {
                 retry_after_secs: 30,
             },
             Error::LedgerBusy("held".to_owned()),
-            crate::error::budget_refused(
-                crate::error::BudgetCause::HeldElsewhere,
-                "held",
-                Some(40),
-            ),
+            crate::error::budget_refused(crate::error::BudgetCause::HeldElsewhere, "held"),
             Error::Refused {
                 code: "ownserp.run_once_in_flight",
                 message: "in flight".to_owned(),
@@ -449,7 +445,7 @@ mod tests {
             next_calls(
                 search,
                 None,
-                &crate::error::budget_refused(crate::error::BudgetCause::HeldHere, "held", None)
+                &crate::error::budget_refused(crate::error::BudgetCause::HeldHere, "held")
             )
             .is_empty()
         );

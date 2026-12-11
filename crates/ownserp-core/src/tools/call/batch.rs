@@ -6,12 +6,13 @@ use super::ToolContext;
 use super::record::{
     Attempt, Payload, answer_clipped, append_call_or_log, append_failure, args_hash, cost_info,
     deliver, kept_or_recorded, placeholder_cost, recorded, reported_credits, reserve_budget,
-    shaped, usd_text,
+    shaped,
 };
-use super::search::project;
+use super::search_shaping::project;
 use crate::cost::Endpoint;
 use crate::error::{Error, Result};
 use crate::ledger::CallRecord;
+use crate::projection::usd_text;
 use crate::response::{BatchEntry, BatchOutput, CostInfo, Note, note, note_clauses};
 use crate::text::{self, LABEL_CHARS, MESSAGE_CHARS};
 use crate::tools::args::{BatchArgs, MAX_BATCH_QUERIES, PresentedArgs};
@@ -63,7 +64,7 @@ pub(super) async fn batch(
         .iter()
         .map(|query| text::sanitize(&query.q))
         .collect();
-    let (charged, reported) = reconcile_batch_credits(responses, &estimates, &sent);
+    let (charged, reported) = settle_batch_credits(responses, &estimates, &sent);
     let mut entries = batch_entries(responses, sent, endpoint, args.preset());
     for entry in &mut entries {
         entry.error = entry
@@ -337,7 +338,7 @@ fn batch_summary(
     )
 }
 
-fn reconcile_batch_credits(responses: &[Value], estimates: &[u32], sent: &[String]) -> (u32, bool) {
+fn settle_batch_credits(responses: &[Value], estimates: &[u32], sent: &[String]) -> (u32, bool) {
     let mut reported = false;
     let charged = answered_by(responses, sent)
         .into_iter()
@@ -373,18 +374,9 @@ mod tests {
 
     #[tokio::test]
     async fn every_finished_query_sends_one_progress_step() {
-        use std::sync::{Arc, Mutex};
+        use crate::tools::progress::{Progress, recording_sink, reporting};
 
-        use crate::tools::progress::{Progress, ProgressSink, reporting};
-
-        let seen = Arc::new(Mutex::new(Vec::new()));
-        let recorder = Arc::clone(&seen);
-        let sink: ProgressSink = Arc::new(move |position, total, message: &str| {
-            recorder
-                .lock()
-                .expect("lock")
-                .push((position, total, message.to_owned()));
-        });
+        let (sink, seen) = recording_sink();
         let responses = vec![
             serde_json::json!({"searchParameters": {"q": "a"}, "organic": []}),
             serde_json::json!({"statusCode": 502}),
@@ -414,13 +406,10 @@ mod tests {
         ];
         let sent = ["a", "b", "c"].map(str::to_owned);
         assert_eq!(
-            reconcile_batch_credits(&responses, &[3, 3, 3], &sent),
+            settle_batch_credits(&responses, &[3, 3, 3], &sent),
             (8, true)
         );
-        assert_eq!(
-            reconcile_batch_credits(&[], &[3, 6], &sent[..2]),
-            (9, false)
-        );
+        assert_eq!(settle_batch_credits(&[], &[3, 6], &sent[..2]), (9, false));
     }
 
     #[test]
@@ -431,7 +420,7 @@ mod tests {
         ];
         let sent = ["a", "b", "c"].map(str::to_owned);
         assert_eq!(
-            reconcile_batch_credits(&responses, &[1, 2, 1], &sent),
+            settle_batch_credits(&responses, &[1, 2, 1], &sent),
             (4, true)
         );
     }

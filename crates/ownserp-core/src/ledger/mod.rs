@@ -1,3 +1,4 @@
+pub(crate) mod callers;
 mod chain;
 mod file;
 mod inner;
@@ -9,26 +10,33 @@ pub(crate) mod testing;
 use std::collections::BTreeMap;
 use std::fmt;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 
+use crate::caller_policy::CallerCaps;
 use crate::credits::Credits;
-use crate::error::{BudgetCause, Error, Result, budget_refused};
+use crate::error::{BudgetCause, Error, Result, budget_refused, ledger_recovering};
+use crate::utc::unix_now;
+
+pub(crate) use callers::CallerUse;
 
 use chain::{load_chain, settle_tail};
 use file::{Gate, file_identity, lock_down_file, prepare_dir, sync_parent_dir};
-pub(crate) use file::{lock_down_dir, no_follow, sync_dir};
 use inner::{ABANDONED_TOOL, Inner, Queued, ROWS_LOST_TOOL};
 pub use maintenance::{
     clear_reservations, removable_files, remove, reservation_files, rotate, rotate_damaged, verify,
 };
 use reservations::{ClaimSummary, Timing};
 
+pub(crate) const RUN_ONCE_STORE_FILE: &str = "run-once.jsonl";
+pub(crate) const RUN_ONCE_TEMP_FILE: &str = "run-once.jsonl.tmp";
+pub(crate) const RUN_ONCE_LOCK_FILE: &str = "run-once.lock";
+pub(crate) const RUN_ONCE_DIR: &str = "run-once";
 const LOCK_WAIT_LIMIT: Duration = Duration::from_secs(5);
-const RECOVERY_INTERVAL: Duration = Duration::from_secs(2);
+pub(crate) const RECOVERY_INTERVAL: Duration = Duration::from_secs(2);
 const LEDGER_FILE: &str = "calls.jsonl";
 const ARGS_KEY_FILE: &str = "args.key";
 pub(crate) const ARGS_KEY_LOCK_FILE: &str = "args.key.lock";
@@ -88,6 +96,8 @@ pub struct CallRecord {
     pub tokens_saved: u64,
     /// Whether the result came from the response cache.
     pub cache_hit: bool,
+    /// Name of the bearer token that made the call; None for stdio and for rows the ledger writes itself.
+    pub caller: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -144,6 +154,8 @@ pub struct LedgerRow {
     pub(crate) tokens: u64,
     pub(crate) tokens_saved: u64,
     pub(crate) cache_hit: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) caller: Option<String>,
     #[serde(default, skip_serializing_if = "is_zero")]
     pub(crate) v: u64,
     /// Hash of the previous row, which links this row into the chain.
@@ -462,8 +474,9 @@ impl BudgetView {
             .saturating_add(self.held_elsewhere)
     }
 
-    fn refusal(&self, credits: u32, budget: u64) -> Option<Error> {
+    fn refusal(&self, credits: u32, limit: &BudgetLimit) -> Option<Error> {
         let wanted = u64::from(credits);
+        let budget = limit.credits;
         if self.counted().saturating_add(wanted) <= budget {
             return None;
         }
@@ -477,22 +490,27 @@ impl BudgetView {
         } else {
             BudgetCause::HeldElsewhere
         };
-        let mut detail = format!(
-            "the ledger's budget of {budget} credits would be passed: {credits} more on top of {} already spent or reserved in this ledger chain ({spent} recorded or expired, {} held by calls in flight in this process, {} held by other processes",
+        let mut detail = limit.source_text();
+        if !detail.is_empty() {
+            detail.push_str("; ");
+        }
+        detail.push_str(&format!(
+            "{} would be passed: {credits} more on top of {} already spent or reserved in this ledger chain ({spent} recorded or expired, {} held by calls in flight in this process, {} held by other processes",
+            limit.subject(),
             self.counted(),
             self.held_here,
             self.held_elsewhere
-        );
+        ));
         if let (BudgetCause::HeldElsewhere, Some(seconds)) = (cause, self.soonest_expiry_secs) {
             detail.push_str(&format!(
-                "; the soonest of their claims expires in {seconds} seconds unless its process renews it"
+                "; a running process renews its claims every 60 seconds, so if their process stopped, the soonest of their claims expires in {seconds} seconds and its credits are released then"
             ));
         }
         if cause == BudgetCause::Spent {
             detail.push_str(&self.bookkeeping_text());
         }
         detail.push(')');
-        Some(budget_refused(cause, &detail, self.soonest_expiry_secs))
+        Some(budget_refused(cause, &detail))
     }
 
     fn bookkeeping_text(&self) -> String {
@@ -519,6 +537,74 @@ impl BudgetView {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum LimitSource {
+    Session,
+    LowerElsewhere { own: Option<u64> },
+    Power { caller: String },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct BudgetLimit {
+    credits: u64,
+    source: LimitSource,
+}
+
+impl BudgetLimit {
+    fn pick(own: Option<u64>, elsewhere: Option<u64>, caps: Option<&CallerCaps>) -> Option<Self> {
+        if let Some(caps) = caps
+            && let Some(credits) = caps.power_credits
+        {
+            return Some(Self {
+                credits,
+                source: LimitSource::Power {
+                    caller: caps.name.clone(),
+                },
+            });
+        }
+        let (credits, source) = match (own, elsewhere) {
+            (Some(own), Some(lower)) if lower < own => {
+                (lower, LimitSource::LowerElsewhere { own: Some(own) })
+            }
+            (None, Some(lower)) => (lower, LimitSource::LowerElsewhere { own: None }),
+            (Some(own), _) => (own, LimitSource::Session),
+            (None, None) => return None,
+        };
+        Some(Self { credits, source })
+    }
+
+    fn subject(&self) -> String {
+        match &self.source {
+            LimitSource::Power { caller } => format!(
+                "the powerCredits of {} credits set for the caller {caller}",
+                self.credits
+            ),
+            LimitSource::Session | LimitSource::LowerElsewhere { .. } => {
+                format!("the ledger's budget of {} credits", self.credits)
+            }
+        }
+    }
+
+    fn source_text(&self) -> String {
+        match &self.source {
+            LimitSource::Session => String::new(),
+            LimitSource::LowerElsewhere { own } => {
+                let here = own.map_or_else(
+                    || "no session_budget_credits".to_owned(),
+                    |own| format!("session_budget_credits {own}"),
+                );
+                format!(
+                    "the lowest budget among the processes that share this ledger applies: another ownserp process with credits in flight here runs with session_budget_credits {}, and this process runs with {here}, so set one session_budget_credits value in every process on this ledger",
+                    self.credits
+                )
+            }
+            LimitSource::Power { caller } => format!(
+                "powerCredits replaces the lowest session budget for {caller} and counts the same shared spend; the operator raises powerCredits for {caller} in callers.json"
+            ),
+        }
+    }
+}
+
 /// Append-only, hash-chained log of recorded tool calls, shared across processes; unknown, disabled, and unparsable calls write no row.
 #[derive(Clone, Debug)]
 pub struct Ledger {
@@ -528,19 +614,22 @@ pub struct Ledger {
 struct Hold {
     inner: Arc<Inner>,
     credits: u32,
+    caller: Option<String>,
     settled: AtomicBool,
 }
 
 impl Hold {
     fn release(&self) {
         if !self.settled.swap(true, Ordering::AcqRel) {
-            self.inner.settle(self.credits, true);
+            self.inner
+                .settle(self.credits, self.caller.as_deref(), true);
         }
     }
 
     fn release_in_lock(&self) {
         if !self.settled.swap(true, Ordering::AcqRel) {
-            self.inner.settle(self.credits, false);
+            self.inner
+                .settle(self.credits, self.caller.as_deref(), false);
         }
     }
 }
@@ -562,6 +651,7 @@ impl fmt::Debug for Reservation {
         formatter
             .debug_struct("Reservation")
             .field("credits", &self.hold.credits)
+            .field("caller", &self.hold.caller)
             .field("settled", &self.hold.settled.load(Ordering::Acquire))
             .finish()
     }
@@ -670,13 +760,22 @@ impl Ledger {
     }
 
     /// Prepares a row for the record; writing it releases the reservation.
-    pub fn pending_row(&self, record: CallRecord, reservation: Option<Reservation>) -> PendingRow {
+    pub fn pending_row(
+        &self,
+        mut record: CallRecord,
+        reservation: Option<Reservation>,
+    ) -> PendingRow {
+        if record.caller.is_none() {
+            record.caller = reservation
+                .as_ref()
+                .and_then(|reserved| reserved.hold.caller.clone());
+        }
         PendingRow {
             ledger: self.clone(),
             row: Some((
                 Queued {
                     record,
-                    observed_unix: unix_seconds(),
+                    observed_unix: unix_now(),
                 },
                 reservation,
             )),
@@ -695,47 +794,94 @@ impl Ledger {
         outcome
     }
 
-    /// Holds credits for a call; refuses when the hold would pass the budget or the ledger is unhealthy.
+    /// Holds credits for a call; refuses when the hold would pass the lowest live budget or the ledger is unhealthy.
     pub fn reserve(&self, credits: Credits, budget: Credits) -> Result<Reservation> {
+        self.reserve_for(credits, Some(budget), None)
+    }
+
+    pub(crate) fn reserve_for(
+        &self,
+        credits: Credits,
+        budget: Option<Credits>,
+        caps: Option<&CallerCaps>,
+    ) -> Result<Reservation> {
         if !self.recover_if_unhealthy() {
-            return Err(Error::Ledger(self.unhealthy_refusal()));
+            return Err(self.unhealthy_refusal());
         }
         let credits = credits.per_call();
         let outcome = self
             .inner
-            .reserve(credits, budget.get())
-            .map(|()| Reservation {
-                hold: Arc::new(Hold {
-                    inner: Arc::clone(&self.inner),
-                    credits,
-                    settled: AtomicBool::new(false),
-                }),
-            });
-        match &outcome {
-            Ok(_) => self.inner.start_heartbeat(),
-            Err(Error::LedgerBusy(_) | Error::BudgetRefused { .. }) => {}
-            Err(error) => self.inner.mark_fault(error),
+            .reserve(credits, budget.map(Credits::get), caps)
+            .map(|()| self.held(credits, caps));
+        match outcome {
+            Ok(reservation) => {
+                self.inner.start_heartbeat();
+                Ok(reservation)
+            }
+            Err(error) if is_refusal(&error) => Err(error),
+            Err(error) => {
+                self.inner.mark_fault(&error);
+                Err(self.fault_refusal(error))
+            }
         }
-        outcome
     }
 
-    fn unhealthy_refusal(&self) -> String {
-        let every = RECOVERY_INTERVAL.as_secs();
-        if let Some(loss) = self.inner.unmarked_loss() {
-            return format!(
-                "{loss}, so the budget cannot be checked; paid calls resume once that row is written, retried at most every {every} seconds"
-            );
+    pub(crate) fn hold_call(&self, caps: &CallerCaps) -> Result<Reservation> {
+        self.inner.hold_call(caps)?;
+        self.inner.start_heartbeat();
+        Ok(self.held(0, Some(caps)))
+    }
+
+    fn held(&self, credits: u32, caps: Option<&CallerCaps>) -> Reservation {
+        Reservation {
+            hold: Arc::new(Hold {
+                inner: Arc::clone(&self.inner),
+                credits,
+                caller: caps.map(|caps| caps.name.clone()),
+                settled: AtomicBool::new(false),
+            }),
         }
-        let fault = self
-            .last_fault()
-            .unwrap_or_else(|| "the cause was not kept".to_owned());
-        format!(
-            "the ledger could not record a call ({fault}); paid calls resume once a write succeeds, retried at most every {every} seconds"
-        )
+    }
+
+    fn unhealthy_refusal(&self) -> Error {
+        let every = RECOVERY_INTERVAL.as_secs();
+        let detail = match self.inner.unmarked_loss() {
+            Some(loss) => format!(
+                "{loss}, so the budget cannot be checked; paid calls resume once that row is written, retried at most every {every} seconds"
+            ),
+            None => {
+                let fault = self
+                    .last_fault()
+                    .unwrap_or_else(|| "the cause was not kept".to_owned());
+                format!(
+                    "the ledger could not record a call ({fault}); paid calls resume once a write succeeds, retried at most every {every} seconds"
+                )
+            }
+        };
+        self.fault_refusal(Error::Ledger(detail))
+    }
+
+    fn fault_refusal(&self, error: Error) -> Error {
+        match error {
+            Error::Ledger(detail) if self.inner.heals_by_itself() => ledger_recovering(&detail),
+            other => other,
+        }
     }
 
     pub(crate) fn budget_view(&self, budget: Option<u64>) -> Result<BudgetView> {
-        self.inner.budget_view(budget)
+        self.inner.budget_view(budget, None)
+    }
+
+    pub(crate) fn budget_view_for(
+        &self,
+        budget: Option<u64>,
+        caps: Option<&CallerCaps>,
+    ) -> Result<BudgetView> {
+        self.inner.budget_view(budget, caps)
+    }
+
+    pub(crate) fn caller_use(&self, caller: &str) -> Result<CallerUse> {
+        self.inner.caller_use(caller)
     }
 
     pub(crate) fn last_known_budget_view(&self, budget: Option<u64>) -> BudgetView {
@@ -858,37 +1004,357 @@ fn ledger_stem() -> &'static str {
     LEDGER_FILE.split('.').next().unwrap_or(LEDGER_FILE)
 }
 
-fn guard<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
-    match mutex.lock() {
-        Ok(guarded) => guarded,
-        Err(poisoned) => poisoned.into_inner(),
-    }
+fn is_refusal(error: &Error) -> bool {
+    matches!(
+        error,
+        Error::LedgerBusy(_) | Error::BudgetRefused { .. } | Error::CallerRateLimited { .. }
+    )
 }
 
 fn record_credits(record: &CallRecord) -> u32 {
     record.credits_actual.unwrap_or(record.credits_estimated)
 }
 
-fn unix_seconds() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|value| value.as_secs())
-        .unwrap_or(0)
-}
-
 #[cfg(test)]
 mod tests {
     use std::sync::Barrier;
 
+    use super::callers::Held;
     use super::chain::WriteFault;
-    use super::reservations::Claim;
+    use super::reservations::{Claim, Share, board_path};
     use super::testing::{
-        append_claim, append_raw, busy_ledger, exclusive_holder, expired_stamp,
+        append_claim, append_raw, busy_ledger, claims_on_disk, exclusive_holder, expired_stamp,
         finishes_under_a_held_lock, inject, open_pair, plant_claim, record, record_cost,
-        run_behind_blocked_writer,
+        record_for, run_behind_blocked_writer, wait_until,
     };
     use super::*;
     use crate::scratch_dir::ScratchDir;
+
+    fn reserve_as(
+        ledger: &Ledger,
+        credits: u64,
+        budget: Option<u64>,
+        caps: &CallerCaps,
+    ) -> Result<Reservation> {
+        ledger.reserve_for(
+            crate::Credits::new(credits),
+            budget.map(crate::Credits::new),
+            Some(caps),
+        )
+    }
+
+    fn spend_as(ledger: &Ledger, credits: u32, caps: &CallerCaps) {
+        let held = reserve_as(ledger, u64::from(credits), None, caps).expect("reservation");
+        ledger
+            .append_reserved(record_cost(credits), Some(held))
+            .expect("append");
+    }
+
+    fn day_capped(credits_per_day: u64) -> CallerCaps {
+        CallerCaps::limited_to("alpha", None, Some(credits_per_day), None)
+    }
+
+    fn budgeted(ledger: &Ledger, credits: u64, budget: Option<u64>) -> Result<Reservation> {
+        ledger.reserve_for(
+            crate::Credits::new(credits),
+            budget.map(crate::Credits::new),
+            None,
+        )
+    }
+
+    #[test]
+    fn two_handles_cannot_let_one_caller_pass_credits_per_day() {
+        let scratch = ScratchDir::new("ledger-caller-credits");
+        let path = scratch.join("calls.jsonl");
+        let (first, second) = open_pair(&path);
+        let caps = day_capped(5);
+        spend_as(&first, 3, &caps);
+        let refused = reserve_as(&second, 3, None, &caps).expect_err("3 spent and 3 more pass 5");
+        assert_eq!(refused.code(), "ownserp.caller_rate_limited");
+        assert!(refused.to_string().contains("creditsPerDay 5"), "{refused}");
+        let held = reserve_as(&second, 2, None, &caps).expect("2 still fit");
+        let running =
+            reserve_as(&first, 1, None, &caps).expect_err("the other handle holds the last 2");
+        assert!(
+            running.to_string().contains("calls still running"),
+            "{running}"
+        );
+        assert_eq!(running.retry_after_secs(), Some(5));
+        let beta = CallerCaps::limited_to("beta", None, Some(5), None);
+        let own_day = reserve_as(&first, 5, None, &beta).expect("beta has a day of its own");
+        drop((own_day, held));
+        drop((first, second));
+    }
+
+    #[test]
+    fn two_handles_cannot_let_one_caller_pass_calls_per_day() {
+        let scratch = ScratchDir::new("ledger-caller-calls");
+        let path = scratch.join("calls.jsonl");
+        let (first, second) = open_pair(&path);
+        let caps = CallerCaps::limited_to("alpha", Some(2), None, None);
+        spend_as(&first, 1, &caps);
+        let held = reserve_as(&second, 1, None, &caps).expect("the second call of 2");
+        let refused = reserve_as(&first, 1, None, &caps)
+            .expect_err("one recorded call and one in flight reach callsPerDay 2");
+        assert_eq!(refused.code(), "ownserp.caller_rate_limited");
+        assert!(refused.to_string().contains("callsPerDay 2"), "{refused}");
+        second
+            .append_reserved(record_cost(1), Some(held))
+            .expect("the second call lands");
+        let usage = first.caller_use("alpha").expect("usage");
+        assert_eq!((usage.day_calls(), usage.day_credits()), (2, 2));
+        let spent = reserve_as(&first, 1, None, &caps).expect_err("two recorded calls");
+        assert!(
+            spent.retry_after_secs().is_some_and(|secs| secs > 60),
+            "{spent}"
+        );
+        drop((first, second));
+    }
+
+    #[test]
+    fn concurrent_free_calls_on_two_handles_hold_only_the_last_call_of_the_day() {
+        let scratch = ScratchDir::new("ledger-caller-free-holds");
+        let path = scratch.join("calls.jsonl");
+        let (first, second) = open_pair(&path);
+        for _ in 0..99 {
+            first.append(record_for("alpha", 0)).expect("a used call");
+        }
+        let caps = CallerCaps::limited_to("alpha", Some(100), None, None);
+        let contenders = 20;
+        let start = Barrier::new(contenders);
+        let outcomes: Vec<Result<Reservation>> = std::thread::scope(|scope| {
+            let workers: Vec<_> = (0..contenders)
+                .map(|index| {
+                    let ledger = if index % 2 == 0 { &first } else { &second };
+                    let (caps, start) = (&caps, &start);
+                    scope.spawn(move || {
+                        start.wait();
+                        ledger.hold_call(caps)
+                    })
+                })
+                .collect();
+            workers
+                .into_iter()
+                .map(|worker| worker.join().expect("worker"))
+                .collect()
+        });
+        let (admitted, refused): (Vec<_>, Vec<_>) = outcomes.into_iter().partition(Result::is_ok);
+        assert_eq!(admitted.len(), 1, "only the 100th call fits");
+        assert_eq!(refused.len(), contenders - 1);
+        for error in refused.into_iter().filter_map(Result::err) {
+            assert_eq!(error.code(), "ownserp.caller_rate_limited", "{error}");
+            assert!(
+                error.retry_after_secs().is_some_and(|secs| secs > 0),
+                "{error}"
+            );
+        }
+        let usage = second.caller_use("alpha").expect("usage");
+        assert_eq!((usage.day_calls(), usage.held.calls), (99, 1));
+        drop(admitted);
+        assert!(
+            wait_until(Duration::from_secs(5), || {
+                first
+                    .caller_use("alpha")
+                    .is_ok_and(|usage| usage.held.calls == 0)
+            }),
+            "a released hold leaves the reservation file"
+        );
+        let held = first.hold_call(&caps).expect("the slot is free again");
+        first
+            .append_reserved(record_for("alpha", 0), Some(held))
+            .expect("the row settles the hold");
+        let usage = second.caller_use("alpha").expect("usage");
+        assert_eq!((usage.day_calls(), usage.held.calls), (100, 0));
+        let spent = second.hold_call(&caps).expect_err("100 recorded calls");
+        assert!(
+            spent.retry_after_secs().is_some_and(|secs| secs > 60),
+            "{spent}"
+        );
+        drop((first, second));
+    }
+
+    #[test]
+    fn reopening_the_ledger_keeps_the_day_count() {
+        let scratch = ScratchDir::new("ledger-caller-reopen");
+        let path = scratch.join("calls.jsonl");
+        let caps = day_capped(5);
+        {
+            let ledger = Ledger::open(&path).expect("ledger");
+            spend_as(&ledger, 4, &caps);
+        }
+        let reopened = Ledger::open(&path).expect("reopened");
+        let usage = reopened.caller_use("alpha").expect("usage");
+        assert_eq!((usage.day_credits(), usage.day_calls()), (4, 1));
+        let refused =
+            reserve_as(&reopened, 2, None, &caps).expect_err("4 spent before the restart");
+        assert!(
+            refused.to_string().contains("has spent 4 credits"),
+            "{refused}"
+        );
+        drop(reserve_as(&reopened, 1, None, &caps).expect("1 still fits"));
+        drop(reopened);
+    }
+
+    #[test]
+    fn rows_without_a_caller_are_not_counted_for_any_caller() {
+        let scratch = ScratchDir::new("ledger-caller-none");
+        let path = scratch.join("calls.jsonl");
+        let ledger = Ledger::open(&path).expect("ledger");
+        ledger
+            .append(record_cost(10))
+            .expect("a row without a caller");
+        ledger
+            .append(record_for("beta", 10))
+            .expect("a row of another caller");
+        let usage = ledger.caller_use("alpha").expect("usage");
+        assert_eq!((usage.day_credits(), usage.day_calls()), (0, 0));
+        assert_eq!(ledger.caller_use("beta").expect("usage").day_credits(), 10);
+        let caps = CallerCaps::limited_to("alpha", Some(1), Some(5), None);
+        let fits = reserve_as(&ledger, 5, None, &caps).expect("alpha has spent nothing");
+        drop(fits);
+        drop(ledger);
+    }
+
+    #[test]
+    fn a_claim_records_its_budget_and_what_each_caller_holds() {
+        let scratch = ScratchDir::new("ledger-caller-claim");
+        let path = scratch.join("calls.jsonl");
+        let ledger = Ledger::open(&path).expect("ledger");
+        let caps = CallerCaps::limited_to("alpha", None, None, None);
+        let held = reserve_as(&ledger, 3, Some(10), &caps).expect("reservation");
+        let claims = claims_on_disk(&path);
+        let claim = claims.first().expect("a claim");
+        assert_eq!((claim.credits, claim.budget), (3, Some(10)));
+        assert_eq!(
+            claim.callers.get("alpha"),
+            Some(&Held {
+                credits: 3,
+                calls: 1
+            })
+        );
+        ledger
+            .append_reserved(record_cost(3), Some(held))
+            .expect("append");
+        let text = std::fs::read_to_string(&path).expect("read the ledger");
+        assert!(text.contains(r#""caller":"alpha""#), "{text}");
+        drop(ledger);
+    }
+
+    #[test]
+    fn an_expired_claim_counts_its_callers_credits_against_their_day() {
+        let scratch = ScratchDir::new("ledger-caller-abandoned");
+        let path = scratch.join("calls.jsonl");
+        let ledger = Ledger::open(&path).expect("ledger");
+        let share = Share {
+            credits: 6,
+            budget: None,
+            callers: BTreeMap::from([(
+                "alpha".to_owned(),
+                Held {
+                    credits: 4,
+                    calls: 1,
+                },
+            )]),
+        };
+        let killed = Claim::new("killed", 6, expired_stamp()).holding(&share);
+        let line = format!("{}\n", serde_json::to_string(&killed).expect("claim"));
+        std::fs::write(board_path(&path), line).expect("plant the claim");
+        let caps = day_capped(5);
+        let refused =
+            reserve_as(&ledger, 2, None, &caps).expect_err("4 abandoned credits of alpha leave 1");
+        assert_eq!(refused.code(), "ownserp.caller_rate_limited");
+        let usage = ledger.caller_use("alpha").expect("usage");
+        assert_eq!(
+            (usage.day_credits(), usage.day_calls()),
+            (4, 0),
+            "abandoned credits count, and an abandoned row is not a call"
+        );
+        let totals = ledger.totals().expect("totals");
+        assert_eq!((totals.calls, totals.credits), (0, 6));
+        drop(reserve_as(&ledger, 1, None, &caps).expect("1 still fits"));
+        drop(ledger);
+    }
+
+    #[test]
+    fn the_lowest_live_budget_applies_and_the_refusal_names_both() {
+        let scratch = ScratchDir::new("ledger-lowest-budget");
+        let path = scratch.join("calls.jsonl");
+        let (low, high) = open_pair(&path);
+        let held = budgeted(&low, 1, Some(5)).expect("1 of 5");
+        let refused = budgeted(&high, 5, Some(100))
+            .expect_err("1 held and 5 more pass the other process's budget of 5");
+        assert!(
+            matches!(refused, Error::BudgetRefused { .. }),
+            "{refused:?}"
+        );
+        let message = refused.to_string();
+        for part in [
+            "the ledger's budget of 5 credits would be passed",
+            "the lowest budget among the processes that share this ledger applies",
+            "session_budget_credits 5",
+            "session_budget_credits 100",
+        ] {
+            assert!(message.contains(part), "{part}: {message}");
+        }
+        let unset = budgeted(&high, 5, None).expect_err("no budget here still meets 5 there");
+        assert!(
+            unset.to_string().contains("no session_budget_credits"),
+            "{unset}"
+        );
+        let beside = budgeted(&high, 4, Some(100)).expect("4 fit beside the 1 held under 5");
+        drop(beside);
+        let view = high.budget_view(Some(100)).expect("view");
+        assert_eq!((view.budget, view.remaining), (Some(5), Some(4)));
+        drop(held);
+        assert!(
+            wait_until(Duration::from_secs(5), || claims_on_disk(&path).is_empty()),
+            "the settled claims leave the file"
+        );
+        let alone =
+            budgeted(&high, 50, Some(100)).expect("with no live claim of 5, 100 applies again");
+        drop(alone);
+        drop((low, high));
+    }
+
+    #[test]
+    fn a_power_caller_reserves_past_the_lowest_budget_up_to_its_cap() {
+        let scratch = ScratchDir::new("ledger-power-credits");
+        let path = scratch.join("calls.jsonl");
+        let (low, power) = open_pair(&path);
+        let held = budgeted(&low, 1, Some(5)).expect("1 of 5");
+        let caps = CallerCaps::limited_to("alpha", None, None, Some(20));
+        let big = reserve_as(&power, 10, Some(5), &caps)
+            .expect("powerCredits 20 replaces the lowest budget of 5");
+        let refused =
+            reserve_as(&power, 10, Some(5), &caps).expect_err("11 held and 10 more pass 20");
+        assert!(
+            matches!(refused, Error::BudgetRefused { .. }),
+            "{refused:?}"
+        );
+        assert!(
+            refused
+                .to_string()
+                .contains("the powerCredits of 20 credits set for the caller alpha"),
+            "{refused}"
+        );
+        let plain = budgeted(&power, 1, Some(5)).expect_err("no caller stays under 5");
+        assert!(
+            plain
+                .to_string()
+                .contains("the ledger's budget of 5 credits"),
+            "{plain}"
+        );
+        let beta = CallerCaps::limited_to("beta", None, None, None);
+        let other = reserve_as(&power, 1, Some(100), &beta)
+            .expect_err("a caller with no powerCredits stays under the lowest budget");
+        assert!(
+            other.to_string().contains("session_budget_credits 5"),
+            "{other}"
+        );
+        let rest = reserve_as(&power, 9, Some(5), &caps).expect("11 shared leave 9 of 20");
+        drop((rest, big, held));
+        drop((low, power));
+    }
 
     fn refusal(outcome: Result<Reservation>) -> (String, &'static str) {
         match outcome {
@@ -985,7 +1451,8 @@ mod tests {
             ),
             (7, 6, 0, Some(0))
         );
-        assert_eq!(second.budget_view(None).expect("view").remaining, None);
+        // A process with no budget of its own falls under the lowest budget a live claim carries.
+        assert_eq!(second.budget_view(None).expect("view").remaining, Some(0));
         drop((fits, held_here, held_elsewhere));
         drop((first, second));
     }
@@ -1550,6 +2017,82 @@ mod tests {
             !ledger.healthy(),
             "a fault found by reserve must show in readiness"
         );
+        drop(ledger);
+    }
+
+    #[test]
+    fn a_damaged_chain_refuses_reserve_without_a_retry() {
+        let scratch = ScratchDir::new("ledger-reserve-damage-retry");
+        let path = scratch.join("calls.jsonl");
+        let ledger = Ledger::open(&path).expect("ledger");
+        ledger.append(record()).expect("row");
+        append_raw(&path, b"{not a row}\n");
+        let first = ledger
+            .reserve(crate::Credits::new(1), crate::Credits::new(100))
+            .expect_err("a damaged chain refuses the hold");
+        ledger.inner.forget_last_recovery();
+        let again = ledger
+            .reserve(crate::Credits::new(1), crate::Credits::new(100))
+            .expect_err("the recovery cannot read the damaged chain");
+        for error in [first, again] {
+            assert!(matches!(error, Error::Ledger(_)), "{error:?}");
+            assert_eq!(error.code(), "ownserp.ledger_fault");
+            assert!(!error.is_retryable(), "{error:?}");
+            assert_eq!(error.retry_after_secs(), None, "{error:?}");
+        }
+        drop(ledger);
+    }
+
+    #[test]
+    fn a_failed_write_refuses_reserve_with_a_retry_after_the_recovery_interval() {
+        let scratch = ScratchDir::new("ledger-reserve-heal-retry");
+        let path = scratch.join("calls.jsonl");
+        let ledger = Ledger::open(&path).expect("ledger");
+        inject(&ledger, WriteFault::Sync);
+        inject(&ledger, WriteFault::Sync);
+        assert!(ledger.append(record()).is_err());
+        assert!(!ledger.healthy());
+        let refused = ledger
+            .reserve(crate::Credits::new(1), crate::Credits::new(100))
+            .expect_err("the recovery write fails too");
+        assert_eq!(refused.code(), "ownserp.ledger_fault");
+        assert!(refused.is_retryable(), "{refused:?}");
+        assert_eq!(
+            refused.retry_after_secs(),
+            Some(RECOVERY_INTERVAL.as_secs()),
+            "{refused:?}"
+        );
+        assert!(refused.to_string().contains("syncing"), "{refused}");
+        ledger.inner.forget_last_recovery();
+        assert!(
+            ledger
+                .reserve(crate::Credits::new(1), crate::Credits::new(100))
+                .is_ok(),
+            "the retry heals the ledger"
+        );
+        assert_eq!(verify(&path).expect("chain verifies"), 1);
+        drop(ledger);
+    }
+
+    #[test]
+    fn credits_held_elsewhere_are_retried_soon_and_the_expiry_stays_in_the_message() {
+        let scratch = ScratchDir::new("ledger-held-elsewhere-retry");
+        let path = scratch.join("calls.jsonl");
+        let ledger = Ledger::open(&path).expect("ledger");
+        plant_claim(&path, "elsewhere", 5, reservations::unix_millis());
+        let refused = ledger
+            .reserve(crate::Credits::new(6), crate::Credits::new(10))
+            .expect_err("the claim holds the rest of the budget");
+        assert_eq!(refused.budget_cause(), Some(BudgetCause::HeldElsewhere));
+        assert!(refused.is_retryable());
+        assert_eq!(
+            refused.retry_after_secs(),
+            Some(5),
+            "a renewed claim can free at any moment, so the wait is not its expiry"
+        );
+        let message = refused.to_string();
+        assert!(message.contains("expires in"), "{message}");
+        assert!(message.contains("if their process stopped"), "{message}");
         drop(ledger);
     }
 

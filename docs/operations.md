@@ -23,7 +23,7 @@ ownserp serve --http
 
 - The server listens on `127.0.0.1:8777`. `--bind` picks another address.
 - It serves MCP over Streamable HTTP on `/mcp`, and the REST routes under `/v1`. It speaks MCP protocol versions `2026-07-28` and `2025-11-25`.
-- It requires a bearer token and refuses to start without one. To run a loopback server with no token on purpose, set `require_token = false` in the profile.
+- It requires a bearer token on every bind and refuses to start without one; a client on this machine that should need no token uses stdio.
 - A bind beyond loopback, or an `allowed_hosts` entry that is not a loopback name, also needs the `session_budget_credits` profile key, or the server refuses to start with `ownserp.config_error`. Set `per_call_credit_ceiling` too, to cap one call.
 - The server speaks plain HTTP, so tokens and results cross the network in clear text. Bind it to loopback, or to a private address that only trusted clients reach, and keep the port closed to the public internet.
 - `ownserp doctor --http` checks the settings as `serve --http` would, without starting a server.
@@ -43,6 +43,7 @@ ownserp token remove ci --yes
 - A running server reads the store again within about one second, so a change needs no restart.
 - To rotate a token, create the replacement, move the client to it, then revoke the first one.
 - Static tokens come from `OWNSERP_BEARER_TOKENS`, or from a file of `name:token` lines named by `--bearer-token-file` or `OWNSERP_BEARER_TOKEN_FILE`. The file must be owner-only (`chmod 600`).
+- A change to the token file or to `OWNSERP_BEARER_TOKENS` needs a restart, while the token store is read again within a second.
 
 ## Routes
 
@@ -62,12 +63,14 @@ Every other route needs a bearer token and a `Host` header on the allowed list, 
 - `GET /v1/openapi.json`: the OpenAPI document.
 - `GET /v1/capabilities`: the prices, the limits, the argument bounds, and the route map.
 - `GET /v1/skill`: the agent skill as Markdown.
+- `GET /v1/tasks/<taskId>`: an MCP task this token started. See Tasks.
+- `POST /v1/tasks/<taskId>/cancel`: cancels that task.
 
 Every answer carries an `X-Request-Id` header, and a problem body names the same id in `instance`.
 
 ## Limits
 
-- Rate limit: each caller gets `rate_limit_per_minute` requests a minute, 600 by default, with a burst of one tenth of that, at least 10. The caller is the bearer token name, or the client address when no token names it. A caller over the limit gets `429` with `ownserp.rate_limited` and `Retry-After`. Answers carry `RateLimit-Limit` and `RateLimit-Remaining`. The probes and `/metrics` do not count. `0` turns the limit off.
+- Rate limit: each caller gets `rate_limit_per_minute` requests a minute, 600 by default, with a burst of one tenth of that, at least 10. The caller is the bearer token name. A caller over the limit gets `429` with `ownserp.rate_limited` and `Retry-After`. Answers carry `RateLimit-Limit` and `RateLimit-Remaining`. The probes and `/metrics` do not count. `0` turns the limit off.
 - Body size: a request body may be at most 1 MiB. A larger body gets `413`.
 - Timing: the headers must arrive within 10 seconds and the body within 30 seconds. A late body gets `408`.
 - In flight: the server runs 128 requests at once. With a token store or more than one static token, one caller may hold 112 of them. A request over either cap gets `503` with `ownserp.busy`.
@@ -80,14 +83,28 @@ Every answer carries an `X-Request-Id` header, and a problem body names the same
 `callers.json`, in the folder of the token store, gives each bearer token name its own tools and limits:
 
 ```json
-{"callers": {"ci": {"tools": ["search", "usage"], "callsPerMinute": 60, "callsPerDay": 5000, "creditsPerDay": 2000}}}
+{"callers": {"ci": {"tools": ["search", "usage"], "callsPerMinute": 60, "callsPerDay": 5000, "creditsPerDay": 2000, "powerCredits": 5000}}}
 ```
 
 - `tools` lists the only tools the caller sees and calls. Leave it out to allow every enabled tool.
 - `callsPerMinute`, `callsPerDay`, and `creditsPerDay` cap the caller's calls and the credits they spend. Leave one out for no limit.
+- `powerCredits` lets this caller's paid calls run up to that many credits of the shared ledger spend, in place of the lowest session budget. Values are 1 to 1000000000.
 - A caller with no entry, and stdio, have no caller limits. The session budget still caps what all callers spend together.
-- Each server process counts the windows in memory, so they start again when it restarts.
+- `callsPerDay` and `creditsPerDay` count the caller's ledger rows of the last 24 hours plus its calls in flight in every process on the ledger, so they hold across processes and restarts. A call is one recorded request, so each research angle and page read counts. Each server process counts `callsPerMinute` in memory. A free call (`locations`, `resolve`, `status`), and a search or scrape answered from the cache or shared with an identical call in flight, also writes a row. For a caller with `callsPerDay` or `creditsPerDay`, it holds one call with no credits under the ledger lock until its row is written. `usage` writes no row and holds nothing.
 - The file must be owner-only, owned by the user that runs the server, and at most 64 KiB. A broken file stops `serve --http` at startup. A running server reads a changed file within a second and keeps the last good copy when the change does not load.
+
+## Tasks
+
+A client that declares the MCP tasks extension gets a task back from `batch`, `scrape`, `resolve`, and `research`, instead of the answer.
+
+- Only the token that started a task can read or cancel it. A task started over stdio lives only in that process.
+- Any other token, an unknown id, and a task past its keep window all get the same answer: `ownserp.bad_request`, as a `404` over REST.
+- The server keeps a finished task for 1 hour after it ends. A restart forgets every task. Stored `runOnceKey` answers live in the ledger folder, so they survive a restart for 24 hours.
+- `tasks/cancel`, or the REST cancel route, asks a working task to stop. Read the task again for its final status. A cancelled paid call may still have been billed.
+- Send a `runOnceKey` with every call that may become a task. Within 24 hours, on any server or command that shares the ledger folder, the same caller (the same bearer token, or stdio and command-line calls, which share one scope) sending the same call with the same key returns the stored answer at 0 credits.
+- `GET /v1/tasks/<taskId>` (and `HEAD`) answers `200` with `taskId`, `status`, `createdAt`, `lastUpdatedAt`, and, once the task ended, `result` (the JSON `POST /v1/<tool>` answers) or `error` (the problem document). A working task adds `Retry-After: 2`.
+- `POST /v1/tasks/<taskId>/cancel` takes no body or `{}`, and any other body gets `422`. It answers `202` with `Location` and `Retry-After: 2` when the task was working, and `200` with the task unchanged when it had already ended.
+- Revoking a token does not stop its running tasks. Each runs out its deadline, and the revoked token can no longer read it.
 
 ## Probes
 
@@ -139,6 +156,7 @@ The ledger is `calls.jsonl` in the ledger folder. Each line is one call: the too
 
 - Several servers and commands may share one ledger. Each holds a file lock only while it reads or writes, and waits up to 5 seconds for it.
 - `calls.reservations.jsonl` holds the credits each process has reserved but not yet recorded, so the budget holds across processes. A claim not renewed for 600 seconds, because its process died, is recorded as an `abandoned` row.
+- `run-once.jsonl` holds each `runOnceKey` claim: the caller, the tool, the key, a hash of the arguments, whether it still runs or was answered, and its times. The `run-once` folder holds one file per stored answer, and `run-once.lock` makes the claims atomic across processes. All of them are owner-only. A damaged store refuses keyed calls with `ownserp.ledger_fault` until the operator deletes `run-once.jsonl` and the `run-once` folder, which forgets every stored answer. A store written by a newer ownserp build is refused, not damaged: run the newest build on every process on that ledger folder and keep the store.
 - A row that fails to write waits in memory, up to 256 rows, and is retried. Readiness stays off until a write succeeds.
 - The chain is not keyed, so a local user who can write the folder can rewrite it. Keep the folder owner-only.
 
@@ -147,7 +165,7 @@ The commands:
 - `ownserp audit verify` checks the chain and the reservation file, and names the state (`absent`, `healthy`, `repairable_tail`, `damaged_chain`, `newer_format`, `foreign`, `not_regular`, or `busy`) with the next step. It exits `0` when the ledger is usable and `1` when it is not. `--json` prints the result as JSON, and `--ledger-file` checks another file, such as an archive.
 - `ownserp audit rotate` verifies the chain and renames the file to `calls-<unix seconds>.jsonl`. The next write starts a fresh chain, and the session budget starts again at zero. It deletes nothing. `--archive-damaged` archives a broken chain the same way. A running server on Linux or macOS picks up the fresh chain on its next write. On Windows, restart it.
 - `ownserp audit clear-reservations --yes` deletes the reservation file under the ledger lock. Use it when a damaged reservation file refuses paid calls. Each running process writes its claim again within 60 seconds.
-- `ownserp audit remove --yes` deletes the ledger, its archives, the reservation file, and `args.key`. This removes the spend history.
+- `ownserp audit remove --yes` deletes the ledger, its archives, the reservation file, the run-once store, and `args.key`. This removes the spend history.
 
 Without `--yes`, `clear-reservations` and `remove` only list what they would delete, and exit `2` when the list is not empty. Every audit command takes `--profile` and `--ledger-dir`, and needs no API key and no token.
 
@@ -162,7 +180,7 @@ The image is `ghcr.io/devops-infinity/ownserp`. It runs `ownserp serve --http` a
 
 `/var/lib/ownserp` is a volume that holds the ledger, its key, and the token store. Mount a named volume there, or they are lost with the container. A health check reads `/readyz` every 30 seconds.
 
-The bind reaches beyond the container, so the server needs a bearer token, an allowed host list, and the `session_budget_credits` profile key. Keep the profile on the data volume and name it with `OWNSERP_PROFILE`:
+Every HTTP server needs a bearer token. This bind reaches beyond the container, so it also needs an allowed host list and the `session_budget_credits` profile key. Keep the profile on the data volume and name it with `OWNSERP_PROFILE`:
 
 ```sh
 docker volume create ownserp-data
@@ -193,7 +211,37 @@ OWNSERP_BEARER_TOKEN="$(ownserp token create smoke --expires-in-days 1)" tools/s
 ownserp token remove smoke --yes
 ```
 
-`tools/smoke.sh` probes a running server and starts none. It checks the probes, `/metrics`, the MCP handshake and `tools/list`, `/v1/tools`, `/v1/usage`, `/v1/openapi.json`, `/v1/capabilities`, `/v1/skill`, and a call to `/v1/status`. It sends a token over plain HTTP only to a loopback host or a private IP address. It exits `0` when every check passes, `1` when one fails, and `2` on a bad command line.
+`tools/smoke.sh` probes a running server and starts none. It checks the probes, `/metrics`, the MCP handshake and `tools/list`, `/v1/tools`, `/v1/usage`, `/v1/openapi.json`, `/v1/capabilities`, `/v1/skill`, a call to `/v1/status`, and that `/v1/tasks/<random id>` answers `404` with `ownserp.bad_request`. It sends a token over plain HTTP only to a loopback host or a private IP address. It exits `0` when every check passes, `1` when one fails, and `2` on a bad command line or when no token is set.
+
+## Score search quality
+
+`ownserp eval` sends a set of queries and scores the results against what each query should return:
+
+```sh
+ownserp eval --file tools/eval/example-golden.json --max-credits 10
+```
+
+The file is a golden file: a JSON array of cases. `tools/eval/example-golden.json` holds an example. Each case takes these fields, and any other field is refused:
+
+- `query`: the text to search for. It is required and may not be blank.
+- `tool`: the search tool to call, one of `search`, `images`, `news`, `places`, `maps`, `videos`, `shopping`, `scholar`, and `patents`. The default is `search`.
+- `gl` and `hl`: the country and language codes sent with the query. Both are optional.
+- `expectUrls`: the result URLs the query should return.
+- `expectHosts`: the hosts the results should come from.
+- `maxAgeDays`: how old a dated result may be, in days, and still count as fresh, from 1 to 36500. A case without it does not measure freshness.
+
+Each case needs at least one entry in `expectUrls` or `expectHosts`, and no entry may be blank. The URL of a result is its `link`, or its `website` when it has no link, as places and maps results do.
+
+An expected URL matches a result only when the two are equal after both are normalized: surrounding spaces and trailing slashes are dropped, and letters are lowercased. `https://c.example/page` matches `https://C.example/page/` and does not match `https://c.example/page2`. An expected host matches the same host and each of its subdomains, so `b.example` matches `docs.b.example` and does not match `notb.example`. Letter case and a leading or trailing dot do not matter for hosts.
+
+Each case reports a hit when any expectation is met, its recall (the share of expectations met), its reciprocal rank (one over the rank of the first result that met one), and its freshness (the share of dated results within `maxAgeDays`). The summary averages them over the cases and adds the 50th and 95th percentile latency and the credits spent.
+
+Each case is a paid call at the price of its tool. It is reserved against the budget and written to the ledger like a tool command. The command refuses to start, and spends nothing, when the credits the cases plan pass `--max-credits`. These flags make it exit `1` when the run misses them:
+
+- `--min-hit-rate`, `--min-recall`, `--min-reciprocal-rank`, and `--min-freshness`, each from 0 to 1. `--min-freshness` also fails when no case measured freshness.
+- `--max-p95-ms`, the highest 95th percentile latency in milliseconds.
+
+A malformed golden file, or a plan over `--max-credits`, exits `2`. `--json` prints the report as JSON.
 
 ## The passage model
 

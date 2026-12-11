@@ -125,8 +125,11 @@ fn remove(dir: &Path, yes: bool) -> anyhow::Result<()> {
             emit(&format!("nothing to remove in {}", dir.display()))?;
             return Ok(());
         }
-        emit_lines(&planned_lines(&[], &planned))?;
-        return Err(CommandExit::usage(nothing_removed("pass --yes")));
+        let printed = emit_lines(&planned_lines(&[], &planned));
+        return finish_after_print(
+            Err(CommandExit::usage(nothing_removed("pass --yes"))),
+            printed,
+        );
     }
     let (removed, failure) = ownserp_core::remove(dir);
     let mut lines = planned_lines(&removed, &[]);
@@ -153,14 +156,16 @@ fn clear(ledger: &Path, flag: Option<&str>, json: bool, yes: bool) -> anyhow::Re
     if !yes {
         let planned = ownserp_core::reservation_files(ledger);
         let (value, lines) = clear_report(ledger, &[], &planned, &claims);
-        print(json, &value, &lines)?;
-        if planned.is_empty() {
-            return Ok(());
-        }
-        return Err(CommandExit::usage(scoped(
-            &nothing_removed("run `ownserp audit clear-reservations --yes`"),
-            flag,
-        )));
+        let printed = print(json, &value, &lines);
+        let outcome = if planned.is_empty() {
+            Ok(())
+        } else {
+            Err(CommandExit::usage(scoped(
+                &nothing_removed("run `ownserp audit clear-reservations --yes`"),
+                flag,
+            )))
+        };
+        return finish_after_print(outcome, printed);
     }
     let removed = ownserp_core::clear_reservations(ledger)
         .with_context(|| format!("clearing the reservation file beside {}", ledger.display()))?;

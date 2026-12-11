@@ -153,7 +153,7 @@ fn workspace_members(root: &Path) -> anyhow::Result<Vec<Member>> {
     members.dedup_by(|left, right| left.name == right.name);
     if members.is_empty() {
         return Err(CommandExit::usage(format!(
-            "{} names no package",
+            "{} names no package; pass --lockfile with the Cargo.lock of an ownserp checkout",
             manifest_path.display()
         )));
     }
@@ -1093,7 +1093,10 @@ checksum = "abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789"
         .context("building the bill of materials")
         .expect_err("unlisted");
         for (error, expected) in [
-            (empty, "names no package"),
+            (
+                empty,
+                "names no package; pass --lockfile with the Cargo.lock of an ownserp checkout",
+            ),
             (unsupported, "is not supported"),
             (unlisted, "does not list ownserp 2.0.0"),
         ] {

@@ -9,7 +9,6 @@ use secrecy::{ExposeSecret, SecretString};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 
-use crate::config::{MAX_TOKEN_NAME_CHARS, valid_token_name};
 use crate::error::{Error, Result};
 use crate::utc::{LATEST_RFC3339_SECS, SECONDS_PER_DAY, rfc3339};
 
@@ -20,6 +19,7 @@ pub const TOKEN_PREFIX: &str = "ownserp_";
 pub(crate) const TOKEN_STORE_FILE: &str = "tokens.json";
 /// Longest lifetime a managed token may have, in days.
 pub const MAX_EXPIRY_DAYS: u32 = 3650;
+pub(crate) const MAX_TOKEN_NAME_CHARS: usize = 32;
 const ID_BYTES: usize = 4;
 const SECRET_BYTES: usize = 32;
 const DIGEST_BYTES: usize = 32;
@@ -386,6 +386,15 @@ fn token_id(presented: &str) -> Option<&str> {
             .bytes()
             .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'));
     (id_ok && secret_ok).then_some(id)
+}
+
+pub(crate) fn valid_token_name(name: &str) -> bool {
+    (1..=MAX_TOKEN_NAME_CHARS).contains(&name.chars().count())
+        && name.chars().all(|character| {
+            character.is_ascii_lowercase()
+                || character.is_ascii_digit()
+                || matches!(character, '_' | '-')
+        })
 }
 
 fn valid_id(id: &str) -> bool {

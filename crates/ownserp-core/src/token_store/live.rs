@@ -1,28 +1,18 @@
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant, SystemTime};
+use std::time::{Duration, Instant};
 
 use super::TokenStore;
 #[cfg(unix)]
 use super::file::parent_of;
 use crate::error::{Error, Result};
-use crate::server::lock;
+use crate::file_stamp::{FileStamp, stamp_of};
+use crate::sync::lock;
+use crate::utc::unix_now;
 
 const RECHECK_EVERY: Duration = Duration::from_secs(1);
 const WARN_EVERY: Duration = Duration::from_secs(60);
 const FAIL_CLOSED_AFTER: Duration = Duration::from_secs(60);
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct FileStamp {
-    device: u64,
-    inode: u64,
-    modified: Option<SystemTime>,
-    length: u64,
-    #[cfg(unix)]
-    changed: (i64, i64),
-    #[cfg(unix)]
-    folder_access: Option<(u32, u32)>,
-}
 
 #[derive(Debug, Default)]
 struct LiveState {
@@ -34,7 +24,7 @@ struct LiveState {
     fail_closed: bool,
     warned_at: Option<Instant>,
     empty_warned_at: Option<Instant>,
-    requires_token: bool,
+    usable_store_tokens: usize,
 }
 
 impl LiveState {
@@ -42,7 +32,7 @@ impl LiveState {
         StoreView {
             store: Arc::clone(&self.store),
             refuse_store_tokens: self.fail_closed,
-            requires_token: self.requires_token,
+            usable_store_tokens: self.usable_store_tokens,
             reload_failing: self.failing_since.is_some(),
             last_good_age: self
                 .confirmed_at
@@ -55,7 +45,7 @@ impl LiveState {
 pub(crate) struct StoreView {
     pub(crate) store: Arc<TokenStore>,
     pub(crate) refuse_store_tokens: bool,
-    pub(crate) requires_token: bool,
+    pub(crate) usable_store_tokens: usize,
     pub(crate) reload_failing: bool,
     pub(crate) last_good_age: Option<Duration>,
 }
@@ -75,20 +65,20 @@ impl LiveTokens {
             state: Mutex::new(LiveState::default()),
         };
         let now = Instant::now();
-        let loaded = stamp_of(&live.path).and_then(|stamp| {
+        let loaded = store_stamp(&live.path).and_then(|stamp| {
             checked_load(&live.path, &live.static_names).map(|store| (store, stamp))
         });
         {
             let mut state = lock(&live.state);
             match loaded {
                 Ok((store, stamp)) => {
-                    state.requires_token = !store.is_empty();
                     state.store = Arc::new(store);
                     state.stamp = stamp;
                     state.confirmed_at = Some(now);
                 }
                 Err(error) => live.note_failure(&mut state, &error, now),
             }
+            state.usable_store_tokens = usable_in(&state);
         }
         live
     }
@@ -117,7 +107,7 @@ impl LiveTokens {
             state.checked_at = Some(now);
             (state.stamp.clone(), state.failing_since.is_some())
         };
-        let loaded = match stamp_of(&self.path) {
+        let loaded = match store_stamp(&self.path) {
             Ok(stamp) if !failing && stamp == known_stamp => None,
             Ok(stamp) => {
                 Some(checked_load(&self.path, &self.static_names).map(|store| (store, stamp)))
@@ -130,7 +120,22 @@ impl LiveTokens {
             Some(Ok((store, stamp))) => self.accept(&mut state, store, stamp, now),
             Some(Err(error)) => self.note_failure(&mut state, &error, now),
         }
+        self.recount(&mut state, now);
         state.view(now)
+    }
+
+    fn recount(&self, state: &mut LiveState, now: Instant) {
+        state.usable_store_tokens = usable_in(state);
+        let usable = self
+            .static_names
+            .len()
+            .saturating_add(state.usable_store_tokens);
+        if usable == 0 && admit(&mut state.empty_warned_at, now) {
+            tracing::warn!(
+                path = %self.path.display(),
+                "no usable bearer token is left: the token store has no active token, or its tokens are refused while it does not read, and no static token is set, so the server refuses every request until ownserp token create <name> adds one; this warning repeats at most once a minute"
+            );
+        }
     }
 
     fn accept(
@@ -147,7 +152,6 @@ impl LiveTokens {
             );
         }
         let emptied = !state.store.is_empty() && store.is_empty();
-        state.requires_token |= !store.is_empty();
         state.store = Arc::new(store);
         state.stamp = stamp;
         state.confirmed_at = Some(now);
@@ -167,18 +171,17 @@ impl LiveTokens {
         if self.static_names.is_empty() {
             tracing::warn!(
                 path = %self.path.display(),
-                "the token store is now empty and no static token is set, so the server refuses every request; run ownserp token create <name>, or restart the server to serve without a token where the settings allow it; this warning repeats at most once a minute"
+                "the token store is now empty and no static token is set, so the server refuses every request until ownserp token create <name> adds one; this warning repeats at most once a minute"
             );
         } else {
             tracing::warn!(
                 path = %self.path.display(),
-                "the token store is now empty; the server still requires a token, so only a static token is accepted until ownserp token create adds one; this warning repeats at most once a minute"
+                "the token store is now empty, so only a static token is accepted until ownserp token create <name> adds one; this warning repeats at most once a minute"
             );
         }
     }
 
     fn note_failure(&self, state: &mut LiveState, error: &Error, now: Instant) {
-        state.requires_token = true;
         let since = *state.failing_since.get_or_insert(now);
         if admit(&mut state.warned_at, now) {
             tracing::warn!(
@@ -193,6 +196,14 @@ impl LiveTokens {
                 "the token store has not read for over 60 seconds; store tokens are refused until it reads again, and static tokens still work"
             );
         }
+    }
+}
+
+fn usable_in(state: &LiveState) -> usize {
+    if state.fail_closed {
+        0
+    } else {
+        state.store.usable(unix_now())
     }
 }
 
@@ -219,41 +230,17 @@ pub(crate) fn name_clash_message(path: &Path, name: &str) -> String {
     )
 }
 
-fn stamp_of(path: &Path) -> Result<Option<FileStamp>> {
-    match std::fs::symlink_metadata(path) {
-        Ok(metadata) => Ok(Some(stamp_from(path, &metadata))),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(error) => Err(Error::Config(format!(
+fn store_stamp(path: &Path) -> Result<Option<FileStamp>> {
+    let stamp = stamp_of(path).map_err(|error| {
+        Error::Config(format!(
             "token store {} cannot be read: {}",
             path.display(),
             error.kind()
-        ))),
-    }
-}
-
-#[cfg(unix)]
-fn stamp_from(path: &Path, metadata: &std::fs::Metadata) -> FileStamp {
-    use std::os::unix::fs::MetadataExt;
-    FileStamp {
-        device: metadata.dev(),
-        inode: metadata.ino(),
-        modified: metadata.modified().ok(),
-        length: metadata.len(),
-        changed: (metadata.ctime(), metadata.ctime_nsec()),
-        folder_access: std::fs::metadata(parent_of(path))
-            .ok()
-            .map(|folder| (folder.uid(), folder.mode())),
-    }
-}
-
-#[cfg(not(unix))]
-fn stamp_from(_path: &Path, metadata: &std::fs::Metadata) -> FileStamp {
-    FileStamp {
-        device: 0,
-        inode: 0,
-        modified: metadata.modified().ok(),
-        length: metadata.len(),
-    }
+        ))
+    })?;
+    #[cfg(unix)]
+    let stamp = stamp.map(|stamp| stamp.with_folder_access(parent_of(path)));
+    Ok(stamp)
 }
 
 #[cfg(test)]

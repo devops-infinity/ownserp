@@ -86,6 +86,12 @@ fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
     era * 146_097 + day_of_era - 719_468
 }
 
+pub(crate) fn whole_seconds_up(wait: std::time::Duration) -> u64 {
+    wait.as_secs()
+        .saturating_add(u64::from(wait.subsec_nanos() > 0))
+        .max(1)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -127,6 +133,21 @@ mod tests {
             "２023-11-14T22:13:20Z",
         ] {
             assert_eq!(parse_rfc3339(bad), None, "{bad}");
+        }
+    }
+
+    #[test]
+    fn a_wait_rounds_up_to_whole_seconds_and_never_below_one() {
+        use std::time::Duration;
+        for (wait, seconds) in [
+            (Duration::ZERO, 1),
+            (Duration::from_millis(1), 1),
+            (Duration::from_secs(1), 1),
+            (Duration::from_millis(1_001), 2),
+            (Duration::from_millis(1_200), 2),
+            (Duration::from_secs(60), 60),
+        ] {
+            assert_eq!(whole_seconds_up(wait), seconds, "{wait:?}");
         }
     }
 }

@@ -55,7 +55,14 @@ def main():
         if recheck_date is None:
             undated_ids.append(advisory_id)
             continue
-        days_left = (datetime.date.fromisoformat(recheck_date.group(1)) - today).days
+        try:
+            recheck_day = datetime.date.fromisoformat(recheck_date.group(1))
+        except ValueError as error:
+            raise SystemExit(
+                f"{advisory_id}: {recheck_date.group(1)} is not a calendar date; "
+                "write the recheck date as by YYYY-MM-DD in deny.toml"
+            ) from error
+        days_left = (recheck_day - today).days
         if days_left < 0:
             expired_ids.append(advisory_id)
         elif days_left <= WARN_DAYS:

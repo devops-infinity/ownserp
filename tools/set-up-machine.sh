@@ -28,7 +28,9 @@ The steps:
   shell help      write the shell completions and the manual page
   AI tools        add the ownserp MCP entry to Claude Code, Codex, and
                   Command Code where it is missing; an existing entry stays, and
-                  a Claude Code entry whose command is gone fails the step
+                  a Claude Code entry whose command is gone fails the step; a
+                  Claude Code HTTP entry with no Authorization header gets a
+                  warning, because serve --http needs a bearer token
 
 Options:
   --binary <path>   the installed ownserp (default ~/.local/bin/ownserp)
@@ -212,19 +214,19 @@ write_shell_help() {
 	write_output_of "$(data_home)/man/man1/ownserp.1" "$BINARY" man
 }
 
-claude_entry_command() {
-	local line
+claude_entry_field() {
+	local name="$1" line
 	while IFS= read -r line; do
-		if [[ "$line" =~ ^[[:space:]]*Command:[[:space:]]+(.*[^[:space:]])[[:space:]]*$ ]]; then
+		if [[ "$line" =~ ^[[:space:]]*${name}:[[:space:]]+(.*[^[:space:]])[[:space:]]*$ ]]; then
 			printf '%s\n' "${BASH_REMATCH[1]}"
 			return 0
 		fi
-	done <<<"$1"
+	done <<<"$2"
 }
 
 require_runnable_claude_entry() {
 	local entry_command
-	entry_command="$(claude_entry_command "$1")"
+	entry_command="$(claude_entry_field Command "$1")"
 	[[ "$entry_command" == /* ]] || return 0
 	[[ ! -f "$entry_command" || ! -x "$entry_command" ]] || return 0
 	step_problem "the Claude Code ownserp entry starts $entry_command, which is not an executable file, so Claude Code cannot start the server; the entry was left as it was; to repoint it, run: claude mcp remove ownserp, then: $(rerun_command)"
@@ -240,8 +242,18 @@ describes_claude_entry() {
 	[[ "$1" =~ $entry_line ]]
 }
 
+warn_about_a_tokenless_claude_entry() {
+	local entry_type url authorization_line=$'(^|\n)[[:space:]]*authorization:'
+	entry_type="$(claude_entry_field Type "$1")"
+	[[ "${entry_type,,}" == http || "${entry_type,,}" == sse ]] || return 0
+	[[ ! "${1,,}" =~ $authorization_line ]] || return 0
+	url="$(claude_entry_field URL "$1")"
+	warn "the Claude Code ownserp entry reaches ${url:-an HTTP server} with no Authorization header, and serve --http refuses every request without a bearer token; create a token with: ownserp token create <name>, set OWNSERP_BEARER_TOKEN to it where Claude Code starts, then replace the entry: claude mcp remove ownserp, then add the entry that this prints: ownserp mcp-config --client claude-code --url ${url:-<URL>}"
+}
+
 keep_claude_entry() {
 	require_runnable_claude_entry "$1" || return 1
+	warn_about_a_tokenless_claude_entry "$1"
 	log_line INFO "kept the existing ownserp entry: Claude Code"
 }
 
@@ -273,7 +285,7 @@ add_claude_entry() {
 claude_config_entry() {
 	local file="${CLAUDE_CONFIG_DIR:-$HOME}/.claude.json"
 	[[ -f "$file" ]] || return 0
-	jq -r '.mcpServers.ownserp // empty | "Command: \(.command // "")"' "$file" 2>/dev/null || true
+	jq -r '.mcpServers.ownserp // empty | "Type: \(.type // "stdio")\nCommand: \(.command // "")\nURL: \(.url // "")" + (if (.headers // {} | keys | map(ascii_downcase) | any(. == "authorization")) then "\nAuthorization: set" else "" end)' "$file" 2>/dev/null || true
 }
 
 register_with_claude_code() {

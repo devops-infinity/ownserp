@@ -20,19 +20,24 @@ mod cost;
 mod credits;
 mod error;
 mod eval;
+mod file_safety;
+mod file_stamp;
 mod fs_read;
 mod hash_key;
+mod holds;
 mod ledger;
 mod page;
 mod passage_model;
 mod projection;
 mod prompts;
+mod redact;
 mod response;
 #[cfg(test)]
 mod scratch_dir;
 mod server;
 mod skill;
 mod stale_files;
+mod sync;
 #[cfg(test)]
 mod test_upstream;
 mod text;
@@ -79,9 +84,11 @@ pub use projection::MAX_RESULT_BYTES;
 pub use response::{AnswerBox, KnowledgeGraph, OrganicItem, PeopleAlsoAsk};
 pub use secrecy::{ExposeSecret, SecretString};
 pub use serde_json;
+#[doc(hidden)]
+pub use server::signals::stop_signal;
 pub use server::{Metrics, OwnserpHandler, serve_http, serve_stdio};
 #[doc(hidden)]
-pub use server::{serve_http_on, serve_io, stop_signal};
+pub use server::{serve_http_on, serve_io};
 pub use skill::{SKILL_NAME, SKILL_URI, read_skill_resource, skill_markdown, skill_resources};
 pub use stale_files::{is_temporary_of, remove_stale_files, temporary_name};
 pub use text::sanitize;

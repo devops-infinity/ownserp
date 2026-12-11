@@ -37,6 +37,7 @@ remove_temp_files() {
 
 readonly DEFAULT_BUILD_LIMIT_GB=200
 readonly GATE_PASS_MAX_AGE_SECS=86400
+readonly VERSION_STAMPED_FILES=(Cargo.toml crates/ownserp/Cargo.toml Cargo.lock README.md server.json mcpb/manifest.json Dockerfile)
 
 minimum_version() {
 	case "$1" in
@@ -374,20 +375,26 @@ cargo_running() {
 	pgrep -x cargo >/dev/null 2>&1
 }
 
-trim_build_artifacts() {
-	local repository="$1" limit_gb="$2" dry_run="${3:-0}"
-	local metadata build_directory target_directory resolved_repository used_kb=0 directory_kb directory
-	[[ "$limit_gb" != off ]] || return 0
-	[[ -z "${CARGO_TARGET_DIR:-}${CARGO_BUILD_TARGET_DIR:-}" ]] || return 0
-	command -v cargo >/dev/null 2>&1 && command -v jq >/dev/null 2>&1 || return 0
-	resolved_repository="$(cd -- "$repository" && pwd -P)" || return 0
-	metadata="$(cd -- "$repository" && cargo metadata --format-version 1 --no-deps 2>/dev/null)" || return 0
-	build_directory="$(jq -r '.build_directory // empty' <<<"$metadata" 2>/dev/null)" || return 0
-	target_directory="$(jq -r '.target_directory // empty' <<<"$metadata" 2>/dev/null)" || return 0
-	[[ -n "$build_directory" && -n "$target_directory" ]] || return 0
+dir_kb() {
+	if [[ ! -d "$1" ]]; then
+		printf '0\n'
+		return 0
+	fi
+	du -sk "$1" 2>/dev/null | awk 'NR == 1 { print $1 + 0 }' || true
+}
+
+build_data_directories() {
+	local repository="$1" metadata build_directory target_directory resolved_repository
+	[[ -z "${CARGO_TARGET_DIR:-}${CARGO_BUILD_TARGET_DIR:-}" ]] || return 1
+	command -v cargo >/dev/null 2>&1 && command -v jq >/dev/null 2>&1 || return 1
+	resolved_repository="$(cd -- "$repository" && pwd -P)" || return 1
+	metadata="$(cd -- "$repository" && cargo metadata --format-version 1 --no-deps 2>/dev/null)" || return 1
+	build_directory="$(jq -r '.build_directory // empty' <<<"$metadata" 2>/dev/null)" || return 1
+	target_directory="$(jq -r '.target_directory // empty' <<<"$metadata" 2>/dev/null)" || return 1
+	[[ -n "$build_directory" && -n "$target_directory" ]] || return 1
 	case "$target_directory/" in
 	"$repository"/* | "$resolved_repository"/*) ;;
-	*) return 0 ;;
+	*) return 1 ;;
 	esac
 	case "$build_directory/" in
 	"$repository"/* | "$resolved_repository"/*) ;;
@@ -396,18 +403,36 @@ trim_build_artifacts() {
 		*"{workspace-path-hash}"* | *"{workspace-root}"*) ;;
 		*)
 			warn "the build folder $build_directory may be shared with other projects, so it is left alone; clean it by hand"
-			return 0
+			return 1
 			;;
 		esac
 		;;
 	esac
-	for directory in "$build_directory" "$target_directory"; do
-		[[ -d "$directory" ]] || continue
-		[[ "$directory" == "$build_directory" || "$directory/" != "$build_directory"/* ]] || continue
-		directory_kb="$(du -sk "$directory" 2>/dev/null | awk 'NR == 1 { print $1 + 0 }')" || true
-		used_kb=$((used_kb + ${directory_kb:-0}))
-		[[ "$build_directory" != "$target_directory" ]] || break
-	done
+	printf '%s\n%s\n' "$build_directory" "$target_directory"
+}
+
+build_data_kb() {
+	local build_directory="$1" target_directory="$2" build_kb target_kb
+	if [[ "$target_directory/" == "$build_directory"/* ]]; then
+		build_kb="$(dir_kb "$build_directory")"
+		printf '%s\n' "${build_kb:-0}"
+	elif [[ "$build_directory/" == "$target_directory"/* ]]; then
+		target_kb="$(dir_kb "$target_directory")"
+		printf '%s\n' "${target_kb:-0}"
+	else
+		build_kb="$(dir_kb "$build_directory")"
+		target_kb="$(dir_kb "$target_directory")"
+		printf '%s\n' "$((${build_kb:-0} + ${target_kb:-0}))"
+	fi
+}
+
+trim_build_artifacts() {
+	local repository="$1" limit_gb="$2" dry_run="${3:-0}" directories build_directory target_directory used_kb
+	[[ "$limit_gb" != off ]] || return 0
+	directories="$(build_data_directories "$repository")" || return 0
+	build_directory="${directories%%$'\n'*}"
+	target_directory="${directories#*$'\n'}"
+	used_kb="$(build_data_kb "$build_directory" "$target_directory")"
 	((used_kb > limit_gb * 1048576)) || return 0
 	if cargo_running; then
 		warn "a cargo process is running, so the build data is left alone this time"
@@ -535,34 +560,48 @@ set_manifest_version() {
 	replace_file "$tmp" "$file"
 }
 
-stamp_version() {
-	local root="$1" from="$2" to="$3"
-	local manifest="$root/Cargo.toml"
-	[[ -f "$manifest" ]] || die "missing $manifest"
-	TEMP_FILES+=("$manifest.bak" "$root/crates/ownserp/Cargo.toml.bak" "$root/README.md.bak" "$root/Dockerfile.bak")
-	sed -i.bak "s/^version = \"${from//./\\.}\"$/version = \"$to\"/" "$manifest"
-	rm -f "$manifest.bak"
-	local dependency="$root/crates/ownserp/Cargo.toml"
-	if [[ -f "$dependency" ]]; then
-		sed -i.bak -E "s|(ownserp-core = \{ path = \"\.\./ownserp-core\", version = \")[0-9][0-9.]*(\" \})|\1$to\2|" "$dependency"
-		rm -f "$dependency.bak"
-	fi
-	local readme="$root/README.md"
-	if [[ -f "$readme" ]]; then
-		sed -i.bak -E "s|^VERSION=[0-9][0-9.]*$|VERSION=$to|" "$readme"
-		rm -f "$readme.bak"
-	fi
-	local manifest_file
-	for manifest_file in server.json mcpb/manifest.json; do
-		if [[ -f "$root/$manifest_file" ]]; then
-			set_manifest_version "$root/$manifest_file" "$to"
-		fi
+version_stamp_kind() {
+	case "$1" in
+	*.json) printf 'json\n' ;;
+	Cargo.lock) printf 'lockfile\n' ;;
+	*) printf 'text\n' ;;
+	esac
+}
+
+version_stamped_files() {
+	local kind="$1" file
+	for file in "${VERSION_STAMPED_FILES[@]}"; do
+		[[ "$kind" == all || "$(version_stamp_kind "$file")" == "$kind" ]] || continue
+		printf '%s\n' "$file"
 	done
-	local dockerfile="$root/Dockerfile"
-	if [[ -f "$dockerfile" ]]; then
-		sed -i.bak "s/org.opencontainers.image.version=\"[0-9.]*\"/org.opencontainers.image.version=\"$to\"/" "$dockerfile"
-		rm -f "$dockerfile.bak"
-	fi
+}
+
+stamp_text_file() {
+	local path="$1" file="$2" from="$3" to="$4" expression
+	case "$file" in
+	Cargo.toml) expression="s/^version = \"${from//./\\.}\"$/version = \"$to\"/" ;;
+	crates/ownserp/Cargo.toml) expression="s|(ownserp-core = \{ path = \"\.\./ownserp-core\", version = \")[0-9][0-9.]*(\" \})|\1$to\2|" ;;
+	README.md) expression="s|^VERSION=[0-9][0-9.]*$|VERSION=$to|" ;;
+	Dockerfile) expression="s/org.opencontainers.image.version=\"[0-9.]*\"/org.opencontainers.image.version=\"$to\"/" ;;
+	*) die "no version stamp is defined for $file" ;;
+	esac
+	sed -i.bak -E "$expression" "$path"
+	rm -f "$path.bak"
+}
+
+stamp_version() {
+	local root="$1" from="$2" to="$3" file
+	[[ -f "$root/Cargo.toml" ]] || die "missing $root/Cargo.toml"
+	while IFS= read -r file; do
+		TEMP_FILES+=("$root/$file.bak")
+	done < <(version_stamped_files text)
+	for file in "${VERSION_STAMPED_FILES[@]}"; do
+		[[ -f "$root/$file" ]] || continue
+		case "$(version_stamp_kind "$file")" in
+		json) set_manifest_version "$root/$file" "$to" ;;
+		text) stamp_text_file "$root/$file" "$file" "$from" "$to" ;;
+		esac
+	done
 }
 
 verify_version_stamps() {
@@ -572,14 +611,14 @@ verify_version_stamps() {
 		warn "Cargo.toml reports $actual"
 		mismatch=1
 	fi
-	for file in server.json mcpb/manifest.json; do
+	while IFS= read -r file; do
 		[[ -f "$root/$file" ]] || continue
 		actual="$(jq -r .version "$root/$file")"
 		if [[ "$actual" != "$want" ]]; then
 			warn "$file reports $actual"
 			mismatch=1
 		fi
-	done
+	done < <(version_stamped_files json)
 	if [[ -f "$root/Dockerfile" ]] && ! grep -q "org.opencontainers.image.version=\"$want\"" "$root/Dockerfile"; then
 		warn "Dockerfile does not label $want"
 		mismatch=1

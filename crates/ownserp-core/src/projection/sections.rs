@@ -1,3 +1,5 @@
+use std::collections::HashSet;
+
 use serde_json::Value;
 
 use super::fields::{
@@ -226,9 +228,10 @@ fn page_texts(raw: &Value, request: ScrapeRequest<'_>, structured: &[Value]) -> 
 
 fn web_links(raw: &Value, key: &str, page: Option<&Url>) -> Option<Vec<String>> {
     let mut kept: Vec<String> = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
     for link in text_array(raw, key)? {
         if let LinkTarget::Web(address) = link_target(&link, page)
-            && !kept.contains(&address)
+            && seen.insert(address.clone())
         {
             kept.push(address);
         }
@@ -561,6 +564,18 @@ mod tests {
             content.images,
             Some(vec!["https://example.org/i.png".to_owned()])
         );
+    }
+
+    #[test]
+    fn many_links_come_back_once_each_in_first_seen_order() {
+        let distinct: Vec<String> = (0..50_000)
+            .map(|index| format!("https://example.org/{index}"))
+            .collect();
+        let mut links = distinct.clone();
+        links.extend(distinct.iter().rev().cloned());
+        links.extend(distinct.iter().step_by(7).cloned());
+        let raw = json!({ "links": links });
+        assert_eq!(web_links(&raw, "links", None), Some(distinct));
     }
 
     #[test]

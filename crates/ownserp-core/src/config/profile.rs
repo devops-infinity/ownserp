@@ -4,15 +4,24 @@ use serde::Deserialize;
 
 use super::KNOBS;
 use super::dirs::config_dir_from;
-#[cfg(unix)]
-use super::effective_uid;
 use super::resolve::{Resolver, setting_env};
 use crate::error::{Error, Result};
+#[cfg(unix)]
+use crate::file_safety::effective_uid;
 use crate::fs_read::read_capped_text;
 use crate::types::{PackTier, TimeFilter};
 
 const MAX_PROFILE_BYTES: u64 = 64 * 1024;
-const REMOVED_PROFILE_KEYS: &[&str] = &["trusted_proxies"];
+const REMOVED_PROFILE_KEYS: &[(&str, &str)] = &[
+    (
+        "trusted_proxies",
+        "the server reads each client address from its own TCP connection; delete the key",
+    ),
+    (
+        "require_token",
+        "serve --http now requires a bearer token on every bind, loopback included; delete the key, then run ownserp token create <name> and give the token to each HTTP client, or connect the client over stdio (ownserp serve without --http), which needs no token",
+    ),
+];
 const LONGEST_SHOWN_WORD: usize = 23;
 
 #[derive(Debug, Default, Deserialize)]
@@ -31,7 +40,6 @@ pub(super) struct Profile {
     pub(super) allowed_tools: Option<Vec<String>>,
     pub(super) http: Option<bool>,
     pub(super) bind: Option<String>,
-    pub(super) require_token: Option<bool>,
     pub(super) token_store: Option<PathBuf>,
     pub(super) allowed_hosts: Option<Vec<String>>,
     pub(super) rate_limit_per_minute: Option<u32>,
@@ -154,12 +162,12 @@ fn read_profile(path: &Path) -> Result<Profile> {
             path.display()
         )));
     }
-    if let Some(key) = REMOVED_PROFILE_KEYS
+    if let Some((key, reason)) = REMOVED_PROFILE_KEYS
         .iter()
-        .find(|key| table.contains_key(**key))
+        .find(|(key, _)| table.contains_key(*key))
     {
         return Err(Error::Config(format!(
-            "profile {} sets {key}, which is removed because the server reads each client address from its own TCP connection; delete the key",
+            "profile {} sets {key}, which is removed because {reason}",
             path.display()
         )));
     }
@@ -225,11 +233,11 @@ fn access_problem(metadata: &std::fs::Metadata) -> Option<&'static str> {
     let owner = metadata.uid();
     if owner != effective_uid() && owner != 0 {
         return Some(
-            "is owned by another user, who could change its budget, token rule, and bind; chown it to the user that runs ownserp",
+            "is owned by another user, who could change its budget, token store, and bind; chown it to the user that runs ownserp",
         );
     }
     (metadata.mode() & 0o022 != 0).then_some(
-        "is writable by the group or other users, who could change its budget, token rule, and bind; run chmod 644 or chmod 600 on it",
+        "is writable by the group or other users, who could change its budget, token store, and bind; run chmod 644 or chmod 600 on it",
     )
 }
 
@@ -324,6 +332,43 @@ mod tests {
             .expect_err("must fail")
             .to_string();
         assert!(named.contains(" in enable_batch: "), "{named}");
+    }
+
+    #[test]
+    fn each_removed_profile_key_is_refused_with_its_own_reason() {
+        let cases = [
+            (
+                "trusted_proxies = [\"10.0.0.0/8\"]\n",
+                "sets trusted_proxies, which is removed because the server reads each client address from its own TCP connection; delete the key",
+            ),
+            (
+                "require_token = false\n",
+                "sets require_token, which is removed because serve --http now requires a bearer token on every bind, loopback included; delete the key, then run ownserp token create <name>",
+            ),
+        ];
+        for (body, expected) in cases {
+            let text = load(
+                "removed-key",
+                body,
+                &[("SERPER_API_KEY", "test-key")],
+                base_overrides(),
+            )
+            .expect_err("a removed key is refused")
+            .to_string();
+            assert!(text.contains(expected), "{text}");
+        }
+        let text = load(
+            "removed-require-token",
+            "require_token = true\n",
+            &[],
+            base_overrides(),
+        )
+        .expect_err("a removed key is refused whatever its value")
+        .to_string();
+        assert!(
+            text.contains("ownserp serve without --http), which needs no token"),
+            "{text}"
+        );
     }
 
     #[test]

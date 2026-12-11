@@ -193,6 +193,17 @@ suppression_repository() {
 	[[ "$output" == *"remove it from deny.toml and .cargo/audit.toml"* ]]
 }
 
+@test "check-suppressions fails a recheck date that is not a calendar date and names the advisory" {
+	command -v python3 >/dev/null || skip "python3 is not installed"
+	local repository_copy
+	repository_copy="$(suppression_repository 100 RUSTSEC-2000-0001)"
+	printf '[advisories]\nignore = [{ id = "RUSTSEC-2000-0001", reason = "recheck by 2026-02-30" }]\n' >"$repository_copy/deny.toml"
+	run python3 "$repository_copy/tools/check-suppressions.py"
+	[ "$status" -eq 1 ]
+	[ "$output" = "RUSTSEC-2000-0001: 2026-02-30 is not a calendar date; write the recheck date as by YYYY-MM-DD in deny.toml" ]
+	[[ "$output" != *"Traceback"* ]]
+}
+
 @test "check-suppressions fails a suppression whose reason has no recheck date" {
 	command -v python3 >/dev/null || skip "python3 is not installed"
 	local repository_copy
@@ -384,6 +395,24 @@ STUB
 	[ "$status" -eq 0 ]
 	grep -qx 'version = "1.3.0"' "$directory/Cargo.toml"
 	grep -qx 'version = "1x2y3"' "$directory/Cargo.toml"
+}
+
+@test "build_data_kb counts a build folder inside the target folder once" {
+	local target="$BATS_TEST_TMPDIR/repository/target" cache="$BATS_TEST_TMPDIR/cache" target_kb cache_kb
+	mkdir -p "$target/build/debug" "$target/debug" "$cache"
+	head -c 65536 /dev/zero >"$target/build/debug/unit"
+	head -c 65536 /dev/zero >"$target/debug/ownserp"
+	head -c 65536 /dev/zero >"$cache/unit"
+	target_kb="$(call_library dir_kb "$target")"
+	cache_kb="$(call_library dir_kb "$cache")"
+	[ "$target_kb" -gt 0 ]
+	[ "$cache_kb" -gt 0 ]
+	[ "$(call_library build_data_kb "$target/build" "$target")" -eq "$target_kb" ]
+	[ "$(call_library build_data_kb "$target" "$target/build")" -eq "$target_kb" ]
+	[ "$(call_library build_data_kb "$target" "$target")" -eq "$target_kb" ]
+	[ "$(call_library build_data_kb "$cache" "$target")" -eq $((cache_kb + target_kb)) ]
+	[ "$(call_library build_data_kb "$BATS_TEST_TMPDIR/missing" "$target")" -eq "$target_kb" ]
+	[ "$(call_library dir_kb "$BATS_TEST_TMPDIR/missing")" -eq 0 ]
 }
 
 @test "link_tools fails and names a tool that is not installed" {

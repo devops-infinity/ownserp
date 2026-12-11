@@ -10,7 +10,7 @@ common_setup() {
 		unset "$variable_name"
 	done < <(compgen -e | grep '^OWNSERP_' || true)
 	unset SERPER_API_KEY GITHUB_TOKEN MCP_GITHUB_TOKEN GH_TOKEN XDG_CONFIG_HOME XDG_DATA_HOME XDG_CACHE_HOME
-	unset NPM_CONFIG_USERCONFIG GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE
+	unset NPM_CONFIG_USERCONFIG GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE CODEX_HOME CLAUDE_CONFIG_DIR
 	export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 RUSTUP_AUTO_INSTALL=0
 	export TMPDIR="$BATS_TEST_TMPDIR/scratch"
 	mkdir -p "$TMPDIR"
@@ -25,7 +25,7 @@ fake_tool() {
 }
 
 call_library() {
-	# shellcheck disable=SC2016
+	# shellcheck disable=SC2016 # the child bash expands $1, not this shell
 	"$BASH" -c 'set -Eeuo pipefail; source "$1/tools/lib.sh"; shift; "$@"' _ "$REPO" "$@"
 }
 
@@ -47,4 +47,32 @@ commit_all() {
 	[[ -d "$root/.git" ]] || git -C "$root" init -q -b main
 	git -C "$root" add -A
 	git -C "$root" -c user.name=t -c user.email=t@example.test -c commit.gpgsign=false commit -q --allow-empty -m "$message"
+}
+
+held_step() {
+	cat <<'STEP'
+: >"$STEP_STARTED"
+i=0
+while [ ! -e "$STEP_RELEASE" ] && [ "$i" -lt 300 ]; do
+	sleep 0.1
+	i=$((i + 1))
+done
+STEP
+}
+
+wait_for_file() {
+	local file="$1" tries=0
+	while [[ ! -e "$file" ]]; do
+		((tries < 300)) || return 1
+		sleep 0.1
+		tries=$((tries + 1))
+	done
+}
+
+sha256_hex() {
+	if command -v sha256sum >/dev/null 2>&1; then
+		sha256sum "$1" | awk '{print $1}'
+	else
+		shasum -a 256 "$1" | awk '{print $1}'
+	fi
 }

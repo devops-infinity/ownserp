@@ -9,7 +9,8 @@ use tokio::io::{
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
-use super::{OwnserpHandler, shutdown_signal};
+use super::OwnserpHandler;
+use super::signals::shutdown_signal;
 use crate::config::Settings;
 use crate::error::{Error, Result};
 

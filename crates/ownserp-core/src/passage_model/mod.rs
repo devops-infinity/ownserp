@@ -7,7 +7,7 @@ use std::cell::{Cell, OnceCell};
 use std::collections::BTreeMap;
 use std::future::Future;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
 use rten::Model;
@@ -23,6 +23,7 @@ pub use files::{
 };
 
 use crate::error::{Error, Result, code};
+use crate::sync::lock;
 use files::{MODEL_FILES, MODEL_REVISION, REVISION_FILE, verified_files};
 use head::ScoringHead;
 use tokens::{PaddedBatch, build_tokenizer, padded, paired_tokens, with_unused_byte_entries};
@@ -304,17 +305,11 @@ fn fingerprint(directory: &Path) -> Fingerprint {
 }
 
 fn cached(directory: &Path) -> Option<Arc<PassageModel>> {
-    LOADED
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .get(directory)
-        .cloned()
+    lock(&LOADED).get(directory).cloned()
 }
 
 fn remembered_failure(directory: &Path, print: &Fingerprint) -> Option<PassageModelState> {
-    FAILED
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
+    lock(&FAILED)
         .get(directory)
         .filter(|(seen, _)| seen == print)
         .map(|(_, state)| state.clone())
@@ -322,7 +317,7 @@ fn remembered_failure(directory: &Path, print: &Fingerprint) -> Option<PassageMo
 
 // A failed load is remembered by the files' sizes and modified times, so unchanged files are not read again.
 fn load_model(directory: &Path) -> std::result::Result<Arc<PassageModel>, PassageModelState> {
-    let _loading = LOAD_GUARD.lock().unwrap_or_else(PoisonError::into_inner);
+    let _loading = lock(&LOAD_GUARD);
     if let Some(model) = cached(directory) {
         return Ok(model);
     }
@@ -333,24 +328,15 @@ fn load_model(directory: &Path) -> std::result::Result<Arc<PassageModel>, Passag
     match PassageModel::load(directory) {
         Ok(model) => {
             let model = Arc::new(model);
-            LOADED
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .insert(directory.to_path_buf(), Arc::clone(&model));
-            FAILED
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .remove(directory);
+            lock(&LOADED).insert(directory.to_path_buf(), Arc::clone(&model));
+            lock(&FAILED).remove(directory);
             Ok(model)
         }
         Err(state) => {
             if state != PassageModelState::Absent {
                 tracing::warn!(state = %state.detail(), "the passage model was not loaded");
             }
-            FAILED
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .insert(directory.to_path_buf(), (print, state.clone()));
+            lock(&FAILED).insert(directory.to_path_buf(), (print, state.clone()));
             Err(state)
         }
     }

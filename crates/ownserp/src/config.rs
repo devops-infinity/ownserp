@@ -9,9 +9,10 @@ use ownserp_core::{
 
 use crate::cli::{ConfigAction, ConfigArgs, ConfigShowArgs};
 use crate::exit::CommandExit;
-use crate::output::{emit, emit_lines, print, report, setting_lines};
+use crate::output::{emit, emit_lines, finish_after_print, print, report, setting_lines};
 
-const TERMINAL_REFUSAL: &str = "stdin is a terminal and a typed key would be echoed; pipe the key instead, for example: printf '%s\\n' \"$SERPER_API_KEY\" | ownserp config set-api-key";
+const PIPE_EXAMPLE: &str = "printf '%s\\n' \"$SERPER_API_KEY\" | ownserp config set-api-key";
+const MAX_KEY_BYTES: u64 = 4096;
 const STORED: &str = "stored the key in the OS keychain";
 const ENVIRONMENT_WINS: &str = "SERPER_API_KEY is also set and takes precedence over the keychain, so this stored key will not be used until that variable is unset";
 
@@ -63,7 +64,9 @@ fn store_key(
     environment_key: bool,
 ) -> anyhow::Result<Vec<String>> {
     if stdin_is_terminal {
-        return Err(CommandExit::usage(TERMINAL_REFUSAL));
+        return Err(CommandExit::usage(format!(
+            "stdin is a terminal and a typed key would be echoed; pipe the key instead, for example: {PIPE_EXAMPLE}"
+        )));
     }
     report("reading the API key from stdin");
     let secret = SecretString::from(read_key(reader)?);
@@ -78,12 +81,14 @@ fn store_key(
 fn read_key(reader: impl Read) -> anyhow::Result<String> {
     let mut buffer = Vec::new();
     reader
-        .take(4096)
+        .take(MAX_KEY_BYTES)
         .read_to_end(&mut buffer)
         .context("reading stdin")?;
     let cleaned = match std::str::from_utf8(&buffer) {
         Ok(raw) => clean_key(raw),
-        Err(_) => Err(CommandExit::usage("the key on stdin is not valid UTF-8")),
+        Err(_) => Err(CommandExit::usage(format!(
+            "the key on stdin is not valid UTF-8; pipe the key as plain text, for example: {PIPE_EXAMPLE}"
+        ))),
     };
     buffer.fill(0);
     let _ = std::hint::black_box(&buffer);
@@ -93,7 +98,9 @@ fn read_key(reader: impl Read) -> anyhow::Result<String> {
 fn clean_key(raw: &str) -> anyhow::Result<String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
-        return Err(CommandExit::usage("no key on stdin"));
+        return Err(CommandExit::usage(format!(
+            "no key on stdin; pipe the key, for example: {PIPE_EXAMPLE}"
+        )));
     }
     if let Some(problem) = api_key_problem(trimmed) {
         return Err(CommandExit::usage(format!("the key {problem}")));
@@ -106,7 +113,10 @@ fn show(args: ConfigShowArgs) -> anyhow::Result<()> {
     let (settings, problems) =
         Settings::load_tolerant(args.into_overrides()).context("resolving settings")?;
     let (value, lines) = with_problems(show_with(&settings, keychain_lookup), &problems);
-    print(json, &value, &lines)?;
+    finish_after_print(problems_outcome(&problems), print(json, &value, &lines))
+}
+
+fn problems_outcome(problems: &[String]) -> anyhow::Result<()> {
     if problems.is_empty() {
         return Ok(());
     }
@@ -435,5 +445,43 @@ mod tests {
             "problems: 1; each shows its default above until it is fixed"
         );
         assert_eq!(lines[2], format!("  - {problem}"));
+    }
+
+    #[test]
+    fn config_show_with_problems_keeps_its_failure_when_the_reader_closes_early() {
+        use std::io::Write;
+
+        use crate::output::{PrintError, fixtures::ClosedPipe};
+
+        let printed = ClosedPipe
+            .write_all(b"settings:\n")
+            .map_err(PrintError::from);
+        assert!(printed.as_ref().is_err_and(PrintError::is_broken_pipe));
+        let problems = ["configuration: request_timeout_secs is 0".to_owned()];
+        let outcome = finish_after_print(problems_outcome(&problems), printed);
+        assert_eq!(
+            crate::exit_code(outcome),
+            std::process::ExitCode::from(exit::FAILURE)
+        );
+        let closed = ClosedPipe
+            .write_all(b"settings:\n")
+            .map_err(PrintError::from);
+        let clean = finish_after_print(problems_outcome(&[]), closed);
+        assert_eq!(crate::exit_code(clean), std::process::ExitCode::SUCCESS);
+    }
+
+    #[test]
+    fn every_stdin_key_refusal_shows_the_pipe_example() {
+        for refused in [
+            clean_key("   ").map(|_| ()),
+            read_key(std::io::Cursor::new(b"\xff\xfe")).map(|_| ()),
+        ] {
+            let error = refused.expect_err("refused");
+            let message = error
+                .downcast_ref::<CommandExit>()
+                .and_then(|exit| exit.message.clone())
+                .unwrap_or_default();
+            assert!(message.contains(PIPE_EXAMPLE), "{message}");
+        }
     }
 }

@@ -3,15 +3,15 @@ use std::path::{Path, PathBuf};
 use secrecy::{ExposeSecret, SecretString};
 
 use super::resolve::{Resolver, non_empty_env};
-use super::{
-    BEARER_TOKEN_FILE_ENV, BEARER_TOKENS_ENV, SettingSource, file_shared_with_others,
-    owner_problem, same_file,
-};
+use super::{BEARER_TOKEN_FILE_ENV, BEARER_TOKENS_ENV, SettingSource};
 use crate::error::{Error, Result};
-use crate::fs_read::read_capped_text;
+use crate::file_safety::read_private_text;
+use crate::token_store::{MAX_TOKEN_NAME_CHARS, valid_token_name};
 
 const MAX_BEARER_FILE_BYTES: u64 = 64 * 1024;
-pub(crate) const MAX_TOKEN_NAME_CHARS: usize = 32;
+const MIN_BEARER_TOKEN_CHARS: usize = 32;
+const MIN_BEARER_TOKEN_DISTINCT_CHARS: usize = 10;
+const MAX_BEARER_TOKEN_RUN: usize = 8;
 
 type BearerTokens = Vec<(String, SecretString)>;
 
@@ -60,74 +60,6 @@ fn read_token_file(path: &Path, label: &str) -> Result<String> {
         .filter(|line| !line.is_empty() && !line.starts_with('#'))
         .collect::<Vec<_>>()
         .join(","))
-}
-
-fn read_private_text(path: &Path, label: &str, cap: u64) -> Result<String> {
-    read_attempt(path, label, cap).map_err(|failure| failure.into_error(label))
-}
-
-pub(crate) fn read_private_text_retrying(path: &Path, label: &str, cap: u64) -> Result<String> {
-    retry_once_if_swapped(|| read_attempt(path, label, cap), label)
-}
-
-#[derive(Debug)]
-pub(crate) enum ReadFailure {
-    Swapped,
-    Refused(Error),
-}
-
-impl ReadFailure {
-    fn into_error(self, label: &str) -> Error {
-        match self {
-            Self::Swapped => Error::Config(format!(
-                "{label} changed while it was opened; check who else writes to it"
-            )),
-            Self::Refused(error) => error,
-        }
-    }
-}
-
-pub(crate) fn retry_once_if_swapped<T>(
-    mut attempt: impl FnMut() -> std::result::Result<T, ReadFailure>,
-    label: &str,
-) -> Result<T> {
-    match attempt() {
-        Err(ReadFailure::Swapped) => attempt().map_err(|failure| failure.into_error(label)),
-        other => other.map_err(|failure| failure.into_error(label)),
-    }
-}
-
-fn read_attempt(path: &Path, label: &str, cap: u64) -> std::result::Result<String, ReadFailure> {
-    let refused = |reason: String| ReadFailure::Refused(Error::Config(format!("{label} {reason}")));
-    let unreadable = |error: std::io::Error| refused(format!("cannot be read: {}", error.kind()));
-    let link = std::fs::symlink_metadata(path).map_err(unreadable)?;
-    if link.file_type().is_symlink() {
-        return Err(refused(
-            "is a symbolic link; point the setting at the real file".to_owned(),
-        ));
-    }
-    if !link.is_file() {
-        return Err(refused("is not a regular file".to_owned()));
-    }
-    let file = std::fs::File::open(path).map_err(unreadable)?;
-    let metadata = file.metadata().map_err(unreadable)?;
-    if !same_file(&link, &metadata) {
-        return Err(ReadFailure::Swapped);
-    }
-    if file_shared_with_others(&metadata) {
-        return Err(refused(
-            "is readable or writable by the group or other users; run chmod 600 on it".to_owned(),
-        ));
-    }
-    if let Some(reason) = owner_problem(&metadata, path) {
-        return Err(refused(reason));
-    }
-    if metadata.len() > cap {
-        return Err(refused(format!("is larger than {cap} bytes")));
-    }
-    read_capped_text(file, cap)
-        .map_err(unreadable)?
-        .ok_or_else(|| refused(format!("grew past {cap} bytes while it was read")))
 }
 
 pub(super) fn readable_static_names(
@@ -195,13 +127,76 @@ fn parse_bearer_tokens(source: &str, raw: &str) -> Result<BearerTokens> {
     Ok(tokens)
 }
 
-pub(crate) fn valid_token_name(name: &str) -> bool {
-    (1..=MAX_TOKEN_NAME_CHARS).contains(&name.chars().count())
-        && name.chars().all(|character| {
-            character.is_ascii_lowercase()
-                || character.is_ascii_digit()
-                || matches!(character, '_' | '-')
+pub(super) fn token_problem(name: &str, token: &str) -> Option<String> {
+    let remedy = "generate one with openssl rand -base64 48";
+    if token.chars().count() < MIN_BEARER_TOKEN_CHARS {
+        return Some(format!(
+            "bearer token {name} is shorter than {MIN_BEARER_TOKEN_CHARS} characters; {remedy}"
+        ));
+    }
+    if !token
+        .chars()
+        .all(|character| ('\u{21}'..='\u{7e}').contains(&character))
+    {
+        return Some(format!(
+            "bearer token {name} has a character outside the printable ASCII range 0x21 to 0x7E; a header value cannot carry it"
+        ));
+    }
+    let distinct: std::collections::BTreeSet<char> = token.chars().collect();
+    if distinct.len() < MIN_BEARER_TOKEN_DISTINCT_CHARS {
+        return Some(format!(
+            "bearer token {name} has fewer than {MIN_BEARER_TOKEN_DISTINCT_CHARS} distinct characters, so it is easy to guess; {remedy}"
+        ));
+    }
+    let characters: Vec<char> = token.chars().collect();
+    if let Some(period) = repeated_block(&characters) {
+        return Some(format!(
+            "bearer token {name} repeats one block of {period} characters, so it is easy to guess; {remedy}"
+        ));
+    }
+    has_sequential_run(&characters).then(|| {
+        format!(
+            "bearer token {name} has a run of {MAX_BEARER_TOKEN_RUN} or more consecutive characters, such as abcdefgh or 87654321, so it is easy to guess; {remedy}"
+        )
+    })
+}
+
+fn repeated_block(characters: &[char]) -> Option<usize> {
+    let mut borders = vec![0usize; characters.len()];
+    for index in 1..characters.len() {
+        let mut length = borders.get(index - 1).copied().unwrap_or(0);
+        while length > 0 && characters.get(index) != characters.get(length) {
+            length = borders.get(length - 1).copied().unwrap_or(0);
+        }
+        if characters.get(index) == characters.get(length) {
+            length = length.saturating_add(1);
+        }
+        if let Some(border) = borders.get_mut(index) {
+            *border = length;
+        }
+    }
+    let longest_border = borders.last().copied().unwrap_or(0);
+    let period = characters.len().saturating_sub(longest_border);
+    (period <= characters.len() / 2).then_some(period)
+}
+
+fn has_sequential_run(characters: &[char]) -> bool {
+    let directions: [fn(u32, u32) -> bool; 2] = [
+        |first, second| second.checked_sub(first) == Some(1),
+        |first, second| first.checked_sub(second) == Some(1),
+    ];
+    directions.into_iter().any(|follows| {
+        let mut length = 1usize;
+        characters.windows(2).any(|pair| {
+            length = match pair {
+                [first, second] if follows(u32::from(*first), u32::from(*second)) => {
+                    length.saturating_add(1)
+                }
+                _ => 1,
+            };
+            length >= MAX_BEARER_TOKEN_RUN
         })
+    })
 }
 
 #[cfg(test)]
@@ -241,49 +236,6 @@ mod tests {
         let text = error.to_string();
         assert!(text.contains("entry 2 has no name"), "{text}");
         assert!(!text.contains("secretvalue"), "{text}");
-    }
-
-    #[test]
-    fn a_file_swapped_while_it_was_opened_is_read_again_once() {
-        let mut attempts = 0;
-        let read = retry_once_if_swapped(
-            || {
-                attempts += 1;
-                if attempts == 1 {
-                    Err(ReadFailure::Swapped)
-                } else {
-                    Ok("second read")
-                }
-            },
-            "token store",
-        );
-        assert_eq!(read.expect("the second read wins"), "second read");
-        assert_eq!(attempts, 2);
-        let mut attempts = 0;
-        let error = retry_once_if_swapped(
-            || -> std::result::Result<(), ReadFailure> {
-                attempts += 1;
-                Err(ReadFailure::Swapped)
-            },
-            "token store",
-        )
-        .expect_err("two swaps in a row are reported");
-        assert_eq!(attempts, 2);
-        assert!(
-            error.to_string().contains("changed while it was opened"),
-            "{error}"
-        );
-        let mut attempts = 0;
-        let error = retry_once_if_swapped(
-            || -> std::result::Result<(), ReadFailure> {
-                attempts += 1;
-                Err(ReadFailure::Refused(Error::Config("refused".to_owned())))
-            },
-            "token store",
-        )
-        .expect_err("other refusals are not retried");
-        assert_eq!(attempts, 1);
-        assert!(error.to_string().contains("refused"), "{error}");
     }
 
     #[test]

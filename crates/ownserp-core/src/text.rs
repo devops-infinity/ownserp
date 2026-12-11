@@ -261,6 +261,10 @@ pub(crate) fn tool_label(name: &str) -> String {
         .collect()
 }
 
+pub(crate) fn counted(count: u64, one: &str, many: &str) -> String {
+    format!("{count} {}", if count == 1 { one } else { many })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -406,6 +410,13 @@ mod tests {
             tool_label("se\u{202E}ar\u{2028}c\u{200B}h\u{2029}"),
             "search"
         );
+    }
+
+    #[test]
+    fn counted_is_singular_only_for_one() {
+        assert_eq!(counted(1, "page", "pages"), "1 page");
+        assert_eq!(counted(0, "page", "pages"), "0 pages");
+        assert_eq!(counted(2, "page", "pages"), "2 pages");
     }
 
     #[test]

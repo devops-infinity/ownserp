@@ -1,6 +1,7 @@
 pub(crate) mod args;
 mod call;
 pub(crate) mod progress;
+mod query;
 mod recovery;
 mod research;
 pub(crate) mod specs;
