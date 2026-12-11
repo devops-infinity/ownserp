@@ -25,13 +25,9 @@ pub use keychain::{
 };
 pub(crate) use network::{HostIdentity, bind_host, bind_is_loopback, parse_host};
 pub use resolve::{api_key_problem, removed_variables_set};
-pub(crate) use tokens::{MAX_TOKEN_NAME_CHARS, read_private_text_retrying, valid_token_name};
 
 /// The environment variable that holds the Serper API key.
 pub const API_KEY_ENV: &str = "SERPER_API_KEY";
-const MIN_BEARER_TOKEN_CHARS: usize = 32;
-const MIN_BEARER_TOKEN_DISTINCT_CHARS: usize = 10;
-const MAX_BEARER_TOKEN_RUN: usize = 8;
 const BEARER_TOKENS_ENV: &str = "OWNSERP_BEARER_TOKENS";
 const BEARER_TOKEN_FILE_ENV: &str = "OWNSERP_BEARER_TOKEN_FILE";
 const TOKEN_STORE_ENV: &str = "OWNSERP_TOKEN_STORE";
@@ -209,13 +205,6 @@ const KNOBS: &[Knob] = &[
         show_bearer_tokens,
     ),
     knob(
-        "require_token",
-        None,
-        Some("require_token"),
-        None,
-        show_require_token,
-    ),
-    knob(
         "token_store",
         Some(TOKEN_STORE_ENV),
         Some("token_store"),
@@ -370,10 +359,6 @@ fn show_bearer_tokens(settings: &Settings) -> String {
     )
 }
 
-fn show_require_token(settings: &Settings) -> String {
-    settings.access.require_token.to_string()
-}
-
 fn show_token_store(settings: &Settings) -> String {
     settings.access.token_store.as_deref().map_or_else(
         || "<none; no config directory>".to_owned(),
@@ -493,7 +478,6 @@ struct Access {
     bearer_tokens: Vec<(String, SecretString)>,
     bearer_token_file: Option<PathBuf>,
     ignored_token_variable: bool,
-    require_token: bool,
     token_store: Option<PathBuf>,
     allowed_hosts: Option<Vec<String>>,
     rate_limit_per_minute: u32,
@@ -565,11 +549,6 @@ impl Settings {
     /// Bearer token file in use, when one is set.
     pub fn bearer_token_file(&self) -> Option<&Path> {
         self.access.bearer_token_file.as_deref()
-    }
-
-    /// The require_token setting; when false, a bind or allowed host beyond this machine still requires a token.
-    pub fn require_token(&self) -> bool {
-        self.access.require_token
     }
 
     /// Path of the managed bearer token store, when one could be resolved.
@@ -769,19 +748,21 @@ impl Settings {
     pub(crate) fn http_refusals(&self) -> Vec<Error> {
         let reach = self.reach_beyond_this_machine();
         let census = self.token_census(unix_now());
-        let mut refusals: Vec<Error> = census.problems.into_iter().map(Error::Config).collect();
+        let mut refusals: Vec<Error> = census
+            .problems
+            .into_iter()
+            .map(|problem| {
+                Error::Config(format!(
+                    "{problem}; serve --http refuses to start until it is fixed, and ownserp doctor checks the fix"
+                ))
+            })
+            .collect();
         if census.usable == 0 {
-            let remedy = self.missing_token_remedy();
-            if let Some(reason) = &reach {
-                refusals.push(Error::Config(format!(
-                    "{reason}, so the server needs a bearer token; {remedy}"
-                )));
-            } else if self.access.require_token {
-                refusals.push(Error::Config(format!(
-                    "{} and no usable bearer token is configured; {remedy}; to serve HTTP without a token on purpose, set require_token = false in the profile; the stdio transport needs no token",
-                    self.require_token_origin()
-                )));
-            }
+            refusals.push(Error::Config(format!(
+                "serve --http needs a bearer token on every bind and none is usable in {} or the static tokens; {}; the stdio transport (ownserp serve without --http) needs no token",
+                self.token_store_named(),
+                self.missing_token_remedy()
+            )));
         }
         if let (None, Some(reason)) = (self.costs.session_budget_credits, &reach) {
             refusals.push(Error::Config(spend_cap_problem(reason, &self.access.bind)));
@@ -790,25 +771,10 @@ impl Settings {
             self.access
                 .bearer_tokens
                 .iter()
-                .filter_map(|(name, token)| token_problem(name, token.expose_secret()))
+                .filter_map(|(name, token)| tokens::token_problem(name, token.expose_secret()))
                 .map(Error::Config),
         );
         refusals
-    }
-
-    pub(crate) fn usable_token_count(&self) -> usize {
-        self.token_census(unix_now()).usable
-    }
-
-    pub(crate) fn token_always_required(&self) -> bool {
-        self.access.require_token
-            || self.reach_beyond_this_machine().is_some()
-            || !self.access.bearer_tokens.is_empty()
-    }
-
-    /// Whether serve --http admits a request with no token, given the token store as read now.
-    pub fn runs_open(&self, store: Option<&TokenStore>) -> bool {
-        !self.token_always_required() && store.is_none_or(TokenStore::is_empty)
     }
 
     pub(crate) fn static_token_names(&self) -> Vec<String> {
@@ -841,98 +807,39 @@ impl Settings {
         census
     }
 
-    fn require_token_origin(&self) -> String {
-        match self.source("require_token") {
-            SettingSource::Default | SettingSource::Fallback => {
-                "require_token is on by default".to_owned()
-            }
-            _ => format!("{} turns require_token on", self.set_by("require_token")),
+    fn token_store_named(&self) -> String {
+        self.access.token_store.as_deref().map_or_else(
+            || "the token store (no config directory resolves it)".to_owned(),
+            |path| format!("the token store {}", path.display()),
+        )
+    }
+
+    /// Command that creates a token in the store this configuration reads.
+    pub fn token_create_command(&self) -> String {
+        match (self.source("token_store"), self.token_store()) {
+            (
+                SettingSource::Flag | SettingSource::Environment | SettingSource::Profile,
+                Some(path),
+            ) => format!(
+                "ownserp token create <name> --token-store {}",
+                path.display()
+            ),
+            _ => "ownserp token create <name>".to_owned(),
         }
     }
 
     fn missing_token_remedy(&self) -> String {
+        let create = self.token_create_command();
         match &self.access.bearer_token_file {
             Some(path) => format!(
-                "the bearer token file {} gave no token; fix the problem reported for it, add a name:token line to it, or create a token with ownserp token create <name>",
+                "the bearer token file {} gave no token; fix the problem reported for it, add a name:token line to it, or create a token with {create}",
                 path.display()
             ),
             None => format!(
-                "create one with ownserp token create <name>, or set {BEARER_TOKENS_ENV}, {BEARER_TOKEN_FILE_ENV}, or serve --bearer-token-file"
+                "create one with {create}, or set {BEARER_TOKENS_ENV}, {BEARER_TOKEN_FILE_ENV}, or serve --bearer-token-file"
             ),
         }
     }
-}
-
-fn token_problem(name: &str, token: &str) -> Option<String> {
-    let remedy = "generate one with openssl rand -base64 48";
-    if token.chars().count() < MIN_BEARER_TOKEN_CHARS {
-        return Some(format!(
-            "bearer token {name} is shorter than {MIN_BEARER_TOKEN_CHARS} characters; {remedy}"
-        ));
-    }
-    if !token
-        .chars()
-        .all(|character| ('\u{21}'..='\u{7e}').contains(&character))
-    {
-        return Some(format!(
-            "bearer token {name} has a character outside the printable ASCII range 0x21 to 0x7E; a header value cannot carry it"
-        ));
-    }
-    let distinct: std::collections::BTreeSet<char> = token.chars().collect();
-    if distinct.len() < MIN_BEARER_TOKEN_DISTINCT_CHARS {
-        return Some(format!(
-            "bearer token {name} has fewer than {MIN_BEARER_TOKEN_DISTINCT_CHARS} distinct characters, so it is easy to guess; {remedy}"
-        ));
-    }
-    let characters: Vec<char> = token.chars().collect();
-    if let Some(period) = repeated_block(&characters) {
-        return Some(format!(
-            "bearer token {name} repeats one block of {period} characters, so it is easy to guess; {remedy}"
-        ));
-    }
-    has_sequential_run(&characters).then(|| {
-        format!(
-            "bearer token {name} has a run of {MAX_BEARER_TOKEN_RUN} or more consecutive characters, such as abcdefgh or 87654321, so it is easy to guess; {remedy}"
-        )
-    })
-}
-
-fn repeated_block(characters: &[char]) -> Option<usize> {
-    let mut borders = vec![0usize; characters.len()];
-    for index in 1..characters.len() {
-        let mut length = borders.get(index - 1).copied().unwrap_or(0);
-        while length > 0 && characters.get(index) != characters.get(length) {
-            length = borders.get(length - 1).copied().unwrap_or(0);
-        }
-        if characters.get(index) == characters.get(length) {
-            length = length.saturating_add(1);
-        }
-        if let Some(border) = borders.get_mut(index) {
-            *border = length;
-        }
-    }
-    let longest_border = borders.last().copied().unwrap_or(0);
-    let period = characters.len().saturating_sub(longest_border);
-    (period <= characters.len() / 2).then_some(period)
-}
-
-fn has_sequential_run(characters: &[char]) -> bool {
-    let directions: [fn(u32, u32) -> bool; 2] = [
-        |first, second| second.checked_sub(first) == Some(1),
-        |first, second| first.checked_sub(second) == Some(1),
-    ];
-    directions.into_iter().any(|follows| {
-        let mut length = 1usize;
-        characters.windows(2).any(|pair| {
-            length = match pair {
-                [first, second] if follows(u32::from(*first), u32::from(*second)) => {
-                    length.saturating_add(1)
-                }
-                _ => 1,
-            };
-            length >= MAX_BEARER_TOKEN_RUN
-        })
-    })
 }
 
 pub(crate) fn spend_cap_problem(reason: &str, bind: &str) -> String {
@@ -972,49 +879,6 @@ pub(crate) fn mask(secret: &str) -> String {
     format!("****{tail}")
 }
 
-#[cfg(unix)]
-fn same_file(first: &std::fs::Metadata, second: &std::fs::Metadata) -> bool {
-    use std::os::unix::fs::MetadataExt;
-    first.dev() == second.dev() && first.ino() == second.ino()
-}
-
-#[cfg(not(unix))]
-fn same_file(_first: &std::fs::Metadata, _second: &std::fs::Metadata) -> bool {
-    true
-}
-
-#[cfg(unix)]
-pub(crate) fn file_shared_with_others(metadata: &std::fs::Metadata) -> bool {
-    use std::os::unix::fs::PermissionsExt;
-    metadata.permissions().mode() & 0o077 != 0
-}
-
-#[cfg(not(unix))]
-pub(crate) fn file_shared_with_others(_metadata: &std::fs::Metadata) -> bool {
-    false
-}
-
-#[cfg(unix)]
-fn owner_problem(metadata: &std::fs::Metadata, _path: &Path) -> Option<String> {
-    use std::os::unix::fs::MetadataExt;
-    (metadata.uid() != effective_uid())
-        .then(|| "is owned by another user; chown it to the user that runs ownserp".to_owned())
-}
-
-#[cfg(not(unix))]
-fn owner_problem(_metadata: &std::fs::Metadata, path: &Path) -> Option<String> {
-    tracing::warn!(
-        path = %path.display(),
-        "this platform does not let ownserp check the bearer token file permissions or owner; keep it in a folder only you can read"
-    );
-    None
-}
-
-#[cfg(unix)]
-pub(crate) fn effective_uid() -> u32 {
-    rustix::process::geteuid().as_raw()
-}
-
 impl std::fmt::Debug for Settings {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter
@@ -1033,7 +897,6 @@ impl std::fmt::Debug for Settings {
             .field("bind", &self.access.bind)
             .field("bearer_tokens", &self.access.bearer_tokens.len())
             .field("bearer_token_file", &self.access.bearer_token_file)
-            .field("require_token", &self.access.require_token)
             .field("token_store", &self.access.token_store)
             .field("allowed_hosts", &self.access.allowed_hosts)
             .field("rate_limit_per_minute", &self.access.rate_limit_per_minute)
@@ -1062,7 +925,6 @@ impl std::fmt::Debug for Settings {
 mod tests {
     use super::test_support::{base_overrides, load};
     use super::*;
-    use crate::scratch_dir::ScratchDir;
 
     #[test]
     fn the_debug_output_never_carries_the_key() {
@@ -1125,33 +987,48 @@ mod tests {
         assert!(!ceiling.spending_is_capped());
     }
 
+    const STRONG_TOKENS: (&str, &str) = (
+        "OWNSERP_BEARER_TOKENS",
+        "alpha:alpha-token-0918273645akblcmdneofpgqhr",
+    );
+
+    fn http_overrides() -> Overrides {
+        Overrides {
+            http: Some(true),
+            ..base_overrides()
+        }
+    }
+
+    fn refusal_texts(settings: &Settings) -> Vec<String> {
+        settings
+            .serve_refusals()
+            .iter()
+            .map(ToString::to_string)
+            .collect()
+    }
+
     #[test]
     fn an_outside_host_on_a_loopback_bind_without_a_budget_lists_every_missing_setting_at_once() {
         let settings = load(
             "outside-host-missing",
             "allowed_hosts = [\"search.example.com\"]\n",
             &[],
-            Overrides {
-                http: Some(true),
-                ..base_overrides()
-            },
+            http_overrides(),
         )
         .expect("settings");
         assert!(bind_is_loopback(settings.bind()));
-        let refusals: Vec<String> = settings
-            .serve_refusals()
-            .iter()
-            .map(ToString::to_string)
-            .collect();
+        let refusals = refusal_texts(&settings);
         assert_eq!(refusals.len(), 2, "{refusals:?}");
-        for refusal in &refusals {
-            assert!(
-                refusal.contains("allowed_hosts names the host search.example.com"),
-                "{refusal}"
-            );
-        }
         assert!(
-            refusals[0].contains("needs a bearer token; create one with ownserp token create"),
+            refusals[0].contains("serve --http needs a bearer token on every bind"),
+            "{refusals:?}"
+        );
+        assert!(
+            refusals[0].contains("create one with ownserp token create <name>"),
+            "{refusals:?}"
+        );
+        assert!(
+            refusals[1].contains("allowed_hosts names the host search.example.com"),
             "{refusals:?}"
         );
         assert!(
@@ -1161,12 +1038,9 @@ mod tests {
         );
         let local = load(
             "outside-host-none",
-            "require_token = false\n",
-            &[("OWNSERP_TRUSTED_PROXIES", "10.0.0.0/8")],
-            Overrides {
-                http: Some(true),
-                ..base_overrides()
-            },
+            "",
+            &[("OWNSERP_TRUSTED_PROXIES", "10.0.0.0/8"), STRONG_TOKENS],
+            http_overrides(),
         )
         .expect("settings");
         assert!(local.serve_refusals().is_empty());
@@ -1174,110 +1048,207 @@ mod tests {
     }
 
     #[test]
-    fn a_require_token_refusal_names_the_setting_that_turned_it_on() {
-        let settings = load(
-            "refusal-set-by",
-            "require_token = true\n",
-            &[],
-            Overrides {
-                http: Some(true),
-                ..base_overrides()
-            },
-        )
-        .expect("settings");
-        assert_eq!(settings.set_by("require_token"), "require_token");
-        let refusal = settings.serve_refusals()[0].to_string();
-        assert!(
-            refusal.starts_with("configuration: require_token turns require_token on"),
-            "{refusal}"
-        );
-        let env_ignored = load(
-            "refusal-set-by-env",
-            "",
-            &[("OWNSERP_REQUIRE_TOKEN", "false")],
-            Overrides {
-                http: Some(true),
-                ..base_overrides()
-            },
-        )
-        .expect("settings");
-        assert!(env_ignored.require_token());
-        assert_eq!(env_ignored.source("require_token"), SettingSource::Default);
-        assert_eq!(
-            env_ignored.removed_variables(),
-            vec![(
-                "OWNSERP_REQUIRE_TOKEN".to_owned(),
-                Some("the require_token profile key".to_owned())
-            )]
-        );
-        let refusal = env_ignored.serve_refusals()[0].to_string();
-        assert!(
-            refusal.starts_with("configuration: require_token is on by default"),
-            "{refusal}"
-        );
-    }
-
-    #[test]
-    fn http_refuses_to_start_by_default_without_a_token_and_names_the_create_command() {
-        let settings = load(
-            "require-default",
-            "",
-            &[],
-            Overrides {
-                http: Some(true),
-                ..base_overrides()
-            },
-        )
-        .expect("settings");
-        assert!(settings.require_token());
-        assert_eq!(settings.source("require_token"), SettingSource::Default);
-        let refusals: Vec<String> = settings
-            .serve_refusals()
-            .iter()
-            .map(ToString::to_string)
-            .collect();
-        assert_eq!(refusals.len(), 1, "{refusals:?}");
-        let text = &refusals[0];
-        for expected in [
-            "require_token is on by default and no usable bearer token is configured",
-            "ownserp token create <name>",
-            "OWNSERP_BEARER_TOKENS",
-            "set require_token = false in the profile",
-            "the stdio transport needs no token",
-        ] {
-            assert!(text.contains(expected), "{expected}: {text}");
+    fn http_refuses_to_start_on_any_bind_without_a_usable_token_and_stdio_never_does() {
+        for bind in ["127.0.0.1:8777", "[::1]:8777"] {
+            let settings = load(
+                "require-default",
+                "",
+                &[],
+                Overrides {
+                    bind: Some(bind.to_owned()),
+                    ..http_overrides()
+                },
+            )
+            .expect("settings");
+            let refusals = refusal_texts(&settings);
+            assert_eq!(refusals.len(), 1, "{bind}: {refusals:?}");
+            let text = &refusals[0];
+            for expected in [
+                "serve --http needs a bearer token on every bind and none is usable in the token store",
+                "or the static tokens",
+                "ownserp token create <name>",
+                "OWNSERP_BEARER_TOKENS",
+                "the stdio transport (ownserp serve without --http) needs no token",
+            ] {
+                assert!(text.contains(expected), "{bind}: {expected}: {text}");
+            }
+            assert!(!text.contains("require_token"), "{bind}: {text}");
         }
         let stdio = load("require-default-stdio", "", &[], base_overrides()).expect("settings");
         assert!(stdio.serve_refusals().is_empty());
-        let open = load(
-            "require-off",
-            "require_token = false\n",
+        let with_token =
+            load("require-met", "", &[STRONG_TOKENS], http_overrides()).expect("settings");
+        assert!(with_token.serve_refusals().is_empty());
+    }
+
+    #[test]
+    fn the_refusal_names_the_token_store_flag_when_the_store_path_was_chosen() {
+        let scratch = crate::scratch_dir::ScratchDir::new("refusal-store-flag");
+        let store = scratch.join("chosen").join("tokens.json");
+        let settings = load(
+            "refusal-store-flag-profile",
+            "",
             &[],
             Overrides {
-                http: Some(true),
-                ..base_overrides()
+                token_store: Some(store.clone()),
+                ..http_overrides()
             },
         )
         .expect("settings");
-        assert!(!open.require_token());
-        assert!(open.serve_refusals().is_empty());
+        let expected = format!(
+            "ownserp token create <name> --token-store {}",
+            store.display()
+        );
+        assert_eq!(settings.token_create_command(), expected);
+        let refusal = refusal_texts(&settings).join("; ");
+        assert!(refusal.contains(&expected), "{refusal}");
+        assert!(
+            refusal.contains(&format!("the token store {}", store.display())),
+            "{refusal}"
+        );
+        let from_env = load(
+            "refusal-store-env",
+            "",
+            &[("OWNSERP_TOKEN_STORE", &store.display().to_string())],
+            http_overrides(),
+        )
+        .expect("settings");
+        assert_eq!(from_env.token_create_command(), expected);
+        let xdg = scratch.join("xdg");
+        let defaulted = load(
+            "refusal-store-default",
+            "",
+            &[("XDG_CONFIG_HOME", &xdg.display().to_string())],
+            http_overrides(),
+        )
+        .expect("settings");
+        assert_eq!(
+            defaulted.token_create_command(),
+            "ownserp token create <name>"
+        );
     }
 
-    #[cfg(unix)]
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum StaticSource {
+        Nothing,
+        Variable,
+        File,
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum StoreState {
+        Absent,
+        Empty,
+        OnlyDead,
+        Active,
+        Unreadable,
+    }
+
+    fn store_in(scratch: &crate::scratch_dir::ScratchDir, state: StoreState) -> PathBuf {
+        let path = scratch.join("store").join("tokens.json");
+        let now = unix_now();
+        match state {
+            StoreState::Absent => {}
+            StoreState::Empty => {
+                crate::token_store::create_token(&path, "gone", None, now, &[]).expect("create");
+                crate::token_store::remove_token(&path, "gone").expect("remove");
+            }
+            StoreState::OnlyDead => {
+                let past = now.saturating_sub(3 * 86_400);
+                crate::token_store::create_token(&path, "old", Some(1), past, &[]).expect("create");
+                crate::token_store::create_token(&path, "cut", None, now, &[]).expect("create");
+                crate::token_store::revoke_token(&path, "cut", now).expect("revoke");
+            }
+            StoreState::Active => {
+                crate::token_store::create_token(&path, "ci", None, now, &[]).expect("create");
+            }
+            StoreState::Unreadable => {
+                crate::token_store::create_token(&path, "ci", None, now, &[]).expect("create");
+                std::fs::write(&path, "{broken").expect("damage");
+            }
+        }
+        path
+    }
+
+    fn static_file(scratch: &crate::scratch_dir::ScratchDir) -> PathBuf {
+        let path = scratch.join("bearer-tokens");
+        std::fs::write(&path, "file:file-token-0918273645akblcmdneofpgqhr\n").expect("write");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).expect("chmod");
+        }
+        path
+    }
+
     #[test]
-    fn a_token_file_owned_by_another_user_is_refused() {
-        use std::os::unix::fs::MetadataExt;
-        let scratch = ScratchDir::new("owner");
-        let path = scratch.join("tokens");
-        std::fs::write(&path, "").expect("file");
-        let own = std::fs::metadata(&path).expect("own metadata");
-        assert_eq!(own.uid(), effective_uid());
-        assert!(owner_problem(&own, &path).is_none());
-        let root = std::fs::metadata("/").expect("root metadata");
-        if root.uid() != effective_uid() {
-            assert!(
-                owner_problem(&root, &path).is_some_and(|reason| reason.contains("another user"))
-            );
+    fn every_startup_refusal_over_token_source_store_state_and_bind_names_a_fix() {
+        let sources = [
+            StaticSource::Nothing,
+            StaticSource::Variable,
+            StaticSource::File,
+        ];
+        let states = [
+            StoreState::Absent,
+            StoreState::Empty,
+            StoreState::OnlyDead,
+            StoreState::Active,
+            StoreState::Unreadable,
+        ];
+        let binds = ["127.0.0.1:8777", "0.0.0.0:8777"];
+        for source in sources {
+            for state in states {
+                for bind in binds {
+                    let scratch = crate::scratch_dir::ScratchDir::new("startup-matrix");
+                    let store = store_in(&scratch, state);
+                    let mut overrides = Overrides {
+                        bind: Some(bind.to_owned()),
+                        token_store: Some(store),
+                        ..http_overrides()
+                    };
+                    let mut env = Vec::new();
+                    match source {
+                        StaticSource::Nothing => {}
+                        StaticSource::Variable => env.push(STRONG_TOKENS),
+                        StaticSource::File => {
+                            overrides.bearer_token_file = Some(static_file(&scratch));
+                        }
+                    }
+                    let settings =
+                        load("startup-matrix-profile", "", &env, overrides).expect("settings");
+                    let case = format!("{source:?} {state:?} {bind}");
+                    let refusals = refusal_texts(&settings);
+                    let usable = source != StaticSource::Nothing || state == StoreState::Active;
+                    let token_refusal = refusals
+                        .iter()
+                        .any(|text| text.contains("needs a bearer token on every bind"));
+                    assert_eq!(token_refusal, !usable, "{case}: {refusals:?}");
+                    let store_refusal = refusals
+                        .iter()
+                        .any(|text| text.contains("is not valid token store JSON"));
+                    assert_eq!(
+                        store_refusal,
+                        state == StoreState::Unreadable,
+                        "{case}: {refusals:?}"
+                    );
+                    let spend_refusal = refusals
+                        .iter()
+                        .any(|text| text.contains("needs a spending cap"));
+                    assert_eq!(
+                        spend_refusal,
+                        !bind_is_loopback(bind),
+                        "{case}: {refusals:?}"
+                    );
+                    for text in &refusals {
+                        assert!(
+                            text.contains("ownserp token create")
+                                || text.contains("ownserp doctor"),
+                            "{case}: {text}"
+                        );
+                        assert!(!text.contains("require_token"), "{case}: {text}");
+                    }
+                }
+            }
         }
     }
 }

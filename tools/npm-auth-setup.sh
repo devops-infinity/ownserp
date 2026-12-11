@@ -29,7 +29,11 @@ require_tool npm "install Node.js 22 or newer"
 NPMRC="${NPM_CONFIG_USERCONFIG:-$HOME/.npmrc}"
 NPMRC_TARGET="$(readlink -f -- "$NPMRC" 2>/dev/null || true)"
 NPMRC_TARGET="${NPMRC_TARGET:-$NPMRC}"
+NPMRC_DIRECTORY="$(dirname -- "$NPMRC_TARGET")"
 KEY="//registry.npmjs.org/:_authToken="
+
+[[ -d "$NPMRC_DIRECTORY" && -w "$NPMRC_DIRECTORY" ]] ||
+	die "cannot write $NPMRC_TARGET, because $NPMRC_DIRECTORY is missing or not writable; create $NPMRC_DIRECTORY, or point NPM_CONFIG_USERCONFIG at a file in an existing folder"
 
 log_line INFO "paste the granular token, then press Enter (input is hidden)"
 IFS= read -rs TOKEN
@@ -37,7 +41,7 @@ printf '\n' >&2
 [[ -n "${TOKEN//[[:space:]]/}" ]] || die "no token entered"
 
 umask 077
-SCRATCH="$(mktemp "$(dirname -- "$NPMRC_TARGET")/.npmrc.XXXXXX")"
+SCRATCH="$(mktemp "$NPMRC_DIRECTORY/.npmrc.XXXXXX")"
 trap 'rm -f "$SCRATCH"' EXIT
 if [[ -f "$NPMRC_TARGET" ]]; then
 	grep_status=0

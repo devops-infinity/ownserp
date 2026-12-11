@@ -59,21 +59,28 @@ pub(crate) fn step(total: Option<usize>, message: &str) {
 }
 
 #[cfg(test)]
-mod tests {
-    use std::sync::Mutex;
+pub(crate) type RecordedSteps = Arc<std::sync::Mutex<Vec<(f64, Option<f64>, String)>>>;
 
+#[cfg(test)]
+pub(crate) fn recording_sink() -> (ProgressSink, RecordedSteps) {
+    let steps = RecordedSteps::default();
+    let recorder = Arc::clone(&steps);
+    let sink: ProgressSink = Arc::new(move |position, total, message: &str| {
+        recorder
+            .lock()
+            .expect("lock")
+            .push((position, total, message.to_owned()));
+    });
+    (sink, steps)
+}
+
+#[cfg(test)]
+mod tests {
     use super::*;
 
     #[tokio::test]
     async fn a_step_reaches_the_sink_only_inside_a_reporting_call() {
-        let seen = Arc::new(Mutex::new(Vec::new()));
-        let recorder = Arc::clone(&seen);
-        let sink: ProgressSink = Arc::new(move |position, total, message: &str| {
-            recorder
-                .lock()
-                .expect("lock")
-                .push((position, total, message.to_owned()));
-        });
+        let (sink, seen) = recording_sink();
         step(Some(2), "outside");
         reporting(Progress::reporting_to(sink), async {
             step(Some(2), "first");

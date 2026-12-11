@@ -731,3 +731,25 @@ slow_step_runs() {
 	[[ "$output" == *"SUCCESS] docs ("* ]]
 	[ "$(slow_step_runs)" -eq 1 ]
 }
+
+@test "verify names the step a termination signal stopped, removes its temp folder, and dies by that signal" {
+	local repository pid status=0
+	repository="$(gate_repository)"
+	fake_gate_tools
+	export STEP_STARTED="$BATS_TEST_TMPDIR/step-started" STEP_RELEASE="$BATS_TEST_TMPDIR/step-release"
+	fake_tool shellcheck "$(held_step)"
+	link_tools "$BATS_TEST_TMPDIR/bare" sleep
+	PATH="$FAKE_BIN:$BATS_TEST_TMPDIR/bare" TMPDIR="$BATS_TEST_TMPDIR/tmp" "$BASH" "$repository/tools/verify.sh" >"$BATS_TEST_TMPDIR/run.log" 2>&1 3>&- &
+	pid=$!
+	wait_for_file "$STEP_STARTED" || {
+		kill "$pid"
+		false
+	}
+	[ -n "$(ls -A "$BATS_TEST_TMPDIR/tmp")" ]
+	kill -TERM "$pid"
+	: >"$STEP_RELEASE"
+	wait "$pid" || status=$?
+	[ "$status" -eq 143 ]
+	grep -qF "[FAILED] interrupted during: shellcheck" "$BATS_TEST_TMPDIR/run.log"
+	[ -z "$(ls -A "$BATS_TEST_TMPDIR/tmp")" ]
+}

@@ -95,7 +95,7 @@ expression: document
           },
           "409": {
             "$ref": "#/components/responses/RetryableProblem",
-            "description": "Run-once key in flight (ownserp.run_once_in_flight); Run-once key reused (ownserp.run_once_key_reused). The call failed. The body is an RFC 9457 problem document with the ownserp error code, message, and remedy."
+            "description": "Run-once key in flight (ownserp.run_once_in_flight). The call failed. The body is an RFC 9457 problem document with the ownserp error code, message, and remedy."
           },
           "413": {
             "$ref": "#/components/responses/Problem",
@@ -107,7 +107,7 @@ expression: document
           },
           "422": {
             "$ref": "#/components/responses/Problem",
-            "description": "Unprocessable content (ownserp.bad_request). The call failed. The body is an RFC 9457 problem document with the ownserp error code, message, and remedy."
+            "description": "Unprocessable content (ownserp.bad_request); Run-once key reused (ownserp.run_once_key_reused). The call failed. The body is an RFC 9457 problem document with the ownserp error code, message, and remedy."
           },
           "429": {
             "$ref": "#/components/responses/RetryableProblem",
@@ -205,7 +205,7 @@ expression: document
           },
           "409": {
             "$ref": "#/components/responses/RetryableProblem",
-            "description": "Run-once key in flight (ownserp.run_once_in_flight); Run-once key reused (ownserp.run_once_key_reused). The call failed. The body is an RFC 9457 problem document with the ownserp error code, message, and remedy."
+            "description": "Run-once key in flight (ownserp.run_once_in_flight). The call failed. The body is an RFC 9457 problem document with the ownserp error code, message, and remedy."
           },
           "413": {
             "$ref": "#/components/responses/Problem",
@@ -217,7 +217,7 @@ expression: document
           },
           "422": {
             "$ref": "#/components/responses/Problem",
-            "description": "Unprocessable content (ownserp.bad_request). The call failed. The body is an RFC 9457 problem document with the ownserp error code, message, and remedy."
+            "description": "Unprocessable content (ownserp.bad_request); Run-once key reused (ownserp.run_once_key_reused). The call failed. The body is an RFC 9457 problem document with the ownserp error code, message, and remedy."
           },
           "429": {
             "$ref": "#/components/responses/RetryableProblem",
@@ -316,7 +316,7 @@ expression: document
           },
           "409": {
             "$ref": "#/components/responses/RetryableProblem",
-            "description": "Run-once key in flight (ownserp.run_once_in_flight); Run-once key reused (ownserp.run_once_key_reused). The call failed. The body is an RFC 9457 problem document with the ownserp error code, message, and remedy."
+            "description": "Run-once key in flight (ownserp.run_once_in_flight). The call failed. The body is an RFC 9457 problem document with the ownserp error code, message, and remedy."
           },
           "413": {
             "$ref": "#/components/responses/Problem",
@@ -328,7 +328,7 @@ expression: document
           },
           "422": {
             "$ref": "#/components/responses/Problem",
-            "description": "Unprocessable content (ownserp.bad_request). The call failed. The body is an RFC 9457 problem document with the ownserp error code, message, and remedy."
+            "description": "Unprocessable content (ownserp.bad_request); Run-once key reused (ownserp.run_once_key_reused). The call failed. The body is an RFC 9457 problem document with the ownserp error code, message, and remedy."
           },
           "429": {
             "$ref": "#/components/responses/RetryableProblem",
@@ -427,7 +427,7 @@ expression: document
           },
           "409": {
             "$ref": "#/components/responses/RetryableProblem",
-            "description": "Run-once key in flight (ownserp.run_once_in_flight); Run-once key reused (ownserp.run_once_key_reused). The call failed. The body is an RFC 9457 problem document with the ownserp error code, message, and remedy."
+            "description": "Run-once key in flight (ownserp.run_once_in_flight). The call failed. The body is an RFC 9457 problem document with the ownserp error code, message, and remedy."
           },
           "413": {
             "$ref": "#/components/responses/Problem",
@@ -439,7 +439,7 @@ expression: document
           },
           "422": {
             "$ref": "#/components/responses/Problem",
-            "description": "Unprocessable content (ownserp.bad_request). The call failed. The body is an RFC 9457 problem document with the ownserp error code, message, and remedy."
+            "description": "Unprocessable content (ownserp.bad_request); Run-once key reused (ownserp.run_once_key_reused). The call failed. The body is an RFC 9457 problem document with the ownserp error code, message, and remedy."
           },
           "429": {
             "$ref": "#/components/responses/RetryableProblem",
@@ -538,7 +538,7 @@ expression: document
           },
           "409": {
             "$ref": "#/components/responses/RetryableProblem",
-            "description": "Run-once key in flight (ownserp.run_once_in_flight); Run-once key reused (ownserp.run_once_key_reused). The call failed. The body is an RFC 9457 problem document with the ownserp error code, message, and remedy."
+            "description": "Run-once key in flight (ownserp.run_once_in_flight). The call failed. The body is an RFC 9457 problem document with the ownserp error code, message, and remedy."
           },
           "413": {
             "$ref": "#/components/responses/Problem",
@@ -550,7 +550,7 @@ expression: document
           },
           "422": {
             "$ref": "#/components/responses/Problem",
-            "description": "Unprocessable content (ownserp.bad_request). The call failed. The body is an RFC 9457 problem document with the ownserp error code, message, and remedy."
+            "description": "Unprocessable content (ownserp.bad_request); Run-once key reused (ownserp.run_once_key_reused). The call failed. The body is an RFC 9457 problem document with the ownserp error code, message, and remedy."
           },
           "429": {
             "$ref": "#/components/responses/RetryableProblem",
@@ -648,7 +648,7 @@ expression: document
           },
           "409": {
             "$ref": "#/components/responses/RetryableProblem",
-            "description": "Run-once key in flight (ownserp.run_once_in_flight); Run-once key reused (ownserp.run_once_key_reused). The call failed. The body is an RFC 9457 problem document with the ownserp error code, message, and remedy."
+            "description": "Run-once key in flight (ownserp.run_once_in_flight). The call failed. The body is an RFC 9457 problem document with the ownserp error code, message, and remedy."
           },
           "413": {
             "$ref": "#/components/responses/Problem",
@@ -660,7 +660,7 @@ expression: document
           },
           "422": {
             "$ref": "#/components/responses/Problem",
-            "description": "Unprocessable content (ownserp.bad_request). The call failed. The body is an RFC 9457 problem document with the ownserp error code, message, and remedy."
+            "description": "Unprocessable content (ownserp.bad_request); Run-once key reused (ownserp.run_once_key_reused). The call failed. The body is an RFC 9457 problem document with the ownserp error code, message, and remedy."
           },
           "429": {
             "$ref": "#/components/responses/RetryableProblem",
@@ -758,7 +758,7 @@ expression: document
           },
           "409": {
             "$ref": "#/components/responses/RetryableProblem",
-            "description": "Run-once key in flight (ownserp.run_once_in_flight); Run-once key reused (ownserp.run_once_key_reused). The call failed. The body is an RFC 9457 problem document with the ownserp error code, message, and remedy."
+            "description": "Run-once key in flight (ownserp.run_once_in_flight). The call failed. The body is an RFC 9457 problem document with the ownserp error code, message, and remedy."
           },
           "413": {
             "$ref": "#/components/responses/Problem",
@@ -770,7 +770,7 @@ expression: document
           },
           "422": {
             "$ref": "#/components/responses/Problem",
-            "description": "Unprocessable content (ownserp.bad_request). The call failed. The body is an RFC 9457 problem document with the ownserp error code, message, and remedy."
+            "description": "Unprocessable content (ownserp.bad_request); Run-once key reused (ownserp.run_once_key_reused). The call failed. The body is an RFC 9457 problem document with the ownserp error code, message, and remedy."
           },
           "429": {
             "$ref": "#/components/responses/RetryableProblem",
@@ -869,7 +869,7 @@ expression: document
           },
           "409": {
             "$ref": "#/components/responses/RetryableProblem",
-            "description": "Run-once key in flight (ownserp.run_once_in_flight); Run-once key reused (ownserp.run_once_key_reused). The call failed. The body is an RFC 9457 problem document with the ownserp error code, message, and remedy."
+            "description": "Run-once key in flight (ownserp.run_once_in_flight). The call failed. The body is an RFC 9457 problem document with the ownserp error code, message, and remedy."
           },
           "413": {
             "$ref": "#/components/responses/Problem",
@@ -881,7 +881,7 @@ expression: document
           },
           "422": {
             "$ref": "#/components/responses/Problem",
-            "description": "Unprocessable content (ownserp.bad_request). The call failed. The body is an RFC 9457 problem document with the ownserp error code, message, and remedy."
+            "description": "Unprocessable content (ownserp.bad_request); Run-once key reused (ownserp.run_once_key_reused). The call failed. The body is an RFC 9457 problem document with the ownserp error code, message, and remedy."
           },
           "429": {
             "$ref": "#/components/responses/RetryableProblem",
@@ -979,7 +979,7 @@ expression: document
           },
           "409": {
             "$ref": "#/components/responses/RetryableProblem",
-            "description": "Run-once key in flight (ownserp.run_once_in_flight); Run-once key reused (ownserp.run_once_key_reused). The call failed. The body is an RFC 9457 problem document with the ownserp error code, message, and remedy."
+            "description": "Run-once key in flight (ownserp.run_once_in_flight). The call failed. The body is an RFC 9457 problem document with the ownserp error code, message, and remedy."
           },
           "413": {
             "$ref": "#/components/responses/Problem",
@@ -991,7 +991,7 @@ expression: document
           },
           "422": {
             "$ref": "#/components/responses/Problem",
-            "description": "Unprocessable content (ownserp.bad_request). The call failed. The body is an RFC 9457 problem document with the ownserp error code, message, and remedy."
+            "description": "Unprocessable content (ownserp.bad_request); Run-once key reused (ownserp.run_once_key_reused). The call failed. The body is an RFC 9457 problem document with the ownserp error code, message, and remedy."
           },
           "429": {
             "$ref": "#/components/responses/RetryableProblem",
@@ -1089,7 +1089,7 @@ expression: document
           },
           "409": {
             "$ref": "#/components/responses/RetryableProblem",
-            "description": "Run-once key in flight (ownserp.run_once_in_flight); Run-once key reused (ownserp.run_once_key_reused). The call failed. The body is an RFC 9457 problem document with the ownserp error code, message, and remedy."
+            "description": "Run-once key in flight (ownserp.run_once_in_flight). The call failed. The body is an RFC 9457 problem document with the ownserp error code, message, and remedy."
           },
           "413": {
             "$ref": "#/components/responses/Problem",
@@ -1101,7 +1101,7 @@ expression: document
           },
           "422": {
             "$ref": "#/components/responses/Problem",
-            "description": "Unprocessable content (ownserp.bad_request). The call failed. The body is an RFC 9457 problem document with the ownserp error code, message, and remedy."
+            "description": "Unprocessable content (ownserp.bad_request); Run-once key reused (ownserp.run_once_key_reused). The call failed. The body is an RFC 9457 problem document with the ownserp error code, message, and remedy."
           },
           "429": {
             "$ref": "#/components/responses/RetryableProblem",
@@ -1199,7 +1199,7 @@ expression: document
           },
           "409": {
             "$ref": "#/components/responses/RetryableProblem",
-            "description": "Run-once key in flight (ownserp.run_once_in_flight); Run-once key reused (ownserp.run_once_key_reused). The call failed. The body is an RFC 9457 problem document with the ownserp error code, message, and remedy."
+            "description": "Run-once key in flight (ownserp.run_once_in_flight). The call failed. The body is an RFC 9457 problem document with the ownserp error code, message, and remedy."
           },
           "413": {
             "$ref": "#/components/responses/Problem",
@@ -1211,7 +1211,7 @@ expression: document
           },
           "422": {
             "$ref": "#/components/responses/Problem",
-            "description": "Unprocessable content (ownserp.bad_request). The call failed. The body is an RFC 9457 problem document with the ownserp error code, message, and remedy."
+            "description": "Unprocessable content (ownserp.bad_request); Run-once key reused (ownserp.run_once_key_reused). The call failed. The body is an RFC 9457 problem document with the ownserp error code, message, and remedy."
           },
           "429": {
             "$ref": "#/components/responses/RetryableProblem",
@@ -1309,7 +1309,7 @@ expression: document
           },
           "409": {
             "$ref": "#/components/responses/RetryableProblem",
-            "description": "Run-once key in flight (ownserp.run_once_in_flight); Run-once key reused (ownserp.run_once_key_reused). The call failed. The body is an RFC 9457 problem document with the ownserp error code, message, and remedy."
+            "description": "Run-once key in flight (ownserp.run_once_in_flight). The call failed. The body is an RFC 9457 problem document with the ownserp error code, message, and remedy."
           },
           "413": {
             "$ref": "#/components/responses/Problem",
@@ -1321,7 +1321,7 @@ expression: document
           },
           "422": {
             "$ref": "#/components/responses/Problem",
-            "description": "Unprocessable content (ownserp.bad_request). The call failed. The body is an RFC 9457 problem document with the ownserp error code, message, and remedy."
+            "description": "Unprocessable content (ownserp.bad_request); Run-once key reused (ownserp.run_once_key_reused). The call failed. The body is an RFC 9457 problem document with the ownserp error code, message, and remedy."
           },
           "429": {
             "$ref": "#/components/responses/RetryableProblem",
@@ -1420,7 +1420,7 @@ expression: document
           },
           "409": {
             "$ref": "#/components/responses/RetryableProblem",
-            "description": "Run-once key in flight (ownserp.run_once_in_flight); Run-once key reused (ownserp.run_once_key_reused). The call failed. The body is an RFC 9457 problem document with the ownserp error code, message, and remedy."
+            "description": "Run-once key in flight (ownserp.run_once_in_flight). The call failed. The body is an RFC 9457 problem document with the ownserp error code, message, and remedy."
           },
           "413": {
             "$ref": "#/components/responses/Problem",
@@ -1432,7 +1432,7 @@ expression: document
           },
           "422": {
             "$ref": "#/components/responses/Problem",
-            "description": "Unprocessable content (ownserp.bad_request). The call failed. The body is an RFC 9457 problem document with the ownserp error code, message, and remedy."
+            "description": "Unprocessable content (ownserp.bad_request); Run-once key reused (ownserp.run_once_key_reused). The call failed. The body is an RFC 9457 problem document with the ownserp error code, message, and remedy."
           },
           "429": {
             "$ref": "#/components/responses/RetryableProblem",
@@ -1531,7 +1531,7 @@ expression: document
           },
           "409": {
             "$ref": "#/components/responses/RetryableProblem",
-            "description": "Run-once key in flight (ownserp.run_once_in_flight); Run-once key reused (ownserp.run_once_key_reused). The call failed. The body is an RFC 9457 problem document with the ownserp error code, message, and remedy."
+            "description": "Run-once key in flight (ownserp.run_once_in_flight). The call failed. The body is an RFC 9457 problem document with the ownserp error code, message, and remedy."
           },
           "413": {
             "$ref": "#/components/responses/Problem",
@@ -1543,7 +1543,7 @@ expression: document
           },
           "422": {
             "$ref": "#/components/responses/Problem",
-            "description": "Unprocessable content (ownserp.bad_request). The call failed. The body is an RFC 9457 problem document with the ownserp error code, message, and remedy."
+            "description": "Unprocessable content (ownserp.bad_request); Run-once key reused (ownserp.run_once_key_reused). The call failed. The body is an RFC 9457 problem document with the ownserp error code, message, and remedy."
           },
           "429": {
             "$ref": "#/components/responses/RetryableProblem",
@@ -1655,7 +1655,11 @@ expression: document
           },
           "409": {
             "$ref": "#/components/responses/RetryableProblem",
-            "description": "Run-once key in flight (ownserp.run_once_in_flight); Run-once key reused (ownserp.run_once_key_reused). The call failed. The body is an RFC 9457 problem document with the ownserp error code, message, and remedy."
+            "description": "Run-once key in flight (ownserp.run_once_in_flight). The call failed. The body is an RFC 9457 problem document with the ownserp error code, message, and remedy."
+          },
+          "422": {
+            "$ref": "#/components/responses/Problem",
+            "description": "Unprocessable content (ownserp.bad_request); Run-once key reused (ownserp.run_once_key_reused). The call failed. The body is an RFC 9457 problem document with the ownserp error code, message, and remedy."
           },
           "429": {
             "$ref": "#/components/responses/RetryableProblem",
@@ -1755,7 +1759,7 @@ expression: document
           },
           "409": {
             "$ref": "#/components/responses/RetryableProblem",
-            "description": "Run-once key in flight (ownserp.run_once_in_flight); Run-once key reused (ownserp.run_once_key_reused). The call failed. The body is an RFC 9457 problem document with the ownserp error code, message, and remedy."
+            "description": "Run-once key in flight (ownserp.run_once_in_flight). The call failed. The body is an RFC 9457 problem document with the ownserp error code, message, and remedy."
           },
           "413": {
             "$ref": "#/components/responses/Problem",
@@ -1767,7 +1771,7 @@ expression: document
           },
           "422": {
             "$ref": "#/components/responses/Problem",
-            "description": "Unprocessable content (ownserp.bad_request). The call failed. The body is an RFC 9457 problem document with the ownserp error code, message, and remedy."
+            "description": "Unprocessable content (ownserp.bad_request); Run-once key reused (ownserp.run_once_key_reused). The call failed. The body is an RFC 9457 problem document with the ownserp error code, message, and remedy."
           },
           "429": {
             "$ref": "#/components/responses/RetryableProblem",
@@ -1864,7 +1868,11 @@ expression: document
           },
           "409": {
             "$ref": "#/components/responses/RetryableProblem",
-            "description": "Run-once key in flight (ownserp.run_once_in_flight); Run-once key reused (ownserp.run_once_key_reused). The call failed. The body is an RFC 9457 problem document with the ownserp error code, message, and remedy."
+            "description": "Run-once key in flight (ownserp.run_once_in_flight). The call failed. The body is an RFC 9457 problem document with the ownserp error code, message, and remedy."
+          },
+          "422": {
+            "$ref": "#/components/responses/Problem",
+            "description": "Unprocessable content (ownserp.bad_request); Run-once key reused (ownserp.run_once_key_reused). The call failed. The body is an RFC 9457 problem document with the ownserp error code, message, and remedy."
           },
           "429": {
             "$ref": "#/components/responses/RetryableProblem",
@@ -1963,7 +1971,7 @@ expression: document
           },
           "409": {
             "$ref": "#/components/responses/RetryableProblem",
-            "description": "Run-once key in flight (ownserp.run_once_in_flight); Run-once key reused (ownserp.run_once_key_reused). The call failed. The body is an RFC 9457 problem document with the ownserp error code, message, and remedy."
+            "description": "Run-once key in flight (ownserp.run_once_in_flight). The call failed. The body is an RFC 9457 problem document with the ownserp error code, message, and remedy."
           },
           "413": {
             "$ref": "#/components/responses/Problem",
@@ -1975,7 +1983,7 @@ expression: document
           },
           "422": {
             "$ref": "#/components/responses/Problem",
-            "description": "Unprocessable content (ownserp.bad_request). The call failed. The body is an RFC 9457 problem document with the ownserp error code, message, and remedy."
+            "description": "Unprocessable content (ownserp.bad_request); Run-once key reused (ownserp.run_once_key_reused). The call failed. The body is an RFC 9457 problem document with the ownserp error code, message, and remedy."
           },
           "429": {
             "$ref": "#/components/responses/RetryableProblem",
@@ -2071,7 +2079,7 @@ expression: document
           },
           "409": {
             "$ref": "#/components/responses/RetryableProblem",
-            "description": "Run-once key in flight (ownserp.run_once_in_flight); Run-once key reused (ownserp.run_once_key_reused). The call failed. The body is an RFC 9457 problem document with the ownserp error code, message, and remedy."
+            "description": "Run-once key in flight (ownserp.run_once_in_flight). The call failed. The body is an RFC 9457 problem document with the ownserp error code, message, and remedy."
           },
           "413": {
             "$ref": "#/components/responses/Problem",
@@ -2083,7 +2091,7 @@ expression: document
           },
           "422": {
             "$ref": "#/components/responses/Problem",
-            "description": "Unprocessable content (ownserp.bad_request). The call failed. The body is an RFC 9457 problem document with the ownserp error code, message, and remedy."
+            "description": "Unprocessable content (ownserp.bad_request); Run-once key reused (ownserp.run_once_key_reused). The call failed. The body is an RFC 9457 problem document with the ownserp error code, message, and remedy."
           },
           "429": {
             "$ref": "#/components/responses/RetryableProblem",
@@ -2161,7 +2169,11 @@ expression: document
           },
           "409": {
             "$ref": "#/components/responses/RetryableProblem",
-            "description": "Run-once key in flight (ownserp.run_once_in_flight); Run-once key reused (ownserp.run_once_key_reused). The call failed. The body is an RFC 9457 problem document with the ownserp error code, message, and remedy."
+            "description": "Run-once key in flight (ownserp.run_once_in_flight). The call failed. The body is an RFC 9457 problem document with the ownserp error code, message, and remedy."
+          },
+          "422": {
+            "$ref": "#/components/responses/Problem",
+            "description": "Unprocessable content (ownserp.bad_request); Run-once key reused (ownserp.run_once_key_reused). The call failed. The body is an RFC 9457 problem document with the ownserp error code, message, and remedy."
           },
           "429": {
             "$ref": "#/components/responses/RetryableProblem",
@@ -2259,7 +2271,7 @@ expression: document
           },
           "409": {
             "$ref": "#/components/responses/RetryableProblem",
-            "description": "Run-once key in flight (ownserp.run_once_in_flight); Run-once key reused (ownserp.run_once_key_reused). The call failed. The body is an RFC 9457 problem document with the ownserp error code, message, and remedy."
+            "description": "Run-once key in flight (ownserp.run_once_in_flight). The call failed. The body is an RFC 9457 problem document with the ownserp error code, message, and remedy."
           },
           "413": {
             "$ref": "#/components/responses/Problem",
@@ -2271,7 +2283,7 @@ expression: document
           },
           "422": {
             "$ref": "#/components/responses/Problem",
-            "description": "Unprocessable content (ownserp.bad_request). The call failed. The body is an RFC 9457 problem document with the ownserp error code, message, and remedy."
+            "description": "Unprocessable content (ownserp.bad_request); Run-once key reused (ownserp.run_once_key_reused). The call failed. The body is an RFC 9457 problem document with the ownserp error code, message, and remedy."
           },
           "429": {
             "$ref": "#/components/responses/RetryableProblem",
@@ -2349,7 +2361,11 @@ expression: document
           },
           "409": {
             "$ref": "#/components/responses/RetryableProblem",
-            "description": "Run-once key in flight (ownserp.run_once_in_flight); Run-once key reused (ownserp.run_once_key_reused). The call failed. The body is an RFC 9457 problem document with the ownserp error code, message, and remedy."
+            "description": "Run-once key in flight (ownserp.run_once_in_flight). The call failed. The body is an RFC 9457 problem document with the ownserp error code, message, and remedy."
+          },
+          "422": {
+            "$ref": "#/components/responses/Problem",
+            "description": "Unprocessable content (ownserp.bad_request); Run-once key reused (ownserp.run_once_key_reused). The call failed. The body is an RFC 9457 problem document with the ownserp error code, message, and remedy."
           },
           "429": {
             "$ref": "#/components/responses/RetryableProblem",
@@ -2440,7 +2456,11 @@ expression: document
           },
           "409": {
             "$ref": "#/components/responses/RetryableProblem",
-            "description": "Run-once key in flight (ownserp.run_once_in_flight); Run-once key reused (ownserp.run_once_key_reused). The call failed. The body is an RFC 9457 problem document with the ownserp error code, message, and remedy."
+            "description": "Run-once key in flight (ownserp.run_once_in_flight). The call failed. The body is an RFC 9457 problem document with the ownserp error code, message, and remedy."
+          },
+          "422": {
+            "$ref": "#/components/responses/Problem",
+            "description": "Unprocessable content (ownserp.bad_request); Run-once key reused (ownserp.run_once_key_reused). The call failed. The body is an RFC 9457 problem document with the ownserp error code, message, and remedy."
           },
           "429": {
             "$ref": "#/components/responses/RetryableProblem",
@@ -2516,7 +2536,11 @@ expression: document
           },
           "409": {
             "$ref": "#/components/responses/RetryableProblem",
-            "description": "Run-once key in flight (ownserp.run_once_in_flight); Run-once key reused (ownserp.run_once_key_reused). The call failed. The body is an RFC 9457 problem document with the ownserp error code, message, and remedy."
+            "description": "Run-once key in flight (ownserp.run_once_in_flight). The call failed. The body is an RFC 9457 problem document with the ownserp error code, message, and remedy."
+          },
+          "422": {
+            "$ref": "#/components/responses/Problem",
+            "description": "Unprocessable content (ownserp.bad_request); Run-once key reused (ownserp.run_once_key_reused). The call failed. The body is an RFC 9457 problem document with the ownserp error code, message, and remedy."
           },
           "429": {
             "$ref": "#/components/responses/RetryableProblem",
@@ -2581,7 +2605,11 @@ expression: document
           },
           "409": {
             "$ref": "#/components/responses/RetryableProblem",
-            "description": "Run-once key in flight (ownserp.run_once_in_flight); Run-once key reused (ownserp.run_once_key_reused). The call failed. The body is an RFC 9457 problem document with the ownserp error code, message, and remedy."
+            "description": "Run-once key in flight (ownserp.run_once_in_flight). The call failed. The body is an RFC 9457 problem document with the ownserp error code, message, and remedy."
+          },
+          "422": {
+            "$ref": "#/components/responses/Problem",
+            "description": "Unprocessable content (ownserp.bad_request); Run-once key reused (ownserp.run_once_key_reused). The call failed. The body is an RFC 9457 problem document with the ownserp error code, message, and remedy."
           },
           "429": {
             "$ref": "#/components/responses/RetryableProblem",
@@ -2646,7 +2674,11 @@ expression: document
           },
           "409": {
             "$ref": "#/components/responses/RetryableProblem",
-            "description": "Run-once key in flight (ownserp.run_once_in_flight); Run-once key reused (ownserp.run_once_key_reused). The call failed. The body is an RFC 9457 problem document with the ownserp error code, message, and remedy."
+            "description": "Run-once key in flight (ownserp.run_once_in_flight). The call failed. The body is an RFC 9457 problem document with the ownserp error code, message, and remedy."
+          },
+          "422": {
+            "$ref": "#/components/responses/Problem",
+            "description": "Unprocessable content (ownserp.bad_request); Run-once key reused (ownserp.run_once_key_reused). The call failed. The body is an RFC 9457 problem document with the ownserp error code, message, and remedy."
           },
           "429": {
             "$ref": "#/components/responses/RetryableProblem",
@@ -2711,7 +2743,11 @@ expression: document
           },
           "409": {
             "$ref": "#/components/responses/RetryableProblem",
-            "description": "Run-once key in flight (ownserp.run_once_in_flight); Run-once key reused (ownserp.run_once_key_reused). The call failed. The body is an RFC 9457 problem document with the ownserp error code, message, and remedy."
+            "description": "Run-once key in flight (ownserp.run_once_in_flight). The call failed. The body is an RFC 9457 problem document with the ownserp error code, message, and remedy."
+          },
+          "422": {
+            "$ref": "#/components/responses/Problem",
+            "description": "Unprocessable content (ownserp.bad_request); Run-once key reused (ownserp.run_once_key_reused). The call failed. The body is an RFC 9457 problem document with the ownserp error code, message, and remedy."
           },
           "429": {
             "$ref": "#/components/responses/RetryableProblem",
@@ -2732,6 +2768,169 @@ expression: document
           "504": {
             "$ref": "#/components/responses/Problem",
             "description": "Deadline exceeded (ownserp.deadline_exceeded). The call failed. The body is an RFC 9457 problem document with the ownserp error code, message, and remedy."
+          }
+        }
+      }
+    },
+    "/v1/tasks/{taskId}": {
+      "get": {
+        "operationId": "readTask",
+        "summary": "Read a task this token started with an MCP tools/call.",
+        "tags": [
+          "tasks"
+        ],
+        "parameters": [
+          {
+            "name": "taskId",
+            "in": "path",
+            "required": true,
+            "description": "The taskId the MCP tools/call answer named when the call started as a task.",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The task: its state, and its result or error once it ended.",
+            "headers": {
+              "Retry-After": {
+                "description": "Seconds to wait before reading the task again, sent while the task is working.",
+                "schema": {
+                  "type": "integer",
+                  "minimum": 1
+                }
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Task"
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized",
+            "description": "Unauthorized (ownserp.unauthorized). The call failed. The body is an RFC 9457 problem document with the ownserp error code, message, and remedy."
+          },
+          "404": {
+            "$ref": "#/components/responses/Problem",
+            "description": "Not found (ownserp.bad_request): no task with this id is kept for this token. The id is unknown, another token started the task, its keep window passed, or the server restarted. The call failed. The body is an RFC 9457 problem document with the ownserp error code, message, and remedy."
+          },
+          "405": {
+            "$ref": "#/components/responses/MethodNotAllowed",
+            "description": "Method not allowed (ownserp.bad_request). The call failed. The body is an RFC 9457 problem document with the ownserp error code, message, and remedy."
+          },
+          "429": {
+            "$ref": "#/components/responses/RetryableProblem",
+            "description": "Budget refused (ownserp.budget_refused); Rate limited (ownserp.rate_limited); Caller rate limited (ownserp.caller_rate_limited); Too many failed authentication attempts (ownserp.auth_rate_limited); Update check rate limited (ownserp.update_rate_limited). The call failed. The body is an RFC 9457 problem document with the ownserp error code, message, and remedy."
+          },
+          "503": {
+            "$ref": "#/components/responses/RetryableProblem",
+            "description": "Server busy (ownserp.busy); Shutting down (ownserp.shutting_down); API key missing (ownserp.auth_missing); Ledger fault (ownserp.ledger_fault); Ledger busy (ownserp.ledger_busy); Token store unreadable (ownserp.token_store_unreadable); Call cancelled (ownserp.cancelled). The call failed. The body is an RFC 9457 problem document with the ownserp error code, message, and remedy."
+          }
+        }
+      }
+    },
+    "/v1/tasks/{taskId}/cancel": {
+      "post": {
+        "operationId": "cancelTask",
+        "summary": "Cancel a task this token started. Read the task afterwards for its final state.",
+        "tags": [
+          "tasks"
+        ],
+        "parameters": [
+          {
+            "name": "taskId",
+            "in": "path",
+            "required": true,
+            "description": "The taskId the MCP tools/call answer named when the call started as a task.",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": false,
+          "description": "No body, or an empty JSON object.",
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "maxProperties": 0
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "The task had already ended, so the cancel changed nothing. The body is the task as it ended.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Task"
+                }
+              }
+            }
+          },
+          "202": {
+            "description": "The task was working and is being cancelled. Read the task at Location until its status is no longer working.",
+            "headers": {
+              "Location": {
+                "description": "The task route to read.",
+                "required": true,
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "Retry-After": {
+                "description": "Seconds to wait before reading the task again, sent while the task is working.",
+                "schema": {
+                  "type": "integer",
+                  "minimum": 1
+                }
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Task"
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized",
+            "description": "Unauthorized (ownserp.unauthorized). The call failed. The body is an RFC 9457 problem document with the ownserp error code, message, and remedy."
+          },
+          "404": {
+            "$ref": "#/components/responses/Problem",
+            "description": "Not found (ownserp.bad_request): no task with this id is kept for this token. The id is unknown, another token started the task, its keep window passed, or the server restarted. The call failed. The body is an RFC 9457 problem document with the ownserp error code, message, and remedy."
+          },
+          "405": {
+            "$ref": "#/components/responses/MethodNotAllowed",
+            "description": "Method not allowed (ownserp.bad_request). The call failed. The body is an RFC 9457 problem document with the ownserp error code, message, and remedy."
+          },
+          "408": {
+            "$ref": "#/components/responses/Problem",
+            "description": "Request timeout (ownserp.bad_request). The call failed. The body is an RFC 9457 problem document with the ownserp error code, message, and remedy."
+          },
+          "413": {
+            "$ref": "#/components/responses/Problem",
+            "description": "Payload too large (ownserp.bad_request). The call failed. The body is an RFC 9457 problem document with the ownserp error code, message, and remedy."
+          },
+          "422": {
+            "$ref": "#/components/responses/Problem",
+            "description": "Unprocessable content (ownserp.bad_request): the body is neither empty nor {}. The call failed. The body is an RFC 9457 problem document with the ownserp error code, message, and remedy."
+          },
+          "429": {
+            "$ref": "#/components/responses/RetryableProblem",
+            "description": "Budget refused (ownserp.budget_refused); Rate limited (ownserp.rate_limited); Caller rate limited (ownserp.caller_rate_limited); Too many failed authentication attempts (ownserp.auth_rate_limited); Update check rate limited (ownserp.update_rate_limited). The call failed. The body is an RFC 9457 problem document with the ownserp error code, message, and remedy."
+          },
+          "503": {
+            "$ref": "#/components/responses/RetryableProblem",
+            "description": "Server busy (ownserp.busy); Shutting down (ownserp.shutting_down); API key missing (ownserp.auth_missing); Ledger fault (ownserp.ledger_fault); Ledger busy (ownserp.ledger_busy); Token store unreadable (ownserp.token_store_unreadable); Call cancelled (ownserp.cancelled). The call failed. The body is an RFC 9457 problem document with the ownserp error code, message, and remedy."
           }
         }
       }
@@ -2815,7 +3014,7 @@ expression: document
             "description": "Method not allowed (ownserp.bad_request). The call failed. The body is an RFC 9457 problem document with the ownserp error code, message, and remedy."
           },
           "503": {
-            "$ref": "#/components/responses/Problem",
+            "$ref": "#/components/responses/MinimalProblem",
             "description": "The server takes no new work: it is shutting down, has no API key, or holds a ledger or token store fault. The body holds only the code; /metrics names the cause."
           }
         }
@@ -2906,11 +3105,15 @@ expression: document
           },
           "409": {
             "$ref": "#/components/responses/RetryableProblem",
-            "description": "Run-once key in flight (ownserp.run_once_in_flight); Run-once key reused (ownserp.run_once_key_reused). The call failed. The body is an RFC 9457 problem document with the ownserp error code, message, and remedy."
+            "description": "Run-once key in flight (ownserp.run_once_in_flight). The call failed. The body is an RFC 9457 problem document with the ownserp error code, message, and remedy."
           },
           "413": {
             "$ref": "#/components/responses/Problem",
             "description": "Payload too large (ownserp.bad_request). The call failed. The body is an RFC 9457 problem document with the ownserp error code, message, and remedy."
+          },
+          "422": {
+            "$ref": "#/components/responses/Problem",
+            "description": "Unprocessable content (ownserp.bad_request); Run-once key reused (ownserp.run_once_key_reused). The call failed. The body is an RFC 9457 problem document with the ownserp error code, message, and remedy."
           },
           "429": {
             "$ref": "#/components/responses/RetryableProblem",
@@ -3052,6 +3255,83 @@ expression: document
                 }
               }
             }
+          }
+        }
+      },
+      "MinimalProblem": {
+        "type": "object",
+        "required": [
+          "type",
+          "title",
+          "status",
+          "detail",
+          "code"
+        ],
+        "properties": {
+          "type": {
+            "type": "string",
+            "description": "A tag URI naming the error code."
+          },
+          "title": {
+            "type": "string"
+          },
+          "status": {
+            "type": "integer"
+          },
+          "detail": {
+            "type": "string"
+          },
+          "code": {
+            "type": "string",
+            "description": "The stable ownserp error code."
+          }
+        }
+      },
+      "Task": {
+        "type": "object",
+        "required": [
+          "taskId",
+          "status",
+          "createdAt",
+          "lastUpdatedAt"
+        ],
+        "properties": {
+          "taskId": {
+            "type": "string"
+          },
+          "status": {
+            "type": "string",
+            "description": "The task state, one of working, completed, failed, cancelled. A cancel stops only a working task."
+          },
+          "statusMessage": {
+            "type": "string",
+            "description": "The latest progress line, or why the task ended."
+          },
+          "createdAt": {
+            "type": "string",
+            "description": "When the task started, as an ISO 8601 time."
+          },
+          "lastUpdatedAt": {
+            "type": "string",
+            "description": "When the task last changed, as an ISO 8601 time."
+          },
+          "ttlMs": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "The task's time to live in milliseconds, as MCP tasks/get reports it."
+          },
+          "pollIntervalMs": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "The wait between reads in milliseconds."
+          },
+          "result": {
+            "type": "object",
+            "description": "Present when the call succeeded: the same JSON a POST to the tool's route answers with 200."
+          },
+          "error": {
+            "$ref": "#/components/schemas/Problem",
+            "description": "Present when the call failed: the problem document the tool's route answers, with its status and code."
           }
         }
       },
@@ -9549,11 +9829,14 @@ expression: document
         "description": "The call failed. The body is an RFC 9457 problem document with the ownserp error code, message, and remedy.",
         "headers": {
           "WWW-Authenticate": {
-            "description": "The scheme to authenticate with.",
+            "description": "The scheme to authenticate with, naming invalid_token when the request sent a token the server refused.",
             "required": true,
             "schema": {
               "type": "string",
-              "const": "Bearer"
+              "enum": [
+                "Bearer",
+                "Bearer error=\"invalid_token\""
+              ]
             }
           }
         },
@@ -9602,13 +9885,23 @@ expression: document
             }
           }
         }
+      },
+      "MinimalProblem": {
+        "description": "The call failed. The body is an RFC 9457 problem document that carries only the ownserp error code.",
+        "content": {
+          "application/problem+json": {
+            "schema": {
+              "$ref": "#/components/schemas/MinimalProblem"
+            }
+          }
+        }
       }
     },
     "securitySchemes": {
       "bearerAuth": {
         "type": "http",
         "scheme": "bearer",
-        "description": "A token that ownserp token create printed, of the form ownserp_<id>_<secret>, or the token part of a name:token entry in OWNSERP_BEARER_TOKENS or the bearer token file. Required unless the operator set require_token to false and configured no token."
+        "description": "A token that ownserp token create printed, of the form ownserp_<id>_<secret>, or the token part of a name:token entry in OWNSERP_BEARER_TOKENS or the bearer token file."
       }
     }
   }

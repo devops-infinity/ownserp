@@ -2,42 +2,35 @@ use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant, SystemTime};
+use std::time::{Duration, Instant};
 
 use serde::Deserialize;
-use serde::de::DeserializeOwned;
 use serde_json::{Map, Value};
 
-use crate::config::{Settings, read_private_text_retrying};
-use crate::cost::{Endpoint, SCRAPE_RESERVATION_CREDITS, research_credits};
+use crate::config::Settings;
 use crate::error::{Error, Result, code};
-use crate::server::lock;
-use crate::text::tool_label;
+use crate::file_safety::read_private_text_retrying;
+use crate::file_stamp::{FileStamp, stamp_of};
+use crate::holds::{least_hold, scrape_tool, worst_hold};
+use crate::ledger::CallerUse;
+use crate::sync::lock;
+use crate::text::{counted, tool_label};
 use crate::token_store::TokenStore;
-use crate::tools::args::{
-    BatchArgs, BatchKind, RESEARCH_RESULT_COUNT, ResearchAngle, ResearchArgs,
-};
 use crate::tools::specs::{self, ToolKind};
+use crate::utc::whole_seconds_up;
 
 pub(crate) const POLICY_FILE: &str = "callers.json";
 const MAX_POLICY_BYTES: u64 = 64 * 1024;
 const MAX_CALLS_PER_MINUTE: u32 = 100_000;
 const MAX_CALLS_PER_DAY: u32 = 10_000_000;
 const MAX_CREDITS_PER_DAY: u64 = 1_000_000_000;
+const MAX_POWER_CREDITS: u64 = 1_000_000_000;
 const MINUTE: Duration = Duration::from_secs(60);
-const DAY: Duration = Duration::from_secs(86_400);
 const RECHECK_EVERY: Duration = Duration::from_secs(1);
 const WARN_EVERY: Duration = Duration::from_secs(60);
 const HELD_RETRY_SECS: u64 = 5;
-const RESEARCH_ANGLES: [ResearchAngle; 5] = [
-    ResearchAngle::Search,
-    ResearchAngle::News,
-    ResearchAngle::Scholar,
-    ResearchAngle::Patents,
-    ResearchAngle::Videos,
-];
 const NEVER_FITS_REMEDY: &str = "This call reserves more credits than creditsPerDay lets this caller spend in a whole 24-hour window, so waiting does not help and sending it again fails the same way. Send a cheaper call instead, as the message names. Only the operator can raise creditsPerDay for this caller in callers.json, in the folder of tokens.json; the server reads a changed file within a second.";
-const POLICY_SHAPE: &str = r#"{"callers": {"<token name>": {"tools": ["search"], "callsPerMinute": 60, "callsPerDay": 5000, "creditsPerDay": 2000}}}"#;
+const POLICY_SHAPE: &str = r#"{"callers": {"<token name>": {"tools": ["search"], "callsPerMinute": 60, "callsPerDay": 5000, "creditsPerDay": 2000, "powerCredits": 5000}}}"#;
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -52,6 +45,7 @@ struct CallerRule {
     calls_per_minute: Option<u32>,
     calls_per_day: Option<u32>,
     credits_per_day: Option<u64>,
+    power_credits: Option<u64>,
 }
 
 impl CallerRule {
@@ -61,54 +55,85 @@ impl CallerRule {
             .is_none_or(|tools| tools.iter().any(|allowed| allowed == tool))
     }
 
-    const fn counts_calls(&self) -> bool {
+    const fn counts_minute(&self) -> bool {
         self.calls_per_minute.is_some()
-            || self.calls_per_day.is_some()
-            || self.credits_per_day.is_some()
     }
 }
 
 #[derive(Debug, Clone, Copy)]
-struct Usage {
-    minute_started: Instant,
-    minute_calls: u32,
-    day_started: Instant,
-    day_calls: u32,
-    day_credits: u64,
-    held_credits: u64,
+struct MinuteWindow {
+    started: Instant,
+    calls: u32,
 }
 
-impl Usage {
+impl MinuteWindow {
     const fn starting(now: Instant) -> Self {
         Self {
-            minute_started: now,
-            minute_calls: 0,
-            day_started: now,
-            day_calls: 0,
-            day_credits: 0,
-            held_credits: 0,
+            started: now,
+            calls: 0,
         }
     }
 
     fn roll(&mut self, now: Instant) {
-        if now.saturating_duration_since(self.minute_started) >= MINUTE {
-            self.minute_started = now;
-            self.minute_calls = 0;
-        }
-        if now.saturating_duration_since(self.day_started) >= DAY {
-            self.day_started = now;
-            self.day_calls = 0;
-            self.day_credits = 0;
+        if now.saturating_duration_since(self.started) >= MINUTE {
+            self.started = now;
+            self.calls = 0;
         }
     }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct FileStamp {
-    modified: Option<SystemTime>,
-    length: u64,
-    #[cfg(unix)]
-    identity: (u64, u64, i64, i64),
+pub(crate) struct CallerCaps {
+    pub(crate) name: String,
+    calls_per_day: Option<u32>,
+    credits_per_day: Option<u64>,
+    pub(crate) power_credits: Option<u64>,
+}
+
+impl CallerCaps {
+    fn of(caller: &str, rule: Option<&CallerRule>) -> Self {
+        Self {
+            name: caller.to_owned(),
+            calls_per_day: rule.and_then(|rule| rule.calls_per_day),
+            credits_per_day: rule.and_then(|rule| rule.credits_per_day),
+            power_credits: rule.and_then(|rule| rule.power_credits),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn limited_to(
+        caller: &str,
+        calls_per_day: Option<u32>,
+        credits_per_day: Option<u64>,
+        power_credits: Option<u64>,
+    ) -> Self {
+        Self {
+            name: caller.to_owned(),
+            calls_per_day,
+            credits_per_day,
+            power_credits,
+        }
+    }
+
+    pub(crate) const fn counts_day(&self) -> bool {
+        self.calls_per_day.is_some() || self.credits_per_day.is_some()
+    }
+
+    pub(crate) const fn limits_spend(&self) -> bool {
+        self.counts_day() || self.power_credits.is_some()
+    }
+
+    pub(crate) fn refusal(&self, usage: &CallerUse, hold: u64) -> Option<Error> {
+        if let Some(limit) = self.calls_per_day
+            && let Some(error) = calls_refusal(&self.name, usage, u64::from(limit))
+        {
+            return Some(error);
+        }
+        let limit = self.credits_per_day?;
+        let committed = usage.day_credits().saturating_add(usage.held.credits);
+        (committed.saturating_add(hold.max(1)) > limit)
+            .then(|| credits_refusal(&self.name, usage, hold, limit))
+    }
 }
 
 #[derive(Debug, Default)]
@@ -119,7 +144,7 @@ struct PolicyState {
     confirmed_at: Option<Instant>,
     failing_since: Option<Instant>,
     warned_at: Option<Instant>,
-    usage: HashMap<String, Usage>,
+    minutes: HashMap<String, MinuteWindow>,
 }
 
 #[derive(Debug)]
@@ -134,7 +159,7 @@ impl PolicySource {
     fn from_settings(settings: &Settings) -> Option<Self> {
         let store = settings.token_store()?;
         Some(Self {
-            path: store.parent()?.join(POLICY_FILE),
+            path: policy_path(store)?,
             store: store.to_path_buf(),
             static_names: settings.static_token_names(),
             enabled_tools: specs::enabled_specs(settings)
@@ -145,7 +170,13 @@ impl PolicySource {
     }
 
     fn label(&self) -> String {
-        format!("caller policy {}", self.path.display())
+        policy_label(&self.path)
+    }
+
+    fn stamps(&self) -> Result<(Option<FileStamp>, Option<FileStamp>)> {
+        let stamp = stamp_of(&self.path).map_err(|error| unreadable(&self.path, &error))?;
+        let store = stamp_of(&self.store).map_err(|error| unreadable(&self.store, &error))?;
+        Ok((stamp, store))
     }
 
     fn read(&self) -> Result<BTreeMap<String, CallerRule>> {
@@ -155,12 +186,7 @@ impl PolicySource {
             return Ok(BTreeMap::new());
         }
         let label = self.label();
-        let raw = read_private_text_retrying(&self.path, &label, MAX_POLICY_BYTES)?;
-        let file: PolicyFile = serde_json::from_str(&raw).map_err(|error| {
-            Error::Config(format!(
-                "{label} is not valid caller policy JSON ({error}); write it as {POLICY_SHAPE}, leaving out any limit a caller does not need, or remove the file"
-            ))
-        })?;
+        let file = read_policy_file(&self.path, &label)?;
         let names = self.caller_names()?;
         for (caller, rule) in &file.callers {
             self.check_rule(&label, caller, rule, &names)?;
@@ -211,6 +237,13 @@ impl PolicySource {
             "creditsPerDay",
             rule.credits_per_day,
             MAX_CREDITS_PER_DAY,
+        )?;
+        check_bound(
+            label,
+            caller,
+            "powerCredits",
+            rule.power_credits,
+            MAX_POWER_CREDITS,
         )
     }
 
@@ -289,8 +322,7 @@ impl CallerPolicy {
         let Some(source) = PolicySource::from_settings(settings) else {
             return Ok(Self::default());
         };
-        let stamp = stamp_of(&source.path)?;
-        let store_stamp = stamp_of(&source.store)?;
+        let (stamp, store_stamp) = source.stamps()?;
         let rules = source.read()?;
         Ok(Self {
             state: Mutex::new(PolicyState {
@@ -334,6 +366,10 @@ impl CallerPolicy {
             return true;
         };
         least_hold(tool).max(1) <= limit
+    }
+
+    fn caps_of(&self, caller: &str) -> CallerCaps {
+        CallerCaps::of(caller, self.rules().get(caller))
     }
 
     pub(crate) fn credits_to_hold(
@@ -380,13 +416,13 @@ impl CallerPolicy {
         let Some(rule) = rules.get(caller) else {
             return Ok(());
         };
-        let mut usage = lock(&self.state)
-            .usage
+        let mut window = lock(&self.state)
+            .minutes
             .get(caller)
             .copied()
-            .unwrap_or_else(|| Usage::starting(now));
-        usage.roll(now);
-        check(caller, rule, tool, worst, &usage, now).map_err(|error| self.count_refusal(error))
+            .unwrap_or_else(|| MinuteWindow::starting(now));
+        window.roll(now);
+        check(caller, rule, tool, worst, &window, now).map_err(|error| self.count_refusal(error))
     }
 
     pub(crate) fn admit(
@@ -395,65 +431,30 @@ impl CallerPolicy {
         tool: &str,
         hold: u64,
         now: Instant,
-    ) -> Result<CreditHold<'_>> {
-        let nothing_held = CreditHold {
-            policy: self,
-            caller: None,
-            held: 0,
-        };
+    ) -> Result<()> {
         let Some(caller) = caller else {
-            return Ok(nothing_held);
+            return Ok(());
         };
         let rules = self.rules();
         let Some(rule) = rules.get(caller) else {
-            return Ok(nothing_held);
+            return Ok(());
         };
-        if !rule.counts_calls() {
-            return check(caller, rule, tool, hold, &Usage::starting(now), now)
-                .map(|()| nothing_held)
+        if !rule.counts_minute() {
+            return check(caller, rule, tool, hold, &MinuteWindow::starting(now), now)
                 .map_err(|error| self.count_refusal(error));
         }
         let mut state = lock(&self.state);
-        let usage = state
-            .usage
+        let window = state
+            .minutes
             .entry(caller.to_owned())
-            .or_insert_with(|| Usage::starting(now));
-        usage.roll(now);
-        if let Err(error) = check(caller, rule, tool, hold, usage, now) {
+            .or_insert_with(|| MinuteWindow::starting(now));
+        window.roll(now);
+        if let Err(error) = check(caller, rule, tool, hold, window, now) {
             drop(state);
             return Err(self.count_refusal(error));
         }
-        usage.minute_calls = usage.minute_calls.saturating_add(1);
-        usage.day_calls = usage.day_calls.saturating_add(1);
-        if rule.credits_per_day.is_none() {
-            return Ok(nothing_held);
-        }
-        usage.held_credits = usage.held_credits.saturating_add(hold);
-        Ok(CreditHold {
-            policy: self,
-            caller: Some(caller.to_owned()),
-            held: hold,
-        })
-    }
-
-    fn settle(&self, caller: &str, held: u64, credits: u64, now: Instant) {
-        let counts_credits = self
-            .rules()
-            .get(caller)
-            .is_some_and(|rule| rule.credits_per_day.is_some());
-        if held == 0 && !(counts_credits && credits > 0) {
-            return;
-        }
-        let mut state = lock(&self.state);
-        let usage = state
-            .usage
-            .entry(caller.to_owned())
-            .or_insert_with(|| Usage::starting(now));
-        usage.roll(now);
-        usage.held_credits = usage.held_credits.saturating_sub(held);
-        if counts_credits {
-            usage.day_credits = usage.day_credits.saturating_add(credits);
-        }
+        window.calls = window.calls.saturating_add(1);
+        Ok(())
     }
 
     fn rules(&self) -> Arc<BTreeMap<String, CallerRule>> {
@@ -472,9 +473,7 @@ impl CallerPolicy {
                 state.failing_since.is_some(),
             )
         };
-        let stamps = stamp_of(&source.path)
-            .and_then(|stamp| stamp_of(&source.store).map(|store| (stamp, store)));
-        let reloaded = match stamps {
+        let reloaded = match source.stamps() {
             Ok((stamp, store)) if !failing && stamp == known && store == known_store => None,
             Ok((stamp, store)) => Some(source.read().map(|rules| (rules, stamp, store))),
             Err(error) => Some(Err(error)),
@@ -554,7 +553,7 @@ fn check(
     rule: &CallerRule,
     tool: &str,
     hold: u64,
-    usage: &Usage,
+    window: &MinuteWindow,
     now: Instant,
 ) -> Result<()> {
     if let Some(tools) = &rule.tools
@@ -568,57 +567,16 @@ fn check(
         return Err(never_fits(caller, tool, hold, limit));
     }
     if let Some(limit) = rule.calls_per_minute
-        && usage.minute_calls >= limit
+        && window.calls >= limit
     {
-        let wait = wait_secs(usage.minute_started, MINUTE, now);
+        let wait = wait_secs(window.started, MINUTE, now);
         return Err(limited(
             caller,
-            &format!("used all {limit} calls that callsPerMinute allows"),
+            &format!("used all {limit} calls that callsPerMinute allows in this minute"),
             wait,
         ));
-    }
-    if let Some(limit) = rule.calls_per_day
-        && usage.day_calls >= limit
-    {
-        let wait = wait_secs(usage.day_started, DAY, now);
-        return Err(limited(
-            caller,
-            &format!("used all {limit} calls that callsPerDay allows"),
-            wait,
-        ));
-    }
-    if let Some(limit) = rule.credits_per_day {
-        let committed = usage.day_credits.saturating_add(usage.held_credits);
-        if committed.saturating_add(hold.max(1)) > limit {
-            return Err(credits_refusal(caller, usage, hold, limit, now));
-        }
     }
     Ok(())
-}
-
-// Dropped unsettled, the hold counts in full, so an abandoned call never frees credits it may have spent.
-#[derive(Debug)]
-pub(crate) struct CreditHold<'a> {
-    policy: &'a CallerPolicy,
-    caller: Option<String>,
-    held: u64,
-}
-
-impl CreditHold<'_> {
-    pub(crate) fn settle(mut self, credits: u64, now: Instant) {
-        if let Some(caller) = self.caller.take() {
-            self.policy.settle(&caller, self.held, credits, now);
-        }
-    }
-}
-
-impl Drop for CreditHold<'_> {
-    fn drop(&mut self) {
-        if let Some(caller) = self.caller.take() {
-            self.policy
-                .settle(&caller, self.held, self.held, Instant::now());
-        }
-    }
 }
 
 // Lets a tool that makes sub-calls, such as research, check the same caller rule the dispatch did.
@@ -656,81 +614,28 @@ pub(crate) fn scoped_tool_refusal(tool: &str) -> Option<Error> {
         .flatten()
 }
 
-fn scrape_tool() -> Option<&'static str> {
-    specs::SPECS
-        .iter()
-        .find(|spec| spec.kind == ToolKind::Scrape)
-        .map(|spec| spec.name)
+pub(crate) fn scoped_caller() -> Option<String> {
+    CALLER_SCOPE.try_with(|scope| scope.caller.clone()).ok()
 }
 
-pub(crate) fn worst_hold(
-    name: &str,
-    arguments: Option<&Map<String, Value>>,
-    reads_allowed: bool,
-) -> u64 {
-    let Some(spec) = specs::find(name) else {
-        return 0;
-    };
-    let held = match spec.kind {
-        ToolKind::Scrape => Some(SCRAPE_RESERVATION_CREDITS),
-        ToolKind::Batch => batch_hold(arguments),
-        ToolKind::Research => research_hold(arguments, reads_allowed),
-        _ => spec.estimated_credits().map(|usual| {
-            let num = arguments
-                .and_then(|given| given.get("num"))
-                .and_then(Value::as_u64)
-                .and_then(|num| u8::try_from(num).ok());
-            spec.endpoint
-                .filter(|_| usual > 0)
-                .map_or(usual, |endpoint| endpoint.estimated_cost(num).get())
-        }),
-    };
-    u64::from(held.unwrap_or(0))
+pub(crate) fn scoped_caps() -> Option<CallerCaps> {
+    CALLER_SCOPE
+        .try_with(|scope| scope.policy.caps_of(&scope.caller))
+        .ok()
 }
 
-fn least_hold(name: &str) -> u64 {
-    match specs::find(name).map(|spec| spec.kind) {
-        Some(ToolKind::Research) | None => 0,
-        Some(ToolKind::Batch) => u64::from(BatchKind::Search.endpoint().estimated_cost(None).get()),
-        Some(_) => worst_hold(name, None, true),
-    }
+pub(crate) fn scoped_hold(tool: &str, arguments: Option<&Map<String, Value>>) -> u64 {
+    CALLER_SCOPE
+        .try_with(|scope| {
+            scope
+                .policy
+                .credits_to_hold(Some(&scope.caller), tool, arguments)
+        })
+        .unwrap_or(0)
 }
 
-fn batch_hold(arguments: Option<&Map<String, Value>>) -> Option<u32> {
-    let args: BatchArgs = parsed(arguments)?;
-    let endpoint = args.kind.endpoint();
-    Some(args.queries.iter().fold(0u32, |sum, query| {
-        sum.saturating_add(endpoint.estimated_cost(query.num).get())
-    }))
-}
-
-fn research_hold(arguments: Option<&Map<String, Value>>, reads_allowed: bool) -> Option<u32> {
-    let args: ResearchArgs = parsed(arguments)?;
-    if args.is_plan_only == Some(true) {
-        return Some(0);
-    }
-    let pages = if reads_allowed {
-        args.page_reads().ok()?.min(args.source_count().ok()?)
-    } else {
-        0
-    };
-    let searches: Vec<Endpoint> = match args.asked_angles().ok()? {
-        Some(angles) => angles.into_iter().map(ResearchAngle::endpoint).collect(),
-        None => {
-            let costliest = RESEARCH_ANGLES
-                .into_iter()
-                .map(ResearchAngle::endpoint)
-                .max_by_key(|endpoint| {
-                    endpoint.estimated_cost(Some(RESEARCH_RESULT_COUNT)).get()
-                })?;
-            vec![costliest; args.effort().angle_count()]
-        }
-    };
-    Some(research_credits(&searches, RESEARCH_RESULT_COUNT, pages).1)
-}
-
-fn parsed<T: DeserializeOwned>(arguments: Option<&Map<String, Value>>) -> Option<T> {
-    serde_json::from_value(Value::Object(arguments.cloned().unwrap_or_default())).ok()
+pub(crate) fn scoped_note_refusal(error: &Error) {
+    let _ = CALLER_SCOPE.try_with(|scope| scope.policy.note_refusal(error));
 }
 
 /// One line that says where the caller policy file is and what it holds, or the problem that stops serve --http.
@@ -749,7 +654,7 @@ pub fn caller_policy_note(settings: &Settings) -> Result<String> {
     let rules = source.read()?;
     let callers: Vec<&str> = rules.keys().map(String::as_str).collect();
     Ok(format!(
-        "{}: rules for {} ({}); each server process counts the windows in memory, each in a 24-hour span from the caller's first call",
+        "{}: rules for {} ({}); callsPerDay and creditsPerDay count the caller's rows and calls in flight in the shared ledger over the last 24 hours, across every process and restart, and each server process counts callsPerMinute in memory",
         source.label(),
         callers.len(),
         callers.join(", ")
@@ -758,27 +663,33 @@ pub fn caller_policy_note(settings: &Settings) -> Result<String> {
 
 /// The caller policy file beside the token store when it holds an entry for the named caller.
 pub fn caller_policy_naming(token_store: &Path, caller: &str) -> Result<Option<PathBuf>> {
-    let Some(folder) = token_store.parent() else {
+    let Some(path) = policy_path(token_store) else {
         return Ok(None);
     };
-    let path = folder.join(POLICY_FILE);
     if let Err(error) = std::fs::symlink_metadata(&path)
         && error.kind() == std::io::ErrorKind::NotFound
     {
         return Ok(None);
     }
-    let label = format!("caller policy {}", path.display());
-    let raw = read_private_text_retrying(&path, &label, MAX_POLICY_BYTES)?;
-    let names_caller = serde_json::from_str::<Value>(&raw)
-        .ok()
-        .and_then(|policy| {
-            policy
-                .get("callers")
-                .and_then(Value::as_object)
-                .map(|callers| callers.contains_key(caller))
-        })
-        .unwrap_or(false);
-    Ok(names_caller.then_some(path))
+    let file = read_policy_file(&path, &policy_label(&path))?;
+    Ok(file.callers.contains_key(caller).then_some(path))
+}
+
+fn policy_path(token_store: &Path) -> Option<PathBuf> {
+    token_store.parent().map(|folder| folder.join(POLICY_FILE))
+}
+
+fn policy_label(path: &Path) -> String {
+    format!("caller policy {}", path.display())
+}
+
+fn read_policy_file(path: &Path, label: &str) -> Result<PolicyFile> {
+    let raw = read_private_text_retrying(path, label, MAX_POLICY_BYTES)?;
+    serde_json::from_str(&raw).map_err(|error| {
+        Error::Config(format!(
+            "{label} is not valid caller policy JSON ({error}); write it as {POLICY_SHAPE}, leaving out any limit a caller does not need, or remove the file"
+        ))
+    })
 }
 
 fn refused(caller: &str, tool: &str, tools: &[String]) -> Error {
@@ -813,24 +724,50 @@ fn never_fits(caller: &str, tool: &str, hold: u64, limit: u64) -> Error {
 }
 
 fn limited(caller: &str, spent: &str, retry_after_secs: u64) -> Error {
+    let retry_after_secs = retry_after_secs.max(1);
     Error::CallerRateLimited {
         message: format!(
-            "the caller {caller} {spent} in this window, which opens again in {}",
+            "the caller {caller} {spent}, and room opens again in {}",
             counted(retry_after_secs, "second", "seconds")
         ),
         retry_after_secs,
     }
 }
 
-fn credits_refusal(caller: &str, usage: &Usage, hold: u64, limit: u64, now: Instant) -> Error {
-    let spent = counted(usage.day_credits, "credit", "credits");
-    if usage.day_credits.saturating_add(hold.max(1)) > limit {
-        let wait = wait_secs(usage.day_started, DAY, now);
+fn calls_refusal(caller: &str, usage: &CallerUse, limit: u64) -> Option<Error> {
+    let recorded = usage.day_calls();
+    if recorded.saturating_add(usage.held.calls) < limit {
+        return None;
+    }
+    if recorded >= limit {
+        return Some(limited(
+            caller,
+            &format!("used all {limit} calls that callsPerDay allows in the last 24 hours"),
+            usage.secs_until_calls_below(limit),
+        ));
+    }
+    Some(Error::CallerRateLimited {
+        message: format!(
+            "the caller {caller} made {} in the last 24 hours and has {} still running in this or another ownserp process, which reach callsPerDay {limit} until a running call ends; try again in {}",
+            counted(recorded, "call", "calls"),
+            counted(usage.held.calls, "call", "calls"),
+            counted(HELD_RETRY_SECS, "second", "seconds")
+        ),
+        retry_after_secs: HELD_RETRY_SECS,
+    })
+}
+
+fn credits_refusal(caller: &str, usage: &CallerUse, hold: u64, limit: u64) -> Error {
+    let day_credits = usage.day_credits();
+    let spent = counted(day_credits, "credit", "credits");
+    let needed = hold.max(1);
+    if day_credits.saturating_add(needed) > limit {
+        let wait = usage.secs_until_credits_at_most(limit.saturating_sub(needed));
         let reason = if hold == 0 {
-            format!("has spent {spent}, all that creditsPerDay {limit} allows,")
+            format!("has spent {spent} in the last 24 hours, all that creditsPerDay {limit} allows")
         } else {
             format!(
-                "has spent {spent}, and this call may cost up to {}, more than creditsPerDay {limit} leaves",
+                "has spent {spent} in the last 24 hours, and this call may cost up to {}, more than creditsPerDay {limit} leaves",
                 counted(hold, "credit", "credits")
             )
         };
@@ -838,8 +775,8 @@ fn credits_refusal(caller: &str, usage: &Usage, hold: u64, limit: u64, now: Inst
     }
     Error::CallerRateLimited {
         message: format!(
-            "the caller {caller} has spent {spent} in this window and holds {} for calls still running, so this call, which may cost up to {}, does not fit creditsPerDay {limit} until a running call ends; try again in {}",
-            counted(usage.held_credits, "credit", "credits"),
+            "the caller {caller} has spent {spent} in the last 24 hours and holds {} for calls still running in this or another ownserp process, so this call, which may cost up to {}, does not fit creditsPerDay {limit} until a running call ends; try again in {}",
+            counted(usage.held.credits, "credit", "credits"),
             counted(hold, "credit", "credits"),
             counted(HELD_RETRY_SECS, "second", "seconds")
         ),
@@ -847,54 +784,17 @@ fn credits_refusal(caller: &str, usage: &Usage, hold: u64, limit: u64, now: Inst
     }
 }
 
-fn counted(count: u64, one: &str, many: &str) -> String {
-    format!("{count} {}", if count == 1 { one } else { many })
-}
-
 fn wait_secs(window_started: Instant, window: Duration, now: Instant) -> u64 {
     let remaining = window.saturating_sub(now.saturating_duration_since(window_started));
-    let whole = remaining.as_secs();
-    let rounded_up = if remaining.subsec_nanos() > 0 {
-        whole.saturating_add(1)
-    } else {
-        whole
-    };
-    rounded_up.max(1)
+    whole_seconds_up(remaining)
 }
 
-fn stamp_of(path: &Path) -> Result<Option<FileStamp>> {
-    match std::fs::symlink_metadata(path) {
-        Ok(metadata) => Ok(Some(stamp_from(&metadata))),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(error) => Err(Error::Config(format!(
-            "{} cannot be read: {}; fix its permissions or remove it",
-            path.display(),
-            error.kind()
-        ))),
-    }
-}
-
-#[cfg(unix)]
-fn stamp_from(metadata: &std::fs::Metadata) -> FileStamp {
-    use std::os::unix::fs::MetadataExt;
-    FileStamp {
-        modified: metadata.modified().ok(),
-        length: metadata.len(),
-        identity: (
-            metadata.dev(),
-            metadata.ino(),
-            metadata.ctime(),
-            metadata.ctime_nsec(),
-        ),
-    }
-}
-
-#[cfg(not(unix))]
-fn stamp_from(metadata: &std::fs::Metadata) -> FileStamp {
-    FileStamp {
-        modified: metadata.modified().ok(),
-        length: metadata.len(),
-    }
+fn unreadable(path: &Path, error: &std::io::Error) -> Error {
+    Error::Config(format!(
+        "{} cannot be read: {}; fix its permissions or remove it",
+        path.display(),
+        error.kind()
+    ))
 }
 
 #[cfg(test)]
@@ -915,6 +815,7 @@ mod tests {
 
     use super::*;
     use crate::config::test_support::settings_in;
+    use crate::ledger::callers::{Held, Spend};
     use crate::scratch_dir::ScratchDir;
     use crate::tools::specs::ToolSpec;
 
@@ -1019,22 +920,41 @@ mod tests {
             .expect("the window opened again");
     }
 
+    fn spent_at(ts_unix: u64, credits: u64) -> Spend {
+        Spend {
+            ts_unix,
+            credits,
+            call: true,
+        }
+    }
+
+    fn day_use(now_unix: u64, recent: Vec<Spend>, held: Held) -> CallerUse {
+        CallerUse {
+            now_unix,
+            recent,
+            held,
+        }
+    }
+
     #[test]
-    fn calls_past_the_day_window_are_refused_until_the_day_ends() {
+    fn calls_past_the_day_window_are_refused_until_the_oldest_ages_out() {
         let (policy, _scratch) = loaded(
             "policy-day",
             r#"{"callers": {"alpha": {"callsPerDay": 1}}}"#,
         );
-        let policy = policy.expect("policy");
-        let start = Instant::now();
-        policy
-            .admit(Some("alpha"), "news", 0, start)
-            .expect("first");
-        let error = policy
-            .admit(Some("alpha"), "news", 0, start + Duration::from_secs(3600))
-            .expect_err("second call in the day");
+        let caps = policy.expect("policy").caps_of("alpha");
+        let now = 1_000_000;
+        let fresh = day_use(now, Vec::new(), Held::default());
+        assert!(caps.refusal(&fresh, 0).is_none());
+        let used = day_use(now, vec![spent_at(now - 3600, 0)], Held::default());
+        let error = caps.refusal(&used, 0).expect("second call in the day");
         assert_eq!(error.code(), "ownserp.caller_rate_limited");
         assert_eq!(error.retry_after_secs(), Some(82_800));
+        let running = caps
+            .refusal(&day_use(now, Vec::new(), Held::one_call(0)), 0)
+            .expect("a call in flight in another process counts");
+        assert_eq!(running.retry_after_secs(), Some(HELD_RETRY_SECS));
+        assert!(running.to_string().contains("still running"), "{running}");
     }
 
     #[test]
@@ -1044,28 +964,22 @@ mod tests {
             r#"{"callers": {"alpha": {"creditsPerDay": 3}}}"#,
         );
         let policy = policy.expect("policy");
-        let now = Instant::now();
-        policy
-            .admit(Some("alpha"), "shopping", 2, now)
-            .expect("first")
-            .settle(2, now);
-        policy
-            .admit(Some("alpha"), "search", 1, now)
-            .expect("one credit left")
-            .settle(1, now);
-        let error = policy
-            .admit(Some("alpha"), "status", 0, now)
-            .expect_err("the day's credits are spent");
+        let caps = policy.caps_of("alpha");
+        let now = 1_000_000;
+        let spent = day_use(now, vec![spent_at(now - 20, 2)], Held::default());
+        assert!(caps.refusal(&spent, 1).is_none(), "one credit left");
+        let full = day_use(
+            now,
+            vec![spent_at(now - 20, 2), spent_at(now - 10, 1)],
+            Held::default(),
+        );
+        let error = caps.refusal(&full, 0).expect("the day's credits are spent");
         assert_eq!(error.code(), "ownserp.caller_rate_limited");
         assert!(error.to_string().contains("creditsPerDay 3"), "{error}");
         assert!(error.retry_after_secs().is_some_and(|secs| secs > 0));
-        policy
-            .admit(Some("beta"), "search", 50, now)
-            .expect("beta has no rule")
-            .settle(50, now);
-        policy
-            .admit(Some("beta"), "search", 1, now)
-            .expect("beta has no rule");
+        let beta = policy.caps_of("beta");
+        assert!(!beta.counts_day(), "beta has no rule");
+        assert!(beta.refusal(&full, 50).is_none());
     }
 
     #[test]
@@ -1075,68 +989,70 @@ mod tests {
             r#"{"callers": {"alpha": {"creditsPerDay": 10}}}"#,
         );
         let policy = policy.expect("policy");
-        let now = Instant::now();
         let page = json!({"url": "https://example.com"});
         let hold = policy.credits_to_hold(Some("alpha"), "scrape", page.as_object());
         assert_eq!(hold, 10);
-        let running = policy
-            .admit(Some("alpha"), "scrape", hold, now)
-            .expect("the first read fits the day");
-        let error = policy
-            .admit(Some("alpha"), "scrape", hold, now)
-            .expect_err("the second read would pass the day");
+        let caps = policy.caps_of("alpha");
+        let now = 1_000_000;
+        let fresh = day_use(now, Vec::new(), Held::default());
+        assert!(caps.refusal(&fresh, hold).is_none());
+        let error = caps
+            .refusal(&day_use(now, Vec::new(), Held::one_call(hold)), hold)
+            .expect("the second read would pass the day");
         assert_eq!(error.code(), "ownserp.caller_rate_limited");
         assert!(error.to_string().contains("calls still running"), "{error}");
         assert_eq!(error.retry_after_secs(), Some(HELD_RETRY_SECS));
-        running.settle(2, now);
-        policy
-            .admit(Some("alpha"), "scrape", 8, now)
-            .expect("the settled read freed its hold")
-            .settle(0, now);
-        let error = policy
-            .admit(Some("alpha"), "scrape", hold, now)
-            .expect_err("two credits spent leave no room for a ten-credit hold");
+        let settled = day_use(now, vec![spent_at(now, 2)], Held::default());
+        assert!(
+            caps.refusal(&settled, 8).is_none(),
+            "the settled read freed its hold"
+        );
+        let error = caps
+            .refusal(&settled, hold)
+            .expect("two credits spent leave no room for a ten-credit hold");
         assert!(error.to_string().contains("has spent 2 credits"), "{error}");
         assert!(error.retry_after_secs().is_some_and(|secs| secs > 60));
     }
 
     #[test]
-    fn a_hold_dropped_without_settling_counts_in_full() {
+    fn power_credits_load_with_the_other_limits_and_reach_the_caps() {
         let (policy, _scratch) = loaded(
-            "policy-dropped",
-            r#"{"callers": {"alpha": {"creditsPerDay": 12}}}"#,
+            "policy-power",
+            r#"{"callers": {"alpha": {"powerCredits": 500, "creditsPerDay": 40}}}"#,
         );
         let policy = policy.expect("policy");
-        let now = Instant::now();
-        let abandoned = policy
-            .admit(Some("alpha"), "scrape", 10, now)
-            .expect("admitted");
-        drop(abandoned);
-        let error = policy
-            .admit(Some("alpha"), "shopping", 3, now)
-            .expect_err("ten of twelve credits count as spent");
-        assert!(
-            error.to_string().contains("has spent 10 credits"),
-            "{error}"
-        );
+        let caps = policy.caps_of("alpha");
+        assert_eq!(caps.power_credits, Some(500));
+        assert!(caps.limits_spend());
+        assert_eq!(policy.caps_of("beta").power_credits, None);
+        assert!(!policy.caps_of("beta").limits_spend());
     }
 
     #[test]
-    fn each_tool_holds_its_worst_price() {
-        let hold = |name: &str, arguments: Value| worst_hold(name, arguments.as_object(), true);
-        assert_eq!(hold("search", json!({"q": "apple"})), 1);
-        assert_eq!(hold("images", json!({"q": "cats", "num": 40})), 2);
-        assert_eq!(hold("maps", json!({"q": "coffee"})), 3);
-        assert_eq!(hold("status", json!({})), 0);
-        assert_eq!(hold("scrape", json!({"url": "https://example.com"})), 10);
-        let queries = json!({"kind": "images", "queries": [{"q": "a"}, {"q": "b", "num": 40}]});
-        assert_eq!(hold("batch", queries), 3);
-        assert_eq!(hold("research", json!({"question": "tides"})), 2 + 6 * 10);
-        let named = json!({"question": "tides", "angles": ["news"], "maxPages": 1});
-        assert_eq!(hold("research", named), 1 + 10);
-        let plan = json!({"question": "tides", "isPlanOnly": true});
-        assert_eq!(hold("research", plan), 0);
-        assert_eq!(hold("nope", json!({})), 0);
+    fn an_invalid_power_credits_refuses_the_load_and_names_the_field() {
+        for (label, power) in [
+            ("policy-power-zero", "0"),
+            ("policy-power-high", "1000000001"),
+        ] {
+            let (policy, _scratch) = loaded(
+                label,
+                &format!(r#"{{"callers": {{"alpha": {{"powerCredits": {power}}}}}}}"#),
+            );
+            let message = config_message(policy);
+            assert!(
+                message.contains(&format!("powerCredits of alpha is {power}")),
+                "{label}: {message}"
+            );
+        }
+        let (policy, _scratch) = loaded(
+            "policy-power-text",
+            r#"{"callers": {"alpha": {"powerCredits": "many"}}}"#,
+        );
+        let message = config_message(policy);
+        assert!(
+            message.contains("not valid caller policy JSON"),
+            "{message}"
+        );
     }
 
     #[test]
@@ -1289,6 +1205,24 @@ mod tests {
     }
 
     #[test]
+    fn a_truncated_policy_file_is_a_config_error_that_names_the_file() {
+        let scratch = ScratchDir::new("policy-naming-truncated");
+        write_policy(&scratch, r#"{"callers": {"alpha": {"tools": ["sea"#);
+        let error = caller_policy_naming(&scratch.join("tokens.json"), "alpha")
+            .expect_err("a truncated file is refused");
+        assert_eq!(error.code(), "ownserp.config_error");
+        let message = error.to_string();
+        assert!(
+            message.contains(&scratch.join(POLICY_FILE).display().to_string()),
+            "{message}"
+        );
+        assert!(
+            message.contains("not valid caller policy JSON"),
+            "{message}"
+        );
+    }
+
+    #[test]
     fn refusals_are_counted_by_kind() {
         let (policy, _scratch) = loaded(
             "policy-counts",
@@ -1330,14 +1264,13 @@ mod tests {
             .check_admit(Some("alpha"), "scrape", 10, now)
             .expect_err("a ten-credit hold never fits five");
         assert_eq!(never.code(), "ownserp.caller_refused");
-        let hold = policy
+        policy
             .admit(Some("alpha"), "search", 1, now)
             .expect("the real admit");
         let limited = policy
             .check_admit(Some("alpha"), "search", 1, now)
             .expect_err("the minute window is used");
         assert_eq!(limited.code(), "ownserp.caller_rate_limited");
-        hold.settle(1, now);
         policy
             .check_admit(None, "search", 1, now)
             .expect("stdio has no caller");
@@ -1368,8 +1301,7 @@ mod tests {
         );
         policy
             .admit(Some("alpha"), "research", 2, Instant::now())
-            .expect("two credits fit a ten-credit window")
-            .settle(2, Instant::now());
+            .expect("two credits fit a ten-credit window");
     }
 
     #[test]
@@ -1416,6 +1348,7 @@ mod tests {
                 ),
             );
             let policy = CallerPolicy::load(&settings).expect("policy");
+            let caps = policy.caps_of("alpha");
             for spec in &tools {
                 let mut cases: Vec<Value> = vec![json!({})];
                 cases.extend(serde_json::from_str::<Value>(spec.example).ok());
@@ -1425,9 +1358,18 @@ mod tests {
                 for arguments in &cases {
                     let worst =
                         policy.credits_to_hold(Some("alpha"), spec.name, arguments.as_object());
-                    for state in usage_states(limit, Instant::now()) {
-                        let label = format!("{} limit={limit} worst={worst} {state:?}", spec.name);
-                        assert_wait_then_admit(&policy, spec.name, worst, limit, state, &label);
+                    let label = format!("{} limit={limit} worst={worst}", spec.name);
+                    for calls in [0, 3] {
+                        let minute = MinuteWindow {
+                            calls,
+                            ..MinuteWindow::starting(Instant::now())
+                        };
+                        assert_wait_then_admit(&policy, spec.name, worst, limit, minute, &label);
+                    }
+                    if worst.max(1) <= limit {
+                        for usage in day_states(limit, 1_000_000) {
+                            assert_day_wait_then_fits(&caps, worst, usage, &label);
+                        }
                     }
                 }
                 let least_fits = least_hold(spec.name).max(1) <= limit;
@@ -1436,32 +1378,35 @@ mod tests {
         }
     }
 
-    fn usage_states(limit: u64, start: Instant) -> Vec<Usage> {
-        let fresh = Usage::starting(start);
+    fn day_states(limit: u64, now: u64) -> Vec<CallerUse> {
+        let mut busy = vec![spent_at(now, limit - 1)];
+        busy.extend((1..50).map(|_| spent_at(now, 0)));
+        let running = Held {
+            credits: limit,
+            calls: 0,
+        };
         vec![
-            fresh,
-            Usage {
-                day_credits: limit / 2,
-                ..fresh
-            },
-            Usage {
-                day_credits: limit,
-                ..fresh
-            },
-            Usage {
-                held_credits: limit,
-                ..fresh
-            },
-            Usage {
-                minute_calls: 3,
-                ..fresh
-            },
-            Usage {
-                day_calls: 50,
-                day_credits: limit - 1,
-                ..fresh
-            },
+            day_use(now, Vec::new(), Held::default()),
+            day_use(now, vec![spent_at(now, limit / 2)], Held::default()),
+            day_use(now, vec![spent_at(now, limit)], Held::default()),
+            day_use(now, Vec::new(), running),
+            day_use(now, busy, Held::default()),
         ]
+    }
+
+    fn assert_day_wait_then_fits(caps: &CallerCaps, worst: u64, mut usage: CallerUse, label: &str) {
+        let mut waits = 0;
+        while let Some(error) = caps.refusal(&usage, worst) {
+            let wait = error
+                .retry_after_secs()
+                .unwrap_or_else(|| panic!("{label}: a day refusal names its wait: {error}"));
+            assert!(error.is_retryable(), "{label}");
+            assert_eq!(error.code(), "ownserp.caller_rate_limited", "{label}");
+            waits += 1;
+            assert!(waits <= 3, "{label}: still refused after {waits} waits");
+            usage.held = Held::default();
+            usage.now_unix += wait;
+        }
     }
 
     fn assert_wait_then_admit(
@@ -1469,17 +1414,16 @@ mod tests {
         tool: &str,
         worst: u64,
         limit: u64,
-        state: Usage,
+        minute: MinuteWindow,
         label: &str,
     ) {
-        lock(&policy.state).usage = HashMap::from([("alpha".to_owned(), state)]);
-        let mut now = state.minute_started;
+        lock(&policy.state).minutes = HashMap::from([("alpha".to_owned(), minute)]);
+        let mut now = minute.started;
         let mut waits = 0;
         loop {
             match policy.admit(Some("alpha"), tool, worst, now) {
-                Ok(hold) => {
+                Ok(()) => {
                     assert!(worst.max(1) <= limit, "{label}: admitted past the limit");
-                    hold.settle(0, now);
                     return;
                 }
                 Err(error) => match error.retry_after_secs() {
@@ -1494,9 +1438,6 @@ mod tests {
                         assert!(worst.max(1) <= limit, "{label}: {error}");
                         waits += 1;
                         assert!(waits <= 3, "{label}: still refused after {waits} waits");
-                        if let Some(usage) = lock(&policy.state).usage.get_mut("alpha") {
-                            usage.held_credits = 0;
-                        }
                         now += Duration::from_secs(wait);
                     }
                 },

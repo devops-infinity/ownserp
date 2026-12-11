@@ -47,14 +47,9 @@ pub(crate) fn settings_in(
     pairs: &[(&str, &str)],
     tweak: impl FnOnce(Overrides) -> Overrides,
 ) -> Settings {
-    let profile = scratch.profile();
-    let body = std::fs::read_to_string(&profile).expect("read profile");
-    if !body.contains("require_token") {
-        std::fs::write(&profile, format!("require_token = false\n{body}")).expect("profile");
-    }
     load_overrides(
         tweak(Overrides {
-            profile: Some(profile),
+            profile: Some(scratch.profile()),
             ledger_dir: Some(scratch.path().to_path_buf()),
             cache_ttl_secs: Some(0),
             ..Overrides::default()

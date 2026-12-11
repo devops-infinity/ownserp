@@ -4,10 +4,11 @@ use hmac::{Hmac, KeyInit, Mac};
 use rmcp::model::{CallToolResult, ContentBlock};
 use secrecy::ExposeSecret;
 use serde::Serialize;
-use serde_json::Value;
+use serde_json::{Map, Value};
 use sha2::Sha256;
 
 use super::ToolContext;
+use crate::caller_policy::{self, CallerCaps};
 use crate::cost::{usd_for_call, usd_for_credits};
 use crate::error::{BudgetCause, Error, Result, budget_refused, json};
 use crate::ledger::{CallRecord, CallStatus, Reservation};
@@ -52,6 +53,7 @@ impl<'a> Attempt<'a> {
             tokens: 0,
             tokens_saved: 0,
             cache_hit: false,
+            caller: caller_policy::scoped_caller(),
         }
     }
 
@@ -157,11 +159,12 @@ pub(super) fn answer_clipped(delivered: &Value) -> bool {
 pub(super) async fn finish_free(
     ctx: &ToolContext,
     attempt: &Attempt<'_>,
+    hold: Option<Reservation>,
     response_bytes: u64,
     payload: Payload,
     summary: impl FnOnce(&Value) -> String,
 ) -> Result<CallToolResult> {
-    append_call_or_log(ctx, attempt.success(Some(0), response_bytes), None).await;
+    append_call_or_log(ctx, attempt.success(Some(0), response_bytes), hold).await;
     let cost = cost_info(ctx, 0, None);
     deliver(
         payload,
@@ -201,10 +204,6 @@ pub(super) fn cost_info(ctx: &ToolContext, credits: u32, cache_age: Option<u64>)
     }
 }
 
-pub(super) fn usd_text(usd: Option<f64>) -> String {
-    usd.map_or_else(|| "usd unknown".to_owned(), |value| format!("${value:.6}"))
-}
-
 pub(super) async fn reserve_budget(ctx: &ToolContext, credits: u32) -> Result<Option<Reservation>> {
     reserve_budget_at(ctx, credits, credits).await
 }
@@ -220,21 +219,70 @@ pub(super) async fn reserve_budget_at(
         return Err(ceiling_refusal(credits, usual, ceiling));
     }
     let budget = ctx.settings.session_budget_credits();
+    let caps = caller_policy::scoped_caps();
+    let enforced = budget.is_some() || caps.as_ref().is_some_and(CallerCaps::limits_spend);
     let ledger = ctx.ledger.clone();
     let reserved = tokio::task::spawn_blocking(move || {
-        ledger.reserve(
-            crate::Credits::from(credits),
-            budget.unwrap_or(crate::Credits::new(u64::MAX)),
-        )
+        ledger.reserve_for(crate::Credits::from(credits), budget, caps.as_ref())
     })
     .await
     .map_err(|error| Error::Ledger(error.to_string()))?;
-    match (reserved, budget) {
-        (Ok(reservation), _) => Ok(Some(reservation)),
-        (Err(error), Some(_)) => Err(error),
-        (Err(error), None) => {
-            tracing::warn!(%error, "no claim was published for a paid call; with no session budget the call still runs");
+    match reserved {
+        Ok(reservation) => Ok(Some(reservation)),
+        Err(error) if enforced || is_limit_refusal(&error) => {
+            caller_policy::scoped_note_refusal(&error);
+            Err(error)
+        }
+        Err(error) => {
+            tracing::warn!(%error, "no claim was published for a paid call; with no budget or caller cap to check the call still runs");
             Ok(None)
+        }
+    }
+}
+
+fn is_limit_refusal(error: &Error) -> bool {
+    matches!(
+        error,
+        Error::BudgetRefused { .. } | Error::CallerRateLimited { .. }
+    )
+}
+
+pub(super) async fn check_caller_day(
+    ctx: &ToolContext,
+    tool: &str,
+    arguments: Option<&Map<String, Value>>,
+) -> Result<()> {
+    let Some(caps) = caller_policy::scoped_caps().filter(CallerCaps::counts_day) else {
+        return Ok(());
+    };
+    let hold = caller_policy::scoped_hold(tool, arguments);
+    let ledger = ctx.ledger.clone();
+    let caller = caps.name.clone();
+    let usage = tokio::task::spawn_blocking(move || ledger.caller_use(&caller))
+        .await
+        .map_err(|error| Error::Ledger(error.to_string()))??;
+    match caps.refusal(&usage, hold) {
+        Some(refusal) => {
+            caller_policy::scoped_note_refusal(&refusal);
+            Err(refusal)
+        }
+        None => Ok(()),
+    }
+}
+
+pub(super) async fn hold_caller_call(ctx: &ToolContext) -> Result<Option<Reservation>> {
+    let Some(caps) = caller_policy::scoped_caps().filter(CallerCaps::counts_day) else {
+        return Ok(None);
+    };
+    let ledger = ctx.ledger.clone();
+    let held = tokio::task::spawn_blocking(move || ledger.hold_call(&caps))
+        .await
+        .map_err(|error| Error::Ledger(error.to_string()))?;
+    match held {
+        Ok(reservation) => Ok(Some(reservation)),
+        Err(error) => {
+            caller_policy::scoped_note_refusal(&error);
+            Err(error)
         }
     }
 }
@@ -246,7 +294,7 @@ fn ceiling_refusal(credits: u32, usual: u32, ceiling: u32) -> Error {
             "; the call is checked at its worst price of {credits} credits, and it usually costs {usual}"
         ));
     }
-    budget_refused(BudgetCause::Ceiling, &detail, None)
+    budget_refused(BudgetCause::Ceiling, &detail)
 }
 
 async fn append_call_record(
@@ -283,10 +331,19 @@ pub(super) async fn recorded<T>(
     attempt: &Attempt<'_>,
     outcome: Result<T>,
 ) -> Result<T> {
+    recorded_holding(ctx, attempt, &mut None, outcome).await
+}
+
+pub(super) async fn recorded_holding<T>(
+    ctx: &ToolContext,
+    attempt: &Attempt<'_>,
+    hold: &mut Option<Reservation>,
+    outcome: Result<T>,
+) -> Result<T> {
     match outcome {
         Ok(value) => Ok(value),
         Err(error) => {
-            append_failure(ctx, attempt, &error).await;
+            write_failure(ctx, attempt, &error, hold.take()).await;
             Err(error)
         }
     }
@@ -312,7 +369,16 @@ pub(super) async fn kept_or_recorded<T>(
 }
 
 pub(super) async fn append_failure(ctx: &ToolContext, attempt: &Attempt<'_>, error: &Error) {
-    let pending = ctx.ledger.pending_row(attempt.failure(error), None);
+    write_failure(ctx, attempt, error, None).await;
+}
+
+async fn write_failure(
+    ctx: &ToolContext,
+    attempt: &Attempt<'_>,
+    error: &Error,
+    reservation: Option<Reservation>,
+) {
+    let pending = ctx.ledger.pending_row(attempt.failure(error), reservation);
     match tokio::task::spawn_blocking(move || pending.write()).await {
         Ok(Ok(_)) => {}
         Ok(Err(ledger_error)) => {
@@ -435,6 +501,99 @@ mod tests {
                 .get("notes")
                 .is_none()
         );
+    }
+
+    #[tokio::test]
+    async fn a_scoped_caller_marks_its_rows_and_its_day_holds_across_processes() {
+        let scratch = ScratchDir::new("record-caller-day");
+        crate::caller_policy::write_policy(
+            &scratch,
+            r#"{"callers": {"alpha": {"creditsPerDay": 3}}}"#,
+        );
+        let store = scratch.join("tokens.json");
+        let pairs = [
+            (
+                "OWNSERP_BEARER_TOKENS",
+                "alpha:alpha-token-0918273645akblcmdneofpgqhr",
+            ),
+            ("OWNSERP_TOKEN_STORE", store.to_str().expect("utf-8 path")),
+        ];
+        let settings = settings_in(&scratch, &pairs, |overrides| overrides);
+        let policy = std::sync::Arc::new(
+            crate::caller_policy::CallerPolicy::load(&settings).expect("policy"),
+        );
+        let first = ToolContext::new(settings.clone()).expect("context");
+        let second = ToolContext::new(settings).expect("another process on the same ledger");
+        caller_policy::acting_for(&policy, Some("alpha"), async {
+            let held = reserve_budget(&first, 2).await.expect("2 of 3");
+            let attempt = Attempt::new("search", "/search", "0", 2);
+            append_call_or_log(&first, attempt.success(Some(2), 0), held).await;
+            let refused = reserve_budget(&second, 2)
+                .await
+                .expect_err("2 spent and 2 more pass creditsPerDay 3");
+            assert_eq!(refused.code(), "ownserp.caller_rate_limited");
+            let early = check_caller_day(&second, "maps", None)
+                .await
+                .expect_err("maps reserves 3, more than the 1 credit left");
+            assert!(early.to_string().contains("creditsPerDay 3"), "{early}");
+            check_caller_day(&second, "search", None)
+                .await
+                .expect("one credit is left for a search");
+        })
+        .await;
+        let ledger = std::fs::read_to_string(first.ledger.path()).expect("ledger");
+        assert!(ledger.contains(r#""caller":"alpha""#), "{ledger}");
+        check_caller_day(&second, "maps", None)
+            .await
+            .expect("stdio has no caller, so no day cap applies");
+        let stdio = reserve_budget(&second, 2).await.expect("stdio reserves");
+        assert!(stdio.is_some());
+    }
+
+    #[tokio::test]
+    async fn a_free_call_of_a_day_capped_caller_holds_its_call_until_its_row_is_written() {
+        let scratch = ScratchDir::new("record-free-hold");
+        crate::caller_policy::write_policy(
+            &scratch,
+            r#"{"callers": {"alpha": {"callsPerDay": 1}}}"#,
+        );
+        let store = scratch.join("tokens.json");
+        let pairs = [
+            (
+                "OWNSERP_BEARER_TOKENS",
+                "alpha:alpha-token-0918273645akblcmdneofpgqhr",
+            ),
+            ("OWNSERP_TOKEN_STORE", store.to_str().expect("utf-8 path")),
+        ];
+        let settings = settings_in(&scratch, &pairs, |overrides| overrides);
+        let policy = std::sync::Arc::new(
+            crate::caller_policy::CallerPolicy::load(&settings).expect("policy"),
+        );
+        let first = ToolContext::new(settings.clone()).expect("context");
+        let second = ToolContext::new(settings).expect("another process on the same ledger");
+        caller_policy::acting_for(&policy, Some("alpha"), async {
+            let hold = hold_caller_call(&first)
+                .await
+                .expect("the one call of the day")
+                .expect("a day-capped caller takes a hold");
+            let refused = hold_caller_call(&second)
+                .await
+                .expect_err("the held call fills callsPerDay 1");
+            assert_eq!(refused.code(), "ownserp.caller_rate_limited");
+            assert!(refused.retry_after_secs().is_some());
+            let attempt = Attempt::new("status", "/health", "0", 0);
+            let payload = Payload::measured(serde_json::json!({})).expect("payload");
+            finish_free(&first, &attempt, Some(hold), 0, payload, |_| String::new())
+                .await
+                .expect("delivered");
+            let usage = second.ledger.caller_use("alpha").expect("usage");
+            assert_eq!((usage.day_calls(), usage.held.calls), (1, 0));
+        })
+        .await;
+        let stdio = hold_caller_call(&second)
+            .await
+            .expect("stdio has no caller");
+        assert!(stdio.is_none(), "stdio takes no hold");
     }
 
     #[tokio::test]

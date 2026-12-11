@@ -14,7 +14,7 @@ use sha2::{Digest, Sha256};
 use super::{HttpState, LogLimiter, refusal, request_id_of, token_store_refusal};
 use crate::config::Settings;
 use crate::error::{Error, code};
-use crate::server::lock;
+use crate::sync::lock;
 use crate::token_store::{
     LiveTokens, StoreVerdict, StoreView, TokenStatus, constant_time_eq, looks_like_store_token,
 };
@@ -26,7 +26,7 @@ const MAX_FAILED_AUTH_ENTRIES: usize = 1024;
 const AUTH_LOG_SECS: u64 = 60;
 const LOCKOUT_REMEDY: &str = "Send an active token that ownserp token create printed, or the token part of an entry in OWNSERP_BEARER_TOKENS or in the file named by --bearer-token-file or OWNSERP_BEARER_TOKEN_FILE, as an Authorization: Bearer header; a correct token is admitted during the lock, and any other request is refused until the seconds in Retry-After pass.";
 const UNAUTHORIZED_REMEDY: &str = "Send an active token that ownserp token create printed, or the token part of an entry in OWNSERP_BEARER_TOKENS or in the file named by --bearer-token-file or OWNSERP_BEARER_TOKEN_FILE, as an Authorization: Bearer header. A token holder who believes the token should work asks the operator, who runs ownserp token list on the server host to see which store tokens are active.";
-const AUTHORIZATION_HEADER_REMEDY: &str = "Send exactly one Authorization header of the form Bearer <token>, with the token as one word and nothing after it; this refusal does not count toward the lock on failed attempts.";
+const AUTHORIZATION_HEADER_REMEDY: &str = "Send exactly one Authorization header of the form Bearer <token>, with the token as one word and nothing after it, where the token is one that ownserp token create printed or an entry of OWNSERP_BEARER_TOKENS; this refusal does not count toward the lock on failed attempts.";
 const CHALLENGE: &str = "Bearer";
 const INVALID_TOKEN_CHALLENGE: &str = "Bearer error=\"invalid_token\"";
 const INVALID_REQUEST_CHALLENGE: &str = "Bearer error=\"invalid_request\"";
@@ -48,7 +48,6 @@ impl NamedToken {
 pub(super) struct Credentials {
     static_tokens: Vec<NamedToken>,
     store: Option<LiveTokens>,
-    always_enforced: bool,
 }
 
 impl Credentials {
@@ -62,21 +61,14 @@ impl Credentials {
             store: settings
                 .token_store()
                 .map(|path| LiveTokens::new(path, settings.static_token_names())),
-            always_enforced: settings.token_always_required(),
         }
     }
 
     #[cfg(test)]
-    pub(super) fn new(
-        static_tokens: Vec<NamedToken>,
-        store: Option<LiveTokens>,
-        require_token: bool,
-    ) -> Self {
-        let always_enforced = require_token || !static_tokens.is_empty();
+    pub(super) fn new(static_tokens: Vec<NamedToken>, store: Option<LiveTokens>) -> Self {
         Self {
             static_tokens,
             store,
-            always_enforced,
         }
     }
 
@@ -92,8 +84,10 @@ impl Credentials {
         self.store.as_ref().map(|live| live.last_known(now))
     }
 
-    pub(super) fn enforced(&self, view: Option<&StoreView>) -> bool {
-        self.always_enforced || view.is_some_and(|view| view.requires_token)
+    pub(super) fn usable_count(&self, view: Option<&StoreView>) -> usize {
+        self.static_tokens
+            .len()
+            .saturating_add(view.map_or(0, |view| view.usable_store_tokens))
     }
 
     fn identify(&self, presented: &str, view: Option<&StoreView>, now: u64) -> StoreVerdict {
@@ -137,6 +131,20 @@ enum Presented<'a> {
     Nothing,
     Malformed,
     Token(&'a str),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Outcome {
+    Admit(Arc<str>),
+    Refuse(Refusal),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Refusal {
+    Malformed,
+    StoreUnreadable,
+    Locked(u64),
+    Unauthorized { token_sent: bool },
 }
 
 #[derive(Debug, Clone)]
@@ -285,6 +293,34 @@ fn matching_token<'a>(tokens: &'a [NamedToken], presented: &str) -> Option<&'a N
     })
 }
 
+fn store_shaped(presented: Presented<'_>) -> bool {
+    matches!(presented, Presented::Token(token) if looks_like_store_token(token))
+}
+
+fn bearer_outcome(
+    presented: Presented<'_>,
+    verdict: Option<&StoreVerdict>,
+    store_refusing: bool,
+    locked: Option<u64>,
+) -> Outcome {
+    if presented == Presented::Malformed {
+        return Outcome::Refuse(Refusal::Malformed);
+    }
+    if let Some(StoreVerdict::Accepted(name)) = verdict {
+        return Outcome::Admit(Arc::clone(name));
+    }
+    let shaped = store_shaped(presented);
+    if shaped && store_refusing {
+        return Outcome::Refuse(Refusal::StoreUnreadable);
+    }
+    match locked.filter(|_| !shaped) {
+        Some(remaining) => Outcome::Refuse(Refusal::Locked(remaining)),
+        None => Outcome::Refuse(Refusal::Unauthorized {
+            token_sent: matches!(presented, Presented::Token(_)),
+        }),
+    }
+}
+
 pub(super) async fn require_bearer(
     State(state): State<HttpState>,
     mut request: Request,
@@ -292,52 +328,50 @@ pub(super) async fn require_bearer(
 ) -> Response {
     let now = state.clock.now();
     let view = current_view(&state.credentials, now).await;
-    if !state.credentials.enforced(view.as_ref()) {
-        return next.run(request).await;
-    }
-    let instance = request_id_of(&request);
     let client = client_ip(&request);
-    let presented = match bearer_token(&request) {
-        Presented::Malformed => {
-            state.http_metrics.count_auth_failure();
-            log_bad_credentials(&state, client, now);
-            return malformed_credential(instance.as_deref());
-        }
-        Presented::Nothing => None,
-        Presented::Token(token) => Some(token),
+    let presented = bearer_token(&request);
+    let shaped = store_shaped(presented);
+    let unix = state.clock.unix_secs();
+    let verdict = match presented {
+        Presented::Token(token) => Some(state.credentials.identify(token, view.as_ref(), unix)),
+        Presented::Nothing | Presented::Malformed => None,
     };
-    let store_shaped = presented.is_some_and(looks_like_store_token);
-    let locked = client
-        .filter(|_| !store_shaped)
-        .and_then(|address| state.failed_auth.locked_for(address, now));
-    let verdict = presented.map(|token| {
-        state
-            .credentials
-            .identify(token, view.as_ref(), state.clock.unix_secs())
-    });
-    let store_refused = matches!(verdict, Some(StoreVerdict::Refused { .. }));
-    match verdict {
-        Some(StoreVerdict::Accepted(name)) => {
+    let locked = client.and_then(|address| state.failed_auth.locked_for(address, now));
+    let store_refusing = view.as_ref().is_some_and(|view| view.refuse_store_tokens);
+    let refused = match bearer_outcome(presented, verdict.as_ref(), store_refusing, locked) {
+        Outcome::Admit(name) => {
             let caller = Caller(name);
             request.extensions_mut().insert(caller.clone());
             return admit(&state, request, next, &caller).await;
         }
-        Some(StoreVerdict::Refused { id, status }) => note_store_refusal(&state, &id, status, now),
-        Some(StoreVerdict::Unknown) | None => {}
+        Outcome::Refuse(refused) => refused,
+    };
+    let store_refused = match &verdict {
+        Some(StoreVerdict::Refused { id, status }) => {
+            note_store_refusal(&state, id, *status, now);
+            true
+        }
+        _ => false,
+    };
+    match refused {
+        Refusal::Malformed => {
+            state.http_metrics.count_auth_failure();
+            log_bad_credentials(&state, client, now);
+        }
+        Refusal::StoreUnreadable => {}
+        Refusal::Locked(_) => {
+            state.http_metrics.count_locked_refusal();
+            log_bad_credentials(&state, client, now);
+        }
+        Refusal::Unauthorized { .. } => {
+            let counted_client = client.filter(|_| !shaped);
+            let locked_now = note_bad_credentials(&state, &request, counted_client, now);
+            if !locked_now && !store_refused {
+                log_bad_credentials(&state, client, now);
+            }
+        }
     }
-    if store_shaped && view.as_ref().is_some_and(|view| view.refuse_store_tokens) {
-        return refusal(token_store_refusal(), instance.as_deref(), None);
-    }
-    if let Some(remaining) = locked {
-        log_bad_credentials(&state, client, now);
-        return refuse_locked(&state, instance.as_deref(), remaining);
-    }
-    let counted_client = client.filter(|_| !store_shaped);
-    let locked_now = note_bad_credentials(&state, &request, counted_client, now);
-    if !locked_now && !store_refused {
-        log_bad_credentials(&state, client, now);
-    }
-    unauthorized(instance.as_deref(), presented.is_some())
+    refusal_response(refused, request_id_of(&request).as_deref())
 }
 
 async fn admit(state: &HttpState, request: Request, next: Next, caller: &Caller) -> Response {
@@ -351,19 +385,6 @@ async fn admit(state: &HttpState, request: Request, next: Next, caller: &Caller)
         state.http_metrics.count_caller_refused(caller.name());
     }
     response
-}
-
-fn refuse_locked(state: &HttpState, instance: Option<&str>, remaining: u64) -> Response {
-    state.http_metrics.count_locked_refusal();
-    refusal(
-        Error::Refused {
-            code: code::AUTH_RATE_LIMITED,
-            message: "too many failed authentication attempts from this address".to_owned(),
-            remedy: LOCKOUT_REMEDY,
-        },
-        instance,
-        Some(remaining),
-    )
 }
 
 fn note_store_refusal(state: &HttpState, id: &str, status: TokenStatus, now: Instant) {
@@ -411,41 +432,45 @@ fn note_bad_credentials(
     false
 }
 
-fn unauthorized(instance: Option<&str>, token_sent: bool) -> Response {
-    let mut response = refusal(
-        Error::Refused {
-            code: code::UNAUTHORIZED,
-            message: "the bearer token is missing or wrong".to_owned(),
-            remedy: UNAUTHORIZED_REMEDY,
-        },
-        instance,
-        None,
-    );
-    let challenge = if token_sent {
-        INVALID_TOKEN_CHALLENGE
-    } else {
-        CHALLENGE
+fn refusal_response(refused: Refusal, instance: Option<&str>) -> Response {
+    let (error, retry_after, challenge) = match refused {
+        Refusal::Malformed => (
+            Error::Refused {
+                code: code::BAD_REQUEST,
+                message: "the Authorization header is malformed or repeated".to_owned(),
+                remedy: AUTHORIZATION_HEADER_REMEDY,
+            },
+            None,
+            INVALID_REQUEST_CHALLENGE,
+        ),
+        Refusal::StoreUnreadable => (token_store_refusal(), None, CHALLENGE),
+        Refusal::Locked(remaining) => (
+            Error::Refused {
+                code: code::AUTH_RATE_LIMITED,
+                message: "too many failed authentication attempts from this address".to_owned(),
+                remedy: LOCKOUT_REMEDY,
+            },
+            Some(remaining),
+            CHALLENGE,
+        ),
+        Refusal::Unauthorized { token_sent } => (
+            Error::Refused {
+                code: code::UNAUTHORIZED,
+                message: "the bearer token is missing or wrong".to_owned(),
+                remedy: UNAUTHORIZED_REMEDY,
+            },
+            None,
+            if token_sent {
+                INVALID_TOKEN_CHALLENGE
+            } else {
+                CHALLENGE
+            },
+        ),
     };
+    let mut response = refusal(error, instance, retry_after);
     response.headers_mut().insert(
         axum::http::header::WWW_AUTHENTICATE,
         HeaderValue::from_static(challenge),
-    );
-    response
-}
-
-fn malformed_credential(instance: Option<&str>) -> Response {
-    let mut response = refusal(
-        Error::Refused {
-            code: code::BAD_REQUEST,
-            message: "the Authorization header is malformed or repeated".to_owned(),
-            remedy: AUTHORIZATION_HEADER_REMEDY,
-        },
-        instance,
-        None,
-    );
-    response.headers_mut().insert(
-        axum::http::header::WWW_AUTHENTICATE,
-        HeaderValue::from_static(INVALID_REQUEST_CHALLENGE),
     );
     response
 }
@@ -513,11 +538,16 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn an_open_router_needs_no_token() {
-        let scratch = ScratchDir::new("open-router");
+    async fn a_router_with_no_token_refuses_every_request() {
+        let scratch = ScratchDir::new("tokenless-router");
         let router = probe_app(state(&scratch, &[]));
-        let response = router.oneshot(probe()).await.expect("response");
-        assert_eq!(response.status(), StatusCode::OK);
+        let response = router.clone().oneshot(probe()).await.expect("response");
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+        let guessed = router
+            .oneshot(probe_with_token("any-guess-at-all"))
+            .await
+            .expect("response");
+        assert_eq!(guessed.status(), StatusCode::UNAUTHORIZED);
     }
 
     #[tokio::test]
@@ -881,7 +911,7 @@ mod tests {
             .map(|(name, token)| NamedToken::new(name, SecretString::from(*token)))
             .collect();
         let names = statics.iter().map(|(name, _)| (*name).to_owned()).collect();
-        let credentials = Credentials::new(named, Some(LiveTokens::new(&path, names)), true);
+        let credentials = Credentials::new(named, Some(LiveTokens::new(&path, names)));
         let mut state = state_with(scratch, credentials);
         state.clock = clock.clock();
         let metrics = Arc::clone(&state.http_metrics);
@@ -1024,7 +1054,6 @@ mod tests {
             &[("OWNSERP_BIND", bind), ("OWNSERP_TOKEN_STORE", &store)],
             false,
         );
-        assert!(!settings.require_token());
         let clock = ManualClock::new();
         let mut state = state_with(scratch, Credentials::from_settings(&settings));
         state.clock = clock.clock();
@@ -1077,10 +1106,13 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_loopback_server_open_on_purpose_stays_closed_once_it_has_seen_a_token() {
-        let scratch = ScratchDir::new("store-open-latch");
+    async fn a_loopback_server_requires_a_token_before_and_after_the_store_holds_one() {
+        let scratch = ScratchDir::new("store-loopback-required");
         let setup = settings_router(&scratch, "127.0.0.1:8777");
-        assert_eq!(status_without_token(&setup.router).await, StatusCode::OK);
+        assert_eq!(
+            status_without_token(&setup.router).await,
+            StatusCode::UNAUTHORIZED
+        );
         let token = create_in(&setup, "ci", None);
         setup.clock.advance(Duration::from_secs(1));
         assert_eq!(
@@ -1101,7 +1133,7 @@ mod tests {
         assert_eq!(
             status_without_token(&setup.router).await,
             StatusCode::UNAUTHORIZED,
-            "emptying the store does not reopen the server"
+            "an emptied store admits nobody"
         );
     }
 
@@ -1299,10 +1331,13 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_loopback_server_closes_when_a_store_file_appears_that_cannot_be_read() {
+    async fn a_loopback_server_keeps_refusing_while_a_store_file_appears_that_cannot_be_read() {
         let scratch = ScratchDir::new("store-appears-broken");
         let setup = settings_router(&scratch, "127.0.0.1:8777");
-        assert_eq!(status_without_token(&setup.router).await, StatusCode::OK);
+        assert_eq!(
+            status_without_token(&setup.router).await,
+            StatusCode::UNAUTHORIZED
+        );
         std::fs::create_dir_all(setup.path.parent().expect("folder")).expect("folder");
         std::fs::write(&setup.path, "{broken").expect("damage");
         setup.clock.advance(Duration::from_secs(1));
@@ -1315,7 +1350,7 @@ mod tests {
         assert_eq!(
             status_without_token(&setup.router).await,
             StatusCode::UNAUTHORIZED,
-            "the requirement holds until a restart"
+            "a token is required whatever the store holds"
         );
     }
 
@@ -1411,5 +1446,161 @@ mod tests {
         let text = lines.join("\n");
         assert!(!text.contains("wrong-guess-value"), "{text}");
         assert!(!text.contains(&shaped), "{text}");
+    }
+
+    const STATIC_SECRET: &str = "static-token-0918273645akblcmdneofpgqhr";
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum Kind {
+        Nothing,
+        WrongScheme,
+        Malformed,
+        Static,
+        StoreActive,
+        StoreExpired,
+        StoreRevoked,
+        UnknownStoreShaped,
+        UnknownPlain,
+    }
+
+    const KINDS: [Kind; 9] = [
+        Kind::Nothing,
+        Kind::WrongScheme,
+        Kind::Malformed,
+        Kind::Static,
+        Kind::StoreActive,
+        Kind::StoreExpired,
+        Kind::StoreRevoked,
+        Kind::UnknownStoreShaped,
+        Kind::UnknownPlain,
+    ];
+
+    fn expected_outcome(kind: Kind, refusing: bool, locked: Option<u64>) -> Outcome {
+        let unauthorized = |token_sent| Outcome::Refuse(Refusal::Unauthorized { token_sent });
+        let guarded = |token_sent| {
+            locked.map_or_else(
+                || unauthorized(token_sent),
+                |remaining| Outcome::Refuse(Refusal::Locked(remaining)),
+            )
+        };
+        let store_shaped = |admitted: Option<&str>| match (refusing, admitted) {
+            (true, _) => Outcome::Refuse(Refusal::StoreUnreadable),
+            (false, Some(name)) => Outcome::Admit(Arc::from(name)),
+            (false, None) => unauthorized(true),
+        };
+        match kind {
+            Kind::Nothing | Kind::WrongScheme => guarded(false),
+            Kind::Malformed => Outcome::Refuse(Refusal::Malformed),
+            Kind::Static => Outcome::Admit(Arc::from("deploy")),
+            Kind::StoreActive => store_shaped(Some("active")),
+            Kind::StoreExpired | Kind::StoreRevoked | Kind::UnknownStoreShaped => {
+                store_shaped(None)
+            }
+            Kind::UnknownPlain => guarded(true),
+        }
+    }
+
+    #[tokio::test]
+    async fn every_presented_kind_store_state_and_lock_ends_in_one_outcome_that_names_a_fix() {
+        let scratch = ScratchDir::new("bearer-outcome");
+        let path = scratch.join("config").join("tokens.json");
+        let now = crate::utc::unix_now();
+        let secret_of =
+            |created: crate::token_store::CreatedToken| created.token().expose_secret().to_owned();
+        let create = |name: &str, days: Option<u32>, at: u64| {
+            crate::token_store::create_token(&path, name, days, at, &[]).expect("create")
+        };
+        let active = secret_of(create("active", None, now));
+        let expired = secret_of(create("expired", Some(1), now.saturating_sub(2 * 86_400)));
+        let revoked = secret_of(create("revoked", None, now));
+        crate::token_store::revoke_token(&path, "revoked", now).expect("revoke");
+        let credentials = Credentials::new(
+            vec![NamedToken::new("deploy", SecretString::from(STATIC_SECRET))],
+            Some(LiveTokens::new(&path, vec!["deploy".to_owned()])),
+        );
+        let shaped = format!("ownserp_00000000_{}", "B".repeat(43));
+        let header_for = |kind: Kind| match kind {
+            Kind::Nothing => None,
+            Kind::WrongScheme => Some("Basic dXNlcjpwYXNzd29yZA==".to_owned()),
+            Kind::Malformed => Some("Bearer two words".to_owned()),
+            Kind::Static => Some(format!("Bearer {STATIC_SECRET}")),
+            Kind::StoreActive => Some(format!("Bearer {active}")),
+            Kind::StoreExpired => Some(format!("Bearer {expired}")),
+            Kind::StoreRevoked => Some(format!("Bearer {revoked}")),
+            Kind::UnknownStoreShaped => Some(format!("Bearer {shaped}")),
+            Kind::UnknownPlain => Some("Bearer wrong-guess-value".to_owned()),
+        };
+        for kind in KINDS {
+            for refusing in [false, true] {
+                for locked in [None, Some(17)] {
+                    let case = format!("{kind:?} refusing={refusing} locked={locked:?}");
+                    let mut request = probe();
+                    if let Some(value) = header_for(kind) {
+                        request.headers_mut().insert(
+                            AUTHORIZATION,
+                            HeaderValue::from_str(&value).expect("header"),
+                        );
+                    }
+                    let presented = bearer_token(&request);
+                    let view = credentials.store_view(Instant::now()).map(|mut view| {
+                        view.refuse_store_tokens = refusing;
+                        view
+                    });
+                    let verdict = match presented {
+                        Presented::Token(token) => {
+                            Some(credentials.identify(token, view.as_ref(), now))
+                        }
+                        Presented::Nothing | Presented::Malformed => None,
+                    };
+                    let outcome = bearer_outcome(presented, verdict.as_ref(), refusing, locked);
+                    assert_eq!(outcome, expected_outcome(kind, refusing, locked), "{case}");
+                    let Outcome::Refuse(refused) = outcome else {
+                        continue;
+                    };
+                    let response = refusal_response(refused, None);
+                    assert!(!response.status().is_success(), "{case}");
+                    let challenge = response
+                        .headers()
+                        .get(axum::http::header::WWW_AUTHENTICATE)
+                        .and_then(|value| value.to_str().ok())
+                        .unwrap_or_default()
+                        .to_owned();
+                    assert!(challenge.starts_with("Bearer"), "{case}: {challenge}");
+                    let body = json_of(response).await;
+                    let code = body["code"].as_str().unwrap_or_default();
+                    assert!(code.starts_with("ownserp."), "{case}: {body}");
+                    let remedy = body["remedy"].as_str().unwrap_or_default();
+                    assert!(
+                        ["ownserp token create", "ownserp doctor", "Retry-After"]
+                            .iter()
+                            .any(|fix| remedy.contains(fix)),
+                        "{case}: {remedy}"
+                    );
+                    assert!(
+                        !body.to_string().contains("require_token"),
+                        "{case}: {body}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_usable_count_adds_static_tokens_to_the_active_store_tokens_it_may_serve() {
+        let scratch = ScratchDir::new("usable-count");
+        let path = scratch.join("config").join("tokens.json");
+        let now = crate::utc::unix_now();
+        crate::token_store::create_token(&path, "ci", None, now, &[]).expect("create");
+        crate::token_store::create_token(&path, "gone", None, now, &[]).expect("create");
+        crate::token_store::revoke_token(&path, "gone", now).expect("revoke");
+        let credentials = Credentials::new(
+            vec![NamedToken::new("deploy", SecretString::from(STATIC_SECRET))],
+            Some(LiveTokens::new(&path, vec!["deploy".to_owned()])),
+        );
+        let view = credentials.store_view(Instant::now());
+        assert_eq!(credentials.usable_count(view.as_ref()), 2);
+        assert_eq!(credentials.usable_count(None), 1);
+        let empty = Credentials::new(Vec::new(), None);
+        assert_eq!(empty.usable_count(None), 0);
     }
 }

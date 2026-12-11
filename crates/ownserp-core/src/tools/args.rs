@@ -7,6 +7,9 @@ use crate::cost::Endpoint;
 use crate::error::{Error, Result};
 use crate::projection::{MAX_SCRAPE_CHARS, PageWindow};
 use crate::response::{Note, note};
+use crate::tools::query::{
+    QueryFields, QueryShaping, insert_region, search_body, validate_query, within_hundred,
+};
 use crate::types::{MapViewport, Preset, TextMode, TimeFilter};
 
 pub(crate) const MAX_BATCH_QUERIES: usize = 100;
@@ -30,9 +33,6 @@ pub(crate) const ALLOWED_FILETYPES: [&str; 19] = [
     "pdf", "doc", "docx", "xls", "xlsx", "ppt", "pptx", "odt", "ods", "odp", "rtf", "txt", "csv",
     "xml", "kml", "kmz", "ps", "tex", "svg",
 ];
-const MAX_HOST_CHARS: usize = 253;
-const DEFAULT_COUNTRY: &str = "us";
-const DEFAULT_LANGUAGE: &str = "en";
 
 const QUERY: &str = "Search query, 1 to 2048 characters.";
 const COUNTRY: &str = "Two-letter country code the results come from; us when not set.";
@@ -69,7 +69,8 @@ pub(crate) enum ResultOrder {
     Relevance,
     Date,
 }
-const QUERY_TERM_LISTS: [&str; 8] = [
+// The term lists come first, in the order of QueryShaping::lists.
+pub(crate) const QUERY_SHAPING_ARGUMENTS: [&str; 10] = [
     "exactPhrases",
     "anyWords",
     "excludeWords",
@@ -78,6 +79,8 @@ const QUERY_TERM_LISTS: [&str; 8] = [
     "filetypes",
     "titleTerms",
     "urlTerms",
+    "publishedAfter",
+    "publishedBefore",
 ];
 
 pub(crate) trait PresentedArgs {
@@ -372,268 +375,6 @@ impl From<AutocompleteArgs> for SearchArgs {
     }
 }
 
-struct QueryFields<'a> {
-    q: &'a str,
-    gl: Option<&'a String>,
-    hl: Option<&'a String>,
-    num: Option<u8>,
-    page: Option<u32>,
-    tbs: Option<TimeFilter>,
-    autocorrect: Option<bool>,
-    location: Option<&'a String>,
-    ll: Option<&'a MapViewport>,
-    shaping: QueryShaping<'a>,
-}
-
-#[derive(Debug)]
-struct QueryShaping<'a> {
-    exact_phrases: &'a [String],
-    any_words: &'a [String],
-    exclude_words: &'a [String],
-    sites: &'a [String],
-    exclude_sites: &'a [String],
-    filetypes: &'a [String],
-    title_terms: &'a [String],
-    url_terms: &'a [String],
-    published_after: Option<&'a str>,
-    published_before: Option<&'a str>,
-}
-
-impl QueryShaping<'_> {
-    const fn has_dates(&self) -> bool {
-        self.published_after.is_some() || self.published_before.is_some()
-    }
-
-    fn lists(&self) -> [&[String]; 8] {
-        [
-            self.exact_phrases,
-            self.any_words,
-            self.exclude_words,
-            self.sites,
-            self.exclude_sites,
-            self.filetypes,
-            self.title_terms,
-            self.url_terms,
-        ]
-    }
-}
-
-fn compiled_query(raw: &str, shaping: &QueryShaping<'_>) -> Result<String> {
-    for (name, list) in QUERY_TERM_LISTS.iter().zip(shaping.lists()) {
-        if list.len() > MAX_QUERY_TERMS {
-            return Err(Error::InvalidArgs(format!(
-                "{name} holds {} items, above the {MAX_QUERY_TERMS} limit",
-                list.len()
-            )));
-        }
-    }
-    let mut operands = vec![validate_query(raw)?];
-    for phrase in shaping.exact_phrases {
-        operands.push(format!("\"{}\"", query_term(phrase, "exactPhrases")?));
-    }
-    operands.extend(either_of(shaping.any_words, |term| {
-        query_term(term, "anyWords").map(quoted_if_spaced)
-    })?);
-    push_prefixed(&mut operands, "intitle:", shaping.title_terms, "titleTerms")?;
-    push_prefixed(&mut operands, "inurl:", shaping.url_terms, "urlTerms")?;
-    operands.extend(either_of(shaping.sites, |site| {
-        query_host(site, "sites").map(|host| format!("site:{host}"))
-    })?);
-    for site in shaping.exclude_sites {
-        operands.push(format!("-site:{}", query_host(site, "excludeSites")?));
-    }
-    operands.extend(either_of(shaping.filetypes, |filetype| {
-        query_filetype(filetype).map(|filetype| format!("filetype:{filetype}"))
-    })?);
-    push_prefixed(&mut operands, "-", shaping.exclude_words, "excludeWords")?;
-    let after = shaping
-        .published_after
-        .map(|date| query_date(date, "publishedAfter"))
-        .transpose()?;
-    let before = shaping
-        .published_before
-        .map(|date| query_date(date, "publishedBefore"))
-        .transpose()?;
-    if let (Some(after), Some(before)) = (&after, &before)
-        && after > before
-    {
-        return Err(Error::InvalidArgs(format!(
-            "publishedAfter {after} is later than publishedBefore {before}"
-        )));
-    }
-    operands.extend(after.map(|date| format!("after:{date}")));
-    operands.extend(before.map(|date| format!("before:{date}")));
-    let query = operands.join(" ");
-    let length = query.chars().count();
-    if length > MAX_QUERY_CHARS {
-        return Err(Error::InvalidArgs(format!(
-            "q with its query operators is {length} characters, above the {MAX_QUERY_CHARS} limit; send fewer terms"
-        )));
-    }
-    Ok(query)
-}
-
-fn push_prefixed(
-    operands: &mut Vec<String>,
-    prefix: &str,
-    terms: &[String],
-    field: &str,
-) -> Result<()> {
-    for term in terms {
-        operands.push(format!(
-            "{prefix}{}",
-            quoted_if_spaced(query_term(term, field)?)
-        ));
-    }
-    Ok(())
-}
-
-fn either_of(items: &[String], render: impl Fn(&str) -> Result<String>) -> Result<Option<String>> {
-    let rendered = items
-        .iter()
-        .map(|item| render(item.as_str()))
-        .collect::<Result<Vec<_>>>()?;
-    Ok(match rendered.len() {
-        0 => None,
-        1 => rendered.into_iter().next(),
-        _ => Some(format!("({})", rendered.join(" OR "))),
-    })
-}
-
-fn quoted_if_spaced(term: String) -> String {
-    if term.chars().any(char::is_whitespace) {
-        format!("\"{term}\"")
-    } else {
-        term
-    }
-}
-
-fn query_term(raw: &str, field: &str) -> Result<String> {
-    let term = raw.trim();
-    if term.is_empty() {
-        return Err(Error::InvalidArgs(format!("{field} holds an empty term")));
-    }
-    if term.chars().count() > MAX_TERM_CHARS {
-        return Err(Error::InvalidArgs(format!(
-            "{field} holds a term longer than {MAX_TERM_CHARS} characters"
-        )));
-    }
-    if term.contains('"') {
-        return Err(Error::InvalidArgs(format!(
-            "{field} holds a quote; send the words without quotes, and use exactPhrases for a phrase"
-        )));
-    }
-    if term.chars().any(char::is_control) {
-        return Err(Error::InvalidArgs(format!(
-            "{field} holds a control character"
-        )));
-    }
-    Ok(term.to_owned())
-}
-
-fn query_host(raw: &str, field: &str) -> Result<String> {
-    let host = raw.trim().trim_start_matches('.').to_ascii_lowercase();
-    let valid = !host.is_empty()
-        && host.len() <= MAX_HOST_CHARS
-        && host
-            .chars()
-            .all(|character| character.is_ascii_alphanumeric() || matches!(character, '-' | '.'));
-    if !valid {
-        let shown: String = raw.chars().take(64).collect();
-        return Err(Error::InvalidArgs(format!(
-            "{field} takes hosts such as example.com, got: {shown}"
-        )));
-    }
-    Ok(host)
-}
-
-fn query_filetype(raw: &str) -> Result<String> {
-    let filetype = raw.trim().trim_start_matches('.').to_ascii_lowercase();
-    if ALLOWED_FILETYPES.contains(&filetype.as_str()) {
-        return Ok(filetype);
-    }
-    let shown: String = raw.chars().take(16).collect();
-    Err(Error::InvalidArgs(format!(
-        "filetypes takes one of {}, got: {shown}",
-        ALLOWED_FILETYPES.join(", ")
-    )))
-}
-
-fn query_date(raw: &str, field: &str) -> Result<String> {
-    let date = raw.trim();
-    if date.len() == 10 && crate::utc::parse_rfc3339(&format!("{date}T00:00:00Z")).is_some() {
-        return Ok(date.to_owned());
-    }
-    let shown: String = raw.chars().take(16).collect();
-    Err(Error::InvalidArgs(format!(
-        "{field} takes a calendar date as YYYY-MM-DD, got: {shown}"
-    )))
-}
-
-fn search_body(
-    fields: &QueryFields<'_>,
-    endpoint: Endpoint,
-    default_freshness: Option<TimeFilter>,
-) -> Result<Value> {
-    let mut body = Map::new();
-    body.insert(
-        "q".to_owned(),
-        Value::String(compiled_query(fields.q, &fields.shaping)?),
-    );
-    insert_region(&mut body, fields.gl, fields.hl)?;
-    if let Some(num) = fields.num.or(default_result_count(endpoint)) {
-        body.insert("num".to_owned(), json!(result_count(num)?));
-    }
-    if let Some(page) = fields.page {
-        if page == 0 {
-            return Err(Error::InvalidArgs("page starts at 1".into()));
-        }
-        body.insert("page".to_owned(), json!(page));
-    }
-    let tbs = match fields.tbs {
-        Some(filter) => Some(filter),
-        None if endpoint.accepts_freshness() && !fields.shaping.has_dates() => default_freshness,
-        None => None,
-    };
-    if let Some(value) = tbs.and_then(TimeFilter::as_str) {
-        body.insert("tbs".to_owned(), Value::String(value.to_owned()));
-    }
-    if let Some(autocorrect) = fields.autocorrect {
-        body.insert("autocorrect".to_owned(), Value::Bool(autocorrect));
-    }
-    if let Some(location) = fields.location {
-        let location = crate::types::LocationQuery::try_from(location.clone())?;
-        body.insert("location".to_owned(), Value::String(location.into()));
-    }
-    if let Some(ll) = fields.ll {
-        body.insert("ll".to_owned(), Value::String(ll.as_str().to_owned()));
-    }
-    Ok(Value::Object(body))
-}
-
-fn default_result_count(endpoint: Endpoint) -> Option<u8> {
-    (endpoint == Endpoint::Search).then_some(DEFAULT_RESULT_COUNT)
-}
-
-// Every call asks for US English unless the caller names another country or language.
-fn insert_region(
-    body: &mut Map<String, Value>,
-    gl: Option<&String>,
-    hl: Option<&String>,
-) -> Result<()> {
-    let country = match gl {
-        Some(raw) => validate_code(raw, "gl")?,
-        None => DEFAULT_COUNTRY.to_owned(),
-    };
-    let language = match hl {
-        Some(raw) => validate_language(raw, "hl")?,
-        None => DEFAULT_LANGUAGE.to_owned(),
-    };
-    body.insert("gl".to_owned(), Value::String(country));
-    body.insert("hl".to_owned(), Value::String(language));
-    Ok(())
-}
-
 fn insert_text(
     body: &mut Map<String, Value>,
     key: &str,
@@ -644,76 +385,6 @@ fn insert_text(
         body.insert(key.to_owned(), Value::String(normalize(raw, key)?));
     }
     Ok(())
-}
-
-fn result_count(value: u8) -> Result<u8> {
-    within_hundred(value, "num").map(|count| count.max(MIN_RESULT_NUM))
-}
-
-fn within_hundred(value: u8, field: &str) -> Result<u8> {
-    if (1..=MAX_RESULT_NUM).contains(&value) {
-        Ok(value)
-    } else {
-        Err(Error::InvalidArgs(format!(
-            "{field} {value} is outside 1..{MAX_RESULT_NUM}"
-        )))
-    }
-}
-
-fn validate_query(raw: &str) -> Result<String> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return Err(Error::InvalidArgs("q is empty".into()));
-    }
-    if trimmed.chars().count() > MAX_QUERY_CHARS {
-        return Err(Error::InvalidArgs(format!(
-            "q is longer than {MAX_QUERY_CHARS} characters"
-        )));
-    }
-    Ok(trimmed.to_owned())
-}
-
-fn validate_code(raw: &str, field: &str) -> Result<String> {
-    let trimmed = raw.trim();
-    let is_valid = trimmed.chars().count() == 2
-        && trimmed
-            .chars()
-            .all(|character| character.is_ascii_alphabetic());
-    if !is_valid {
-        let shown: String = raw.chars().take(16).collect();
-        return Err(Error::InvalidArgs(format!(
-            "{field} takes a two-letter code, got: {shown}"
-        )));
-    }
-    Ok(trimmed.to_ascii_lowercase())
-}
-
-fn validate_language(raw: &str, field: &str) -> Result<String> {
-    let trimmed = raw.trim();
-    let mut parts = trimmed.split('-');
-    let base = parts.next().unwrap_or_default();
-    let region = parts.next();
-    let base_ok = (2..=3).contains(&base.chars().count())
-        && base
-            .chars()
-            .all(|character| character.is_ascii_alphabetic());
-    let region_ok = match region {
-        None => true,
-        Some(region) => {
-            (2..=3).contains(&region.chars().count())
-                && region
-                    .chars()
-                    .all(|character| character.is_ascii_alphanumeric())
-        }
-    };
-    let valid = base_ok && region_ok && parts.next().is_none();
-    if !valid {
-        let shown: String = raw.chars().take(16).collect();
-        return Err(Error::InvalidArgs(format!(
-            "{field} takes a two or three letter code with an optional region, got: {shown}"
-        )));
-    }
-    Ok(trimmed.to_ascii_lowercase())
 }
 
 #[derive(Debug, Clone, Deserialize, JsonSchema)]
@@ -2224,5 +1895,46 @@ mod tests {
             serde_json::from_value(serde_json::json!({"url": "https://example.org/x"}))
                 .expect("parse");
         assert!(clean.body().is_ok());
+    }
+
+    #[test]
+    fn every_research_shaping_property_is_a_query_shaping_argument() {
+        let shaping_descriptions = [
+            EXACT_PHRASES,
+            ANY_WORDS,
+            EXCLUDE_WORDS,
+            SITES,
+            EXCLUDE_SITES,
+            FILETYPES,
+            TITLE_TERMS,
+            URL_TERMS,
+            PUBLISHED_AFTER,
+            PUBLISHED_BEFORE,
+        ];
+        let schema = serde_json::to_value(schemars::schema_for!(ResearchArgs)).expect("schema");
+        let properties = schema["properties"].as_object().expect("properties");
+        let mut shaping: Vec<&str> = properties
+            .iter()
+            .filter(|(_, property)| {
+                property["description"]
+                    .as_str()
+                    .is_some_and(|description| shaping_descriptions.contains(&description))
+            })
+            .map(|(name, _)| name.as_str())
+            .collect();
+        let mut listed = QUERY_SHAPING_ARGUMENTS.to_vec();
+        shaping.sort_unstable();
+        listed.sort_unstable();
+        assert_eq!(shaping, listed);
+    }
+
+    #[test]
+    fn an_over_long_term_list_is_named_in_its_refusal() {
+        for name in QUERY_SHAPING_ARGUMENTS.iter().take(8) {
+            let error = sent_query(json!({"q": "x", (*name): vec!["w"; MAX_QUERY_TERMS + 1]}))
+                .expect_err("refused");
+            let expected = format!("{name} holds {} items", MAX_QUERY_TERMS + 1);
+            assert!(error.to_string().contains(&expected), "{name}: {error}");
+        }
     }
 }

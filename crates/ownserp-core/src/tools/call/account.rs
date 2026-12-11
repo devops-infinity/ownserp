@@ -4,13 +4,15 @@ use tokio_util::sync::CancellationToken;
 
 use super::ToolContext;
 use super::record::{
-    Attempt, Payload, args_hash, finish_free, measure, placeholder_cost, recorded, shaped,
-    tool_result, usd_text,
+    Attempt, Payload, args_hash, finish_free, hold_caller_call, measure, placeholder_cost,
+    recorded_holding, shaped, tool_result,
 };
+use crate::caller_policy;
 use crate::client::{AccountProbe, HEALTH_PATH, HealthProbe};
 use crate::cost::usd_for_credits;
 use crate::error::{Error, HEALTH_RETRY_REMEDY, Result, code};
 use crate::ledger::{BudgetView, Totals};
+use crate::projection::usd_text;
 use crate::response::{LedgerHealth, StatusOutput, ToolUsage, UsageOutput};
 use crate::text::{self, LABEL_CHARS};
 use crate::tools::args::{StatusArgs, UsageArgs};
@@ -23,6 +25,7 @@ pub(super) async fn status(
 ) -> Result<CallToolResult> {
     let hashed = args_hash(ctx, &Value::Object(Map::new()))?;
     let attempt = Attempt::new(STATUS_TOOL, HEALTH_PATH, &hashed, 0);
+    let mut hold = hold_caller_call(ctx).await?;
     let outcome = match ctx.client.health(cancellation).await {
         HealthProbe::Answered(answer) => Ok(answer),
         HealthProbe::Cancelled => Err(Error::Cancelled),
@@ -33,7 +36,7 @@ pub(super) async fn status(
             "api.serper.dev/health did not answer: {reason}"
         ))),
     };
-    let health = recorded(ctx, &attempt, outcome).await?;
+    let health = recorded_holding(ctx, &attempt, &mut hold, outcome).await?;
     let service_status = health
         .get("status")
         .and_then(Value::as_str)
@@ -47,7 +50,7 @@ pub(super) async fn status(
         notes: Vec::new(),
     };
     let payload = Payload::measured(shaped(&output)?)?;
-    finish_free(ctx, &attempt, response_bytes as u64, payload, |_| {
+    finish_free(ctx, &attempt, hold, response_bytes as u64, payload, |_| {
         format!(
             "service status: {}",
             service_status.as_deref().unwrap_or("unknown")
@@ -97,7 +100,7 @@ pub(super) async fn usage(
         tokens_saved: totals.tokens_saved,
         cache_hits: totals.cache_hits,
         per_tool,
-        budget_credits: budget,
+        budget_credits: reads.view.budget,
         budget_remaining: reads.view.remaining,
         live_balance,
         live_balance_error,
@@ -192,9 +195,10 @@ fn budget_text(reads: &Reads) -> String {
 
 async fn read_totals(ctx: &ToolContext, budget: Option<u64>) -> Reads {
     let ledger = ctx.ledger.clone();
+    let caps = caller_policy::scoped_caps();
     let read = tokio::task::spawn_blocking(move || {
         let totals = ledger.totals();
-        let view = ledger.budget_view(budget);
+        let view = ledger.budget_view_for(budget, caps.as_ref());
         (totals, view)
     })
     .await;

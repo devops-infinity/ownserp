@@ -7,10 +7,9 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
-use super::{DIGEST_BYTES, StoredToken, TokenStore, valid_id};
-use crate::config::{read_private_text_retrying, valid_token_name};
+use super::{DIGEST_BYTES, StoredToken, TokenStore, valid_id, valid_token_name};
 use crate::error::{Error, Result};
-use crate::ledger::{no_follow, sync_dir};
+use crate::file_safety::{create_private_dir, no_follow, read_private_text_retrying, sync_dir};
 use crate::stale_files::{is_temporary_of, remove_stale_files, temporary_name};
 use crate::utc::{parse_rfc3339, rfc3339};
 
@@ -204,7 +203,7 @@ fn folder_problem(path: &Path) -> Option<String> {
     let folder = parent_of(path);
     let metadata = std::fs::metadata(folder).ok()?;
     let owner = metadata.uid();
-    if owner != crate::config::effective_uid() && owner != 0 {
+    if owner != crate::file_safety::effective_uid() && owner != 0 {
         return Some(format!(
             "sits in {}, which a user other than the one that runs ownserp or root owns; keep the store in a folder of the user that runs ownserp",
             folder.display()
@@ -254,15 +253,7 @@ pub(super) fn update<T>(
 }
 
 fn prepare_folder(path: &Path, folder: &Path) -> Result<()> {
-    let mut builder = std::fs::DirBuilder::new();
-    builder.recursive(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::DirBuilderExt;
-        builder.mode(0o700);
-    }
-    builder
-        .create(folder)
+    create_private_dir(folder)
         .map_err(|error| refused(path, format!("cannot get its folder: {}", error.kind())))
 }
 

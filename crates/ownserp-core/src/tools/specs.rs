@@ -47,6 +47,7 @@ pub struct ToolSpec {
     pub(crate) endpoint: Option<Endpoint>,
     pub(crate) output_schema: fn() -> Arc<JsonObject>,
     pub(crate) example: &'static str,
+    pub(crate) runs_as_task: bool,
 }
 
 impl ToolSpec {
@@ -126,6 +127,7 @@ pub const SPECS: &[ToolSpec] = &[
         description: "Google web results with knowledge graph, answer box, and related searches, over the last year and with redirect links resolved to their destinations. Use it for general research; use the news tool for dated stories and the scholar tool for papers.",
         output_schema: output_schema::<Envelope<OrganicItem>>,
         example: r#"{"q":"apple inc","num":10}"#,
+        runs_as_task: false,
     },
     ToolSpec {
         name: "images",
@@ -135,6 +137,7 @@ pub const SPECS: &[ToolSpec] = &[
         description: "Google image results with dimensions, source, and thumbnail links. Use it when the answer needs a picture, not prose.",
         output_schema: output_schema::<ListOutput<ImageItem>>,
         example: r#"{"q":"golden gate bridge"}"#,
+        runs_as_task: false,
     },
     ToolSpec {
         name: "news",
@@ -144,6 +147,7 @@ pub const SPECS: &[ToolSpec] = &[
         description: "Google news results with source and publication date, verbatim including relative dates. Use it for current events; the search tool covers evergreen pages.",
         output_schema: output_schema::<ListOutput<NewsItem>>,
         example: r#"{"q":"interest rates","tbs":"qdr:w"}"#,
+        runs_as_task: false,
     },
     ToolSpec {
         name: "places",
@@ -153,6 +157,7 @@ pub const SPECS: &[ToolSpec] = &[
         description: "Local business results with address, rating, phone, and website, filtered by a location name from the locations tool. Use the maps tool when a map viewport matters.",
         output_schema: output_schema::<ListOutput<PlaceItem>>,
         example: r#"{"q":"coffee","location":"Dhaka, Bangladesh"}"#,
+        runs_as_task: false,
     },
     ToolSpec {
         name: "maps",
@@ -162,6 +167,7 @@ pub const SPECS: &[ToolSpec] = &[
         description: "Map-anchored place results using an ll viewport in @lat,lng,zoomz form. Use it when results must sit near a coordinate; the places tool takes a named location instead.",
         output_schema: output_schema::<ListOutput<PlaceItem>>,
         example: r#"{"q":"coffee","ll":"@40.75,-73.98,14z"}"#,
+        runs_as_task: false,
     },
     ToolSpec {
         name: "videos",
@@ -171,6 +177,7 @@ pub const SPECS: &[ToolSpec] = &[
         description: "Google video results with duration, channel, and publish date. Use it to find talks or tutorials rather than written pages.",
         output_schema: output_schema::<ListOutput<VideoItem>>,
         example: r#"{"q":"rust async tutorial"}"#,
+        runs_as_task: false,
     },
     ToolSpec {
         name: "shopping",
@@ -180,6 +187,7 @@ pub const SPECS: &[ToolSpec] = &[
         description: "Product listings with price, seller, and delivery text. Use it for prices and availability; the search tool returns editorial pages.",
         output_schema: output_schema::<ListOutput<ShoppingItem>>,
         example: r#"{"q":"noise cancelling headphones"}"#,
+        runs_as_task: false,
     },
     ToolSpec {
         name: "scholar",
@@ -189,6 +197,7 @@ pub const SPECS: &[ToolSpec] = &[
         description: "Academic papers with publication info, year, and citation counts. Use it for research literature; the search tool returns pages about the topic.",
         output_schema: output_schema::<ListOutput<ScholarItem>>,
         example: r#"{"q":"transformer attention","publishedAfter":"2020-01-01"}"#,
+        runs_as_task: false,
     },
     ToolSpec {
         name: "patents",
@@ -198,6 +207,7 @@ pub const SPECS: &[ToolSpec] = &[
         description: "Patent records with assignee, publication number, and filing dates. Use it for prior-art checks.",
         output_schema: output_schema::<ListOutput<PatentItem>>,
         example: r#"{"q":"solid state battery"}"#,
+        runs_as_task: false,
     },
     ToolSpec {
         name: "autocomplete",
@@ -207,6 +217,7 @@ pub const SPECS: &[ToolSpec] = &[
         description: "Query suggestions for a partial phrase, with gl and hl as the only search filters. Use it to widen or correct a query before a paid search. Batch is not supported.",
         output_schema: output_schema::<ListOutput<Suggestion>>,
         example: r#"{"q":"how to"}"#,
+        runs_as_task: false,
     },
     ToolSpec {
         name: "reviews",
@@ -216,6 +227,7 @@ pub const SPECS: &[ToolSpec] = &[
         description: "Reviews for one place, selected by cid, fid, or placeId, with cursor pagination through nextPageToken. Use it after the places tool returns a place identifier. Batch is not supported.",
         output_schema: output_schema::<ListOutput<ReviewItem>>,
         example: r#"{"placeId":"ChIJN1t_tDeuEmsRUsoyG83frY4"}"#,
+        runs_as_task: false,
     },
     ToolSpec {
         name: "lens",
@@ -225,6 +237,7 @@ pub const SPECS: &[ToolSpec] = &[
         description: "Reverse image search for a public image URL, returning visual matches. Use it when a picture itself is the query. Batch is not supported.",
         output_schema: output_schema::<ListOutput<LensItem>>,
         example: r#"{"url":"https://example.org/photo.jpg"}"#,
+        runs_as_task: false,
     },
     ToolSpec {
         name: "scrape",
@@ -234,6 +247,7 @@ pub const SPECS: &[ToolSpec] = &[
         description: "Extract readable content from one public page as Markdown, plus text when it differs from the Markdown, optionally with images, links, and videos. Use it after a search returns a URL worth reading.",
         output_schema: output_schema::<ScrapeOutput>,
         example: r#"{"url":"https://example.org/article","maxChars":20000}"#,
+        runs_as_task: true,
     },
     ToolSpec {
         name: "locations",
@@ -243,6 +257,7 @@ pub const SPECS: &[ToolSpec] = &[
         description: "Canonical location names for a place term, to pass as the location argument elsewhere. Call it before a location-filtered search.",
         output_schema: output_schema::<ListOutput<LocationItem>>,
         example: r#"{"q":"dhaka","limit":5}"#,
+        runs_as_task: false,
     },
     ToolSpec {
         name: "resolve",
@@ -252,6 +267,7 @@ pub const SPECS: &[ToolSpec] = &[
         description: "Real destination URLs for the https://www.google.com/goto links a search returns; any other link is refused. Send the links from a recent search. It waits for Google, so it answers in about 30 seconds right after a search; when links are not ready, the response carries retryAfter and the same links are sent again after that many seconds.",
         output_schema: output_schema::<ResolveOutput>,
         example: r#"{"links":["https://www.google.com/goto?url=CAESabc"]}"#,
+        runs_as_task: true,
     },
     ToolSpec {
         name: RESEARCH_TOOL,
@@ -261,6 +277,7 @@ pub const SPECS: &[ToolSpec] = &[
         description: "Answer one question in a bounded run: it searches 1 to 3 angles picked from the question words and the effort, or up to 4 named in angles, merges the results by URL, reads the best pages through scrape at most 2 per host, and returns numbered sources with the passages that match the question, a verdict of empty, thin, or sufficient with its reasons, and up to 3 next calls. Every search and page read is reserved, sent, and recorded on its own, and a budget refusal stops the run with what it gathered. Set isPlanOnly to see the plan and its credit estimate without spending.",
         output_schema: output_schema::<ResearchOutput>,
         example: r#"{"question":"what did recent papers find about transformer attention","effort":"quick"}"#,
+        runs_as_task: true,
     },
     ToolSpec {
         name: BATCH_TOOL,
@@ -270,6 +287,7 @@ pub const SPECS: &[ToolSpec] = &[
         description: "Run up to 100 queries against one search family in a single call. When the request carries a progressToken, the server sends one progress notification per finished query. Disabled until enable_batch = true is set in the profile, which the server and the command line both read; `ownserp serve --enable-batch` also turns it on for that server.",
         output_schema: output_schema::<BatchOutput>,
         example: r#"{"kind":"search","queries":[{"q":"apple inc"},{"q":"microsoft"}]}"#,
+        runs_as_task: true,
     },
     ToolSpec {
         name: STATUS_TOOL,
@@ -279,6 +297,7 @@ pub const SPECS: &[ToolSpec] = &[
         description: "Health of the upstream search API from api.serper.dev, unauthenticated and free. Call it before a long run, or when another tool reports an upstream failure.",
         output_schema: output_schema::<StatusOutput>,
         example: r#"{}"#,
+        runs_as_task: false,
     },
     ToolSpec {
         name: USAGE_TOOL,
@@ -288,6 +307,7 @@ pub const SPECS: &[ToolSpec] = &[
         description: "Call count, credits, dollars, tokens served and saved, cache hits, and the budget left for this ledger, read locally with no network call. Set live to also probe the account balance.",
         output_schema: output_schema::<UsageOutput>,
         example: r#"{"live":false}"#,
+        runs_as_task: false,
     },
 ];
 

@@ -5,10 +5,12 @@ use rmcp::model::{JsonObject, Tool};
 use serde_json::{Map, Value, json};
 
 use super::rest::{
-    CAPABILITIES_PATH, MCP_PATH, METRICS_PATH, OPENAPI_PATH, PROBLEM_CONTENT_TYPE, SKILL_PATH,
-    STATUS_TABLE, TOOL_PATH, TOOLS_PATH, reads_by_get, request_title, rest_path, schema_types,
-    takes_query,
+    CAPABILITIES_PATH, HEALTHZ_PATH, MCP_PATH, METRICS_PATH, OPENAPI_PATH, READYZ_PATH, SKILL_PATH,
+    STARTUPZ_PATH, STATUS_TABLE, TASK_CANCEL_PATH, TASK_PATH, TOOL_PATH, TOOLS_PATH, reads_by_get,
+    rest_path, schema_types, takes_query,
 };
+use super::rest_problem::{PROBLEM_CONTENT_TYPE, request_title};
+use super::tasks::TaskStage;
 use crate::error::code;
 use crate::tools::specs;
 use crate::{APP_NAME, VERSION};
@@ -16,6 +18,9 @@ use crate::{APP_NAME, VERSION};
 const SCHEMA_REF_PREFIX: &str = "#/components/schemas/";
 const RESPONSE_REF_PREFIX: &str = "#/components/responses/";
 const PROBLEM_DESCRIPTION: &str = "The call failed. The body is an RFC 9457 problem document with the ownserp error code, message, and remedy.";
+const MINIMAL_PROBLEM_DESCRIPTION: &str = "The call failed. The body is an RFC 9457 problem document that carries only the ownserp error code.";
+const MINIMAL_PROBLEM_MEMBERS: [&str; 5] = ["type", "title", "status", "detail", "code"];
+const BEARER_CHALLENGES: [&str; 2] = ["Bearer", "Bearer error=\"invalid_token\""];
 const REQUIRED_BODY: &str =
     "The tool arguments as an uncompressed JSON object sent with Content-Type: application/json.";
 const OPTIONAL_BODY: &str = "The tool arguments as an uncompressed JSON object sent with Content-Type: application/json. An empty body counts as an empty object.";
@@ -24,6 +29,10 @@ const DEFINITION_KEYS: [&str; 2] = ["$defs", "definitions"];
 const TOOL_POST_STATUSES: [u16; 6] = [405, 406, 408, 413, 415, 422];
 const TOOL_GET_STATUSES: [u16; 2] = [405, 406];
 const READ_STATUSES: [u16; 1] = [405];
+const TASK_READ_STATUSES: [u16; 5] = [401, 404, 405, 429, 503];
+const TASK_CANCEL_STATUSES: [u16; 8] = [401, 404, 405, 408, 413, 422, 429, 503];
+const TASK_WAIT_DESCRIPTION: &str =
+    "Seconds to wait before reading the task again, sent while the task is working.";
 
 struct RequestBody {
     schema: Value,
@@ -31,9 +40,11 @@ struct RequestBody {
     example: Option<Value>,
 }
 
-pub(super) fn document(tools: &[Tool], secured: bool) -> Value {
+pub(super) fn document(tools: &[Tool]) -> Value {
     let mut schemas = Map::new();
     schemas.insert("Problem".to_owned(), problem_schema());
+    schemas.insert("MinimalProblem".to_owned(), minimal_problem_schema());
+    schemas.insert("Task".to_owned(), task_schema());
     let mut paths = Map::new();
     for tool in tools {
         let name = tool.name.as_ref();
@@ -78,12 +89,8 @@ pub(super) fn document(tools: &[Tool], secured: bool) -> Value {
         paths.insert(rest_path(name), Value::Object(item));
     }
     insert_meta_paths(&mut paths);
+    insert_task_paths(&mut paths);
     insert_operations_paths(&mut paths);
-    let security = if secured {
-        json!([{ "bearerAuth": [] }])
-    } else {
-        json!([])
-    };
     json!({
         "openapi": "3.1.1",
         "info": {
@@ -92,7 +99,7 @@ pub(super) fn document(tools: &[Tool], secured: bool) -> Value {
             "description": "REST access to the same tools the MCP endpoint serves. Every POST takes the tool arguments as a JSON object and answers with the tool's structured result, or its text summary when the Accept header prefers text/markdown or text/plain; the free tools also answer GET, with their arguments as query parameters; every failure is an RFC 9457 problem document.",
         },
         "servers": [{ "url": "/", "description": "The server that serves this document." }],
-        "security": security,
+        "security": [{ "bearerAuth": [] }],
         "paths": paths,
         "components": {
             "schemas": schemas,
@@ -101,7 +108,7 @@ pub(super) fn document(tools: &[Tool], secured: bool) -> Value {
                 "bearerAuth": {
                     "type": "http",
                     "scheme": "bearer",
-                    "description": "A token that ownserp token create printed, of the form ownserp_<id>_<secret>, or the token part of a name:token entry in OWNSERP_BEARER_TOKENS or the bearer token file. Required unless the operator set require_token to false and configured no token.",
+                    "description": "A token that ownserp token create printed, of the form ownserp_<id>_<secret>, or the token part of a name:token entry in OWNSERP_BEARER_TOKENS or the bearer token file.",
                 },
             },
         },
@@ -308,22 +315,139 @@ fn insert_meta_paths(paths: &mut Map<String, Value>) {
     );
 }
 
+fn insert_task_paths(paths: &mut Map<String, Value>) {
+    let task_id = json!([{
+        "name": "taskId",
+        "in": "path",
+        "required": true,
+        "description": "The taskId the MCP tools/call answer named when the call started as a task.",
+        "schema": { "type": "string" },
+    }]);
+    let task =
+        json!({ "application/json": { "schema": { "$ref": format!("{SCHEMA_REF_PREFIX}Task") } } });
+    let wait = json!({ "description": TASK_WAIT_DESCRIPTION, "schema": { "type": "integer", "minimum": 1 } });
+    let mut read = Map::new();
+    read.insert(
+        "200".to_owned(),
+        json!({
+            "description": "The task: its state, and its result or error once it ended.",
+            "headers": { "Retry-After": wait.clone() },
+            "content": task.clone(),
+        }),
+    );
+    insert_task_refusals(&mut read, &TASK_READ_STATUSES);
+    let mut cancel = Map::new();
+    cancel.insert(
+        "200".to_owned(),
+        json!({
+            "description": "The task had already ended, so the cancel changed nothing. The body is the task as it ended.",
+            "content": task.clone(),
+        }),
+    );
+    cancel.insert(
+        "202".to_owned(),
+        json!({
+            "description": "The task was working and is being cancelled. Read the task at Location until its status is no longer working.",
+            "headers": {
+                "Location": {
+                    "description": "The task route to read.",
+                    "required": true,
+                    "schema": { "type": "string" },
+                },
+                "Retry-After": wait,
+            },
+            "content": task,
+        }),
+    );
+    insert_task_refusals(&mut cancel, &TASK_CANCEL_STATUSES);
+    paths.insert(
+        TASK_PATH.to_owned(),
+        json!({ "get": {
+            "operationId": "readTask",
+            "summary": "Read a task this token started with an MCP tools/call.",
+            "tags": ["tasks"],
+            "parameters": task_id.clone(),
+            "responses": read,
+        } }),
+    );
+    paths.insert(
+        TASK_CANCEL_PATH.to_owned(),
+        json!({ "post": {
+            "operationId": "cancelTask",
+            "summary": "Cancel a task this token started. Read the task afterwards for its final state.",
+            "tags": ["tasks"],
+            "parameters": task_id,
+            "requestBody": {
+                "required": false,
+                "description": "No body, or an empty JSON object.",
+                "content": { "application/json": { "schema": { "type": "object", "maxProperties": 0 } } },
+            },
+            "responses": cancel,
+        } }),
+    );
+}
+
+fn insert_task_refusals(responses: &mut Map<String, Value>, statuses: &[u16]) {
+    for &status in statuses {
+        let response = match status {
+            404 => json!({
+                "$ref": format!("{RESPONSE_REF_PREFIX}Problem"),
+                "description": format!("Not found ({}): no task with this id is kept for this token. The id is unknown, another token started the task, its keep window passed, or the server restarted. {PROBLEM_DESCRIPTION}", code::BAD_REQUEST),
+            }),
+            422 => json!({
+                "$ref": format!("{RESPONSE_REF_PREFIX}Problem"),
+                "description": format!("Unprocessable content ({}): the body is neither empty nor {{}}. {PROBLEM_DESCRIPTION}", code::BAD_REQUEST),
+            }),
+            _ => status_response(status),
+        };
+        responses.insert(status.to_string(), response);
+    }
+}
+
+fn task_schema() -> Value {
+    let stages = TaskStage::ALL.map(TaskStage::as_str);
+    json!({
+        "type": "object",
+        "required": ["taskId", "status", "createdAt", "lastUpdatedAt"],
+        "properties": {
+            "taskId": { "type": "string" },
+            "status": {
+                "type": "string",
+                "description": format!("The task state, one of {}. A cancel stops only a working task.", stages.join(", ")),
+            },
+            "statusMessage": { "type": "string", "description": "The latest progress line, or why the task ended." },
+            "createdAt": { "type": "string", "description": "When the task started, as an ISO 8601 time." },
+            "lastUpdatedAt": { "type": "string", "description": "When the task last changed, as an ISO 8601 time." },
+            "ttlMs": { "type": "integer", "minimum": 0, "description": "The task's time to live in milliseconds, as MCP tasks/get reports it." },
+            "pollIntervalMs": { "type": "integer", "minimum": 0, "description": "The wait between reads in milliseconds." },
+            "result": {
+                "type": "object",
+                "description": "Present when the call succeeded: the same JSON a POST to the tool's route answers with 200.",
+            },
+            "error": {
+                "$ref": format!("{SCHEMA_REF_PREFIX}Problem"),
+                "description": "Present when the call failed: the problem document the tool's route answers, with its status and code.",
+            },
+        },
+    })
+}
+
 fn insert_operations_paths(paths: &mut Map<String, Value>) {
     for (path, operation_id, summary, answer) in [
         (
-            "/healthz",
+            HEALTHZ_PATH,
             "healthz",
             "Answers ok while the process runs.",
             "ok",
         ),
         (
-            "/startupz",
+            STARTUPZ_PATH,
             "startupz",
             "Answers ok once the server has started.",
             "ok",
         ),
         (
-            "/readyz",
+            READYZ_PATH,
             "readyz",
             "Answers ready while the server takes new work.",
             "ready",
@@ -340,7 +464,7 @@ fn insert_operations_paths(paths: &mut Map<String, Value>) {
         responses.insert("405".to_owned(), status_response(405));
         if answer == "ready" {
             responses.insert("503".to_owned(), json!({
-                "$ref": format!("{RESPONSE_REF_PREFIX}Problem"),
+                "$ref": format!("{RESPONSE_REF_PREFIX}MinimalProblem"),
                 "description": "The server takes no new work: it is shutting down, has no API key, or holds a ledger or token store fault. The body holds only the code; /metrics names the cause.",
             }));
         }
@@ -423,18 +547,18 @@ fn status_response(status: u16) -> Value {
 }
 
 fn status_description(status: u16) -> String {
-    let named: Vec<String> = STATUS_TABLE
+    let tabled: Vec<String> = STATUS_TABLE
         .iter()
         .filter(|(_, known, _)| known.as_u16() == status)
         .map(|(code, _, title)| format!("{title} ({code})"))
         .collect();
-    let lead = if named.is_empty() {
+    let mut named = Vec::new();
+    if tabled.is_empty() || TOOL_POST_STATUSES.contains(&status) {
         let title = StatusCode::from_u16(status).map_or("Bad request", request_title);
-        format!("{title} ({})", code::BAD_REQUEST)
-    } else {
-        named.join("; ")
-    };
-    format!("{lead}. {PROBLEM_DESCRIPTION}")
+        named.push(format!("{title} ({})", code::BAD_REQUEST));
+    }
+    named.extend(tabled);
+    format!("{}. {PROBLEM_DESCRIPTION}", named.join("; "))
 }
 
 fn problem_response_name(status: u16) -> &'static str {
@@ -451,9 +575,9 @@ fn problem_responses() -> Value {
         "Problem": problem_response(None),
         "Unauthorized": problem_response(Some(json!({
             "WWW-Authenticate": {
-                "description": "The scheme to authenticate with.",
+                "description": "The scheme to authenticate with, naming invalid_token when the request sent a token the server refused.",
                 "required": true,
-                "schema": { "type": "string", "const": "Bearer" },
+                "schema": { "type": "string", "enum": BEARER_CHALLENGES },
             },
         }))),
         "MethodNotAllowed": problem_response(Some(json!({
@@ -469,6 +593,12 @@ fn problem_responses() -> Value {
                 "schema": { "type": "integer", "minimum": 1 },
             },
         }))),
+        "MinimalProblem": {
+            "description": MINIMAL_PROBLEM_DESCRIPTION,
+            "content": {
+                PROBLEM_CONTENT_TYPE: { "schema": { "$ref": format!("{SCHEMA_REF_PREFIX}MinimalProblem") } },
+            },
+        },
     })
 }
 
@@ -535,6 +665,23 @@ fn problem_schema() -> Value {
                 },
             },
         },
+    })
+}
+
+fn minimal_problem_schema() -> Value {
+    let full = problem_schema();
+    let properties: Map<String, Value> = MINIMAL_PROBLEM_MEMBERS
+        .iter()
+        .filter_map(|member| {
+            full.get("properties")
+                .and_then(|properties| properties.get(*member))
+                .map(|schema| ((*member).to_owned(), schema.clone()))
+        })
+        .collect();
+    json!({
+        "type": "object",
+        "required": MINIMAL_PROBLEM_MEMBERS,
+        "properties": properties,
     })
 }
 
@@ -668,7 +815,7 @@ mod tests {
         let scratch = ScratchDir::new("openapi");
         let settings = test_settings(&scratch, &[], true);
         let tools = crate::tools::definitions(&settings).expect("definitions");
-        let document = document(&tools, true);
+        let document = document(&tools);
         assert_eq!(document["openapi"], "3.1.1");
         assert_eq!(document["info"]["title"], APP_NAME);
         assert_eq!(document["info"]["version"], VERSION);
@@ -693,7 +840,7 @@ mod tests {
         let scratch = ScratchDir::new("openapi-problem");
         let settings = test_settings(&scratch, &[], false);
         let tools = crate::tools::definitions(&settings).expect("definitions");
-        let document = document(&tools, true);
+        let document = document(&tools);
         let responses = &document["paths"]["/v1/search"]["post"]["responses"];
         for (status, name) in [
             ("400", "Problem"),
@@ -724,6 +871,12 @@ mod tests {
                 "{name}"
             );
         }
+        let challenge = &components["Unauthorized"]["headers"]["WWW-Authenticate"]["schema"];
+        assert!(challenge.get("const").is_none());
+        assert_eq!(
+            challenge["enum"],
+            json!(["Bearer", "Bearer error=\"invalid_token\""])
+        );
         let problem = &document["components"]["schemas"]["Problem"];
         assert_eq!(problem["properties"]["isRetryable"]["type"], "boolean");
         assert_eq!(problem["properties"]["retryAfterSecs"]["type"], "integer");
@@ -736,6 +889,37 @@ mod tests {
                 .as_array()
                 .is_some_and(|required| required.contains(&json!("isRetryable")))
         );
+    }
+
+    #[test]
+    fn the_readiness_refusal_points_at_the_minimal_problem() {
+        let (document, _scratch) = enabled_document();
+        let refusal = &document["paths"]["/readyz"]["get"]["responses"]["503"];
+        assert_eq!(
+            refusal["$ref"],
+            format!("{RESPONSE_REF_PREFIX}MinimalProblem")
+        );
+        let response = &document["components"]["responses"]["MinimalProblem"];
+        assert!(response.get("headers").is_none());
+        assert_eq!(
+            response["content"][PROBLEM_CONTENT_TYPE]["schema"]["$ref"],
+            format!("{SCHEMA_REF_PREFIX}MinimalProblem")
+        );
+        let schema = &document["components"]["schemas"]["MinimalProblem"];
+        assert_eq!(
+            schema["required"],
+            json!(["type", "title", "status", "detail", "code"])
+        );
+        let properties = schema["properties"].as_object().expect("properties");
+        assert_eq!(
+            properties.keys().collect::<Vec<_>>(),
+            ["type", "title", "status", "detail", "code"]
+        );
+        assert_eq!(
+            schema["properties"]["code"],
+            document["components"]["schemas"]["Problem"]["properties"]["code"]
+        );
+        assert_refs_resolve(&document);
     }
 
     #[test]
@@ -753,7 +937,7 @@ mod tests {
         }))
         .expect("schema");
         let tool = Tool::new("probe", "A probe.", Arc::new(schema));
-        let document = document(&[tool], true);
+        let document = document(&[tool]);
         assert!(
             document
                 .pointer("/components/schemas/probe.input.Item")
@@ -767,16 +951,16 @@ mod tests {
         assert_refs_resolve(&document);
     }
 
-    fn enabled_document(secured: bool) -> (Value, ScratchDir) {
+    fn enabled_document() -> (Value, ScratchDir) {
         let scratch = ScratchDir::new("openapi-routes");
         let settings = test_settings(&scratch, &[], false);
         let tools = crate::tools::definitions(&settings).expect("definitions");
-        (document(&tools, secured), scratch)
+        (document(&tools), scratch)
     }
 
     #[test]
     fn the_document_lists_every_route_the_server_answers() {
-        let (document, _scratch) = enabled_document(true);
+        let (document, _scratch) = enabled_document();
         let paths = &document["paths"];
         for path in ["/healthz", "/startupz", "/readyz", "/metrics"] {
             assert!(paths[path]["get"].is_object(), "{path}");
@@ -801,7 +985,7 @@ mod tests {
 
     #[test]
     fn a_tool_with_required_arguments_requires_its_body() {
-        let (document, _scratch) = enabled_document(true);
+        let (document, _scratch) = enabled_document();
         let paths = &document["paths"];
         assert_eq!(paths["/v1/search"]["post"]["requestBody"]["required"], true);
         assert_eq!(paths["/v1/usage"]["post"]["requestBody"]["required"], false);
@@ -814,7 +998,7 @@ mod tests {
 
     #[test]
     fn every_status_carries_its_own_description() {
-        let (document, _scratch) = enabled_document(true);
+        let (document, _scratch) = enabled_document();
         let responses = document["paths"]["/v1/search"]["post"]["responses"]
             .as_object()
             .expect("responses");
@@ -838,7 +1022,7 @@ mod tests {
 
     #[test]
     fn the_tool_list_is_described_as_data_with_a_count() {
-        let (document, _scratch) = enabled_document(true);
+        let (document, _scratch) = enabled_document();
         let schema = &document["paths"][TOOLS_PATH]["get"]["responses"]["200"]["content"]["application/json"]
             ["schema"];
         assert_eq!(schema["required"], json!(["data", "meta"]));
@@ -868,16 +1052,77 @@ mod tests {
     }
 
     #[test]
-    fn the_security_follows_the_auth_mode() {
-        let (secured, _scratch) = enabled_document(true);
-        assert_eq!(secured["security"], json!([{ "bearerAuth": [] }]));
-        let (open, _scratch) = enabled_document(false);
-        assert_eq!(open["security"], json!([]));
+    fn every_route_but_the_probes_requires_the_bearer_token() {
+        let (document, _scratch) = enabled_document();
+        assert_eq!(document["security"], json!([{ "bearerAuth": [] }]));
+        let scheme = &document["components"]["securitySchemes"]["bearerAuth"]["description"];
+        assert!(!scheme.to_string().contains("require_token"), "{scheme}");
+    }
+
+    #[test]
+    fn the_task_routes_document_the_task_and_every_answer() {
+        let (document, _scratch) = enabled_document();
+        let read = &document["paths"][TASK_PATH]["get"];
+        assert_eq!(read["parameters"][0]["name"], "taskId");
+        assert_eq!(read["parameters"][0]["in"], "path");
+        assert_eq!(read["parameters"][0]["schema"]["type"], "string");
+        assert!(read.get("security").is_none(), "{read}");
+        let cancel = &document["paths"][TASK_CANCEL_PATH]["post"];
+        let read_statuses = ["200", "401", "404", "405", "429", "503"];
+        let cancel_statuses = ["200", "202", "401", "404", "405", "422", "429", "503"];
+        for status in read_statuses {
+            assert!(read["responses"][status].is_object(), "{status}");
+        }
+        for status in cancel_statuses {
+            assert!(cancel["responses"][status].is_object(), "{status}");
+        }
+        assert!(
+            read["responses"]["404"]["description"]
+                .as_str()
+                .is_some_and(|text| text.contains(code::BAD_REQUEST)),
+            "{read}"
+        );
+        assert_eq!(
+            cancel["responses"]["202"]["headers"]["Location"]["required"],
+            true
+        );
+        assert_eq!(
+            read["responses"]["200"]["content"]["application/json"]["schema"]["$ref"],
+            format!("{SCHEMA_REF_PREFIX}Task")
+        );
+        let task = &document["components"]["schemas"]["Task"];
+        assert_eq!(task["properties"]["status"]["type"], "string");
+        assert!(task["properties"]["status"].get("enum").is_none());
+        let status = task["properties"]["status"]["description"]
+            .as_str()
+            .expect("status description");
+        for stage in TaskStage::ALL.map(TaskStage::as_str) {
+            assert!(status.contains(stage), "{status}");
+        }
+        assert_eq!(
+            task["properties"]["error"]["$ref"],
+            format!("{SCHEMA_REF_PREFIX}Problem")
+        );
+        assert_refs_resolve(&document);
+    }
+
+    #[test]
+    fn a_reused_run_once_key_and_a_refused_argument_share_the_422_description() {
+        let (document, _scratch) = enabled_document();
+        let responses = &document["paths"]["/v1/search"]["post"]["responses"];
+        let unprocessable = responses["422"]["description"].as_str().expect("422");
+        assert!(unprocessable.contains(code::BAD_REQUEST), "{unprocessable}");
+        assert!(
+            unprocessable.contains(code::RUN_ONCE_KEY_REUSED),
+            "{unprocessable}"
+        );
+        let conflict = responses["409"]["description"].as_str().expect("409");
+        assert!(!conflict.contains(code::RUN_ONCE_KEY_REUSED), "{conflict}");
     }
 
     #[test]
     fn the_problem_schema_names_the_upstream_status_and_the_wait_before_a_next_call() {
-        let (document, _scratch) = enabled_document(true);
+        let (document, _scratch) = enabled_document();
         let problem = &document["components"]["schemas"]["Problem"];
         assert_eq!(problem["properties"]["upstreamStatus"]["type"], "integer");
         assert_eq!(
@@ -890,7 +1135,7 @@ mod tests {
 
     #[test]
     fn search_carries_its_request_example() {
-        let (document, _scratch) = enabled_document(true);
+        let (document, _scratch) = enabled_document();
         let body = &document["paths"]["/v1/search"]["post"]["requestBody"];
         let example = &body["content"]["application/json"]["example"];
         assert!(example.is_object(), "{example}");
@@ -901,7 +1146,7 @@ mod tests {
 
     #[test]
     fn the_free_lookups_list_their_query_parameters() {
-        let (document, _scratch) = enabled_document(true);
+        let (document, _scratch) = enabled_document();
         let locations = document["paths"]["/v1/locations"]["get"]["parameters"]
             .as_array()
             .expect("locations parameters");

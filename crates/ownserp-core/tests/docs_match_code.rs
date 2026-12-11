@@ -168,7 +168,6 @@ fn a_tuning_setting_has_a_profile_key_and_no_variable_once_its_variable_is_remov
         "default_freshness",
         "auto_resolve_links",
         "request_timeout_secs",
-        "require_token",
     ];
     let rows = setting_rows();
     let old_names: Vec<String> = tuning

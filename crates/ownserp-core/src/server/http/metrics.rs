@@ -11,11 +11,13 @@ use axum::response::{IntoResponse, Response};
 use serde_json::{Map, Value, json};
 
 use super::auth::{Caller, current_view};
-use super::{HttpState, LogLimiter, full_path, readiness_problem, refusal, request_id_of};
+use super::readiness::readiness_problem;
+use super::{HttpState, LogLimiter, full_path, refusal, request_id_of};
 use crate::error::{Error, Result, code};
 use crate::ledger::{BudgetView, Ledger, ReservationState, Totals};
-use crate::server::{lock, rest};
-use crate::token_store::TokenStatus;
+use crate::server::rest;
+use crate::sync::lock;
+use crate::token_store::{StoreView, TokenStatus};
 
 const BUDGET_VIEW_LOG: Duration = Duration::from_secs(60);
 const LEDGER_REUSE: Duration = Duration::from_secs(1);
@@ -270,25 +272,37 @@ impl HttpMetrics {
 fn route_label(path: &str) -> String {
     let unknown = || format!("{}/unknown", rest::REST_PREFIX);
     match path {
-        "/healthz"
-        | "/startupz"
-        | "/readyz"
-        | "/metrics"
+        rest::HEALTHZ_PATH
+        | rest::STARTUPZ_PATH
+        | rest::READYZ_PATH
+        | rest::METRICS_PATH
         | rest::TOOLS_PATH
         | rest::OPENAPI_PATH
         | rest::CAPABILITIES_PATH
         | rest::SKILL_PATH => path.to_owned(),
         rest::REST_PREFIX => unknown(),
         _ if names_one_tool(path) => rest::TOOL_PATH.to_owned(),
-        _ => match path
-            .strip_prefix(rest::REST_PREFIX)
-            .and_then(|rest| rest.strip_prefix('/'))
-        {
-            Some(name) => {
-                crate::tools::specs::find(name).map_or_else(unknown, |spec| spec.rest_path())
+        _ => {
+            let name = path
+                .strip_prefix(rest::REST_PREFIX)
+                .and_then(|tail| tail.strip_prefix('/'));
+            match (task_label(path), name) {
+                (Some(label), _) => label.to_owned(),
+                (None, Some(name)) => {
+                    crate::tools::specs::find(name).map_or_else(unknown, |spec| spec.rest_path())
+                }
+                (None, None) => "mcp".to_owned(),
             }
-            None => "mcp".to_owned(),
-        },
+        }
+    }
+}
+
+fn task_label(path: &str) -> Option<&'static str> {
+    let tail = path.strip_prefix(rest::TASK_PATH.strip_suffix("{taskId}")?)?;
+    match tail.split_once('/') {
+        None if !tail.is_empty() => Some(rest::TASK_PATH),
+        Some((id, "cancel")) if !id.is_empty() => Some(rest::TASK_CANCEL_PATH),
+        _ => None,
     }
 }
 
@@ -343,9 +357,13 @@ pub(super) async fn metrics_handler(State(state): State<HttpState>, request: Req
         }),
     );
     body.extend(state.http_metrics.to_json());
-    let token_store = token_store_metrics(&state).await;
+    let view = current_view(&state.credentials, state.clock.now()).await;
     if let Some(Value::Object(auth)) = body.get_mut("auth") {
-        auth.insert("tokenStore".to_owned(), token_store);
+        auth.insert(
+            "usableTokens".to_owned(),
+            json!(state.credentials.usable_count(view.as_ref())),
+        );
+        auth.insert("tokenStore".to_owned(), token_store_metrics(view.as_ref()));
     }
     body.insert("callerPolicy".to_owned(), caller_policy_metrics(&state));
     let problem = readiness_problem(&state).await;
@@ -369,14 +387,15 @@ fn caller_policy_metrics(state: &HttpState) -> Value {
     })
 }
 
-async fn token_store_metrics(state: &HttpState) -> Value {
-    let Some(view) = current_view(&state.credentials, state.clock.now()).await else {
+fn token_store_metrics(view: Option<&StoreView>) -> Value {
+    let Some(view) = view else {
         return Value::Null;
     };
     json!({
         "tokens": view.store.tokens().len(),
         "reloadFailing": view.reload_failing,
         "storeTokensRefused": view.refuse_store_tokens,
+        "usableTokens": view.usable_store_tokens,
         "lastGoodAgeSecs": view.last_good_age.map(|age| age.as_secs()),
     })
 }
@@ -548,9 +567,14 @@ mod tests {
     use std::sync::Arc;
     use tower::ServiceExt;
 
+    const TWO_CALLERS: (&str, &str) = (
+        "OWNSERP_BEARER_TOKENS",
+        "alpha:alpha-token-0918273645akblcmdneofpgqhr,beta:beta-token-0918273645akblcmdneofpgqhri",
+    );
+
     fn clocked_metrics(scratch: &ScratchDir) -> (Router, ManualClock, Arc<HttpMetrics>) {
         let clock = ManualClock::new();
-        let mut state = state(scratch, &[]);
+        let mut state = state(scratch, &[("alpha", ALPHA)]);
         state.clock = clock.clock();
         let http_metrics = Arc::clone(&state.http_metrics);
         let router = Router::new()
@@ -562,7 +586,7 @@ mod tests {
     async fn read_metrics(router: &Router) -> Value {
         let response = router
             .clone()
-            .oneshot(get_with("/metrics", None))
+            .oneshot(get_with("/metrics", Some(ALPHA)))
             .await
             .expect("response");
         json_of(response).await
@@ -621,6 +645,17 @@ mod tests {
         assert_eq!(route_label("/v1/a/b"), "/v1/unknown");
         assert_eq!(route_label("/mcp"), "mcp");
         assert_eq!(route_label("/anything"), "mcp");
+        assert_eq!(route_label("/v1x"), "mcp");
+        assert_eq!(route_label("/v1/tasks/abc123"), rest::TASK_PATH);
+        assert_eq!(route_label("/v1/tasks/def456"), rest::TASK_PATH);
+        assert_eq!(
+            route_label("/v1/tasks/abc123/cancel"),
+            rest::TASK_CANCEL_PATH
+        );
+        assert_eq!(route_label("/v1/tasks/"), "/v1/unknown");
+        assert_eq!(route_label("/v1/tasks//cancel"), "/v1/unknown");
+        assert_eq!(route_label("/v1/tasks/abc123/other"), "/v1/unknown");
+        assert_eq!(route_label("/v1/tasks/a/b/cancel"), "/v1/unknown");
     }
 
     #[test]
@@ -636,14 +671,7 @@ mod tests {
     #[tokio::test]
     async fn callers_are_counted_by_name_and_mcp_tool_calls_are_seen() {
         let scratch = ScratchDir::new("callers");
-        let (router, _) = full_app(
-            &scratch,
-            &[(
-                "OWNSERP_BEARER_TOKENS",
-                "alpha:alpha-token-0918273645akblcmdneofpgqhr,beta:beta-token-0918273645akblcmdneofpgqhri",
-            )],
-            MAX_CONCURRENT_REQUESTS,
-        );
+        let (router, _) = full_app(&scratch, &[TWO_CALLERS], MAX_CONCURRENT_REQUESTS);
         let usage = router
             .clone()
             .oneshot(get_with("/v1/usage", Some(ALPHA)))
@@ -687,6 +715,7 @@ mod tests {
         assert!(body["ledger"].get("budgetRemaining").is_none());
         assert_eq!(body["readiness"]["ready"], false);
         assert!(body["auth"]["tokenStore"].is_null(), "{body}");
+        assert_eq!(body["auth"]["usableTokens"], 2, "{body}");
         for member in ["calls", "errors", "inflight", "byTool"] {
             assert!(body.get(member).is_some(), "{member}");
         }
@@ -738,6 +767,8 @@ mod tests {
         assert_eq!(store["storeTokensRefused"], false, "{body}");
         assert!(store["lastGoodAgeSecs"].is_null(), "{body}");
         assert_eq!(store["tokens"], 0, "{body}");
+        assert_eq!(store["usableTokens"], 0, "{body}");
+        assert_eq!(body["auth"]["usableTokens"], 1, "{body}");
         assert!(!body.to_string().contains("tokens.json"), "{body}");
     }
 
@@ -745,9 +776,9 @@ mod tests {
     async fn the_budget_left_is_reported_when_a_budget_is_set() {
         let scratch = ScratchDir::new("budget-left");
         std::fs::write(scratch.profile(), "session_budget_credits = 40\n").expect("profile");
-        let (router, _) = full_app(&scratch, &[], MAX_CONCURRENT_REQUESTS);
+        let (router, _) = full_app(&scratch, &[TWO_CALLERS], MAX_CONCURRENT_REQUESTS);
         let metrics = router
-            .oneshot(get_with("/metrics", None))
+            .oneshot(get_with("/metrics", Some(ALPHA)))
             .await
             .expect("response");
         let body = json_of(metrics).await;
@@ -760,14 +791,14 @@ mod tests {
     async fn the_budget_left_counts_claims_held_by_other_processes() {
         let scratch = ScratchDir::new("budget-left-elsewhere");
         std::fs::write(scratch.profile(), "session_budget_credits = 40\n").expect("profile");
-        let (router, _) = full_app(&scratch, &[], MAX_CONCURRENT_REQUESTS);
+        let (router, _) = full_app(&scratch, &[TWO_CALLERS], MAX_CONCURRENT_REQUESTS);
         let path = crate::ledger::ledger_file_path(scratch.path());
         let other = Ledger::open(&path).expect("another handle");
         let held = other
             .reserve(crate::Credits::new(15), crate::Credits::new(40))
             .expect("reservation elsewhere");
         let metrics = router
-            .oneshot(get_with("/metrics", None))
+            .oneshot(get_with("/metrics", Some(ALPHA)))
             .await
             .expect("response");
         let body = json_of(metrics).await;
@@ -800,11 +831,11 @@ mod tests {
     #[tokio::test]
     async fn a_damaged_reservation_file_shows_in_the_ledger_metrics() {
         let scratch = ScratchDir::new("metrics-damaged-board");
-        let (router, _) = full_app(&scratch, &[], MAX_CONCURRENT_REQUESTS);
+        let (router, _) = full_app(&scratch, &[TWO_CALLERS], MAX_CONCURRENT_REQUESTS);
         let board = scratch.path().join("calls.reservations.jsonl");
         std::fs::write(&board, b"{not a record}\n").expect("damage");
         let metrics = router
-            .oneshot(get_with("/metrics", None))
+            .oneshot(get_with("/metrics", Some(ALPHA)))
             .await
             .expect("response");
         let body = json_of(metrics).await;
@@ -886,10 +917,10 @@ mod tests {
     #[tokio::test]
     async fn the_caller_policy_block_is_null_without_a_policy_source() {
         let scratch = ScratchDir::new("metrics-no-policy");
-        let (router, _) = full_app(&scratch, &[], MAX_CONCURRENT_REQUESTS);
+        let (router, _) = full_app(&scratch, &[TWO_CALLERS], MAX_CONCURRENT_REQUESTS);
         let body = json_of(
             router
-                .oneshot(get_with("/metrics", None))
+                .oneshot(get_with("/metrics", Some(ALPHA)))
                 .await
                 .expect("response"),
         )

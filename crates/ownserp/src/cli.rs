@@ -6,9 +6,8 @@ use clap::error::ErrorKind;
 use clap::{ArgMatches, Args, CommandFactory, FromArgMatches, Parser, Subcommand};
 use ownserp_core::{EvalThresholds, Overrides, PackTier};
 
-pub(crate) const PROFILE_HELP: &str = "Path to a TOML profile file";
-pub(crate) const LEDGER_DIR_HELP: &str = "Directory that holds the call ledger";
-pub(crate) const JSON_HELP: &str = "Print one JSON document instead of text";
+use crate::help_text::{JSON_HELP, LEDGER_DIR_HELP, PROFILE_HELP};
+
 const LEDGER_FILE_HELP: &str = "Ledger file, defaulting to calls.jsonl in the ledger directory";
 const YES_HELP: &str = "Confirm the removal; without this flag nothing is removed";
 const TOKEN_STORE_HELP: &str = "Token store file, defaulting to tokens.json in the config directory; OWNSERP_TOKEN_STORE and the token_store profile key set the same";
@@ -184,7 +183,7 @@ pub(crate) enum Command {
     #[command(
         about = "List every enabled tool with its flags, value types, REST route, price, and input schema"
     )]
-    Tools(ToolsArgs),
+    Tools(crate::tool::ToolsArgs),
     #[command(
         about = "Score search quality against a golden file of queries and expected results",
         long_about = "Score search quality against a golden file of queries and expected results. Every case is a paid call that is reserved against the budget and written to the ledger like a tool command. The command refuses to start when the credits the cases plan pass --max-credits, and exits 1 when a threshold is missed."
@@ -258,14 +257,6 @@ impl PathArgs {
         overrides.ledger_dir = self.ledger_dir;
         overrides
     }
-}
-
-#[derive(Debug, Args)]
-pub(crate) struct ToolsArgs {
-    #[arg(long, value_name = "PATH", help = PROFILE_HELP)]
-    pub(crate) profile: Option<PathBuf>,
-    #[arg(long, help = JSON_HELP)]
-    pub(crate) json: bool,
 }
 
 fn parse_rate(raw: &str) -> Result<f64, String> {

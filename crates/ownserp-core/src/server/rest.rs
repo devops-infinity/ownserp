@@ -1,22 +1,26 @@
 use axum::Json;
 use axum::Router;
-use axum::body::Bytes;
 use axum::extract::rejection::PathRejection;
-use axum::extract::{DefaultBodyLimit, FromRequest, OriginalUri, Path, Request, State};
-use axum::http::header::{
-    ACCEPT, ACCEPT_ENCODING, ALLOW, CONTENT_ENCODING, CONTENT_LENGTH, CONTENT_TYPE, RETRY_AFTER,
-    VARY,
-};
-use axum::http::{HeaderMap, HeaderValue, Method, StatusCode};
+use axum::extract::{OriginalUri, Path, Request, State};
+use axum::http::header::{ALLOW, CONTENT_TYPE, LOCATION, RETRY_AFTER, VARY};
+use axum::http::{HeaderValue, Method, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::any;
-use rmcp::model::{CallToolResult, JsonObject, Tool};
+use rmcp::model::{CallToolResult, Tool};
 use serde_json::{Map, Value, json};
 use std::time::Instant;
 use tokio_util::sync::CancellationToken;
 
-use super::http::{BODY_DEADLINE_SECS, Caller, HttpState, MAX_BODY_BYTES, request_id_of};
+use super::OwnserpHandler;
+use super::http::{Caller, HttpState, MAX_BODY_BYTES, request_id_of};
 use super::openapi;
+use super::rest_arguments::{QUERY_REMEDY, query_arguments, read_arguments, read_limited_body};
+use super::rest_negotiation::{MARKDOWN_CONTENT_TYPE, Representation, negotiate, not_acceptable};
+use super::rest_problem::{
+    problem, problem_document, problem_with_errors, problem_with_status, refused_request,
+    request_title, status_of,
+};
+use super::tasks::{CancelEffect, TaskOutcome, TaskSnapshot, TaskStage};
 use crate::APP_NAME;
 use crate::audit::{AuditEntry, CallIdentity};
 use crate::error::{Error, code};
@@ -32,30 +36,21 @@ pub(super) const TOOL_PATH: &str = "/v1/tools/{name}";
 pub(super) const OPENAPI_PATH: &str = "/v1/openapi.json";
 pub(super) const CAPABILITIES_PATH: &str = "/v1/capabilities";
 pub(super) const SKILL_PATH: &str = "/v1/skill";
+pub(super) const TASK_PATH: &str = "/v1/tasks/{taskId}";
+pub(super) const TASK_CANCEL_PATH: &str = "/v1/tasks/{taskId}/cancel";
+pub(super) const HEALTHZ_PATH: &str = "/healthz";
+pub(super) const STARTUPZ_PATH: &str = "/startupz";
+pub(super) const READYZ_PATH: &str = "/readyz";
 pub(super) const METRICS_PATH: &str = "/metrics";
 pub(super) const MCP_PATH: &str = "/mcp";
-const PROBE_PATHS: [&str; 3] = ["/healthz", "/startupz", "/readyz"];
+const PROBE_PATHS: [&str; 3] = [HEALTHZ_PATH, STARTUPZ_PATH, READYZ_PATH];
 // Nesting under the prefix does not match its trailing-slash form, so the outer router names it.
 pub(super) const REST_ROOT_SLASH_PATH: &str = "/v1/";
-pub(super) const PROBLEM_TYPE_PREFIX: &str = "tag:DevOps,2026:ownserp:";
-pub(super) const PROBLEM_CONTENT_TYPE: &str = "application/problem+json";
-const INSTANCE_PREFIX: &str = "urn:uuid:";
-const MARKDOWN_CONTENT_TYPE: &str = "text/markdown; charset=utf-8";
-const PLAIN_CONTENT_TYPE: &str = "text/plain; charset=utf-8";
-const CODE_PREFIX: &str = "ownserp.";
-const FALLBACK_CODE: &str = code::INTERNAL_ERROR;
-const DEFAULT_RETRY_SECS: u64 = 1;
-const FULL_QUALITY: u16 = 1000;
 const TOOL_LIST_REMEDY: &str = "GET /v1/tools lists every tool route this server answers.";
-const BODY_REMEDY: &str = "Send the tool arguments as an uncompressed JSON object with Content-Type: application/json, or send no body to call a tool with no arguments.";
-const JSON_BODY_REMEDY: &str = "Send the tool arguments as one complete JSON object, such as {\"q\": \"apple\"}, with Content-Type: application/json, or send no body to call a tool with no arguments.";
-const QUERY_REMEDY: &str = "Fix the query parameter that errors names and send the request again; GET /v1/tools/{name} lists each parameter and its type.";
 const ARGUMENT_REMEDY: &str = "Fix the field that errors names and send the request again; GET /v1/tools/{name} lists each argument, its type, and its bounds.";
-const BODY_TIMEOUT_REMEDY: &str = "Send the whole request body within 30 seconds of the request start; the server cuts off a body that is still arriving then. Send it again over a faster connection, or send a smaller body.";
-const BROKEN_BODY_REMEDY: &str = "Send one complete JSON body whose length matches its Content-Length header, or whose chunked encoding ends with its last chunk, and send the request again.";
-const BODY_SIZE_REMEDY: &str =
-    "Send a body of at most 1048576 bytes: lower num, or split a batch into several calls.";
-const ACCEPT_REMEDY: &str = "Send Accept: application/json for the structured result, or text/markdown or text/plain for its text summary; leave Accept out to get JSON.";
+const CANCEL_BODY_REMEDY: &str =
+    "Send POST /v1/tasks/{taskId}/cancel with no body or with {}; the route takes no arguments.";
+const TASK_RETRY_SECS: u64 = 2;
 
 pub(super) const STATUS_TABLE: &[(&str, StatusCode, &str)] = &[
     (code::BAD_REQUEST, StatusCode::BAD_REQUEST, "Bad request"),
@@ -80,7 +75,7 @@ pub(super) const STATUS_TABLE: &[(&str, StatusCode, &str)] = &[
     ),
     (
         code::RUN_ONCE_KEY_REUSED,
-        StatusCode::CONFLICT,
+        StatusCode::UNPROCESSABLE_ENTITY,
         "Run-once key reused",
     ),
     (
@@ -183,92 +178,6 @@ pub(super) fn status_for(code: &str) -> Option<(StatusCode, &'static str)> {
         .map(|(_, status, title)| (*status, *title))
 }
 
-pub(super) fn problem(error: &Value, instance: Option<&str>) -> Response {
-    let code = error
-        .get("code")
-        .and_then(Value::as_str)
-        .unwrap_or(FALLBACK_CODE);
-    let (status, title) =
-        status_for(code).unwrap_or((StatusCode::INTERNAL_SERVER_ERROR, "Internal error"));
-    problem_with_status(status, title, error, instance)
-}
-
-pub(super) fn problem_with_status(
-    status: StatusCode,
-    title: &str,
-    error: &Value,
-    instance: Option<&str>,
-) -> Response {
-    let mut body = problem_body(status, title, error, instance);
-    let retry_after = retry_after_secs(status, &body);
-    if let (Some(seconds), Value::Object(members)) = (retry_after, &mut body) {
-        members.insert("retryAfterSecs".to_owned(), json!(seconds));
-    }
-    let mut response = (status, Json(body)).into_response();
-    response
-        .headers_mut()
-        .insert(CONTENT_TYPE, HeaderValue::from_static(PROBLEM_CONTENT_TYPE));
-    if let Some(seconds) = retry_after {
-        response
-            .headers_mut()
-            .insert(RETRY_AFTER, HeaderValue::from(seconds));
-    }
-    response
-}
-
-fn retry_after_secs(status: StatusCode, body: &Value) -> Option<u64> {
-    let known = body.get("retryAfterSecs").and_then(Value::as_u64);
-    let waits = matches!(
-        status,
-        StatusCode::TOO_MANY_REQUESTS | StatusCode::SERVICE_UNAVAILABLE
-    ) && body.get("isRetryable").and_then(Value::as_bool) == Some(true);
-    if !waits {
-        return known;
-    }
-    Some(known.unwrap_or(DEFAULT_RETRY_SECS))
-}
-
-pub(super) fn problem_body(
-    status: StatusCode,
-    title: &str,
-    error: &Value,
-    instance: Option<&str>,
-) -> Value {
-    let members = error.as_object().cloned().unwrap_or_default();
-    let code = members
-        .get("code")
-        .and_then(Value::as_str)
-        .unwrap_or(FALLBACK_CODE)
-        .to_owned();
-    let detail = members
-        .get("message")
-        .and_then(Value::as_str)
-        .unwrap_or(title)
-        .to_owned();
-    let mut body = Map::new();
-    body.insert(
-        "type".to_owned(),
-        json!(format!(
-            "{PROBLEM_TYPE_PREFIX}{}",
-            code.strip_prefix(CODE_PREFIX).unwrap_or(&code)
-        )),
-    );
-    body.insert("title".to_owned(), json!(title));
-    body.insert("status".to_owned(), json!(status.as_u16()));
-    body.insert("detail".to_owned(), json!(detail));
-    if let Some(instance) = instance {
-        body.insert(
-            "instance".to_owned(),
-            json!(format!("{INSTANCE_PREFIX}{instance}")),
-        );
-    }
-    body.insert("code".to_owned(), json!(code));
-    for (key, value) in members {
-        body.entry(key).or_insert(value);
-    }
-    Value::Object(body)
-}
-
 pub(super) fn takes_query(name: &str) -> bool {
     specs::find(name)
         .is_some_and(|spec| matches!(spec.kind, ToolKind::Locations | ToolKind::Resolve))
@@ -311,6 +220,8 @@ pub(super) fn router() -> Router<HttpState> {
         .route(nested(OPENAPI_PATH), any(openapi_document))
         .route(nested(CAPABILITIES_PATH), any(capabilities))
         .route(nested(SKILL_PATH), any(skill_document))
+        .route(nested(TASK_PATH), any(read_task))
+        .route(nested(TASK_CANCEL_PATH), any(cancel_task))
         .route("/{tool}", any(dispatch))
         .fallback(no_route)
 }
@@ -322,39 +233,6 @@ fn bad_request(status: StatusCode, message: String, instance: Option<&str>) -> R
         &Error::InvalidArgs(message).to_json(),
         instance,
     )
-}
-
-fn refused_request(
-    status: StatusCode,
-    message: String,
-    remedy: &'static str,
-    instance: Option<&str>,
-) -> Response {
-    problem_with_status(
-        status,
-        request_title(status),
-        &Error::Refused {
-            code: code::BAD_REQUEST,
-            message,
-            remedy,
-        }
-        .to_json(),
-        instance,
-    )
-}
-
-pub(super) fn request_title(status: StatusCode) -> &'static str {
-    match status {
-        StatusCode::NOT_FOUND => "Not found",
-        StatusCode::METHOD_NOT_ALLOWED => "Method not allowed",
-        StatusCode::NOT_ACCEPTABLE => "Not acceptable",
-        StatusCode::REQUEST_TIMEOUT => "Request timeout",
-        StatusCode::PAYLOAD_TOO_LARGE => "Payload too large",
-        StatusCode::UNSUPPORTED_MEDIA_TYPE => "Unsupported media type",
-        StatusCode::UNPROCESSABLE_ENTITY => "Unprocessable content",
-        StatusCode::REQUEST_HEADER_FIELDS_TOO_LARGE => "Request header fields too large",
-        _ => "Bad request",
-    }
 }
 
 pub(super) fn method_refused(allow: &'static str, instance: Option<&str>) -> Response {
@@ -432,26 +310,40 @@ async fn describe_tool(
     let Ok(Path(name)) = name else {
         return no_route(request).await;
     };
-    match state
+    let caller = caller_of(&request);
+    if let Some(tool) = state
         .handler
-        .tools_for(caller_of(&request))
+        .tools_for(caller)
         .iter()
         .find(|tool| tool.name == name.as_str())
     {
-        Some(tool) => (StatusCode::OK, Json(tool_entry(tool))).into_response(),
-        None => problem(
-            &Error::Refused {
-                code: code::TOOL_NOT_FOUND,
-                message: format!(
-                    "no enabled tool is named {}",
-                    crate::text::tool_label(&name)
-                ),
-                remedy: TOOL_LIST_REMEDY,
-            }
-            .to_json(),
-            request_id_of(&request).as_deref(),
-        ),
+        return (StatusCode::OK, Json(tool_entry(tool))).into_response();
     }
+    let refusal =
+        policy_refusal(&state.handler, caller, &name).unwrap_or_else(|| unknown_tool(&name));
+    problem(&refusal.to_json(), request_id_of(&request).as_deref())
+}
+
+fn unknown_tool(name: &str) -> Error {
+    Error::Refused {
+        code: code::TOOL_NOT_FOUND,
+        message: format!("no enabled tool is named {}", crate::text::tool_label(name)),
+        remedy: TOOL_LIST_REMEDY,
+    }
+}
+
+fn policy_refusal(handler: &OwnserpHandler, caller: Option<&str>, tool: &str) -> Option<Error> {
+    if !handler.tools().iter().any(|known| known.name == tool) {
+        return None;
+    }
+    if let Some(refused) = handler.callers.tool_refusal(caller, tool) {
+        return Some(refused);
+    }
+    let worst = handler.callers.credits_to_hold(caller, tool, None);
+    handler
+        .callers
+        .check_admit(caller, tool, worst, Instant::now())
+        .err()
 }
 
 async fn openapi_document(State(state): State<HttpState>, request: Request) -> Response {
@@ -459,7 +351,7 @@ async fn openapi_document(State(state): State<HttpState>, request: Request) -> R
         return method_refused("GET, HEAD", request_id_of(&request).as_deref());
     }
     let tools = state.handler.tools_for(caller_of(&request));
-    let document = openapi::document(&tools, state.requires_token().await);
+    let document = openapi::document(&tools);
     (StatusCode::OK, Json(document)).into_response()
 }
 
@@ -468,15 +360,11 @@ async fn capabilities(State(state): State<HttpState>, request: Request) -> Respo
         return method_refused("GET, HEAD", request_id_of(&request).as_deref());
     }
     let tools = state.handler.tools_for(caller_of(&request));
-    let bearer_required = state.requires_token().await;
-    (
-        StatusCode::OK,
-        Json(capabilities_body(&state, &tools, bearer_required)),
-    )
-        .into_response()
+    let body = capabilities_body(&state, &tools);
+    (StatusCode::OK, Json(body)).into_response()
 }
 
-fn capabilities_body(state: &HttpState, tools: &[Tool], bearer_required: bool) -> Value {
+fn capabilities_body(state: &HttpState, tools: &[Tool]) -> Value {
     let settings = &state.handler.context.settings;
     let prices: Map<String, Value> = tools
         .iter()
@@ -493,7 +381,7 @@ fn capabilities_body(state: &HttpState, tools: &[Tool], bearer_required: bool) -
             "maxBodyBytes": MAX_BODY_BYTES,
         },
         "argumentBounds": argument_bounds(),
-        "auth": { "bearerRequired": bearer_required },
+        "auth": { "bearerRequired": true },
         "routes": route_map(tools),
     })
 }
@@ -535,6 +423,8 @@ fn route_map(tools: &[Tool]) -> Vec<Value> {
     ] {
         routes.push(route(path, READ, true));
     }
+    routes.push(route(TASK_PATH, READ, true));
+    routes.push(route(TASK_CANCEL_PATH, &["POST"], true));
     for tool in tools {
         let name = tool.name.as_ref();
         routes.push(route(&rest_path(name), tool_methods(name), true));
@@ -554,6 +444,153 @@ async fn skill_document(request: Request) -> Response {
         .into_response()
 }
 
+async fn read_task(
+    State(state): State<HttpState>,
+    task_id: Result<Path<String>, PathRejection>,
+    request: Request,
+) -> Response {
+    let instance = request_id_of(&request);
+    if !is_read(request.method()) {
+        return method_refused("GET, HEAD", instance.as_deref());
+    }
+    let Ok(Path(task_id)) = task_id else {
+        return no_route(request).await;
+    };
+    let caller = request.extensions().get::<Caller>().cloned();
+    match state
+        .handler
+        .task_snapshot(caller.as_ref().map(Caller::name), &task_id)
+        .await
+    {
+        Ok(snapshot) => {
+            let waits = matches!(snapshot.status, TaskStage::Working);
+            task_answer(StatusCode::OK, snapshot, waits, instance.as_deref())
+        }
+        Err(error) => task_refusal(&error, instance.as_deref()),
+    }
+}
+
+async fn cancel_task(
+    State(state): State<HttpState>,
+    task_id: Result<Path<String>, PathRejection>,
+    request: Request,
+) -> Response {
+    let instance = request_id_of(&request);
+    if *request.method() != Method::POST {
+        return method_refused("POST", instance.as_deref());
+    }
+    let Ok(Path(task_id)) = task_id else {
+        return no_route(request).await;
+    };
+    let caller = request.extensions().get::<Caller>().cloned();
+    match read_limited_body(request).await {
+        Ok(body) if is_empty_cancel_body(&body) => {}
+        Ok(_) => {
+            return refused_request(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "the cancel route takes no arguments; send no body or {}".to_owned(),
+                CANCEL_BODY_REMEDY,
+                instance.as_deref(),
+            );
+        }
+        Err(refusal) => return refusal.respond(instance.as_deref()),
+    }
+    match state
+        .handler
+        .cancel_task_for(caller.as_ref().map(Caller::name), &task_id)
+        .await
+    {
+        Ok((CancelEffect::WasWorking, snapshot)) => {
+            let location = format!("{REST_PREFIX}/tasks/{}", snapshot.task_id);
+            let mut response =
+                task_answer(StatusCode::ACCEPTED, snapshot, true, instance.as_deref());
+            if let Ok(location) = HeaderValue::from_str(&location) {
+                response.headers_mut().insert(LOCATION, location);
+            }
+            response
+        }
+        Ok((CancelEffect::AlreadyEnded, snapshot)) => {
+            task_answer(StatusCode::OK, snapshot, false, instance.as_deref())
+        }
+        Err(error) => task_refusal(&error, instance.as_deref()),
+    }
+}
+
+fn is_empty_cancel_body(body: &[u8]) -> bool {
+    body.iter().all(u8::is_ascii_whitespace)
+        || serde_json::from_slice::<Value>(body)
+            .is_ok_and(|value| value.as_object().is_some_and(Map::is_empty))
+}
+
+fn task_answer(
+    status: StatusCode,
+    snapshot: TaskSnapshot,
+    waits: bool,
+    instance: Option<&str>,
+) -> Response {
+    let mut response = (status, Json(task_body(snapshot, instance))).into_response();
+    if waits {
+        response
+            .headers_mut()
+            .insert(RETRY_AFTER, HeaderValue::from(TASK_RETRY_SECS));
+    }
+    response
+}
+
+fn task_body(snapshot: TaskSnapshot, instance: Option<&str>) -> Value {
+    let mut body = Map::new();
+    body.insert("taskId".to_owned(), json!(snapshot.task_id));
+    body.insert("status".to_owned(), json!(snapshot.status.as_str()));
+    if let Some(message) = snapshot.status_message {
+        body.insert("statusMessage".to_owned(), json!(message));
+    }
+    body.insert("createdAt".to_owned(), json!(snapshot.created_at));
+    body.insert("lastUpdatedAt".to_owned(), json!(snapshot.last_updated_at));
+    if let Some(ttl) = snapshot.ttl_ms {
+        body.insert("ttlMs".to_owned(), json!(ttl));
+    }
+    if let Some(interval) = snapshot.poll_interval_ms {
+        body.insert("pollIntervalMs".to_owned(), json!(interval));
+    }
+    match snapshot.outcome {
+        Some(TaskOutcome::Result(result)) if result.is_error.unwrap_or(false) => {
+            body.insert(
+                "error".to_owned(),
+                coded_problem(&failure_of(result), instance),
+            );
+        }
+        Some(TaskOutcome::Result(result)) => {
+            body.insert("result".to_owned(), success_of(result));
+        }
+        Some(TaskOutcome::Failed(error)) => {
+            body.insert(
+                "error".to_owned(),
+                coded_problem(&error.to_json(), instance),
+            );
+        }
+        None => {}
+    }
+    Value::Object(body)
+}
+
+fn coded_problem(error: &Value, instance: Option<&str>) -> Value {
+    let (status, title) = status_of(error);
+    problem_document(status, title, error, instance).0
+}
+
+fn task_refusal(error: &Error, instance: Option<&str>) -> Response {
+    let body = error.to_json();
+    if error.code() == code::BAD_REQUEST {
+        return problem_with_status(
+            StatusCode::NOT_FOUND,
+            request_title(StatusCode::NOT_FOUND),
+            &body,
+            instance,
+        );
+    }
+    problem(&body, instance)
+}
+
 pub(super) async fn no_route(request: Request) -> Response {
     let path = request.extensions().get::<OriginalUri>().map_or_else(
         || request.uri().path().to_owned(),
@@ -568,200 +605,6 @@ pub(super) async fn no_route(request: Request) -> Response {
         .to_json(),
         request_id_of(&request).as_deref(),
     )
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Representation {
-    Json,
-    Markdown,
-    Plain,
-}
-
-impl Representation {
-    const PREFERENCE: [Self; 3] = [Self::Json, Self::Markdown, Self::Plain];
-
-    const fn media_type(self) -> (&'static str, &'static str) {
-        match self {
-            Self::Json => ("application", "json"),
-            Self::Markdown => ("text", "markdown"),
-            Self::Plain => ("text", "plain"),
-        }
-    }
-
-    const fn text_content_type(self) -> Option<&'static str> {
-        match self {
-            Self::Json => None,
-            Self::Markdown => Some(MARKDOWN_CONTENT_TYPE),
-            Self::Plain => Some(PLAIN_CONTENT_TYPE),
-        }
-    }
-}
-
-#[derive(Debug)]
-struct MediaRange {
-    kind: String,
-    subtype: String,
-    quality: u16,
-}
-
-fn negotiate(headers: &HeaderMap) -> Option<Representation> {
-    let ranges: Vec<MediaRange> = headers
-        .get_all(ACCEPT)
-        .iter()
-        .filter_map(|value| value.to_str().ok())
-        .flat_map(|value| value.split(','))
-        .filter_map(media_range)
-        .collect();
-    if ranges.is_empty() {
-        return Some(Representation::Json);
-    }
-    let mut best: Option<(Representation, u16, u8)> = None;
-    for candidate in Representation::PREFERENCE {
-        let Some((quality, specificity)) = acceptance(&ranges, candidate) else {
-            continue;
-        };
-        let better =
-            best.is_none_or(|(_, top, precision)| (quality, specificity) > (top, precision));
-        if quality > 0 && better {
-            best = Some((candidate, quality, specificity));
-        }
-    }
-    best.map(|(chosen, _, _)| chosen)
-}
-
-fn acceptance(ranges: &[MediaRange], candidate: Representation) -> Option<(u16, u8)> {
-    let (kind, subtype) = candidate.media_type();
-    ranges
-        .iter()
-        .filter_map(|range| {
-            let specificity = match (range.kind.as_str(), range.subtype.as_str()) {
-                ("*", "*") => 0,
-                (found, "*") if found == kind => 1,
-                (found, named) if found == kind && named == subtype => 2,
-                _ => return None,
-            };
-            Some((specificity, range.quality))
-        })
-        .max_by_key(|(specificity, _)| *specificity)
-        .map(|(specificity, quality)| (quality, specificity))
-}
-
-fn media_range(text: &str) -> Option<MediaRange> {
-    let mut pieces = text.split(';');
-    let media = pieces.next()?.trim().to_ascii_lowercase();
-    let (kind, subtype) = media.split_once('/')?;
-    if kind.is_empty() || subtype.is_empty() {
-        return None;
-    }
-    let mut quality = FULL_QUALITY;
-    for parameter in pieces {
-        if let Some((name, value)) = parameter.split_once('=')
-            && name.trim().eq_ignore_ascii_case("q")
-        {
-            quality = quality_thousandths(value.trim())?;
-        }
-    }
-    Some(MediaRange {
-        kind: kind.to_owned(),
-        subtype: subtype.to_owned(),
-        quality,
-    })
-}
-
-fn quality_thousandths(text: &str) -> Option<u16> {
-    let (whole, fraction) = text.split_once('.').unwrap_or((text, ""));
-    if fraction.len() > 3 || !fraction.bytes().all(|digit| digit.is_ascii_digit()) {
-        return None;
-    }
-    let thousandths: u16 = format!("{fraction:0<3}").parse().ok()?;
-    match whole {
-        "0" => Some(thousandths),
-        "1" if thousandths == 0 => Some(FULL_QUALITY),
-        _ => None,
-    }
-}
-
-fn not_acceptable(instance: Option<&str>) -> Response {
-    refused_request(
-        StatusCode::NOT_ACCEPTABLE,
-        "the Accept header names no media type this route can send".to_owned(),
-        ACCEPT_REMEDY,
-        instance,
-    )
-}
-
-#[derive(Debug)]
-pub(super) struct BodyRefusal {
-    status: StatusCode,
-    message: String,
-    remedy: &'static str,
-}
-
-impl BodyRefusal {
-    pub(super) fn respond(self, instance: Option<&str>) -> Response {
-        refused_request(self.status, self.message, self.remedy, instance)
-    }
-}
-
-#[derive(Debug)]
-enum Refusal {
-    Body(BodyRefusal),
-    NotJson(String),
-    Query { message: String, parameter: String },
-    MediaType,
-    Encoding,
-}
-
-impl Refusal {
-    fn respond(self, instance: Option<&str>) -> Response {
-        match self {
-            Self::Body(refused) => refused.respond(instance),
-            Self::NotJson(message) => {
-                refused_request(StatusCode::BAD_REQUEST, message, JSON_BODY_REMEDY, instance)
-            }
-            Self::Query { message, parameter } => {
-                let entry = json!({ "detail": message, "parameter": parameter });
-                let error = Error::Refused {
-                    code: code::BAD_REQUEST,
-                    message,
-                    remedy: QUERY_REMEDY,
-                }
-                .to_json();
-                problem_with_errors(StatusCode::BAD_REQUEST, error, entry, instance)
-            }
-            Self::MediaType => refused_request(
-                StatusCode::UNSUPPORTED_MEDIA_TYPE,
-                "the request body must be sent with Content-Type: application/json".to_owned(),
-                BODY_REMEDY,
-                instance,
-            ),
-            Self::Encoding => {
-                let mut response = refused_request(
-                    StatusCode::UNSUPPORTED_MEDIA_TYPE,
-                    "the request body carries a Content-Encoding other than identity, and this route reads only an uncompressed body".to_owned(),
-                    BODY_REMEDY,
-                    instance,
-                );
-                response
-                    .headers_mut()
-                    .insert(ACCEPT_ENCODING, HeaderValue::from_static("identity"));
-                response
-            }
-        }
-    }
-}
-
-fn problem_with_errors(
-    status: StatusCode,
-    mut error: Value,
-    entry: Value,
-    instance: Option<&str>,
-) -> Response {
-    if let Value::Object(members) = &mut error {
-        members.remove("pointer");
-        members.insert("errors".to_owned(), Value::Array(vec![entry]));
-    }
-    problem_with_status(status, request_title(status), &error, instance)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -866,196 +709,6 @@ fn audit_refusal(identity: &CallIdentity, tool: &str, started: Instant) {
     });
 }
 
-pub(super) async fn read_limited_body(mut request: Request) -> Result<Bytes, BodyRefusal> {
-    DefaultBodyLimit::max(MAX_BODY_BYTES).apply(&mut request);
-    Bytes::from_request(request, &())
-        .await
-        .map_err(|rejection| {
-            if rejection.status() == StatusCode::PAYLOAD_TOO_LARGE {
-                body_too_large()
-            } else if passed_the_body_deadline(&rejection) {
-                BodyRefusal {
-                    status: StatusCode::REQUEST_TIMEOUT,
-                    message: format!(
-                        "the request body did not arrive in full within {BODY_DEADLINE_SECS} seconds"
-                    ),
-                    remedy: BODY_TIMEOUT_REMEDY,
-                }
-            } else {
-                BodyRefusal {
-                    status: StatusCode::BAD_REQUEST,
-                    message: format!(
-                        "the request body could not be read: {}",
-                        rejection.body_text()
-                    ),
-                    remedy: BROKEN_BODY_REMEDY,
-                }
-            }
-        })
-}
-
-fn passed_the_body_deadline(rejection: &(dyn std::error::Error + 'static)) -> bool {
-    let mut current = Some(rejection);
-    while let Some(error) = current {
-        if error.is::<tower_http::timeout::TimeoutError>() {
-            return true;
-        }
-        current = error.source();
-    }
-    false
-}
-
-fn body_too_large() -> BodyRefusal {
-    BodyRefusal {
-        status: StatusCode::PAYLOAD_TOO_LARGE,
-        message: format!("the request body is larger than {MAX_BODY_BYTES} bytes"),
-        remedy: BODY_SIZE_REMEDY,
-    }
-}
-
-fn is_json_body(headers: &HeaderMap) -> bool {
-    headers
-        .get(CONTENT_TYPE)
-        .and_then(|value| value.to_str().ok())
-        .and_then(|value| value.split(';').next())
-        .is_some_and(|media| media.trim().eq_ignore_ascii_case("application/json"))
-}
-
-fn is_encoded_body(headers: &HeaderMap) -> bool {
-    headers.get_all(CONTENT_ENCODING).iter().any(|value| {
-        value.to_str().ok().is_none_or(|codings| {
-            codings.split(',').any(|coding| {
-                let coding = coding.trim();
-                !coding.is_empty() && !coding.eq_ignore_ascii_case("identity")
-            })
-        })
-    })
-}
-
-async fn read_arguments(request: Request) -> Result<Map<String, Value>, Refusal> {
-    let announced = request
-        .headers()
-        .get(CONTENT_LENGTH)
-        .and_then(|value| value.to_str().ok())
-        .and_then(|value| value.parse::<usize>().ok());
-    if announced.is_some_and(|length| length > MAX_BODY_BYTES) {
-        return Err(Refusal::Body(body_too_large()));
-    }
-    let encoded = is_encoded_body(request.headers());
-    let json_body = is_json_body(request.headers());
-    let bytes = read_limited_body(request).await.map_err(Refusal::Body)?;
-    if bytes.iter().all(u8::is_ascii_whitespace) {
-        return Ok(Map::new());
-    }
-    if encoded {
-        return Err(Refusal::Encoding);
-    }
-    if !json_body {
-        return Err(Refusal::MediaType);
-    }
-    match serde_json::from_slice::<Value>(&bytes) {
-        Ok(Value::Object(arguments)) => Ok(arguments),
-        Ok(_) => Err(Refusal::NotJson(
-            "the request body must be a JSON object of tool arguments".to_owned(),
-        )),
-        Err(error) => Err(Refusal::NotJson(format!(
-            "the request body is not valid JSON: {error}"
-        ))),
-    }
-}
-
-#[derive(Debug, PartialEq, Eq)]
-struct QueryError {
-    message: String,
-    parameter: String,
-}
-
-fn query_arguments(
-    state: &HttpState,
-    tool: &str,
-    query: Option<&str>,
-) -> Result<Option<Map<String, Value>>, Refusal> {
-    if !takes_query(tool) {
-        return Ok(None);
-    }
-    let schema = state
-        .handler
-        .tools()
-        .iter()
-        .find(|known| known.name == tool)
-        .map(|known| known.input_schema.as_ref());
-    query_object(schema, query.unwrap_or_default())
-        .map(Some)
-        .map_err(|error| Refusal::Query {
-            message: error.message,
-            parameter: error.parameter,
-        })
-}
-
-fn query_object(
-    schema: Option<&JsonObject>,
-    query: &str,
-) -> Result<Map<String, Value>, QueryError> {
-    let properties = schema
-        .and_then(|schema| schema.get("properties"))
-        .and_then(Value::as_object);
-    let mut arguments = Map::new();
-    for (name, raw) in url::form_urlencoded::parse(query.as_bytes()) {
-        let key: &str = &name;
-        let property = properties.and_then(|known| known.get(key));
-        let types = property.map(schema_types).unwrap_or_default();
-        if types.contains(&"array") {
-            let item_types = property
-                .and_then(|found| found.get("items"))
-                .map(schema_types)
-                .unwrap_or_default();
-            let item = query_value(key, &raw, &item_types)?;
-            if let Value::Array(items) = arguments
-                .entry(name.into_owned())
-                .or_insert_with(|| Value::Array(Vec::new()))
-            {
-                items.push(item);
-            }
-        } else if arguments.contains_key(key) {
-            return Err(QueryError {
-                message: format!(
-                    "the query parameter {} is given more than once",
-                    crate::text::tool_label(key)
-                ),
-                parameter: crate::text::tool_label(key),
-            });
-        } else {
-            let value = query_value(key, &raw, &types)?;
-            arguments.insert(name.into_owned(), value);
-        }
-    }
-    Ok(arguments)
-}
-
-fn query_value(name: &str, raw: &str, types: &[&str]) -> Result<Value, QueryError> {
-    let refused = |what: &str| QueryError {
-        message: format!(
-            "the query parameter {} must be {what}",
-            crate::text::tool_label(name)
-        ),
-        parameter: crate::text::tool_label(name),
-    };
-    if types.contains(&"integer") {
-        return raw
-            .parse::<i64>()
-            .map(Value::from)
-            .map_err(|_| refused("a whole number"));
-    }
-    if types.contains(&"boolean") {
-        return match raw {
-            "true" => Ok(Value::Bool(true)),
-            "false" => Ok(Value::Bool(false)),
-            _ => Err(refused("true or false")),
-        };
-    }
-    Ok(Value::String(raw.to_owned()))
-}
-
 #[derive(Debug)]
 struct RestCall<'a> {
     tool: &'a str,
@@ -1089,11 +742,7 @@ fn tool_response(
     source: ArgumentSource,
 ) -> Response {
     if result.is_error.unwrap_or(false) {
-        let error = result
-            .structured_content
-            .filter(Value::is_object)
-            .unwrap_or_else(|| Error::Projection(content_text(&result.content)).to_json());
-        return error_response(error, source, instance);
+        return error_response(failure_of(result), source, instance);
     }
     if let Some(content_type) = representation.text_content_type() {
         return (
@@ -1103,10 +752,20 @@ fn tool_response(
         )
             .into_response();
     }
-    let body = result
+    (StatusCode::OK, Json(success_of(result))).into_response()
+}
+
+fn failure_of(result: CallToolResult) -> Value {
+    result
         .structured_content
-        .unwrap_or_else(|| json!({ "content": result.content }));
-    (StatusCode::OK, Json(body)).into_response()
+        .filter(Value::is_object)
+        .unwrap_or_else(|| Error::Projection(content_text(&result.content)).to_json())
+}
+
+fn success_of(result: CallToolResult) -> Value {
+    result
+        .structured_content
+        .unwrap_or_else(|| json!({ "content": result.content }))
 }
 
 fn error_response(error: Value, source: ArgumentSource, instance: Option<&str>) -> Response {
@@ -1192,10 +851,14 @@ mod tests {
 
     use axum::body::Body;
     use axum::http::Request as HttpRequest;
+    use axum::http::header::{ACCEPT, ACCEPT_ENCODING, CONTENT_LENGTH, RETRY_AFTER};
     use tower::ServiceExt;
     use wiremock::matchers::{method, path, query_param};
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
+    use super::super::http::BODY_DEADLINE_SECS;
+    use super::super::rest_arguments::{BODY_SIZE_REMEDY, BODY_TIMEOUT_REMEDY, JSON_BODY_REMEDY};
+    use super::super::rest_problem::{CODE_PREFIX, PROBLEM_CONTENT_TYPE, PROBLEM_TYPE_PREFIX};
     use super::*;
     use crate::scratch_dir::ScratchDir;
     use crate::server::OwnserpHandler;
@@ -1332,7 +995,7 @@ mod tests {
             ("ownserp.host_refused", 403),
             ("ownserp.tool_not_found", 404),
             ("ownserp.run_once_in_flight", 409),
-            ("ownserp.run_once_key_reused", 409),
+            ("ownserp.run_once_key_reused", 422),
             ("ownserp.budget_refused", 429),
             ("ownserp.rate_limited", 429),
             ("ownserp.caller_rate_limited", 429),
@@ -1369,24 +1032,6 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn a_busy_problem_carries_retry_after_one() {
-        let response = problem(
-            &Error::Refused {
-                code: "ownserp.busy",
-                message: "busy".to_owned(),
-                remedy: "Retry.",
-            }
-            .to_json(),
-            None,
-        );
-        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
-        assert_eq!(
-            response.headers().get(RETRY_AFTER),
-            Some(&HeaderValue::from_static("1"))
-        );
-    }
-
     struct Served {
         router: Router,
         _scratch: ScratchDir,
@@ -1401,7 +1046,7 @@ mod tests {
         upstream: &str,
         deadline_cap: Option<std::time::Duration>,
     ) -> Served {
-        served(label, upstream, deadline_cap, "", true)
+        served(label, upstream, deadline_cap, "")
     }
 
     fn served(
@@ -1409,14 +1054,13 @@ mod tests {
         upstream: &str,
         deadline_cap: Option<std::time::Duration>,
         profile: &str,
-        tokens: bool,
     ) -> Served {
         let scratch = ScratchDir::new(label);
         std::fs::write(scratch.profile(), profile).expect("profile");
-        let mut env = vec![("SERPER_API_KEY", "test-key")];
-        if tokens {
-            env.push(("OWNSERP_BEARER_TOKENS", NAMED_TOKEN));
-        }
+        let env = [
+            ("SERPER_API_KEY", "test-key"),
+            ("OWNSERP_BEARER_TOKENS", NAMED_TOKEN),
+        ];
         let settings = test_settings(&scratch, &env, false);
         let context =
             crate::tools::ToolContext::with_base_url(settings.clone(), upstream).expect("context");
@@ -1620,6 +1264,55 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_keyed_call_keeps_running_after_a_hang_up_and_its_retry_replays() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/search"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(json!({"organic": []}))
+                    .set_delay(std::time::Duration::from_millis(500)),
+            )
+            .mount(&server)
+            .await;
+        let Served { router, _scratch } = router_against("keyed-hang-up", &server.uri());
+        let body = r#"{"q": "hang up", "runOnceKey": "rest-hang-up-0001"}"#;
+        let mut first = Box::pin(router.clone().oneshot(request("POST", "/v1/search", body)));
+        tokio::select! {
+            answered = &mut first => panic!("the first call must still run: {answered:?}"),
+            () = crate::server::tests::upstream_received(&server, 1) => {}
+        }
+        drop(first);
+        let waiting_since = Instant::now();
+        let replay = loop {
+            let response = router
+                .clone()
+                .oneshot(request("POST", "/v1/search", body))
+                .await
+                .expect("response");
+            if response.status() != StatusCode::CONFLICT {
+                break response;
+            }
+            assert!(
+                waiting_since.elapsed() < std::time::Duration::from_secs(5),
+                "the first call never settled"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        };
+        assert_eq!(replay.status(), StatusCode::OK);
+        let answer = json_body(replay).await;
+        let notes = answer["notes"].as_array().expect("notes");
+        assert!(
+            notes.iter().any(|note| note["code"] == "replayed"),
+            "{answer}"
+        );
+        assert_eq!(
+            server.received_requests().await.map(|seen| seen.len()),
+            Some(1)
+        );
+    }
+
+    #[tokio::test]
     async fn an_unknown_route_under_v1_is_a_not_found_problem() {
         let Served { router, _scratch } = router_against("nested", "http://127.0.0.1:9");
         for method in ["GET", "POST"] {
@@ -1760,7 +1453,6 @@ mod tests {
             "http://127.0.0.1:9",
             None,
             "session_budget_credits = 500\nper_call_credit_ceiling = 20\nrate_limit_per_minute = 120\n",
-            true,
         );
         let response = router
             .oneshot(request("GET", CAPABILITIES_PATH, ""))
@@ -1811,10 +1503,14 @@ mod tests {
         assert_eq!(route("/healthz")["protected"], false);
         assert_eq!(route("/v1/search")["methods"], json!(["POST"]));
         assert_eq!(route("/v1/locations")["methods"], json!(["GET", "POST"]));
+        assert_eq!(route(TASK_PATH)["methods"], json!(["GET", "HEAD"]));
+        assert_eq!(route(TASK_CANCEL_PATH)["methods"], json!(["POST"]));
         for path in [
             CAPABILITIES_PATH,
             SKILL_PATH,
             TOOL_PATH,
+            TASK_PATH,
+            TASK_CANCEL_PATH,
             MCP_PATH,
             METRICS_PATH,
         ] {
@@ -1900,79 +1596,6 @@ mod tests {
         );
         assert_eq!(header, problem["retryAfterSecs"].as_u64(), "{problem}");
         assert_eq!(header, Some(60), "{problem}");
-    }
-
-    #[tokio::test]
-    async fn every_retryable_429_and_503_problem_names_a_wait() {
-        let limited = problem(
-            &Error::RateLimited {
-                message: String::new(),
-            }
-            .to_json(),
-            None,
-        );
-        assert_eq!(limited.status(), StatusCode::TOO_MANY_REQUESTS);
-        assert_eq!(
-            limited.headers().get(RETRY_AFTER),
-            Some(&HeaderValue::from_static("60"))
-        );
-        assert_eq!(json_body(limited).await["retryAfterSecs"], 60);
-        let ledger = problem(&Error::LedgerBusy(String::new()).to_json(), None);
-        assert_eq!(ledger.status(), StatusCode::SERVICE_UNAVAILABLE);
-        assert_eq!(
-            ledger.headers().get(RETRY_AFTER),
-            Some(&HeaderValue::from_static("1"))
-        );
-        assert_eq!(json_body(ledger).await["retryAfterSecs"], 1);
-        let known = problem(
-            &json!({"code": code::AUTH_RATE_LIMITED, "isRetryable": true, "retryAfterSecs": 42}),
-            None,
-        );
-        assert_eq!(
-            known.headers().get(RETRY_AFTER),
-            Some(&HeaderValue::from_static("42"))
-        );
-        for refused in [
-            Error::budget(crate::error::BudgetCause::Spent, "").to_json(),
-            json!({ "code": code::SHUTTING_DOWN }),
-        ] {
-            let response = problem(&refused, None);
-            assert!(response.headers().get(RETRY_AFTER).is_none(), "{refused}");
-        }
-    }
-
-    #[test]
-    fn negotiation_follows_quality_and_precision() {
-        let pick = |accept: Option<&str>| {
-            let mut headers = HeaderMap::new();
-            if let Some(accept) = accept {
-                headers.insert(ACCEPT, HeaderValue::from_str(accept).expect("header"));
-            }
-            negotiate(&headers)
-        };
-        assert_eq!(pick(None), Some(Representation::Json));
-        assert_eq!(pick(Some("*/*")), Some(Representation::Json));
-        assert_eq!(
-            pick(Some("application/json, text/event-stream")),
-            Some(Representation::Json)
-        );
-        assert_eq!(pick(Some("text/plain")), Some(Representation::Plain));
-        assert_eq!(pick(Some("text/*")), Some(Representation::Markdown));
-        assert_eq!(pick(Some("text/plain, */*")), Some(Representation::Plain));
-        assert_eq!(
-            pick(Some("text/markdown;q=0.4, application/json;q=0.9")),
-            Some(Representation::Json)
-        );
-        assert_eq!(
-            pick(Some("text/markdown, application/json;q=0.9")),
-            Some(Representation::Markdown)
-        );
-        assert_eq!(pick(Some("image/png")), None);
-        assert_eq!(pick(Some("text/plain;q=0")), None);
-        assert_eq!(quality_thousandths("0.25"), Some(250));
-        assert_eq!(quality_thousandths("1.000"), Some(1000));
-        assert_eq!(quality_thousandths("1.5"), None);
-        assert_eq!(quality_thousandths("0.1234"), None);
     }
 
     #[tokio::test]
@@ -2170,36 +1793,6 @@ mod tests {
         assert_eq!(paid.status(), StatusCode::METHOD_NOT_ALLOWED);
     }
 
-    #[test]
-    fn query_parameters_take_their_types_from_the_input_schema() {
-        let scratch = ScratchDir::new("query-object");
-        let settings = test_settings(&scratch, &[], false);
-        let tools = crate::tools::definitions(&settings).expect("definitions");
-        let schema = |name: &str| {
-            tools
-                .iter()
-                .find(|tool| tool.name == name)
-                .map(|tool| tool.input_schema.as_ref())
-        };
-        let links = query_object(
-            schema("resolve"),
-            "links=https%3A%2F%2Fwww.google.com%2Fgoto%3Furl%3Da&links=b",
-        )
-        .expect("resolve");
-        assert_eq!(
-            Value::Object(links),
-            json!({ "links": ["https://www.google.com/goto?url=a", "b"] })
-        );
-        let lookup = query_object(schema("locations"), "q=Dhaka&limit=3").expect("locations");
-        assert_eq!(Value::Object(lookup), json!({ "q": "Dhaka", "limit": 3 }));
-        assert!(query_object(schema("locations"), "q=a&q=b").is_err());
-        assert!(query_object(schema("locations"), "limit=many").is_err());
-        let empty = query_object(schema("locations"), "").expect("empty");
-        assert!(empty.is_empty());
-        assert!(takes_query("locations") && takes_query("resolve"));
-        assert!(!takes_query("search") && !takes_query("usage"));
-    }
-
     #[tokio::test]
     async fn the_skill_route_serves_the_markdown_behind_the_token() {
         let Served { router, _scratch } = router_against("skill", "http://127.0.0.1:9");
@@ -2224,22 +1817,26 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn the_openapi_security_follows_the_running_auth_mode() {
-        for (tokens, expected) in [(true, json!([{ "bearerAuth": [] }])), (false, json!([]))] {
-            let Served { router, _scratch } =
-                served("openapi-auth", "http://127.0.0.1:9", None, "", tokens);
-            let response = router
-                .oneshot(request("GET", OPENAPI_PATH, ""))
-                .await
-                .expect("response");
-            assert_eq!(response.status(), StatusCode::OK);
-            assert_eq!(json_body(response).await["security"], expected, "{tokens}");
-        }
+    async fn the_openapi_document_always_requires_the_bearer_token() {
+        let Served { router, _scratch } = router_against("openapi-auth", "http://127.0.0.1:9");
+        let response = router
+            .oneshot(request("GET", OPENAPI_PATH, ""))
+            .await
+            .expect("response");
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            json_body(response).await["security"],
+            json!([{ "bearerAuth": [] }])
+        );
     }
 
     const SEARCHER_TOKEN: &str = "7q2w9e4r1t8y3u6i0o5pzxcvbnmlkjhgf";
 
     fn served_with_policy(label: &str, upstream: &str, policy: &str) -> Served {
+        served_with_handler(label, upstream, policy).0
+    }
+
+    fn served_with_handler(label: &str, upstream: &str, policy: &str) -> (Served, OwnserpHandler) {
         let scratch = ScratchDir::new(label);
         crate::caller_policy::write_policy(&scratch, policy);
         let store = scratch.join("tokens.json");
@@ -2258,10 +1855,11 @@ mod tests {
             .expect("handler")
             .with_callers(callers);
         handler.context = Arc::new(context);
-        Served {
-            router: super::super::http::app(handler, &settings),
+        let served = Served {
+            router: super::super::http::app(handler.clone(), &settings),
             _scratch: scratch,
-        }
+        };
+        (served, handler)
     }
 
     fn as_searcher(method: &str, uri: &str, body: &str) -> HttpRequest<Body> {
@@ -2333,7 +1931,7 @@ mod tests {
             .oneshot(as_searcher("GET", "/v1/tools/news", ""))
             .await
             .expect("response");
-        assert_problem(hidden, StatusCode::NOT_FOUND, code::TOOL_NOT_FOUND).await;
+        assert_problem(hidden, StatusCode::FORBIDDEN, code::CALLER_REFUSED).await;
         let shown = router
             .clone()
             .oneshot(as_searcher("GET", "/v1/tools/search", ""))
@@ -2737,5 +2335,241 @@ mod tests {
             assert_eq!(line["caller"], "rest", "{line:?}");
             assert!(!line["request_id"].is_empty(), "{line:?}");
         }
+    }
+
+    const OTHER_CALLER_POLICY: &str = r#"{"callers": {"searcher": {"callsPerMinute": 100}}}"#;
+
+    async fn slow_search_upstream() -> MockServer {
+        crate::test_upstream::delayed_search_upstream(std::time::Duration::from_secs(30), 200).await
+    }
+
+    fn start_search_task(handler: &OwnserpHandler) -> String {
+        let started = handler.start_task(
+            CallIdentity::rest().with_caller(Some("rest")),
+            "search".to_owned(),
+            json!({"q": "slow"}).as_object().cloned(),
+            None,
+        );
+        let crate::server::TaskStart::Answered(response) = started else {
+            panic!("the search was sent back to run now");
+        };
+        match *response {
+            rmcp::model::CallToolResponse::Task(created) => created.task.task_id,
+            other => panic!("not a task: {other:?}"),
+        }
+    }
+
+    fn task_uri(task_id: &str) -> String {
+        format!("{REST_PREFIX}/tasks/{task_id}")
+    }
+
+    fn cancel_uri(task_id: &str) -> String {
+        format!("{REST_PREFIX}/tasks/{task_id}/cancel")
+    }
+
+    async fn unknown_task_shape(response: Response, task_id: &str) -> String {
+        let mut body = assert_problem(response, StatusCode::NOT_FOUND, code::BAD_REQUEST).await;
+        if let Value::Object(members) = &mut body {
+            members.remove("instance");
+        }
+        body.to_string().replace(task_id, "<id>")
+    }
+
+    #[tokio::test]
+    async fn the_owner_reads_its_task_and_every_other_reader_gets_the_unknown_task_answer() {
+        let server = slow_search_upstream().await;
+        let (Served { router, _scratch }, handler) =
+            served_with_handler("task-read", &server.uri(), OTHER_CALLER_POLICY);
+        let task_id = start_search_task(&handler);
+        let read = router
+            .clone()
+            .oneshot(request("GET", &task_uri(&task_id), ""))
+            .await
+            .expect("response");
+        assert_eq!(read.status(), StatusCode::OK);
+        assert_eq!(header_text(&read, RETRY_AFTER).as_deref(), Some("2"));
+        assert_eq!(
+            header_text(&read, axum::http::header::CACHE_CONTROL).as_deref(),
+            Some("no-store")
+        );
+        let body = json_body(read).await;
+        assert_eq!(body["taskId"], task_id.as_str(), "{body}");
+        assert_eq!(body["status"], "working", "{body}");
+        assert!(body["createdAt"].is_string(), "{body}");
+        assert!(body["lastUpdatedAt"].is_string(), "{body}");
+        assert!(body.get("result").is_none(), "{body}");
+        assert!(body.get("error").is_none(), "{body}");
+        let head = router
+            .clone()
+            .oneshot(request("HEAD", &task_uri(&task_id), ""))
+            .await
+            .expect("response");
+        assert_eq!(head.status(), StatusCode::OK);
+        let other = router
+            .clone()
+            .oneshot(as_searcher("GET", &task_uri(&task_id), ""))
+            .await
+            .expect("response");
+        assert_eq!(
+            header_text(&other, axum::http::header::CACHE_CONTROL).as_deref(),
+            Some("no-store")
+        );
+        let other = unknown_task_shape(other, &task_id).await;
+        let missing_id = "0199c1d2-7c3e-7b4a-9f10-000000000000";
+        let missing = router
+            .clone()
+            .oneshot(request("GET", &task_uri(missing_id), ""))
+            .await
+            .expect("response");
+        let missing = unknown_task_shape(missing, missing_id).await;
+        assert_eq!(other, missing);
+        let cancelled_by_other = router
+            .oneshot(as_searcher("POST", &cancel_uri(&task_id), ""))
+            .await
+            .expect("response");
+        assert_eq!(
+            unknown_task_shape(cancelled_by_other, &task_id).await,
+            missing
+        );
+    }
+
+    #[tokio::test]
+    async fn cancelling_a_working_task_is_accepted_and_cancelling_an_ended_one_answers_its_state() {
+        let server = slow_search_upstream().await;
+        let (Served { router, _scratch }, handler) =
+            served_with_handler("task-cancel", &server.uri(), OTHER_CALLER_POLICY);
+        let task_id = start_search_task(&handler);
+        let with_arguments = router
+            .clone()
+            .oneshot(request(
+                "POST",
+                &cancel_uri(&task_id),
+                r#"{"reason": "done"}"#,
+            ))
+            .await
+            .expect("response");
+        assert_problem(
+            with_arguments,
+            StatusCode::UNPROCESSABLE_ENTITY,
+            code::BAD_REQUEST,
+        )
+        .await;
+        let accepted = router
+            .clone()
+            .oneshot(request("POST", &cancel_uri(&task_id), "{}"))
+            .await
+            .expect("response");
+        assert_eq!(accepted.status(), StatusCode::ACCEPTED);
+        assert_eq!(header_text(&accepted, LOCATION), Some(task_uri(&task_id)));
+        assert_eq!(header_text(&accepted, RETRY_AFTER).as_deref(), Some("2"));
+        assert_eq!(json_body(accepted).await["taskId"], task_id.as_str());
+        let waiting_since = Instant::now();
+        loop {
+            let read = router
+                .clone()
+                .oneshot(request("GET", &task_uri(&task_id), ""))
+                .await
+                .expect("response");
+            if json_body(read).await["status"] != "working" {
+                break;
+            }
+            assert!(
+                waiting_since.elapsed() < std::time::Duration::from_secs(10),
+                "the cancelled task never ended"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        let ended = router
+            .oneshot(request("POST", &cancel_uri(&task_id), ""))
+            .await
+            .expect("response");
+        assert_eq!(ended.status(), StatusCode::OK);
+        assert!(ended.headers().get(LOCATION).is_none());
+        assert!(ended.headers().get(RETRY_AFTER).is_none());
+        let body = json_body(ended).await;
+        assert_eq!(body["status"], "cancelled", "{body}");
+    }
+
+    #[tokio::test]
+    async fn the_task_routes_name_their_methods_and_a_bare_task_path_is_not_found() {
+        let Served { router, _scratch } = router_against("task-methods", "http://127.0.0.1:9");
+        for (method, uri, allow) in [
+            ("POST", task_uri("any"), "GET, HEAD"),
+            ("DELETE", task_uri("any"), "GET, HEAD"),
+            ("GET", cancel_uri("any"), "POST"),
+        ] {
+            let response = router
+                .clone()
+                .oneshot(request(method, &uri, ""))
+                .await
+                .expect("response");
+            assert_eq!(
+                header_text(&response, ALLOW).as_deref(),
+                Some(allow),
+                "{uri}"
+            );
+            assert_problem(response, StatusCode::METHOD_NOT_ALLOWED, code::BAD_REQUEST).await;
+        }
+        let bare = router
+            .oneshot(request("GET", "/v1/tasks", ""))
+            .await
+            .expect("response");
+        assert_eq!(bare.status(), StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn a_run_once_key_sent_again_with_other_arguments_is_unprocessable() {
+        let server = search_upstream().await;
+        let Served { router, _scratch } = router_against("key-reused", &server.uri());
+        let first = router
+            .clone()
+            .oneshot(request(
+                "POST",
+                "/v1/search",
+                r#"{"q": "apple", "runOnceKey": "rest-reused-0001"}"#,
+            ))
+            .await
+            .expect("response");
+        assert_eq!(first.status(), StatusCode::OK);
+        let reused = router
+            .oneshot(request(
+                "POST",
+                "/v1/search",
+                r#"{"q": "pear", "runOnceKey": "rest-reused-0001"}"#,
+            ))
+            .await
+            .expect("response");
+        assert_problem(
+            reused,
+            StatusCode::UNPROCESSABLE_ENTITY,
+            code::RUN_ONCE_KEY_REUSED,
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn describing_a_tool_the_caller_may_never_afford_answers_the_policy_refusal() {
+        let Served { router, _scratch } = served_with_policy(
+            "describe-never-fits",
+            "http://127.0.0.1:9",
+            r#"{"callers": {"searcher": {"creditsPerDay": 1}}}"#,
+        );
+        let refused = router
+            .clone()
+            .oneshot(as_searcher("GET", "/v1/tools/maps", ""))
+            .await
+            .expect("response");
+        let problem = assert_problem(refused, StatusCode::FORBIDDEN, code::CALLER_REFUSED).await;
+        assert!(
+            problem["detail"]
+                .as_str()
+                .is_some_and(|detail| detail.contains("creditsPerDay")),
+            "{problem}"
+        );
+        let affordable = router
+            .oneshot(as_searcher("GET", "/v1/tools/search", ""))
+            .await
+            .expect("response");
+        assert_eq!(affordable.status(), StatusCode::OK);
     }
 }

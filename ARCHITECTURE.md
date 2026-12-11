@@ -8,23 +8,26 @@ The workspace has two crates. `crates/ownserp-core` is the library, and all beha
 
 The library, under `crates/ownserp-core/src/`:
 
-- `tools/` holds the tool registry in `specs.rs`, one argument struct per tool kind in `args.rs`, the runner for one call in `call/`, the research planner in `research/`, and the typed `nextCalls` a failed call carries in `recovery.rs`.
-- `client.rs` is the Serper HTTP client, `cost.rs` holds the price of each endpoint, and `cache.rs` is the in-memory response cache.
+- `tools/` holds the tool registry in `specs.rs`, one argument struct per tool kind in `args.rs`, the query builder and its checks in `query.rs`, the runner for one call in `call/`, the research planner in `research/`, and the typed `nextCalls` a failed call carries in `recovery.rs`.
+- `client.rs` is the Serper HTTP client, `cost.rs` holds the price of each endpoint, `holds.rs` works out the most and least a call can cost before it runs, and `cache.rs` is the in-memory response cache.
 - `projection/` shapes a Serper answer into the `minimal`, `standard`, or `full` result. `page/` reads a scraped page. `text.rs` sanitizes every string. `response.rs` holds the result types.
 - `passage_model/` runs the local model that ranks passages for `research`. The server never downloads it; `ownserp passage-model sync` does.
 - `ledger/` writes the hash-chained `calls.jsonl` and shares budget reservations across processes. `hash_key.rs` holds the key that turns call arguments into an HMAC.
-- `server/` holds the MCP handler every transport shares (`mod.rs`), stdio (`stdio.rs`), Streamable HTTP with its auth, limits, health routes, and `/metrics` (`http/`), the REST routes (`rest.rs`), the OpenAPI document (`openapi.rs`), MCP tasks (`tasks.rs`), and run-once keys (`run_once.rs`).
-- `token_store/` keeps managed bearer tokens as hashes. `caller_policy.rs` applies the per-caller limits in `callers.json`. `audit.rs` writes the audit line for each call, and `trace.rs` reads the W3C `traceparent`.
+- `server/` holds the MCP handler every transport shares (`mod.rs`), its instructions and icon (`instructions.rs`), the caller and trace of each call (`identity.rs`), shutdown signals (`signals.rs`), stdio (`stdio.rs`), Streamable HTTP with its auth, limits, health routes, readiness, and `/metrics` (`http/`), the REST routes (`rest.rs`) with their problem bodies (`rest_problem.rs`), content negotiation (`rest_negotiation.rs`), and argument reading (`rest_arguments.rs`), the OpenAPI document (`openapi.rs`), MCP tasks (`tasks.rs`), and run-once keys shared through the ledger folder (`run_once.rs`, with its files in `run_once_files.rs`).
+- `token_store/` keeps managed bearer tokens as hashes. `caller_policy.rs` applies the per-caller limits in `callers.json`; the day windows and `powerCredits` are checked in `ledger/`. `audit.rs` writes the audit line for each call, and `trace.rs` reads the W3C `traceparent`.
 - `config/` resolves every setting from flags, environment variables, the profile file, the OS keychain, and defaults.
-- `error.rs` holds the one `Error` type.
+- `error.rs` holds the one `Error` type, and `redact.rs` cuts paths and URL queries out of the text a client sees.
+- `file_safety.rs` creates private folders and opens files without following links, `file_stamp.rs` tells when a watched file changed, and `sync.rs` holds the lock helper that survives a poisoned lock.
 - `skill.rs` embeds the agent skill, `prompts.rs` holds the MCP prompts, `client_setup/` writes client config files, `eval.rs` scores search cases, and `update.rs` checks GitHub for a release.
 
 The binary, under `crates/ownserp/src/`:
 
 - `main.rs` is the entry point, and `cli.rs` defines the command tree.
-- `tool.rs` builds one command per tool from the registry.
+- `tool.rs` builds one command per tool from the registry, and `tool_flags.rs` turns each input schema into its flags.
+- `help_text.rs` holds the help lines that several commands share.
 - `serve.rs` starts the stdio or HTTP server.
 - `doctor.rs`, `config.rs`, `token.rs`, `audit.rs`, `skill.rs`, `passage_model.rs`, `mcp_config.rs`, `sbom.rs`, `eval.rs`, `update.rs`, and `man.rs` run the other commands.
+- `skill_state.rs` reports the skill copies for `doctor`, `mcp_client.rs` holds the client model and builds each client's config entry, and `mcp_write.rs` merges an entry into a client's config file.
 - `output.rs` holds the helpers that write to stdout and stderr.
 - `exit.rs` maps each error code to an exit code.
 

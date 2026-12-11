@@ -14,6 +14,7 @@ const MAX_NODES: usize = 32;
 const MAX_BYTES: usize = 65_536;
 const MAX_WALK_DEPTH: usize = 6;
 const MAX_WALK_NODES: usize = 400;
+const MAX_RESOLVES: usize = MAX_WALK_NODES;
 const MAX_ENTITY_CHARS: usize = 10;
 const DROPPED_KEYS: [&str; 8] = [
     "@context",
@@ -115,16 +116,18 @@ fn strip_tags(text: &str) -> String {
             .chars()
             .next()
             .is_some_and(|next| next.is_ascii_alphabetic() || next == '/' || next == '!');
-        match after.find('>') {
-            Some(close) if starts_tag => {
-                out.push(' ');
-                rest = after.get(close.saturating_add(1)..).unwrap_or_default();
-            }
-            _ => {
-                out.push('<');
-                rest = after;
-            }
+        if !starts_tag {
+            out.push('<');
+            rest = after;
+            continue;
         }
+        let Some(close) = after.find('>') else {
+            out.push('<');
+            out.push_str(after);
+            return out;
+        };
+        out.push(' ');
+        rest = after.get(close.saturating_add(1)..).unwrap_or_default();
     }
     out.push_str(rest);
     out
@@ -156,8 +159,9 @@ fn decode_entities(text: &str) -> String {
         out.push_str(rest.get(..amp).unwrap_or_default());
         let after = rest.get(amp.saturating_add(1)..).unwrap_or_default();
         let decoded = after
-            .find(';')
-            .filter(|end| *end <= MAX_ENTITY_CHARS)
+            .bytes()
+            .take(MAX_ENTITY_CHARS.saturating_add(1))
+            .position(|byte| byte == b';')
             .and_then(|end| Some((entity(after.get(..end)?)?, end)));
         match decoded {
             Some((character, end)) => {
@@ -182,6 +186,9 @@ fn clean_text(text: &str, max_chars: usize) -> Option<String> {
 struct Graph<'a> {
     index: BTreeMap<&'a str, &'a Node>,
     open: Vec<&'a str>,
+    resolved: BTreeMap<(&'a str, usize), (Option<Value>, usize)>,
+    visits: usize,
+    cuts: usize,
 }
 
 impl<'a> Graph<'a> {
@@ -250,15 +257,37 @@ impl<'a> Graph<'a> {
     fn resolve(&mut self, map: &'a Node, depth: usize) -> Option<Value> {
         let id = map.get("@id")?.as_str()?;
         if self.open.contains(&id) {
+            self.cuts = self.cuts.saturating_add(1);
             return None;
+        }
+        if let Some((value, weight)) = self.resolved.get(&(id, depth)) {
+            let spent = self.visits.saturating_add(*weight);
+            if spent > MAX_RESOLVES {
+                self.cuts = self.cuts.saturating_add(1);
+                return None;
+            }
+            self.visits = spent;
+            return value.clone();
         }
         let target = *self.index.get(id)?;
         if is_bare_reference(target) {
             return None;
         }
+        if self.visits >= MAX_RESOLVES {
+            self.cuts = self.cuts.saturating_add(1);
+            return None;
+        }
+        let (visits, cuts) = (self.visits, self.cuts);
+        self.visits = self.visits.saturating_add(1);
         self.open.push(id);
         let resolved = self.clean_object(target, depth);
         self.open.pop();
+        // A result cut short by a cycle or the budget depends on the path, so it is not reused.
+        if self.cuts == cuts {
+            let weight = self.visits.saturating_sub(visits);
+            self.resolved
+                .insert((id, depth), (resolved.clone(), weight));
+        }
         resolved
     }
 }
@@ -299,6 +328,10 @@ fn inlined(node: Map<String, Value>) -> Value {
 }
 
 pub(crate) fn simplify(jsonld: &Value) -> Vec<Value> {
+    simplify_counted(jsonld).0
+}
+
+fn simplify_counted(jsonld: &Value) -> (Vec<Value>, usize) {
     let mut nodes = Vec::new();
     top_nodes(jsonld, 0, &mut nodes);
     let index: BTreeMap<&str, &Node> = nodes
@@ -314,6 +347,9 @@ pub(crate) fn simplify(jsonld: &Value) -> Vec<Value> {
     let mut graph = Graph {
         index,
         open: Vec::new(),
+        resolved: BTreeMap::new(),
+        visits: 0,
+        cuts: 0,
     };
     let mut kept: Vec<Value> = Vec::new();
     let mut seen = BTreeSet::new();
@@ -346,7 +382,7 @@ pub(crate) fn simplify(jsonld: &Value) -> Vec<Value> {
             kept.push(cleaned);
         }
     }
-    kept
+    (kept, graph.visits)
 }
 
 fn scalar_text(value: &Value) -> Option<String> {
@@ -673,6 +709,55 @@ mod tests {
             "a  b <c> éA 1 < 2 &unknown; &"
         );
         assert_eq!(clean_text("  <p></p>  ", 10), None);
+    }
+
+    #[test]
+    fn long_runs_of_unclosed_tags_and_entities_come_back_unchanged() {
+        let tags = "<a".repeat(500_000);
+        assert_eq!(decoded(&tags), tags);
+        let entities = "&a".repeat(500_000);
+        assert_eq!(decoded(&entities), entities);
+        let mut comparisons = "< ".repeat(500_000);
+        comparisons.push('>');
+        assert_eq!(decoded(&comparisons), comparisons);
+    }
+
+    #[test]
+    fn a_fanned_out_reference_chain_stays_within_the_visit_budget() {
+        let chain: Vec<Value> = (0..5_usize)
+            .map(|index| {
+                let mut node = Map::new();
+                node.insert("@type".to_owned(), json!("Thing"));
+                node.insert("@id".to_owned(), json!(format!("#n{index}")));
+                node.insert("name".to_owned(), json!(format!("node {index}")));
+                if index < 4 {
+                    let next = json!({"@id": format!("#n{}", index + 1)});
+                    for key in 0..20 {
+                        node.insert(format!("k{key}"), Value::Array(vec![next.clone(); 50]));
+                    }
+                }
+                Value::Object(node)
+            })
+            .collect();
+        let jsonld = Value::Array(chain);
+        let (nodes, visits) = simplify_counted(&jsonld);
+        assert!((1..=MAX_RESOLVES).contains(&visits), "visits: {visits}");
+        assert!(!nodes.is_empty());
+        assert_eq!(simplify(&jsonld), nodes);
+    }
+
+    #[test]
+    fn a_node_referenced_twice_resolves_the_same_both_times() {
+        let jsonld = json!([
+            {"@type": "Thing", "@id": "#shared", "name": "shared"},
+            {"@type": "Thing", "name": "user", "first": {"@id": "#shared"}, "second": {"@id": "#shared"}}
+        ]);
+        let (nodes, visits) = simplify_counted(&jsonld);
+        assert_eq!(
+            nodes[1],
+            json!({"@type": "Thing", "name": "user", "first": {"@type": "Thing", "name": "shared"}, "second": {"@type": "Thing", "name": "shared"}})
+        );
+        assert_eq!(visits, 2);
     }
 
     #[test]

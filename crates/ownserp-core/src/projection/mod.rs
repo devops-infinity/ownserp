@@ -22,7 +22,7 @@ pub const MAX_RESULT_BYTES: usize = 262_144;
 pub(crate) const MAX_SCRAPE_CHARS: usize = 200_000;
 const STANDARD_FIELD_CHARS: usize = 300;
 const STANDARD_RELATED: usize = 6;
-const SUMMARY_TITLE_CHARS: usize = 160;
+pub(crate) const SUMMARY_TITLE_CHARS: usize = 160;
 
 pub(crate) fn summary_text(
     result_count: usize,
@@ -31,8 +31,12 @@ pub(crate) fn summary_text(
     usd: Option<f64>,
 ) -> String {
     let top = cap(top_title.unwrap_or("no title"), SUMMARY_TITLE_CHARS).0;
-    let price = usd.map_or_else(|| "usd unknown".to_owned(), |value| format!("${value:.6}"));
+    let price = usd_text(usd);
     format!("{result_count} results; cost: {credits} credits ({price}); top: {top}")
+}
+
+pub(crate) fn usd_text(usd: Option<f64>) -> String {
+    usd.map_or_else(|| "usd unknown".to_owned(), |value| format!("${value:.6}"))
 }
 
 #[cfg(test)]
@@ -203,6 +207,12 @@ mod tests {
     fn an_unknown_rate_is_named_in_the_summary() {
         let line = summary_text(1, None, 2, None);
         assert!(line.contains("usd unknown"));
+    }
+
+    #[test]
+    fn usd_text_prints_six_decimals_or_names_an_unknown_rate() {
+        assert_eq!(usd_text(Some(0.0015)), "$0.001500");
+        assert_eq!(usd_text(None), "usd unknown");
     }
 
     #[test]

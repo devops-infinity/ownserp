@@ -10,18 +10,13 @@
 mod common;
 mod live_server;
 
-use live_server::{Reply, TOKEN, exchange, start_with_profile};
+use live_server::{Reply, TOKEN, exchange, start};
 
 const PROBLEM: &str = "application/problem+json";
 
-async fn serve(label: &str, tokens: bool) -> live_server::LiveServer {
-    let profile = if tokens {
-        ""
-    } else {
-        "require_token = false\n"
-    };
-    start_with_profile(label, false, profile, move |name| match name {
-        "OWNSERP_BEARER_TOKENS" if tokens => Some(format!("rest:{TOKEN}")),
+async fn serve(label: &str) -> live_server::LiveServer {
+    start(label, false, |name| match name {
+        "OWNSERP_BEARER_TOKENS" => Some(format!("rest:{TOKEN}")),
         _ => None,
     })
     .await
@@ -82,7 +77,7 @@ fn assert_problem(reply: &Reply, status: u16, code: &str) {
 
 #[tokio::test]
 async fn startupz_and_healthz_need_no_token() {
-    let server = serve("startupz", true).await;
+    let server = serve("startupz").await;
     for path in ["/startupz", "/healthz"] {
         let reply = send(server.port, "GET", path, &[], "").await;
         assert_eq!(reply.status, 200, "{path}");
@@ -92,7 +87,7 @@ async fn startupz_and_healthz_need_no_token() {
 
 #[tokio::test]
 async fn readyz_is_open_but_metrics_need_the_token() {
-    let server = serve("readyz", true).await;
+    let server = serve("readyz").await;
     let port = server.port;
     let ready = send(port, "GET", "/readyz", &[], "").await;
     assert_eq!(ready.header("content-type"), Some(PROBLEM));
@@ -125,7 +120,7 @@ async fn readyz_is_open_but_metrics_need_the_token() {
 
 #[tokio::test]
 async fn the_health_routes_name_a_request_id_and_refuse_other_methods_with_a_problem() {
-    let server = serve("health-method", true).await;
+    let server = serve("health-method").await;
     let port = server.port;
     for path in ["/healthz", "/startupz", "/readyz"] {
         let read = send(port, "GET", path, &[], "").await;
@@ -141,7 +136,7 @@ async fn the_health_routes_name_a_request_id_and_refuse_other_methods_with_a_pro
 
 #[tokio::test]
 async fn the_bare_rest_prefix_is_a_not_found_problem() {
-    let server = serve("bare-prefix", true).await;
+    let server = serve("bare-prefix").await;
     for method in ["GET", "POST"] {
         for path in ["/v1", "/v1/"] {
             let reply = authorized(server.port, method, path, "").await;
@@ -152,7 +147,7 @@ async fn the_bare_rest_prefix_is_a_not_found_problem() {
 
 #[tokio::test]
 async fn a_missing_bearer_token_is_an_unauthorized_problem() {
-    let server = serve("unauthorized", true).await;
+    let server = serve("unauthorized").await;
     let reply = send(server.port, "POST", "/v1/search", &[], r#"{"q": "apple"}"#).await;
     assert_problem(&reply, 401, "ownserp.unauthorized");
     assert_eq!(reply.header("www-authenticate"), Some("Bearer"));
@@ -160,21 +155,21 @@ async fn a_missing_bearer_token_is_an_unauthorized_problem() {
 
 #[tokio::test]
 async fn an_unknown_tool_is_a_not_found_problem() {
-    let server = serve("unknown", true).await;
+    let server = serve("unknown").await;
     let reply = authorized(server.port, "POST", "/v1/no_such_tool", "{}").await;
     assert_problem(&reply, 404, "ownserp.tool_not_found");
 }
 
 #[tokio::test]
 async fn a_paid_call_without_an_api_key_is_a_service_unavailable_problem() {
-    let server = serve("keyless", true).await;
+    let server = serve("keyless").await;
     let reply = authorized(server.port, "POST", "/v1/search", r#"{"q": "apple"}"#).await;
     assert_problem(&reply, 503, "ownserp.auth_missing");
 }
 
 #[tokio::test]
 async fn a_chunked_body_over_the_limit_is_a_payload_too_large_problem() {
-    let server = serve("chunked", true).await;
+    let server = serve("chunked").await;
     let port = server.port;
     let size = 1024 * 1024 + 1;
     // The chunk stays open, so the server has no unread bytes left when it answers and closes.
@@ -189,19 +184,19 @@ async fn a_chunked_body_over_the_limit_is_a_payload_too_large_problem() {
 
 #[tokio::test]
 async fn usage_answers_over_get_and_post_without_a_key() {
-    let server = serve("usage", false).await;
+    let server = serve("usage").await;
     for method in ["GET", "POST"] {
-        let reply = send(server.port, method, "/v1/usage", &[], "").await;
+        let reply = authorized(server.port, method, "/v1/usage", "").await;
         assert_eq!(reply.status, 200, "{method}: {}", reply.text());
         assert!(reply.json().is_object(), "{method}");
     }
-    let metrics = send(server.port, "GET", "/metrics", &[], "").await;
+    let metrics = authorized(server.port, "GET", "/metrics", "").await;
     assert_eq!(metrics.json()["byTool"]["usage"], 2);
 }
 
 #[tokio::test]
 async fn the_tool_list_is_data_with_a_count_and_capabilities_name_no_version() {
-    let server = serve("tool-list-shape", true).await;
+    let server = serve("tool-list-shape").await;
     let listed = authorized(server.port, "GET", "/v1/tools", "").await;
     assert_eq!(listed.status, 200, "{}", listed.text());
     let body = listed.json();
@@ -216,7 +211,7 @@ async fn the_tool_list_is_data_with_a_count_and_capabilities_name_no_version() {
 
 #[tokio::test]
 async fn a_request_id_is_a_uuid_and_only_a_uuid_is_reused() {
-    let server = serve("request-id-uuid", true).await;
+    let server = serve("request-id-uuid").await;
     let given = "0199c1d2-7c3e-7b4a-9f10-5e2d8a4b6c01";
     let reused = send(
         server.port,
@@ -243,7 +238,7 @@ async fn a_request_id_is_a_uuid_and_only_a_uuid_is_reused() {
 
 #[tokio::test]
 async fn a_malformed_authorization_header_is_a_bad_request_and_a_wrong_token_an_invalid_token() {
-    let server = serve("authorization-shapes", true).await;
+    let server = serve("authorization-shapes").await;
     let port = server.port;
     let malformed = send(
         port,

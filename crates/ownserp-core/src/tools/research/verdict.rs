@@ -1,10 +1,12 @@
 use serde_json::{Map, Value, json};
 
-use crate::cost::SCRAPE_RESERVATION_CREDITS;
+use crate::cost::{Endpoint, SCRAPE_RESERVATION_CREDITS};
 use crate::response::{
     Assessment, Note, ResearchCoverage, ResearchNextCall, ResearchPlan, Verdict, note,
 };
-use crate::tools::args::{ResearchAngle, ResearchEffort};
+use crate::text::counted;
+use crate::tools::args::{QUERY_SHAPING_ARGUMENTS, ResearchAngle, ResearchEffort};
+use crate::tools::specs::{RESEARCH_TOOL, USAGE_TOOL};
 
 pub(crate) const MIN_ORIGINS: usize = 3;
 const MIN_PAGES_WITH_PASSAGES: usize = 2;
@@ -14,18 +16,6 @@ const NEXT_READ_CHARS: u32 = 20_000;
 const PLAN_ONLY: &str = "isPlanOnly";
 const DEAD_END_STEP: &str =
     "rephrase the question with other words or a narrower topic, then run research again";
-const NARROWING_ARGUMENTS: [&str; 10] = [
-    "exactPhrases",
-    "anyWords",
-    "excludeWords",
-    "sites",
-    "excludeSites",
-    "filetypes",
-    "titleTerms",
-    "urlTerms",
-    "publishedAfter",
-    "publishedBefore",
-];
 const OTHER_ANGLES: [ResearchAngle; 5] = [
     ResearchAngle::News,
     ResearchAngle::Scholar,
@@ -62,7 +52,11 @@ pub(crate) fn assess(
     if coverage.pages_with_passages < pages_needed {
         reasons.push(format!(
             "only {} gave passages that match the question, and {pages_needed} {} needed",
-            counted(coverage.pages_with_passages, "page", "pages"),
+            counted(
+                u64::try_from(coverage.pages_with_passages).unwrap_or(u64::MAX),
+                "page",
+                "pages"
+            ),
             if pages_needed == 1 { "is" } else { "are" }
         ));
     }
@@ -110,14 +104,22 @@ fn origin_shortfall(coverage: &ResearchCoverage, needs: Needs) -> Option<String>
     {
         format!(
             " ({} share a registrable domain or mirror each other)",
-            counted(coverage.hosts, "host", "hosts")
+            counted(
+                u64::try_from(coverage.hosts).unwrap_or(u64::MAX),
+                "host",
+                "hosts"
+            )
         )
     } else {
         String::new()
     };
     Some(format!(
         "only {} {found}{shared}, and {needed} {} independent footing",
-        counted(origins, "independent origin", "independent origins"),
+        counted(
+            u64::try_from(origins).unwrap_or(u64::MAX),
+            "independent origin",
+            "independent origins"
+        ),
         if needed == 1 { "gives" } else { "give" }
     ))
 }
@@ -127,7 +129,7 @@ fn sufficient_reason(coverage: &ResearchCoverage, page_budget: u8) -> String {
         return format!(
             "{} seen in search results, and no page was read",
             counted(
-                coverage.independent_origins,
+                u64::try_from(coverage.independent_origins).unwrap_or(u64::MAX),
                 "independent origin",
                 "independent origins"
             )
@@ -136,11 +138,15 @@ fn sufficient_reason(coverage: &ResearchCoverage, page_budget: u8) -> String {
     format!(
         "{} and {} with passages that match the question",
         counted(
-            coverage.read_origins,
+            u64::try_from(coverage.read_origins).unwrap_or(u64::MAX),
             "independent origin",
             "independent origins"
         ),
-        counted(coverage.pages_with_passages, "page", "pages")
+        counted(
+            u64::try_from(coverage.pages_with_passages).unwrap_or(u64::MAX),
+            "page",
+            "pages"
+        )
     )
 }
 
@@ -148,16 +154,16 @@ fn failed_angles(coverage: &ResearchCoverage) -> Option<String> {
     if coverage.angles_failed == 0 {
         return None;
     }
-    let failed = counted(coverage.angles_failed, "angle", "angles");
+    let failed = counted(
+        u64::try_from(coverage.angles_failed).unwrap_or(u64::MAX),
+        "angle",
+        "angles",
+    );
     Some(format!("{failed} failed"))
 }
 
 fn stopped_early(why: &str) -> String {
     format!("research stopped early: {why}")
-}
-
-fn counted(count: usize, one: &str, many: &str) -> String {
-    format!("{count} {}", if count == 1 { one } else { many })
 }
 
 /// Why a run stopped before it finished its plan.
@@ -192,7 +198,7 @@ pub(crate) fn next_calls(inputs: &NextCallInputs<'_>) -> Vec<ResearchNextCall> {
     let mut calls = Vec::new();
     if inputs.stop == Some(StopKind::Budget) {
         calls.push(call(
-            "usage",
+            USAGE_TOOL,
             json!({}),
             "Free: shows the credits spent and the budget left.",
         ));
@@ -238,7 +244,7 @@ pub(crate) fn dead_end_note(verdict: Verdict, calls: &[ResearchNextCall]) -> Opt
 
 pub(crate) fn plan_call(given: &Map<String, Value>, plan: &ResearchPlan) -> ResearchNextCall {
     call(
-        "research",
+        RESEARCH_TOOL,
         Value::Object(repeated(given)),
         &format!(
             "Runs this plan: it usually costs {} credits and holds up to {} while it runs.",
@@ -277,7 +283,7 @@ fn wider(inputs: &NextCallInputs<'_>) -> Option<ResearchNextCall> {
     let mut arguments = repeated(inputs.given);
     arguments.insert("effort".to_owned(), json!(wider.as_str()));
     Some(call(
-        "research",
+        RESEARCH_TOOL,
         Value::Object(arguments),
         &format!(
             "Widens the run to {} effort, which searches more angles and reads more pages.",
@@ -298,7 +304,7 @@ fn lighter(inputs: &NextCallInputs<'_>) -> Option<ResearchNextCall> {
             arguments.insert("maxPages".to_owned(), json!(fewer_pages));
         }
         return Some(call(
-            "research",
+            RESEARCH_TOOL,
             Value::Object(arguments),
             &format!(
                 "Runs at {} effort, which searches fewer angles and reads fewer pages, so the run fits its deadline.",
@@ -311,7 +317,7 @@ fn lighter(inputs: &NextCallInputs<'_>) -> Option<ResearchNextCall> {
     }
     arguments.insert("maxPages".to_owned(), json!(fewer_pages));
     Some(call(
-        "research",
+        RESEARCH_TOOL,
         Value::Object(arguments),
         &format!("Reads at most {fewer_pages} pages, so the run fits its deadline."),
     ))
@@ -324,7 +330,7 @@ fn without_reads(inputs: &NextCallInputs<'_>) -> Option<ResearchNextCall> {
     let mut arguments = repeated(inputs.given);
     arguments.insert("maxPages".to_owned(), json!(0));
     Some(call(
-        "research",
+        RESEARCH_TOOL,
         Value::Object(arguments),
         &format!(
             "Repeats the research without page reads, because each read reserves {SCRAPE_RESERVATION_CREDITS} credits and the per-call credit ceiling is lower."
@@ -333,7 +339,7 @@ fn without_reads(inputs: &NextCallInputs<'_>) -> Option<ResearchNextCall> {
 }
 
 fn unfiltered(inputs: &NextCallInputs<'_>) -> Option<ResearchNextCall> {
-    let narrowing: Vec<&str> = NARROWING_ARGUMENTS
+    let narrowing: Vec<&str> = QUERY_SHAPING_ARGUMENTS
         .into_iter()
         .filter(|name| inputs.given.contains_key(*name))
         .collect();
@@ -345,7 +351,7 @@ fn unfiltered(inputs: &NextCallInputs<'_>) -> Option<ResearchNextCall> {
         arguments.remove(*name);
     }
     Some(call(
-        "research",
+        RESEARCH_TOOL,
         Value::Object(arguments),
         &format!(
             "Repeats the research without {}, which narrowed the search.",
@@ -360,7 +366,7 @@ fn read_unread(inputs: &NextCallInputs<'_>) -> Option<ResearchNextCall> {
     }
     let url = inputs.unread_url?;
     Some(call(
-        "scrape",
+        Endpoint::Scrape.tool_name(),
         json!({"url": url, "maxChars": NEXT_READ_CHARS}),
         "Reads the best source that research did not read.",
     ))
@@ -371,7 +377,7 @@ fn web_search(inputs: &NextCallInputs<'_>) -> Option<ResearchNextCall> {
         return None;
     }
     Some(call(
-        "search",
+        Endpoint::Search.tool_name(),
         json!({"q": inputs.question}),
         "Asks the web search, which no angle of this run used.",
     ))
@@ -400,7 +406,7 @@ fn other_angles(inputs: &NextCallInputs<'_>) -> Option<ResearchNextCall> {
         unused.join(" and "),
         if unused.len() == 1 { "angle" } else { "angles" }
     );
-    Some(call("research", Value::Object(arguments), &reason))
+    Some(call(RESEARCH_TOOL, Value::Object(arguments), &reason))
 }
 
 #[cfg(test)]

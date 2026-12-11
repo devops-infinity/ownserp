@@ -7,6 +7,9 @@ On 2.x? Follow the [UPGRADING.md of the v3.0.0 release](https://github.com/devop
 ## Who is affected
 
 - High impact: anyone who sets a tuning setting, such as a spending cap, through an `OWNSERP_*` environment variable. That covers shell profiles, MCP client entries, service units, Compose files, and container run commands.
+- High impact: anyone who runs `serve --http` without a bearer token, or with `require_token` in the profile.
+- High impact: anyone who runs several ownserp processes on one ledger folder, or sets `callsPerDay` or `creditsPerDay` in `callers.json`.
+- Medium impact: a REST client that reads the status of a reused `runOnceKey` or of describing a tool its caller policy refuses.
 - Low impact: anyone who passes `OWNSERP_INSTALL_DIR`, `OWNSERP_STALE_DAYS`, or `OWNSERP_STRICT_GATE` to the scripts under `tools/`.
 
 The move takes a few minutes per machine.
@@ -14,7 +17,7 @@ The move takes a few minutes per machine.
 ## Before you start
 
 - Install the release through the channel you used before. `ownserp update` prints the command for your install.
-- Stop every running `ownserp serve`, and start it again after the install. A running process keeps the version it started with.
+- Stop every running `ownserp serve` and every other ownserp process that uses the same ledger folder, and start them again after the install. A running process keeps the version it started with, and an older process reads the new ledger rows as a broken chain.
 - Run `ownserp doctor` with your usual environment. Its warnings section names every removed variable that is still set, and its problems section names anything `serve` would refuse.
 - This release doesn't name a variable from before 3.0.0 in any warning. Such a variable has no effect, so rename it as the v3.0.0 guide says before you install.
 
@@ -38,9 +41,9 @@ After: the binary ignores those variables. Each setting comes from its profile k
 - `OWNSERP_DEFAULT_FRESHNESS`: the `default_freshness` profile key.
 - `OWNSERP_AUTO_RESOLVE_LINKS`: the `auto_resolve_links` profile key.
 - `OWNSERP_REQUEST_TIMEOUT_SECS`: the `request_timeout_secs` profile key.
-- `OWNSERP_REQUIRE_TOKEN`: the `require_token` profile key.
+- `OWNSERP_REQUIRE_TOKEN`: removed with no replacement.
 
-A process that still sets one of them prints one warning line, such as `ignored removed variables: OWNSERP_CACHE_TTL_SECS is now the cache_ttl_secs profile key`, and the value has no effect. A spending cap set through the environment stops applying. A reachable HTTP server then refuses to start until the profile sets `session_budget_credits`, and a loopback server runs with no cap. A server kept open with `OWNSERP_REQUIRE_TOKEN=false` refuses to start until the profile sets `require_token = false`.
+A process that still sets one of them prints one warning line, such as `ignored removed variables: OWNSERP_CACHE_TTL_SECS is now the cache_ttl_secs profile key`, and the value has no effect. A spending cap set through the environment stops applying. A reachable HTTP server then refuses to start until the profile sets `session_budget_credits`, and a loopback server runs with no cap. `serve --http` requires a bearer token on every bind, loopback included, and a profile that sets `require_token` is refused. Delete the key, run `ownserp token create <name>`, and give the token to each HTTP client, or connect the client over stdio.
 
 The environment keeps `SERPER_API_KEY`, `OWNSERP_PROFILE`, `OWNSERP_BIND`, `OWNSERP_LEDGER_DIR`, `OWNSERP_TOKEN_STORE`, `OWNSERP_BEARER_TOKENS`, `OWNSERP_BEARER_TOKEN_FILE`, `OWNSERP_ALLOWED_HOSTS`, `OWNSERP_IN_CONTAINER`, and `OWNSERP_LOG_FORMAT`. A setting resolves in this order: the flag, then the environment for those names, then the profile, then the default.
 
@@ -75,6 +78,38 @@ The scripts under `tools/` take flags in place of three variables:
 
 Fix: use the flag in every script, alias, or note that set one of these variables.
 
+## HTTP always needs a bearer token
+
+Before: a loopback server with `require_token = false` in the profile served requests with no token.
+
+After: `serve --http` needs a usable bearer token on every bind, loopback included, for MCP at `/mcp` and REST at `/v1`. A profile that sets `require_token` is refused, and `OWNSERP_REQUIRE_TOKEN` is named in the removed-variables warning with no replacement. stdio needs no token.
+
+Fix:
+
+1. Delete `require_token` from the profile.
+2. Run `ownserp token create <name>`. Add `--token-store <path>` when the server reads a store other than the default.
+3. Give the token to each HTTP client. `ownserp mcp-config --client <client> --url <URL> --write` writes an entry that reads it from `OWNSERP_BEARER_TOKEN`.
+4. Or connect the client over stdio with `ownserp serve`, which needs no token.
+
+## Shared ledgers hold caller limits and the budget across processes
+
+Before: each process counted `callsPerDay` and `creditsPerDay` in its own memory, a restart reset them, and each process applied its own `session_budget_credits` to the shared ledger.
+
+After: ledger rows and claims carry the caller name, and claims carry the process budget. `callsPerDay` and `creditsPerDay` count the caller's ledger rows of the last 24 hours plus its calls in flight in every process on the ledger, across restarts. A call is one recorded request, so each research angle and page read counts toward `callsPerDay`. Processes on one ledger are held to the lowest live `session_budget_credits`. Rows written before the upgrade carry no caller and count for no caller.
+
+Fix:
+
+1. Set the same `session_budget_credits` in every process that shares a ledger folder.
+2. Raise `callsPerDay` for a caller that runs `research`, which records one row per angle and per page read.
+3. To let one token spend past the shared budget, set `powerCredits` for it in `callers.json`.
+
+## REST status changes
+
+- A `runOnceKey` sent again with other arguments answers `422` with `ownserp.run_once_key_reused`, in place of `409`. A key whose first call still runs keeps `409` with `ownserp.run_once_in_flight`.
+- `GET /v1/tools/{name}` for a tool the caller policy refuses answers `403` with the refusal, in place of `404`.
+
+Fix: update any client that branches on these status codes.
+
 ## Verify the upgrade
 
 1. Run `ownserp --version` and confirm the version you installed.
@@ -83,4 +118,4 @@ Fix: use the flag in every script, alias, or note that set one of these variable
 
 ## Roll back
 
-Stop `ownserp serve`, install 3.0.0 through the same channel, and start it again. 3.0.0 reads the same profile keys, so the profile needs no change. The ledger needs no step either.
+Stop every ownserp process on the ledger. Run `ownserp audit rotate` with this release, so 3.0.0 starts a fresh chain instead of reading rows that carry a caller, then install 3.0.0 through the same channel and start it again. The rotated file keeps the spend history, and the session budget starts again at zero. Put back `require_token = false` only if you need an open loopback server again, and delete the `run-once.jsonl`, `run-once.lock`, and `run-once` entries from the ledger folder, which 3.0.0 does not read.

@@ -34,7 +34,7 @@ Over MCP, the body is the `structuredContent` of a result with `isError: true`. 
   - REST status: `403`.
   - Fix: the operator sets the profile key the message names and restarts the server.
 - `ownserp.run_once_key_reused`: this `runOnceKey` was first sent with other arguments.
-  - REST status: `409`.
+  - REST status: `422`.
   - Fix: send a fresh key for different work, or the original arguments to get the stored answer.
 - `ownserp.run_once_in_flight`: the first call with this `runOnceKey` is still running.
   - REST status: `409`.
@@ -43,15 +43,15 @@ Over MCP, the body is the `structuredContent` of a result with `isError: true`. 
 ### Access
 
 - `ownserp.unauthorized`: the bearer token is missing, wrong, expired, or revoked.
-  - REST status: `401`, with a `WWW-Authenticate: Bearer` header.
-  - Fix: send `Authorization: Bearer <token>` with an active token. The operator runs `ownserp token list` to see which store tokens are active.
+  - REST status: `401`, with a `WWW-Authenticate: Bearer` header, or `Bearer error="invalid_token"` when a token was sent and is wrong, expired, or revoked.
+  - Fix: send `Authorization: Bearer <token>` with an active token. The operator runs `ownserp token list` to see which store tokens are active, and `ownserp token create <name>` to make one. Every HTTP request to `/mcp`, `/v1`, and `/metrics` needs a token on every bind, loopback included; a client that cannot send one connects over stdio instead.
 - `ownserp.auth_rate_limited`: five failed tokens from one client address within 60 seconds lock that address for 30 seconds.
-  - REST status: `429`.
+  - REST status: `429`, with a `WWW-Authenticate: Bearer` header.
   - Fix: wait the seconds in `Retry-After`. A correct token still works during the lock.
 - `ownserp.caller_refused`: the caller policy in `callers.json` does not let this token call the tool or read `/metrics`, or the call alone reserves more than the caller's `creditsPerDay`.
   - REST status: `403`.
   - Fix: call only the tools that `tools/list` or `GET /v1/tools` shows for this token, or pick a cheaper call. Only the operator can change `callers.json`.
-- `ownserp.caller_rate_limited`: the caller used up its `callsPerMinute`, `callsPerDay`, or `creditsPerDay` window in `callers.json`.
+- `ownserp.caller_rate_limited`: the caller used up its `callsPerMinute`, `callsPerDay`, or `creditsPerDay` window in `callers.json`. The day windows count across every process on the ledger.
   - REST status: `429`.
   - Fix: wait `retryAfterSecs`. The operator can raise the limit in `callers.json`, and the server reads a changed file within a second.
 - `ownserp.origin_refused`: the request carries an `Origin` header, or a `Sec-Fetch-Site` header other than `same-origin` or `none`, as a browser does.
@@ -61,7 +61,7 @@ Over MCP, the body is the `structuredContent` of a result with `isError: true`. 
   - REST status: `403`.
   - Fix: the operator adds the host to `OWNSERP_ALLOWED_HOSTS` or the `allowed_hosts` profile key and restarts the server.
 - `ownserp.token_store_unreadable`: the token store has not loaded for over 60 seconds, so every store token is refused. Static tokens still work.
-  - REST status: `503`.
+  - REST status: `503`, with a `WWW-Authenticate: Bearer` header.
   - Fix: the operator runs `ownserp doctor`, which names the cause. The store must be owner-only (`chmod 600`), owned by the user that runs the server, in a folder only that user can write, and hold valid JSON. The server reads it again every second, with no restart.
 
 ### Spending and limits
@@ -71,12 +71,12 @@ Over MCP, the body is the `structuredContent` of a result with `isError: true`. 
   - `aboveBudget`: the call alone reserves more than `session_budget_credits`. Pick a cheaper call.
   - `spent`: the ledger chain has used up `session_budget_credits`. The operator raises the profile key and restarts the server, or runs `ownserp audit rotate`, which starts the count again at zero.
   - `heldHere`: calls in flight in this process hold the rest of the budget. Wait `retryAfterSecs`, 5 seconds.
-  - `heldElsewhere`: another ownserp process on the same ledger holds the rest. Wait `retryAfterSecs`, at most 600 seconds.
+  - `heldElsewhere`: another ownserp process on the same ledger holds the rest. Wait `retryAfterSecs`, 5 seconds. If that process died, its claim is released at the expiry the message names.
   - REST status: `429`.
 - `ownserp.rate_limited`: Serper refused the call for its rate limit, or this caller passed `rate_limit_per_minute` on this server.
   - REST status: `429`.
   - Fix: wait `retryAfterSecs` and send the call again. A Serper rate limit waits 60 seconds. The operator can raise `rate_limit_per_minute` in the profile, or set it to `0` to turn the limit off.
-- `ownserp.busy`: the server is full. It already runs 128 requests, a connection cap is reached, the caller holds its share of the request slots, or the caller holds the most MCP tasks the server keeps for one caller.
+- `ownserp.busy`: the server is full. It already runs 128 requests, a connection cap is reached, the caller holds its share of the request slots, the caller holds the most MCP tasks the server keeps for one caller, 128 calls with `runOnceKey` already run, or the run-once store (or the caller's share of it) is full of calls still running. Nothing was sent or billed; resend after `retryAfterSecs`, with the same `runOnceKey` when the call had one.
   - REST status: `503`.
   - Fix: wait `retryAfterSecs`, then send the request again.
 - `ownserp.update_rate_limited`: GitHub declined the release lookup of `ownserp update`, usually for its rate limit.
@@ -93,6 +93,7 @@ Over MCP, the body is the `structuredContent` of a result with `isError: true`. 
   - Fix: wait and retry. If it stays busy, find the holder with `lsof` on the ledger file.
 - `ownserp.ledger_fault`: the ledger or its reservation file cannot be read or written, so paid calls stop.
   - REST status: `503`.
+  - `isRetryable` is true with `retryAfterSecs` of 2 when the fault clears by itself: rows that wait to be written, or a write that failed without damage to the chain or the reservation file. A broken chain or a damaged reservation file is not retryable. A damaged run-once store (`run-once.jsonl` or a file in the `run-once` folder) also refuses keyed calls with this code: delete `run-once.jsonl` and the `run-once` folder. A store written by a newer ownserp build refuses the same way: run the newest build on every process that uses the ledger folder, and keep the store.
   - Fix: the operator runs `ownserp audit verify`, which names the ledger's state and the next step. For a damaged reservation file, the step is `ownserp audit clear-reservations --yes`. Common causes are folder permissions, a full disk, and a broken hash chain.
 - `ownserp.cancelled`: the client cancelled the call, or a stop signal ended it.
   - REST status: `503`.
@@ -124,20 +125,20 @@ Over MCP, the body is the `structuredContent` of a result with `isError: true`. 
 - `ownserp.keychain_error`: the OS keychain failed.
   - REST status: `500`.
   - Fix: set `SERPER_API_KEY` instead, or start a session bus with a keyring service.
-- `ownserp.config_error`: a setting is invalid or missing, or `serve --http` refuses to start. A bind beyond loopback needs a bearer token and the `session_budget_credits` profile key, and any HTTP server needs a usable token while `require_token` is on.
+- `ownserp.config_error`: a setting is invalid or missing, or `serve --http` refuses to start. Any HTTP server needs a usable bearer token on every bind, loopback included, and a bind beyond loopback also needs the `session_budget_credits` profile key. A profile that sets the removed key `require_token` or `trusted_proxies` is refused with this code. When a running server has no usable token left, `/readyz` answers `503` with this code.
   - REST status: `500`.
-  - Fix: correct the setting the message names. `ownserp doctor` shows each resolved value and where it came from, and `ownserp doctor --http` lists what would stop `serve --http`.
+  - Fix: correct the setting the message names. For a missing token, run `ownserp token create <name>` (with `--token-store <path>` when the store path is set), or connect the client over stdio, which needs no token. For a removed key, delete it from the profile. `ownserp doctor` shows each resolved value and where it came from, and `ownserp doctor --http` lists what would stop `serve --http`.
 
 ## Exit codes
 
-- `0`: success. A command whose reader closes the output early also exits `0`.
+- `0`: success. A command whose reader closes the output early also exits `0`, unless the command already failed: then it keeps its own exit code, such as `2` for `ownserp audit remove` without `--yes` or `1` for `ownserp config show` with a problem.
 - `1`: a failure not listed below, including `ownserp.busy`, `ownserp.config_error`, `ownserp.host_refused`, `ownserp.internal_error`, `ownserp.keychain_error`, `ownserp.ledger_busy`, `ownserp.ledger_fault`, `ownserp.origin_refused`, `ownserp.shutting_down`, `ownserp.token_store_unreadable`, and `ownserp.unauthorized`.
 - `2`: a bad command line, or `ownserp.bad_request`, `ownserp.tool_not_found`, `ownserp.tool_disabled`, `ownserp.caller_refused`, or `ownserp.run_once_key_reused`. A command that needs `--yes`, such as `ownserp token remove` or `ownserp audit remove`, also exits `2` when it only lists what it would remove.
 - `3`: `ownserp.auth_missing` or `ownserp.auth_failed`.
 - `4`: `ownserp.budget_refused`, `ownserp.credits_exhausted`, `ownserp.rate_limited`, `ownserp.caller_rate_limited`, `ownserp.auth_rate_limited`, `ownserp.update_rate_limited`, or `ownserp.run_once_in_flight`.
 - `5`: `ownserp.upstream_failed` or `ownserp.deadline_exceeded`.
 - `75`: the HTTP server made no progress for 60 seconds and exited, so its supervisor can restart it.
-- `129`, `130`, and `143`: SIGHUP, Ctrl-C, or SIGTERM stopped a tool command. `130` is also the exit code of `ownserp.cancelled`.
+- `129`, `130`, and `143`: SIGHUP, Ctrl-C, or SIGTERM stopped a tool command, `ownserp eval`, or `ownserp passage-model sync`. `130` is also the exit code of `ownserp.cancelled`.
 
 ## A removed variable is ignored
 

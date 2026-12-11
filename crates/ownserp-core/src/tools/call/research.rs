@@ -7,9 +7,8 @@ use tokio_util::sync::CancellationToken;
 
 use super::ToolContext;
 use super::pages::scrape;
-use super::record::{
-    Payload, answer_clipped, cost_info, deliver, placeholder_cost, shaped, usd_text,
-};
+use super::record::{Payload, cost_info, deliver, placeholder_cost, shaped};
+use super::research_notes::{research_line, run_notes, with_clip_note};
 use super::search::search_from_args;
 use crate::caller_policy::scoped_tool_refusal;
 use crate::client::call_deadline;
@@ -18,8 +17,7 @@ use crate::error::{BudgetCause, Error, Result};
 use crate::passage_model::Fallback;
 use crate::projection::{self, ResearchHit};
 use crate::response::{
-    CostInfo, Note, PageState, ResearchCoverage, ResearchOutput, ResearchSource, Verdict, note,
-    note_clauses,
+    Note, PageState, ResearchCoverage, ResearchOutput, ResearchSource, Verdict, note, note_clauses,
 };
 use crate::text::{self, MESSAGE_CHARS};
 use crate::tools::args::{ResearchAngle, ResearchArgs, ScrapeArgs};
@@ -35,11 +33,10 @@ const PAGE_READ_CHARS: u32 = 40_000;
 const PAGES_AT_ONCE: usize = 2;
 const PASSAGE_SCORING_BUDGET: Duration = Duration::from_secs(30);
 const MIN_BACKFILL_TIME: Duration = Duration::from_secs(10);
-const SUMMARY_TITLE_CHARS: usize = 160;
 const PROGRESS_STEPS: usize = 4;
 
 #[derive(Debug)]
-enum Stop {
+pub(super) enum Stop {
     Budget { detail: String, cause: BudgetCause },
     Deadline,
 }
@@ -61,7 +58,7 @@ impl Stop {
         }
     }
 
-    fn note(&self) -> Note {
+    pub(super) fn note(&self) -> Note {
         let next_step = match self {
             Self::Budget { .. } => format!(
                 "call usage to see the budget left, or pass a lower maxPages: each page read reserves {SCRAPE_RESERVATION_CREDITS} credits"
@@ -85,7 +82,7 @@ enum Absorbed {
 }
 
 #[derive(Debug, Default)]
-struct Withheld {
+pub(super) struct Withheld {
     angles: Vec<ResearchAngle>,
     reads: bool,
 }
@@ -101,7 +98,7 @@ impl Withheld {
         Ok(Self { angles, reads })
     }
 
-    fn notes(&self) -> Vec<Note> {
+    pub(super) fn notes(&self) -> Vec<Note> {
         let mut notes = Vec::new();
         if !self.angles.is_empty() {
             let names: Vec<&str> = self.angles.iter().map(|angle| angle.as_str()).collect();
@@ -144,16 +141,16 @@ struct Deadlines {
 }
 
 #[derive(Debug, Default)]
-struct Run {
+pub(super) struct Run {
     credits: u32,
     read_credits: u32,
-    stop: Option<Stop>,
+    pub(super) stop: Option<Stop>,
     kept_error: Option<Error>,
-    failed_angles: Vec<(ResearchAngle, &'static str)>,
-    passages_fallback: Option<Fallback>,
-    unanswered: usize,
-    backfill: Option<(usize, usize)>,
-    withheld: Withheld,
+    pub(super) failed_angles: Vec<(ResearchAngle, &'static str)>,
+    pub(super) passages_fallback: Option<Fallback>,
+    pub(super) unanswered: usize,
+    pub(super) backfill: Option<(usize, usize)>,
+    pub(super) withheld: Withheld,
 }
 
 impl Run {
@@ -244,10 +241,6 @@ fn time_left(deadline: Instant) -> Duration {
     deadline.saturating_duration_since(Instant::now())
 }
 
-fn counted(count: usize, one: &str, many: &str) -> String {
-    format!("{count} {}", if count == 1 { one } else { many })
-}
-
 pub(super) async fn research(
     ctx: &ToolContext,
     args: ResearchArgs,
@@ -269,8 +262,12 @@ pub(super) async fn research(
         Some(PROGRESS_STEPS),
         &format!(
             "planned {} and up to {}",
-            counted(request.angles.len(), "search angle", "search angles"),
-            counted(usize::from(request.max_pages), "page read", "page reads")
+            text::counted(
+                u64::try_from(request.angles.len()).unwrap_or(u64::MAX),
+                "search angle",
+                "search angles"
+            ),
+            text::counted(u64::from(request.max_pages), "page read", "page reads")
         ),
     );
     let mut run = Run {
@@ -283,7 +280,11 @@ pub(super) async fn research(
         &format!(
             "searched: {} of {} answered",
             found.len(),
-            counted(request.angles.len(), "angle", "angles")
+            text::counted(
+                u64::try_from(request.angles.len()).unwrap_or(u64::MAX),
+                "angle",
+                "angles"
+            )
         ),
     );
     if found.is_empty()
@@ -309,7 +310,14 @@ pub(super) async fn research(
     let read_count = reads.values().filter(|read| read.is_some()).count();
     progress::step(
         Some(PROGRESS_STEPS),
-        &format!("read {}", counted(read_count, "page", "pages")),
+        &format!(
+            "read {}",
+            text::counted(
+                u64::try_from(read_count).unwrap_or(u64::MAX),
+                "page",
+                "pages"
+            )
+        ),
     );
     let (sources, counts) = research::sources(&kept, reads, request.preset, crate::utc::unix_now());
     let coverage = ResearchCoverage {
@@ -611,108 +619,6 @@ const fn verdict_word(verdict: Verdict) -> &'static str {
         Verdict::Thin => "thin",
         Verdict::Sufficient => "sufficient",
     }
-}
-
-fn run_notes(request: &ResearchRequest, run: &Run, coverage: &ResearchCoverage) -> Vec<Note> {
-    let mut notes: Vec<Note> = request.routed_note().into_iter().collect();
-    notes.extend(run.withheld.notes());
-    notes.extend(run.stop.as_ref().map(Stop::note));
-    if !run.failed_angles.is_empty() {
-        let failed: Vec<String> = run
-            .failed_angles
-            .iter()
-            .map(|(angle, code)| format!("{} ({code})", angle.as_str()))
-            .collect();
-        notes.push(Note::new(
-            note::ANGLE_FAILED,
-            format!("a search angle failed: {}", failed.join(", ")),
-            "run research again, or call the failed endpoint's own tool to see its error",
-        ));
-    }
-    if let Some(fallback) = &run.passages_fallback {
-        notes.push(Note::new(
-            note::PASSAGES_BY_WORDS,
-            format!(
-                "passages were picked by word match: {}",
-                text::clean(&fallback.reason(), MESSAGE_CHARS)
-            ),
-            fallback.next_step(),
-        ));
-    }
-    if run.unanswered > 0 {
-        notes.push(Note::new(
-            note::PASSAGES_UNANSWERED,
-            format!(
-                "the passage model found no passage that answers the question on {} of {}",
-                run.unanswered,
-                counted(coverage.pages_read, "read page", "read pages")
-            ),
-            "call scrape on a source without passages to read it whole, or ask the question in other words",
-        ));
-    }
-    if coverage.pages_failed > 0 {
-        let tried = coverage.pages_failed.saturating_add(coverage.pages_read);
-        notes.push(Note::new(
-            note::READ_FAILED,
-            format!("{} of {tried} page reads failed", coverage.pages_failed),
-            "call scrape on a source whose page is failed to see its error, or read another source",
-        ));
-    }
-    if let Some((tried, read)) = run.backfill {
-        notes.push(Note::new(
-            note::PAGES_BACKFILLED,
-            format!(
-                "after reads failed, research tried {} from other hosts and read {read}",
-                counted(tried, "more page", "more pages")
-            ),
-            "cite the replacement pages like any other source",
-        ));
-    }
-    notes
-}
-
-fn with_clip_note(notes: &[Note], delivered: &Value) -> Vec<Note> {
-    let mut found = notes.to_vec();
-    if answer_clipped(delivered) {
-        found.push(Note::new(
-            note::ANSWER_CLIPPED,
-            "sources were left out to fit the response limits",
-            "pass a lower maxSources, or use fields=minimal",
-        ));
-    }
-    found
-}
-
-fn research_line(delivered: &Value, cost: &CostInfo, notes: &[Note]) -> String {
-    let verdict = delivered
-        .pointer("/assessment/verdict")
-        .and_then(Value::as_str)
-        .unwrap_or("unknown");
-    let sources = delivered.get("sources").and_then(Value::as_array);
-    let count = sources.map_or(0, Vec::len);
-    let read = sources.map_or(0, |sources| {
-        sources
-            .iter()
-            .filter(|source| source.get("page").and_then(Value::as_str) == Some("read"))
-            .count()
-    });
-    let mut line = format!(
-        "{verdict}: {count} sources, {read} pages read; cost: {} credits ({})",
-        cost.credits,
-        usd_text(cost.usd)
-    );
-    line.push_str(&note_clauses(notes));
-    let top = sources
-        .and_then(|sources| sources.first())
-        .and_then(|first| first.get("title"))
-        .and_then(Value::as_str);
-    if let Some(title) = top {
-        line.push_str(&format!(
-            "; top: {}",
-            text::cap(title, SUMMARY_TITLE_CHARS).0
-        ));
-    }
-    line
 }
 
 fn answer_plan(
@@ -1201,8 +1107,7 @@ mod tests {
                 let arguments = json!({"question": question, "effort": effort});
                 let args: ResearchArgs = serde_json::from_value(arguments.clone()).expect("args");
                 let plan = ResearchRequest::new(&args).expect("request").plan();
-                let held =
-                    crate::caller_policy::worst_hold("research", arguments.as_object(), true);
+                let held = crate::holds::worst_hold("research", arguments.as_object(), true);
                 assert!(
                     held >= u64::from(plan.reserved_credits),
                     "{question} {effort}"
@@ -1225,20 +1130,11 @@ mod tests {
     }
     #[tokio::test]
     async fn research_reports_progress_at_plan_search_read_and_assess() {
-        use std::sync::Mutex;
-
-        use crate::tools::progress::{Progress, ProgressSink, reporting};
+        use crate::tools::progress::{Progress, recording_sink, reporting};
 
         let server = upstream(200).await;
         let (ctx, _scratch) = context("research-progress", &server.uri(), "");
-        let seen = Arc::new(Mutex::new(Vec::new()));
-        let recorder = Arc::clone(&seen);
-        let sink: ProgressSink = Arc::new(move |position, total, message: &str| {
-            recorder
-                .lock()
-                .expect("lock")
-                .push((position, total, message.to_owned()));
-        });
+        let (sink, seen) = recording_sink();
         let arguments = json!({"question": QUESTION, "effort": "quick"});
         let value = reporting(Progress::reporting_to(sink), run_research(&ctx, arguments)).await;
         assert_eq!(value["isError"], Value::Bool(false), "{value}");

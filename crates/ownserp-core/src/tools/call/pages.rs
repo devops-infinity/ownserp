@@ -8,14 +8,15 @@ use url::Url;
 use super::ToolContext;
 use super::record::{
     Attempt, Payload, answer_clipped, append_call_or_log, args_hash, cost_info, deliver,
-    finish_free, kept_or_recorded, measure, placeholder_cost, recorded, reported_credits,
-    reserve_budget_at, shaped, usd_text,
+    finish_free, hold_caller_call, kept_or_recorded, measure, placeholder_cost, recorded,
+    recorded_holding, reported_credits, reserve_budget_at, shaped,
 };
-use super::search::result_count;
+use super::search_shaping::result_count;
 use crate::cache::{CachedBody, SCRAPE_CACHE_TTL_SECS};
 use crate::cost::{Endpoint, SCRAPE_RESERVATION_CREDITS};
 use crate::error::Result;
 use crate::ledger::{CallRecord, CallStatus, Reservation};
+use crate::projection::usd_text;
 use crate::projection::{self, PageWindow, ScrapeLists, ScrapeRequest};
 use crate::response::{CostInfo, Envelope, Note, ResolveOutput, ScrapeOutput, note, note_clauses};
 use crate::tools::args::{LocationsArgs, PresentedArgs, ResolveArgs, ScrapeArgs};
@@ -48,7 +49,7 @@ pub(super) async fn scrape(
                 cache_hit: true,
                 ..attempt.success(None, 0)
             },
-            reservation: None,
+            reservation: hold_caller_call(ctx).await?,
             charged: 0,
             cache_age: Some(age),
         };
@@ -249,13 +250,14 @@ pub(super) async fn locations(
     );
     let hashed = args_hash(ctx, &pairs)?;
     let attempt = Attempt::new(endpoint.tool_name(), endpoint.path(), &hashed, 0);
+    let mut hold = hold_caller_call(ctx).await?;
     let outcome = ctx.client.get(endpoint, &query, cancellation).await;
-    let raw = recorded(ctx, &attempt, outcome).await?;
+    let raw = recorded_holding(ctx, &attempt, &mut hold, outcome).await?;
     let items = projection::locations(&raw);
     let top = items.first().and_then(|item| item.canonical_name.clone());
     let payload = Payload::measured(shaped(&Envelope::new(items, placeholder_cost()))?)?;
     let bytes = payload.bytes as u64;
-    finish_free(ctx, &attempt, bytes, payload, |delivered| {
+    finish_free(ctx, &attempt, hold, bytes, payload, |delivered| {
         projection::summary_text(result_count(delivered), top.as_deref(), 0, Some(0.0))
     })
     .await
@@ -270,8 +272,9 @@ pub(super) async fn resolve(
     let body = args.body()?;
     let hashed = args_hash(ctx, &body)?;
     let attempt = Attempt::new(endpoint.tool_name(), endpoint.path(), &hashed, 0);
+    let mut hold = hold_caller_call(ctx).await?;
     let outcome = ctx.client.post(endpoint, &body, cancellation).await;
-    let raw = recorded(ctx, &attempt, outcome).await?;
+    let raw = recorded_holding(ctx, &attempt, &mut hold, outcome).await?;
     let (items, retry_after) = projection::resolved_links(&raw, &args.links);
     let count = items.len();
     let top = items.iter().find_map(|item| item.resolved.clone());
@@ -284,7 +287,7 @@ pub(super) async fn resolve(
     };
     let payload = Payload::measured(shaped(&output)?)?;
     let bytes = payload.bytes as u64;
-    finish_free(ctx, &attempt, bytes, payload, |_| {
+    finish_free(ctx, &attempt, hold, bytes, payload, |_| {
         let mut text = projection::summary_text(count, top.as_deref(), 0, Some(0.0));
         if let Some(seconds) = retry_after {
             text.push_str(&format!("; retry after {seconds}s"));

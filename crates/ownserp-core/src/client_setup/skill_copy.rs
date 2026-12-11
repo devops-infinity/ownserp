@@ -1,9 +1,15 @@
-use std::io::ErrorKind;
+use std::fs::{File, OpenOptions};
+use std::io::{ErrorKind, Seek};
 use std::path::{Path, PathBuf};
 
 use sha2::{Digest, Sha256};
 
 use super::client::{ClientScope, ClientTool};
+use crate::file_safety::no_follow;
+use crate::fs_read::read_capped;
+
+const MAX_BUILD_RECORD_BYTES: u64 = 256;
+const MAX_SKILL_COPY_BYTES: u64 = 1024 * 1024;
 
 /// File in a skills folder that names the ownserp build that wrote the skill there.
 pub const SKILL_BUILD_RECORD: &str = ".ownserp-skill-build";
@@ -70,13 +76,21 @@ fn record_text(build: &str, content: &[u8]) -> String {
 /// The build named in the skills folder's record, when that record describes `content`.
 #[must_use]
 pub fn recorded_skill_build(skills_folder: &Path, content: &[u8]) -> Option<String> {
-    let record = std::fs::read(skills_folder.join(SKILL_BUILD_RECORD)).ok()?;
+    let file = open_no_follow(&skills_folder.join(SKILL_BUILD_RECORD)).ok()?;
+    let record = read_capped(file, MAX_BUILD_RECORD_BYTES).ok()??;
     let record = String::from_utf8(record).ok()?;
     record
         .lines()
         .next()
         .filter(|build| record == record_text(build, content))
         .map(str::to_owned)
+}
+
+fn open_no_follow(path: &Path) -> std::io::Result<File> {
+    let mut options = OpenOptions::new();
+    options.read(true);
+    no_follow(&mut options);
+    options.open(path)
 }
 
 fn release_numbers(build: &str) -> Option<Vec<u64>> {
@@ -116,15 +130,28 @@ pub fn inspect_skill_copy(
         Err(error) if error.kind() == ErrorKind::NotFound => return Ok(SkillCopy::Missing),
         Err(error) => return Err(error),
     }
-    let present = std::fs::read(&file)?;
-    if present == document.as_bytes() {
-        return Ok(SkillCopy::Current);
-    }
+    let mut handle = open_no_follow(&file)?;
+    let cap = u64::try_from(document.len())
+        .unwrap_or(u64::MAX)
+        .saturating_add(1);
+    let present = match read_capped(&mut handle, cap)? {
+        Some(present) if present == document.as_bytes() => return Ok(SkillCopy::Current),
+        Some(present) => Some(present),
+        // A longer copy differs, but a newer build's copy still needs its digest checked.
+        None => {
+            handle.rewind()?;
+            read_capped(&mut handle, MAX_SKILL_COPY_BYTES)?
+        }
+    };
     Ok(SkillCopy::Differs {
-        newer_build: record_folder
-            .and_then(|folder| recorded_skill_build(folder, &present))
-            .filter(|build| is_newer_build(build)),
+        newer_build: present.and_then(|present| newer_build_of(record_folder, &present)),
     })
+}
+
+fn newer_build_of(record_folder: Option<&Path>, content: &[u8]) -> Option<String> {
+    record_folder
+        .and_then(|folder| recorded_skill_build(folder, content))
+        .filter(|build| is_newer_build(build))
 }
 
 /// The user skills folder of every client whose folder is under `home`.
@@ -315,6 +342,69 @@ mod tests {
             inspect(&skills).expect("edited after"),
             SkillCopy::Differs { newer_build: None }
         );
+    }
+
+    #[test]
+    fn a_skill_copy_longer_than_the_built_in_skill_differs_and_keeps_its_newer_build() {
+        let skills = ScratchDir::new("skill-copy-longer");
+        let longer = format!("{}\n# a section from a newer build\n", skill_markdown());
+        seed(
+            &skills,
+            &longer,
+            Some(record_text("9999.0.0", longer.as_bytes())),
+        );
+        assert_eq!(
+            inspect(&skills).expect("longer"),
+            SkillCopy::Differs {
+                newer_build: Some("9999.0.0".to_owned())
+            }
+        );
+    }
+
+    #[test]
+    fn a_skill_copy_over_the_read_cap_differs_with_no_newer_build() {
+        let skills = ScratchDir::new("skill-copy-over-cap");
+        let huge = "x".repeat(usize::try_from(MAX_SKILL_COPY_BYTES).expect("cap") + 1);
+        seed(
+            &skills,
+            &huge,
+            Some(record_text("9999.0.0", huge.as_bytes())),
+        );
+        assert_eq!(
+            inspect(&skills).expect("over the cap"),
+            SkillCopy::Differs { newer_build: None }
+        );
+    }
+
+    #[test]
+    fn a_build_record_over_its_cap_is_no_record() {
+        let skills = ScratchDir::new("skill-record-over-cap");
+        let padded = format!(
+            "{}{}",
+            record_text("9999.0.0", b"text"),
+            "\n".repeat(usize::try_from(MAX_BUILD_RECORD_BYTES).expect("cap"))
+        );
+        std::fs::write(skills.join(SKILL_BUILD_RECORD), padded).expect("record");
+        assert_eq!(recorded_skill_build(&skills, b"text"), None);
+        std::fs::write(
+            skills.join(SKILL_BUILD_RECORD),
+            record_text("9999.0.0", b"text"),
+        )
+        .expect("record");
+        assert_eq!(
+            recorded_skill_build(&skills, b"text"),
+            Some("9999.0.0".to_owned())
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_linked_build_record_is_no_record() {
+        let skills = ScratchDir::new("skill-record-link");
+        let target = skills.join("elsewhere");
+        std::fs::write(&target, record_text("9999.0.0", b"text")).expect("target");
+        std::os::unix::fs::symlink(&target, skills.join(SKILL_BUILD_RECORD)).expect("link");
+        assert_eq!(recorded_skill_build(&skills, b"text"), None);
     }
 
     #[test]

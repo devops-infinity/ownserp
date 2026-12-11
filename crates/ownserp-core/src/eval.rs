@@ -311,7 +311,7 @@ enum Expectation {
 impl Expectation {
     fn is_met_by(&self, result: &ReturnedResult) -> bool {
         match self {
-            Self::Url(expected) => normalized_url(&result.url).contains(expected.as_str()),
+            Self::Url(expected) => normalized_url(&result.url) == *expected,
             Self::Host(expected) => {
                 host_of(&result.url).is_some_and(|host| host_matches(expected, &host))
             }
@@ -674,6 +674,19 @@ mod tests {
         assert_eq!(miss.recall, 0.0);
         assert_eq!(miss.reciprocal_rank, 0.0);
         assert!(miss.is_failed());
+    }
+
+    #[test]
+    fn an_expected_url_matches_only_the_same_url_after_normalizing() {
+        let golden = case(r#"{"query": "q", "expectUrls": ["https://c.example/page"]}"#);
+        let score = |url: &str| score_case(&golden, 1, &[result(url, None)], 5, NOW);
+        let longer = score("https://c.example/page2");
+        assert!(!longer.is_hit);
+        assert_eq!(longer.missing, vec!["https://c.example/page".to_owned()]);
+        assert!(!score("https://c.example/page/x").is_hit);
+        let same = score(" HTTPS://C.Example/Page/ ");
+        assert!(same.is_hit);
+        assert!(same.missing.is_empty());
     }
 
     #[test]

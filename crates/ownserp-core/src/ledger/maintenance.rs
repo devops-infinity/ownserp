@@ -3,6 +3,8 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use crate::error::{Error, Result, io};
+use crate::file_safety::sync_dir;
+use crate::utc::unix_now;
 
 use super::chain::{
     ChainState, Cursor, GENESIS, LEDGER_VERSION, Line, MAX_LINE_BYTES, WriteFault, links,
@@ -10,21 +12,23 @@ use super::chain::{
 };
 use super::file::{
     ensure_regular_file, ensure_same_file, file_label, file_matches, open_for_rotate,
-    open_read_only, remove_if_present, sync_dir, sync_parent_dir, wait_for_lock,
+    open_read_only, remove_if_present, sync_parent_dir, wait_for_lock,
 };
 use super::inner::{book_abandoned, is_abandoned, unrecorded_expired};
 use super::reservations::{
-    Board, BoardFault, Timing, board_path, clock_millis, temp_fault, temp_path,
+    Board, BoardFault, Share, Timing, board_path, clock_millis, temp_fault, temp_path,
 };
 use super::{
     ARGS_KEY_FILE, ARGS_KEY_LOCK_FILE, LEDGER_FILE, LOCK_WAIT_LIMIT, LedgerInspection, LedgerRow,
-    LedgerState, ReservationState, ledger_stem, unix_seconds,
+    LedgerState, ReservationState, ledger_stem,
 };
+use super::{RUN_ONCE_DIR, RUN_ONCE_LOCK_FILE, RUN_ONCE_STORE_FILE, RUN_ONCE_TEMP_FILE};
 
 const REMOVE_LOCK_WAIT: Duration = Duration::from_secs(1);
 const REMOVE_BUSY: &str = "so nothing was removed; stop the servers and commands that use this ledger, then run this again";
 const CLEAR_BUSY: &str =
     "so the reservation file was left in place; wait a moment and run this again";
+const RUN_ONCE_FILES: [&str; 3] = [RUN_ONCE_STORE_FILE, RUN_ONCE_TEMP_FILE, RUN_ONCE_LOCK_FILE];
 
 type Verdict = (LedgerState, u64, String);
 
@@ -84,7 +88,7 @@ fn book_expired_claims(file: &File, path: &Path, cursor: Cursor) -> Result<()> {
         identity: None,
     };
     book_abandoned(&mut chain, file, path, &expired, WriteFault::None)?;
-    if let Err(error) = board.publish(&board_file, "", 0) {
+    if let Err(error) = board.publish(&board_file, "", &Share::default()) {
         tracing::warn!(%error, "the expired claims were recorded in the archived chain but stay in the reservation file, so the fresh chain records them again");
     }
     Ok(())
@@ -123,7 +127,7 @@ fn archive_ledger(
 }
 
 fn archive_path(path: &Path) -> PathBuf {
-    let stamp = unix_seconds();
+    let stamp = unix_now();
     let parent = path.parent().unwrap_or_else(|| Path::new("."));
     let stem = path
         .file_stem()
@@ -200,7 +204,37 @@ fn remove_all(
 }
 
 fn remove_ledger_file(path: &Path) -> Result<bool> {
+    if path.file_name().is_some_and(|name| name == RUN_ONCE_DIR) {
+        return remove_run_once_dir(path);
+    }
     remove_if_present(path, "removing a ledger file")
+}
+
+fn remove_run_once_dir(path: &Path) -> Result<bool> {
+    let found = match std::fs::symlink_metadata(path) {
+        Ok(found) => found,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(source) => {
+            return Err(Error::Io {
+                context: "inspecting the run-once folder",
+                source,
+            });
+        }
+    };
+    if found.file_type().is_symlink() {
+        return Err(Error::Io {
+            context: "removing the run-once folder",
+            source: std::io::Error::other(
+                "it is a symbolic link, so it was left in place; remove the link by hand",
+            ),
+        });
+    }
+    if !found.is_dir() {
+        return remove_if_present(path, "removing the run-once folder");
+    }
+    std::fs::remove_dir_all(path)
+        .map(|()| true)
+        .map_err(io("removing the run-once folder"))
 }
 
 fn remove_reservation_entry(path: &Path) -> Result<bool> {
@@ -277,6 +311,8 @@ fn is_ledger_owned(name: &str) -> bool {
         || Path::new(name) == temp_path(&board)
         || name == ARGS_KEY_FILE
         || name == ARGS_KEY_LOCK_FILE
+        || name == RUN_ONCE_DIR
+        || RUN_ONCE_FILES.contains(&name)
         || crate::hash_key::is_key_temporary(name)
         || (name.starts_with(&archive_prefix) && name.ends_with(".jsonl"))
 }
@@ -562,6 +598,56 @@ mod tests {
     };
     use crate::ledger::{Ledger, LedgerState, ReservationState};
     use crate::scratch_dir::ScratchDir;
+
+    const RUN_ONCE_NAMES: [&str; 4] = [
+        "run-once",
+        "run-once.jsonl",
+        "run-once.jsonl.tmp",
+        "run-once.lock",
+    ];
+
+    #[test]
+    fn remove_clears_the_run_once_store_and_its_answer_folder() {
+        let scratch = ScratchDir::new("ledger-remove-run-once");
+        write_rows(&scratch.join("calls.jsonl"), 1);
+        for name in ["run-once.jsonl", "run-once.jsonl.tmp", "run-once.lock"] {
+            std::fs::write(scratch.join(name), b"x").expect("run-once file");
+        }
+        let answers = scratch.join("run-once");
+        std::fs::create_dir_all(answers.join("nested")).expect("answer folder");
+        std::fs::write(answers.join("0123.json"), b"{}").expect("answer");
+        std::fs::write(scratch.join("run-once-notes"), b"x").expect("a file ownserp did not write");
+        let listed = super::removable_files(&scratch).expect("list");
+        assert!(listed.contains(&answers), "{listed:?}");
+        let (removed, failed) = remove(&scratch);
+        assert!(failed.is_none(), "{failed:?}");
+        for name in RUN_ONCE_NAMES {
+            let path = scratch.join(name);
+            assert!(removed.contains(&path), "{name}: {removed:?}");
+            assert!(!path.exists(), "{name} is gone");
+        }
+        assert!(scratch.join("run-once-notes").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn remove_leaves_a_run_once_folder_that_is_a_link() {
+        let scratch = ScratchDir::new("ledger-remove-run-once-link");
+        let target = scratch.join("elsewhere");
+        std::fs::create_dir_all(&target).expect("target");
+        std::fs::write(target.join("keep.json"), b"{}").expect("a file behind the link");
+        std::os::unix::fs::symlink(&target, scratch.join("run-once")).expect("link");
+        std::fs::write(scratch.join("run-once.jsonl"), b"x").expect("store");
+        let (removed, failed) = remove(&scratch);
+        let failure = failed.expect("a linked folder is refused").to_string();
+        assert!(failure.contains("symbolic link"), "{failure}");
+        assert!(
+            target.join("keep.json").exists(),
+            "nothing behind the link is touched"
+        );
+        assert!(scratch.join("run-once").exists(), "the link stays");
+        assert_eq!(removed, vec![scratch.join("run-once.jsonl")]);
+    }
 
     #[test]
     fn rotate_settles_a_partial_tail_and_the_archive_verifies() {

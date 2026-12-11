@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -8,6 +9,7 @@ use sha2::{Digest, Sha256};
 
 use crate::error::{Error, Result, io, json};
 
+use super::callers::Held;
 use super::file::{create_private, file_label, open_read_only, remove_if_present, sync_parent_dir};
 
 pub(super) const RESERVATION_STALE_AFTER: Duration = Duration::from_secs(600);
@@ -25,6 +27,10 @@ pub(super) struct Claim {
     pub(super) owner: String,
     pub(super) credits: u64,
     pub(super) ts_unix_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) budget: Option<u64>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub(super) callers: BTreeMap<String, Held>,
 }
 
 impl Claim {
@@ -34,7 +40,21 @@ impl Claim {
             owner: owner.into(),
             credits,
             ts_unix_ms,
+            budget: None,
+            callers: BTreeMap::new(),
         }
+    }
+
+    pub(super) fn holding(mut self, share: &Share) -> Self {
+        self.budget = share.budget;
+        self.callers.clone_from(&share.callers);
+        self
+    }
+
+    fn shows(&self, share: &Share) -> bool {
+        self.credits == share.credits
+            && self.budget == share.budget
+            && self.callers == share.callers
     }
 
     pub(super) fn ledger_id(&self) -> String {
@@ -46,6 +66,19 @@ impl Claim {
     pub(super) fn is_recorded_in(&self, recorded: &[String]) -> bool {
         let id = self.ledger_id();
         recorded.contains(&id)
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(super) struct Share {
+    pub(super) credits: u64,
+    pub(super) budget: Option<u64>,
+    pub(super) callers: BTreeMap<String, Held>,
+}
+
+impl Share {
+    pub(super) fn holds(&self) -> bool {
+        self.credits > 0 || !self.callers.is_empty()
     }
 }
 
@@ -113,6 +146,7 @@ pub(super) struct ClaimSummary {
     pub(super) expired: usize,
     pub(super) expired_credits: u64,
     pub(super) soonest_expiry_secs: Option<u64>,
+    pub(super) lowest_budget: Option<u64>,
 }
 
 impl Board {
@@ -154,6 +188,13 @@ impl Board {
             if self.is_live(claim) {
                 summary.live = summary.live.saturating_add(1);
                 summary.live_credits = summary.live_credits.saturating_add(claim.credits);
+                if let Some(budget) = claim.budget {
+                    summary.lowest_budget = Some(
+                        summary
+                            .lowest_budget
+                            .map_or(budget, |lowest| lowest.min(budget)),
+                    );
+                }
                 if let Some(left) = self.expires_in_secs(claim) {
                     summary.soonest_expiry_secs = Some(
                         summary
@@ -167,6 +208,14 @@ impl Board {
             }
         }
         summary
+    }
+
+    pub(super) fn caller_held(&self, owner: &str, recorded: &[String], caller: &str) -> Held {
+        self.claims
+            .iter()
+            .filter(|claim| claim.owner != owner && !claim.is_recorded_in(recorded))
+            .filter_map(|claim| claim.callers.get(caller))
+            .fold(Held::default(), |sum, held| sum.plus(*held))
     }
 
     fn expires_in_secs(&self, claim: &Claim) -> Option<u64> {
@@ -185,32 +234,31 @@ impl Board {
             .collect()
     }
 
-    pub(super) fn publish(&self, path: &Path, owner: &str, credits: u64) -> Result<()> {
-        if !self.needs_write(owner, credits) {
+    pub(super) fn publish(&self, path: &Path, owner: &str, share: &Share) -> Result<()> {
+        if !self.needs_write(owner, share) {
             return Ok(());
         }
-        self.write_with(path, owner, credits, self.others_live(owner))
+        self.write_with(path, owner, share, self.others_live(owner))
     }
 
-    pub(super) fn refresh(&self, path: &Path, owner: &str, credits: u64) -> Result<()> {
+    pub(super) fn refresh(&self, path: &Path, owner: &str, share: &Share) -> Result<()> {
         let others = self.claims.iter().filter(|claim| claim.owner != owner);
-        self.write_with(path, owner, credits, others)
+        self.write_with(path, owner, share, others)
     }
 
     fn write_with<'a>(
         &self,
         path: &Path,
         owner: &str,
-        credits: u64,
+        share: &Share,
         others: impl Iterator<Item = &'a Claim>,
     ) -> Result<()> {
         let mut next: Vec<Claim> = others.cloned().collect();
-        if credits > 0 {
-            next.push(Claim::new(
-                owner.to_owned(),
-                credits,
-                self.now_ms.unwrap_or(0),
-            ));
+        if share.holds() {
+            next.push(
+                Claim::new(owner.to_owned(), share.credits, self.now_ms.unwrap_or(0))
+                    .holding(share),
+            );
         }
         write(path, &next)
     }
@@ -221,14 +269,14 @@ impl Board {
             .filter(move |claim| claim.owner != owner && self.is_live(claim))
     }
 
-    fn needs_write(&self, owner: &str, credits: u64) -> bool {
+    fn needs_write(&self, owner: &str, share: &Share) -> bool {
         if self.claims.iter().any(|claim| !self.is_live(claim)) {
             return true;
         }
         match self.claims.iter().find(|claim| claim.owner == owner) {
-            None => credits > 0,
+            None => share.holds(),
             Some(own) => {
-                own.credits != credits
+                !own.shows(share)
                     || self.now_ms.is_some_and(|now| {
                         now.abs_diff(own.ts_unix_ms) >= millis(self.timing.refresh_after)
                     })

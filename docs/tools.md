@@ -7,7 +7,17 @@ OwnSERP has 19 tools. Each one is defined once, in `SPECS` in `crates/ownserp-co
 - MCP: `tools/call` returns the result as `structuredContent` and a one-line summary as text. Each tool description ends with its price. A client may show the names with a prefix, such as `mcp__ownserp__search`.
 - REST: `POST /v1/<tool>` takes one JSON object of arguments, up to 1 MiB, as `application/json`. `status`, `usage`, `locations`, and `resolve` also answer `GET`. A failure answers an RFC 9457 `application/problem+json` body. `GET /v1/tools`, `GET /v1/capabilities`, `GET /v1/openapi.json`, and `GET /v1/skill` describe the surface.
 - Command line: every tool is a command, such as `ownserp search "rust async"`. Each argument becomes a kebab-case flag, so `placeId` becomes `--place-id`. A required `q`, `url`, `links`, `queries`, or `question` is a bare value. `--args '<object>'` passes the whole argument object. `ownserp tools` lists every tool with its price and flags.
-- Tasks: a client that declares the MCP tasks extension gets a task back from `batch`, `scrape`, `resolve`, and `research`. Poll `tasks/get` with the `taskId`.
+- Tasks: a client that declares the MCP tasks extension gets a task back from `batch`, `scrape`, `resolve`, and `research`. The next section covers them.
+
+## Tasks
+
+- Poll `tasks/get` with the `taskId`, no faster than its `pollIntervalMs`, until the status is `completed`, `failed`, or `cancelled`. A completed task can still hold a failed result, so read its `isError`.
+- Only the token that started a task can read or cancel it. A task started over stdio lives only in that process. Any other caller, an unknown id, and a task past its keep window all get the same `ownserp.bad_request`.
+- The server keeps a finished task for 1 hour after it ends. A restart forgets every task. Stored `runOnceKey` answers live in the ledger folder, so they survive a restart for 24 hours.
+- `tasks/cancel` asks a working task to stop. Read `tasks/get` afterwards for its final status. A cancelled paid call may still have been billed, so check `usage`.
+- Send a `runOnceKey` with every task call. When the task is gone, call `usage` to see whether the call was billed, then send the same call with the same key and the same bearer token to any server or command on the same ledger folder within 24 hours (stdio and command-line calls share one scope), to get the stored answer at 0 credits.
+- REST reads the same tasks: `GET /v1/tasks/{taskId}` answers the task, and `POST /v1/tasks/{taskId}/cancel` cancels it. `docs/operations.md` lists their answers.
+- Revoking a token does not stop its running tasks. Each runs out its deadline.
 
 ## The catalog
 
@@ -70,7 +80,7 @@ OwnSERP has 19 tools. Each one is defined once, in `SPECS` in `crates/ownserp-co
 - `fields` sets how much each item carries: `minimal`, `standard` (the default), or `full`.
 - `resultText` sets the text part of an MCP answer: `summary` (the default, one line) or `full` (the whole JSON).
 - `resolveLinks: false` keeps Google redirect links when `auto_resolve_links` is on.
-- `runOnceKey`, on every paid tool, takes 8 to 128 letters, digits, or `. _ : -`. A repeat of the same call with the same key on one MCP or REST server within 24 hours returns the first answer at 0 credits.
+- `runOnceKey`, on every paid tool, takes 8 to 128 letters, digits, or `. _ : -`. A repeat of the same call with the same key within 24 hours returns the first answer at 0 credits. The keys and stored answers live in the ledger folder, so every server and command on that folder shares them, and they survive a restart. The same key sent with other arguments gets `ownserp.run_once_key_reused`, a `422` over REST. A keyed call keeps running when the client hangs up, over MCP and REST alike, so the repeat gets that answer instead of paying again; while the first call still runs, the repeat gets `ownserp.run_once_in_flight`. Each server runs at most 128 keyed calls at once, and a keyed call past that gets `ownserp.busy` before anything is sent. The ledger folder keeps at most 1024 keys and 64 MiB of stored answers in all, and at most 256 keys and 16 MiB for one caller. To make room, it drops the oldest stored answer of the caller that holds the most, and never a call that still runs. When every key it holds still runs, a new key gets `ownserp.busy` and nothing is sent. A failed call frees its key, and an answer larger than 16 MiB is not stored. A call still running when its process dies holds its key until the tool's deadline plus 62 seconds, and then the key runs again.
 
 The query-shaping arguments add search operators to `q`. Each list takes up to 32 items of up to 128 characters.
 
@@ -130,7 +140,7 @@ An answer is capped at 256 KiB. Every string from Serper is untrusted data, and 
 
 - Each paid call reserves its worst price before it is sent. `scrape` reserves 10 credits, `batch` reserves the total of its queries, and `research` reserves each sub-call on its own.
 - `per_call_credit_ceiling` refuses a call whose reservation is above it, before anything is sent. A ceiling below 10 refuses every `scrape`.
-- `session_budget_credits` counts every credit in the ledger chain, across restarts and across every process that shares the ledger, credits held by calls in flight included.
+- `session_budget_credits` counts every credit in the ledger chain, across restarts and across every process that shares the ledger, credits held by calls in flight included. Processes that share a ledger are held to the lowest budget among them, and `usage` reports the budget that applies as `budgetCredits`.
 - A refusal answers `ownserp.budget_refused`, with its cause in `budgetCause`: `ceiling`, `spent`, `aboveBudget`, `heldHere`, or `heldElsewhere`. Only the last two are retryable.
 - A call Serper refuses before processing it is recorded at 0 credits. A timeout, a cancel, or any other failure is recorded at its estimate, because Serper may have billed it.
 - A cache hit, a call shared with an identical call in flight, and a `replayed` answer cost 0 credits.

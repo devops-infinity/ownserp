@@ -67,10 +67,7 @@ const REMOVED_VARIABLES: &[(&str, Option<&str>)] = &[
         "OWNSERP_REQUEST_TIMEOUT_SECS",
         Some("the request_timeout_secs profile key"),
     ),
-    (
-        "OWNSERP_REQUIRE_TOKEN",
-        Some("the require_token profile key"),
-    ),
+    ("OWNSERP_REQUIRE_TOKEN", None),
 ];
 
 type ApiKeyResolution = (Option<SecretString>, ApiKeySource, Option<String>);
@@ -408,7 +405,6 @@ fn resolve_access(
     let bind = resolver.choose("bind", overrides.bind.take(), bind_env, profile.bind.take());
     let (bearer_token_file, bearer_tokens) =
         bearer_tokens(resolver, overrides.bearer_token_file.take(), env)?;
-    let require_token = resolver.pick("require_token", None, profile.require_token);
     let token_store = token_store(
         resolver,
         overrides.token_store.take(),
@@ -429,7 +425,6 @@ fn resolve_access(
             && non_empty_env(env, BEARER_TOKENS_ENV).is_some(),
         bearer_tokens,
         bearer_token_file,
-        require_token: require_token.unwrap_or(true),
         token_store,
         allowed_hosts: resolve_allowed_hosts(resolver, env, profile.allowed_hosts.take())?,
         rate_limit_per_minute,
@@ -715,15 +710,15 @@ mod tests {
     #[test]
     fn a_profile_value_of_the_wrong_type_names_its_key() {
         let error = load(
-            "require-token-text",
-            "require_token = \"yes\"\n",
+            "enable-batch-text",
+            "enable_batch = \"yes\"\n",
             &[],
             base_overrides(),
         )
         .expect_err("not a bool");
         assert_eq!(error.code(), "ownserp.config_error");
         let text = error.to_string();
-        assert!(text.contains(" in require_token: "), "{text}");
+        assert!(text.contains(" in enable_batch: "), "{text}");
         assert!(text.contains("a boolean"), "{text}");
     }
 
@@ -768,7 +763,6 @@ mod tests {
             "default_freshness",
             "auto_resolve_links",
             "request_timeout_secs",
-            "require_token",
         ] {
             assert_eq!(env_var_named(name), None, "{name}");
             let old = format!("OWNSERP_{}", name.to_ascii_uppercase());
@@ -776,6 +770,8 @@ mod tests {
             let expected = (old.as_str(), Some(replacement.as_str()));
             assert!(REMOVED_VARIABLES.contains(&expected), "{old}");
         }
+        assert!(knob_named("require_token").is_none());
+        assert!(REMOVED_VARIABLES.contains(&("OWNSERP_REQUIRE_TOKEN", None)));
     }
 
     #[test]
@@ -1285,6 +1281,27 @@ mod tests {
                 .describe()
                 .iter()
                 .all(|row| row.env_var != Some("OWNSERP_TRUSTED_PROXIES"))
+        );
+    }
+
+    #[test]
+    fn the_removed_require_token_variable_is_named_with_no_replacement() {
+        let settings = load(
+            "removed-require-token",
+            "",
+            &[("OWNSERP_REQUIRE_TOKEN", "false")],
+            base_overrides(),
+        )
+        .expect("settings");
+        assert_eq!(
+            settings.removed_variables(),
+            vec![("OWNSERP_REQUIRE_TOKEN".to_owned(), None)]
+        );
+        assert!(
+            settings
+                .describe()
+                .iter()
+                .all(|row| row.name != "require_token")
         );
     }
 

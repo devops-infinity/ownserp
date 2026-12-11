@@ -1,20 +1,24 @@
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 use std::fs::File;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, PoisonError, Weak};
 use std::time::{Duration, Instant};
 
+use crate::caller_policy::CallerCaps;
 use crate::error::{Error, Result};
+use crate::sync::lock;
+use crate::utc::unix_now;
 
+use super::callers::{CallerUse, Held};
 use super::chain::{ChainState, Cursor, WriteFault, Written};
 use super::file::{FileId, Gate};
 use super::reservations::{
-    Board, Claim, ClaimSummary, Timing, board_path, clock_millis, new_owner, probe_write,
+    Board, Claim, ClaimSummary, Share, Timing, board_path, clock_millis, new_owner, probe_write,
 };
 use super::{
-    BudgetView, CallRecord, CallStatus, LedgerRow, Recorded, Reservation, Totals, guard,
-    record_credits, unix_seconds,
+    BudgetLimit, BudgetView, CallRecord, CallStatus, LedgerRow, Recorded, Reservation, Totals,
+    record_credits,
 };
 
 const QUEUE_CAPACITY: usize = 256;
@@ -41,7 +45,7 @@ pub(super) struct Signal {
 
 impl Signal {
     fn wait(&self, limit: Duration) {
-        let woken = guard(&self.woken);
+        let woken = lock(&self.woken);
         let (mut woken, _) = self
             .ready
             .wait_timeout_while(woken, limit, |woken| !*woken)
@@ -50,7 +54,7 @@ impl Signal {
     }
 
     fn wake(&self) {
-        *guard(&self.woken) = true;
+        *lock(&self.woken) = true;
         self.ready.notify_all();
     }
 }
@@ -64,11 +68,14 @@ pub(super) struct Inner {
     board_dirty: AtomicBool,
     board_unwritable: AtomicBool,
     board_fault: Mutex<Option<String>>,
+    chain_damaged: AtomicBool,
     timing: Timing,
     lock_wait: Duration,
     chain: Mutex<ChainState>,
     snapshot: Mutex<Totals>,
     pending: AtomicU64,
+    caller_holds: Mutex<BTreeMap<String, Held>>,
+    budget: Mutex<Option<u64>>,
     queue: Mutex<VecDeque<Queued>>,
     lost: AtomicU64,
     lost_credits: AtomicU64,
@@ -129,12 +136,15 @@ impl Inner {
             board_dirty: AtomicBool::new(false),
             board_unwritable: AtomicBool::new(false),
             board_fault: Mutex::new(None),
+            chain_damaged: AtomicBool::new(false),
             timing,
             path,
             lock_wait,
             chain: Mutex::new(ChainState { cursor, identity }),
             snapshot: Mutex::new(published),
             pending: AtomicU64::new(0),
+            caller_holds: Mutex::new(BTreeMap::new()),
+            budget: Mutex::new(None),
             queue: Mutex::new(VecDeque::new()),
             lost: AtomicU64::new(0),
             lost_credits: AtomicU64::new(0),
@@ -161,21 +171,32 @@ impl Inner {
         &self.path
     }
 
-    pub(super) fn reserve(&self, credits: u32, budget: u64) -> Result<()> {
+    pub(super) fn reserve(
+        &self,
+        credits: u32,
+        budget: Option<u64>,
+        caps: Option<&CallerCaps>,
+    ) -> Result<()> {
+        *lock(&self.budget) = budget;
+        let caller = caps.map(|caps| caps.name.as_str());
         self.with_chain(true, self.deadline(), |chain, file| {
-            let board = self.reconcile_board(chain, file)?;
+            let board = self.read_board_and_book_expired(chain, file)?;
             let others = unrecorded_others(&self.owner, &board, &chain.cursor);
-            let held = self.hold(credits, budget, |held_here| {
-                BudgetView::new(
-                    self.recorded(&chain.cursor.totals),
-                    held_here,
-                    &others,
-                    Some(budget),
-                )
-            });
+            let limit = BudgetLimit::pick(budget, others.lowest_budget, caps);
+            let held = match self.caller_refusal(chain, &board, caps, credits) {
+                Some(refusal) => Err(refusal),
+                None => self.hold(credits, caller, limit.as_ref(), |held_here| {
+                    BudgetView::new(
+                        self.recorded(&chain.cursor.totals),
+                        held_here,
+                        &others,
+                        limit.as_ref().map(|limit| limit.credits),
+                    )
+                }),
+            };
             if let Err(error) = self.publish_board(&board) {
                 if held.is_ok() {
-                    self.settle(credits, false);
+                    self.settle(credits, caller, false);
                 }
                 return Err(error);
             }
@@ -183,15 +204,70 @@ impl Inner {
         })
     }
 
+    pub(super) fn hold_call(&self, caps: &CallerCaps) -> Result<()> {
+        self.with_chain(true, self.deadline(), |chain, file| {
+            let board = self.read_board_and_book_expired(chain, file)?;
+            if let Some(refusal) = self.caller_refusal(chain, &board, Some(caps), 0) {
+                return Err(refusal);
+            }
+            self.note_caller_hold(&caps.name, 0);
+            if let Err(error) = self.publish_board(&board) {
+                self.settle(0, Some(&caps.name), false);
+                return Err(error);
+            }
+            Ok(())
+        })
+    }
+
     fn recorded(&self, totals: &Totals) -> Recorded {
         Recorded::of(self.committed_from(totals.credits), totals)
     }
 
-    fn hold(&self, credits: u32, budget: u64, view: impl Fn(u64) -> BudgetView) -> Result<()> {
+    fn caller_refusal(
+        &self,
+        chain: &ChainState,
+        board: &Board,
+        caps: Option<&CallerCaps>,
+        credits: u32,
+    ) -> Option<Error> {
+        let caps = caps.filter(|caps| caps.counts_day())?;
+        let usage = self.caller_use_in(chain, board, &caps.name);
+        caps.refusal(&usage, u64::from(credits))
+    }
+
+    fn caller_use_in(&self, chain: &ChainState, board: &Board, caller: &str) -> CallerUse {
+        let now_unix = unix_now();
+        let elsewhere = board.caller_held(&self.owner, &chain.cursor.recorded_claims, caller);
+        CallerUse {
+            now_unix,
+            recent: chain.cursor.callers.recent(caller, now_unix),
+            held: elsewhere.plus(self.held_here_for(caller)),
+        }
+    }
+
+    fn held_here_for(&self, caller: &str) -> Held {
+        let holding = lock(&self.caller_holds)
+            .get(caller)
+            .copied()
+            .unwrap_or_default();
+        lock(&self.queue)
+            .iter()
+            .filter(|queued| queued.record.caller.as_deref() == Some(caller))
+            .map(|queued| queued_held(&queued.record))
+            .fold(holding, Held::plus)
+    }
+
+    fn hold(
+        &self,
+        credits: u32,
+        caller: Option<&str>,
+        limit: Option<&BudgetLimit>,
+        view: impl Fn(u64) -> BudgetView,
+    ) -> Result<()> {
         let wanted = u64::from(credits);
         loop {
             let held = self.pending.load(Ordering::Acquire);
-            if let Some(refusal) = view(held).refusal(credits, budget) {
+            if let Some(refusal) = limit.and_then(|limit| view(held).refusal(credits, limit)) {
                 return Err(refusal);
             }
             let swapped = self.pending.compare_exchange_weak(
@@ -201,25 +277,48 @@ impl Inner {
                 Ordering::Acquire,
             );
             if swapped.is_ok() {
-                return Ok(());
+                break;
             }
         }
+        if let Some(caller) = caller {
+            self.note_caller_hold(caller, wanted);
+        }
+        Ok(())
     }
 
-    pub(super) fn budget_view(&self, budget: Option<u64>) -> Result<BudgetView> {
+    fn note_caller_hold(&self, caller: &str, credits: u64) {
+        let mut holds = lock(&self.caller_holds);
+        let entry = holds.entry(caller.to_owned()).or_default();
+        *entry = entry.plus(Held::one_call(credits));
+    }
+
+    pub(super) fn budget_view(
+        &self,
+        budget: Option<u64>,
+        caps: Option<&CallerCaps>,
+    ) -> Result<BudgetView> {
         self.with_chain(false, self.deadline(), |chain, _| {
             let board = self.read_board()?;
+            let others = unrecorded_others(&self.owner, &board, &chain.cursor);
+            let limit = BudgetLimit::pick(budget, others.lowest_budget, caps);
             Ok(BudgetView::new(
                 self.recorded(&chain.cursor.totals),
                 self.pending.load(Ordering::Acquire),
-                &unrecorded_others(&self.owner, &board, &chain.cursor),
-                budget,
+                &others,
+                limit.map(|limit| limit.credits),
             ))
         })
     }
 
+    pub(super) fn caller_use(&self, caller: &str) -> Result<CallerUse> {
+        self.with_chain(false, self.deadline(), |chain, _| {
+            let board = self.read_board()?;
+            Ok(self.caller_use_in(chain, &board, caller))
+        })
+    }
+
     pub(super) fn recovery_due(&self, interval: Duration) -> bool {
-        let mut last = guard(&self.last_recovery);
+        let mut last = lock(&self.last_recovery);
         if (*last).is_some_and(|attempted| attempted.elapsed() < interval) {
             return false;
         }
@@ -228,7 +327,7 @@ impl Inner {
     }
 
     pub(super) fn snapshot(&self) -> Totals {
-        guard(&self.snapshot).clone()
+        lock(&self.snapshot).clone()
     }
 
     pub(super) fn pending_credits(&self) -> u64 {
@@ -242,13 +341,17 @@ impl Inner {
     }
 
     pub(super) fn reservation_fault(&self) -> bool {
-        guard(&self.board_fault).is_some()
+        lock(&self.board_fault).is_some()
+    }
+
+    pub(super) fn heals_by_itself(&self) -> bool {
+        !self.reservation_fault() && !self.chain_damaged.load(Ordering::Acquire)
     }
 
     pub(super) fn last_fault(&self) -> Option<String> {
-        guard(&self.last_fault)
+        lock(&self.last_fault)
             .clone()
-            .or_else(|| guard(&self.board_fault).clone())
+            .or_else(|| lock(&self.board_fault).clone())
             .or_else(|| self.unmarked_loss())
     }
 
@@ -275,7 +378,7 @@ impl Inner {
 
     pub(super) fn unfinished_work(&self) -> Option<String> {
         if self.board_dirty.load(Ordering::Acquire) {
-            let cause = guard(&self.board_fault)
+            let cause = lock(&self.board_fault)
                 .clone()
                 .unwrap_or_else(|| "the cause was not kept".to_owned());
             return Some(format!(
@@ -309,15 +412,25 @@ impl Inner {
         deadline: Instant,
         work: impl FnOnce(&mut ChainState, &File) -> Result<T>,
     ) -> Result<T> {
-        let gate = Gate::open(&self.path, exclusive, deadline).map_err(ledger_fault)?;
-        let mut chain = guard(&self.chain);
+        let gate = Gate::open(&self.path, exclusive, deadline)
+            .map_err(|error| self.chain_unreadable(error))?;
+        let mut chain = lock(&self.chain);
         chain
             .sync_with(&gate.file, &self.path, exclusive)
-            .map_err(ledger_fault)?;
+            .map_err(|error| self.chain_unreadable(error))?;
+        self.chain_damaged.store(false, Ordering::Release);
         self.publish(&chain.cursor.totals);
         let outcome = work(&mut chain, &gate.file);
         self.publish(&chain.cursor.totals);
         outcome.map_err(ledger_fault)
+    }
+
+    // An I/O failure can clear by itself; a chain or file the ledger refuses waits for the operator.
+    fn chain_unreadable(&self, error: Error) -> Error {
+        if matches!(error, Error::Ledger(_)) {
+            self.chain_damaged.store(true, Ordering::Release);
+        }
+        ledger_fault(error)
     }
 
     pub(super) fn write_queued(
@@ -436,12 +549,16 @@ impl Inner {
     pub(super) fn read_board(&self) -> Result<Board> {
         let board = Board::read(&self.board_path, clock_millis(), self.timing);
         if let Err(error) = &board {
-            *guard(&self.board_fault) = Some(error.to_string());
+            *lock(&self.board_fault) = Some(error.to_string());
         }
         board
     }
 
-    pub(super) fn reconcile_board(&self, chain: &mut ChainState, file: &File) -> Result<Board> {
+    pub(super) fn read_board_and_book_expired(
+        &self,
+        chain: &mut ChainState,
+        file: &File,
+    ) -> Result<Board> {
         let board = self.read_board()?;
         self.record_abandoned(chain, file, &board)?;
         Ok(board)
@@ -478,7 +595,7 @@ impl Inner {
 
     fn store_board(&self, board: &Board, refresh: bool) -> Result<()> {
         self.board_dirty.store(false, Ordering::Release);
-        let credits = self.own_credits();
+        let share = self.own_share();
         // A publish with nothing to change writes nothing, so it cannot show that a failed write cleared.
         let probed = if self.board_unwritable.load(Ordering::Acquire) {
             probe_write(&self.board_path)
@@ -487,20 +604,20 @@ impl Inner {
         };
         let published = probed.and_then(|()| {
             if refresh {
-                board.refresh(&self.board_path, &self.owner, credits)
+                board.refresh(&self.board_path, &self.owner, &share)
             } else {
-                board.publish(&self.board_path, &self.owner, credits)
+                board.publish(&self.board_path, &self.owner, &share)
             }
         });
         match &published {
             Ok(()) => {
                 self.board_unwritable.store(false, Ordering::Release);
-                *guard(&self.board_fault) = None;
+                *lock(&self.board_fault) = None;
             }
             Err(error) => {
                 self.board_unwritable.store(true, Ordering::Release);
                 self.board_dirty.store(true, Ordering::Release);
-                *guard(&self.board_fault) = Some(error.to_string());
+                *lock(&self.board_fault) = Some(error.to_string());
             }
         }
         published
@@ -508,11 +625,11 @@ impl Inner {
 
     fn sync_board(&self, chain: &mut ChainState, file: &File) {
         let synced = self
-            .reconcile_board(chain, file)
+            .read_board_and_book_expired(chain, file)
             .and_then(|board| self.publish_board(&board));
         if let Err(error) = synced {
             self.board_dirty.store(true, Ordering::Release);
-            guard(&self.board_fault).get_or_insert_with(|| error.to_string());
+            lock(&self.board_fault).get_or_insert_with(|| error.to_string());
             tracing::warn!(%error, "the ledger's reservation file could not be updated");
         }
     }
@@ -523,8 +640,23 @@ impl Inner {
             .saturating_add(self.queued_credits())
     }
 
+    fn own_share(&self) -> Share {
+        let mut callers = lock(&self.caller_holds).clone();
+        for queued in lock(&self.queue).iter() {
+            if let Some(caller) = &queued.record.caller {
+                let entry = callers.entry(caller.clone()).or_default();
+                *entry = entry.plus(queued_held(&queued.record));
+            }
+        }
+        Share {
+            credits: self.own_credits(),
+            budget: *lock(&self.budget),
+            callers,
+        }
+    }
+
     fn holds_claim(&self) -> bool {
-        self.own_credits() > 0
+        self.own_credits() > 0 || !lock(&self.caller_holds).is_empty()
     }
 
     pub(super) fn has_work(&self) -> bool {
@@ -535,7 +667,7 @@ impl Inner {
 
     #[cfg(test)]
     fn next_fault(&self) -> WriteFault {
-        guard(&self.faults).pop_front().unwrap_or_default()
+        lock(&self.faults).pop_front().unwrap_or_default()
     }
 
     #[cfg(not(test))]
@@ -545,12 +677,12 @@ impl Inner {
 
     pub(super) fn mark_fault(&self, error: &Error) {
         self.healthy.store(false, Ordering::Release);
-        *guard(&self.last_fault) = Some(error.to_string());
+        *lock(&self.last_fault) = Some(error.to_string());
     }
 
     pub(super) fn mark_healthy(&self) {
         self.healthy.store(true, Ordering::Release);
-        *guard(&self.last_fault) = None;
+        *lock(&self.last_fault) = None;
     }
 
     pub(super) fn note_write<T>(&self, outcome: &Result<T>) {
@@ -563,7 +695,7 @@ impl Inner {
 
     #[cfg(test)]
     pub(super) fn forget_last_recovery(&self) {
-        *guard(&self.last_recovery) = None;
+        *lock(&self.last_recovery) = None;
     }
 
     pub(super) fn committed_from(&self, chained: u64) -> u64 {
@@ -571,22 +703,22 @@ impl Inner {
     }
 
     pub(super) fn queued_credits(&self) -> u64 {
-        guard(&self.queue)
+        lock(&self.queue)
             .iter()
             .map(|queued| u64::from(record_credits(&queued.record)))
             .fold(0u64, u64::saturating_add)
     }
 
     pub(super) fn queued_len(&self) -> usize {
-        guard(&self.queue).len()
+        lock(&self.queue).len()
     }
 
     pub(super) fn queued_oldest_secs(&self) -> Option<u64> {
-        let oldest = guard(&self.queue)
+        let oldest = lock(&self.queue)
             .iter()
             .map(|queued| queued.observed_unix)
             .min()?;
-        Some(unix_seconds().saturating_sub(oldest))
+        Some(unix_now().saturating_sub(oldest))
     }
 
     fn count_lost(&self, credits: u32) {
@@ -598,7 +730,7 @@ impl Inner {
 
     pub(super) fn enqueue(&self, item: Queued) {
         {
-            let mut queue = guard(&self.queue);
+            let mut queue = lock(&self.queue);
             if queue.len() >= QUEUE_CAPACITY
                 && let Some(dropped) = queue.pop_front()
             {
@@ -618,7 +750,7 @@ impl Inner {
             return;
         }
         {
-            let mut queue = guard(&self.queue);
+            let mut queue = lock(&self.queue);
             for item in batch.into_iter().rev() {
                 queue.push_front(item);
             }
@@ -632,11 +764,20 @@ impl Inner {
     }
 
     fn take_queued(&self) -> Vec<Queued> {
-        guard(&self.queue).drain(..).collect()
+        lock(&self.queue).drain(..).collect()
     }
 
-    pub(super) fn settle(&self, credits: u32, wake: bool) {
+    pub(super) fn settle(&self, credits: u32, caller: Option<&str>, wake: bool) {
         let delta = u64::from(credits);
+        if let Some(caller) = caller {
+            let mut holds = lock(&self.caller_holds);
+            if let Some(held) = holds.get_mut(caller) {
+                *held = held.minus(Held::one_call(delta));
+                if held.is_empty() {
+                    holds.remove(caller);
+                }
+            }
+        }
         let mut held = self.pending.load(Ordering::Acquire);
         loop {
             let left = held.saturating_sub(delta);
@@ -662,7 +803,7 @@ impl Inner {
     }
 
     fn publish(&self, totals: &Totals) {
-        *guard(&self.snapshot) = totals.clone();
+        *lock(&self.snapshot) = totals.clone();
     }
 
     fn wake_flusher(&self, first_delay: Duration) {
@@ -845,7 +986,7 @@ pub(super) fn book_abandoned(
     claims: &[Claim],
     fault: WriteFault,
 ) -> Result<()> {
-    let batch = claims.iter().map(abandoned_row).collect();
+    let batch = claims.iter().flat_map(abandoned_rows).collect();
     let report = chain.write_batch(file, path, batch, fault);
     if let Some(failure) = report.failure {
         return Err(failure);
@@ -870,11 +1011,36 @@ fn unrecorded_others(owner: &str, board: &Board, cursor: &Cursor) -> ClaimSummar
     board.others(owner, &cursor.recorded_claims)
 }
 
-fn abandoned_row(claim: &Claim) -> Queued {
-    let credits = u32::try_from(claim.credits).unwrap_or(u32::MAX);
+fn abandoned_rows(claim: &Claim) -> Vec<Queued> {
+    let id = claim.ledger_id();
+    let mut left = claim.credits;
+    let mut rows = Vec::new();
+    for (caller, held) in &claim.callers {
+        let credits = held.credits.min(left);
+        if credits > 0 {
+            left = left.saturating_sub(credits);
+            rows.push(abandoned_row(&id, credits, Some(caller)));
+        }
+    }
+    if left > 0 || rows.is_empty() {
+        rows.push(abandoned_row(&id, left, None));
+    }
+    rows
+}
+
+fn abandoned_row(id: &str, credits: u64, caller: Option<&str>) -> Queued {
+    let credits = u32::try_from(credits).unwrap_or(u32::MAX);
     let mut row = ledger_written_row(ABANDONED_TOOL, ABANDONED_STATUS, credits);
-    row.record.args_hash = claim.ledger_id();
+    row.record.args_hash = id.to_owned();
+    row.record.caller = caller.map(str::to_owned);
     row
+}
+
+fn queued_held(record: &CallRecord) -> Held {
+    Held {
+        credits: u64::from(record_credits(record)),
+        calls: u64::from(!is_bookkeeping(&record.tool, &record.status)),
+    }
 }
 
 fn lost_marker(credits: u32) -> Queued {
@@ -891,7 +1057,7 @@ fn ledger_written_row(tool: &str, status: CallStatus, credits: u32) -> Queued {
             status: status.to_string(),
             ..CallRecord::default()
         },
-        observed_unix: unix_seconds(),
+        observed_unix: unix_now(),
     }
 }
 
@@ -923,8 +1089,9 @@ mod tests {
         expired_stamp, finishes_under_a_held_lock, inject, line_of, open_timed, plant_claim,
         record, record_cost, row_with, wait_until,
     };
-    use crate::ledger::{Ledger, LedgerRow, unix_seconds, verify};
+    use crate::ledger::{Ledger, LedgerRow, verify};
     use crate::scratch_dir::ScratchDir;
+    use crate::utc::unix_now;
 
     #[test]
     fn a_queued_row_keeps_its_claim_fresh_without_a_reservation() {
@@ -962,7 +1129,7 @@ mod tests {
         for _ in 0..=QUEUE_CAPACITY {
             ledger.inner.enqueue(Queued {
                 record: record_cost(2),
-                observed_unix: unix_seconds(),
+                observed_unix: unix_now(),
             });
         }
         let _ = holder.unlock();
@@ -1019,7 +1186,7 @@ mod tests {
         for _ in 0..=QUEUE_CAPACITY {
             ledger.inner.enqueue(Queued {
                 record: record_cost(2),
-                observed_unix: unix_seconds(),
+                observed_unix: unix_now(),
             });
         }
         assert!(
@@ -1060,7 +1227,7 @@ mod tests {
         let path = scratch.join("calls.jsonl");
         let (ledger, holder) = busy_ledger(&path);
         let warned = || ledger.inner.stuck_warnings.load(Ordering::Acquire);
-        let minute_ago = unix_seconds().saturating_sub(STUCK_QUEUE_WARNING.as_secs() + 5);
+        let minute_ago = unix_now().saturating_sub(STUCK_QUEUE_WARNING.as_secs() + 5);
         ledger.inner.enqueue(Queued {
             record: record(),
             observed_unix: minute_ago,
@@ -1163,7 +1330,7 @@ mod tests {
         for _ in 0..=QUEUE_CAPACITY {
             ledger.inner.enqueue(Queued {
                 record: record_cost(2),
-                observed_unix: unix_seconds(),
+                observed_unix: unix_now(),
             });
         }
         assert_eq!(ledger.lost(), 1);
@@ -1462,7 +1629,7 @@ mod tests {
         for _ in 0..3 {
             ledger.inner.enqueue(Queued {
                 record: record(),
-                observed_unix: unix_seconds(),
+                observed_unix: unix_now(),
             });
         }
         let mut writer = exclusive_holder(&path);

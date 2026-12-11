@@ -803,6 +803,40 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_redirect_is_an_unbilled_upstream_error_and_is_not_followed() {
+        let elsewhere = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::any())
+            .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(json!({})))
+            .mount(&elsewhere)
+            .await;
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("POST"))
+            .and(wiremock::matchers::path("/search"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(302)
+                    .insert_header("Location", format!("{}/search", elsewhere.uri())),
+            )
+            .mount(&server)
+            .await;
+        let client = SerperClient::with_base_url(&settings(), &server.uri()).expect("client");
+        let outcome = client
+            .post(
+                Endpoint::Search,
+                &json!({"q": "x"}),
+                &CancellationToken::new(),
+            )
+            .await;
+        let error = match outcome {
+            Err(error @ Error::Upstream { status: 302, .. }) => error,
+            other => panic!("a 302 must be an upstream error: {other:?}"),
+        };
+        assert!(error.to_string().contains("not followed"), "{error}");
+        assert!(error.is_unbilled());
+        let followed = elsewhere.received_requests().await.expect("recording");
+        assert!(followed.is_empty(), "the redirect was followed");
+    }
+
+    #[tokio::test]
     async fn the_free_locations_get_is_retried_on_a_server_error() {
         let server = upstream_answering("GET", "/locations", 503).await;
         let client = SerperClient::with_base_url(&settings(), &server.uri()).expect("client");

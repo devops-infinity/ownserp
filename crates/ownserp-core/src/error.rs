@@ -2,15 +2,18 @@ use std::error::Error as StdError;
 
 use serde_json::{Value, json};
 
+use crate::redact::{client_text, redact_url_queries};
 use crate::text;
 
 const ERROR_MESSAGE_CHARS: usize = 500;
 const RATE_LIMIT_RETRY_SECS: u64 = 60;
 const RUN_ONCE_RETRY_SECS: u64 = 2;
+const LEDGER_RECOVERY_RETRY_SECS: u64 = crate::ledger::RECOVERY_INTERVAL.as_secs();
 pub(crate) const CALLING_SERPER: &str = "calling Serper";
 pub(crate) const READING_SERPER: &str = "reading the Serper response";
 pub(crate) const HEALTH_RETRY_REMEDY: &str = "The health route is free, so nothing was billed. Wait, call `status` again, and check https://serper.betteruptime.com if it repeats.";
 pub(crate) const GITHUB_RETRY_REMEDY: &str = "The lookup is free and nothing was changed. Wait a minute and run the command again, and check https://www.githubstatus.com if it repeats.";
+const LEDGER_RECOVERY_REMEDY: &str = "The ledger failed a read or write that ownserp retries by itself, so paid calls resume once it succeeds. Nothing was sent or billed for this call: wait the seconds in retryAfterSecs and call again. If the refusal lasts for minutes, tell the operator, who runs `ownserp audit verify` and checks the ledger directory's permissions and free space.";
 
 /// Result type whose error defaults to this crate's Error.
 pub type Result<T, E = Error> = std::result::Result<T, E>;
@@ -111,8 +114,7 @@ pub enum BudgetCause {
     HeldElsewhere,
 }
 
-const HELD_HERE_RETRY_SECS: u64 = 5;
-const HELD_ELSEWHERE_RETRY_CAP_SECS: u64 = 600;
+const HELD_RETRY_SECS: u64 = 5;
 
 impl BudgetCause {
     /// Every cause, in a fixed order.
@@ -165,30 +167,25 @@ impl BudgetCause {
                 "Calls still in flight in this process hold the rest of the budget. Wait the seconds in retryAfterSecs for them to finish, then call again; a held credit is freed or recorded when its call ends."
             }
             Self::HeldElsewhere => {
-                "Another ownserp process on the same ledger holds the rest of the budget for its calls in flight. Wait the seconds the message names and call again: the credits come back when those calls end, or when the claim expires if that process died. Only the operator can stop the other process or give each server its own ledger directory."
+                "Another ownserp process on the same ledger holds the rest of the budget for its calls in flight. Wait the seconds in retryAfterSecs and call again: the credits come back when those calls end. If that process died, its claim is released at the expiry the message names. Only the operator can stop the other process or give each server its own ledger directory."
             }
         }
     }
 }
 
-pub(crate) fn budget_refused(
-    cause: BudgetCause,
-    detail: &str,
-    held_for_secs: Option<u64>,
-) -> Error {
-    let retry_after_secs = match cause {
-        BudgetCause::HeldHere => Some(HELD_HERE_RETRY_SECS),
-        BudgetCause::HeldElsewhere => Some(
-            held_for_secs
-                .unwrap_or(HELD_HERE_RETRY_SECS)
-                .clamp(1, HELD_ELSEWHERE_RETRY_CAP_SECS),
-        ),
-        _ => None,
-    };
+pub(crate) fn budget_refused(cause: BudgetCause, detail: &str) -> Error {
     Error::BudgetRefused {
         cause,
         message: format!("{}{detail}", cause.lead()),
-        retry_after_secs,
+        retry_after_secs: cause.frees_by_waiting().then_some(HELD_RETRY_SECS),
+    }
+}
+
+pub(crate) fn ledger_recovering(detail: &str) -> Error {
+    Error::Refused {
+        code: code::LEDGER_FAULT,
+        message: format!("ledger: {detail}"),
+        remedy: LEDGER_RECOVERY_REMEDY,
     }
 }
 
@@ -354,7 +351,7 @@ pub enum Error {
 impl Error {
     /// A budget refusal for `cause` with `detail` as its message.
     pub fn budget(cause: BudgetCause, detail: &str) -> Self {
-        budget_refused(cause, detail, None)
+        budget_refused(cause, detail)
     }
 
     /// The limit that refused a paid call, for a budget refusal.
@@ -453,7 +450,10 @@ impl Error {
                         | code::UPDATE_RATE_LIMITED
                         | code::TOKEN_STORE_UNREADABLE
                         | code::RUN_ONCE_IN_FLIGHT
-                ) || matches!(*remedy, HEALTH_RETRY_REMEDY | GITHUB_RETRY_REMEDY)
+                ) || matches!(
+                    *remedy,
+                    HEALTH_RETRY_REMEDY | GITHUB_RETRY_REMEDY | LEDGER_RECOVERY_REMEDY
+                )
             }
             Self::MissingApiKey { .. }
             | Self::InvalidArgs(_)
@@ -495,6 +495,11 @@ impl Error {
                 code: code::RUN_ONCE_IN_FLIGHT,
                 ..
             } => Some(RUN_ONCE_RETRY_SECS),
+            Self::Refused {
+                code: code::LEDGER_FAULT,
+                remedy: LEDGER_RECOVERY_REMEDY,
+                ..
+            } => Some(LEDGER_RECOVERY_RETRY_SECS),
             Self::BudgetRefused {
                 retry_after_secs, ..
             } => *retry_after_secs,
@@ -584,7 +589,7 @@ impl Error {
                 "Call only the tools that tools/list or GET /v1/tools shows for this bearer token. The operator sets each caller's tools in callers.json, in the folder of tokens.json, and the server reads a changed file within a second."
             }
             Self::CallerRateLimited { .. } => {
-                "Wait the seconds in retryAfterSecs, then call again. This server process counts the windows in memory: they start again when it restarts and are not shared with other ownserp processes. The operator raises callsPerMinute, callsPerDay, or creditsPerDay for this caller in callers.json, and the server reads a changed file within a second."
+                "Wait the seconds in retryAfterSecs, then call again. callsPerDay and creditsPerDay count this caller's rows and calls in flight in the shared ledger over the last 24 hours, so they hold across every ownserp process on that ledger and across a restart; callsPerMinute is counted in memory by each server process. The operator raises callsPerMinute, callsPerDay, or creditsPerDay for this caller in callers.json, and the server reads a changed file within a second."
             }
             Self::Cancelled => {
                 "The call may already have been billed. Check `usage` first, and call the tool again only if the work is still needed."
@@ -650,22 +655,6 @@ impl Error {
     }
 }
 
-// Reads an error body back, for a caller that sees only the JSON a tool call returned.
-pub(crate) fn body_may_be_billed(body: &Value) -> bool {
-    let status = body
-        .get("upstreamStatus")
-        .and_then(Value::as_u64)
-        .and_then(|status| u16::try_from(status).ok());
-    match body.get("code").and_then(Value::as_str) {
-        Some(code::CANCELLED | code::DEADLINE_EXCEEDED) => true,
-        Some(code::UPSTREAM_FAILED) => status.map_or_else(
-            || body.get("isRetryable").and_then(Value::as_bool) == Some(false),
-            |status| !refused_before_processing(status),
-        ),
-        _ => false,
-    }
-}
-
 const fn refused_before_processing(status: u16) -> bool {
     matches!(
         status,
@@ -693,140 +682,9 @@ fn io_remedy(context: &str) -> &'static str {
     }
 }
 
-fn client_text(raw: &str, max_chars: usize) -> String {
-    let visible = redact_url_queries(&text::sanitize(raw));
-    text::clean(&redact_paths(&visible), max_chars)
-}
-
-const PATH_OPENERS: [char; 12] = ['"', '\'', '`', '(', '[', '{', '<', '=', ':', ',', ';', '|'];
-
-fn redact_paths(text: &str) -> String {
-    let mut redacted = String::with_capacity(text.len());
-    let mut position = 0usize;
-    let mut previous: Option<char> = None;
-    while let Some(rest) = text.get(position..) {
-        let Some(character) = rest.chars().next() else {
-            break;
-        };
-        if at_path_boundary(previous, rest)
-            && looks_like_path(rest)
-            && let Some(directory) = directory_prefix_len(rest)
-        {
-            previous = rest
-                .get(..directory)
-                .and_then(|prefix| prefix.chars().next_back());
-            position = position.saturating_add(directory);
-            continue;
-        }
-        redacted.push(character);
-        previous = Some(character);
-        position = position.saturating_add(character.len_utf8());
-    }
-    redacted
-}
-
-fn at_path_boundary(previous: Option<char>, rest: &str) -> bool {
-    previous.is_none_or(|before| {
-        before.is_whitespace()
-            || (PATH_OPENERS.contains(&before) && !(before == ':' && rest.starts_with("//")))
-    })
-}
-
-fn directory_prefix_len(path: &str) -> Option<usize> {
-    let run = path.get(..path_run_end(path))?;
-    run.rfind(is_separator).map(|last| last.saturating_add(1))
-}
-
-fn path_run_end(path: &str) -> usize {
-    let root_end = path
-        .find(is_separator)
-        .map_or(path.len(), |root| root.saturating_add(1));
-    let mut word_start = 0usize;
-    let mut previous: Option<char> = None;
-    for (index, character) in path.char_indices() {
-        let rest = path.get(index..).unwrap_or_default();
-        if ends_path(character) {
-            return index;
-        }
-        if rest.starts_with("://") {
-            return word_start;
-        }
-        if index >= root_end && ends_run_inside(previous, character, rest) {
-            return index;
-        }
-        if character.is_whitespace() {
-            word_start = index.saturating_add(character.len_utf8());
-        }
-        previous = Some(character);
-    }
-    path.len()
-}
-
-fn ends_run_inside(previous: Option<char>, character: char, rest: &str) -> bool {
-    let separator_before_space =
-        is_separator(character) && rest.chars().nth(1).is_none_or(|next| next.is_whitespace());
-    let after_space = previous.is_some_and(char::is_whitespace);
-    separator_before_space || (after_space && starts_absolute_path(rest))
-}
-
-const fn is_separator(character: char) -> bool {
-    matches!(character, '/' | '\\')
-}
-
-fn ends_path(character: char) -> bool {
-    character.is_control() || matches!(character, '"' | '`' | '<' | '>' | '|' | '*' | '?')
-}
-
-fn starts_absolute_path(text: &str) -> bool {
-    let mut characters = text.chars();
-    let (first, second, third) = (characters.next(), characters.next(), characters.next());
-    let drive = matches!(
-        (first, second, third),
-        (Some(letter), Some(':'), Some('/' | '\\')) if letter.is_ascii_alphabetic()
-    );
-    let rooted =
-        matches!(first, Some('/' | '\\')) && second.is_some_and(|next| !next.is_whitespace());
-    drive || rooted || text.starts_with("~/")
-}
-
-fn looks_like_path(text: &str) -> bool {
-    let word = text.split(char::is_whitespace).next().unwrap_or_default();
-    starts_absolute_path(text) || word.contains('\\')
-}
-
-fn redact_url_queries(text: &str) -> String {
-    let mut redacted_text = String::with_capacity(text.len());
-    let mut rest = text;
-    while let Some(query) = rest.find('?') {
-        if !rest.get(..query).is_some_and(|head| head.contains("://")) {
-            redacted_text.push_str(rest.get(..=query).unwrap_or_default());
-            rest = rest.get(query.saturating_add(1)..).unwrap_or_default();
-            continue;
-        }
-        redacted_text.push_str(rest.get(..query).unwrap_or_default());
-        redacted_text.push_str("?<redacted>");
-        let tail = rest.get(query.saturating_add(1)..).unwrap_or_default();
-        let end = tail
-            .find(|character: char| character.is_whitespace() || character == ')')
-            .unwrap_or(tail.len());
-        rest = tail.get(end..).unwrap_or_default();
-    }
-    redacted_text.push_str(rest);
-    redacted_text
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn an_error_text_redacts_a_url_query() {
-        let text = redact_url_queries(
-            "error sending request for url (https://api.serper.dev/locations?q=dhaka&limit=3)",
-        );
-        assert!(text.contains("?<redacted>)"));
-        assert!(!text.contains("dhaka"));
-    }
 
     #[test]
     fn a_client_facing_message_keeps_only_the_file_name() {
@@ -934,6 +792,7 @@ mod tests {
                 false,
             ),
             (Error::Ledger("broken".to_owned()), false),
+            (super::ledger_recovering("a row waits in the queue"), true),
             (Error::LedgerBusy("held".to_owned()), true),
             (
                 Error::Io {
@@ -1208,18 +1067,6 @@ mod tests {
     }
 
     #[test]
-    fn an_error_body_tells_whether_the_call_may_have_been_billed() {
-        for (error, _) in every_variant() {
-            assert_eq!(
-                body_may_be_billed(&error.to_json()),
-                error.may_be_billed(),
-                "{error:?}"
-            );
-        }
-        assert!(!body_may_be_billed(&json!({"cost": {"credits": 1}})));
-    }
-
-    #[test]
     fn a_gateway_failure_or_request_timeout_may_have_been_billed() {
         for status in [408, 501, 502, 504, 505, 511, 599] {
             let error = Error::Upstream {
@@ -1366,14 +1213,14 @@ mod tests {
     #[test]
     fn a_budget_refusal_remedy_follows_its_cause() {
         for cause in BudgetCause::ALL {
-            let error = budget_refused(cause, "6 more", None);
+            let error = budget_refused(cause, "6 more");
             assert_eq!(error.code(), "ownserp.budget_refused");
             assert_eq!(error.remedy(), cause.remedy(), "{cause:?}");
             assert!(error.to_string().contains("6 more"), "{error}");
         }
-        let ceiling = budget_refused(BudgetCause::Ceiling, "x", None).remedy();
+        let ceiling = budget_refused(BudgetCause::Ceiling, "x").remedy();
         assert!(ceiling.contains("10 credits") && ceiling.contains("usually costs 2"));
-        let spent = budget_refused(BudgetCause::Spent, "x", None).remedy();
+        let spent = budget_refused(BudgetCause::Spent, "x").remedy();
         assert!(spent.contains("raises session_budget_credits"), "{spent}");
         assert!(
             spent.contains("starts the whole count again at zero"),
@@ -1384,7 +1231,7 @@ mod tests {
                 && spent.contains("only `ownserp audit rotate` clears them"),
             "{spent}"
         );
-        let elsewhere = budget_refused(BudgetCause::HeldElsewhere, "x", None).remedy();
+        let elsewhere = budget_refused(BudgetCause::HeldElsewhere, "x").remedy();
         assert!(elsewhere.contains("Wait the seconds"), "{elsewhere}");
         assert!(!elsewhere.contains("audit rotate"), "{elsewhere}");
         for remedy in [ceiling, spent, elsewhere] {
@@ -1397,7 +1244,7 @@ mod tests {
     #[test]
     fn only_held_credits_are_worth_waiting_for() {
         for cause in BudgetCause::ALL {
-            let error = budget_refused(cause, "x", Some(42));
+            let error = budget_refused(cause, "x");
             let body = error.to_json();
             assert_eq!(body["budgetCause"], cause.as_str());
             assert_eq!(error.budget_cause(), Some(cause));
@@ -1409,18 +1256,15 @@ mod tests {
             );
         }
         assert_eq!(
-            budget_refused(BudgetCause::HeldElsewhere, "x", Some(42)).retry_after_secs(),
-            Some(42)
+            budget_refused(BudgetCause::HeldElsewhere, "x").retry_after_secs(),
+            Some(5),
+            "a claim renewed every 60 seconds can free at any moment"
         );
         assert_eq!(
-            budget_refused(BudgetCause::HeldElsewhere, "x", Some(100_000)).retry_after_secs(),
-            Some(600)
-        );
-        assert_eq!(
-            budget_refused(BudgetCause::HeldHere, "x", None).retry_after_secs(),
+            budget_refused(BudgetCause::HeldHere, "x").retry_after_secs(),
             Some(5)
         );
-        let above = budget_refused(BudgetCause::AboveBudget, "x", None).remedy();
+        let above = budget_refused(BudgetCause::AboveBudget, "x").remedy();
         assert!(above.contains("can never run under this budget"), "{above}");
         assert_eq!(
             Error::LedgerBusy("x".to_owned()).code(),
@@ -1486,40 +1330,33 @@ mod tests {
     }
 
     #[test]
-    fn every_path_form_is_cut_to_its_file_name() {
-        let cases = [
-            (
-                r"cannot open C:\Users\me\AppData\ownserp\calls.jsonl: denied",
-                "cannot open calls.jsonl: denied",
-            ),
-            (
-                "cannot open C:/Users/me/calls.jsonl",
-                "cannot open calls.jsonl",
-            ),
-            (
-                r"share \\server\share\ledger\calls.jsonl failed",
-                "share calls.jsonl failed",
-            ),
-            (
-                r#"cannot open "/home/me/my ledger/calls.jsonl" now"#,
-                r#"cannot open "calls.jsonl" now"#,
-            ),
-            (
-                r#"cannot open "C:\Program Files\ownserp\calls.jsonl""#,
-                r#"cannot open "calls.jsonl""#,
-            ),
-            ("in (/home/me/ledger/calls.jsonl).", "in (calls.jsonl)."),
-            ("in '/home/me/ledger/calls.jsonl',", "in 'calls.jsonl',"),
-            ("path=/srv/ownserp/calls.jsonl", "path=calls.jsonl"),
-            ("see ~/ledger/calls.jsonl", "see calls.jsonl"),
-            (
-                "see https://serper.dev/api-keys now",
-                "see https://serper.dev/api-keys now",
-            ),
-        ];
-        for (input, expected) in cases {
-            assert_eq!(redact_paths(input), expected, "{input}");
-        }
+    fn a_ledger_fault_that_heals_by_itself_is_retried_after_the_recovery_interval() {
+        let healing = ledger_recovering("a row waits in the queue");
+        assert_eq!(healing.code(), "ownserp.ledger_fault");
+        assert!(healing.is_retryable());
+        assert_eq!(
+            healing.retry_after_secs(),
+            Some(crate::ledger::RECOVERY_INTERVAL.as_secs())
+        );
+        assert_eq!(healing.to_string(), "ledger: a row waits in the queue");
+        let body = healing.to_json();
+        assert_eq!(body["isRetryable"], true, "{body}");
+        assert_eq!(
+            body["retryAfterSecs"].as_u64(),
+            Some(crate::ledger::RECOVERY_INTERVAL.as_secs()),
+            "{body}"
+        );
+        assert!(
+            body["remedy"]
+                .as_str()
+                .is_some_and(|remedy| remedy.contains("retryAfterSecs")),
+            "{body}"
+        );
+        let operator = Error::Ledger("hash chain broken at sequence 3".to_owned());
+        assert_eq!(operator.code(), "ownserp.ledger_fault");
+        assert!(!operator.is_retryable());
+        assert_eq!(operator.retry_after_secs(), None);
+        assert!(operator.to_json().get("retryAfterSecs").is_none());
     }
 
     #[test]
@@ -1533,87 +1370,6 @@ mod tests {
             .expect("message");
         assert!(!message.contains("someone"), "{message}");
         assert!(message.contains("calls.jsonl"), "{message}");
-    }
-
-    #[test]
-    fn an_unquoted_path_with_spaces_is_cut_to_its_file_name() {
-        let cases = [
-            (
-                "cannot open /Users/Jane Doe/.local/ledger/calls.jsonl: denied",
-                "cannot open calls.jsonl: denied",
-            ),
-            (
-                r"cannot open C:\Users\Jane Doe\AppData\ownserp\calls.jsonl",
-                "cannot open calls.jsonl",
-            ),
-            (
-                r"share \\server\Jane Doe\ledger\calls.jsonl failed",
-                "share calls.jsonl failed",
-            ),
-            (
-                "cannot rename /Users/Jane Doe/a.jsonl, /Users/Jane Doe/b.jsonl",
-                "cannot rename a.jsonl, b.jsonl",
-            ),
-            (
-                r"cannot open C:\Program Files (x86)\ownserp\calls.jsonl; retry",
-                "cannot open calls.jsonl; retry",
-            ),
-            ("status 5xx / retry", "status 5xx / retry"),
-        ];
-        for (input, expected) in cases {
-            let redacted = redact_paths(input);
-            assert_eq!(redacted, expected, "{input}");
-            assert!(!redacted.contains("Jane"), "{redacted}");
-            assert!(!redacted.contains("Doe"), "{redacted}");
-        }
-    }
-
-    #[test]
-    fn a_directory_with_prose_punctuation_is_cut_to_its_file_name() {
-        let cases = [
-            (
-                "/home/O'Brien/.local/share/ownserp/ledger/calls.jsonl is a symbolic link",
-                "calls.jsonl is a symbolic link",
-            ),
-            (
-                "cannot open /mnt/Backups, 2024/ledger/calls.jsonl",
-                "cannot open calls.jsonl",
-            ),
-            (
-                "cannot open /mnt/old; kept/ledger/calls.jsonl now",
-                "cannot open calls.jsonl now",
-            ),
-            (
-                "cannot open /mnt/Disk: two/ledger/calls.jsonl: denied",
-                "cannot open calls.jsonl: denied",
-            ),
-            (
-                "cannot open /mnt/odd)name/ledger/calls.jsonl",
-                "cannot open calls.jsonl",
-            ),
-            (
-                r"cannot open C:\Users\odd]name\calls.jsonl",
-                "cannot open calls.jsonl",
-            ),
-            ("error:/home/hidden/calls.jsonl", "error:calls.jsonl"),
-            ("files,/home/hidden/calls.jsonl", "files,calls.jsonl"),
-            ("{/home/hidden/calls.jsonl}", "{calls.jsonl}"),
-            (
-                "cannot open /home/hidden/calls.jsonl failed / retry",
-                "cannot open calls.jsonl failed / retry",
-            ),
-            (
-                "see /home/hidden/calls.jsonl at https://serper.dev/api-keys",
-                "see calls.jsonl at https://serper.dev/api-keys",
-            ),
-        ];
-        for (input, expected) in cases {
-            let redacted = redact_paths(input);
-            assert_eq!(redacted, expected, "{input}");
-            for directory in ["O'Brien", "Backups", "2024", "kept", "two", "odd", "hidden"] {
-                assert!(!redacted.contains(directory), "{redacted}");
-            }
-        }
     }
 
     #[test]

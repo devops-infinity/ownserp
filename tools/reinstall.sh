@@ -171,14 +171,6 @@ human_kb() {
 	}'
 }
 
-dir_kb() {
-	if [[ ! -d "$1" ]]; then
-		printf '0\n'
-		return 0
-	fi
-	du -sk "$1" 2>/dev/null | awk 'NR == 1 { print $1 + 0 }' || true
-}
-
 prune_target_dir() {
 	absolute_path "${CARGO_TARGET_DIR:-${CARGO_BUILD_TARGET_DIR:-$REPO/target}}" "$REPO"
 }

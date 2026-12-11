@@ -234,7 +234,7 @@ Read a long page in parts: send `maxChars`, then the same call with `offset` set
 
 Every tool only reads: no tool posts, buys, books, or changes anything on any site. But every paid tool spends credits, so a repeat is never free. Send a paid call again only when the work is still needed, and check `usage` first after a failure that may have been billed.
 
-Every paid tool takes `runOnceKey`: 8 to 128 letters, digits, or `. _ : -`. Send a new key for each piece of work. When the answer of a keyed call is lost, send the same call with the same key: the server that ran it returns the stored answer at 0 credits for 24 hours, and a keyed call keeps running when the connection drops. A failed call frees its key. A new command-line process keeps no stored answers, so the key helps only over MCP and REST.
+Every paid tool takes `runOnceKey`: 8 to 128 letters, digits, or `. _ : -`. Send a new key for each piece of work. When the answer of a keyed call is lost, send the same call with the same key: any server or command on the same ledger folder returns the stored answer at 0 credits for 24 hours, across restarts, when the call comes from the same caller: the same bearer token, or stdio and command-line calls, which share one scope. A keyed call keeps running when the connection drops, over MCP and REST alike. A failed call frees its key. The ledger folder keeps at most 1024 keys and 64 MiB of answers, and at most 256 keys and 16 MiB for one caller; it drops the oldest stored answers first and never a call that still runs. When it holds no room, or a server already runs 128 keyed calls, a keyed call gets `ownserp.busy` before anything is sent: wait `retryAfterSecs` and send it again with the same key. A command-line call shares the same stored answers.
 
 ## When a call fails
 
@@ -276,7 +276,7 @@ Stop and tell the user the code, the message, and the remedy, because only the o
 - `ownserp.unauthorized`: the bearer token is missing, wrong, expired, or revoked. Never ask the user to paste a token into the conversation; it belongs in the client's `Authorization: Bearer` header.
 - `ownserp.host_refused` and `ownserp.origin_refused`: the HTTP server refused the client's host name, or a browser request.
 - `ownserp.token_store_unreadable`: the HTTP server cannot read its token store, so it refuses every store token.
-- `ownserp.ledger_fault`, `ownserp.config_error`, `ownserp.keychain_error`, and `ownserp.internal_error`: a local fault. `ownserp doctor` names the setting or file, and `ownserp audit verify` names the ledger state.
+- `ownserp.ledger_fault`, `ownserp.config_error`, `ownserp.keychain_error`, and `ownserp.internal_error`: a local fault. `ownserp doctor` names the setting or file, and `ownserp audit verify` names the ledger state. When `ownserp.ledger_fault` carries `isRetryable: true`, wait `retryAfterSecs` and send the same call once more; otherwise tell the user.
 
 Over REST, a 405, 406, or 415 status with `ownserp.bad_request` means a malformed HTTP call. Send `POST /v1/TOOL` with `Content-Type: application/json`, no `Content-Encoding`, and an `Accept` the route can send.
 
@@ -306,11 +306,16 @@ Over MCP, an unknown method answers `-32601`, an unknown resource `-32002`, and 
 
 When the client declares the MCP tasks extension, a call to `batch`, `scrape`, `resolve`, or `research` returns a task instead of the answer.
 
+- Send a `runOnceKey` with every call that may become a task.
 - When your client waits for tasks itself, let it.
 - Otherwise poll `tasks/get` with the `taskId`, no faster than its `pollIntervalMs`, until the status is `completed`, `failed`, or `cancelled`.
 - A completed task can still hold a failed result, so read its `isError`.
-- `tasks/cancel` asks it to stop. A cancelled paid call may still have been billed.
-- The server keeps a finished task for 1 hour, and a restart ends every task. Only the caller that started a task can read it.
+- `tasks/cancel` asks it to stop. Then read `tasks/get` for its final status. A cancelled paid call may still have been billed.
+- Only the token that started a task can read or cancel it, and a task started over stdio lives only in that process. Any other caller gets the same `ownserp.bad_request` as an unknown id.
+- The server keeps a finished task for 1 hour after it ends. A restart forgets every task, but stored `runOnceKey` answers survive it for 24 hours.
+- When `tasks/get` answers `ownserp.bad_request` for your task, call `usage` to see whether the call was billed. Then send the same call with the same `runOnceKey` to get the stored answer at 0 credits, or start it again when it had no key.
+- Over REST, `GET /v1/tasks/{taskId}` reads a task and `POST /v1/tasks/{taskId}/cancel` cancels it, under the same owner rule.
+- A revoked token's running tasks run out their deadline.
 
 A `batch` call that carries a `progressToken` gets one progress notification for each finished query.
 

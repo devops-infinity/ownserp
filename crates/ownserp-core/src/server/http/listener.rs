@@ -24,7 +24,8 @@ use super::auth::lockout_key;
 use super::metrics::{ConnectionRefusal, HttpMetrics};
 use super::{LogLimiter, mint_request_id, release_slot, take_slot};
 use crate::error::{Error, code};
-use crate::server::{lock, rest};
+use crate::server::{BUSY_REMEDY, rest_problem};
+use crate::sync::lock;
 
 const MAX_CONNECTIONS: usize = 256;
 const MAX_CONNECTIONS_PER_IP: usize = 16;
@@ -227,10 +228,10 @@ fn busy_refusal(message: &str) -> Vec<u8> {
     let error = Error::Refused {
         code: code::BUSY,
         message: message.to_owned(),
-        remedy: "Retry after one second.",
+        remedy: BUSY_REMEDY,
     }
     .to_json();
-    let body = rest::problem_body(
+    let body = rest_problem::problem_body(
         StatusCode::SERVICE_UNAVAILABLE,
         "Server busy",
         &error,
@@ -239,7 +240,7 @@ fn busy_refusal(message: &str) -> Vec<u8> {
     .to_string();
     format!(
         "HTTP/1.1 503 Service Unavailable\r\ncontent-type: {}\r\nretry-after: 1\r\ncache-control: no-store\r\nx-content-type-options: nosniff\r\nx-frame-options: DENY\r\nreferrer-policy: no-referrer\r\nx-request-id: {instance}\r\nconnection: close\r\ncontent-length: {}\r\n\r\n{body}",
-        rest::PROBLEM_CONTENT_TYPE,
+        rest_problem::PROBLEM_CONTENT_TYPE,
         body.len()
     )
     .into_bytes()

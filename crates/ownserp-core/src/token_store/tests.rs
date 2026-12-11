@@ -423,27 +423,88 @@ fn a_reload_that_keeps_failing_refuses_store_tokens_after_sixty_seconds_and_heal
 }
 
 #[test]
-fn a_store_seen_with_tokens_stays_latched_after_it_is_emptied() {
-    let scratch = ScratchDir::new("store-live-latch");
+fn every_recheck_counts_the_usable_store_tokens_and_a_refused_store_counts_none() {
+    let scratch = ScratchDir::new("store-live-usable");
     let path = store_in(&scratch);
-    let unseen = LiveTokens::new(&path, Vec::new());
-    assert!(!unseen.current(Instant::now()).requires_token);
-    create(&path, "ci", None);
+    let now = crate::utc::unix_now();
+    create_token(&path, "ci", None, now, &[]).expect("create");
+    create_token(&path, "ops", None, now, &[]).expect("create");
     let live = LiveTokens::new(&path, Vec::new());
     let start = Instant::now();
-    assert!(
-        live.current(start).requires_token,
-        "a token at startup latches"
+    assert_eq!(live.current(start).usable_store_tokens, 2);
+    revoke_token(&path, "ops", now).expect("revoke");
+    create_token(&path, "short", Some(1), now.saturating_sub(2 * DAY), &[]).expect("create");
+    assert_eq!(
+        live.current(start + Duration::from_secs(1))
+            .usable_store_tokens,
+        1,
+        "revoked and expired tokens are not usable"
     );
-    remove_token(&path, "ci").expect("remove");
-    let emptied = live.current(start + Duration::from_secs(1));
-    assert!(emptied.store.is_empty());
-    assert!(
-        emptied.requires_token,
-        "emptying the store does not reopen it"
+    std::fs::write(&path, "{broken").expect("damage");
+    assert_eq!(
+        live.current(start + Duration::from_secs(2))
+            .usable_store_tokens,
+        1,
+        "the last good copy still serves"
     );
-    std::fs::remove_file(&path).expect("delete");
-    assert!(live.current(start + Duration::from_secs(2)).requires_token);
+    let closed = live.current(start + Duration::from_secs(63));
+    assert!(closed.refuse_store_tokens);
+    assert_eq!(closed.usable_store_tokens, 0);
+}
+
+#[test]
+fn reaching_zero_usable_tokens_warns_at_most_once_a_minute_and_names_token_create() {
+    let scratch = ScratchDir::new("store-live-zero");
+    let path = store_in(&scratch);
+    let now = crate::utc::unix_now();
+    create_token(&path, "ci", None, now, &[]).expect("create");
+    let live = LiveTokens::new(&path, Vec::new());
+    let start = Instant::now();
+    assert_eq!(live.current(start).usable_store_tokens, 1);
+    revoke_token(&path, "ci", now).expect("revoke");
+    let first = crate::audit::capture::warnings_during(|| {
+        let _view = live.current(start + Duration::from_secs(1));
+        let _view = live.current(start + Duration::from_secs(2));
+    });
+    let messages: Vec<&String> = first
+        .iter()
+        .filter_map(|fields| fields.get("message"))
+        .filter(|message| message.contains("no usable bearer token is left"))
+        .collect();
+    assert_eq!(messages.len(), 1, "{messages:?}");
+    assert!(
+        messages
+            .iter()
+            .all(|message| message.contains("ownserp token create <name>")),
+        "{messages:?}"
+    );
+    assert!(
+        messages
+            .iter()
+            .all(|message| !message.contains("require_token")),
+        "{messages:?}"
+    );
+    let later = crate::audit::capture::warnings_during(|| {
+        let _view = live.current(start + Duration::from_secs(61));
+    });
+    assert!(
+        later
+            .iter()
+            .filter_map(|fields| fields.get("message"))
+            .any(|message| message.contains("no usable bearer token is left")),
+        "{later:?}"
+    );
+    let with_static = LiveTokens::new(&path, vec!["deploy".to_owned()]);
+    let quiet = crate::audit::capture::warnings_during(|| {
+        let _view = with_static.current(start);
+    });
+    assert!(
+        quiet
+            .iter()
+            .filter_map(|fields| fields.get("message"))
+            .all(|message| !message.contains("no usable bearer token is left")),
+        "{quiet:?}"
+    );
 }
 
 #[test]
@@ -676,19 +737,18 @@ fn a_store_broken_before_the_first_check_still_reports_the_startup_copy_age() {
 
 #[cfg(unix)]
 #[test]
-fn a_stat_error_other_than_not_found_is_a_failed_reload_that_requires_a_token() {
+fn a_stat_error_other_than_not_found_is_a_failed_reload() {
     let scratch = ScratchDir::new("store-live-stat-error");
     let path = store_in(&scratch);
     let live = LiveTokens::new(&path, Vec::new());
     let start = Instant::now();
     let absent = live.current(start);
-    assert!(!absent.reload_failing && !absent.requires_token);
+    assert!(!absent.reload_failing);
     std::fs::write(path.parent().expect("folder"), "not a folder").expect("block the folder");
     let blocked = live.current(start + Duration::from_secs(1));
     assert!(blocked.reload_failing);
-    assert!(blocked.requires_token);
     let at_startup = LiveTokens::new(&path, Vec::new()).current(start);
-    assert!(at_startup.reload_failing && at_startup.requires_token);
+    assert!(at_startup.reload_failing);
 }
 
 #[cfg(unix)]
@@ -744,7 +804,7 @@ fn the_emptied_store_warning_names_the_tokens_that_still_work() {
         create(&path, "ci", None);
         let live = LiveTokens::new(&path, static_names);
         let start = Instant::now();
-        assert!(live.current(start).requires_token);
+        assert_eq!(live.current(start).usable_store_tokens, 1);
         remove_token(&path, "ci").expect("remove");
         let warnings = crate::audit::capture::warnings_during(|| {
             let _view = live.current(start + Duration::from_secs(1));

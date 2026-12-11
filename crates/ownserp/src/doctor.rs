@@ -275,7 +275,7 @@ fn resolve(
     Resolved::Ready(Box::new(settings), report)
 }
 
-pub(crate) fn token_findings(settings: &Settings, now: u64) -> Findings {
+fn token_findings(settings: &Settings, now: u64) -> Findings {
     let mut findings = Findings::default();
     let store = match settings.token_store() {
         None => {
@@ -300,23 +300,35 @@ pub(crate) fn token_findings(settings: &Settings, now: u64) -> Findings {
         },
     };
     if let Ok(store) = store
-        && settings.runs_open(store.as_ref())
+        && !settings.http()
+        && usable_tokens(settings, store.as_ref(), now) == 0
     {
-        findings.warnings.push(
-            "require_token is off and no bearer token is configured, so serve --http runs open and anything that can reach its port can spend credits; create a token with ownserp token create <name> and remove the require_token = false setting".to_owned(),
-        );
+        findings.notes.push(format!(
+            "serve --http refuses to start: no usable bearer token; create one with {}",
+            settings.token_create_command()
+        ));
     }
     findings
 }
 
-const STORE_UNREADABLE_CONSEQUENCE: &str = "a server already running on this store keeps its last good copy for 60 seconds, then refuses store tokens and its /readyz answers 503 with ownserp.token_store_unreadable until the store reads again; a server with require_token off also requires a token from the first failed read until it restarts";
+fn usable_tokens(settings: &Settings, store: Option<&TokenStore>, now: u64) -> usize {
+    settings
+        .bearer_tokens()
+        .len()
+        .saturating_add(store.map_or(0, |store| store.usable(now)))
+}
+
+const STORE_UNREADABLE_CONSEQUENCE: &str = "a server already running on this store keeps its last good copy for 60 seconds, then refuses store tokens and its /readyz answers 503 with ownserp.token_store_unreadable until the store reads again";
 
 fn name_store_consequence(problems: &mut [String], settings: &Settings) {
     let Some(path) = settings.token_store() else {
         return;
     };
     let marker = format!("token store {}", path.display());
-    for problem in problems.iter_mut().filter(|line| line.contains(&marker)) {
+    let store_problem = |line: &String| {
+        line.contains(&marker) && !line.contains("needs a bearer token on every bind")
+    };
+    for problem in problems.iter_mut().filter(|line| store_problem(line)) {
         problem.push_str("; ");
         problem.push_str(STORE_UNREADABLE_CONSEQUENCE);
     }
@@ -1401,12 +1413,19 @@ mod tests {
         ));
         let joined = report.problems.join("\n");
         assert!(
-            joined.contains(
-                "require_token is on by default and no usable bearer token is configured"
-            ),
+            joined.contains("serve --http needs a bearer token on every bind"),
             "{joined}"
         );
-        assert!(joined.contains("ownserp token create <name>"), "{joined}");
+        let create = format!(
+            "ownserp token create <name> --token-store {}",
+            store.display()
+        );
+        assert!(joined.contains(&create), "{joined}");
+        assert!(!joined.contains("require_token"), "{joined}");
+        assert!(
+            !joined.contains("keeps its last good copy"),
+            "a missing token is not a store read failure: {joined}"
+        );
         assert!(
             report.notes.join("\n").contains("not present yet"),
             "{:?}",
@@ -1414,6 +1433,18 @@ mod tests {
         );
         let stdio = finished(report_stdio(&store));
         assert!(stdio.problems.is_empty(), "{:?}", stdio.problems);
+        let note = format!(
+            "serve --http refuses to start: no usable bearer token; create one with {create}"
+        );
+        assert!(stdio.notes.contains(&note), "{:?}", stdio.notes);
+        assert!(
+            !report
+                .notes
+                .iter()
+                .any(|line| line.starts_with("serve --http refuses")),
+            "the HTTP preview reports it once, as a problem: {:?}",
+            report.notes
+        );
     }
 
     #[test]
@@ -1468,10 +1499,10 @@ mod tests {
     }
 
     #[test]
-    fn running_open_on_purpose_is_a_warning() {
+    fn a_profile_that_sets_the_removed_require_token_key_is_a_problem_naming_token_create() {
         let report = finished(report_with_profile(
-            "require-off",
-            &[("SERPER_API_KEY", "abcdefgh-test-key")],
+            "require-removed",
+            &[("SERPER_API_KEY", "abcdefgh-test-key"), DOCTOR_TOKEN],
             "require_token = false\n",
             {
                 let mut overrides = Overrides::default();
@@ -1479,26 +1510,41 @@ mod tests {
                 overrides
             },
         ));
-        assert!(report.problems.is_empty(), "{:?}", report.problems);
+        let joined = report.problems.join("\n");
         assert!(
-            report.warnings.iter().any(|warning| warning
-                .starts_with("require_token is off and no bearer token is configured")),
+            joined.contains("sets require_token, which is removed because serve --http now requires a bearer token on every bind"),
+            "{joined}"
+        );
+        assert!(joined.contains("ownserp token create <name>"), "{joined}");
+        assert!(
+            !report
+                .warnings
+                .iter()
+                .any(|line| line.contains("runs open")),
             "{:?}",
             report.warnings
         );
     }
 
     #[test]
-    fn a_store_of_only_revoked_tokens_does_not_run_open() {
+    fn a_store_of_only_revoked_tokens_notes_that_serve_http_refuses_to_start() {
         let folder = scratch_folder("doctor", "store-revoked-only");
         let store = folder.join("config").join("tokens.json");
         let now = ownserp_core::unix_now();
         ownserp_core::create_token(&store, "old", None, now, &[]).expect("create");
         ownserp_core::revoke_token(&store, "old", now).expect("revoke");
-        let report = finished(report_with_profile(
-            "store-revoked-only",
-            &[("SERPER_API_KEY", "abcdefgh-test-key")],
-            "require_token = false\n",
+        let stdio = finished(report_stdio(&store));
+        assert!(
+            stdio
+                .notes
+                .iter()
+                .any(|note| note.starts_with("serve --http refuses to start")),
+            "{:?}",
+            stdio.notes
+        );
+        let with_static = finished(report(
+            "store-revoked-static",
+            &[("SERPER_API_KEY", "abcdefgh-test-key"), DOCTOR_TOKEN],
             {
                 let mut overrides = Overrides::default();
                 overrides.token_store = Some(store);
@@ -1506,12 +1552,12 @@ mod tests {
             },
         ));
         assert!(
-            !report
-                .warnings
+            !with_static
+                .notes
                 .iter()
-                .any(|warning| warning.contains("runs open")),
-            "a store that holds any entry is enforced: {:?}",
-            report.warnings
+                .any(|note| note.starts_with("serve --http refuses to start")),
+            "{:?}",
+            with_static.notes
         );
     }
 

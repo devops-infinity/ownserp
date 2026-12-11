@@ -6,15 +6,46 @@ The minimum supported Rust version is 1.94. Raising it is recorded in this file 
 
 ## [Unreleased]
 
+### Added
+
+- `GET /v1/tasks/{taskId}` reads a task and `POST /v1/tasks/{taskId}/cancel` cancels it, for the same bearer token that started it over MCP.
+- `powerCredits` in `callers.json` lets a named token's paid calls run up to that many credits of the shared ledger spend.
+- `/metrics` reports `auth.usableTokens`.
+- `ownserp audit remove` also deletes the run-once store.
+
 ### Changed
 
 - **Breaking:** the binary no longer reads `OWNSERP_PACK`, `OWNSERP_USD_PER_1K`, `OWNSERP_CACHE_TTL_SECS`, `OWNSERP_CACHE_MAX_BYTES`, `OWNSERP_PER_CALL_CREDIT_CEILING`, `OWNSERP_SESSION_BUDGET_CREDITS`, `OWNSERP_RATE_LIMIT_PER_MINUTE`, `OWNSERP_ENABLE_BATCH`, `OWNSERP_ALLOWED_TOOLS`, `OWNSERP_DEFAULT_FRESHNESS`, `OWNSERP_AUTO_RESOLVE_LINKS`, `OWNSERP_REQUEST_TIMEOUT_SECS`, or `OWNSERP_REQUIRE_TOKEN`. Each setting comes only from its profile key, such as `cache_ttl_secs`, or from its flag. A variable still set prints one warning and has no effect, so a spending cap set through the environment stops applying. See `UPGRADING.md`.
 - **Breaking:** the scripts under `tools/` no longer read `OWNSERP_INSTALL_DIR`, `OWNSERP_STALE_DAYS`, or `OWNSERP_STRICT_GATE`. Pass `--dir <path>`, `--stale-days <n>`, or `tools/verify.sh --strict` instead.
 - **Breaking:** the removed-variables warning and `ownserp doctor` no longer name a variable from before 3.0.0. Such a variable still has no effect.
+- **Breaking:** `serve --http` requires a bearer token on every bind, loopback included. The `require_token` profile key and `OWNSERP_REQUIRE_TOKEN` are removed with no replacement, and a profile that sets `require_token` is refused. The public `Settings::require_token` and `Settings::runs_open` are removed.
+- **Breaking:** ledger rows and reservation claims carry the caller name, and claims carry the process session budget. An older build reads the new rows as a broken chain, so stop every older process on a shared ledger first.
+- **Breaking:** `callsPerDay` and `creditsPerDay` count the caller's ledger rows of the last 24 hours plus its calls in flight in every process on the ledger, so they hold across processes and restarts. `callsPerDay` counts each recorded request, so a research angle or page read counts once.
+- **Breaking:** processes that share a ledger are held to the lowest live `session_budget_credits`, and the refusal names both values.
+- **Breaking:** over REST, a `runOnceKey` sent again with other arguments answers `422`, and describing a tool the caller policy refuses answers `403`.
+- Stored `runOnceKey` answers live in the ledger folder, so every process on it, the command line included, replays them for 24 hours across restarts.
+- A keyed task call whose key is still running or already answered answers at once and starts no task, a stored answer replays even when the caller's window is full, and a task call runs synchronously when the caller already keeps the most finished tasks.
+- A `heldElsewhere` budget refusal answers `retryAfterSecs` of 5, like `heldHere`. An `ownserp.ledger_fault` that clears by itself is retryable with `retryAfterSecs` of 2.
+- `/readyz` answers `503` with `ownserp.config_error` while no bearer token is usable, and the server warns once a minute that names `ownserp token create`. Every auth refusal, the `429` lockout and the `503` store answer included, carries `WWW-Authenticate`.
+- The startup refusal for a missing token names the token store it read and adds `--token-store <path>` when that path is not the default.
+- `ownserp eval` counts an expected URL as a hit only when it equals the result URL after normalizing, so a longer URL that contains it no longer counts.
+- The run-once store keeps at most 1024 keys and 64 MiB, and 256 keys and 16 MiB per caller. It evicts only stored answers, never a call still running, and answers `ownserp.busy` when it cannot make room. At most 128 calls with `runOnceKey` run at once.
+- The OpenAPI document describes the `/readyz` 503 body with its own `MinimalProblem` schema and lists both `WWW-Authenticate` values a 401 carries.
 
 ### Fixed
 
-- A tool call with bad arguments and no API key answers `ownserp.bad_request` instead of `ownserp.auth_missing`. A valid call with no key still answers `ownserp.auth_missing`.
+- A keyed call that panics no longer leaves its `runOnceKey` stuck as in flight.
+- A replayed `runOnceKey` answer reports 0 credits and $0 in `cost` with the current session total, and its text carries the `replayed` note.
+- A run-once store written by a newer build asks the operator to upgrade instead of deleting the store.
+- Reordered keys inside nested arguments, such as the objects in `batch` queries, no longer trip `ownserp.run_once_key_reused`.
+- `callsPerDay` holds when a capped caller sends free or cache-served calls at once, because each takes a one-call hold under the ledger lock.
+- A task stopped by a server shutdown ends `cancelled`, like a task the caller cancelled, and a task whose work failed inside the task runner reads as an `ownserp.*` error with a remedy.
+- A REST call with `runOnceKey` keeps running when the client hangs up, so a retry with the same key replays the stored answer instead of paying again.
+- A page with deeply referenced linked data, long runs of unclosed tags or entities, or very many links no longer ties up a server worker during `scrape` or `research`.
+- A command that already failed keeps its own exit code when the reader of its output closes early.
+- `ownserp token remove` warns when `callers.json` cannot be parsed, instead of treating the file as absent.
+- `serve` reads the installed agent skill copies with a size cap, and the passage model's revision record is replaced atomically.
+- A tool call with bad arguments and no API key answers `ownserp.bad_request` instead of `ownserp.auth_missing`, including a malformed URL, region, or page window on `scrape` and `lens`. A valid call with no key still answers `ownserp.auth_missing`.
 - `tools/verify.sh` passes on a machine whose umask lets the group write new files.
 
 ### Security

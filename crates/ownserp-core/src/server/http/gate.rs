@@ -1,5 +1,4 @@
 use std::collections::HashMap;
-use std::net::IpAddr;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -11,14 +10,16 @@ use axum::response::Response;
 use serde_json::{Value, json};
 use tracing::Instrument;
 
-use super::auth::{Caller, client_ip, lockout_key};
+use super::auth::{Caller, client_ip};
 use super::{
     HttpState, MAX_BODY_BYTES, SHUTDOWN_GRACE_SECS, full_path, is_uuid, mint_request_id, refusal,
     release_slot, take_slot,
 };
 use crate::audit::CallIdentity;
 use crate::error::{Error, code};
-use crate::server::{lock, rest};
+use crate::server::{BUSY_REMEDY, rest, rest_arguments, rest_problem};
+use crate::sync::lock;
+use crate::utc::whole_seconds_up;
 
 const MAX_LOGGED_CLIENT_ID_CHARS: usize = 128;
 
@@ -28,13 +29,6 @@ const RATE_LIMIT_LIMIT: &str = "ratelimit-limit";
 const RATE_LIMIT_REMAINING: &str = "ratelimit-remaining";
 const RATE_LIMIT_REMEDY: &str = "Wait the number of seconds in Retry-After, then send the request again. The operator can raise the rate_limit_per_minute profile key, or set it to 0 to turn the limit off, and restart the server.";
 
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-enum CallerKey {
-    Named(Arc<str>),
-    Address(IpAddr),
-    Unknown,
-}
-
 #[derive(Debug, Clone, Copy)]
 struct Bucket {
     tokens: u32,
@@ -43,7 +37,7 @@ struct Bucket {
 
 #[derive(Debug)]
 pub(super) struct RateLimiter {
-    buckets: Mutex<HashMap<CallerKey, Bucket>>,
+    buckets: Mutex<HashMap<Arc<str>, Bucket>>,
     per_minute: u32,
     burst: u32,
     interval: Duration,
@@ -59,7 +53,7 @@ impl RateLimiter {
         })
     }
 
-    fn try_take(&self, key: CallerKey, now: Instant) -> Result<u32, u64> {
+    fn try_take(&self, key: Arc<str>, now: Instant) -> Result<u32, u64> {
         let mut buckets = lock(&self.buckets);
         if !buckets.contains_key(&key) && buckets.len() >= MAX_RATE_BUCKETS {
             self.prune(&mut buckets, now);
@@ -74,7 +68,7 @@ impl RateLimiter {
             return Ok(bucket.tokens);
         }
         let waited = now.saturating_duration_since(bucket.refilled_at);
-        Err(whole_seconds(self.interval.saturating_sub(waited)))
+        Err(whole_seconds_up(self.interval.saturating_sub(waited)))
     }
 
     fn refill(&self, bucket: &mut Bucket, now: Instant) {
@@ -100,7 +94,7 @@ impl RateLimiter {
         }
     }
 
-    fn prune(&self, buckets: &mut HashMap<CallerKey, Bucket>, now: Instant) {
+    fn prune(&self, buckets: &mut HashMap<Arc<str>, Bucket>, now: Instant) {
         buckets.retain(|_, bucket| {
             self.refill(bucket, now);
             bucket.tokens < self.burst
@@ -118,20 +112,12 @@ impl RateLimiter {
     }
 }
 
-fn whole_seconds(wait: Duration) -> u64 {
-    let rounded_up = wait
-        .as_secs()
-        .saturating_add(u64::from(wait.subsec_nanos() > 0));
-    rounded_up.max(1)
-}
-
-fn caller_key(request: &Request) -> CallerKey {
-    if let Some(caller) = request.extensions().get::<Caller>() {
-        return CallerKey::Named(caller.shared_name());
-    }
-    client_ip(request).map_or(CallerKey::Unknown, |address| {
-        CallerKey::Address(lockout_key(address))
-    })
+// require_bearer names a caller for every request that reaches here; no token name is empty.
+fn caller_key(request: &Request) -> Arc<str> {
+    request
+        .extensions()
+        .get::<Caller>()
+        .map_or_else(|| Arc::from(""), Caller::shared_name)
 }
 
 fn rate_limited(per_minute: u32, retry_after: u64, instance: Option<&str>) -> Response {
@@ -145,7 +131,7 @@ fn rate_limited(per_minute: u32, retry_after: u64, instance: Option<&str>) -> Re
         members.insert("isRetryable".to_owned(), json!(true));
         members.insert("retryAfterSecs".to_owned(), json!(retry_after));
     }
-    rest::problem(&body, instance)
+    rest_problem::problem(&body, instance)
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -233,7 +219,10 @@ pub(in crate::server) fn request_id_of(request: &Request) -> Option<String> {
 }
 
 fn is_unmetered_path(path: &str) -> bool {
-    matches!(path, "/healthz" | "/startupz" | "/readyz" | "/metrics")
+    matches!(
+        path,
+        rest::HEALTHZ_PATH | rest::STARTUPZ_PATH | rest::READYZ_PATH | rest::METRICS_PATH
+    )
 }
 
 pub(super) fn is_mcp_path(path: &str) -> bool {
@@ -245,7 +234,7 @@ fn busy(message: &str, instance: Option<&str>) -> Response {
         Error::Refused {
             code: code::BUSY,
             message: message.to_owned(),
-            remedy: "Retry after one second.",
+            remedy: BUSY_REMEDY,
         },
         instance,
         None,
@@ -340,7 +329,7 @@ pub(super) async fn count_mcp_tool_calls(
     }
     let instance = request_id_of(&request);
     let (parts, body) = request.into_parts();
-    let bytes = match rest::read_limited_body(Request::new(body)).await {
+    let bytes = match rest_arguments::read_limited_body(Request::new(body)).await {
         Ok(bytes) => bytes,
         Err(refused) => return refused.respond(instance.as_deref()),
     };
@@ -505,17 +494,17 @@ mod tests {
     #[tokio::test]
     async fn probes_and_metrics_skip_the_in_flight_gate() {
         let scratch = ScratchDir::new("gate-probes");
-        let (router, _) = full_app(&scratch, &[KEY_ENV], 0);
+        let (router, _) = full_app(&scratch, &[KEY_ENV, TWO_CALLERS], 0);
         for path in ["/healthz", "/startupz", "/readyz", "/metrics"] {
             let response = router
                 .clone()
-                .oneshot(get_with(path, None))
+                .oneshot(get_with(path, Some(ALPHA)))
                 .await
                 .expect("response");
             assert_eq!(response.status(), StatusCode::OK, "{path}");
         }
         let gated = router
-            .oneshot(get_with(rest::TOOLS_PATH, None))
+            .oneshot(get_with(rest::TOOLS_PATH, Some(ALPHA)))
             .await
             .expect("response");
         assert_eq!(gated.status(), StatusCode::SERVICE_UNAVAILABLE);
@@ -637,13 +626,13 @@ mod tests {
     #[test]
     fn a_caller_spends_its_burst_then_one_token_per_interval() {
         let limiter = RateLimiter::new(600).expect("limiter");
-        let key = CallerKey::Named(Arc::from("alpha"));
+        let key: Arc<str> = Arc::from("alpha");
         let start = Instant::now();
         for _ in 0..60 {
             assert!(limiter.try_take(key.clone(), start).is_ok());
         }
         assert_eq!(limiter.try_take(key.clone(), start), Err(1));
-        let other = CallerKey::Named(Arc::from("beta"));
+        let other: Arc<str> = Arc::from("beta");
         assert!(
             limiter.try_take(other, start).is_ok(),
             "buckets are per caller"
@@ -664,7 +653,7 @@ mod tests {
     #[test]
     fn retry_after_counts_the_whole_seconds_until_one_token_refills() {
         let limiter = RateLimiter::new(1).expect("limiter");
-        let key = CallerKey::Address("192.0.2.9".parse().expect("ip"));
+        let key: Arc<str> = Arc::from("ci");
         let start = Instant::now();
         for _ in 0..10 {
             assert!(limiter.try_take(key.clone(), start).is_ok());
@@ -677,8 +666,6 @@ mod tests {
                 .try_take(key, start + Duration::from_secs(60))
                 .is_ok()
         );
-        assert_eq!(whole_seconds(Duration::ZERO), 1);
-        assert_eq!(whole_seconds(Duration::from_millis(1_001)), 2);
     }
 
     #[test]
@@ -686,20 +673,16 @@ mod tests {
         let limiter = RateLimiter::new(600).expect("limiter");
         let start = Instant::now();
         for index in 0..MAX_RATE_BUCKETS {
-            let key = CallerKey::Named(Arc::from(format!("caller-{index}")));
+            let key: Arc<str> = Arc::from(format!("caller-{index}"));
             assert!(limiter.try_take(key, start).is_ok());
         }
         assert_eq!(lock(&limiter.buckets).len(), MAX_RATE_BUCKETS);
-        let newest = CallerKey::Unknown;
+        let newest: Arc<str> = Arc::from("newest");
         assert!(limiter.try_take(newest.clone(), start).is_ok());
         assert!(lock(&limiter.buckets).len() <= MAX_RATE_BUCKETS);
         assert!(lock(&limiter.buckets).contains_key(&newest));
         let idle = start + Duration::from_secs(60);
-        assert!(
-            limiter
-                .try_take(CallerKey::Named(Arc::from("late")), idle)
-                .is_ok()
-        );
+        assert!(limiter.try_take(Arc::from("late"), idle).is_ok());
         assert!(
             lock(&limiter.buckets).len() <= 2,
             "full buckets are dropped, because a fresh bucket is the same"
@@ -777,12 +760,13 @@ mod tests {
     async fn mcp_calls_over_http_share_the_rate_of_their_caller() {
         let scratch = ScratchDir::new("rate-limit-mcp");
         std::fs::write(scratch.profile(), "rate_limit_per_minute = 1\n").expect("profile");
-        let (router, _) = full_app(&scratch, &[], MAX_CONCURRENT_REQUESTS);
+        let (router, _) = full_app(&scratch, &[TWO_CALLERS], MAX_CONCURRENT_REQUESTS);
         let mcp = || {
             HttpRequest::builder()
                 .method("POST")
                 .uri("/mcp")
                 .header(axum::http::header::HOST, "localhost")
+                .header(axum::http::header::AUTHORIZATION, format!("Bearer {ALPHA}"))
                 .header(axum::http::header::CONTENT_TYPE, "application/json")
                 .header(axum::http::header::ACCEPT, "application/json, text/event-stream")
                 .body(Body::from(
@@ -797,11 +781,21 @@ mod tests {
         for _ in 0..5 {
             let allowed = router
                 .clone()
-                .oneshot(get_with("/v1/usage", None))
+                .oneshot(get_with("/v1/usage", Some(ALPHA)))
                 .await
                 .expect("response");
             assert_eq!(allowed.status(), StatusCode::OK);
         }
+        let other = router
+            .clone()
+            .oneshot(get_with("/v1/usage", Some(BETA)))
+            .await
+            .expect("response");
+        assert_eq!(
+            other.status(),
+            StatusCode::OK,
+            "another caller keeps its own rate"
+        );
         let refused = router.oneshot(mcp()).await.expect("response");
         assert_eq!(refused.status(), StatusCode::TOO_MANY_REQUESTS);
         assert_eq!(json_of(refused).await["code"], "ownserp.rate_limited");
@@ -818,11 +812,11 @@ mod tests {
     async fn gated_and_refused_answers_report_the_bucket_in_ratelimit_headers() {
         let scratch = ScratchDir::new("rate-headers");
         std::fs::write(scratch.profile(), "rate_limit_per_minute = 1\n").expect("profile");
-        let (router, _) = full_app(&scratch, &[], MAX_CONCURRENT_REQUESTS);
+        let (router, _) = full_app(&scratch, &[TWO_CALLERS], MAX_CONCURRENT_REQUESTS);
         for remaining in (0..10).rev() {
             let allowed = router
                 .clone()
-                .oneshot(get_with("/v1/usage", None))
+                .oneshot(get_with("/v1/usage", Some(ALPHA)))
                 .await
                 .expect("response");
             assert_eq!(allowed.status(), StatusCode::OK);
@@ -835,7 +829,7 @@ mod tests {
         }
         let refused = router
             .clone()
-            .oneshot(get_with("/v1/usage", None))
+            .oneshot(get_with("/v1/usage", Some(ALPHA)))
             .await
             .expect("response");
         assert_eq!(refused.status(), StatusCode::TOO_MANY_REQUESTS);
@@ -853,9 +847,9 @@ mod tests {
     async fn no_ratelimit_headers_are_sent_while_the_limit_is_off() {
         let scratch = ScratchDir::new("rate-headers-off");
         std::fs::write(scratch.profile(), "rate_limit_per_minute = 0\n").expect("profile");
-        let (router, _) = full_app(&scratch, &[], MAX_CONCURRENT_REQUESTS);
+        let (router, _) = full_app(&scratch, &[TWO_CALLERS], MAX_CONCURRENT_REQUESTS);
         let response = router
-            .oneshot(get_with("/v1/usage", None))
+            .oneshot(get_with("/v1/usage", Some(ALPHA)))
             .await
             .expect("response");
         assert_eq!(response.status(), StatusCode::OK);

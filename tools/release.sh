@@ -26,7 +26,7 @@ SKIPPED=()
 PREPARING=0
 PREPARE_MARKER="./.stamp.prepare"
 PREPARE_FILES=()
-for prepare_file in Cargo.toml crates/ownserp/Cargo.toml Cargo.lock README.md server.json mcpb/manifest.json Dockerfile CHANGELOG.md; do
+for prepare_file in "${VERSION_STAMPED_FILES[@]}" CHANGELOG.md; do
 	[[ ! -f "$prepare_file" ]] || PREPARE_FILES+=("$prepare_file")
 done
 
@@ -235,8 +235,11 @@ changelog_has_entries() {
 
 require_no_leftovers() {
 	local file
-	local -a leftovers=()
-	for file in ./.stamp.* ./mcpb/.stamp.* ./Cargo.toml.bak ./crates/ownserp/Cargo.toml.bak ./README.md.bak ./Dockerfile.bak; do
+	local -a candidates=(./.stamp.* ./mcpb/.stamp.*) leftovers=()
+	while IFS= read -r file; do
+		candidates+=("./$file.bak")
+	done < <(version_stamped_files text)
+	for file in "${candidates[@]}"; do
 		if [[ -e "$file" ]]; then
 			leftovers+=("${file#./}")
 		fi

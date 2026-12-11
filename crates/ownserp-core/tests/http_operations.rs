@@ -131,9 +131,8 @@ async fn a_locked_address_still_admits_a_valid_token_and_refuses_the_rest() {
 }
 
 #[tokio::test]
-async fn a_weak_static_token_is_refused_on_loopback_even_when_no_token_is_required() {
+async fn a_weak_static_token_is_refused_on_loopback() {
     let scratch = ScratchDir::new("weak-loopback");
-    std::fs::write(scratch.profile(), "require_token = false\n").expect("profile");
     let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
     let settings = load(
         &scratch,
@@ -255,7 +254,10 @@ async fn spend_cap_an_open_bind_without_a_budget_is_refused_before_the_server_bi
         .await
         .expect_err("must fail")
         .to_string();
-    assert!(text.contains("needs a bearer token"), "{text}");
+    assert!(
+        text.contains("needs a bearer token on every bind"),
+        "{text}"
+    );
     assert!(text.contains("needs a spending cap"), "{text}");
 }
 
@@ -315,35 +317,32 @@ async fn spend_cap_a_loopback_bind_without_a_budget_starts() {
 }
 
 #[tokio::test]
-async fn by_default_the_http_server_refuses_to_start_without_a_token_and_names_the_command() {
+async fn the_http_server_refuses_to_start_on_loopback_without_a_token_and_names_the_command() {
     let scratch = ScratchDir::new("require-default");
     let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
     let settings = load(&scratch, &[]).expect("settings load");
-    assert!(settings.require_token());
     let text = serve_http_on(listener, settings)
         .await
         .expect_err("must fail")
         .to_string();
     for expected in [
-        "require_token is on by default and no usable bearer token is configured",
+        "serve --http needs a bearer token on every bind",
         "ownserp token create <name>",
-        "set require_token = false in the profile",
-        "the stdio transport needs no token",
+        "the stdio transport (ownserp serve without --http) needs no token",
     ] {
         assert!(text.contains(expected), "{expected}: {text}");
     }
+    assert!(!text.contains("require_token"), "{text}");
 }
 
 #[tokio::test]
-async fn require_token_false_runs_the_server_open_on_purpose() {
-    let server = start_with_profile(
-        "require-off",
-        false,
-        "require_token = false\n",
-        env_lookup(&[]),
-    )
-    .await;
-    assert_eq!(get(server.port, "/v1/usage", &[]).await.status, 200);
+async fn a_loopback_server_refuses_a_request_without_a_token() {
+    let server = start("loopback-refuses", false, env_lookup(&[named_tokens()])).await;
+    let refused = get(server.port, "/v1/usage", &[]).await;
+    assert_eq!(refused.status, 401);
+    assert_eq!(refused.json()["code"], "ownserp.unauthorized");
+    assert_eq!(refused.header("www-authenticate"), Some("Bearer"));
+    assert_eq!(get(server.port, "/healthz", &[]).await.status, 200);
 }
 
 fn mcp_list(port: u16, bearer: &str) -> String {

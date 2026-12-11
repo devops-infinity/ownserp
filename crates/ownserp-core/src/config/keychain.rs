@@ -1,12 +1,13 @@
 use std::any::TypeId;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::RecvTimeoutError;
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use secrecy::{ExposeSecret, SecretString};
 
 use crate::error::{Error, Result};
+use crate::sync::lock;
 
 const KEYRING_SERVICE: &str = "ownserp";
 const KEYRING_USER: &str = "serper-api-key";
@@ -96,12 +97,6 @@ fn keychain_error_text(error: &Error) -> String {
 static ABANDONED_READERS: Mutex<Vec<(TypeId, u64)>> = Mutex::new(Vec::new());
 static NEXT_READER_ID: AtomicU64 = AtomicU64::new(0);
 
-fn abandoned_readers() -> MutexGuard<'static, Vec<(TypeId, u64)>> {
-    ABANDONED_READERS
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-}
-
 struct ReaderExit {
     id: u64,
     finished: Arc<AtomicBool>,
@@ -109,7 +104,7 @@ struct ReaderExit {
 
 impl Drop for ReaderExit {
     fn drop(&mut self) {
-        let mut readers = abandoned_readers();
+        let mut readers = lock(&ABANDONED_READERS);
         self.finished.store(true, Ordering::Release);
         readers.retain(|(_, id)| *id != self.id);
     }
@@ -130,7 +125,7 @@ where
     };
     // Gated per reader type, so an injected test reader never blocks the OS keychain gate.
     let source = TypeId::of::<K>();
-    if abandoned_readers()
+    if lock(&ABANDONED_READERS)
         .iter()
         .any(|(stuck, _)| *stuck == source)
     {
@@ -158,7 +153,7 @@ where
         Ok(Ok(found)) => Ok(found),
         Ok(Err(error)) => Err(keychain_error_text(&error)),
         Err(RecvTimeoutError::Timeout) => {
-            let mut readers = abandoned_readers();
+            let mut readers = lock(&ABANDONED_READERS);
             if !finished.load(Ordering::Acquire) {
                 readers.push((source, id));
             }

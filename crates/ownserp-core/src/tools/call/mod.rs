@@ -4,7 +4,9 @@ mod batch;
 mod pages;
 mod record;
 mod research;
+mod research_notes;
 mod search;
+mod search_shaping;
 
 use std::time::Instant;
 
@@ -20,7 +22,7 @@ use crate::cost::Endpoint;
 use crate::error::{Error, Result};
 use crate::ledger::Ledger;
 use crate::text;
-use crate::tools::args::{AutocompleteArgs, PlainSearchArgs, SearchArgs};
+use crate::tools::args::{AutocompleteArgs, LensArgs, PlainSearchArgs, ScrapeArgs, SearchArgs};
 use crate::tools::recovery;
 use crate::tools::specs::{self, ToolKind};
 
@@ -181,6 +183,7 @@ async fn dispatch(
             switch,
         });
     }
+    record::check_caller_day(ctx, spec.name, arguments).await?;
     let deadline = Instant::now().checked_add(spec.call_deadline(&ctx.settings));
     match spec.kind {
         ToolKind::Search => {
@@ -207,12 +210,15 @@ async fn dispatch(
             search::reviews(ctx, args, cancellation).await
         }
         ToolKind::Lens => {
-            let args = parse(arguments)?;
+            let args: LensArgs = parse(arguments)?;
+            args.body()?;
             require_key_for(ctx, spec)?;
             search::lens(ctx, args, cancellation).await
         }
         ToolKind::Scrape => {
-            let args = parse(arguments)?;
+            let args: ScrapeArgs = parse(arguments)?;
+            args.body()?;
+            args.window()?;
             require_key_for(ctx, spec)?;
             pages::scrape(ctx, args, cancellation).await
         }
@@ -669,6 +675,32 @@ mod tests {
         assert_eq!(error_code(&unknown), Some("ownserp.bad_request"));
         let valid = call_once(&ctx, "search", serde_json::json!({"q": "rust"})).await;
         assert_eq!(error_code(&valid), Some("ownserp.auth_missing"));
+        for (tool, arguments) in [
+            ("scrape", serde_json::json!({"url": "not a url"})),
+            (
+                "scrape",
+                serde_json::json!({"url": "ftp://example.org/file"}),
+            ),
+            (
+                "scrape",
+                serde_json::json!({"url": "https://example.org", "maxChars": 0}),
+            ),
+            ("lens", serde_json::json!({"url": "not a url"})),
+        ] {
+            let refused = call_once(&ctx, tool, arguments).await;
+            assert_eq!(
+                error_code(&refused),
+                Some("ownserp.bad_request"),
+                "{tool}: {refused:?}"
+            );
+        }
+        let valid_page = call_once(
+            &ctx,
+            "scrape",
+            serde_json::json!({"url": "https://example.org"}),
+        )
+        .await;
+        assert_eq!(error_code(&valid_page), Some("ownserp.auth_missing"));
         for spec in specs::SPECS {
             let unknown = call_once(&ctx, spec.name, serde_json::json!({"notAnArgument": 1})).await;
             assert_eq!(

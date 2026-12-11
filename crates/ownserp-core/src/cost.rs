@@ -64,19 +64,38 @@ impl Endpoint {
 
     pub(crate) const fn host(self) -> Host {
         match self {
+            Self::Search
+            | Self::Images
+            | Self::News
+            | Self::Places
+            | Self::Maps
+            | Self::Videos
+            | Self::Shopping
+            | Self::Scholar
+            | Self::Patents
+            | Self::Autocomplete
+            | Self::Reviews
+            | Self::Lens
+            | Self::Resolve => Host::Google,
             Self::Scrape => Host::Scrape,
             Self::Locations => Host::Api,
-            _ => Host::Google,
         }
     }
 
     pub(crate) const fn base_cost(self) -> CreditCost {
         match self {
             Self::Maps | Self::Lens => CreditCost::new(3),
-            Self::Shopping => CreditCost::new(2),
-            Self::Scrape => CreditCost::new(2),
+            Self::Shopping | Self::Scrape => CreditCost::new(2),
+            Self::Search
+            | Self::Images
+            | Self::News
+            | Self::Places
+            | Self::Videos
+            | Self::Scholar
+            | Self::Patents
+            | Self::Autocomplete
+            | Self::Reviews => CreditCost::new(1),
             Self::Locations | Self::Resolve => CreditCost::new(0),
-            _ => CreditCost::new(1),
         }
     }
 
@@ -158,9 +177,7 @@ pub(crate) fn usd_for_call(
     pack: PackTier,
     override_rate: Option<f64>,
 ) -> Option<f64> {
-    let usd_per_1k = override_rate.or_else(|| pack.usd_per_1k())?;
-    let raw = f64::from(credits) * usd_per_1k / 1000.0;
-    Some(round_micros(raw))
+    usd_for_credits(u64::from(credits), pack, override_rate)
 }
 
 pub(crate) fn usd_for_credits(
