@@ -1,5 +1,8 @@
 use std::path::Path;
 
+#[cfg(not(target_os = "linux"))]
+const PS: &str = "/bin/ps";
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct OldBuild {
     pub(crate) pid: u32,
@@ -84,7 +87,7 @@ fn from_ps(binary: &Path) -> Vec<OldBuild> {
     let Ok(installed_ago) = modified.elapsed() else {
         return Vec::new();
     };
-    let Ok(output) = std::process::Command::new("ps")
+    let Ok(output) = std::process::Command::new(PS)
         .args(["-axo", "pid=,etime=,comm="])
         .output()
     else {
@@ -109,7 +112,7 @@ fn from_ps(binary: &Path) -> Vec<OldBuild> {
 
 #[cfg(not(target_os = "linux"))]
 fn arguments_of(pid: u32) -> String {
-    std::process::Command::new("ps")
+    std::process::Command::new(PS)
         .args(["-o", "args=", "-p", &pid.to_string()])
         .output()
         .map(|output| String::from_utf8_lossy(&output.stdout).trim().to_owned())

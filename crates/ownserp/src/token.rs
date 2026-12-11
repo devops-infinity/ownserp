@@ -8,7 +8,7 @@ use ownserp_core::{
     TokenSources, TokenStore, rfc3339, unix_now,
 };
 
-use crate::cli::{StoreArgs, TokenAction, TokenArgs};
+use crate::cli::{TokenAction, TokenArgs};
 use crate::exit::{self, CommandExit};
 use crate::output::{emit_lines, finish_after_print, print, report, write_output};
 
@@ -32,12 +32,41 @@ pub(crate) fn run(args: TokenArgs) -> anyhow::Result<()> {
             };
             create(&sources(overrides)?, &name, expires_in_days, now, json)
         }
-        TokenAction::List { store, json } => list(&store_path(store)?, now, json),
+        TokenAction::List { store, json } => list(&store_path(store.into_overrides())?, now, json),
         TokenAction::Revoke { token, store, json } => {
-            revoke(&store_path(store)?, &token, now, json)
+            let overrides = store.into_overrides();
+            let name = revoke(&store_path(overrides.clone())?, &token, now, json)?;
+            forget_answers(overrides, &name, now)
         }
-        TokenAction::Remove { token, store, yes } => remove(&store_path(store)?, &token, now, yes),
+        TokenAction::Remove { token, store, yes } => {
+            let overrides = store.into_overrides();
+            match remove(&store_path(overrides.clone())?, &token, now, yes)? {
+                Some(name) => forget_answers(overrides, &name, now),
+                None => Ok(()),
+            }
+        }
     }
+}
+
+fn forget_answers(overrides: Overrides, name: &str, now: u64) -> anyhow::Result<()> {
+    let ledger_dir =
+        Settings::ledger_dir_only(overrides.clone()).context("resolving the ledger folder")?;
+    let sources = Settings::token_sources(overrides).context("resolving the token store")?;
+    for problem in &sources.static_problems {
+        report(&format!(
+            "warning: {problem}; a static token named {name} that could not be read loses its stored run-once answers too"
+        ));
+    }
+    let store = TokenStore::load(&sources.store)
+        .with_context(|| format!("reading the token store {}", sources.store.display()))?;
+    let removed = store
+        .forget_run_once_answers(name, &ledger_dir, &sources.static_names, now)
+        .with_context(|| format!("deleting run-once answers in {}", ledger_dir.display()))?;
+    report(&format!(
+        "deleted {removed} stored run-once answers of {name} from {}",
+        ledger_dir.display()
+    ));
+    Ok(())
 }
 
 fn sources(overrides: Overrides) -> anyhow::Result<TokenSources> {
@@ -50,8 +79,8 @@ fn sources(overrides: Overrides) -> anyhow::Result<TokenSources> {
     Ok(sources)
 }
 
-fn store_path(store: StoreArgs) -> anyhow::Result<std::path::PathBuf> {
-    Settings::token_store_path(store.into_overrides()).context("resolving the token store")
+fn store_path(overrides: Overrides) -> anyhow::Result<std::path::PathBuf> {
+    Settings::token_store_path(overrides).context("resolving the token store")
 }
 
 fn create(
@@ -164,7 +193,7 @@ fn list_lines(store_path: &Path, store: &TokenStore, now: u64) -> Vec<String> {
     lines
 }
 
-fn revoke(store_path: &Path, wanted: &str, now: u64, json: bool) -> anyhow::Result<()> {
+fn revoke(store_path: &Path, wanted: &str, now: u64, json: bool) -> anyhow::Result<String> {
     let outcome = ownserp_core::revoke_token(store_path, wanted, now)
         .with_context(|| format!("revoking a token in {}", store_path.display()))?;
     let (entry, already) = match outcome {
@@ -191,10 +220,10 @@ fn revoke(store_path: &Path, wanted: &str, now: u64, json: bool) -> anyhow::Resu
         "alreadyRevoked": already,
     });
     print(json, &value, &[line])?;
-    Ok(())
+    Ok(entry.name().to_owned())
 }
 
-fn remove(store_path: &Path, wanted: &str, now: u64, yes: bool) -> anyhow::Result<()> {
+fn remove(store_path: &Path, wanted: &str, now: u64, yes: bool) -> anyhow::Result<Option<String>> {
     if !yes {
         let store = TokenStore::load(store_path)
             .with_context(|| format!("reading the token store {}", store_path.display()))?;
@@ -215,7 +244,8 @@ fn remove(store_path: &Path, wanted: &str, now: u64, yes: bool) -> anyhow::Resul
                 "nothing was removed; pass --yes to remove the token listed above",
             )),
             printed,
-        );
+        )
+        .map(|()| None);
     }
     let removed = ownserp_core::remove_token(store_path, wanted)
         .with_context(|| format!("removing a token from {}", store_path.display()))?;
@@ -230,7 +260,7 @@ fn remove(store_path: &Path, wanted: &str, now: u64, yes: bool) -> anyhow::Resul
     if let Some(warning) = policy_warning(store_path, entry.name()) {
         report(&warning);
     }
-    Ok(())
+    Ok(Some(entry.name().to_owned()))
 }
 
 fn policy_warning(store_path: &Path, name: &str) -> Option<String> {
@@ -281,6 +311,7 @@ fn entry_json(entry: &StoredToken, now: u64) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::cli::StoreArgs;
     use crate::scratch::scratch_folder;
 
     const NOW: u64 = 1_800_000_000;

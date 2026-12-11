@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::fs::File;
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::Path;
@@ -9,7 +10,7 @@ use crate::utc::unix_now;
 
 use super::callers::{CallerBook, Spend};
 use super::file::{FileId, file_identity, file_label, file_len, lock_down_file};
-use super::inner::{Queued, is_abandoned, is_bookkeeping};
+use super::inner::{Queued, is_abandoned, is_bookkeeping, is_carried};
 use super::{LedgerRow, Totals, record_credits};
 
 pub(super) const MAX_LINE_BYTES: usize = 1024 * 1024;
@@ -24,6 +25,7 @@ pub(super) struct Cursor {
     pub(super) totals: Totals,
     pub(super) recorded_claims: Vec<String>,
     pub(super) callers: CallerBook,
+    pub(super) per_caller: BTreeMap<String, Totals>,
 }
 
 impl Cursor {
@@ -35,6 +37,7 @@ impl Cursor {
             totals: Totals::default(),
             recorded_claims: Vec::new(),
             callers: CallerBook::default(),
+            per_caller: BTreeMap::new(),
         }
     }
 
@@ -44,10 +47,11 @@ impl Cursor {
             self.recorded_claims.push(row.args_hash.clone());
         }
         if let Some(caller) = &row.caller {
+            accumulate(self.per_caller.entry(caller.clone()).or_default(), row);
             let spend = Spend {
                 ts_unix: row.ts_unix,
                 credits: u64::from(row.credits_actual.unwrap_or(row.credits_estimated)),
-                call: !is_bookkeeping(&row.tool, &row.status),
+                calls: row_calls(row),
             };
             self.callers.note(caller, spend, unix_now());
         }
@@ -284,6 +288,7 @@ fn encode_row(queued: &Queued, seq: u64, previous: &str) -> Result<(LedgerRow, S
         tokens_saved: record.tokens_saved,
         cache_hit: record.cache_hit,
         caller: record.caller.clone(),
+        carried_calls: 0,
         v: LEDGER_VERSION,
         prev: previous.to_owned(),
         hash: String::new(),
@@ -613,7 +618,18 @@ fn linked_tail(file: &File, path: &Path, cursor: &Cursor) -> Result<Option<(Ledg
     Ok(Some((*row, tail.len() as u64)))
 }
 
+fn row_calls(row: &LedgerRow) -> u64 {
+    if is_carried(&row.tool, &row.status) {
+        row.carried_calls
+    } else {
+        u64::from(!is_bookkeeping(&row.tool, &row.status))
+    }
+}
+
 pub(super) fn accumulate(totals: &mut Totals, row: &LedgerRow) {
+    if row.caller.is_some() && is_carried(&row.tool, &row.status) {
+        return;
+    }
     let credits = u64::from(row.credits_actual.unwrap_or(row.credits_estimated));
     if !is_bookkeeping(&row.tool, &row.status) {
         totals.calls = totals.calls.saturating_add(1);
@@ -662,6 +678,10 @@ pub(super) fn chain_hash(prev: &str, row: &LedgerRow) -> String {
     if let Some(caller) = &row.caller {
         payload.push_str("\u{1f}caller:");
         payload.push_str(caller);
+    }
+    if row.carried_calls != 0 {
+        payload.push_str("\u{1f}calls:");
+        payload.push_str(&row.carried_calls.to_string());
     }
     let mut hasher = Sha256::new();
     hasher.update(payload.as_bytes());
@@ -836,6 +856,7 @@ mod tests {
             tokens_saved: 5,
             cache_hit: false,
             caller: None,
+            carried_calls: 0,
             v: 0,
             prev: GENESIS.to_owned(),
             hash: String::new(),

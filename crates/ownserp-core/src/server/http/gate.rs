@@ -218,15 +218,15 @@ pub(in crate::server) fn request_id_of(request: &Request) -> Option<String> {
         .map(|id| id.0.clone())
 }
 
-fn is_unmetered_path(path: &str) -> bool {
+fn is_probe_path(path: &str) -> bool {
     matches!(
         path,
-        rest::HEALTHZ_PATH | rest::STARTUPZ_PATH | rest::READYZ_PATH | rest::METRICS_PATH
+        rest::HEALTHZ_PATH | rest::STARTUPZ_PATH | rest::READYZ_PATH
     )
 }
 
 pub(super) fn is_mcp_path(path: &str) -> bool {
-    !(is_unmetered_path(path) || rest::is_rest_path(path))
+    !(is_probe_path(path) || path == rest::METRICS_PATH || rest::is_rest_path(path))
 }
 
 fn busy(message: &str, instance: Option<&str>) -> Response {
@@ -246,7 +246,9 @@ pub(super) async fn gate_requests(
     request: Request,
     next: Next,
 ) -> Response {
-    if is_unmetered_path(full_path(&request)) {
+    let path = full_path(&request);
+    let skips_slots = path == rest::METRICS_PATH;
+    if is_probe_path(path) {
         return next.run(request).await;
     }
     let instance = request_id_of(&request);
@@ -254,7 +256,11 @@ pub(super) async fn gate_requests(
         Ok(quota) => quota,
         Err(refused) => return refused,
     };
-    let mut response = hold_slot(&state, request, next, instance.as_deref()).await;
+    let mut response = if skips_slots {
+        next.run(request).await
+    } else {
+        hold_slot(&state, request, next, instance.as_deref()).await
+    };
     if let Some(quota) = quota {
         quota.stamp(&mut response);
     }
@@ -742,7 +748,7 @@ mod tests {
             StatusCode::OK,
             "another caller keeps its own rate"
         );
-        for path in ["/healthz", "/startupz", "/readyz", "/metrics"] {
+        for path in ["/healthz", "/startupz", "/readyz"] {
             let probe = router
                 .clone()
                 .oneshot(get_with(path, Some(ALPHA)))
@@ -750,9 +756,15 @@ mod tests {
                 .expect("response");
             assert_ne!(probe.status(), StatusCode::TOO_MANY_REQUESTS, "{path}");
         }
+        let metrics = router
+            .clone()
+            .oneshot(get_with("/metrics", Some(ALPHA)))
+            .await
+            .expect("response");
+        assert_eq!(metrics.status(), StatusCode::TOO_MANY_REQUESTS);
         let counts = shared.http_metrics.to_json();
-        assert_eq!(counts["rateLimited"], 1);
-        assert_eq!(counts["callers"]["alpha"]["refused"], 1);
+        assert_eq!(counts["rateLimited"], 2);
+        assert_eq!(counts["callers"]["alpha"]["refused"], 2);
         assert_eq!(counts["callers"]["alpha"]["requests"], 12);
     }
 
@@ -806,6 +818,41 @@ mod tests {
             .headers()
             .get(name)
             .and_then(|value| value.to_str().ok())
+    }
+
+    #[tokio::test]
+    async fn metrics_spends_the_rate_of_its_caller() {
+        let scratch = ScratchDir::new("rate-limit-metrics");
+        std::fs::write(scratch.profile(), "rate_limit_per_minute = 1\n").expect("profile");
+        let (router, _) = full_app(&scratch, &[TWO_CALLERS], MAX_CONCURRENT_REQUESTS);
+        let ask = |token: &'static str| router.clone().oneshot(get_with("/metrics", Some(token)));
+        for _ in 0..10 {
+            let allowed = ask(ALPHA).await.expect("response");
+            assert_eq!(allowed.status(), StatusCode::OK);
+            assert_eq!(header_of(&allowed, RATE_LIMIT_LIMIT), Some("10"));
+        }
+        let refused = ask(ALPHA).await.expect("response");
+        assert_eq!(refused.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(header_of(&refused, RATE_LIMIT_REMAINING), Some("0"));
+        let body = json_of(refused).await;
+        assert_eq!(body["code"], "ownserp.rate_limited");
+        assert_eq!(body["status"], 429);
+        let usage = router
+            .clone()
+            .oneshot(get_with("/v1/usage", Some(ALPHA)))
+            .await
+            .expect("response");
+        assert_eq!(
+            usage.status(),
+            StatusCode::TOO_MANY_REQUESTS,
+            "/metrics spends the same bucket as the other routes"
+        );
+        let other = ask(BETA).await.expect("response");
+        assert_eq!(
+            other.status(),
+            StatusCode::OK,
+            "another caller keeps its own rate"
+        );
     }
 
     #[tokio::test]

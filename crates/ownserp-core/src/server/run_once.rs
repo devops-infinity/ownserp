@@ -14,6 +14,7 @@ use super::run_once_files::{Fault, Files, STORE_FILE, answer_label, is_claim_id}
 use crate::error::{Error, code};
 use crate::response::{Note, note};
 use crate::sync::lock;
+use crate::utc::millis;
 
 const KEY_ARGUMENT: &str = crate::tools::RUN_ONCE_KEY;
 const MIN_KEY_CHARS: usize = 8;
@@ -293,10 +294,6 @@ fn rewrite_body(
     result
 }
 
-fn millis(span: Duration) -> u64 {
-    u64::try_from(span.as_millis()).unwrap_or(u64::MAX)
-}
-
 fn unix_millis(now: SystemTime) -> u64 {
     now.duration_since(UNIX_EPOCH).map_or(0, millis)
 }
@@ -376,6 +373,23 @@ impl RunOnceStore {
                 claim_id,
                 is_settled: false,
             }))
+        })
+    }
+
+    pub(crate) fn forget_caller(&self, caller: &str) -> Result<usize, Error> {
+        let now_ms = unix_millis(SystemTime::now());
+        let shared = &self.shared;
+        off_the_workers(|| {
+            let _turn = lock(&shared.turn);
+            let _held = shared.files.lock().map_err(Fault::into_error)?;
+            let mut entries = shared.load(now_ms).map_err(Fault::into_error)?;
+            let before = entries.len();
+            entries.retain(|entry| entry.caller != caller);
+            let removed = before.saturating_sub(entries.len());
+            if removed > 0 {
+                shared.commit(&entries).map_err(Fault::into_error)?;
+            }
+            Ok(removed)
         })
     }
 
@@ -1020,6 +1034,29 @@ mod tests {
             RUNNING_FOR,
         ));
         assert_eq!(body["answer"], "before the restart");
+    }
+
+    #[test]
+    fn forgetting_a_caller_deletes_its_answers_and_keeps_the_others() {
+        let scratch = ScratchDir::new("run-once-forget");
+        let store = store_in(&scratch);
+        let now = SystemTime::now();
+        for caller in ["gone", "gone", "kept"] {
+            let key = format!("forget-{}", stored_entries(&scratch).len());
+            let claimed = store.claim(Some(caller), "scrape", &key, None, now, RUNNING_FOR);
+            store.settle(run(claimed), &answer(caller));
+        }
+        assert_eq!(answer_files(&scratch).len(), 3);
+        assert_eq!(store.forget_caller("gone").expect("forgotten"), 2);
+        let left = stored_entries(&scratch);
+        assert_eq!(left.len(), 1);
+        assert!(left.iter().all(|entry| entry.caller == "kept"));
+        assert_eq!(answer_files(&scratch).len(), 1);
+        let again = store.claim(Some("gone"), "scrape", "forget-0", None, now, RUNNING_FOR);
+        drop(run(again));
+        let kept = store.claim(Some("kept"), "scrape", "forget-2", None, now, RUNNING_FOR);
+        assert_eq!(replay(kept)["answer"], "kept");
+        assert_eq!(store.forget_caller("nobody").expect("nothing held"), 0);
     }
 
     #[test]

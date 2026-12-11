@@ -24,7 +24,8 @@ fn tools_of(prompt: &str) -> &'static [&'static str] {
         FIND_SOURCES => &["search", "scrape"],
         LOCAL_BUSINESS_LOOKUP => &["locations", "places"],
         RESEARCH_QUESTION => &["research"],
-        _ => &["usage"],
+        CHECK_BUDGET => &["usage"],
+        _ => &[],
     }
 }
 
@@ -85,6 +86,31 @@ pub(crate) fn list() -> Vec<Prompt> {
         )
         .with_title("Check the budget"),
     ]
+}
+
+/// The prompt, refused when it needs a tool the caller may not call.
+pub(crate) fn get_for(
+    name: &str,
+    arguments: Option<&JsonObject>,
+    may_call: &dyn Fn(&str) -> bool,
+) -> Result<GetPromptResult, McpError> {
+    let chosen = (name == FIND_SOURCES)
+        .then(|| family(arguments))
+        .transpose()?;
+    let refused = tools_of(name)
+        .iter()
+        .copied()
+        .chain(chosen)
+        .find(|tool| !may_call(tool));
+    if let Some(tool) = refused {
+        return Err(McpError::invalid_params(
+            format!(
+                "the prompt {name} needs the {tool} tool, which this server or caller does not allow; use a prompt that prompts/list names"
+            ),
+            None,
+        ));
+    }
+    get(name, arguments)
 }
 
 pub(crate) fn get(name: &str, arguments: Option<&JsonObject>) -> Result<GetPromptResult, McpError> {
@@ -433,6 +459,32 @@ mod tests {
         .expect_err("refused");
         assert_eq!(error.code, ErrorCode::INVALID_PARAMS);
         assert!(error.message.contains("news"), "{}", error.message);
+    }
+
+    #[test]
+    fn a_prompt_whose_tool_the_caller_may_not_call_is_refused() {
+        let search_only = |tool: &str| tool == "search";
+        let no_news = |tool: &str| tool != "news";
+        let topic = object(json!({"topic": "tides"}));
+        let news = object(json!({"topic": "tides", "family": "news"}));
+        let refused = [
+            get_for(FIND_SOURCES, Some(&topic), &search_only),
+            get_for(CHECK_BUDGET, None, &search_only),
+            get_for(FIND_SOURCES, Some(&news), &no_news),
+        ];
+        for (outcome, tool) in refused.into_iter().zip(["scrape", "usage", "news"]) {
+            let error = outcome.expect_err("refused");
+            assert_eq!(error.code, ErrorCode::INVALID_PARAMS);
+            let message = error.message.to_string();
+            let wanted = format!("needs the {tool} tool");
+            assert!(message.contains(&wanted), "{message}");
+        }
+        let allowed = get_for(FIND_SOURCES, Some(&topic), &no_news);
+        let text = text_of(&allowed.expect("allowed"));
+        assert!(text.contains("OwnSERP search tool"), "{text}");
+        let unknown = get_for("nothing", None, &search_only);
+        let message = unknown.expect_err("unknown").message.to_string();
+        assert!(message.contains("no prompt is named"), "{message}");
     }
 
     #[test]

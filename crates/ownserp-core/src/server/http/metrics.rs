@@ -74,22 +74,25 @@ struct CallerStats {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum ConnectionRefusal {
-    OverCap,
-    PerIpCap,
+    AllTaken,
+    AddressFull,
+    PrefixFull,
 }
 
 impl ConnectionRefusal {
     pub(super) fn label(self) -> &'static str {
         match self {
-            Self::OverCap => "overCap",
-            Self::PerIpCap => "perIpCap",
+            Self::AllTaken => "overCap",
+            Self::AddressFull => "perIpCap",
+            Self::PrefixFull => "perPrefixCap",
         }
     }
 
     pub(super) fn message(self) -> &'static str {
         match self {
-            Self::OverCap => "this server already holds its limit of open connections",
-            Self::PerIpCap => "this address already holds its limit of open connections",
+            Self::AllTaken => "this server already holds its limit of open connections",
+            Self::AddressFull => "this address already holds its limit of open connections",
+            Self::PrefixFull => "this IPv6 /48 already holds its limit of open connections",
         }
     }
 }
@@ -104,6 +107,7 @@ pub(in crate::server) struct HttpMetrics {
     server_error: AtomicU64,
     refused_over_cap: AtomicU64,
     refused_per_ip: AtomicU64,
+    refused_per_prefix: AtomicU64,
     refused_header_timeout: AtomicU64,
     refused_unanswered: AtomicU64,
     write_timeouts: AtomicU64,
@@ -138,8 +142,9 @@ impl HttpMetrics {
 
     pub(super) fn count_connection_refusal(&self, reason: ConnectionRefusal) {
         let counter = match reason {
-            ConnectionRefusal::OverCap => &self.refused_over_cap,
-            ConnectionRefusal::PerIpCap => &self.refused_per_ip,
+            ConnectionRefusal::AllTaken => &self.refused_over_cap,
+            ConnectionRefusal::AddressFull => &self.refused_per_ip,
+            ConnectionRefusal::PrefixFull => &self.refused_per_prefix,
         };
         counter.fetch_add(1, Ordering::Relaxed);
     }
@@ -248,6 +253,7 @@ impl HttpMetrics {
             json!({
                 "overCap": load(&self.refused_over_cap),
                 "perIpCap": load(&self.refused_per_ip),
+                "perPrefixCap": load(&self.refused_per_prefix),
                 "headerTimeout": load(&self.refused_header_timeout),
                 "unanswered": load(&self.refused_unanswered),
                 "writeTimeout": load(&self.write_timeouts),
@@ -725,6 +731,7 @@ mod tests {
         for member in [
             "overCap",
             "perIpCap",
+            "perPrefixCap",
             "headerTimeout",
             "unanswered",
             "writeTimeout",

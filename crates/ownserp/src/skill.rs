@@ -11,7 +11,9 @@ use ownserp_core::{
     skill_markdown, switch_file_obstacle,
 };
 
-use crate::atomic_file::{OWNER_ONLY, write_atomically};
+use crate::atomic_file::{
+    OWNER_ONLY, create_private_folder, refuse_link_out_of_project, write_atomically,
+};
 use crate::exit::CommandExit;
 use crate::output::{emit, emit_lines, finish_after_print, write_output};
 use crate::skill_state::{
@@ -315,7 +317,11 @@ fn install_report(
             let outcome = place_skill(&skills.join(SKILL_NAME), skill_markdown(), request)?;
             return Ok((vec![outcome.line(install.dry_run)], None));
         }
-        Target::Client { tool, scope } => skills_folder(tool, &scope, env)?,
+        Target::Client { tool, scope } => {
+            let skills = skills_folder(tool, &scope, env)?;
+            refuse_link_out_of_project(&scope, &skills.join(SKILL_NAME))?;
+            skills
+        }
     };
     let request = named_request(install, run, Some(&skills));
     let outcome = place_skill(&skills.join(SKILL_NAME), skill_markdown(), request)?;
@@ -394,7 +400,7 @@ fn place_skill(
         return Ok(outcome);
     }
     if wrote {
-        create_folder(folder)
+        create_private_folder(folder)
             .and_then(|()| write_atomically(&file, document.as_bytes(), OWNER_ONLY))
             .map_err(|error| unwritable_as_usage(error, folder, request.run.unwritable_step))?;
     }
@@ -450,16 +456,6 @@ fn unwritable_as_usage(error: anyhow::Error, folder: &Path, step: &str) -> anyho
     } else {
         error
     }
-}
-
-fn create_folder(folder: &Path) -> anyhow::Result<()> {
-    let mut builder = std::fs::DirBuilder::new();
-    builder.recursive(true);
-    #[cfg(unix)]
-    std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
-    builder
-        .create(folder)
-        .with_context(|| format!("creating {}", folder.display()))
 }
 
 fn auto_install(home: &Path, run: Run<'_>) -> Vec<(ClientTool, anyhow::Result<InstallOutcome>)> {
@@ -633,7 +629,7 @@ fn write_switch(file: &Path, switch: SkillAutoInstall) -> anyhow::Result<()> {
         ));
     }
     if let Some(parent) = file.parent() {
-        create_folder(parent)?;
+        create_private_folder(parent)?;
     }
     write_atomically(file, switch.file_text().as_bytes(), OWNER_ONLY)
         .context("writing the skill auto install switch")
@@ -1150,6 +1146,33 @@ mod tests {
                 "{case}: {text}"
             );
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_project_install_refuses_a_linked_skills_folder_and_writes_nothing_outside() {
+        let base = scratch_folder("skill", "project-linked-skills");
+        let home = base.join("home");
+        let project = base.join("project");
+        let outside = base.join("outside");
+        std::fs::create_dir_all(&home).expect("home");
+        std::fs::create_dir_all(project.join(".claude")).expect("client folder");
+        std::fs::create_dir_all(&outside).expect("outside");
+        std::os::unix::fs::symlink(&outside, project.join(".claude").join("skills")).expect("link");
+        let target = Target::Client {
+            tool: ClientTool::ClaudeCode,
+            scope: ClientScope::Project(project.clone()),
+        };
+        let error =
+            install_report(target, &install_args(&[]), &home_env(&home)).expect_err("refused");
+        assert_eq!(usage_code(&error), Some(exit::USAGE));
+        assert!(error.to_string().contains("symbolic link"), "{error}");
+        assert_eq!(
+            std::fs::read_dir(&outside).expect("outside").count(),
+            0,
+            "the install wrote through the link"
+        );
+        std::fs::remove_dir_all(&base).expect("cleanup");
     }
 
     #[cfg(unix)]

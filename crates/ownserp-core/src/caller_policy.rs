@@ -315,12 +315,24 @@ pub(crate) struct CallerPolicy {
     source: Option<PolicySource>,
     state: Mutex<PolicyState>,
     refusals: RefusalCounts,
+    scrape_off: bool,
 }
 
 impl CallerPolicy {
     pub(crate) fn load(settings: &Settings) -> Result<Self> {
+        let scrape_off = specs::SPECS
+            .iter()
+            .filter(|spec| spec.kind == ToolKind::Scrape)
+            .all(|spec| {
+                settings
+                    .disabled_by(spec.name, specs::switch(spec))
+                    .is_some()
+            });
         let Some(source) = PolicySource::from_settings(settings) else {
-            return Ok(Self::default());
+            return Ok(Self {
+                scrape_off,
+                ..Self::default()
+            });
         };
         let (stamp, store_stamp) = source.stamps()?;
         let rules = source.read()?;
@@ -334,6 +346,7 @@ impl CallerPolicy {
             }),
             source: Some(source),
             refusals: RefusalCounts::default(),
+            scrape_off,
         })
     }
 
@@ -381,10 +394,11 @@ impl CallerPolicy {
         let Some(caller) = caller else {
             return 0;
         };
-        let reads_allowed = self
-            .rules()
-            .get(caller)
-            .is_none_or(|rule| scrape_tool().is_some_and(|scrape| rule.allows(scrape)));
+        let reads_allowed = !self.scrape_off
+            && self
+                .rules()
+                .get(caller)
+                .is_none_or(|rule| scrape_tool().is_some_and(|scrape| rule.allows(scrape)));
         worst_hold(name, arguments, reads_allowed)
     }
 
@@ -616,6 +630,18 @@ pub(crate) fn scoped_tool_refusal(tool: &str) -> Option<Error> {
 
 pub(crate) fn scoped_caller() -> Option<String> {
     CALLER_SCOPE.try_with(|scope| scope.caller.clone()).ok()
+}
+
+pub(crate) fn scoped_ruled_caller() -> Option<String> {
+    CALLER_SCOPE
+        .try_with(|scope| {
+            scope
+                .policy
+                .has_rule(&scope.caller)
+                .then(|| scope.caller.clone())
+        })
+        .ok()
+        .flatten()
 }
 
 pub(crate) fn scoped_caps() -> Option<CallerCaps> {
@@ -924,7 +950,7 @@ mod tests {
         Spend {
             ts_unix,
             credits,
-            call: true,
+            calls: 1,
         }
     }
 
@@ -1302,6 +1328,24 @@ mod tests {
         policy
             .admit(Some("alpha"), "research", 2, Instant::now())
             .expect("two credits fit a ten-credit window");
+    }
+
+    #[test]
+    fn research_reserves_no_page_reads_when_allowed_tools_leaves_scrape_out() {
+        let scratch = ScratchDir::new("policy-research-allowed");
+        std::fs::write(scratch.profile(), "allowed_tools = [\"research\"]\n").expect("profile");
+        let body = r#"{"callers": {"alpha": {"tools": ["research", "scrape"]}}}"#;
+        let settings = settings_with_policy(&scratch, Some(body));
+        let policy = CallerPolicy::load(&settings).expect("policy");
+        let question = json!({"question": "tides"});
+        for caller in ["alpha", "beta"] {
+            let hold = policy.credits_to_hold(Some(caller), "research", question.as_object());
+            assert_eq!(hold, 2, "{caller}");
+        }
+        let (open, _open_scratch) = loaded("policy-research-open", body);
+        let open = open.expect("policy");
+        let hold = open.credits_to_hold(Some("alpha"), "research", question.as_object());
+        assert_eq!(hold, 2 + 6 * 10);
     }
 
     #[test]

@@ -12,7 +12,7 @@ use super::record::{
     shaped,
 };
 use super::search_shaping::{DateShaping, Projection, project, result_count, shape_dates};
-use crate::cache::{CachedBody, Joined};
+use crate::cache::{CachedBody, Joined, cache_key};
 use crate::cost::Endpoint;
 use crate::error::Result;
 use crate::ledger::{CallRecord, CallStatus, Reservation};
@@ -373,7 +373,13 @@ async fn search_and_record(
     if !date_notes.is_empty() {
         projection.result_count = result_count(&projection.envelope);
     }
-    let whole_bytes = measure(&projection.envelope)?;
+    let whole_bytes = kept_or_recorded(
+        ctx,
+        booking.record(0),
+        &mut fetched.reservation,
+        measure(&projection.envelope),
+    )
+    .await?;
     let answer = answer_text(&projection.envelope);
     let shaping = Payload::fitted(projection.envelope);
     let fitted =
@@ -628,10 +634,6 @@ fn first_title(envelope: &Value) -> Option<String> {
         .and_then(|first| first.get("title"))
         .and_then(Value::as_str)
         .map(str::to_owned)
-}
-
-fn cache_key(tool: &str, args_hash: &str) -> String {
-    format!("{tool}:{args_hash}")
 }
 
 #[cfg(test)]

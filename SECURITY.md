@@ -37,7 +37,7 @@ Dependencies move to their most recent releases at least once a month, and at on
 
 The Serper.dev service, the MCP client and its model, the OS keychain, and flaws in a third-party dependency follow their own security processes. Revoke a Serper API key that leaked outside this server at https://serper.dev/api-keys.
 
-These documented limits are not vulnerabilities: the HTTP server has no TLS, so it belongs on loopback or a trusted private network; all tokens on one server share one budget and can read each other's counts in `/metrics`; a local user who can write the ledger folder can rewrite its unkeyed hash chain; and look-alike letters or plain persuasion in a result still reach the model.
+These documented limits are not vulnerabilities: the HTTP server has no TLS, so it belongs on loopback or a trusted private network; all tokens on one server share one budget, a token with no entry in `callers.json` can read every caller's counts in `/metrics` and `usage`, and `cost.sessionCredits` on every result shows the shared total; a local user who can write the ledger folder can rewrite its unkeyed hash chain; and look-alike letters or plain persuasion in a result still reach the model.
 
 ## Verifying releases
 

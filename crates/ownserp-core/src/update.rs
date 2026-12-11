@@ -78,14 +78,12 @@ pub async fn check_for_update() -> Result<UpdateStatus> {
 }
 
 fn update_client() -> Result<reqwest::Client> {
-    reqwest::Client::builder()
-        .timeout(Duration::from_secs(TIMEOUT_SECS))
-        .connect_timeout(Duration::from_secs(CONNECT_TIMEOUT_SECS))
-        .user_agent(format!("ownserp/{}", crate::VERSION))
-        .tls_backend_preconfigured(crate::client::tls_client_config()?)
-        .no_proxy()
-        .build()
-        .map_err(|error| Error::network("building the update client", error))
+    crate::client::outbound_client(
+        Duration::from_secs(TIMEOUT_SECS),
+        Duration::from_secs(CONNECT_TIMEOUT_SECS),
+        reqwest::redirect::Policy::default(),
+        "building the update client",
+    )
 }
 
 async fn check_within(

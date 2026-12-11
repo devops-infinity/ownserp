@@ -17,7 +17,7 @@ The maintainer cuts every release from this machine. `tools/release.sh` sets the
 
 ## Signing key
 
-`tools/release.sh --tag` signs the tag with `git tag -s` and checks it with `git tag -v`. Set the key once on the machine that creates tags. For an SSH key:
+`tools/release.sh --tag` signs the tag with `git tag -s` and checks it against `allowed_signers` at the repository root. The release workflow runs the same check and refuses a tag that no key in that file signed. Set the key once on the machine that creates tags. For an SSH key:
 
 ```sh
 git config --global user.signingkey ~/.ssh/id_ed25519
@@ -27,7 +27,7 @@ printf '%s %s\n' "$(git config user.email)" "$(cut -d' ' -f1,2 ~/.ssh/id_ed25519
 git config --global gpg.ssh.allowedSignersFile ~/.config/git/allowed_signers
 ```
 
-Use the path of your own key. Without an allowed signers file, `git tag -v` can't verify an SSH signature, so the script creates the tag and warns. Without a signing key, `--tag` stops. Pass `--unsigned` to make an unsigned annotated tag on purpose.
+Use the path of your own key. Without a signing key, `--tag` stops. A key that `allowed_signers` does not list makes `--tag` stop after it signs, and it names the `git tag -d` that removes the tag. To sign with a new key, add a line `<email> namespaces="git" <public key>` to `allowed_signers` and merge it into `main` before you tag.
 
 ## Cut a release
 
@@ -69,7 +69,14 @@ Use the path of your own key. Without an allowed signers file, `git tag -v` can'
 
 5. Open the run at https://github.com/devops-infinity/ownserp/actions/workflows/release.yml and approve the `release` environment once the builds finish.
 
-6. Publish the other channels after the GitHub release exists.
+6. Publish the other channels after the GitHub release exists, from a clean checkout of the signed tag, because `cargo publish`, `mcp-publisher publish`, and `docker buildx build` read the working tree. Switch to the tag, then run the guard line: it must print `vX.Y.Z`. Stop if it prints anything else or fails.
+
+   ```sh
+   git switch --detach vX.Y.Z
+   test -z "$(git status --porcelain)" && git describe --exact-match --tags HEAD
+   ```
+
+   Then publish, and switch back to `main` when every channel is done.
 
    ```sh
    gh release download vX.Y.Z --pattern 'ownserp-npm-package.tar.gz' --pattern 'sha256.sum' --pattern 'sha256.sum.minisig' --pattern 'ownserp.rb' --dir dist --clobber
@@ -79,6 +86,7 @@ Use the path of your own key. Without an allowed signers file, `git tag -v` can'
    cargo publish -p ownserp --locked
    mcp-publisher publish
    docker buildx build --platform linux/amd64 -t ghcr.io/devops-infinity/ownserp:X.Y.Z -t ghcr.io/devops-infinity/ownserp:latest --push .
+   git switch main
    ```
 
    - npm goes before the MCP Registry, because the registry checks `mcpName` in the published npm package. `tools/publish-npm.sh` checks the signature and hash of the downloaded archive before it publishes.
@@ -94,7 +102,7 @@ Use the path of your own key. Without an allowed signers file, `git tag -v` can'
 
 ## Verify a release
 
-1. Check the tag signature: `git fetch --tags && git tag -v vX.Y.Z`.
+1. Check the tag signature: `git fetch --tags && git -c gpg.ssh.allowedSignersFile=allowed_signers tag -v vX.Y.Z`.
 2. Download `sha256.sum` and `sha256.sum.minisig` from the release, then verify them against the repository key: `minisign -Vm sha256.sum -p minisign.pub`.
 3. Check one archive against the list: `grep "ownserp-x86_64-unknown-linux-gnu.tar.gz" sha256.sum | sha256sum --check`.
 4. Install through one channel, then run `ownserp --version` and `ownserp doctor`.

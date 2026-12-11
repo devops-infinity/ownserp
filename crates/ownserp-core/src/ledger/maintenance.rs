@@ -18,6 +18,7 @@ use super::inner::{book_abandoned, is_abandoned, unrecorded_expired};
 use super::reservations::{
     Board, BoardFault, Share, Timing, board_path, clock_millis, temp_fault, temp_path,
 };
+use super::rollover::{Carry, carried_rows, start_carried_chain};
 use super::{
     ARGS_KEY_FILE, ARGS_KEY_LOCK_FILE, LEDGER_FILE, LOCK_WAIT_LIMIT, LedgerInspection, LedgerRow,
     LedgerState, ReservationState, ledger_stem,
@@ -60,28 +61,38 @@ pub fn verify(path: &Path) -> Result<u64> {
     counted
 }
 
-/// Archives a verified ledger so the next call starts a fresh chain; returns the row count and the archive path.
+/// Archives a verified ledger and starts a fresh chain that keeps each caller's last 24 hours; returns the row count and the archive path.
 pub fn rotate(path: &Path) -> Result<(u64, PathBuf)> {
-    archive_ledger(path, |file, path| {
-        let mut cursor = load_chain(file, path)?;
-        settle_tail(file, path, &mut cursor, true)?;
-        book_expired_claims(file, path, cursor)?;
-        count_chain(file, path)
-    })
+    let file = open_for_rotate(path)?;
+    wait_for_lock(&file, path, Instant::now() + LOCK_WAIT_LIMIT, true)?;
+    let rotated = ensure_same_file(path, &file).and_then(|()| {
+        let mut cursor = load_chain(&file, path)?;
+        settle_tail(&file, path, &mut cursor, true)?;
+        let (cursor, board) = book_expired_claims(&file, path, cursor)?;
+        let rows = count_chain(&file, path)?;
+        let carried = carried_rows(&cursor, board.as_ref(), Carry::CallerWindows, unix_now());
+        start_carried_chain(path, carried).map(|archive| (rows, archive))
+    });
+    let _ = file.unlock();
+    rotated
 }
 
-fn book_expired_claims(file: &File, path: &Path, cursor: Cursor) -> Result<()> {
+fn book_expired_claims(
+    file: &File,
+    path: &Path,
+    cursor: Cursor,
+) -> Result<(Cursor, Option<Board>)> {
     let board_file = board_path(path);
     let board = match Board::read(&board_file, clock_millis(), Timing::STANDARD) {
         Ok(board) => board,
         Err(error) => {
             tracing::warn!(%error, "the rotate left the reservation file as it was; its expired claims are recorded in the fresh chain once the file is readable");
-            return Ok(());
+            return Ok((cursor, None));
         }
     };
     let expired = unrecorded_expired(&board, "", &cursor);
     if expired.is_empty() {
-        return Ok(());
+        return Ok((cursor, Some(board)));
     }
     let mut chain = ChainState {
         cursor,
@@ -89,9 +100,9 @@ fn book_expired_claims(file: &File, path: &Path, cursor: Cursor) -> Result<()> {
     };
     book_abandoned(&mut chain, file, path, &expired, WriteFault::None)?;
     if let Err(error) = board.publish(&board_file, "", &Share::default()) {
-        tracing::warn!(%error, "the expired claims were recorded in the archived chain but stay in the reservation file, so the fresh chain records them again");
+        tracing::warn!(%error, "the expired claims were recorded in the archived chain and stay in the reservation file, so the fresh chain records them again");
     }
-    Ok(())
+    Ok((chain.cursor, Some(board)))
 }
 
 /// Archives a damaged ledger so a fresh chain can start; returns the count of rows that verify and the archive path.
@@ -126,7 +137,7 @@ fn archive_ledger(
     archived
 }
 
-fn archive_path(path: &Path) -> PathBuf {
+pub(super) fn archive_path(path: &Path) -> PathBuf {
     let stamp = unix_now();
     let parent = path.parent().unwrap_or_else(|| Path::new("."));
     let stem = path

@@ -14,7 +14,6 @@ MODE=""
 VERSION=""
 BUMP=""
 DRY_RUN=0
-UNSIGNED=0
 INSTALL_DIR=""
 DIST_DIR="$REPO/dist"
 STAGE=""
@@ -70,7 +69,7 @@ usage() {
 	cat <<'USAGE'
 Usage: tools/release.sh --prepare (--patch | --minor | --major | --version X.Y.Z) [--dry-run]
        tools/release.sh --package [--dir <path>] [--dry-run]
-       tools/release.sh --tag [--unsigned] [--dry-run]
+       tools/release.sh --tag [--dry-run]
 
 Everything runs on this machine. Nothing is committed, pushed, or published.
 
@@ -109,13 +108,13 @@ Everything runs on this machine. Nothing is committed, pushed, or published.
                    24 hours, or run the strict gate once; a gate run that
                    moves HEAD, changes the tree, or records no strict pass
                    tags nothing. Last, create the signed tag vX.Y.Z at the
-                   checked commit and verify it with git tag -v. Never
+                   checked commit and verify it against allowed_signers,
+                   as the release workflow does. Never
                    pushed. The release workflow is the only publisher.
   --patch          bump the patch number (with --prepare)
   --minor          bump the minor number (with --prepare)
   --major          bump the major number (with --prepare)
   --version X.Y.Z  use this exact version instead of a computed one
-  --unsigned       make an annotated tag when no signing key is configured
   --dir <path>     install the host binary into this folder (with --package);
                    a relative path starts from the folder you ran this in
   --dry-run        print every action and change nothing
@@ -178,10 +177,6 @@ while [[ $# -gt 0 ]]; do
 		DRY_RUN=1
 		shift
 		;;
-	--unsigned)
-		UNSIGNED=1
-		shift
-		;;
 	--dir)
 		[[ $# -ge 2 && -n "$2" ]] || usage_error "--dir needs a path"
 		INSTALL_DIR="$2"
@@ -198,7 +193,6 @@ while [[ $# -gt 0 ]]; do
 done
 
 [[ -n "$MODE" ]] || usage_error "choose --prepare, --package, or --tag"
-[[ $UNSIGNED -eq 0 || "$MODE" == tag ]] || usage_error "--unsigned applies to --tag only"
 [[ -z "$INSTALL_DIR" || "$MODE" == package ]] || usage_error "--dir applies to --package only"
 require_cargo
 require_jq
@@ -527,8 +521,8 @@ tag_release() {
 	require_no_tag
 	head_commit="$(git rev-parse HEAD)"
 	signing_key="$(git config user.signingkey || true)"
-	if [[ -z "$signing_key" && $UNSIGNED -eq 0 ]]; then
-		die "no git signing key is configured; set user.signingkey (RELEASING.md, Signing key), or pass --unsigned for an annotated tag"
+	if [[ -z "$signing_key" ]]; then
+		die "no git signing key is configured; set user.signingkey (RELEASING.md, Signing key)"
 	fi
 	if [[ "$DRY_RUN" -eq 1 ]]; then
 		if gate_pass_recorded "$REPO" strict; then
@@ -544,13 +538,9 @@ tag_release() {
 		"$REPO/tools/verify.sh" --strict
 		require_gate_held "$head_commit"
 	fi
-	if [[ -n "$signing_key" ]]; then
-		git tag -s "v$CURRENT" -m "OwnSERP $CURRENT" "$head_commit"
-		if ! verify_error="$(git tag -v "v$CURRENT" 2>&1 >/dev/null)"; then
-			warn "git could not verify the signature of v$CURRENT: $verify_error; for an SSH key set gpg.ssh.allowedSignersFile (RELEASING.md, Signing key), then run: git tag -v v$CURRENT"
-		fi
-	else
-		git tag -a "v$CURRENT" -m "OwnSERP $CURRENT" "$head_commit"
+	git tag -s "v$CURRENT" -m "OwnSERP $CURRENT" "$head_commit"
+	if ! verify_error="$(git -c gpg.ssh.allowedSignersFile="$REPO/allowed_signers" tag -v "v$CURRENT" 2>&1 >/dev/null)"; then
+		die "v$CURRENT is signed by a key that allowed_signers does not list, so the release workflow would refuse it: $verify_error; delete it with git tag -d v$CURRENT, then add the key to allowed_signers (RELEASING.md, Signing key)"
 	fi
 	log_line SUCCESS "created tag v$CURRENT at ${head_commit:0:12} (not pushed)"
 	log_line INFO "push the tag with: git push origin v$CURRENT; .github/workflows/release.yml is the only publisher and builds, signs, and releases from the tag"

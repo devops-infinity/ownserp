@@ -39,7 +39,7 @@ ownserp token remove ci --yes
 
 - `token create <name>` prints the token once and stores only its SHA-256 hash. `--expires-in-days` takes 1 to 3650. Without it, the token never expires.
 - `token list` shows each token's id, name, status (`active`, `expired`, or `revoked`), creation time, and expiry. It never shows the token.
-- `token revoke` marks the token revoked and keeps the entry. `token remove --yes` deletes the entry.
+- `token revoke` marks the token revoked and keeps the entry. `token remove --yes` deletes the entry. When no active store token or static token keeps that name, both also delete the name's stored `runOnceKey` answers, so a new token given the same name cannot replay them.
 - A running server reads the store again within about one second, so a change needs no restart.
 - To rotate a token, create the replacement, move the client to it, then revoke the first one.
 - Static tokens come from `OWNSERP_BEARER_TOKENS`, or from a file of `name:token` lines named by `--bearer-token-file` or `OWNSERP_BEARER_TOKEN_FILE`. The file must be owner-only (`chmod 600`).
@@ -70,12 +70,12 @@ Every answer carries an `X-Request-Id` header, and a problem body names the same
 
 ## Limits
 
-- Rate limit: each caller gets `rate_limit_per_minute` requests a minute, 600 by default, with a burst of one tenth of that, at least 10. The caller is the bearer token name. A caller over the limit gets `429` with `ownserp.rate_limited` and `Retry-After`. Answers carry `RateLimit-Limit` and `RateLimit-Remaining`. The probes and `/metrics` do not count. `0` turns the limit off.
+- Rate limit: each caller gets `rate_limit_per_minute` requests a minute, 600 by default, with a burst of one tenth of that, at least 10. The caller is the bearer token name. A caller over the limit gets `429` with `ownserp.rate_limited` and `Retry-After`. Answers carry `RateLimit-Limit` and `RateLimit-Remaining`. The probes do not count. `/metrics` counts, but it skips the cap on calls in flight. `0` turns the limit off.
 - Body size: a request body may be at most 1 MiB. A larger body gets `413`.
 - Timing: the headers must arrive within 10 seconds and the body within 30 seconds. A late body gets `408`.
 - In flight: the server runs 128 requests at once. With a token store or more than one static token, one caller may hold 112 of them. A request over either cap gets `503` with `ownserp.busy`.
-- Connections: 256 at once, and 16 for each client address. Loopback clients are exempt from the per-address cap. A connection closes after 10 minutes, or when its client stops reading for 30 seconds.
-- Lockout: five failed tokens from one address within 60 seconds lock that address for 30 seconds, with `429` and `ownserp.auth_rate_limited`. A correct token still works during the lock.
+- Connections: 256 at once, 16 for each client address (an IPv6 client counts as its /64), and 64 for each IPv6 /48. Loopback clients are exempt from both address caps. A connection closes after 10 minutes, or when its client stops reading for 30 seconds.
+- Lockout: five failed tokens from one address within 60 seconds lock that address for 30 seconds, with `429` and `ownserp.auth_rate_limited`. A token that `ownserp token create` printed still works during the lock. A static token, from `OWNSERP_BEARER_TOKENS` or a token file, is refused without being checked until the lock ends, so the lock also stops guessing. Clients behind one shared address should use store tokens.
 - Deadline: a request that runs 10 seconds past the longest tool deadline gets `504` with `ownserp.deadline_exceeded`. `request_timeout_secs` sets the time for one request to Serper.
 
 ## Caller policy
@@ -86,7 +86,7 @@ Every answer carries an `X-Request-Id` header, and a problem body names the same
 {"callers": {"ci": {"tools": ["search", "usage"], "callsPerMinute": 60, "callsPerDay": 5000, "creditsPerDay": 2000, "powerCredits": 5000}}}
 ```
 
-- `tools` lists the only tools the caller sees and calls. Leave it out to allow every enabled tool.
+- `tools` lists the only tools the caller sees and calls. The MCP initialize instructions and `prompts/get` follow the same list. Leave it out to allow every enabled tool.
 - `callsPerMinute`, `callsPerDay`, and `creditsPerDay` cap the caller's calls and the credits they spend. Leave one out for no limit.
 - `powerCredits` lets this caller's paid calls run up to that many credits of the shared ledger spend, in place of the lowest session budget. Values are 1 to 1000000000.
 - A caller with no entry, and stdio, have no caller limits. The session budget still caps what all callers spend together.
@@ -98,6 +98,7 @@ Every answer carries an `X-Request-Id` header, and a problem body names the same
 A client that declares the MCP tasks extension gets a task back from `batch`, `scrape`, `resolve`, and `research`, instead of the answer.
 
 - Only the token that started a task can read or cancel it. A task started over stdio lives only in that process.
+- One caller runs at most 16 tasks at once, a quarter of the 64 the server runs, so a few tokens cannot take every task slot.
 - Any other token, an unknown id, and a task past its keep window all get the same answer: `ownserp.bad_request`, as a `404` over REST.
 - The server keeps a finished task for 1 hour after it ends. A restart forgets every task. Stored `runOnceKey` answers live in the ledger folder, so they survive a restart for 24 hours.
 - `tasks/cancel`, or the REST cancel route, asks a working task to stop. Read the task again for its final status. A cancelled paid call may still have been billed.
@@ -163,7 +164,8 @@ The ledger is `calls.jsonl` in the ledger folder. Each line is one call: the too
 The commands:
 
 - `ownserp audit verify` checks the chain and the reservation file, and names the state (`absent`, `healthy`, `repairable_tail`, `damaged_chain`, `newer_format`, `foreign`, `not_regular`, or `busy`) with the next step. It exits `0` when the ledger is usable and `1` when it is not. `--json` prints the result as JSON, and `--ledger-file` checks another file, such as an archive.
-- `ownserp audit rotate` verifies the chain and renames the file to `calls-<unix seconds>.jsonl`. The next write starts a fresh chain, and the session budget starts again at zero. It deletes nothing. `--archive-damaged` archives a broken chain the same way. A running server on Linux or macOS picks up the fresh chain on its next write. On Windows, restart it.
+- `ownserp audit rotate` verifies the chain and archives it as `calls-<unix seconds>.jsonl`. The fresh chain starts with each caller's ledger rows of the last 24 hours, summed per hour, so `callsPerDay` and `creditsPerDay` keep holding, and the session budget starts again at zero. It deletes nothing. `--archive-damaged` archives a broken chain the same way. A running server on Linux or macOS picks up the fresh chain on its next write. On Windows, restart it.
+- On Linux and macOS, the ledger rotates by itself when a write leaves it larger than 64 MiB. The archive is named the same way. The fresh chain carries the credits of the old one, so the session budget keeps counting, plus each caller's last 24 hours and any abandoned credits. `usage` counts calls, tokens, and each caller's own totals again from that point, and lists the carried credits under the `carried` tool.
 - `ownserp audit clear-reservations --yes` deletes the reservation file under the ledger lock. Use it when a damaged reservation file refuses paid calls. Each running process writes its claim again within 60 seconds.
 - `ownserp audit remove --yes` deletes the ledger, its archives, the reservation file, the run-once store, and `args.key`. This removes the spend history.
 

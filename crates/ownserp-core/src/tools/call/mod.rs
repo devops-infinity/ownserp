@@ -183,6 +183,7 @@ async fn dispatch(
     check_spec_arguments(spec, arguments)?;
     record::check_caller_day(ctx, spec.name, arguments).await?;
     let deadline = Instant::now().checked_add(spec.call_deadline(&ctx.settings));
+    require_key_for(ctx, spec)?;
     match spec.kind {
         ToolKind::Search => {
             let endpoint = spec.endpoint.ok_or_else(|| {
@@ -193,60 +194,24 @@ async fn dispatch(
             } else {
                 SearchArgs::from(parse::<PlainSearchArgs>(arguments)?)
             };
-            require_key_for(ctx, spec)?;
             search::search_from_args(ctx, endpoint, args, deadline, cancellation).await
         }
         ToolKind::Autocomplete => {
             let args = SearchArgs::from(parse::<AutocompleteArgs>(arguments)?);
-            require_key_for(ctx, spec)?;
             search::search_from_args(ctx, Endpoint::Autocomplete, args, deadline, cancellation)
                 .await
         }
-        ToolKind::Reviews => {
-            let args = parse(arguments)?;
-            require_key_for(ctx, spec)?;
-            search::reviews(ctx, args, cancellation).await
-        }
-        ToolKind::Lens => {
-            let args = parse(arguments)?;
-            require_key_for(ctx, spec)?;
-            search::lens(ctx, args, cancellation).await
-        }
-        ToolKind::Scrape => {
-            let args = parse(arguments)?;
-            require_key_for(ctx, spec)?;
-            pages::scrape(ctx, args, cancellation).await
-        }
-        ToolKind::Locations => {
-            let args = parse(arguments)?;
-            require_key_for(ctx, spec)?;
-            pages::locations(ctx, args, cancellation).await
-        }
-        ToolKind::Resolve => {
-            let args = parse(arguments)?;
-            require_key_for(ctx, spec)?;
-            pages::resolve(ctx, args, cancellation).await
-        }
-        ToolKind::Batch => {
-            let args = parse(arguments)?;
-            require_key_for(ctx, spec)?;
-            batch::batch(ctx, args, cancellation).await
-        }
+        ToolKind::Reviews => search::reviews(ctx, parse(arguments)?, cancellation).await,
+        ToolKind::Lens => search::lens(ctx, parse(arguments)?, cancellation).await,
+        ToolKind::Scrape => pages::scrape(ctx, parse(arguments)?, cancellation).await,
+        ToolKind::Locations => pages::locations(ctx, parse(arguments)?, cancellation).await,
+        ToolKind::Resolve => pages::resolve(ctx, parse(arguments)?, cancellation).await,
+        ToolKind::Batch => batch::batch(ctx, parse(arguments)?, cancellation).await,
         ToolKind::Research => {
-            let args = parse(arguments)?;
-            require_key_for(ctx, spec)?;
-            research::research(ctx, args, arguments, deadline, cancellation).await
+            research::research(ctx, parse(arguments)?, arguments, deadline, cancellation).await
         }
-        ToolKind::Status => {
-            let args = parse(arguments)?;
-            require_key_for(ctx, spec)?;
-            account::status(ctx, args, cancellation).await
-        }
-        ToolKind::Usage => {
-            let args = parse(arguments)?;
-            require_key_for(ctx, spec)?;
-            account::usage(ctx, args, cancellation).await
-        }
+        ToolKind::Status => account::status(ctx, parse(arguments)?, cancellation).await,
+        ToolKind::Usage => account::usage(ctx, parse(arguments)?, cancellation).await,
     }
 }
 
@@ -312,6 +277,18 @@ fn check_spec_arguments(
         }
     }
     Ok(())
+}
+
+pub(super) fn sub_call_refusal(ctx: &ToolContext, tool: &str) -> Option<Error> {
+    let disabled = specs::find(tool).and_then(|spec| {
+        ctx.settings
+            .disabled_by(spec.name, specs::switch(spec))
+            .map(|switch| Error::ToolDisabled {
+                name: tool.to_owned(),
+                switch,
+            })
+    });
+    disabled.or_else(|| crate::caller_policy::scoped_tool_refusal(tool))
 }
 
 fn require_key_for(ctx: &ToolContext, spec: &specs::ToolSpec) -> Result<()> {
@@ -506,6 +483,33 @@ mod tests {
                 assert_eq!(ctx.cache.usage().0, 0, "a disabled cache must stay empty");
             }
         }
+    }
+
+    #[tokio::test]
+    async fn one_caller_never_reads_the_cached_or_shared_answer_of_another() {
+        let server = slow_upstream(200).await;
+        let (ctx, _scratch) = keyed_context("per-caller-cache", &server.uri(), 60);
+        let policy = Arc::new(crate::caller_policy::CallerPolicy::default());
+        let arguments = same_words();
+        let search_as = |caller: &'static str| {
+            let (ctx, policy, arguments) = (&ctx, &policy, &arguments);
+            async move {
+                let cancellation = CancellationToken::new();
+                crate::caller_policy::acting_for(
+                    policy,
+                    Some(caller),
+                    call(ctx, "search", Some(arguments), &cancellation),
+                )
+                .await
+            }
+        };
+        let (alpha, beta) = tokio::join!(search_as("alpha"), search_as("beta"));
+        assert!(!served_from_cache(&alpha) && !served_from_cache(&beta));
+        let again = search_as("alpha").await;
+        assert!(served_from_cache(&again), "{again:?}");
+        let requests = server.received_requests().await.expect("recording");
+        assert_eq!(requests.len(), 2);
+        assert_eq!(ctx.ledger.totals().expect("totals").credits, 2);
     }
 
     #[tokio::test]

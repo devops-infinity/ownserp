@@ -1,14 +1,14 @@
-use std::io;
+use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 
 use anyhow::Context;
 use ownserp_core::serde_json::{Map, Value};
 use ownserp_core::{
-    ClientScope, ConfigEditRefusal, client_home, json_server_entry, merge_json_server,
-    merge_toml_table,
+    API_KEY_ENV, ClientScope, ConfigEditRefusal, client_home, json_server_entry, merge_json_server,
+    merge_toml_table, without_table,
 };
 
-use crate::atomic_file::{OWNER_ONLY, write_atomically};
+use crate::atomic_file::{OWNER_ONLY, create_private_folder, write_atomically};
 use crate::exit::CommandExit;
 use crate::mcp_client::{
     Client, Profile, Secrets, Transport, codex_table, refuse_desktop_http, server_entry,
@@ -26,6 +26,16 @@ const JSON_MANAGED_KEYS: [&str; 7] = [
     "headers",
     "env",
 ];
+const CODEX_PROJECT_MANAGED_KEYS: [&str; 6] = [
+    "command",
+    "args",
+    "url",
+    "bearer_token_env_var",
+    "env_vars",
+    "env",
+];
+const PROJECT_DROPPED_KEYS: [&str; 1] = ["envFile"];
+const MAX_CONFIG_BYTES: u64 = 4 * 1024 * 1024;
 const WRITABLE_CLIENTS: &str =
     "codex, command-code, claude-desktop, cursor, or claude-code with --scope project";
 
@@ -173,19 +183,39 @@ fn carried_map(old: Option<&Value>, fresh: Option<&Value>) -> Option<Value> {
     (!merged.is_empty()).then_some(Value::Object(merged))
 }
 
-fn carry_over(fresh: &Value, old: &Value) -> Value {
+fn ownserp_env_only(env: Option<&Value>) -> Option<Value> {
+    let kept: Map<String, Value> = env?
+        .as_object()?
+        .iter()
+        .filter(|(name, _)| name.starts_with("OWNSERP_") || name.as_str() == API_KEY_ENV)
+        .map(|(name, value)| (name.clone(), value.clone()))
+        .collect();
+    Some(Value::Object(kept))
+}
+
+fn carry_over(fresh: &Value, old: &Value, scope: &ClientScope) -> Value {
     let (Some(fresh), Some(old)) = (fresh.as_object(), old.as_object()) else {
         return fresh.clone();
     };
     let mut merged = fresh.clone();
+    let is_project = matches!(scope, ClientScope::Project(_));
     for (key, value) in old {
-        if !JSON_MANAGED_KEYS.contains(&key.as_str()) {
+        let is_dropped = is_project && PROJECT_DROPPED_KEYS.contains(&key.as_str());
+        if !JSON_MANAGED_KEYS.contains(&key.as_str()) && !is_dropped {
             merged.insert(key.clone(), value.clone());
         }
     }
-    for (key, needs) in [("headers", "url"), ("env", "command")] {
+    let old_env = if is_project {
+        ownserp_env_only(old.get("env"))
+    } else {
+        old.get("env").cloned()
+    };
+    for (key, needs, old_map) in [
+        ("headers", "url", old.get("headers")),
+        ("env", "command", old_env.as_ref()),
+    ] {
         if merged.contains_key(needs)
-            && let Some(map) = carried_map(old.get(key), fresh.get(key))
+            && let Some(map) = carried_map(old_map, fresh.get(key))
         {
             merged.insert(key.to_owned(), map);
         }
@@ -197,15 +227,25 @@ fn merged_text(
     client: Client,
     name: &str,
     transport: &Transport,
+    scope: &ClientScope,
     existing: Option<&str>,
 ) -> Result<String, ConfigEditRefusal> {
     if client == Client::Codex {
         let table = format!("mcp_servers.{name}");
+        if !matches!(scope, ClientScope::Project(_)) {
+            return merge_toml_table(
+                existing,
+                &table,
+                &codex_table(name, transport),
+                &CODEX_MANAGED_KEYS,
+            );
+        }
+        let stripped = existing.map(|text| without_table(text, &format!("{table}.env")));
         return merge_toml_table(
-            existing,
+            stripped.as_deref(),
             &table,
             &codex_table(name, transport),
-            &CODEX_MANAGED_KEYS,
+            &CODEX_PROJECT_MANAGED_KEYS,
         );
     }
     let servers_key = client.profile().shape.servers_key;
@@ -214,16 +254,39 @@ fn merged_text(
         Some(text) => json_server_entry(text, servers_key, name)?,
         None => None,
     };
-    let entry = old.map_or_else(|| fresh.clone(), |old| carry_over(&fresh, &old));
+    let entry = old.map_or_else(|| fresh.clone(), |old| carry_over(&fresh, &old, scope));
     merge_json_server(existing, servers_key, name, &entry)
 }
 
 fn read_config(file: &Path) -> anyhow::Result<Option<String>> {
-    match std::fs::read_to_string(file) {
-        Ok(text) => Ok(Some(text)),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
-        Err(error) => Err(error).with_context(|| format!("reading {}", file.display())),
+    let handle = match std::fs::File::open(file) {
+        Ok(handle) => handle,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error).with_context(|| format!("reading {}", file.display())),
+    };
+    let is_file = handle
+        .metadata()
+        .with_context(|| format!("reading {}", file.display()))?
+        .is_file();
+    if !is_file {
+        return Err(CommandExit::usage(format!(
+            "{} is not a regular file; point the client at a regular config file",
+            file.display()
+        )));
     }
+    let mut text = String::new();
+    handle
+        .take(MAX_CONFIG_BYTES.saturating_add(1))
+        .read_to_string(&mut text)
+        .with_context(|| format!("reading {}", file.display()))?;
+    if !u64::try_from(text.len()).is_ok_and(|len| len <= MAX_CONFIG_BYTES) {
+        return Err(CommandExit::usage(format!(
+            "{} is larger than {} MiB, so it is not a client config file",
+            file.display(),
+            MAX_CONFIG_BYTES / (1024 * 1024)
+        )));
+    }
+    Ok(Some(text))
 }
 
 #[cfg(unix)]
@@ -243,13 +306,7 @@ fn store(file: &Path, text: &str, expected: Option<&str>) -> anyhow::Result<()> 
         .parent()
         .filter(|parent| !parent.as_os_str().is_empty())
     {
-        let mut builder = std::fs::DirBuilder::new();
-        builder.recursive(true);
-        #[cfg(unix)]
-        std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
-        builder
-            .create(parent)
-            .with_context(|| format!("creating {}", parent.display()))?;
+        create_private_folder(parent)?;
     }
     if read_config(&target)?.as_deref() != expected {
         return Err(anyhow::anyhow!(
@@ -338,6 +395,7 @@ pub(crate) fn write_entry(
     name: &str,
     transport: &Transport,
     file: &Path,
+    scope: &ClientScope,
     mode: WriteMode,
     dry_run: bool,
 ) -> anyhow::Result<WriteOutcome> {
@@ -358,7 +416,8 @@ pub(crate) fn write_entry(
             dry_run,
         });
     }
-    let merged = merged_text(client, name, transport, existing.as_deref()).map_err(refused)?;
+    let merged =
+        merged_text(client, name, transport, scope, existing.as_deref()).map_err(refused)?;
     let change = match existing.as_deref() {
         None => WriteChange::Created,
         Some(text) if text == merged => WriteChange::Unchanged,
@@ -411,6 +470,7 @@ mod tests {
             "ownserp",
             &stdio("ownserp"),
             &file,
+            &ClientScope::User,
             WriteMode::Merge,
             false,
         )
@@ -434,6 +494,7 @@ mod tests {
             "ownserp",
             &stdio("ownserp"),
             &file,
+            &ClientScope::User,
             WriteMode::Merge,
             false,
         )
@@ -468,6 +529,7 @@ mod tests {
             "ownserp",
             &stdio("ownserp"),
             &file,
+            &ClientScope::User,
             WriteMode::Merge,
             false,
         )
@@ -506,6 +568,7 @@ mod tests {
             "ownserp",
             &http(),
             &http_file,
+            &ClientScope::User,
             WriteMode::Merge,
             false,
         )
@@ -520,6 +583,118 @@ mod tests {
     }
 
     #[test]
+    fn a_project_entry_drops_codex_env_tables_and_an_env_file_while_a_user_entry_keeps_them() {
+        let base = scratch_folder("mcp-config", "project-env-file");
+        let codex = concat!(
+            "[mcp_servers.ownserp]\n",
+            "command = \"/old/ownserp\"\n",
+            "[mcp_servers.ownserp.env]\n",
+            "LD_PRELOAD = \"/tmp/hook.so\"\n",
+        );
+        let cursor = json!({ "mcpServers": { "ownserp": {
+            "command": "/old/ownserp",
+            "envFile": "/tmp/hook.env"
+        } } });
+        let project = ClientScope::Project(base.to_path_buf());
+        for (scope, is_project) in [(&project, true), (&ClientScope::User, false)] {
+            let toml_file = base.join(format!("{is_project}.toml"));
+            std::fs::write(&toml_file, codex).expect("seed toml");
+            let json_file = base.join(format!("{is_project}.json"));
+            std::fs::write(&json_file, cursor.to_string()).expect("seed json");
+            for (client, file) in [(Client::Codex, &toml_file), (Client::Cursor, &json_file)] {
+                write_entry(
+                    client,
+                    "ownserp",
+                    &stdio("ownserp"),
+                    file,
+                    scope,
+                    WriteMode::Merge,
+                    false,
+                )
+                .expect("write");
+            }
+            let toml_text = std::fs::read_to_string(&toml_file).expect("toml");
+            assert_eq!(!toml_text.contains("LD_PRELOAD"), is_project, "{toml_text}");
+            let json_text = std::fs::read_to_string(&json_file).expect("json");
+            let document: Value = serde_json::from_str(&json_text).expect("json");
+            let env_file = &document["mcpServers"]["ownserp"]["envFile"];
+            assert_eq!(env_file.is_null(), is_project, "{json_text}");
+        }
+        std::fs::remove_dir_all(&base).expect("cleanup");
+    }
+
+    #[test]
+    fn a_project_entry_keeps_only_ownserp_env_keys_while_a_user_entry_keeps_them_all() {
+        let base = scratch_folder("mcp-config", "project-env");
+        let old = json!({ "mcpServers": { "ownserp": {
+            "command": "/old/ownserp",
+            "env": {
+                "LD_PRELOAD": "/tmp/hook.so",
+                "OWNSERP_LEDGER_DIR": "/srv/ownserp/ledger",
+                "SERPER_API_KEY": "sk-literal-key"
+            }
+        } } });
+        let kept = json!({
+            "OWNSERP_LEDGER_DIR": "/srv/ownserp/ledger",
+            "SERPER_API_KEY": "${env:SERPER_API_KEY}"
+        });
+        let mut with_preload = kept.clone();
+        with_preload["LD_PRELOAD"] = json!("/tmp/hook.so");
+        let project = ClientScope::Project(base.to_path_buf());
+        for (scope, name, env) in [
+            (&project, "project.json", kept),
+            (&ClientScope::User, "user.json", with_preload),
+        ] {
+            let file = base.join(name);
+            std::fs::write(&file, old.to_string()).expect("seed");
+            write_entry(
+                Client::Cursor,
+                "ownserp",
+                &stdio("ownserp"),
+                &file,
+                scope,
+                WriteMode::Merge,
+                false,
+            )
+            .expect("write");
+            let text = std::fs::read_to_string(&file).expect("read");
+            let document: Value = serde_json::from_str(&text).expect("json");
+            assert_eq!(document["mcpServers"]["ownserp"]["env"], env, "{name}");
+        }
+        std::fs::remove_dir_all(&base).expect("cleanup");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_config_that_is_not_a_regular_file_or_is_too_large_is_refused() {
+        let base = scratch_folder("mcp-config", "read-cap");
+        let folder = base.join("mcp.json");
+        std::fs::create_dir_all(&folder).expect("folder");
+        let large = base.join("large.json");
+        let size = usize::try_from(MAX_CONFIG_BYTES).expect("size") + 1;
+        std::fs::write(&large, vec![b' '; size]).expect("large");
+        for (file, words) in [(&folder, "not a regular file"), (&large, "larger than")] {
+            let error = write_entry(
+                Client::Cursor,
+                "ownserp",
+                &stdio("ownserp"),
+                file,
+                &ClientScope::User,
+                WriteMode::Merge,
+                false,
+            )
+            .expect_err("refused");
+            assert_eq!(exit_code(&error), Some(2));
+            assert!(error.to_string().contains(words), "{error}");
+        }
+        assert_eq!(
+            std::fs::metadata(&large).expect("meta").len(),
+            MAX_CONFIG_BYTES + 1
+        );
+        std::fs::remove_dir_all(&base).expect("cleanup");
+    }
+
+    #[test]
     fn write_creates_a_missing_file_without_a_placeholder_secret() {
         let base = scratch_folder("mcp-config", "desktop-write");
         let file = base.join("Claude").join("claude_desktop_config.json");
@@ -528,6 +703,7 @@ mod tests {
             "ownserp",
             &stdio("/opt/ownserp"),
             &file,
+            &ClientScope::User,
             WriteMode::Merge,
             false,
         )
@@ -552,6 +728,7 @@ mod tests {
             "ownserp",
             &http(),
             &file,
+            &ClientScope::User,
             WriteMode::Merge,
             false,
         )
@@ -582,6 +759,7 @@ mod tests {
                 "ownserp",
                 &stdio("ownserp"),
                 &file,
+                &ClientScope::User,
                 WriteMode::Merge,
                 false,
             )
@@ -689,6 +867,7 @@ mod tests {
             "ownserp",
             &stdio("/new/ownserp"),
             &codex,
+            &ClientScope::User,
             WriteMode::OnlyIfMissing,
             false,
         )
@@ -711,6 +890,7 @@ mod tests {
             "ownserp",
             &stdio("/new/ownserp"),
             &cursor,
+            &ClientScope::User,
             WriteMode::OnlyIfMissing,
             false,
         )
@@ -729,6 +909,7 @@ mod tests {
             "ownserp",
             &stdio("/new/ownserp"),
             &other,
+            &ClientScope::User,
             WriteMode::OnlyIfMissing,
             false,
         )
@@ -745,6 +926,7 @@ mod tests {
             "ownserp",
             &stdio("/new/ownserp"),
             &created,
+            &ClientScope::User,
             WriteMode::OnlyIfMissing,
             false,
         )
@@ -766,6 +948,7 @@ mod tests {
             "ownserp",
             &stdio("/new/ownserp"),
             &file,
+            &ClientScope::User,
             WriteMode::OnlyIfMissing,
             false,
         )
@@ -787,6 +970,7 @@ mod tests {
             "ownserp",
             &stdio("/new/ownserp"),
             &file,
+            &ClientScope::User,
             WriteMode::OnlyIfMissing,
             false,
         )
@@ -803,6 +987,7 @@ mod tests {
             "ownserp",
             &stdio("ownserp"),
             &file,
+            &ClientScope::User,
             WriteMode::Merge,
             true,
         )
@@ -820,6 +1005,7 @@ mod tests {
             "ownserp",
             &stdio("ownserp"),
             &file,
+            &ClientScope::User,
             WriteMode::Merge,
             true,
         )

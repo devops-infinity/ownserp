@@ -15,8 +15,11 @@ const CITE_TEXT: &str =
 const NEXT_CALLS_TEXT: &str = "A failed or thin result can carry nextCalls: typed calls you may make next, each with its tool, arguments, reason, and for a free retry afterSecs to wait first.";
 const ICON_SVG: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64"><rect width="64" height="64" rx="14" fill="#1a73e8"/><circle cx="27" cy="27" r="13" fill="none" stroke="#ffffff" stroke-width="6"/><path d="M37 37l14 14" stroke="#ffffff" stroke-width="7" stroke-linecap="round"/></svg>"##;
 
-pub(super) fn instructions(settings: &Settings) -> String {
-    let specs = tools::specs::enabled_specs(settings);
+pub(super) fn instructions(settings: &Settings, may_call: &dyn Fn(&str) -> bool) -> String {
+    let specs: Vec<&ToolSpec> = tools::specs::enabled_specs(settings)
+        .into_iter()
+        .filter(|spec| may_call(spec.name))
+        .collect();
     let mut lines = vec![format!(
         "OwnSERP version {VERSION}. The paid tools call the Serper.dev search API and spend account credits. Pick the tool by the job:"
     )];
@@ -105,7 +108,7 @@ mod tests {
         for enable_batch in [false, true] {
             let scratch = ScratchDir::new("instructions");
             let settings = test_settings(&scratch, &[], enable_batch);
-            let text = instructions(&settings);
+            let text = instructions(&settings, &|_| true);
             assert!(
                 text.contains(&format!("OwnSERP version {VERSION}.")),
                 "{text}"
@@ -136,5 +139,25 @@ mod tests {
             assert!(text.contains(crate::skill::SKILL_URI));
             assert!(!text.contains("locations, resolve, status, and usage are free"));
         }
+    }
+
+    #[test]
+    fn the_instructions_name_only_the_tools_the_caller_may_call() {
+        let scratch = ScratchDir::new("instructions-caller");
+        let settings = test_settings(&scratch, &[], false);
+        let text = instructions(&settings, &|tool| matches!(tool, "search" | "usage"));
+        assert!(text.contains("search: Google web search; "), "{text}");
+        assert!(
+            text.contains("usage: Session usage and spend; free."),
+            "{text}"
+        );
+        for hidden in ["news: ", "scrape: ", "research: ", "maps: "] {
+            assert!(
+                !text.lines().any(|line| line.starts_with(hidden)),
+                "{hidden}{text}"
+            );
+        }
+        assert!(!text.contains("tasks/get"), "{text}");
+        assert!(text.contains(crate::skill::SKILL_URI));
     }
 }

@@ -259,7 +259,7 @@ Wait, then send it again:
 
 - `ownserp.rate_limited`: Serper or this server's own HTTP limit refused the call. Wait `retryAfterSecs`, or the `afterSecs` of its `nextCalls` entry, then send fewer calls.
 - `ownserp.caller_rate_limited`: this bearer token used up its calls or credits for a window. Wait `retryAfterSecs`. The window can be a whole day.
-- `ownserp.auth_rate_limited`: too many wrong tokens came from this address. Wait `retryAfterSecs`; a correct token passes at once.
+- `ownserp.auth_rate_limited`: too many wrong tokens came from this address. Wait `retryAfterSecs`; a store token passes at once, and a static token passes once the lock ends.
 - `ownserp.busy`: the server is full. Wait `retryAfterSecs`, or let a background task finish.
 - `ownserp.ledger_busy`: another process held the cost ledger for the whole wait. Wait `retryAfterSecs` and send the same call.
 - `ownserp.run_once_in_flight`: the first call with this `runOnceKey` still runs. Wait `retryAfterSecs` and send the same call with the same key.

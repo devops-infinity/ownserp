@@ -76,12 +76,18 @@ pub(super) async fn usage(
         .settings
         .session_budget_credits()
         .map(crate::Credits::get);
-    let reads = read_totals(ctx, budget).await;
+    let own = caller_policy::scoped_ruled_caller();
+    let reads = read_totals(ctx, budget, own.clone()).await;
     let per_tool = tool_usage(&reads.totals);
-    let (live_balance, live_balance_error) = if args.live.unwrap_or(false) {
-        live_balance(ctx, cancellation).await
-    } else {
-        (None, None)
+    let (live_balance, live_balance_error) = match (args.live.unwrap_or(false), &own) {
+        (false, _) => (None, None),
+        (true, None) => live_balance(ctx, cancellation).await,
+        (true, Some(caller)) => (
+            None,
+            Some(format!(
+                "the account balance is the operator's, and the caller {caller} has an entry in callers.json"
+            )),
+        ),
     };
     let ledger = ledger_health(ctx, reads.is_stale());
     let lost = ledger.lost;
@@ -193,24 +199,28 @@ fn budget_text(reads: &Reads) -> String {
     text
 }
 
-async fn read_totals(ctx: &ToolContext, budget: Option<u64>) -> Reads {
+async fn read_totals(ctx: &ToolContext, budget: Option<u64>, own: Option<String>) -> Reads {
     let ledger = ctx.ledger.clone();
     let caps = caller_policy::scoped_caps();
+    let is_own = own.is_some();
     let read = tokio::task::spawn_blocking(move || {
-        let totals = ledger.totals();
+        let totals = match &own {
+            Some(caller) => ledger.caller_totals(caller),
+            None => ledger.totals(),
+        };
         let view = ledger.budget_view_for(budget, caps.as_ref());
         (totals, view)
     })
     .await;
     match read {
-        Ok((totals, view)) => settle_reads(ctx, budget, totals, view),
+        Ok((totals, view)) => settle_reads(ctx, budget, totals, view, is_own),
         Err(join_error) => {
             tracing::warn!(
                 %join_error,
                 "the ledger task failed; reporting the last known snapshot"
             );
             Reads {
-                totals: ctx.ledger.snapshot(),
+                totals: last_known_totals(ctx, is_own),
                 view: ctx.ledger.last_known_budget_view(budget),
                 totals_stale: true,
                 claims_unread: Some("the ledger task failed".to_owned()),
@@ -224,6 +234,7 @@ fn settle_reads(
     budget: Option<u64>,
     totals: Result<Totals>,
     view: Result<BudgetView>,
+    is_own: bool,
 ) -> Reads {
     if let Err(error) = &totals {
         tracing::warn!(
@@ -246,9 +257,17 @@ fn settle_reads(
     };
     Reads {
         totals_stale: totals.is_err(),
-        totals: totals.unwrap_or_else(|_| ctx.ledger.snapshot()),
+        totals: totals.unwrap_or_else(|_| last_known_totals(ctx, is_own)),
         view,
         claims_unread,
+    }
+}
+
+fn last_known_totals(ctx: &ToolContext, is_own: bool) -> Totals {
+    if is_own {
+        Totals::default()
+    } else {
+        ctx.ledger.snapshot()
     }
 }
 
@@ -308,6 +327,72 @@ mod tests {
         let ctx =
             ToolContext::new(settings_in(&scratch, &[], |overrides| overrides)).expect("context");
         (scratch, ctx)
+    }
+
+    #[tokio::test]
+    async fn a_caller_with_a_policy_entry_sees_only_its_own_usage_and_no_account_balance() {
+        use super::super::record::{Attempt, append_call_or_log};
+        let scratch = ScratchDir::new("usage-own-rows");
+        caller_policy::write_policy(
+            &scratch,
+            r#"{"callers": {"alpha": {"creditsPerDay": 100}}}"#,
+        );
+        let store = scratch.join("tokens.json");
+        let pairs = [
+            (
+                "OWNSERP_BEARER_TOKENS",
+                "alpha:alpha-token-0918273645akblcmdneofpgqhr,beta:beta-token-5647382910zyxwvutsrqponm",
+            ),
+            ("OWNSERP_TOKEN_STORE", store.to_str().expect("utf-8 path")),
+        ];
+        let settings = settings_in(&scratch, &pairs, |overrides| overrides);
+        let policy =
+            std::sync::Arc::new(caller_policy::CallerPolicy::load(&settings).expect("policy"));
+        let ctx = ToolContext::new(settings).expect("context");
+        for (caller, credits) in [("alpha", 2), ("beta", 3)] {
+            caller_policy::acting_for(&policy, Some(caller), async {
+                let attempt = Attempt::new("search", "/search", caller, credits);
+                append_call_or_log(&ctx, attempt.success(Some(credits), 0), None).await;
+            })
+            .await;
+        }
+        let usage_as = |caller: Option<&'static str>, live: bool| {
+            let (ctx, policy) = (&ctx, &policy);
+            async move {
+                let args: UsageArgs =
+                    serde_json::from_value(serde_json::json!({"live": live})).expect("args");
+                let result = caller_policy::acting_for(
+                    policy,
+                    caller,
+                    usage(ctx, args, &CancellationToken::new()),
+                )
+                .await
+                .expect("usage");
+                serde_json::to_value(&result).expect("json")["structuredContent"].clone()
+            }
+        };
+        let own = usage_as(Some("alpha"), true).await;
+        assert_eq!(
+            (own["calls"].clone(), own["credits"].clone()),
+            (1.into(), 2.into()),
+            "{own}"
+        );
+        assert!(own["liveBalance"].is_null(), "{own}");
+        assert!(
+            own["liveBalanceError"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("callers.json"),
+            "{own}"
+        );
+        for caller in [Some("beta"), None] {
+            let all = usage_as(caller, false).await;
+            assert_eq!(
+                (all["calls"].clone(), all["credits"].clone()),
+                (2.into(), 5.into()),
+                "{all}"
+            );
+        }
     }
 
     #[tokio::test]

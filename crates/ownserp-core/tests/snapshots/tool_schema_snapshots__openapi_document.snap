@@ -3049,6 +3049,10 @@ expression: document
           "405": {
             "$ref": "#/components/responses/MethodNotAllowed",
             "description": "Method not allowed (ownserp.bad_request). The call failed. The body is an RFC 9457 problem document with the ownserp error code, message, and remedy."
+          },
+          "429": {
+            "$ref": "#/components/responses/RetryableProblem",
+            "description": "Budget refused (ownserp.budget_refused); Rate limited (ownserp.rate_limited); Caller rate limited (ownserp.caller_rate_limited); Too many failed authentication attempts (ownserp.auth_rate_limited); Update check rate limited (ownserp.update_rate_limited). The call failed. The body is an RFC 9457 problem document with the ownserp error code, message, and remedy."
           }
         }
       }

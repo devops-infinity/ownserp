@@ -1,3 +1,6 @@
+use std::cell::OnceCell;
+use std::collections::{HashMap, VecDeque};
+
 use url::Url;
 
 use crate::response::OutlineEntry;
@@ -6,6 +9,8 @@ use crate::urls::{LinkTarget, link_target};
 
 const MAX_LABEL_BYTES: usize = 2_000;
 const MAX_TARGET_BYTES: usize = 4_096;
+const MIN_SCHEME_BYTES: usize = 2;
+const MAX_SCHEME_BYTES: usize = 32;
 const MAX_OUTLINE_ENTRIES: usize = 200;
 const MAX_HEADING_CHARS: usize = 200;
 const MAX_FENCE_INDENT: usize = 3;
@@ -113,10 +118,10 @@ pub(crate) fn tidy(markdown: &str, page: Option<&Url>, keep_images: bool) -> Str
             after_blank = false;
             continue;
         }
-        if is_skip_link(line) {
+        if is_skip_link(line) || is_blocked_definition(line, page) {
             continue;
         }
-        let rewritten = if line.contains('[') {
+        let rewritten = if line.contains(['[', '<']) {
             rewrite_prose(line, page, keep_images)
         } else {
             line.to_owned()
@@ -141,133 +146,291 @@ fn is_skip_link(line: &str) -> bool {
     trimmed
         .get(..9)
         .is_some_and(|head| head.eq_ignore_ascii_case("[skip to "))
-        && parse_link(trimmed, 0).is_some_and(|link| link.end == trimmed.len())
+        && Scan::new(trimmed)
+            .link(0, trimmed.len())
+            .is_some_and(|link| link.end == trimmed.len())
+}
+
+fn is_blocked_definition(line: &str, page: Option<&Url>) -> bool {
+    let Some(target) = definition_target(line) else {
+        return false;
+    };
+    let (address, _) = split_target(target);
+    matches!(link_target(address, page), LinkTarget::Blocked)
+}
+
+fn definition_target(line: &str) -> Option<&str> {
+    let rest = line.trim_start_matches(' ');
+    if line.len().saturating_sub(rest.len()) > MAX_FENCE_INDENT
+        || !rest.starts_with('[')
+        || rest.starts_with("[^")
+    {
+        return None;
+    }
+    let bytes = rest.as_bytes();
+    let mut index = 1_usize;
+    let close = loop {
+        match *bytes.get(index)? {
+            b'\\' => index = index.saturating_add(1),
+            b'[' => return None,
+            b']' => break index,
+            _ => {}
+        }
+        if index >= MAX_LABEL_BYTES {
+            return None;
+        }
+        index = index.saturating_add(1);
+    };
+    let label = rest.get(1..close)?;
+    let after = rest.get(close.saturating_add(1)..)?;
+    let target = after.strip_prefix(':')?.trim();
+    (!label.trim().is_empty() && !target.is_empty()).then_some(target)
 }
 
 #[derive(Debug)]
 struct Link<'a> {
-    label: &'a str,
+    label: (usize, usize),
     target: &'a str,
     end: usize,
 }
 
-fn matching(bytes: &[u8], start: usize, open: u8, close: u8, limit: usize) -> Option<usize> {
-    let limit = start.saturating_add(limit).min(bytes.len());
-    let mut depth = 0_usize;
-    let mut index = start;
-    while index < limit {
-        match *bytes.get(index)? {
-            b'\\' => index = index.saturating_add(1),
-            byte if byte == open => depth = depth.saturating_add(1),
-            byte if byte == close => {
-                depth = depth.saturating_sub(1);
-                if depth == 0 {
-                    return Some(index);
+fn pairs(bytes: &[u8], open: u8, close: u8, limit: usize) -> Vec<(usize, usize)> {
+    let mut found = Vec::new();
+    let mut opened: VecDeque<usize> = VecDeque::new();
+    let mut index = 0_usize;
+    while index < bytes.len() {
+        while opened
+            .front()
+            .is_some_and(|front| index.saturating_sub(*front) >= limit)
+        {
+            opened.pop_front();
+        }
+        match bytes.get(index) {
+            Some(b'\\') => index = index.saturating_add(1),
+            Some(byte) if *byte == open => opened.push_back(index),
+            Some(byte) if *byte == close => {
+                if let Some(at) = opened.pop_back() {
+                    found.push((at, index));
                 }
             }
             _ => {}
         }
         index = index.saturating_add(1);
     }
-    None
+    found.sort_unstable();
+    found
 }
 
-fn parse_link(text: &str, open: usize) -> Option<Link<'_>> {
-    let bytes = text.as_bytes();
-    let close = matching(bytes, open, b'[', b']', MAX_LABEL_BYTES)?;
-    let paren = close.saturating_add(1);
-    if bytes.get(paren) != Some(&b'(') {
-        return None;
+fn closer(found: &[(usize, usize)], open: usize, end: usize) -> Option<usize> {
+    let at = found.binary_search_by_key(&open, |pair| pair.0).ok()?;
+    found
+        .get(at)
+        .map(|(_, close)| *close)
+        .filter(|close| *close < end)
+}
+
+fn backtick_runs(bytes: &[u8]) -> HashMap<usize, Vec<usize>> {
+    let mut runs: HashMap<usize, Vec<usize>> = HashMap::new();
+    let mut index = 0_usize;
+    while index < bytes.len() {
+        let run = run_length(bytes, index, bytes.len());
+        if run == 0 {
+            index = index.saturating_add(1);
+        } else {
+            runs.entry(run).or_default().push(index);
+            index = index.saturating_add(run);
+        }
     }
-    let end = matching(bytes, paren, b'(', b')', MAX_TARGET_BYTES)?;
-    Some(Link {
-        label: text.get(open.saturating_add(1)..close)?,
-        target: text.get(paren.saturating_add(1)..end)?,
-        end: end.saturating_add(1),
+    runs
+}
+
+fn run_length(bytes: &[u8], start: usize, end: usize) -> usize {
+    bytes.get(start..end).map_or(0, |rest| {
+        rest.iter().take_while(|byte| **byte == b'`').count()
     })
 }
 
-fn code_span_end(bytes: &[u8], start: usize) -> Option<usize> {
-    let run = bytes
-        .get(start..)?
-        .iter()
-        .take_while(|byte| **byte == b'`')
-        .count();
-    let mut index = start.saturating_add(run);
-    while index < bytes.len() {
-        if bytes.get(index) == Some(&b'`') {
-            let next = bytes
-                .get(index..)?
-                .iter()
-                .take_while(|byte| **byte == b'`')
-                .count();
-            if next == run {
-                return Some(index.saturating_add(next));
-            }
-            index = index.saturating_add(next);
-        } else {
-            index = index.saturating_add(1);
+fn is_scheme_byte(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || matches!(byte, b'+' | b'.' | b'-')
+}
+
+fn stops_autolink(byte: &u8) -> bool {
+    matches!(*byte, b'<' | b'>' | b' ') || byte.is_ascii_control()
+}
+
+#[derive(Debug)]
+struct Scan<'a> {
+    text: &'a str,
+    brackets: OnceCell<Vec<(usize, usize)>>,
+    parens: OnceCell<Vec<(usize, usize)>>,
+    backticks: OnceCell<HashMap<usize, Vec<usize>>>,
+}
+
+impl<'a> Scan<'a> {
+    fn new(text: &'a str) -> Self {
+        Self {
+            text,
+            brackets: OnceCell::new(),
+            parens: OnceCell::new(),
+            backticks: OnceCell::new(),
         }
     }
-    None
+
+    fn link(&self, open: usize, end: usize) -> Option<Link<'a>> {
+        let bytes = self.text.as_bytes();
+        let brackets = self
+            .brackets
+            .get_or_init(|| pairs(bytes, b'[', b']', MAX_LABEL_BYTES));
+        let close = closer(brackets, open, end)?;
+        let paren = close.saturating_add(1);
+        if bytes.get(paren) != Some(&b'(') {
+            return None;
+        }
+        let parens = self
+            .parens
+            .get_or_init(|| pairs(bytes, b'(', b')', MAX_TARGET_BYTES));
+        let target_end = closer(parens, paren, end)?;
+        Some(Link {
+            label: (open.saturating_add(1), close),
+            target: self.text.get(paren.saturating_add(1)..target_end)?,
+            end: target_end.saturating_add(1),
+        })
+    }
+
+    fn past_code_span(&self, start: usize, end: usize) -> usize {
+        let bytes = self.text.as_bytes();
+        let run = run_length(bytes, start, end).max(1);
+        let from = start.saturating_add(run);
+        self.backticks
+            .get_or_init(|| backtick_runs(bytes))
+            .get(&run)
+            .and_then(|starts| starts.get(starts.partition_point(|at| *at < from)))
+            .map(|at| at.saturating_add(run))
+            .filter(|close| *close <= end)
+            .unwrap_or(from)
+    }
+
+    fn autolink(&self, open: usize, end: usize) -> Option<(usize, &'a str)> {
+        let bytes = self.text.as_bytes();
+        let rest = bytes.get(open.saturating_add(1)..end)?;
+        let scheme = rest
+            .iter()
+            .take(MAX_SCHEME_BYTES.saturating_add(1))
+            .take_while(|byte| is_scheme_byte(**byte))
+            .count();
+        if !(MIN_SCHEME_BYTES..=MAX_SCHEME_BYTES).contains(&scheme)
+            || !rest.first()?.is_ascii_alphabetic()
+            || rest.get(scheme) != Some(&b':')
+        {
+            return None;
+        }
+        let after_scheme = rest.get(scheme..)?;
+        let length = after_scheme.iter().position(stops_autolink)?;
+        let close = open
+            .saturating_add(1)
+            .saturating_add(scheme)
+            .saturating_add(length);
+        if bytes.get(close) != Some(&b'>') {
+            return None;
+        }
+        let target = self.text.get(open.saturating_add(1)..close)?;
+        Some((close.saturating_add(1), target))
+    }
+}
+
+#[derive(Debug)]
+struct Prose<'a> {
+    scan: Scan<'a>,
+    page: Option<&'a Url>,
+    keep_images: bool,
 }
 
 fn rewrite_prose(text: &str, page: Option<&Url>, keep_images: bool) -> String {
-    let bytes = text.as_bytes();
+    let prose = Prose {
+        scan: Scan::new(text),
+        page,
+        keep_images,
+    };
     let mut out = String::with_capacity(text.len());
-    let mut copied = 0_usize;
-    let mut index = 0_usize;
-    while index < bytes.len() {
-        match bytes.get(index) {
-            Some(b'\\') => index = index.saturating_add(2),
-            Some(b'`') => {
-                let run = bytes.get(index..).map_or(1, |rest| {
-                    rest.iter().take_while(|byte| **byte == b'`').count()
-                });
-                index = code_span_end(bytes, index).unwrap_or(index.saturating_add(run));
-            }
-            Some(b'[') => {
-                let Some(link) = parse_link(text, index) else {
-                    index = index.saturating_add(1);
-                    continue;
-                };
-                let is_image = index > 0 && bytes.get(index.saturating_sub(1)) == Some(&b'!');
-                let start = if is_image {
-                    index.saturating_sub(1)
-                } else {
-                    index
-                };
-                out.push_str(text.get(copied..start).unwrap_or_default());
-                out.push_str(&rewrite_link(&link, is_image, page, keep_images));
-                copied = link.end;
-                index = link.end;
-            }
-            _ => index = index.saturating_add(1),
-        }
-    }
-    out.push_str(text.get(copied..).unwrap_or_default());
+    prose.rewrite(0, text.len(), &mut out);
     out
 }
 
-fn rewrite_link(link: &Link<'_>, is_image: bool, page: Option<&Url>, keep_images: bool) -> String {
-    if is_image && !keep_images {
-        return String::new();
+impl Prose<'_> {
+    fn rewrite(&self, start: usize, end: usize, out: &mut String) {
+        let text = self.scan.text;
+        let bytes = text.as_bytes();
+        let mut copied = start;
+        let mut index = start;
+        while index < end {
+            index = match bytes.get(index) {
+                Some(b'\\') => index.saturating_add(2),
+                Some(b'`') => self.scan.past_code_span(index, end),
+                Some(b'[') => match self.scan.link(index, end) {
+                    Some(link) => {
+                        let is_image =
+                            index > start && bytes.get(index.saturating_sub(1)) == Some(&b'!');
+                        let from = if is_image {
+                            index.saturating_sub(1)
+                        } else {
+                            index
+                        };
+                        out.push_str(text.get(copied..from).unwrap_or_default());
+                        self.write_link(&link, is_image, out);
+                        copied = link.end;
+                        link.end
+                    }
+                    None => index.saturating_add(1),
+                },
+                Some(b'<') => match self.scan.autolink(index, end) {
+                    Some((after, target)) => {
+                        if matches!(link_target(target, self.page), LinkTarget::Blocked) {
+                            out.push_str(text.get(copied..index).unwrap_or_default());
+                            copied = after;
+                        }
+                        after
+                    }
+                    None => index.saturating_add(1),
+                },
+                _ => index.saturating_add(1),
+            };
+        }
+        out.push_str(text.get(copied..end).unwrap_or_default());
     }
-    let label = rewrite_prose(link.label, page, keep_images);
-    let (address, title) = split_target(link.target);
-    let target = match link_target(address, page) {
-        LinkTarget::Web(absolute) => format!(
-            "{}{title}",
-            absolute.replace('(', "%28").replace(')', "%29")
-        ),
-        LinkTarget::Other => link.target.trim().to_owned(),
-        LinkTarget::Blocked => return label,
-    };
-    if label.trim().is_empty() && !is_image {
-        return String::new();
+
+    fn write_link(&self, link: &Link<'_>, is_image: bool, out: &mut String) {
+        if is_image && !self.keep_images {
+            return;
+        }
+        let (label_start, label_end) = link.label;
+        let (address, title) = split_target(link.target);
+        let target = match link_target(address, self.page) {
+            LinkTarget::Web(absolute) => format!(
+                "{}{title}",
+                absolute.replace('(', "%28").replace(')', "%29")
+            ),
+            LinkTarget::Other => link.target.trim().to_owned(),
+            LinkTarget::Blocked => {
+                self.rewrite(label_start, label_end, out);
+                return;
+            }
+        };
+        let mark = out.len();
+        if is_image {
+            out.push('!');
+        }
+        out.push('[');
+        let label_at = out.len();
+        self.rewrite(label_start, label_end, out);
+        let label = out.get(label_at..).unwrap_or_default();
+        if !is_image && label.trim().is_empty() {
+            out.truncate(mark);
+            return;
+        }
+        out.push_str("](");
+        out.push_str(&target);
+        out.push(')');
     }
-    let bang = if is_image { "!" } else { "" };
-    format!("{bang}[{label}]({target})")
 }
 
 fn split_target(target: &str) -> (&str, &str) {
@@ -314,32 +477,41 @@ fn heading(line: &str) -> Option<(u8, String)> {
 }
 
 fn plain_heading(body: &str) -> String {
-    let body = match body.rfind("{#") {
-        Some(at) if body.ends_with('}') => body.get(..at).unwrap_or(body),
-        _ => body,
-    };
-    let mut plain = String::with_capacity(body.len());
-    let bytes = body.as_bytes();
-    let mut copied = 0_usize;
-    let mut index = 0_usize;
-    while index < bytes.len() {
-        if bytes.get(index) == Some(&b'[')
-            && let Some(link) = parse_link(body, index)
-        {
-            let start = if index > 0 && bytes.get(index.saturating_sub(1)) == Some(&b'!') {
-                index.saturating_sub(1)
+    Scan::new(body).plain(0, body.len())
+}
+
+impl Scan<'_> {
+    fn plain(&self, start: usize, end: usize) -> String {
+        let body = self.text.get(start..end).unwrap_or_default();
+        let anchor = body.ends_with('}').then(|| body.rfind("{#")).flatten();
+        let end = anchor.map_or(end, |at| start.saturating_add(at));
+        let bytes = self.text.as_bytes();
+        let mut plain = String::with_capacity(end.saturating_sub(start));
+        let mut copied = start;
+        let mut index = start;
+        while index < end {
+            if bytes.get(index) == Some(&b'[')
+                && let Some(link) = self.link(index, end)
+            {
+                let from = if index > start && bytes.get(index.saturating_sub(1)) == Some(&b'!') {
+                    index.saturating_sub(1)
+                } else {
+                    index
+                };
+                plain.push_str(self.text.get(copied..from).unwrap_or_default());
+                plain.push_str(&self.plain(link.label.0, link.label.1));
+                copied = link.end;
+                index = link.end;
             } else {
-                index
-            };
-            plain.push_str(body.get(copied..start).unwrap_or_default());
-            plain.push_str(&plain_heading(link.label));
-            copied = link.end;
-            index = link.end;
-        } else {
-            index = index.saturating_add(1);
+                index = index.saturating_add(1);
+            }
         }
+        plain.push_str(self.text.get(copied..end).unwrap_or_default());
+        heading_text(&plain)
     }
-    plain.push_str(body.get(copied..).unwrap_or_default());
+}
+
+fn heading_text(plain: &str) -> String {
     let plain: String = plain
         .chars()
         .filter(|character| !matches!(character, '*' | '`' | '\\'))
@@ -492,5 +664,58 @@ mod tests {
             tidy("---\nkey: never closed", None, false),
             "---\nkey: never closed"
         );
+    }
+
+    #[test]
+    fn a_line_of_open_brackets_comes_back_unchanged() {
+        let line = "[".repeat(4_000_000);
+        assert_eq!(tidy(&line, None, false), line);
+    }
+
+    #[test]
+    fn a_line_of_unclosed_link_targets_comes_back_unchanged() {
+        let line = "[a](".repeat(1_000_000);
+        assert_eq!(tidy(&line, None, false), line);
+    }
+
+    #[test]
+    fn backtick_runs_of_every_length_still_let_a_later_link_be_rewritten() {
+        let runs: Vec<String> = (1..=2_800).map(|length| "`".repeat(length)).collect();
+        let code = runs.join(" ");
+        let line = format!("{code} [x](/a?utm_source=y)");
+        assert_eq!(
+            tidy(&line, page().as_ref(), false),
+            format!("{code} [x](https://example.com/a)")
+        );
+    }
+
+    #[test]
+    fn code_spans_inside_a_label_end_at_the_label() {
+        assert_eq!(
+            tidy("[a `b](/x) c` d", page().as_ref(), false),
+            "[a `b](https://example.com/x) c` d"
+        );
+    }
+
+    #[test]
+    fn unsafe_autolinks_and_reference_definitions_are_dropped() {
+        let markdown = "Run <javascript:alert(1)> now, see <https://example.com/a> or <a@example.com>\n[bad]: javascript:alert(1) \"Title\"\n  [worse]: <JavaScript:alert(2)>\n[good]: https://example.com/g\n[^1]: Note: kept\n`<javascript:x>`";
+        assert_eq!(
+            tidy(markdown, None, false),
+            "Run  now, see <https://example.com/a> or <a@example.com>\n[good]: https://example.com/g\n[^1]: Note: kept\n`<javascript:x>`"
+        );
+        assert_eq!(
+            tidy("[<javascript:x> label](https://example.com/)", None, false),
+            "[ label](https://example.com/)"
+        );
+    }
+
+    #[test]
+    fn an_escaped_bracket_in_a_heading_stays_literal() {
+        let shape: Vec<String> = outline("## \\[not](a link)\n## [yes](/y) [too](/t)")
+            .into_iter()
+            .map(|entry| entry.text)
+            .collect();
+        assert_eq!(shape, ["[not](a link)", "yes too"]);
     }
 }

@@ -227,17 +227,23 @@ pub(super) async fn reserve_budget_at(
     })
     .await
     .map_err(|error| Error::Ledger(error.to_string()))?;
-    match reserved {
-        Ok(reservation) => Ok(Some(reservation)),
-        Err(error) if enforced || is_limit_refusal(&error) => {
-            caller_policy::scoped_note_refusal(&error);
-            Err(error)
-        }
-        Err(error) => {
-            tracing::warn!(%error, "no claim was published for a paid call; with no budget or caller cap to check the call still runs");
-            Ok(None)
-        }
+    let error = match reserved {
+        Ok(reservation) => return Ok(Some(reservation)),
+        Err(error) => error,
+    };
+    if enforced || is_limit_refusal(&error) || budget_elsewhere(ctx).await {
+        caller_policy::scoped_note_refusal(&error);
+        return Err(error);
     }
+    tracing::warn!(%error, "no claim was published for a paid call; with no budget or caller cap to check the call still runs");
+    Ok(None)
+}
+
+async fn budget_elsewhere(ctx: &ToolContext) -> bool {
+    let ledger = ctx.ledger.clone();
+    tokio::task::spawn_blocking(move || ledger.budget_view(None))
+        .await
+        .is_ok_and(|view| view.is_ok_and(|view| view.budget.is_some()))
 }
 
 fn is_limit_refusal(error: &Error) -> bool {
@@ -423,6 +429,41 @@ mod tests {
         assert_eq!(ctx.ledger.pending(), 3);
         drop(reservation);
         assert_eq!(ctx.ledger.pending(), 0);
+    }
+
+    fn block_reservation_writes(ctx: &ToolContext) {
+        let ledger = ctx.ledger.path();
+        let stem = ledger
+            .file_stem()
+            .and_then(|stem| stem.to_str())
+            .expect("ledger stem");
+        let temp = ledger.with_file_name(format!("{stem}.reservations.jsonl.tmp"));
+        std::fs::create_dir(temp).expect("a folder where the claim copy goes");
+    }
+
+    #[tokio::test]
+    async fn a_ledger_fault_refuses_an_unbudgeted_call_while_another_process_has_a_budget() {
+        let scratch = ScratchDir::new("record-fault-budget-elsewhere");
+        std::fs::write(scratch.profile(), "session_budget_credits = 10\n").expect("profile");
+        let budgeted = ToolContext::new(settings_in(&scratch, &[], |overrides| overrides))
+            .expect("budgeted process");
+        std::fs::write(scratch.profile(), "").expect("profile");
+        let unbudgeted = ToolContext::new(settings_in(&scratch, &[], |overrides| overrides))
+            .expect("unbudgeted process on the same ledger");
+        let _held = reserve_budget(&budgeted, 2).await.expect("2 of 10");
+        block_reservation_writes(&unbudgeted);
+        let refused = reserve_budget(&unbudgeted, 1)
+            .await
+            .expect_err("the budget of 10 elsewhere cannot be checked");
+        assert_eq!(refused.code(), "ownserp.ledger_fault");
+        assert_eq!(unbudgeted.ledger.pending(), 0);
+
+        let (alone, _alone_scratch) = context("record-fault-no-budget", "");
+        block_reservation_writes(&alone);
+        let unclaimed = reserve_budget(&alone, 1)
+            .await
+            .expect("no budget anywhere, so the call runs");
+        assert!(unclaimed.is_none());
     }
 
     #[tokio::test]

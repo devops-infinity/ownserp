@@ -100,7 +100,7 @@ pub(crate) fn link_target(raw: &str, page: Option<&Url>) -> LinkTarget {
             Some(Ok(joined)) => joined,
             _ => return LinkTarget::Other,
         },
-        Err(_) => return LinkTarget::Other,
+        Err(_) => return LinkTarget::Blocked,
     };
     match parsed.scheme() {
         "http" | "https" if parsed.host_str().is_some() => {
@@ -204,5 +204,16 @@ mod tests {
             LinkTarget::Blocked
         );
         assert_eq!(link_target("data:text/html,x", page), LinkTarget::Blocked);
+        for unparsable in [
+            "javascript://[%0aalert(1)",
+            "JavaScript://[x",
+            "https://[bad",
+        ] {
+            assert_eq!(
+                link_target(unparsable, page),
+                LinkTarget::Blocked,
+                "{unparsable}"
+            );
+        }
     }
 }

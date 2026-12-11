@@ -12,10 +12,11 @@ use crate::utc::unix_now;
 
 use super::callers::{CallerUse, Held};
 use super::chain::{ChainState, Cursor, WriteFault, Written};
-use super::file::{FileId, Gate};
+use super::file::{FileId, Gate, file_len};
 use super::reservations::{
     Board, Claim, ClaimSummary, Share, Timing, board_path, clock_millis, new_owner, probe_write,
 };
+use super::rollover::{Carry, ROTATE_AFTER_BYTES, carried_rows, start_carried_chain};
 use super::{
     BudgetLimit, BudgetView, CallRecord, CallStatus, LedgerRow, Recorded, Reservation, Totals,
     record_credits,
@@ -26,8 +27,10 @@ const FLUSH_FIRST_RETRY: Duration = Duration::from_millis(500);
 const FLUSH_MAX_RETRY: Duration = Duration::from_secs(30);
 const FLUSH_LOCK_WAIT: Duration = Duration::from_secs(1);
 const STUCK_QUEUE_WARNING: Duration = Duration::from_secs(60);
-const ABANDONED_STATUS: CallStatus = CallStatus::Error("ownserp.abandoned");
+pub(super) const ABANDONED_STATUS: CallStatus = CallStatus::Error("ownserp.abandoned");
 pub(super) const ABANDONED_TOOL: &str = "abandoned";
+pub(super) const CARRIED_TOOL: &str = "carried";
+pub(super) const CARRIED_STATUS: &str = "carried";
 const ROWS_LOST_STATUS: CallStatus = CallStatus::Error("ownserp.rows_lost");
 pub(super) const ROWS_LOST_TOOL: &str = "ledger";
 
@@ -61,6 +64,7 @@ impl Signal {
 
 #[derive(Debug)]
 pub(super) struct Inner {
+    pub(super) rotate_after: AtomicU64,
     weak_self: Weak<Inner>,
     path: PathBuf,
     owner: String,
@@ -156,6 +160,7 @@ impl Inner {
             flusher: Arc::new(AtomicBool::new(false)),
             heartbeat: Arc::new(AtomicBool::new(false)),
             heartbeat_signal: Arc::new(Signal::default()),
+            rotate_after: AtomicU64::new(ROTATE_AFTER_BYTES),
             #[cfg(test)]
             faults: Mutex::new(VecDeque::new()),
             #[cfg(test)]
@@ -449,12 +454,40 @@ impl Inner {
             if written.is_ok() || self.reread_after_failure(chain, file) {
                 self.sync_board(chain, file);
             }
+            if written.is_ok() {
+                self.roll_over_if_large(chain, file);
+            }
             written
         });
         if let Some(queued) = own.take() {
             self.enqueue(queued);
         }
         outcome
+    }
+
+    fn roll_over_if_large(&self, chain: &ChainState, file: &File) {
+        let limit = self.rotate_after.load(Ordering::Acquire);
+        // Off Unix a waiting process cannot see that the path now names another file.
+        if !cfg!(unix) || !file_len(file).is_ok_and(|length| length > limit) {
+            return;
+        }
+        let Ok(board) = self.read_board() else {
+            tracing::warn!(
+                "the ledger passed its size limit, but the reservation file could not be read, so the rotation waits for the next write"
+            );
+            return;
+        };
+        let rows = carried_rows(&chain.cursor, Some(&board), Carry::Everything, unix_now());
+        match start_carried_chain(&self.path, rows) {
+            Ok(archive) => tracing::info!(
+                archive = %archive.display(),
+                "the ledger passed its size limit, so it was archived and a new chain carries its spend and each caller's last 24 hours"
+            ),
+            Err(error) => tracing::warn!(
+                %error,
+                "the ledger passed its size limit and could not be archived; the next write tries again"
+            ),
+        }
     }
 
     fn reread_after_failure(&self, chain: &mut ChainState, file: &File) -> bool {
@@ -1069,8 +1102,12 @@ pub(super) fn is_abandoned(tool: &str, status: &str) -> bool {
     tool == ABANDONED_TOOL && status == ABANDONED_STATUS.to_string()
 }
 
+pub(super) fn is_carried(tool: &str, status: &str) -> bool {
+    tool == CARRIED_TOOL && status == CARRIED_STATUS
+}
+
 pub(super) fn is_bookkeeping(tool: &str, status: &str) -> bool {
-    is_abandoned(tool, status) || is_lost_marker(tool, status)
+    is_abandoned(tool, status) || is_lost_marker(tool, status) || is_carried(tool, status)
 }
 
 #[cfg(test)]

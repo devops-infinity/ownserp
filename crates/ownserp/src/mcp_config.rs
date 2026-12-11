@@ -6,6 +6,7 @@ use clap::Args;
 use ownserp_core::ClientScope;
 use ownserp_core::serde_json::{self, Map, Value};
 
+use crate::atomic_file::refuse_link_out_of_project;
 use crate::exit::CommandExit;
 use crate::mcp_client::{
     Client, Profile, Transport, codex_table, refuse_desktop_http, server_entry, shell_quote,
@@ -92,6 +93,7 @@ pub(crate) fn run(args: McpConfigArgs) -> anyhow::Result<()> {
             return Err(claude_code_user_refusal(&args.name, &transport));
         }
         let file = config_file(args.client, &scope, &environment_value)?;
+        refuse_link_out_of_project(&scope, &file)?;
         let mode = if args.only_if_missing {
             WriteMode::OnlyIfMissing
         } else {
@@ -102,6 +104,7 @@ pub(crate) fn run(args: McpConfigArgs) -> anyhow::Result<()> {
             &args.name,
             &transport,
             &file,
+            &scope,
             mode,
             args.dry_run,
         )?;

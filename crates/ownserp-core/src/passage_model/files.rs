@@ -1,11 +1,11 @@
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use sha2::{Digest, Sha256};
 
 use crate::error::{Error, Result, code, io};
-use crate::file_safety::{create_private_dir, no_follow, sync_dir};
+use crate::file_safety::{create_private_dir, no_follow, open_regular_no_follow, sync_dir};
 use crate::stale_files::{is_temporary_of, remove_stale_files, temporary_name};
 
 const MODEL_REPOSITORY_URL: &str =
@@ -158,8 +158,10 @@ fn has_pinned_size(directory: &Path, file: &ModelFile) -> bool {
 }
 
 fn verified_payload(directory: &Path, file: &ModelFile) -> std::result::Result<Vec<u8>, String> {
-    let payload = std::fs::read(directory.join(file.name))
-        .map_err(|error| format!("{} cannot be read: {}", file.name, error.kind()))?;
+    let mut payload = Vec::new();
+    open_regular_no_follow(&directory.join(file.name))
+        .and_then(|mut handle| handle.read_to_end(&mut payload))
+        .map_err(|error| format!("{} cannot be read: {error}", file.name))?;
     if !is_verified(&payload, file) {
         return Err(format!("{} does not match its pinned SHA-256", file.name));
     }
@@ -207,13 +209,15 @@ pub(super) fn state_of(directory: &Path, files: &[ModelFile], revision: &str) ->
 }
 
 fn recorded_revision(directory: &Path) -> Option<String> {
-    let path = directory.join(REVISION_FILE);
-    let is_small = std::fs::metadata(&path)
-        .is_ok_and(|found| found.is_file() && found.len() <= MAX_REVISION_BYTES);
-    if !is_small {
+    let handle = open_regular_no_follow(&directory.join(REVISION_FILE)).ok()?;
+    if handle.metadata().ok()?.len() > MAX_REVISION_BYTES {
         return None;
     }
-    let text = std::fs::read_to_string(path).ok()?;
+    let mut text = String::new();
+    handle
+        .take(MAX_REVISION_BYTES)
+        .read_to_string(&mut text)
+        .ok()?;
     let trimmed = text.trim();
     (!trimmed.is_empty()).then(|| trimmed.to_owned())
 }
@@ -274,15 +278,12 @@ const fn report(file: &ModelFile, needs_download: bool) -> PassageModelFileRepor
 }
 
 fn download_client() -> Result<reqwest::Client> {
-    reqwest::Client::builder()
-        .timeout(Duration::from_secs(DOWNLOAD_TIMEOUT_SECS))
-        .connect_timeout(Duration::from_secs(CONNECT_TIMEOUT_SECS))
-        .redirect(reqwest::redirect::Policy::limited(MAX_REDIRECTS))
-        .user_agent(format!("ownserp/{}", crate::VERSION))
-        .tls_backend_preconfigured(crate::client::tls_client_config()?)
-        .no_proxy()
-        .build()
-        .map_err(|error| Error::network("building the passage model client", error))
+    crate::client::outbound_client(
+        Duration::from_secs(DOWNLOAD_TIMEOUT_SECS),
+        Duration::from_secs(CONNECT_TIMEOUT_SECS),
+        reqwest::redirect::Policy::limited(MAX_REDIRECTS),
+        "building the passage model client",
+    )
 }
 
 pub(super) async fn sync_files(
@@ -444,5 +445,30 @@ mod tests {
             .map(|entry| entry.expect("entry").file_name())
             .collect();
         assert_eq!(names, [REVISION_FILE]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_linked_model_file_or_revision_is_not_followed() {
+        let folder = ScratchDir::new("passage-linked-files");
+        let elsewhere = folder.join("elsewhere");
+        std::fs::write(&elsewhere, "payload").expect("target");
+        let file = ModelFile {
+            remote_path: "model.bin",
+            name: "model.bin",
+            byte_count: 7,
+            sha256: "0",
+        };
+        std::os::unix::fs::symlink(&elsewhere, folder.join(file.name)).expect("model link");
+        let reason = verified_payload(&folder, &file).expect_err("refused");
+        assert_eq!(
+            reason,
+            "model.bin cannot be read: it is a symbolic link, which ownserp does not follow"
+        );
+        std::os::unix::fs::symlink(&elsewhere, folder.join(REVISION_FILE)).expect("link");
+        assert_eq!(recorded_revision(&folder), None);
+        std::fs::remove_file(folder.join(REVISION_FILE)).expect("unlink");
+        std::fs::write(folder.join(REVISION_FILE), "abc\n").expect("revision");
+        assert_eq!(recorded_revision(&folder).as_deref(), Some("abc"));
     }
 }

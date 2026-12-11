@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 use std::future::Future;
-use std::net::{IpAddr, SocketAddr};
+use std::net::{IpAddr, Ipv6Addr, SocketAddr};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -29,6 +29,7 @@ use crate::sync::lock;
 
 const MAX_CONNECTIONS: usize = 256;
 const MAX_CONNECTIONS_PER_IP: usize = 16;
+const MAX_CONNECTIONS_PER_IPV6_48: usize = MAX_CONNECTIONS / 4;
 const WRITE_IDLE_SECS: u64 = 30;
 const MAX_CONNECTION_AGE_SECS: u64 = 600;
 const REFUSAL_LOG_SECS: u64 = 10;
@@ -42,6 +43,7 @@ const H2_PRIOR_KNOWLEDGE: &[u8] = b"PRI * HTTP/2.0";
 pub(super) struct ListenerLimits {
     max_connections: usize,
     max_per_ip: usize,
+    max_per_prefix: usize,
     exempt_loopback: bool,
     write_idle: Duration,
     max_age: Duration,
@@ -52,6 +54,7 @@ impl Default for ListenerLimits {
         Self {
             max_connections: MAX_CONNECTIONS,
             max_per_ip: MAX_CONNECTIONS_PER_IP,
+            max_per_prefix: MAX_CONNECTIONS_PER_IPV6_48,
             exempt_loopback: true,
             write_idle: Duration::from_secs(WRITE_IDLE_SECS),
             max_age: Duration::from_secs(MAX_CONNECTION_AGE_SECS),
@@ -66,6 +69,7 @@ pub(super) struct LimitedListener {
     connections: Arc<Semaphore>,
     refusals: Arc<Semaphore>,
     open_by_address: OpenByAddress,
+    open_by_prefix: OpenByAddress,
     header_wait: Duration,
     limits: ListenerLimits,
     metrics: Arc<HttpMetrics>,
@@ -81,6 +85,19 @@ impl Drop for AddressHold {
     fn drop(&mut self) {
         release_slot(&mut lock(&self.open_by_address), &self.address);
     }
+}
+
+struct ClientHolds {
+    _address: AddressHold,
+    _prefix: Option<AddressHold>,
+}
+
+fn ipv6_prefix_48(address: IpAddr) -> Option<IpAddr> {
+    let IpAddr::V6(v6) = address.to_canonical() else {
+        return None;
+    };
+    let prefix = u128::from(v6) & !(u128::MAX >> 48);
+    Some(IpAddr::V6(Ipv6Addr::from(prefix)))
 }
 
 #[derive(Debug, Clone)]
@@ -147,7 +164,7 @@ pub(super) struct LimitedStream {
     requests_in_flight: Arc<AtomicUsize>,
     retire_at: TokioInstant,
     _permit: OwnedSemaphorePermit,
-    _address_hold: Option<AddressHold>,
+    _address_hold: Option<ClientHolds>,
     metrics: Arc<HttpMetrics>,
     header_wait: Duration,
     header_timer: Pin<Box<tokio::time::Sleep>>,
@@ -177,6 +194,7 @@ impl LimitedListener {
             connections: Arc::new(Semaphore::new(limits.max_connections)),
             refusals: Arc::new(Semaphore::new(MAX_PENDING_REFUSALS)),
             open_by_address: Arc::new(Mutex::new(HashMap::new())),
+            open_by_prefix: Arc::new(Mutex::new(HashMap::new())),
             header_wait,
             limits,
             metrics,
@@ -198,6 +216,37 @@ impl LimitedListener {
         .then(|| AddressHold {
             open_by_address: Arc::clone(&self.open_by_address),
             address,
+        })
+    }
+
+    fn hold_prefix(&self, prefix: IpAddr) -> Option<AddressHold> {
+        take_slot(
+            &mut lock(&self.open_by_prefix),
+            prefix,
+            self.limits.max_per_prefix,
+        )
+        .then(|| AddressHold {
+            open_by_address: Arc::clone(&self.open_by_prefix),
+            address: prefix,
+        })
+    }
+
+    fn admit_client(&self, client: IpAddr) -> Result<ClientHolds, ConnectionRefusal> {
+        let Some(address) = self.hold_client(client) else {
+            return Err(ConnectionRefusal::AddressFull);
+        };
+        let prefix = match ipv6_prefix_48(client) {
+            Some(prefix) => {
+                let Some(hold) = self.hold_prefix(prefix) else {
+                    return Err(ConnectionRefusal::PrefixFull);
+                };
+                Some(hold)
+            }
+            None => None,
+        };
+        Ok(ClientHolds {
+            _address: address,
+            _prefix: prefix,
         })
     }
 
@@ -281,18 +330,20 @@ impl Listener for LimitedListener {
             };
             let ip = address.ip().to_canonical();
             let Ok(permit) = Arc::clone(&self.connections).try_acquire_owned() else {
-                self.refuse(stream, ip, ConnectionRefusal::OverCap);
+                self.refuse(stream, ip, ConnectionRefusal::AllTaken);
                 continue;
             };
             let address_hold = if self.exempt_from_address_cap(ip) {
                 None
             } else {
-                let Some(hold) = self.hold_client(ip) else {
-                    drop(permit);
-                    self.refuse(stream, ip, ConnectionRefusal::PerIpCap);
-                    continue;
-                };
-                Some(hold)
+                match self.admit_client(ip) {
+                    Ok(holds) => Some(holds),
+                    Err(reason) => {
+                        drop(permit);
+                        self.refuse(stream, ip, reason);
+                        continue;
+                    }
+                }
             };
             return (
                 LimitedStream {
@@ -780,6 +831,48 @@ mod tests {
         drop(held);
         assert!(listener.hold_client(neighbor).is_some());
         drop(other);
+    }
+
+    #[tokio::test]
+    async fn one_ipv6_48_holds_at_most_a_quarter_of_the_connections() {
+        let tcp = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let local = tcp.local_addr().expect("address");
+        let metrics = Arc::new(HttpMetrics::default());
+        let listener = LimitedListener::new(
+            tcp,
+            Duration::from_secs(5),
+            ListenerLimits::default(),
+            Arc::clone(&metrics),
+        );
+        let in_prefix =
+            |subnet: u16| -> IpAddr { format!("2001:db8:1:{subnet:x}::1").parse().expect("ip") };
+        let held: Vec<ClientHolds> = (0..64)
+            .map(|subnet| {
+                listener
+                    .admit_client(in_prefix(subnet))
+                    .expect("a /64 inside the /48 is admitted")
+            })
+            .collect();
+        let crowded = in_prefix(64);
+        assert_eq!(
+            listener.admit_client(crowded).err(),
+            Some(ConnectionRefusal::PrefixFull)
+        );
+        assert!(
+            !lock(&listener.open_by_address).contains_key(&lockout_key(crowded)),
+            "a refused connection frees its /64 slot"
+        );
+        let stream = TcpStream::connect(local).await.expect("connect");
+        listener.refuse(stream, crowded, ConnectionRefusal::PrefixFull);
+        assert_eq!(metrics.to_json()["refusedConnections"]["perPrefixCap"], 1);
+        let elsewhere: IpAddr = "2001:db8:2::1".parse().expect("ip");
+        assert!(
+            listener.admit_client(elsewhere).is_ok(),
+            "another /48 is admitted"
+        );
+        drop(held);
+        assert!(listener.admit_client(crowded).is_ok());
+        assert!(lock(&listener.open_by_prefix).is_empty());
     }
 
     #[tokio::test]

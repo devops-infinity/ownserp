@@ -6,7 +6,7 @@ mod rest;
 mod rest_arguments;
 mod rest_negotiation;
 mod rest_problem;
-mod run_once;
+pub(crate) mod run_once;
 mod run_once_files;
 pub(crate) mod signals;
 mod skills;
@@ -30,12 +30,12 @@ use rmcp::model::{
     CacheScope, CallToolRequestParams, CallToolResponse, CallToolResult, CancelTaskParams,
     CompleteRequestParams, CompleteResult, CreateTaskResult, CustomRequest, CustomResult,
     DiscoverResult, ErrorCode, GetPromptRequestParams, GetPromptResponse, GetSkillRequestParams,
-    GetSkillResult, GetTaskParams, GetTaskResult, Implementation, ListPromptsResult,
-    ListResourceTemplatesResult, ListResourcesResult, ListSkillsResult, ListToolsResult,
-    Notification, PaginatedRequestParams, ProgressNotificationParam, ProgressToken,
-    ProtocolVersion, ReadResourceDirectoryRequestParams, ReadResourceDirectoryResult,
-    ReadResourceRequestParams, ReadResourceResponse, ServerCapabilities, ServerConfig,
-    ServerNotification, Tool, UpdateTaskParams,
+    GetSkillResult, GetTaskParams, GetTaskResult, Implementation, InitializeRequestParams,
+    ListPromptsResult, ListResourceTemplatesResult, ListResourcesResult, ListSkillsResult,
+    ListToolsResult, Notification, PaginatedRequestParams, ProgressNotificationParam,
+    ProgressToken, ProtocolVersion, ReadResourceDirectoryRequestParams,
+    ReadResourceDirectoryResult, ReadResourceRequestParams, ReadResourceResponse,
+    ServerCapabilities, ServerConfig, ServerNotification, Tool, UpdateTaskParams,
 };
 use rmcp::service::RequestContext;
 use rmcp::task_manager::{TaskContext, TaskExit, TaskFuture};
@@ -341,6 +341,37 @@ impl OwnserpHandler {
             .collect()
     }
 
+    fn may_call_for(&self, caller: Option<&str>) -> impl Fn(&str) -> bool + use<> {
+        let allowed: Vec<String> = self
+            .tools_for(caller)
+            .iter()
+            .map(|tool| tool.name.to_string())
+            .collect();
+        move |tool: &str| allowed.iter().any(|name| name == tool)
+    }
+
+    fn info_for(&self, caller: Option<&str>) -> ServerConfig {
+        let mut server_config = ServerConfig::new(
+            ServerCapabilities::builder()
+                .enable_tools()
+                .enable_resources()
+                .enable_prompts()
+                .enable_completions()
+                .enable_tasks()
+                .enable_skills_with_directory_read()
+                .build(),
+        );
+        server_config.protocol_version = ProtocolVersion::LATEST;
+        server_config.server_info = Implementation::new(APP_NAME, VERSION)
+            .with_title("OwnSERP")
+            .with_description("Serper.dev search tools for MCP clients, with credit accounting")
+            .with_website_url("https://github.com/devops-infinity/ownserp")
+            .with_icons(vec![server_icon()]);
+        let may_call = self.may_call_for(caller);
+        server_config.instructions = Some(instructions(&self.context.settings, &may_call));
+        server_config
+    }
+
     /// Shared call counters.
     pub fn metrics(&self) -> Arc<Metrics> {
         Arc::clone(&self.metrics)
@@ -372,24 +403,18 @@ impl std::fmt::Debug for OwnserpHandler {
 
 impl ServerHandler for OwnserpHandler {
     fn get_info(&self) -> ServerConfig {
-        let mut server_config = ServerConfig::new(
-            ServerCapabilities::builder()
-                .enable_tools()
-                .enable_resources()
-                .enable_prompts()
-                .enable_completions()
-                .enable_tasks()
-                .enable_skills_with_directory_read()
-                .build(),
-        );
-        server_config.protocol_version = ProtocolVersion::LATEST;
-        server_config.server_info = Implementation::new(APP_NAME, VERSION)
-            .with_title("OwnSERP")
-            .with_description("Serper.dev search tools for MCP clients, with credit accounting")
-            .with_website_url("https://github.com/devops-infinity/ownserp")
-            .with_icons(vec![server_icon()]);
-        server_config.instructions = Some(instructions(&self.context.settings));
-        server_config
+        self.info_for(None)
+    }
+
+    async fn initialize(
+        &self,
+        request: InitializeRequestParams,
+        context: RequestContext<RoleServer>,
+    ) -> std::result::Result<ServerConfig, McpError> {
+        context.peer.set_peer_info(request.clone());
+        let mut server_config = self.negotiate_initialize(&request)?;
+        server_config.instructions = self.info_for(identity_of(&context).caller()).instructions;
+        Ok(server_config)
     }
 
     fn supported_protocol_versions(&self) -> Cow<'static, [ProtocolVersion]> {
@@ -406,10 +431,11 @@ impl ServerHandler for OwnserpHandler {
 
     async fn discover(
         &self,
-        _context: RequestContext<RoleServer>,
+        context: RequestContext<RoleServer>,
     ) -> std::result::Result<DiscoverResult, McpError> {
+        let server_config = self.info_for(identity_of(&context).caller());
         Ok(
-            DiscoverResult::from_server_info(PROTOCOL_VERSIONS.to_vec(), self.get_info())
+            DiscoverResult::from_server_info(PROTOCOL_VERSIONS.to_vec(), server_config)
                 .with_ttl_ms(CACHE_TTL_MS),
         )
     }
@@ -579,26 +605,22 @@ impl ServerHandler for OwnserpHandler {
         _request: Option<PaginatedRequestParams>,
         context: RequestContext<RoleServer>,
     ) -> std::result::Result<ListPromptsResult, McpError> {
-        let allowed: Vec<String> = self
-            .tools_for(identity_of(&context).caller())
-            .iter()
-            .map(|tool| tool.name.to_string())
-            .collect();
+        let may_call = self.may_call_for(identity_of(&context).caller());
         Ok(
-            ListPromptsResult::with_all_items(crate::prompts::list_for(&|tool| {
-                allowed.iter().any(|name| name == tool)
-            }))
-            .with_ttl_ms(CACHE_TTL_MS)
-            .with_cache_scope(CacheScope::Private),
+            ListPromptsResult::with_all_items(crate::prompts::list_for(&may_call))
+                .with_ttl_ms(CACHE_TTL_MS)
+                .with_cache_scope(CacheScope::Private),
         )
     }
 
     async fn get_prompt(
         &self,
         request: GetPromptRequestParams,
-        _context: RequestContext<RoleServer>,
+        context: RequestContext<RoleServer>,
     ) -> std::result::Result<GetPromptResponse, McpError> {
-        crate::prompts::get(&request.name, request.arguments.as_ref()).map(Into::into)
+        let may_call = self.may_call_for(identity_of(&context).caller());
+        crate::prompts::get_for(&request.name, request.arguments.as_ref(), &may_call)
+            .map(Into::into)
     }
 
     async fn complete(
@@ -773,8 +795,7 @@ impl OwnserpHandler {
         name: &str,
         arguments: Option<&Map<String, Value>>,
     ) -> Result<RunOnce> {
-        let paid = tools::specs::find(name).is_some_and(|spec| !tools::specs::free(spec));
-        let Some(key) = run_once::key_of(arguments)?.filter(|_| paid) else {
+        let Some(key) = run_once::key_of(arguments)?.filter(|_| is_paid(name)) else {
             return Ok(RunOnce::Run(None));
         };
         let running_for = self.running_for(name);
@@ -821,7 +842,7 @@ impl OwnserpHandler {
         progress: Progress,
         span_id: Option<String>,
     ) -> CallToolResult {
-        let slot = match self.keyed_slot(arguments.as_ref()) {
+        let slot = match self.keyed_slot(&name, arguments.as_ref()) {
             Ok(Some(slot)) => slot,
             Ok(None) => {
                 return self
@@ -869,9 +890,11 @@ impl OwnserpHandler {
 
     fn keyed_slot(
         &self,
+        name: &str,
         arguments: Option<&Map<String, Value>>,
     ) -> Result<Option<OwnedSemaphorePermit>> {
-        if !arguments.is_some_and(|given| given.contains_key(tools::RUN_ONCE_KEY)) {
+        if !is_paid(name) || !arguments.is_some_and(|given| given.contains_key(tools::RUN_ONCE_KEY))
+        {
             return Ok(None);
         }
         Arc::clone(&self.keyed_calls)
@@ -1109,7 +1132,7 @@ impl OwnserpHandler {
             .callers
             .check_admit(identity.caller(), &name, worst, Instant::now());
         let run = admitted
-            .and_then(|()| self.keyed_slot(arguments.as_ref()))
+            .and_then(|()| self.keyed_slot(&name, arguments.as_ref()))
             .map(|keyed| TaskRun {
                 identity: identity.clone(),
                 name: name.clone(),
@@ -1244,6 +1267,10 @@ struct TaskHold {
 
 const CANCELLED_TASK_STATUS: &str =
     "cancelled; the call may already have been billed, so call usage before you start it again";
+
+fn is_paid(name: &str) -> bool {
+    tools::specs::find(name).is_some_and(|spec| !tools::specs::free(spec))
+}
 
 fn cancelled_task(task_context: &TaskContext) -> TaskExit {
     task_context.set_status_message(CANCELLED_TASK_STATUS);
@@ -1641,6 +1668,29 @@ mod tests {
         assert_eq!(handler.keyed_calls.available_permits(), MAX_KEYED_CALLS);
     }
 
+    #[tokio::test]
+    async fn a_free_call_with_a_run_once_key_holds_no_keyed_slot() {
+        let server = wiremock::MockServer::start().await;
+        let (handler, _scratch) = handler_at("keyed-free", &server.uri());
+        let slots = u32::try_from(MAX_KEYED_CALLS).expect("slot count");
+        let _held = Arc::clone(&handler.keyed_calls)
+            .try_acquire_many_owned(slots)
+            .expect("every slot");
+        let arguments = serde_json::json!({"runOnceKey": "free-key-0001"})
+            .as_object()
+            .cloned();
+        assert!(
+            handler
+                .keyed_slot("usage", arguments.as_ref())
+                .expect("a free tool is not refused")
+                .is_none()
+        );
+        let refused = handler
+            .keyed_slot("search", arguments.as_ref())
+            .expect_err("a paid tool waits for a slot");
+        assert_eq!(refused.code(), "ownserp.busy");
+    }
+
     pub(super) const TRACEPARENT: &str = "00-0af7651916cd43dd8448eb211c80319c-00f067aa0ba902b7-01";
 
     fn handler_at(label: &str, base_url: &str) -> (OwnserpHandler, ScratchDir) {
@@ -1882,7 +1932,7 @@ mod tests {
             .map(|tool| tool.name.as_ref())
             .collect();
         assert_eq!(names, ["search", "usage"]);
-        let text = instructions(&settings);
+        let text = instructions(&settings, &|_| true);
         assert!(text.contains("search: "), "{text}");
         assert!(!text.contains("news: "), "{text}");
         assert!(!text.contains("batch: "), "{text}");
@@ -2245,6 +2295,51 @@ mod tests {
             .expect("a policy source");
         assert_eq!(health.refused_calls, 1);
         drop(claim_key(&handler, "alpha", "refused-0001"));
+    }
+
+    #[test]
+    fn the_instructions_and_prompts_follow_the_caller_rule() {
+        let (handler, _scratch) = handler_with_policy("caller-prompts", SEARCH_ONLY);
+        let named = |text: &str, tool: &str| {
+            let prefix = format!("{tool}: ");
+            text.lines().any(|line| line.starts_with(&prefix))
+        };
+        let alpha = handler.info_for(Some("alpha")).instructions.expect("text");
+        assert!(named(&alpha, "search"), "{alpha}");
+        for hidden in ["news", "scrape", "usage"] {
+            assert!(!named(&alpha, hidden), "{hidden}: {alpha}");
+        }
+        let open = handler.get_info().instructions.expect("text");
+        assert!(named(&open, "news") && named(&open, "usage"), "{open}");
+        let topic = serde_json::json!({"topic": "tides"}).as_object().cloned();
+        let may_call = handler.may_call_for(Some("alpha"));
+        for prompt in [crate::prompts::FIND_SOURCES, crate::prompts::CHECK_BUDGET] {
+            let refused = crate::prompts::get_for(prompt, topic.as_ref(), &may_call);
+            assert!(refused.is_err(), "{prompt}");
+        }
+        let anyone = handler.may_call_for(None);
+        let budget = crate::prompts::get_for(crate::prompts::CHECK_BUDGET, None, &anyone);
+        assert!(budget.is_ok(), "{budget:?}");
+    }
+
+    #[test]
+    fn allowed_tools_refuses_a_prompt_whose_tool_the_server_turned_off() {
+        let scratch = ScratchDir::new("allowed-prompts");
+        std::fs::write(
+            scratch.profile(),
+            "allowed_tools = [\"search\", \"usage\"]\n",
+        )
+        .expect("profile");
+        let settings = test_settings(&scratch, &[], false);
+        let handler = OwnserpHandler::new(settings).expect("handler");
+        let topic = serde_json::json!({"topic": "tides"}).as_object().cloned();
+        let may_call = handler.may_call_for(None);
+        let prompt = crate::prompts::FIND_SOURCES;
+        let refused = crate::prompts::get_for(prompt, topic.as_ref(), &may_call);
+        let message = refused.expect_err("scrape is off").message.to_string();
+        assert!(message.contains("needs the scrape tool"), "{message}");
+        let text = handler.get_info().instructions.expect("text");
+        assert!(!text.contains("scrape: "), "{text}");
     }
 
     #[tokio::test]

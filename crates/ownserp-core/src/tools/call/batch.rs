@@ -43,6 +43,9 @@ pub(super) async fn batch(
     cancellation: &CancellationToken,
 ) -> Result<CallToolResult> {
     let endpoint = args.kind.endpoint();
+    if let Some(refusal) = super::sub_call_refusal(ctx, endpoint.tool_name()) {
+        return Err(refusal);
+    }
     let bodies = args.bodies(ctx.settings.default_freshness())?;
     let (estimates, total) = batch_estimates(&args, endpoint);
     let mut reservation = reserve_budget(ctx, total).await?;
@@ -371,6 +374,40 @@ fn upstream_code_text(code: &Value) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn a_batch_kind_left_out_of_allowed_tools_is_refused_and_sends_nothing() {
+        let server = wiremock::MockServer::start().await;
+        let scratch = crate::scratch_dir::ScratchDir::new("batch-allowed");
+        std::fs::write(
+            scratch.profile(),
+            "enable_batch = true\nallowed_tools = [\"batch\", \"search\"]\n",
+        )
+        .expect("profile");
+        let settings = crate::config::test_support::settings_in(
+            &scratch,
+            &[("SERPER_API_KEY", "test-key")],
+            |overrides| overrides,
+        );
+        let ctx = ToolContext::with_base_url(settings, &server.uri()).expect("context");
+        let cancellation = CancellationToken::new();
+        let shopping = serde_json::json!({"kind": "shopping", "queries": [{"q": "shoes"}]})
+            .as_object()
+            .cloned();
+        let refused = super::super::call(&ctx, "batch", shopping.as_ref(), &cancellation).await;
+        let value = serde_json::to_value(&refused).expect("json");
+        assert_eq!(value["isError"], true, "{value}");
+        let body = &value["structuredContent"];
+        assert_eq!(body["code"], "ownserp.tool_disabled", "{body}");
+        assert!(
+            body.to_string().contains("tool shopping is disabled"),
+            "{body}"
+        );
+        assert_eq!(
+            server.received_requests().await.map(|seen| seen.len()),
+            Some(0)
+        );
+    }
 
     #[tokio::test]
     async fn every_finished_query_sends_one_progress_step() {

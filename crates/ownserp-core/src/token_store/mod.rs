@@ -170,6 +170,26 @@ impl TokenStore {
             .count()
     }
 
+    /// Deletes the run-once answers of a name no active or static token keeps; returns how many.
+    pub fn forget_run_once_answers(
+        &self,
+        name: &str,
+        ledger_dir: &Path,
+        static_names: &[String],
+        now: u64,
+    ) -> Result<usize> {
+        let is_kept = name.is_empty()
+            || static_names.iter().any(|known| known == name)
+            || self
+                .tokens
+                .iter()
+                .any(|token| &*token.name == name && token.status(now) == TokenStatus::Active);
+        if is_kept {
+            return Ok(0);
+        }
+        crate::server::run_once::RunOnceStore::in_ledger_dir(ledger_dir).forget_caller(name)
+    }
+
     pub(crate) fn name_clash<'a>(
         &self,
         names: impl IntoIterator<Item = &'a str>,

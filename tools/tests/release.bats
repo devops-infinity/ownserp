@@ -359,7 +359,7 @@ log_position() {
 	grep -qx 'version = "1.2.3"' "$PKG_ROOT/Cargo.toml"
 }
 
-@test "release refuses two bump choices and --unsigned outside --tag with the usage code" {
+@test "release refuses two bump choices, a flag outside its mode, and an unknown flag with the usage code" {
 	package_repository
 	local arguments
 	for arguments in "--prepare --patch --version 9.9.9" "--prepare --version 9.9.9 --patch" "--prepare --patch --minor" "--prepare --unsigned --patch" "--package --unsigned" "--tag --dir bin" "--package --dir"; do
@@ -503,9 +503,14 @@ echo "verify \$*" >>"$BATS_TEST_TMPDIR/gate-runs"
 [ -n "\${STUB_RECORDS_NOTHING:-}" ] || printf '%s %s strict\n' "\$(git rev-parse 'HEAD^{tree}')" "\$(date +%s)" >"\$(git rev-parse --git-path ownserp-gate-passed)"
 STUB
 	chmod +x "$root/tools/verify.sh"
+	command -v ssh-keygen >/dev/null || skip "ssh-keygen is not installed"
+	ssh-keygen -q -t ed25519 -N "" -C "" -f "$BATS_TEST_TMPDIR/tag-key"
+	printf 't@example.test namespaces="git" %s\n' "$(cut -d' ' -f1,2 "$BATS_TEST_TMPDIR/tag-key.pub")" >"$root/allowed_signers"
 	export GIT_COMMITTER_NAME=t GIT_COMMITTER_EMAIL=t@example.test GIT_AUTHOR_NAME=t GIT_AUTHOR_EMAIL=t@example.test
 	git init -q --bare "$origin"
 	commit_all "$root"
+	git -C "$root" config gpg.format ssh
+	git -C "$root" config user.signingkey "$BATS_TEST_TMPDIR/tag-key"
 	git -C "$root" remote add origin "$origin"
 	git -C "$root" push -q origin main
 	git -C "$root" rev-parse HEAD >"$root/dist/COMMIT"
@@ -516,7 +521,7 @@ STUB
 
 @test "tag accepts a dist packaged from HEAD on main equal to origin/main" {
 	tag_fixture
-	run "$TAG_ROOT/tools/release.sh" --tag --unsigned --dry-run
+	run "$TAG_ROOT/tools/release.sh" --tag --dry-run
 	[ "$status" -eq 0 ]
 	[[ "$output" == *"dry run: would run the strict gate and create v1.2.3"* ]]
 }
@@ -557,12 +562,12 @@ STUB
 @test "tag names the push and the delete when the tag already exists" {
 	tag_fixture
 	git -C "$TAG_ROOT" tag v1.2.3
-	run "$TAG_ROOT/tools/release.sh" --tag --unsigned --dry-run
+	run "$TAG_ROOT/tools/release.sh" --tag --dry-run
 	[ "$status" -eq 1 ]
 	[[ "$output" == *"tag v1.2.3 already exists at $(git -C "$TAG_ROOT" rev-parse --short=12 HEAD), which is HEAD, and is not on origin; push it with: git push origin v1.2.3"* ]]
 	[[ "$output" == *"git tag -d v1.2.3"* ]]
 	git -C "$TAG_ROOT" push -q origin v1.2.3
-	run "$TAG_ROOT/tools/release.sh" --tag --unsigned --dry-run
+	run "$TAG_ROOT/tools/release.sh" --tag --dry-run
 	[ "$status" -eq 1 ]
 	[[ "$output" == *"which is HEAD, and is on origin, so it is released"* ]]
 	[[ "$output" != *"git tag -d"* ]]
@@ -573,9 +578,9 @@ record_strict_pass() {
 	printf '%s %s %s\n' "$(git -C "$root" rev-parse 'HEAD^{tree}')" "$(($(date +%s) - age))" "$mode" >"$root/.git/ownserp-gate-passed"
 }
 
-@test "tag runs the strict gate once and creates an annotated tag at the checked commit when unsigned is allowed" {
+@test "tag runs the strict gate once and creates a signed tag at the checked commit" {
 	tag_fixture
-	run "$TAG_ROOT/tools/release.sh" --tag --unsigned
+	run "$TAG_ROOT/tools/release.sh" --tag
 	[ "$status" -eq 0 ]
 	[ "$(cat "$BATS_TEST_TMPDIR/gate-runs")" = "verify --strict" ]
 	[ "$(git -C "$TAG_ROOT" cat-file -t v1.2.3)" = "tag" ]
@@ -587,10 +592,10 @@ record_strict_pass() {
 @test "tag reuses a strict pass recorded for this exact tree and does not run the gate" {
 	tag_fixture
 	record_strict_pass "$TAG_ROOT"
-	run "$TAG_ROOT/tools/release.sh" --tag --unsigned --dry-run
+	run "$TAG_ROOT/tools/release.sh" --tag --dry-run
 	[ "$status" -eq 0 ]
 	[[ "$output" == *"a strict gate pass is recorded for this tree, so it would be reused"* ]]
-	run "$TAG_ROOT/tools/release.sh" --tag --unsigned
+	run "$TAG_ROOT/tools/release.sh" --tag
 	[ "$status" -eq 0 ]
 	[[ "$output" == *"not running the gate again"* ]]
 	[ ! -e "$BATS_TEST_TMPDIR/gate-runs" ]
@@ -601,69 +606,66 @@ record_strict_pass() {
 	tag_fixture
 	local wanted="dry run: would run the strict gate"
 	record_strict_pass "$TAG_ROOT" 0 plain
-	run "$TAG_ROOT/tools/release.sh" --tag --unsigned --dry-run
+	run "$TAG_ROOT/tools/release.sh" --tag --dry-run
 	[[ "$output" == *"$wanted"* ]]
 	record_strict_pass "$TAG_ROOT" 90000
-	run "$TAG_ROOT/tools/release.sh" --tag --unsigned --dry-run
+	run "$TAG_ROOT/tools/release.sh" --tag --dry-run
 	[[ "$output" == *"$wanted"* ]]
 	record_strict_pass "$TAG_ROOT" -100000
-	run "$TAG_ROOT/tools/release.sh" --tag --unsigned --dry-run
+	run "$TAG_ROOT/tools/release.sh" --tag --dry-run
 	[[ "$output" == *"$wanted"* ]]
 	printf '0000000000000000000000000000000000000000 %s strict\n' "$(date +%s)" >"$TAG_ROOT/.git/ownserp-gate-passed"
-	run "$TAG_ROOT/tools/release.sh" --tag --unsigned --dry-run
+	run "$TAG_ROOT/tools/release.sh" --tag --dry-run
 	[[ "$output" == *"$wanted"* ]]
 	[ -z "$(git -C "$TAG_ROOT" tag -l)" ]
 }
 
 @test "tag creates nothing when the gate fails, moves HEAD, changes the tree, or records no strict pass" {
 	tag_fixture
-	STUB_FAILS=1 run "$TAG_ROOT/tools/release.sh" --tag --unsigned
+	STUB_FAILS=1 run "$TAG_ROOT/tools/release.sh" --tag
 	[ "$status" -eq 1 ]
 	[ -z "$(git -C "$TAG_ROOT" tag -l)" ]
-	STUB_RECORDS_NOTHING=1 run "$TAG_ROOT/tools/release.sh" --tag --unsigned
+	STUB_RECORDS_NOTHING=1 run "$TAG_ROOT/tools/release.sh" --tag
 	[ "$status" -eq 1 ]
 	[[ "$output" == *"the gate recorded no strict pass for this tree, so nothing was tagged; rerun tools/release.sh --tag"* ]]
 	[ -z "$(git -C "$TAG_ROOT" tag -l)" ]
-	STUB_WRITES=1 run "$TAG_ROOT/tools/release.sh" --tag --unsigned
+	STUB_WRITES=1 run "$TAG_ROOT/tools/release.sh" --tag
 	[ "$status" -eq 1 ]
 	[[ "$output" == *"the working tree changed while the gate ran"* ]]
 	[ -z "$(git -C "$TAG_ROOT" tag -l)" ]
 	rm "$TAG_ROOT/late-file" "$TAG_ROOT/.git/ownserp-gate-passed"
-	STUB_MOVES_HEAD=1 run "$TAG_ROOT/tools/release.sh" --tag --unsigned
+	STUB_MOVES_HEAD=1 run "$TAG_ROOT/tools/release.sh" --tag
 	[ "$status" -eq 1 ]
 	[[ "$output" == *"HEAD moved while the gate ran, so nothing was tagged"* ]]
 	[ -z "$(git -C "$TAG_ROOT" tag -l)" ]
 }
 
-@test "tag refuses to make an unsigned tag unless --unsigned is given" {
+@test "tag refuses to run without a signing key" {
 	tag_fixture
+	git -C "$TAG_ROOT" config --unset user.signingkey
 	run "$TAG_ROOT/tools/release.sh" --tag --dry-run
 	[ "$status" -eq 1 ]
-	[[ "$output" == *"no git signing key is configured; set user.signingkey (RELEASING.md, Signing key), or pass --unsigned for an annotated tag"* ]]
+	[[ "$output" == *"no git signing key is configured; set user.signingkey (RELEASING.md, Signing key)"* ]]
 	run "$TAG_ROOT/tools/release.sh" --tag
 	[ "$status" -eq 1 ]
 	[ ! -e "$BATS_TEST_TMPDIR/gate-runs" ]
 	[ -z "$(git -C "$TAG_ROOT" tag -l)" ]
 }
 
-@test "tag signs with the configured SSH key and warns when git cannot verify the signature" {
-	command -v ssh-keygen >/dev/null || skip "ssh-keygen is not installed"
+@test "tag signs with the configured SSH key and refuses a key that allowed_signers does not list" {
 	tag_fixture
-	ssh-keygen -q -t ed25519 -N '' -C t@example.test -f "$BATS_TEST_TMPDIR/signing" >/dev/null
-	git -C "$TAG_ROOT" config gpg.format ssh
-	git -C "$TAG_ROOT" config user.signingkey "$BATS_TEST_TMPDIR/signing"
+	ssh-keygen -q -t ed25519 -N '' -C t@example.test -f "$BATS_TEST_TMPDIR/other" >/dev/null
+	git -C "$TAG_ROOT" config user.signingkey "$BATS_TEST_TMPDIR/other"
 	run "$TAG_ROOT/tools/release.sh" --tag
-	[ "$status" -eq 0 ]
-	[[ "$output" == *"git could not verify the signature of v1.2.3"* ]]
-	[[ "$output" == *"gpg.ssh.allowedSignersFile"* ]]
-	git -C "$TAG_ROOT" cat-file -p v1.2.3 | grep -q 'BEGIN SSH SIGNATURE'
+	[ "$status" -eq 1 ]
+	[[ "$output" == *"v1.2.3 is signed by a key that allowed_signers does not list"* ]]
+	[[ "$output" == *"git tag -d v1.2.3"* ]]
 	git -C "$TAG_ROOT" tag -d v1.2.3 >/dev/null
-	printf 't@example.test %s\n' "$(cut -d' ' -f1,2 "$BATS_TEST_TMPDIR/signing.pub")" >"$BATS_TEST_TMPDIR/allowed_signers"
-	git -C "$TAG_ROOT" config gpg.ssh.allowedSignersFile "$BATS_TEST_TMPDIR/allowed_signers"
+	git -C "$TAG_ROOT" config user.signingkey "$BATS_TEST_TMPDIR/tag-key"
 	run "$TAG_ROOT/tools/release.sh" --tag
 	[ "$status" -eq 0 ]
-	[[ "$output" != *"could not verify"* ]]
-	git -C "$TAG_ROOT" tag -v v1.2.3
+	git -C "$TAG_ROOT" cat-file -p v1.2.3 | grep -q 'BEGIN SSH SIGNATURE'
+	git -C "$TAG_ROOT" -c gpg.ssh.allowedSignersFile="$TAG_ROOT/allowed_signers" tag -v v1.2.3
 }
 
 @test "a stamp that stops halfway leaves no temp file behind" {

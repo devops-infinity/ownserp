@@ -2,6 +2,7 @@ use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
 use crate::config::{config_dir_from, process_env};
+use crate::file_safety::open_regular_no_follow;
 use crate::fs_read::read_capped_text;
 
 const SWITCH_FILE: &str = "skill-auto-install";
@@ -118,14 +119,7 @@ fn switch_file_from(env: &impl Fn(&str) -> Option<String>) -> Option<PathBuf> {
 }
 
 fn read_switch_text(file: &Path) -> std::io::Result<Option<String>> {
-    let handle = std::fs::File::open(file)?;
-    if !handle.metadata()?.is_file() {
-        return Err(std::io::Error::new(
-            ErrorKind::InvalidInput,
-            "it is not a regular file",
-        ));
-    }
-    read_capped_text(handle, SWITCH_CAP_BYTES)
+    read_capped_text(open_regular_no_follow(file)?, SWITCH_CAP_BYTES)
 }
 
 /// What stands where the switch file or its config folder belongs, with the step that clears it.
@@ -262,6 +256,23 @@ mod tests {
             .problem
             .expect("problem");
         assert!(problem.contains("too large"), "{problem}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_linked_switch_file_is_not_followed_and_names_the_link() {
+        let folder = ScratchDir::new("switch-link");
+        let target = folder.join("elsewhere");
+        std::fs::write(&target, SkillAutoInstall::Off.file_text()).expect("target");
+        let file = folder.join(SWITCH_FILE);
+        std::os::unix::fs::symlink(&target, &file).expect("link");
+        let reading = read_skill_auto_install(Some(&file));
+        assert_eq!(reading.switch, SkillAutoInstall::On);
+        let problem = reading.problem.expect("problem");
+        assert!(
+            problem.contains("it is a symbolic link, which ownserp does not follow"),
+            "{problem}"
+        );
     }
 
     #[test]
