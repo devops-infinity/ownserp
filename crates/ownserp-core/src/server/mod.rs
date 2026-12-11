@@ -1867,8 +1867,12 @@ mod tests {
     #[tokio::test]
     async fn allowed_tools_lists_and_runs_only_the_named_tools() {
         let scratch = ScratchDir::new("allowed-tools");
-        let allowed = [("OWNSERP_ALLOWED_TOOLS", "search,usage")];
-        let settings = test_settings(&scratch, &allowed, true);
+        std::fs::write(
+            scratch.profile(),
+            "allowed_tools = [\"search\", \"usage\"]\n",
+        )
+        .expect("profile");
+        let settings = test_settings(&scratch, &[], true);
         let handler = OwnserpHandler::new(settings.clone()).expect("handler");
         let names: Vec<&str> = handler
             .tools()

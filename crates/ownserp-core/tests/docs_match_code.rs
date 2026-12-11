@@ -16,27 +16,36 @@ const TROUBLESHOOTING: &str = include_str!("../../../docs/troubleshooting.md");
 const ERROR_SOURCE: &str = include_str!("../src/error.rs");
 const RESPONSE_SOURCE: &str = include_str!("../src/response.rs");
 
-const VARIABLES_WITHOUT_A_SETTING_ROW: [&str; 8] = [
+const VARIABLES_WITHOUT_A_SETTING_ROW: [&str; 5] = [
     "OWNSERP_LOG_FORMAT",
     "OWNSERP_IN_CONTAINER",
     "OWNSERP_BEARER_TOKEN",
-    "OWNSERP_STRICT_GATE",
-    "OWNSERP_INSTALL_DIR",
-    "OWNSERP_STALE_DAYS",
     "OWNSERP_PROTOCOL_VERSION",
     "OWNSERP_ALLOW_PARTIAL",
 ];
 
-fn setting_rows() -> Vec<SettingRow> {
+fn settings_with(set: &BTreeSet<&str>) -> Settings {
     let env = |name: &str| match name {
         "HOME" => Some("/ownserp-docs-test".to_owned()),
         "SERPER_API_KEY" => Some("docs-test-key".to_owned()),
-        _ => None,
+        _ => set.contains(name).then(|| "set".to_owned()),
     };
     let (settings, _) =
         Settings::load_tolerant_with_keychain(Overrides::default(), env, || Ok(None))
             .expect("the settings resolve");
-    settings.describe()
+    settings
+}
+
+fn setting_rows() -> Vec<SettingRow> {
+    settings_with(&BTreeSet::new()).describe()
+}
+
+fn removed_among(names: &BTreeSet<&str>) -> BTreeSet<String> {
+    settings_with(names)
+        .removed_variables()
+        .into_iter()
+        .map(|(old, _)| old)
+        .collect()
 }
 
 fn in_backticks(text: &str, name: &str) -> bool {
@@ -130,12 +139,55 @@ fn the_readme_and_the_configuration_page_name_only_real_variables() {
         ("README.md", README),
         ("docs/configuration.md", CONFIGURATION),
     ] {
-        for name in variable_names(text) {
+        let unread: BTreeSet<&str> = variable_names(text)
+            .into_iter()
+            .filter(|name| !known.contains(name))
+            .collect();
+        let removed = removed_among(&unread);
+        for name in unread {
             assert!(
-                known.contains(name),
-                "{page} names {name}, which nothing reads"
+                removed.contains(name),
+                "{page} names {name}, which nothing reads and no removed variable warning names"
             );
         }
+    }
+}
+
+#[test]
+fn a_tuning_setting_has_a_profile_key_and_no_variable_once_its_variable_is_removed() {
+    let tuning = [
+        "pack",
+        "usd_per_1k",
+        "cache_ttl_secs",
+        "cache_max_bytes",
+        "per_call_credit_ceiling",
+        "session_budget_credits",
+        "rate_limit_per_minute",
+        "enable_batch",
+        "allowed_tools",
+        "default_freshness",
+        "auto_resolve_links",
+        "request_timeout_secs",
+        "require_token",
+    ];
+    let rows = setting_rows();
+    let old_names: Vec<String> = tuning
+        .iter()
+        .map(|name| format!("OWNSERP_{}", name.to_ascii_uppercase()))
+        .collect();
+    let removed = removed_among(&old_names.iter().map(String::as_str).collect());
+    for (name, old) in tuning.iter().zip(&old_names) {
+        let row = rows
+            .iter()
+            .find(|row| row.name == *name)
+            .expect("describe() has a row for every tuning setting");
+        assert_eq!(row.env_var, None, "{name} still reads a variable");
+        assert_eq!(row.profile_key, Some(*name), "{name} has no profile key");
+        assert!(removed.contains(old), "{old} is not a removed variable");
+        assert!(
+            in_backticks(CONFIGURATION, name),
+            "docs/configuration.md does not name the profile key {name}"
+        );
     }
 }
 

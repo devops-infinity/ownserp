@@ -10,14 +10,18 @@
 mod common;
 mod live_server;
 
-use live_server::{Reply, TOKEN, exchange, start};
+use live_server::{Reply, TOKEN, exchange, start_with_profile};
 
 const PROBLEM: &str = "application/problem+json";
 
 async fn serve(label: &str, tokens: bool) -> live_server::LiveServer {
-    start(label, false, move |name| match name {
+    let profile = if tokens {
+        ""
+    } else {
+        "require_token = false\n"
+    };
+    start_with_profile(label, false, profile, move |name| match name {
         "OWNSERP_BEARER_TOKENS" if tokens => Some(format!("rest:{TOKEN}")),
-        "OWNSERP_REQUIRE_TOKEN" if !tokens => Some("false".to_owned()),
         _ => None,
     })
     .await

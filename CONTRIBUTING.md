@@ -45,7 +45,7 @@ cargo nextest run -p ownserp-core --all-features --locked <test-name>
 
 A behavior change needs a test that fails before the change and passes after it.
 
-Before you send a change, rehearse the installed binary as a user would, outside the repository: `tools/reinstall.sh --debug`, then `tools/smoke.sh http://127.0.0.1:8777` against `ownserp serve --http`. Use a fake `SERPER_API_KEY` and `OWNSERP_PER_CALL_CREDIT_CEILING=0` so no paid call goes out.
+Before you send a change, rehearse the installed binary as a user would, outside the repository: `tools/reinstall.sh --debug`, then `tools/smoke.sh http://127.0.0.1:8777` against `ownserp serve --http`. Use a fake `SERPER_API_KEY` and a profile that sets `per_call_credit_ceiling = 0`, passed with `--profile`, so no paid call goes out.
 
 Property tests feed random input to the readers of untrusted data. They live in `crates/ownserp-core/tests/fuzz_*.rs` and cover ledger files, bearer token lists, `traceparent` values, and error redaction. The `traceparent` tests also check fixed tables built on the W3C examples, so the parser is not judged only against a copy of itself. They run with the normal suite, and one file runs alone with `cargo nextest run -p ownserp-core --test fuzz_ledger`. The project does not use cargo-fuzz, because it needs a nightly toolchain.
 

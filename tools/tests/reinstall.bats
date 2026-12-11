@@ -82,7 +82,7 @@ fake_tree() {
 	run --separate-stderr reinstall_run --stale-days abc
 	[ "$status" -eq 2 ]
 	[[ "$stderr" == *"stale days must be a whole number, got: abc"* ]]
-	OWNSERP_STALE_DAYS=abc run --separate-stderr reinstall_run --prune-only
+	run --separate-stderr reinstall_run --prune-only --stale-days abc
 	[ "$status" -eq 2 ]
 	[[ "$stderr" == *"stale days must be a whole number, got: abc"* ]]
 	run --separate-stderr reinstall_run --stale-days
@@ -93,6 +93,8 @@ fake_tree() {
 	[ "$status" -eq 2 ]
 	[[ "$stderr" == *"Usage: tools/reinstall.sh"* ]]
 	[ ! -e "$CALL_LOG" ]
+	OWNSERP_STALE_DAYS=abc run reinstall_run --keep-build --dry-run
+	[ "$status" -eq 0 ]
 }
 
 @test "inside_build_dir accepts a real folder in the build directory and refuses everything else" {
@@ -280,8 +282,8 @@ fake_tree() {
 	[ ! -e "$RI_ROOT/relative-bin" ]
 	OWNSERP_INSTALL_DIR=env-bin run reinstall_run --skip-gate --keep-build
 	[ "$status" -eq 0 ]
-	[ -x "$caller/env-bin/ownserp" ]
-	[ ! -e "$RI_ROOT/env-bin" ]
+	[ -x "$HOME/.local/bin/ownserp" ]
+	[ ! -e "$caller/env-bin" ]
 }
 
 @test "reinstall runs the gate unless told to skip it, and builds only after it" {

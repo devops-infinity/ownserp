@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 set -Eeuo pipefail
 
+CALLER_DIR="$PWD"
 REPO="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$REPO"
 source "$REPO/tools/lib.sh"
@@ -14,6 +15,7 @@ VERSION=""
 BUMP=""
 DRY_RUN=0
 UNSIGNED=0
+INSTALL_DIR=""
 DIST_DIR="$REPO/dist"
 STAGE=""
 OUT_DIR=""
@@ -67,7 +69,7 @@ trap cleanup EXIT
 usage() {
 	cat <<'USAGE'
 Usage: tools/release.sh --prepare (--patch | --minor | --major | --version X.Y.Z) [--dry-run]
-       tools/release.sh --package [--dry-run]
+       tools/release.sh --package [--dir <path>] [--dry-run]
        tools/release.sh --tag [--unsigned] [--dry-run]
 
 Everything runs on this machine. Nothing is committed, pushed, or published.
@@ -91,8 +93,8 @@ Everything runs on this machine. Nothing is committed, pushed, or published.
                    the MCPB bundle, list both and the installers dist leaves
                    out in sha256.sum, sign sha256.sum
                    with minisign when the key is present, and, after the
-                   swap, install the host binary into ~/.local/bin (override
-                   with OWNSERP_INSTALL_DIR).
+                   swap, install the host binary into ~/.local/bin, or
+                   into the folder --dir names.
                    Run this on macOS to include the two Darwin targets, and
                    on Windows for the Windows target; a target that needs
                    another host is skipped. A set that skips a target is
@@ -114,6 +116,8 @@ Everything runs on this machine. Nothing is committed, pushed, or published.
   --major          bump the major number (with --prepare)
   --version X.Y.Z  use this exact version instead of a computed one
   --unsigned       make an annotated tag when no signing key is configured
+  --dir <path>     install the host binary into this folder (with --package);
+                   a relative path starts from the folder you ran this in
   --dry-run        print every action and change nothing
   -h, --help       show this
 
@@ -178,6 +182,11 @@ while [[ $# -gt 0 ]]; do
 		UNSIGNED=1
 		shift
 		;;
+	--dir)
+		[[ $# -ge 2 && -n "$2" ]] || usage_error "--dir needs a path"
+		INSTALL_DIR="$2"
+		shift 2
+		;;
 	-h | --help)
 		usage
 		exit 0
@@ -190,6 +199,7 @@ done
 
 [[ -n "$MODE" ]] || usage_error "choose --prepare, --package, or --tag"
 [[ $UNSIGNED -eq 0 || "$MODE" == tag ]] || usage_error "--unsigned applies to --tag only"
+[[ -z "$INSTALL_DIR" || "$MODE" == package ]] || usage_error "--dir applies to --package only"
 require_cargo
 require_jq
 
@@ -401,7 +411,7 @@ swap_dist() {
 }
 
 install_directory() {
-	absolute_path "${OWNSERP_INSTALL_DIR:-$HOME/.local/bin}" "$REPO"
+	absolute_path "${INSTALL_DIR:-$HOME/.local/bin}" "$CALLER_DIR"
 }
 
 install_host_binary() {
@@ -428,7 +438,7 @@ run_strict_gate() {
 		log_line SUCCESS "a strict gate pass is recorded for this exact tree in the last 24 hours; not running the gate again"
 		return 0
 	fi
-	OWNSERP_STRICT_GATE=1 "$REPO/tools/verify.sh"
+	"$REPO/tools/verify.sh" --strict
 }
 
 package() {
@@ -441,7 +451,7 @@ package() {
 		return 0
 	fi
 	require_package_tools
-	require_install_directory "$(install_directory)" "set OWNSERP_INSTALL_DIR to a folder you own"
+	require_install_directory "$(install_directory)"
 	use_pinned_toolchain "$REPO" "builds the release"
 	run_strict_gate
 	plan_targets
@@ -528,7 +538,7 @@ tag_release() {
 	if gate_pass_recorded "$REPO" strict; then
 		log_line SUCCESS "a strict gate pass is recorded for this exact tree in the last 24 hours; not running the gate again"
 	else
-		OWNSERP_STRICT_GATE=1 "$REPO/tools/verify.sh"
+		"$REPO/tools/verify.sh" --strict
 		require_gate_held "$head_commit"
 	fi
 	if [[ -n "$signing_key" ]]; then

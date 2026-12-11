@@ -181,9 +181,6 @@ async fn dispatch(
             switch,
         });
     }
-    if spec.requires_api_key() {
-        ctx.settings.require_api_key()?;
-    }
     let deadline = Instant::now().checked_add(spec.call_deadline(&ctx.settings));
     match spec.kind {
         ToolKind::Search => {
@@ -195,29 +192,69 @@ async fn dispatch(
             } else {
                 SearchArgs::from(parse::<PlainSearchArgs>(arguments)?)
             };
+            require_key_for(ctx, spec)?;
             search::search_from_args(ctx, endpoint, args, deadline, cancellation).await
         }
         ToolKind::Autocomplete => {
             let args = SearchArgs::from(parse::<AutocompleteArgs>(arguments)?);
+            require_key_for(ctx, spec)?;
             search::search_from_args(ctx, Endpoint::Autocomplete, args, deadline, cancellation)
                 .await
         }
-        ToolKind::Reviews => search::reviews(ctx, parse(arguments)?, cancellation).await,
-        ToolKind::Lens => search::lens(ctx, parse(arguments)?, cancellation).await,
-        ToolKind::Scrape => pages::scrape(ctx, parse(arguments)?, cancellation).await,
-        ToolKind::Locations => pages::locations(ctx, parse(arguments)?, cancellation).await,
-        ToolKind::Resolve => pages::resolve(ctx, parse(arguments)?, cancellation).await,
+        ToolKind::Reviews => {
+            let args = parse(arguments)?;
+            require_key_for(ctx, spec)?;
+            search::reviews(ctx, args, cancellation).await
+        }
+        ToolKind::Lens => {
+            let args = parse(arguments)?;
+            require_key_for(ctx, spec)?;
+            search::lens(ctx, args, cancellation).await
+        }
+        ToolKind::Scrape => {
+            let args = parse(arguments)?;
+            require_key_for(ctx, spec)?;
+            pages::scrape(ctx, args, cancellation).await
+        }
+        ToolKind::Locations => {
+            let args = parse(arguments)?;
+            require_key_for(ctx, spec)?;
+            pages::locations(ctx, args, cancellation).await
+        }
+        ToolKind::Resolve => {
+            let args = parse(arguments)?;
+            require_key_for(ctx, spec)?;
+            pages::resolve(ctx, args, cancellation).await
+        }
         ToolKind::Batch => {
             batch::reject_oversized_queries(arguments)?;
-            batch::batch(ctx, parse(arguments)?, cancellation).await
+            let args = parse(arguments)?;
+            require_key_for(ctx, spec)?;
+            batch::batch(ctx, args, cancellation).await
         }
         ToolKind::Research => {
             let args = parse(arguments)?;
+            require_key_for(ctx, spec)?;
             research::research(ctx, args, arguments, deadline, cancellation).await
         }
-        ToolKind::Status => account::status(ctx, parse(arguments)?, cancellation).await,
-        ToolKind::Usage => account::usage(ctx, parse(arguments)?, cancellation).await,
+        ToolKind::Status => {
+            let args = parse(arguments)?;
+            require_key_for(ctx, spec)?;
+            account::status(ctx, args, cancellation).await
+        }
+        ToolKind::Usage => {
+            let args = parse(arguments)?;
+            require_key_for(ctx, spec)?;
+            account::usage(ctx, args, cancellation).await
+        }
     }
+}
+
+fn require_key_for(ctx: &ToolContext, spec: &specs::ToolSpec) -> Result<()> {
+    if spec.requires_api_key() {
+        ctx.settings.require_api_key()?;
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -620,6 +657,29 @@ mod tests {
         let requests = server.received_requests().await.expect("recording");
         assert!(requests.is_empty(), "{requests:?}");
         assert_eq!(ctx.ledger.pending(), 0);
+    }
+
+    #[tokio::test]
+    async fn a_keyless_call_with_bad_arguments_names_the_arguments_before_the_key() {
+        let server = wiremock::MockServer::start().await;
+        let (ctx, _scratch) = batch_context("keyless-bad-args", &server.uri(), &[]);
+        let wrong_type = call_once(&ctx, "search", serde_json::json!({"q": 5})).await;
+        assert_eq!(error_code(&wrong_type), Some("ownserp.bad_request"));
+        let unknown = call_once(&ctx, "search", serde_json::json!({"query": "rust"})).await;
+        assert_eq!(error_code(&unknown), Some("ownserp.bad_request"));
+        let valid = call_once(&ctx, "search", serde_json::json!({"q": "rust"})).await;
+        assert_eq!(error_code(&valid), Some("ownserp.auth_missing"));
+        for spec in specs::SPECS {
+            let unknown = call_once(&ctx, spec.name, serde_json::json!({"notAnArgument": 1})).await;
+            assert_eq!(
+                error_code(&unknown),
+                Some("ownserp.bad_request"),
+                "{}",
+                spec.name
+            );
+        }
+        let requests = server.received_requests().await.expect("recording");
+        assert!(requests.is_empty(), "{requests:?}");
     }
 
     async fn batch_upstream(body: Value) -> wiremock::MockServer {

@@ -1,13 +1,64 @@
 # Upgrading OwnSERP
 
-This page holds the steps to move to this release from 2.4.0 or older. Each change that breaks a client, a script, a deployment, or a configuration has a section with what it was, what it is now, and what to change. `CHANGELOG.md` lists every change, including the ones that need no step.
+This page holds the steps to move to this release from 3.0.0 or older. The section Settings that only the profile sets applies to every upgrade, and the sections after it apply to an upgrade from 2.4.0 or older. Each change that breaks a client, a script, a deployment, or a configuration has a section with what it was, what it is now, and what to change. `CHANGELOG.md` lists every change, including the ones that need no step.
 
 ## Before you start
 
 - Install the new binary through the channel you used before. `ownserp update` prints the command for this install.
 - Stop every running `ownserp serve` and restart it after the install, because a running process keeps the version it started with.
-- Run `ownserp doctor` once with your usual environment. Its warnings section names every old `OWN_SERPER_*` variable, `SERPER_USD_PER_1K`, and every other removed variable that is still set, and its problems section names anything `serve` would refuse.
+- Run `ownserp doctor` once with your usual environment. Its warnings section names every variable that 3.0.0 or this release removed and that is still set, and its problems section names anything `serve` would refuse. A variable from before 3.0.0 is not named and has no effect: give it the `OWNSERP_` prefix, or, for a setting listed under Settings that only the profile sets, move its value into the profile.
 - Read the sections below for the surfaces you use: MCP clients and their allowlists, HTTP deployments, scripts that read exit codes, containers, and the ledger.
+
+## Settings that only the profile sets
+
+This change is breaking.
+
+Before: 13 settings could come from an `OWNSERP_*` environment variable.
+
+After: the binary no longer reads these variables. Each setting comes from its profile key, or from its flag where one exists:
+
+- `OWNSERP_PACK` is now the `pack` profile key, or `--pack`.
+- `OWNSERP_USD_PER_1K` is now the `usd_per_1k` profile key.
+- `OWNSERP_CACHE_TTL_SECS` is now the `cache_ttl_secs` profile key, or `--cache-ttl`.
+- `OWNSERP_CACHE_MAX_BYTES` is now the `cache_max_bytes` profile key.
+- `OWNSERP_PER_CALL_CREDIT_CEILING` is now the `per_call_credit_ceiling` profile key.
+- `OWNSERP_SESSION_BUDGET_CREDITS` is now the `session_budget_credits` profile key.
+- `OWNSERP_RATE_LIMIT_PER_MINUTE` is now the `rate_limit_per_minute` profile key.
+- `OWNSERP_ENABLE_BATCH` is now the `enable_batch` profile key, or `--enable-batch` and `--no-batch`.
+- `OWNSERP_ALLOWED_TOOLS` is now the `allowed_tools` profile key, a list of strings, or `--allowed-tools`.
+- `OWNSERP_DEFAULT_FRESHNESS` is now the `default_freshness` profile key.
+- `OWNSERP_AUTO_RESOLVE_LINKS` is now the `auto_resolve_links` profile key.
+- `OWNSERP_REQUEST_TIMEOUT_SECS` is now the `request_timeout_secs` profile key.
+- `OWNSERP_REQUIRE_TOKEN` is now the `require_token` profile key.
+
+A process that still sets one of them prints one warning line, such as `ignored removed variables: OWNSERP_CACHE_TTL_SECS is now the cache_ttl_secs profile key`, and the value has no effect. A spending cap set through the environment stops applying, so a reachable HTTP server refuses to start until the profile sets `session_budget_credits`, and a loopback server runs uncapped. A server kept open with `OWNSERP_REQUIRE_TOKEN=false` refuses to start until the profile sets `require_token = false`.
+
+The environment keeps `SERPER_API_KEY`, `OWNSERP_PROFILE`, `OWNSERP_BIND`, `OWNSERP_LEDGER_DIR`, `OWNSERP_TOKEN_STORE`, `OWNSERP_BEARER_TOKENS`, `OWNSERP_BEARER_TOKEN_FILE`, `OWNSERP_ALLOWED_HOSTS`, `OWNSERP_IN_CONTAINER`, and `OWNSERP_LOG_FORMAT`. A setting resolves in this order: the flag, then the environment for those names, then the profile, then the default.
+
+Fix: move each value into the profile file, `profile.toml` in the config folder or the file `OWNSERP_PROFILE` names, and delete the variable from shell profiles, client env blocks, service units, Compose files, and container run commands:
+
+```toml
+session_budget_credits = 5000
+per_call_credit_ceiling = 100
+```
+
+On Linux and macOS the profile must be owned by the user that runs ownserp or by root, and its group and other users must not be able to write it. For the container, write the profile onto the data volume and name it with `OWNSERP_PROFILE`:
+
+```sh
+docker run --rm -v ownserp-data:/var/lib/ownserp --entrypoint sh \
+  ghcr.io/devops-infinity/ownserp:latest \
+  -c 'printf "session_budget_credits = 5000\nper_call_credit_ceiling = 100\n" > /var/lib/ownserp/profile.toml'
+```
+
+Then add `-e OWNSERP_PROFILE=/var/lib/ownserp/profile.toml` to the server's `docker run` in place of the old variables. Run `ownserp doctor` and confirm the warnings section names no removed variable and each moved setting shows the `profile` source.
+
+The scripts under `tools/` changed the same way. They no longer read `OWNSERP_INSTALL_DIR`, `OWNSERP_STALE_DAYS`, or `OWNSERP_STRICT_GATE`:
+
+- `OWNSERP_INSTALL_DIR=<path>` is now `--dir <path>` on `tools/install-local.sh`, `tools/reinstall.sh`, and `tools/release.sh --package`.
+- `OWNSERP_STALE_DAYS=<n>` is now `--stale-days <n>` on `tools/install-local.sh` and `tools/reinstall.sh`.
+- `OWNSERP_STRICT_GATE=1` is now `tools/verify.sh --strict`.
+
+Fix: pass the flag in every script, alias, or note that set one of these variables.
 
 ## Tool names
 
@@ -77,36 +128,11 @@ This change is breaking too: a `batch` call with no API key now answers `ownserp
 
 ## Environment variables
 
-Before: the server read `OWN_SERPER_*` variables and `SERPER_USD_PER_1K`.
+Before: an `OWNSERP_*` variable or `SERPER_API_KEY` that holds bytes that are not UTF-8 was read as unset.
 
-After: the old names are ignored. A spending cap set through `OWN_SERPER_PER_CALL_CREDIT_CEILING` or `OWN_SERPER_SESSION_BUDGET_CREDITS` stops applying until it is renamed, so the server spends with no cap. `serve`, the tool commands, and `doctor` print one warning line that names each old variable still set, `SERPER_USD_PER_1K` included, and its new name.
+After: every command that reads settings, `doctor` and the `audit` commands included, refuses to run with `ownserp.config_error`: `<name> holds bytes that are not UTF-8, so ownserp cannot read it; set it again as UTF-8 text or unset it`. The same holds for the folder variables `HOME`, `XDG_CONFIG_HOME`, `XDG_DATA_HOME`, `APPDATA`, and `LOCALAPPDATA`. The message names the variable and never prints its value.
 
-- Server settings:
-  - `OWN_SERPER_PROFILE` is now `OWNSERP_PROFILE`.
-  - `OWN_SERPER_BIND` is now `OWNSERP_BIND`.
-  - `OWN_SERPER_BEARER_TOKENS` is now `OWNSERP_BEARER_TOKENS`, in the new `name:token` form.
-  - `OWN_SERPER_ALLOWED_HOSTS` is now `OWNSERP_ALLOWED_HOSTS`.
-  - `OWN_SERPER_CACHE_TTL_SECS` is now `OWNSERP_CACHE_TTL_SECS`.
-  - `OWN_SERPER_LEDGER_DIR` is now `OWNSERP_LEDGER_DIR`.
-  - `OWN_SERPER_PER_CALL_CREDIT_CEILING` is now `OWNSERP_PER_CALL_CREDIT_CEILING`.
-  - `OWN_SERPER_SESSION_BUDGET_CREDITS` is now `OWNSERP_SESSION_BUDGET_CREDITS`.
-  - `OWN_SERPER_DEFAULT_FRESHNESS` is now `OWNSERP_DEFAULT_FRESHNESS`.
-  - `OWN_SERPER_AUTO_RESOLVE_LINKS` is now `OWNSERP_AUTO_RESOLVE_LINKS`.
-  - `OWN_SERPER_LOG_FORMAT` is now `OWNSERP_LOG_FORMAT`.
-  - `OWN_SERPER_IN_CONTAINER` is now `OWNSERP_IN_CONTAINER`.
-  - `SERPER_USD_PER_1K` is now `OWNSERP_USD_PER_1K`.
-- Script settings:
-  - `OWN_SERPER_STRICT_GATE` is now `OWNSERP_STRICT_GATE`.
-  - `OWN_SERPER_INSTALL_DIR` is now `OWNSERP_INSTALL_DIR`.
-  - `OWN_SERPER_ALLOW_PARTIAL` is now `OWNSERP_ALLOW_PARTIAL`.
-  - `OWN_SERPER_STALE_DAYS` is now `OWNSERP_STALE_DAYS`.
-  - `OWN_SERPER_PROTOCOL_VERSION` is now `OWNSERP_PROTOCOL_VERSION`.
-
-`SERPER_API_KEY` keeps its name.
-
-An `OWNSERP_*` variable or `SERPER_API_KEY` that holds bytes that are not UTF-8 was read as unset before. Now every command that reads settings, `doctor` and the `audit` commands included, refuses to run with `ownserp.config_error`: `<name> holds bytes that are not UTF-8, so ownserp cannot read it; set it again as UTF-8 text or unset it`. The same holds for the folder variables `HOME`, `XDG_CONFIG_HOME`, `XDG_DATA_HOME`, `APPDATA`, and `LOCALAPPDATA`. The message names the variable and never prints its value.
-
-Fix: rename every variable in shell profiles, client env blocks, service units, Compose files, and CI settings, then run `ownserp doctor` and confirm the warnings section names no old variable and the spending caps show the `environment` source.
+Fix: set the variable again as UTF-8 text or unset it, then run `ownserp doctor` and confirm its problems section is empty.
 
 ## Proxies
 
@@ -177,7 +203,7 @@ Fix: a client that read `metadata["og:title"]` or another raw tag reads `metadat
 
 ## Bearer tokens
 
-Before: `OWN_SERPER_BEARER_TOKENS` held bare tokens.
+Before: the bearer tokens variable held bare tokens.
 
 After: every token is a named `name:token` entry, such as `ci:` followed by the output of `openssl rand -base64 48`. The name is 1 to 32 characters of `a-z`, `0-9`, `_`, and `-`, and it labels the caller in the audit log and in `/metrics`. The token is at least 32 printable ASCII characters with at least 10 distinct characters. A bare token, a token shorter than 32 characters, a token with fewer than 10 distinct characters, a token that repeats one block, a token with a run of 8 or more consecutive characters such as `abcdefgh` or `87654321`, a repeated name, or one token under two names is refused at start, and the message names the entry, such as `bearer token <name> has fewer than 10 distinct characters, so it is easy to guess; generate one with openssl rand -base64 48`. The client still sends only the token part, as `Authorization: Bearer <token>`. Tokens can also come from an owner-only file named by `--bearer-token-file` or `OWNSERP_BEARER_TOKEN_FILE`, which replaces the variable.
 
@@ -192,15 +218,14 @@ After: `serve --http` refuses to start with `ownserp.config_error` unless it has
 - a bind beyond loopback, where the message reads `bind <address> reaches beyond this machine, so the server needs a spending cap`;
 - a loopback bind with an `allowed_hosts` entry that is not `localhost`, an address in `127.0.0.0/8`, or `[::1]`, where it reads `OWNSERP_ALLOWED_HOSTS names the host <host>, so callers beyond this machine reach the server by that name`.
 
-The message names the profile key instead when the profile set it, and it names both limits. The container image binds `0.0.0.0:8777`, so an image started without `OWNSERP_SESSION_BUDGET_CREDITS` exits at once. `per_call_credit_ceiling` stays optional, and `ownserp doctor --http` warns when it is missing on such a server. When several startup checks fail, the error now names every one, separated by semicolons, instead of the first one only. A plain loopback bind still runs uncapped with the warning.
+The message names the profile key instead when the profile set it, and it names both limits. The container image binds `0.0.0.0:8777`, so an image started without the `session_budget_credits` profile key exits at once. `per_call_credit_ceiling` stays optional, and `ownserp doctor --http` warns when it is missing on such a server. When several startup checks fail, the error now names every one, separated by semicolons, instead of the first one only. A plain loopback bind still runs uncapped with the warning.
 
 The warning itself changed. It now reads `spending is not capped; set session_budget_credits to cap what all callers spend together, because per_call_credit_ceiling alone caps only one call`, and a `per_call_credit_ceiling` alone no longer silences it.
 
 Fix: set a bearer token, the most credits all callers may spend together, and a per-call ceiling too:
 
-- Environment: `OWNSERP_SESSION_BUDGET_CREDITS=5000` and `OWNSERP_PER_CALL_CREDIT_CEILING=100`.
 - Profile: `session_budget_credits = 5000` and `per_call_credit_ceiling = 100`.
-- Container: add `-e OWNSERP_SESSION_BUDGET_CREDITS=5000` to `docker run`, or the same variable to the Compose `environment` block.
+- Container: write the two keys into a profile on the data volume and pass `-e OWNSERP_PROFILE=/var/lib/ownserp/profile.toml`, as Settings that only the profile sets shows.
 - A loopback bind with an outside name in `OWNSERP_ALLOWED_HOSTS`: add the same budget and a bearer token, even when the server ran without them before.
 - A monitor or script that matched the old warning text matches the new one.
 
@@ -212,7 +237,7 @@ This change is breaking.
 
 Before: `serve --http` on a plain loopback bind, such as the default `127.0.0.1:8777`, started without a bearer token and logged a warning that anything that could reach the port could spend credits.
 
-After: `require_token` is on by default, so `serve --http` refuses to start on every bind, loopback included, when no token is usable. It counts the active tokens in the new token store and the static tokens in `OWNSERP_BEARER_TOKENS` or the bearer token file. The refusal is `ownserp.config_error` and reads `require_token is on by default and no usable bearer token is configured; create one with ownserp token create <name>, or set OWNSERP_BEARER_TOKENS, OWNSERP_BEARER_TOKEN_FILE, or serve --bearer-token-file; to serve HTTP without a token on purpose, set OWNSERP_REQUIRE_TOKEN=false or require_token = false in the profile; the stdio transport needs no token`. A client that sends no token, or an expired or revoked one, gets `401` with `ownserp.unauthorized`. Stdio is unchanged.
+After: `require_token` is on by default, so `serve --http` refuses to start on every bind, loopback included, when no token is usable. It counts the active tokens in the new token store and the static tokens in `OWNSERP_BEARER_TOKENS` or the bearer token file. The refusal is `ownserp.config_error` and reads `require_token is on by default and no usable bearer token is configured; create one with ownserp token create <name>, or set OWNSERP_BEARER_TOKENS, OWNSERP_BEARER_TOKEN_FILE, or serve --bearer-token-file; to serve HTTP without a token on purpose, set require_token = false in the profile; the stdio transport needs no token`. A client that sends no token, or an expired or revoked one, gets `401` with `ownserp.unauthorized`. Stdio is unchanged.
 
 Fix: create a token and give it to every HTTP client.
 
@@ -222,7 +247,7 @@ ownserp token create laptop
 
 The command prints the token once; the store keeps only its hash. Set it in the client as `Authorization: Bearer <token>`, or as `OWNSERP_BEARER_TOKEN` for an entry from `ownserp mcp-config --url`. For a container, create it on the data volume first: `docker run --rm -v ownserp-data:/var/lib/ownserp ghcr.io/devops-infinity/ownserp:latest token create docker`. Static tokens in `OWNSERP_BEARER_TOKENS` or a token file keep working.
 
-To keep a loopback server open on purpose, set `OWNSERP_REQUIRE_TOKEN=false` or `require_token = false` in the profile. The server then starts with a warning, and `ownserp doctor` warns too. A bind beyond loopback or an outside allowed host still needs a token.
+To keep a loopback server open on purpose, set `require_token = false` in the profile. The server then starts with a warning, and `ownserp doctor` warns too. A bind beyond loopback or an outside allowed host still needs a token.
 
 This change is breaking: such an open server requires a token once a token store file exists but cannot be read, and keeps requiring one until it restarts. Fix: repair or remove the file that `ownserp doctor` names, then restart the server.
 
@@ -258,7 +283,7 @@ Before: an HTTP caller could send requests as fast as the 128 in-flight slots al
 
 After: each caller, named by its bearer token or by its client address when no token is set, may send `rate_limit_per_minute` requests a minute over REST and MCP, 600 by default, with a burst of one tenth of the rate and at least 10. A request over it gets 429 with `ownserp.rate_limited` and a `Retry-After` header. The open probes, `/metrics`, and stdio are not limited. Without tokens, every local client shares the one bucket of the loopback address.
 
-Fix: a client that sends more than 10 requests a second, such as a tight loop over `usage` or `status`, should wait for `Retry-After` on a 429. To let such a client through, raise `OWNSERP_RATE_LIMIT_PER_MINUTE` or the `rate_limit_per_minute` profile key, up to 100000, or set it to 0 to turn the limit off, and restart the server.
+Fix: a client that sends more than 10 requests a second, such as a tight loop over `usage` or `status`, should wait for `Retry-After` on a 429. To let such a client through, raise the `rate_limit_per_minute` profile key, up to 100000, or set it to 0 to turn the limit off, and restart the server.
 
 ## Request body size
 
@@ -389,7 +414,7 @@ Before: the image kept the ledger in the container's home folder, so it was lost
 
 After: the image keeps the ledger at `/var/lib/ownserp/ledger` and the token store at `/var/lib/ownserp/tokens.json` inside a `/var/lib/ownserp` volume owned by uid 10001, sets `OWNSERP_BIND`, `OWNSERP_TOKEN_STORE`, and `OWNSERP_IN_CONTAINER`, and its health check calls the open `/readyz`.
 
-Fix: mount a named volume, such as `-v ownserp-data:/var/lib/ownserp`, so spend history and the session budget survive a restart. A bind-mounted host folder must be owned by uid 10001 and must not be writable by its group or by other users. Rename the `OWN_SERPER_*` variables in the run command, give `OWNSERP_BEARER_TOKENS` the `name:token` form, and set `OWNSERP_SESSION_BUDGET_CREDITS`, because the image binds `0.0.0.0:8777` and refuses to start without it. See Spending cap and token for a reachable server. Instead of `OWNSERP_BEARER_TOKENS`, you can run `token create <name>` in a one-off container that mounts the same volume.
+Fix: mount a named volume, such as `-v ownserp-data:/var/lib/ownserp`, so spend history and the session budget survive a restart. A bind-mounted host folder must be owned by uid 10001 and must not be writable by its group or by other users. Give `OWNSERP_BEARER_TOKENS` the `name:token` form, and set the `session_budget_credits` profile key, because the image binds `0.0.0.0:8777` and refuses to start without it. See Spending cap and token for a reachable server. Instead of `OWNSERP_BEARER_TOKENS`, you can run `token create <name>` in a one-off container that mounts the same volume.
 
 ## The MCPB bundle
 
@@ -496,7 +521,7 @@ This section matters only to code that depends on the `ownserp-core` crate.
 
 Stop `ownserp serve`, install the earlier release through the same channel, and start it again. The ledger needs no step: the format did not change, and the earlier release reads rows with either tool name. Before you start it:
 
-- Rename the environment variables back to `OWN_SERPER_*` and `SERPER_USD_PER_1K`, and write the bearer tokens without their names.
+- Set the environment variables the earlier release reads, as its own README names them, and write the bearer tokens without their names.
 - Remove the `require_token`, `token_store`, and `rate_limit_per_minute` keys from the profile, because the earlier release refuses a key it does not know.
 - Put the earlier `args.key` back beside the ledger directory if you kept it. Without it the earlier release writes another new key there.
 - Restore the clients' tool names, allowlists, argument names, and error codes.

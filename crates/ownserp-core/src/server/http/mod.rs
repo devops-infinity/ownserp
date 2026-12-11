@@ -880,7 +880,7 @@ mod tests {
     const CORRUPT_ROW: &[u8] = b"{not a row}\n";
     const PROBE_ID: &str = "0199c1d2-7c3e-7b4a-9f10-5e2d8a4b6c01";
     const MINIMAL_PROBLEM_KEYS: [&str; 5] = ["code", "detail", "status", "title", "type"];
-    const BUDGET_ENV: (&str, &str) = ("OWNSERP_SESSION_BUDGET_CREDITS", "1000");
+    const BUDGET_PROFILE: &str = "session_budget_credits = 1000\n";
     const SPEND_CAP_TOKENS: (&str, &str) = (
         "OWNSERP_BEARER_TOKENS",
         "alpha:alpha-token-0918273645akblcmdneofpgqhr",
@@ -1301,7 +1301,8 @@ mod tests {
         let scratch = ScratchDir::new("uncapped");
         assert!(!test_settings(&scratch, &[], false).spending_is_capped());
         let scratch = ScratchDir::new("budget");
-        let budget = test_settings(&scratch, &[("OWNSERP_SESSION_BUDGET_CREDITS", "40")], false);
+        std::fs::write(scratch.profile(), "session_budget_credits = 40\n").expect("profile");
+        let budget = test_settings(&scratch, &[], false);
         assert!(budget.spending_is_capped());
     }
 
@@ -1315,11 +1316,12 @@ mod tests {
             .to_string();
         assert!(refusal.contains("OWNSERP_BEARER_TOKENS"), "{refusal}");
         assert!(
-            refusal.contains("OWNSERP_SESSION_BUDGET_CREDITS"),
+            refusal.contains("session_budget_credits profile key"),
             "{refusal}"
         );
         let scratch = ScratchDir::new("spend-cap-budget");
-        let capped = test_settings(&scratch, &[SPEND_CAP_TOKENS, BUDGET_ENV], false);
+        std::fs::write(scratch.profile(), BUDGET_PROFILE).expect("profile");
+        let capped = test_settings(&scratch, &[SPEND_CAP_TOKENS], false);
         assert!(resolved_refusal(&capped, false).is_none());
         let scratch = ScratchDir::new("spend-cap-token");
         let uncapped = test_settings(&scratch, &[SPEND_CAP_TOKENS], false);
@@ -1341,11 +1343,12 @@ mod tests {
         assert!(refusal.contains("OWNSERP_ALLOWED_HOSTS"), "{refusal}");
         assert!(refusal.contains("OWNSERP_BEARER_TOKENS"), "{refusal}");
         assert!(
-            refusal.contains("OWNSERP_SESSION_BUDGET_CREDITS"),
+            refusal.contains("session_budget_credits profile key"),
             "{refusal}"
         );
         let scratch = ScratchDir::new("reach-host-ready");
-        let ready = test_settings(&scratch, &[outside, SPEND_CAP_TOKENS, BUDGET_ENV], false);
+        std::fs::write(scratch.profile(), BUDGET_PROFILE).expect("profile");
+        let ready = test_settings(&scratch, &[outside, SPEND_CAP_TOKENS], false);
         assert!(resolved_refusal(&ready, true).is_none());
         let scratch = ScratchDir::new("reach-local-host");
         let local = test_settings(
@@ -1970,9 +1973,9 @@ mod tests {
     #[tokio::test]
     async fn readiness_drops_on_a_damaged_ledger_and_returns_once_it_is_repaired() {
         let scratch = ScratchDir::new("ready-heal");
+        std::fs::write(scratch.profile(), BUDGET_PROFILE).expect("profile");
         let upstream = delayed_search_upstream(Duration::ZERO, 200).await;
-        let (handler, settings) =
-            handler_against(&scratch, &[KEY_ENV, BUDGET_ENV], &upstream.uri());
+        let (handler, settings) = handler_against(&scratch, &[KEY_ENV], &upstream.uri());
         let ledger = ledger_file(&settings);
         let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
         let (address, server) = start(

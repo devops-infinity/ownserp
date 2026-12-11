@@ -427,12 +427,13 @@ mod tests {
         let (value, lines) = with_problems(shown.clone(), &[]);
         assert_eq!(value, json!({"rows": []}));
         assert_eq!(lines, ["row"]);
-        let (value, lines) = with_problems(shown, &["OWNSERP_PACK: unknown pack gold".to_owned()]);
-        assert_eq!(value["problems"][0], "OWNSERP_PACK: unknown pack gold");
+        let problem = "configuration: request_timeout_secs is 0; use 1 to 600";
+        let (value, lines) = with_problems(shown, &[problem.to_owned()]);
+        assert_eq!(value["problems"][0], problem);
         assert_eq!(
             lines[1],
             "problems: 1; each shows its default above until it is fixed"
         );
-        assert_eq!(lines[2], "  - OWNSERP_PACK: unknown pack gold");
+        assert_eq!(lines[2], format!("  - {problem}"));
     }
 }

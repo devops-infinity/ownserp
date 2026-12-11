@@ -246,11 +246,14 @@ mod tests {
     use crate::scratch_dir::ScratchDir;
 
     #[test]
-    fn an_absent_variable_falls_back_to_the_profile() {
+    fn the_cache_ttl_comes_from_the_profile_when_no_flag_is_given() {
         let settings = load(
             "ttl",
             "cache_ttl_secs = 30\n",
-            &[("SERPER_API_KEY", "test-key")],
+            &[
+                ("SERPER_API_KEY", "test-key"),
+                ("OWNSERP_CACHE_TTL_SECS", "99"),
+            ],
             Overrides {
                 cache_ttl_secs: None,
                 ..base_overrides()
@@ -258,6 +261,10 @@ mod tests {
         )
         .expect("settings");
         assert_eq!(settings.cache_ttl_secs(), 30);
+        assert_eq!(
+            settings.source("cache_ttl_secs"),
+            crate::config::SettingSource::Profile
+        );
     }
 
     #[test]

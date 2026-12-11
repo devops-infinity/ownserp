@@ -2,7 +2,7 @@
 
 Reference pages for configuring, calling, and running OwnSERP. `README.md` at the repository root covers the install and a first search.
 
-- [Configuration](configuration.md): every setting with its environment variable, profile key, flag, default, and bounds; the precedence order; the files and directories; the agent skill install and its switch; the token rules; the client address; outbound requests; and logging.
+- [Configuration](configuration.md): every setting with its environment variable where one exists, profile key, flag, default, and bounds; the precedence order; the files and directories; the agent skill install and its switch; the token rules; the client address; outbound requests; and logging.
 - [Tools](tools.md): one surface three ways (MCP, REST, and the command line), tasks and progress, the 19 tools with their prices and key arguments, the query-shaping arguments, `research`, the result shape and `fields`, the notes, the time window and link resolving, the budget rules, the prompts, and the skill.
 - [Operations](operations.md): running over stdio, HTTP, the container, and the MCPB bundle; the agent skill at startup; the routes, headers, and authentication; request limits, lockout, and the caller policy; the audit line; `/metrics`; readiness and shutdown; the ledger, its reservation file, and the ledger commands; the passage model that `research` uses; the bill of materials; direct access; and checking a deployment.
 - [Troubleshooting](troubleshooting.md): every error code with its cause and fix, every exit code, and the common symptoms.

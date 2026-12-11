@@ -2,6 +2,7 @@
 
 common_setup() {
 	REPO="$(cd "$BATS_TEST_DIRNAME/../.." && pwd)"
+	umask 022
 	export HOME="$BATS_TEST_TMPDIR/home"
 	mkdir -p "$HOME"
 	local variable_name

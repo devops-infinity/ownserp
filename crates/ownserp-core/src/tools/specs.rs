@@ -267,7 +267,7 @@ pub const SPECS: &[ToolSpec] = &[
         title: "Batch search",
         kind: ToolKind::Batch,
         endpoint: None,
-        description: "Run up to 100 queries against one search family in a single call. When the request carries a progressToken, the server sends one progress notification per finished query. Disabled until enable_batch = true is set in the profile or OWNSERP_ENABLE_BATCH=true in the environment, which the server and the command line both read; `ownserp serve --enable-batch` also turns it on for that server.",
+        description: "Run up to 100 queries against one search family in a single call. When the request carries a progressToken, the server sends one progress notification per finished query. Disabled until enable_batch = true is set in the profile, which the server and the command line both read; `ownserp serve --enable-batch` also turns it on for that server.",
         output_schema: output_schema::<BatchOutput>,
         example: r#"{"kind":"search","queries":[{"q":"apple inc"},{"q":"microsoft"}]}"#,
     },
@@ -387,17 +387,20 @@ mod tests {
     #[test]
     fn a_limit_below_a_tools_smallest_reservation_closes_that_tool() {
         let scratch = crate::scratch_dir::ScratchDir::new("specs-closed-by-limits");
-        let names = |env: &[(&str, &str)]| -> Vec<&'static str> {
-            let settings = crate::config::test_support::settings_in(&scratch, env, |o| o);
-            tools_closed_by_limits(&settings)
+        let settings_with = |profile: &str| {
+            std::fs::write(scratch.profile(), profile).expect("profile");
+            crate::config::test_support::settings_in(&scratch, &[], |o| o)
+        };
+        let names = |profile: &str| -> Vec<&'static str> {
+            tools_closed_by_limits(&settings_with(profile))
                 .into_iter()
                 .map(|(name, _)| name)
                 .collect()
         };
-        assert!(names(&[]).is_empty());
-        let ceiling = names(&[("OWNSERP_PER_CALL_CREDIT_CEILING", "5")]);
+        assert!(names("").is_empty());
+        let ceiling = names("per_call_credit_ceiling = 5\n");
         assert_eq!(ceiling, ["scrape"]);
-        let budget = names(&[("OWNSERP_SESSION_BUDGET_CREDITS", "2")]);
+        let budget = names("session_budget_credits = 2\n");
         assert!(
             budget.contains(&"maps") && budget.contains(&"lens"),
             "{budget:?}"
@@ -407,11 +410,7 @@ mod tests {
             !budget.contains(&"search") && !budget.contains(&"shopping"),
             "{budget:?}"
         );
-        let settings = crate::config::test_support::settings_in(
-            &scratch,
-            &[("OWNSERP_PER_CALL_CREDIT_CEILING", "0")],
-            |o| o,
-        );
+        let settings = settings_with("per_call_credit_ceiling = 0\n");
         assert!(
             tools_closed_by_limits(&settings)
                 .iter()

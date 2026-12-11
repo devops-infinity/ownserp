@@ -1401,22 +1401,22 @@ mod tests {
         upstream: &str,
         deadline_cap: Option<std::time::Duration>,
     ) -> Served {
-        served(label, upstream, deadline_cap, &[], true)
+        served(label, upstream, deadline_cap, "", true)
     }
 
     fn served(
         label: &str,
         upstream: &str,
         deadline_cap: Option<std::time::Duration>,
-        extra: &[(&str, &str)],
+        profile: &str,
         tokens: bool,
     ) -> Served {
         let scratch = ScratchDir::new(label);
+        std::fs::write(scratch.profile(), profile).expect("profile");
         let mut env = vec![("SERPER_API_KEY", "test-key")];
         if tokens {
             env.push(("OWNSERP_BEARER_TOKENS", NAMED_TOKEN));
         }
-        env.extend_from_slice(extra);
         let settings = test_settings(&scratch, &env, false);
         let context =
             crate::tools::ToolContext::with_base_url(settings.clone(), upstream).expect("context");
@@ -1759,11 +1759,7 @@ mod tests {
             "capabilities",
             "http://127.0.0.1:9",
             None,
-            &[
-                ("OWNSERP_SESSION_BUDGET_CREDITS", "500"),
-                ("OWNSERP_PER_CALL_CREDIT_CEILING", "20"),
-                ("OWNSERP_RATE_LIMIT_PER_MINUTE", "120"),
-            ],
+            "session_budget_credits = 500\nper_call_credit_ceiling = 20\nrate_limit_per_minute = 120\n",
             true,
         );
         let response = router
@@ -2231,7 +2227,7 @@ mod tests {
     async fn the_openapi_security_follows_the_running_auth_mode() {
         for (tokens, expected) in [(true, json!([{ "bearerAuth": [] }])), (false, json!([]))] {
             let Served { router, _scratch } =
-                served("openapi-auth", "http://127.0.0.1:9", None, &[], tokens);
+                served("openapi-auth", "http://127.0.0.1:9", None, "", tokens);
             let response = router
                 .oneshot(request("GET", OPENAPI_PATH, ""))
                 .await

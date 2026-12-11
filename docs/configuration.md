@@ -7,6 +7,7 @@ OwnSERP reads its settings from four places: command line flags, environment var
 - A flag wins over an environment variable.
 - An environment variable wins over the profile.
 - The profile wins over the default.
+- Only the values the process needs to start, reach Serper, or accept traffic have an environment variable: `SERPER_API_KEY`, `OWNSERP_PROFILE`, `OWNSERP_BIND`, `OWNSERP_LEDGER_DIR`, `OWNSERP_TOKEN_STORE`, `OWNSERP_BEARER_TOKENS`, `OWNSERP_BEARER_TOKEN_FILE`, and `OWNSERP_ALLOWED_HOSTS`. Every other setting comes from its profile key or its flag.
 - The API key has its own order: `SERPER_API_KEY` wins over the OS keychain. No flag takes the key.
 - The bearer tokens have their own order: a token file (from `--bearer-token-file`, then `OWNSERP_BEARER_TOKEN_FILE`) wins over `OWNSERP_BEARER_TOKENS`. When both are set, the variable is ignored and `config show` adds a note that says so.
 - An environment variable that is set but empty counts as unset.
@@ -16,7 +17,7 @@ OwnSERP reads its settings from four places: command line flags, environment var
 
 ## Settings
 
-Each entry lists the environment variable, the profile key, the flag, the default, and the bounds. A dash means that source does not exist for the setting.
+Each entry lists the environment variable where one exists, the profile key, the flag, the default, and the bounds.
 
 - profile: the path of the TOML profile file.
   - Environment variable: `OWNSERP_PROFILE`. Profile key: none. Flag: `--profile`.
@@ -26,7 +27,7 @@ Each entry lists the environment variable, the profile key, the flag, the defaul
   - Default: the key stored in the OS keychain by `ownserp config set-api-key`, under the service `ownserp` and the user `serper-api-key`.
   - Bounds: at most 512 ASCII characters, with no whitespace and no control character. A keychain key is trimmed, and a blank one counts as missing.
 - http: serve Streamable HTTP instead of stdio.
-  - Environment variable: none. Profile key: `http`. Flag: `--http`, or `--no-http` to serve stdio when the profile says `http = true`.
+  - Profile key: `http`. Flag: `--http`, or `--no-http` to serve stdio when the profile says `http = true`.
   - Default: `false`.
 - bind: the listen address in HTTP mode.
   - Environment variable: `OWNSERP_BIND`. Profile key: `bind`. Flag: `--bind`.
@@ -39,8 +40,8 @@ Each entry lists the environment variable, the profile key, the flag, the defaul
   - Environment variable: `OWNSERP_BEARER_TOKENS`. Profile key: none. Flag: none.
   - Default: none. See Bearer tokens below.
 - require_token: refuse to serve HTTP without a usable bearer token, on every bind.
-  - Environment variable: `OWNSERP_REQUIRE_TOKEN`. Profile key: `require_token`. Flag: none.
-  - Default: `true`. The variable takes `true` or `false`. `false` is the only way to run a loopback HTTP server without a token; see Bearer tokens below.
+  - Profile key: `require_token`. Flag: none.
+  - Default: `true`. It takes `true` or `false`. `false` is the only way to run a loopback HTTP server without a token; see Bearer tokens below.
 - token_store: the file that holds the hashes of the tokens `ownserp token create` made.
   - Environment variable: `OWNSERP_TOKEN_STORE`. Profile key: `token_store`. Flag: `--token-store`, on `serve`, `doctor`, and every `token` command.
   - Default: `tokens.json` in the config folder. It must be an absolute path. With no config folder and no setting there is no store, and `ownserp token create` refuses to run.
@@ -50,56 +51,54 @@ Each entry lists the environment variable, the profile key, the flag, the defaul
   - Bounds: each entry is a host or `host:port`. See Allowed hosts below.
   - An entry that is not a loopback name (`localhost`, an address in `127.0.0.0/8`, or `[::1]`) makes `serve --http` need a bearer token and `session_budget_credits`, even on a loopback bind.
 - rate_limit_per_minute: how many requests one HTTP caller may send a minute.
-  - Environment variable: `OWNSERP_RATE_LIMIT_PER_MINUTE`. Profile key: `rate_limit_per_minute`. Flag: none.
+  - Profile key: `rate_limit_per_minute`. Flag: none.
   - Default: `600`. Bounds: 0 to 100000, where `0` turns the limit off.
   - The caller is the bearer token name, or the client address when no token is set. A caller may send one tenth of the rate at once, at least 10, before the rate applies. A request over the rate is refused with `429` and `ownserp.rate_limited`, plus `Retry-After`. It covers REST and MCP over HTTP, not the open probes, `/metrics`, or stdio. A client that sends more than 10 requests a second, such as a tight loop over `usage`, can meet it; raise the value or set `0` for such a client.
 - pack: the Serper credit pack, used only for dollar figures.
-  - Environment variable: `OWNSERP_PACK`. Profile key: `pack`. Flag: `--pack`.
+  - Profile key: `pack`. Flag: `--pack`.
   - Default: `starter`.
   - Values: `starter` ($1.00 per 1,000 credits), `standard` ($0.75), `scale` ($0.50), `ultimate` ($0.30), and `custom` (no rate; set `usd_per_1k`).
 - usd_per_1k: the dollar price of 1,000 credits, which replaces the pack rate.
-  - Environment variable: `OWNSERP_USD_PER_1K`. Profile key: `usd_per_1k`. Flag: none.
+  - Profile key: `usd_per_1k`. Flag: none.
   - Default: unset, so the pack rate applies. With `custom` and no rate, dollar figures are left out.
   - Bounds: a finite number of 0 or more.
 - cache_ttl_secs: how long the response cache keeps an answer.
-  - Environment variable: `OWNSERP_CACHE_TTL_SECS`. Profile key: `cache_ttl_secs`. Flag: `--cache-ttl <SECONDS>`.
+  - Profile key: `cache_ttl_secs`. Flag: `--cache-ttl <SECONDS>`.
   - Default: `0`, which turns the cache off.
 - cache_max_bytes: the most memory the response cache uses.
-  - Environment variable: `OWNSERP_CACHE_MAX_BYTES`. Profile key: `cache_max_bytes`. Flag: none.
+  - Profile key: `cache_max_bytes`. Flag: none.
   - Default: `16777216` (16 MiB). Bounds: at most `1073741824` (1 GiB).
 - ledger_dir: the folder that holds the call ledger and the arguments key.
   - Environment variable: `OWNSERP_LEDGER_DIR`. Profile key: `ledger_dir`. Flag: `--ledger-dir`.
   - Default: `ledger` in the data folder (see Files and directories). Bounds: an absolute path.
 - per_call_credit_ceiling: the most credits one call may cost.
-  - Environment variable: `OWNSERP_PER_CALL_CREDIT_CEILING`. Profile key: `per_call_credit_ceiling`. Flag: none.
+  - Profile key: `per_call_credit_ceiling`. Flag: none.
   - Default: unset, so there is no ceiling. A call whose reservation is above the ceiling is refused with `ownserp.budget_refused` before anything is sent. The reservation is the worst price, so a `scrape` is checked at 10 credits although it usually costs 2.
   - It caps one call only, so it does not count as a spending cap: with no `session_budget_credits`, the uncapped warning below still appears.
   - It stays optional on every bind. When `serve --http` would reach beyond this machine (a bind beyond loopback or an outside allowed host) with `session_budget_credits` set and no ceiling, `ownserp doctor --http` lists a warning such as `bind <address> reaches beyond this machine and per_call_credit_ceiling is not set, so one call may spend the whole session budget`. The warning does not change the exit code.
 - session_budget_credits: the most credits the current ledger chain may hold.
-  - Environment variable: `OWNSERP_SESSION_BUDGET_CREDITS`. Profile key: `session_budget_credits`. Flag: none.
+  - Profile key: `session_budget_credits`. Flag: none.
   - Default: unset, so there is no budget. `docs/tools.md` explains how the budget counts.
   - Required for `serve --http` on a bind beyond loopback, the container image included, and on a loopback bind with an `allowed_hosts` entry that is not a loopback name. Without it the server refuses to start with `ownserp.config_error`, and `ownserp doctor --http` lists the same refusal as a problem and exits 1.
   - Elsewhere it stays optional. When it is not set, `ownserp doctor` lists the warning `spending is not capped; set session_budget_credits to cap what all callers spend together, because per_call_credit_ceiling alone caps only one call`, and `serve --http` logs it at startup. A `per_call_credit_ceiling` alone does not silence it. The warning does not change the exit code.
 - enable_batch: turn on the `batch` tool.
-  - Environment variable: `OWNSERP_ENABLE_BATCH`. Profile key: `enable_batch`. Flag: `--enable-batch`, or `--no-batch` to turn it off when the profile turns it on.
-  - Default: `false`. The variable takes `true` or `false`.
+  - Profile key: `enable_batch`. Flag: `--enable-batch`, or `--no-batch` to turn it off when the profile turns it on.
+  - Default: `false`. It takes `true` or `false`.
 - allowed_tools: the only tools the server lists and runs.
-  - Environment variable: `OWNSERP_ALLOWED_TOOLS`, a comma list such as `search,usage`. Profile key: `allowed_tools`, a list of strings. Flag: `--allowed-tools`, on `serve`.
+  - Profile key: `allowed_tools`, a list of strings. Flag: `--allowed-tools`, on `serve`, a comma list such as `search,usage`.
   - Default: unset, so every tool the other settings turn on is served.
   - Bounds: each entry is a tool name, matched exactly. Spaces around a name and repeated names are dropped. An unknown name, or a list with no name, is refused with `ownserp.config_error`.
   - A tool left out is missing from `tools/list`, `GET /v1/tools`, the OpenAPI document, the server instructions, and `ownserp tools`, and a call to it is refused with `ownserp.tool_disabled`, naming `allowed_tools`. `batch` still needs `enable_batch` too.
 - request_timeout_secs: the time one upstream attempt may take.
-  - Environment variable: `OWNSERP_REQUEST_TIMEOUT_SECS`. Profile key: `request_timeout_secs`. Flag: none.
+  - Profile key: `request_timeout_secs`. Flag: none.
   - Default: `30`. Bounds: 1 to 600. The `resolve` tool waits at least 90 seconds per attempt.
 - default_freshness: the time window `search`, `images`, and `videos` use when a call sets no `tbs`.
-  - Environment variable: `OWNSERP_DEFAULT_FRESHNESS`. Profile key: `default_freshness`. Flag: none.
+  - Profile key: `default_freshness`. Flag: none.
   - Default: `year`. Values: `hour`, `day`, `week`, `month`, `year`, or `all`, which sends no window.
 - auto_resolve_links: resolve the `https://www.google.com/goto` links in search results before the answer.
-  - Environment variable: `OWNSERP_AUTO_RESOLVE_LINKS`. Profile key: `auto_resolve_links`. Flag: none.
-  - Default: `true`. The variable takes `true` or `false`. A call can still send `resolveLinks: false`.
+  - Profile key: `auto_resolve_links`. Flag: none.
+  - Default: `true`. It takes `true` or `false`. A call can still send `resolveLinks: false`.
   - `batch` does not apply it: batch results keep Google redirect links, and `resolve` turns them into destinations.
-
-A boolean variable takes exactly `true` or `false`. Any other text, such as `1` or `TRUE`, is refused with `ownserp.config_error`.
 
 ## The profile file
 
@@ -203,12 +202,12 @@ On Windows the permissions and the owner are not checked, and a warning says so.
 `require_token` is `true` by default, so `serve --http` refuses to start on any bind, loopback included, when no token is usable: no active store token and no static token. The refusal reads:
 
 ```text
-configuration: require_token is on by default and no usable bearer token is configured; create one with ownserp token create <name>, or set OWNSERP_BEARER_TOKENS, OWNSERP_BEARER_TOKEN_FILE, or serve --bearer-token-file; to serve HTTP without a token on purpose, set OWNSERP_REQUIRE_TOKEN=false or require_token = false in the profile; the stdio transport needs no token
+configuration: require_token is on by default and no usable bearer token is configured; create one with ownserp token create <name>, or set OWNSERP_BEARER_TOKENS, OWNSERP_BEARER_TOKEN_FILE, or serve --bearer-token-file; to serve HTTP without a token on purpose, set require_token = false in the profile; the stdio transport needs no token
 ```
 
-When `OWNSERP_REQUIRE_TOKEN` or the profile set the value, the message starts with `OWNSERP_REQUIRE_TOKEN turns require_token on` or `require_token turns require_token on` instead.
+When the profile sets the value, the message starts with `require_token turns require_token on` instead.
 
-`OWNSERP_REQUIRE_TOKEN=false` or `require_token = false` is the only way to serve HTTP without a token. With it and no token, a loopback server runs open and logs `require_token is off and no bearer token is configured, so the HTTP server runs open; anything that can reach this port can spend credits`, and `ownserp doctor` warns too. As soon as a static token is set or the store holds any entry, the server checks tokens again, and it keeps checking them for as long as it runs, even after the store empties again. A store that holds only revoked or expired entries counts as an entry, so the server refuses every request instead of running open. A store file that exists but cannot be read also makes the server require a token, and it keeps requiring one until it restarts, even after the file is fixed or removed. A bind beyond loopback, or a loopback bind with an outside `allowed_hosts` entry, needs a token on every request even with `require_token = false`, also after the last store token is removed. The stdio transport never needs a token.
+`require_token = false` in the profile is the only way to serve HTTP without a token. With it and no token, a loopback server runs open and logs `require_token is off and no bearer token is configured, so the HTTP server runs open; anything that can reach this port can spend credits`, and `ownserp doctor` warns too. As soon as a static token is set or the store holds any entry, the server checks tokens again, and it keeps checking them for as long as it runs, even after the store empties again. A store that holds only revoked or expired entries counts as an entry, so the server refuses every request instead of running open. A store file that exists but cannot be read also makes the server require a token, and it keeps requiring one until it restarts, even after the file is fixed or removed. A bind beyond loopback, or a loopback bind with an outside `allowed_hosts` entry, needs a token on every request even with `require_token = false`, also after the last store token is removed. The stdio transport never needs a token.
 
 ## Allowed hosts
 
@@ -256,8 +255,8 @@ All logs go to standard error.
 - `SOURCE_DATE_EPOCH` takes whole seconds since 1970. `ownserp sbom` writes it as the timestamp of the bill of materials, so a repeat run writes the same file. A value that is not whole seconds, or that falls after the year 9999, is refused with exit code 2. Without it, or when it is empty, the current time is used.
 - `RTEN_NUM_THREADS` sets how many threads the passage model uses, from 1 to the number of logical cores. Without it, the model uses one thread per physical core. The `rten` library reads it once per process.
 - `OWNSERP_BEARER_TOKEN` is not read by the server. `ownserp mcp-config --url <URL>` writes it into a client entry as the place where the client keeps its token.
-- The old `OWN_SERPER_*` names, `SERPER_USD_PER_1K`, and every other removed variable are not read. When one is set, `serve`, the tool commands, `config`, `audit`, `token`, and `doctor` print one warning that names it and its new `OWNSERP_*` name, or says it was removed with no replacement. `SERPER_USD_PER_1K` is now `OWNSERP_USD_PER_1K`. The other old names are `OWN_SERPER_PROFILE`, `OWN_SERPER_BIND`, `OWN_SERPER_BEARER_TOKENS`, `OWN_SERPER_ALLOWED_HOSTS`, `OWN_SERPER_CACHE_TTL_SECS`, `OWN_SERPER_LEDGER_DIR`, `OWN_SERPER_PER_CALL_CREDIT_CEILING`, `OWN_SERPER_SESSION_BUDGET_CREDITS`, `OWN_SERPER_DEFAULT_FRESHNESS`, `OWN_SERPER_AUTO_RESOLVE_LINKS`, `OWN_SERPER_LOG_FORMAT`, and `OWN_SERPER_IN_CONTAINER`.
-- The scripts under `tools/` read their own variables: `OWNSERP_STRICT_GATE` (`tools/verify.sh`), `OWNSERP_INSTALL_DIR` and `OWNSERP_STALE_DAYS` (`tools/reinstall.sh` and `tools/install-local.sh`; `tools/release.sh` reads `OWNSERP_INSTALL_DIR` too), `OWNSERP_PROTOCOL_VERSION` (`tools/smoke.sh`), and `OWNSERP_ALLOW_PARTIAL` (`tools/release.sh`).
+- A removed variable is not read: the variables that a profile key or a flag replaced, and `OWNSERP_TRUSTED_PROXIES`. When one is set, `serve`, the tool commands, `config`, `audit`, `token`, and `doctor` print one warning line that names each one with its replacement, such as `ignored removed variables: OWNSERP_CACHE_TTL_SECS is now the cache_ttl_secs profile key, OWNSERP_USD_PER_1K is now the usd_per_1k profile key; move each value to the profile key or name shown, then unset the removed variables, because they have no effect`, or says it was removed with no replacement. `UPGRADING.md` lists every removed name with its profile key.
+- The scripts under `tools/` read their own variables: `OWNSERP_PROTOCOL_VERSION` (`tools/smoke.sh`) and `OWNSERP_ALLOW_PARTIAL` (`tools/release.sh`). The install folder, the stale build age, and the strict gate are flags: `--dir` on `tools/install-local.sh`, `tools/reinstall.sh`, and `tools/release.sh --package`, `--stale-days` on the first two, and `--strict` on `tools/verify.sh`.
 
 ## Check the resolved values
 

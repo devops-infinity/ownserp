@@ -157,7 +157,7 @@ fn every_knob_has_one_row() {
 }
 
 #[test]
-fn the_rate_limit_defaults_to_600_and_reads_the_variable_and_the_profile() {
+fn the_rate_limit_defaults_to_600_and_reads_the_profile() {
     let dir = ScratchDir::new("rate-limit");
     let default = strict(overrides(&dir, ""), &[]).expect("settings");
     assert_eq!(default.rate_limit_per_minute(), 600);
@@ -168,7 +168,7 @@ fn the_rate_limit_defaults_to_600_and_reads_the_variable_and_the_profile() {
     let rows = default.describe();
     let rate = row(&rows, "rate_limit_per_minute");
     assert_eq!(rate.value, "600");
-    assert_eq!(rate.env_var, Some("OWNSERP_RATE_LIMIT_PER_MINUTE"));
+    assert_eq!(rate.env_var, None);
     assert_eq!(rate.profile_key, Some("rate_limit_per_minute"));
     assert_eq!(rate.flag, None);
 
@@ -179,48 +179,33 @@ fn the_rate_limit_defaults_to_600_and_reads_the_variable_and_the_profile() {
         profiled.source("rate_limit_per_minute"),
         SettingSource::Profile
     );
-    let from_env = strict(
-        overrides(&dir, body),
-        &[("OWNSERP_RATE_LIMIT_PER_MINUTE", "0")],
-    )
-    .expect("settings");
-    assert_eq!(from_env.rate_limit_per_minute(), 0, "0 turns the limit off");
-    assert_eq!(
-        from_env.source("rate_limit_per_minute"),
-        SettingSource::Environment
-    );
-    let ceiling = strict(
-        overrides(&dir, ""),
-        &[("OWNSERP_RATE_LIMIT_PER_MINUTE", "100000")],
-    )
-    .expect("settings");
+    let off = strict(overrides(&dir, "rate_limit_per_minute = 0\n"), &[]).expect("settings");
+    assert_eq!(off.rate_limit_per_minute(), 0, "0 turns the limit off");
+    assert_eq!(off.source("rate_limit_per_minute"), SettingSource::Profile);
+    let ceiling =
+        strict(overrides(&dir, "rate_limit_per_minute = 100000\n"), &[]).expect("settings");
     assert_eq!(ceiling.rate_limit_per_minute(), 100_000);
 }
 
 #[test]
 fn a_rate_limit_outside_its_bounds_is_refused() {
     let dir = ScratchDir::new("rate-limit-bounds");
-    let error = strict(
-        overrides(&dir, ""),
-        &[("OWNSERP_RATE_LIMIT_PER_MINUTE", "100001")],
-    )
-    .expect_err("too high");
+    let error =
+        strict(overrides(&dir, "rate_limit_per_minute = 100001\n"), &[]).expect_err("too high");
     assert_eq!(
         error.to_string(),
-        "configuration: OWNSERP_RATE_LIMIT_PER_MINUTE is 100001; use 0 to 100000, where 0 turns the limit off"
+        "configuration: rate_limit_per_minute is 100001; use 0 to 100000, where 0 turns the limit off"
     );
     let error = strict(overrides(&dir, "rate_limit_per_minute = -1\n"), &[]).expect_err("negative");
     assert!(
         error.to_string().contains("rate_limit_per_minute"),
         "{error}"
     );
-    let (settings, problems) = tolerant(
-        overrides(&dir, ""),
-        &[("OWNSERP_RATE_LIMIT_PER_MINUTE", "often")],
-    );
+    let (settings, problems) =
+        tolerant(overrides(&dir, "rate_limit_per_minute = \"often\"\n"), &[]);
     assert_eq!(problems.len(), 1, "{problems:?}");
     assert!(
-        problems[0].contains("OWNSERP_RATE_LIMIT_PER_MINUTE"),
+        problems[0].contains(" in rate_limit_per_minute: "),
         "{problems:?}"
     );
     assert_eq!(settings.rate_limit_per_minute(), 600);
@@ -231,34 +216,31 @@ fn a_rate_limit_outside_its_bounds_is_refused() {
 }
 
 #[test]
-fn the_environment_ranks_between_the_flag_and_the_profile() {
-    let dir = ScratchDir::new("env-rank");
-    let body = "request_timeout_secs = 40\ncache_max_bytes = 1000\npack = \"standard\"\nenable_batch = false\n";
-    let env = [
-        ("SERPER_API_KEY", "test-key"),
-        ("OWNSERP_REQUEST_TIMEOUT_SECS", "45"),
-        ("OWNSERP_CACHE_MAX_BYTES", "2048"),
-        ("OWNSERP_PACK", "Ultimate"),
-        ("OWNSERP_ENABLE_BATCH", "true"),
-    ];
+fn the_flag_ranks_above_the_profile() {
+    let dir = ScratchDir::new("flag-rank");
+    let body = "request_timeout_secs = 45\ncache_max_bytes = 2048\ncache_ttl_secs = 60\npack = \"ultimate\"\nenable_batch = true\n";
+    let env = [("SERPER_API_KEY", "test-key")];
     let settings = strict(overrides(&dir, body), &env).expect("settings");
     assert_eq!(settings.request_timeout_secs(), 45);
     assert_eq!(settings.cache_max_bytes(), 2048);
+    assert_eq!(settings.cache_ttl_secs(), 60);
     assert_eq!(settings.pack(), PackTier::Ultimate);
     assert!(settings.enable_batch());
     for name in [
         "request_timeout_secs",
         "cache_max_bytes",
+        "cache_ttl_secs",
         "pack",
         "enable_batch",
     ] {
-        assert_eq!(settings.source(name), SettingSource::Environment, "{name}");
+        assert_eq!(settings.source(name), SettingSource::Profile, "{name}");
     }
     let flagged = strict(
         {
             let mut built = overrides(&dir, body);
             built.pack = Some(PackTier::Scale);
             built.enable_batch = Some(false);
+            built.cache_ttl_secs = Some(5);
             built
         },
         &env,
@@ -266,46 +248,46 @@ fn the_environment_ranks_between_the_flag_and_the_profile() {
     .expect("settings");
     assert_eq!(flagged.pack(), PackTier::Scale);
     assert!(!flagged.enable_batch());
-    let profiled =
-        strict(overrides(&dir, body), &[("SERPER_API_KEY", "test-key")]).expect("settings");
-    assert_eq!(profiled.request_timeout_secs(), 40);
-    assert_eq!(profiled.cache_max_bytes(), 1000);
-    assert_eq!(profiled.pack(), PackTier::Standard);
-    assert!(!profiled.enable_batch());
+    assert_eq!(flagged.cache_ttl_secs(), 5);
+    for name in ["pack", "enable_batch", "cache_ttl_secs"] {
+        assert_eq!(flagged.source(name), SettingSource::Flag, "{name}");
+    }
+    assert_eq!(flagged.request_timeout_secs(), 45);
+    assert_eq!(flagged.cache_max_bytes(), 2048);
+    let defaulted = strict(overrides(&dir, ""), &env).expect("settings");
+    assert_eq!(defaulted.request_timeout_secs(), 30);
+    assert_eq!(defaulted.pack(), PackTier::Starter);
+    assert!(!defaulted.enable_batch());
+    assert_eq!(defaulted.source("pack"), SettingSource::Default);
 }
 
 #[test]
-fn an_environment_value_follows_the_profile_bounds() {
+fn a_profile_value_outside_its_bounds_is_refused_by_its_key() {
     let dir = ScratchDir::new("bounds");
-    for (name, value, expected) in [
+    for (body, expected) in [
         (
-            "OWNSERP_REQUEST_TIMEOUT_SECS",
-            "0",
-            "OWNSERP_REQUEST_TIMEOUT_SECS is 0; use 1 to 600",
+            "request_timeout_secs = 0\n",
+            "configuration: request_timeout_secs is 0; use 1 to 600",
         ),
-        ("OWNSERP_REQUEST_TIMEOUT_SECS", "601", "use 1 to 600"),
+        ("request_timeout_secs = 601\n", "use 1 to 600"),
         (
-            "OWNSERP_REQUEST_TIMEOUT_SECS",
-            "soon",
-            "OWNSERP_REQUEST_TIMEOUT_SECS",
+            "request_timeout_secs = \"soon\"\n",
+            " in request_timeout_secs: ",
         ),
         (
-            "OWNSERP_CACHE_MAX_BYTES",
-            "1073741825",
-            "OWNSERP_CACHE_MAX_BYTES is 1073741825",
+            "cache_max_bytes = 1073741825\n",
+            "cache_max_bytes is 1073741825",
         ),
-        ("OWNSERP_PACK", "gold", "OWNSERP_PACK"),
-        ("OWNSERP_ENABLE_BATCH", "yes", "OWNSERP_ENABLE_BATCH"),
+        ("pack = \"gold\"\n", "unknown variant `gold`"),
+        ("enable_batch = \"yes\"\n", " in enable_batch: "),
+        (
+            "default_freshness = \"decade\"\n",
+            "decade is not hour, day, week, month, year, or all",
+        ),
     ] {
-        let error = strict(
-            overrides(&dir, ""),
-            &[("SERPER_API_KEY", "test-key"), (name, value)],
-        )
-        .expect_err("must fail");
-        assert!(
-            error.to_string().contains(expected),
-            "{name}={value}: {error}"
-        );
+        let error = strict(overrides(&dir, body), &[("SERPER_API_KEY", "test-key")])
+            .expect_err("must fail");
+        assert!(error.to_string().contains(expected), "{body}: {error}");
     }
 }
 
@@ -313,23 +295,22 @@ fn an_environment_value_follows_the_profile_bounds() {
 fn a_tolerant_load_collects_every_problem_and_keeps_the_rest() {
     let dir = ScratchDir::new("tolerant");
     let (settings, problems) = tolerant(
-        overrides(&dir, "cache_ttl_secs = 12\n"),
+        overrides(
+            &dir,
+            "cache_ttl_secs = 12\nrequest_timeout_secs = 0\nusd_per_1k = nan\ncache_max_bytes = 1073741825\nrate_limit_per_minute = 100001\n",
+        ),
         &[
             ("SERPER_API_KEY", "test-key"),
-            ("OWNSERP_REQUEST_TIMEOUT_SECS", "0"),
-            ("OWNSERP_USD_PER_1K", "NaN"),
-            ("OWNSERP_PACK", "gold"),
-            ("OWNSERP_DEFAULT_FRESHNESS", "decade"),
             ("OWNSERP_BEARER_TOKENS", "bare-secret-value"),
         ],
     );
     assert_eq!(problems.len(), 5, "{problems:?}");
     let joined = problems.join("\n");
     for expected in [
-        "OWNSERP_REQUEST_TIMEOUT_SECS",
+        "request_timeout_secs is 0; use 1 to 600",
         "USD rate",
-        "OWNSERP_PACK",
-        "OWNSERP_DEFAULT_FRESHNESS",
+        "cache_max_bytes is 1073741825",
+        "rate_limit_per_minute is 100001",
         "OWNSERP_BEARER_TOKENS entry 1 has no name",
     ] {
         assert!(joined.contains(expected), "{expected}: {joined}");
@@ -342,6 +323,13 @@ fn a_tolerant_load_collects_every_problem_and_keeps_the_rest() {
         settings.source("request_timeout_secs"),
         SettingSource::Fallback
     );
+    assert_eq!(settings.source("usd_per_1k"), SettingSource::Fallback);
+    assert_eq!(
+        row(&settings.describe(), "usd_per_1k").value,
+        "<unset; the starter pack rate $1.00 applies>"
+    );
+    assert_eq!(settings.cache_max_bytes(), 16 * 1024 * 1024);
+    assert_eq!(settings.rate_limit_per_minute(), 600);
     assert_eq!(settings.default_freshness(), Some(TimeFilter::Year));
     assert!(settings.bearer_tokens().is_empty());
 }
@@ -457,23 +445,22 @@ fn the_serve_checks_refuse_an_open_bind_a_short_token_and_a_missing_required_tok
     assert!(text.contains("require_token is on by default"), "{text}");
     assert!(text.contains("ownserp token create <name>"), "{text}");
 
+    let stdio = strict(base, &[("OWNSERP_BEARER_TOKENS", "ci:tiny-secret")]).expect("settings");
+    assert!(stdio.serve_refusals().is_empty());
+
     let loopback = strict(
         {
-            let mut overrides = base.clone();
+            let mut overrides =
+                overrides(&dir, &format!("{SPEND_CAP_PROFILE}require_token = false\n"));
             overrides.http = Some(true);
             overrides.bind = Some("[::1]:8777".to_owned());
             overrides
         },
-        &[
-            ("SERPER_API_KEY", "test-key"),
-            ("OWNSERP_REQUIRE_TOKEN", "false"),
-        ],
+        &[("SERPER_API_KEY", "test-key")],
     )
     .expect("settings");
+    assert!(!loopback.require_token());
     assert!(loopback.serve_refusals().is_empty());
-
-    let stdio = strict(base, &[("OWNSERP_BEARER_TOKENS", "ci:tiny-secret")]).expect("settings");
-    assert!(stdio.serve_refusals().is_empty());
 }
 
 #[test]
@@ -633,7 +620,7 @@ fn two_names_with_one_token_are_refused_without_echoing_it() {
 }
 
 #[test]
-fn require_token_reads_the_variable_and_the_profile_and_defaults_to_on() {
+fn require_token_reads_the_profile_and_defaults_to_on() {
     let dir = ScratchDir::new("require-token");
     let http = |body: &str| {
         let mut built = overrides(&dir, body);
@@ -655,37 +642,86 @@ fn require_token_reads_the_variable_and_the_profile_and_defaults_to_on() {
     assert!(!off.require_token());
     assert!(off.serve_refusals().is_empty());
 
-    let from_env = strict(
+    let ignored = strict(
         http("require_token = true\n"),
         &[("OWNSERP_REQUIRE_TOKEN", "false")],
     )
     .expect("settings");
-    assert!(!from_env.require_token());
-    assert_eq!(from_env.source("require_token"), SettingSource::Environment);
-    assert!(from_env.serve_refusals().is_empty());
-
-    let env_on = strict(http(""), &[("OWNSERP_REQUIRE_TOKEN", "true")]).expect("settings");
-    let refusal = env_on.serve_refusals()[0].to_string();
-    assert!(
-        refusal.contains("OWNSERP_REQUIRE_TOKEN turns require_token on"),
-        "{refusal}"
+    assert!(ignored.require_token());
+    assert_eq!(ignored.source("require_token"), SettingSource::Profile);
+    assert_eq!(ignored.serve_refusals().len(), 1);
+    assert_eq!(
+        ignored.removed_variables(),
+        vec![(
+            "OWNSERP_REQUIRE_TOKEN".to_owned(),
+            Some("the require_token profile key".to_owned())
+        )]
     );
-    assert_eq!(require_flag(&env_on.describe()), None);
-    let rows = env_on.describe();
+
+    assert_eq!(require_flag(&from_profile.describe()), None);
+    let rows = from_profile.describe();
     let require = row(&rows, "require_token");
     assert_eq!(require.value, "true");
-    assert_eq!(require.set_by, Some("OWNSERP_REQUIRE_TOKEN"));
+    assert_eq!(require.set_by, Some("require_token"));
+    assert_eq!(require.env_var, None);
     assert_eq!(require.profile_key, Some("require_token"));
 
-    let error = strict(http(""), &[("OWNSERP_REQUIRE_TOKEN", "sometimes")]).expect_err("bad");
-    assert!(
-        error.to_string().contains("OWNSERP_REQUIRE_TOKEN"),
-        "{error}"
-    );
+    let error = strict(http("require_token = \"sometimes\"\n"), &[]).expect_err("bad");
+    assert!(error.to_string().contains(" in require_token: "), "{error}");
 }
 
 fn require_flag(rows: &[SettingRow]) -> Option<&'static str> {
     row(rows, "require_token").flag
+}
+
+#[test]
+fn removed_tuning_variables_are_named_and_never_read() {
+    let dir = ScratchDir::new("removed-tuning");
+    let settings = strict(
+        overrides(&dir, "cache_ttl_secs = 30\n"),
+        &[
+            ("SERPER_API_KEY", "test-key"),
+            ("OWNSERP_CACHE_TTL_SECS", "900"),
+            ("OWNSERP_REQUEST_TIMEOUT_SECS", "soon"),
+        ],
+    )
+    .expect("settings");
+    assert_eq!(settings.cache_ttl_secs(), 30);
+    assert_eq!(settings.source("cache_ttl_secs"), SettingSource::Profile);
+    assert_eq!(settings.request_timeout_secs(), 30);
+    assert_eq!(
+        settings.source("request_timeout_secs"),
+        SettingSource::Default
+    );
+    assert_eq!(
+        settings.removed_variables(),
+        vec![
+            (
+                "OWNSERP_CACHE_TTL_SECS".to_owned(),
+                Some("the cache_ttl_secs profile key".to_owned())
+            ),
+            (
+                "OWNSERP_REQUEST_TIMEOUT_SECS".to_owned(),
+                Some("the request_timeout_secs profile key".to_owned())
+            ),
+        ]
+    );
+    let rows = settings.describe();
+    let ttl = row(&rows, "cache_ttl_secs");
+    assert_eq!(ttl.value, "30");
+    assert_eq!(ttl.set_by, Some("cache_ttl_secs"));
+    assert_eq!(ttl.env_var, None);
+    assert_eq!(row(&rows, "request_timeout_secs").env_var, None);
+    let defaulted = strict(
+        overrides(&dir, ""),
+        &[
+            ("SERPER_API_KEY", "test-key"),
+            ("OWNSERP_CACHE_TTL_SECS", "900"),
+        ],
+    )
+    .expect("settings");
+    assert_eq!(defaulted.cache_ttl_secs(), 0);
+    assert_eq!(defaulted.source("cache_ttl_secs"), SettingSource::Default);
 }
 
 #[test]
@@ -695,22 +731,19 @@ fn renamed_variables_are_named_and_never_read() {
         overrides(&dir, ""),
         &[
             ("SERPER_API_KEY", "test-key"),
-            ("OWN_SERPER_BIND", "0.0.0.0:9"),
-            ("OWN_SERPER_SESSION_BUDGET_CREDITS", "3"),
-            ("OWN_SERPER_STRICT_GATE", "1"),
+            ("OWNSERP_TRUSTED_PROXIES", "10.0.0.0/8"),
+            ("OWNSERP_SESSION_BUDGET_CREDITS", "3"),
+            ("OWNSERP_NOT_A_SETTING", "1"),
         ],
     )
     .expect("settings");
     assert_eq!(
         settings.removed_variables(),
         vec![
+            ("OWNSERP_TRUSTED_PROXIES".to_owned(), None),
             (
-                "OWN_SERPER_BIND".to_owned(),
-                Some("OWNSERP_BIND".to_owned())
-            ),
-            (
-                "OWN_SERPER_SESSION_BUDGET_CREDITS".to_owned(),
-                Some("OWNSERP_SESSION_BUDGET_CREDITS".to_owned())
+                "OWNSERP_SESSION_BUDGET_CREDITS".to_owned(),
+                Some("the session_budget_credits profile key".to_owned())
             ),
         ]
     );
@@ -1001,13 +1034,7 @@ fn every_token_set_meets_every_bind() {
                     TokenSet::FailedFile => write_private(&file, &format!("{TOKEN}\n"), 0o644),
                     TokenSet::None | TokenSet::Variable => {}
                 }
-                let mut env = vec![
-                    ("SERPER_API_KEY", "test-key"),
-                    (
-                        "OWNSERP_REQUIRE_TOKEN",
-                        if require { "true" } else { "false" },
-                    ),
-                ];
+                let mut env = vec![("SERPER_API_KEY", "test-key")];
                 if matches!(set, TokenSet::Variable | TokenSet::FileAndVariable) {
                     env.push((
                         "OWNSERP_BEARER_TOKENS",
@@ -1017,7 +1044,10 @@ fn every_token_set_meets_every_bind() {
                 let uses_file = !matches!(set, TokenSet::None | TokenSet::Variable);
                 let (settings, problems) = tolerant(
                     {
-                        let mut built = overrides(&dir, SPEND_CAP_PROFILE);
+                        let mut built = overrides(
+                            &dir,
+                            &format!("{SPEND_CAP_PROFILE}require_token = {require}\n"),
+                        );
                         built.http = Some(true);
                         built.bind = Some(bind.to_owned());
                         built.bearer_token_file = uses_file.then(|| file.clone());
@@ -1026,6 +1056,7 @@ fn every_token_set_meets_every_bind() {
                     &env,
                 );
                 let label = format!("{set:?} {bind} require={require}");
+                assert_eq!(settings.require_token(), require, "{label}");
                 assert_eq!(
                     problems.len(),
                     usize::from(set == TokenSet::FailedFile),
@@ -1110,30 +1141,36 @@ fn spend_cap_an_open_bind_without_a_budget_is_refused_with_every_way_to_set_one(
     let refusal = &refusals[0];
     for expected in [
         "bind 0.0.0.0:8777 reaches beyond this machine, so the server needs a spending cap",
-        "session_budget_credits",
-        "OWNSERP_SESSION_BUDGET_CREDITS",
-        "per_call_credit_ceiling",
-        "OWNSERP_PER_CALL_CREDIT_CEILING",
-        "profile key",
+        "set the session_budget_credits profile key to the most credits all callers may spend together",
+        "the per_call_credit_ceiling profile key to cap one call",
         "ownserp doctor --http --bind 0.0.0.0:8777",
         "a loopback bind such as 127.0.0.1:8777 may run uncapped with a warning",
     ] {
         assert!(refusal.contains(expected), "{expected}: {refusal}");
     }
     assert!(!refusal.contains("jjjjjjjj"), "{refusal}");
+    assert!(
+        !refusal.contains("OWNSERP_SESSION_BUDGET_CREDITS"),
+        "{refusal}"
+    );
+    assert!(
+        !refusal.contains("OWNSERP_PER_CALL_CREDIT_CEILING"),
+        "{refusal}"
+    );
 }
 
 #[test]
 fn spend_cap_an_open_bind_reports_every_problem_together() {
     let dir = ScratchDir::new("spend-cap-all");
     let settings = strict(
-        open_bind(&dir, ""),
-        &[
-            ("SERPER_API_KEY", "test-key"),
-            ("OWNSERP_PER_CALL_CREDIT_CEILING", "100"),
-        ],
+        open_bind(&dir, "per_call_credit_ceiling = 100\n"),
+        &[("SERPER_API_KEY", "test-key")],
     )
     .expect("settings");
+    assert_eq!(
+        row(&settings.describe(), "per_call_credit_ceiling").value,
+        "100"
+    );
     let refusals: Vec<String> = settings
         .serve_refusals()
         .iter()
@@ -1151,7 +1188,7 @@ fn spend_cap_an_open_bind_reports_every_problem_together() {
 }
 
 #[test]
-fn spend_cap_a_budget_from_any_source_lets_an_open_bind_serve() {
+fn spend_cap_a_budget_in_the_profile_lets_an_open_bind_serve() {
     let dir = ScratchDir::new("spend-cap-sources");
     let from_profile = strict(
         open_bind(&dir, SPEND_CAP_PROFILE),
@@ -1159,20 +1196,26 @@ fn spend_cap_a_budget_from_any_source_lets_an_open_bind_serve() {
     )
     .expect("settings");
     assert!(from_profile.serve_refusals().is_empty());
-    assert!(from_profile.per_call_ceiling_warning().is_some());
+    let warning = from_profile.per_call_ceiling_warning().expect("warning");
+    assert!(
+        warning.contains("set the per_call_credit_ceiling profile key"),
+        "{warning}"
+    );
 
-    let from_env = strict(
-        open_bind(&dir, ""),
-        &[
-            ("SERPER_API_KEY", "test-key"),
-            SPEND_CAP_TOKEN,
-            ("OWNSERP_SESSION_BUDGET_CREDITS", "500"),
-            ("OWNSERP_PER_CALL_CREDIT_CEILING", "100"),
-        ],
+    let with_ceiling = strict(
+        open_bind(
+            &dir,
+            "session_budget_credits = 500\nper_call_credit_ceiling = 100\n",
+        ),
+        &[("SERPER_API_KEY", "test-key"), SPEND_CAP_TOKEN],
     )
     .expect("settings");
-    assert!(from_env.serve_refusals().is_empty());
-    assert!(from_env.per_call_ceiling_warning().is_none());
+    assert!(with_ceiling.serve_refusals().is_empty());
+    assert!(with_ceiling.per_call_ceiling_warning().is_none());
+    assert_eq!(
+        row(&with_ceiling.describe(), "per_call_credit_ceiling").value,
+        "100"
+    );
 }
 
 #[test]
@@ -1217,15 +1260,15 @@ fn refusal_texts(settings: &Settings) -> Vec<String> {
 #[test]
 fn review_a_loopback_bind_with_an_outside_host_needs_a_token_and_a_budget() {
     let dir = ScratchDir::new("review-reach");
-    let loopback = || {
-        let mut built = overrides(&dir, "");
+    let loopback = |body: &str| {
+        let mut built = overrides(&dir, body);
         built.http = Some(true);
         built.bind = Some("127.0.0.1:8777".to_owned());
         built
     };
     let named = "OWNSERP_ALLOWED_HOSTS names the host search.example.com";
     let pairs = [("OWNSERP_ALLOWED_HOSTS", "localhost,search.example.com")];
-    let settings = strict(loopback(), &pairs).expect("settings");
+    let settings = strict(loopback(""), &pairs).expect("settings");
     let refusals = refusal_texts(&settings);
     assert_eq!(refusals.len(), 2, "{refusals:?}");
     assert!(
@@ -1243,15 +1286,14 @@ fn review_a_loopback_bind_with_an_outside_host_needs_a_token_and_a_budget() {
     );
     let mut ready = pairs.to_vec();
     ready.push(SPEND_CAP_TOKEN);
-    ready.push(("OWNSERP_SESSION_BUDGET_CREDITS", "500"));
-    let settings = strict(loopback(), &ready).expect("settings");
+    let settings = strict(loopback(SPEND_CAP_PROFILE), &ready).expect("settings");
     assert!(refusal_texts(&settings).is_empty());
     assert!(settings.per_call_ceiling_warning().is_some());
     let local_hosts = strict(
-        loopback(),
+        loopback("require_token = false\n"),
         &[
+            ("SERPER_API_KEY", "test-key"),
             ("OWNSERP_ALLOWED_HOSTS", "localhost:8777,127.0.0.1,[::1]"),
-            ("OWNSERP_REQUIRE_TOKEN", "false"),
         ],
     )
     .expect("settings");
@@ -1261,18 +1303,14 @@ fn review_a_loopback_bind_with_an_outside_host_needs_a_token_and_a_budget() {
 #[test]
 fn the_removed_trusted_proxies_setting_never_changes_the_access_rules() {
     let dir = ScratchDir::new("removed-proxies");
-    let loopback = || {
-        let mut built = overrides(&dir, "");
-        built.http = Some(true);
-        built.bind = Some("127.0.0.1:8777".to_owned());
-        built
-    };
     let settings = strict(
-        loopback(),
-        &[
-            ("OWNSERP_TRUSTED_PROXIES", "10.0.0.0/8"),
-            ("OWNSERP_REQUIRE_TOKEN", "false"),
-        ],
+        {
+            let mut built = overrides(&dir, "require_token = false\n");
+            built.http = Some(true);
+            built.bind = Some("127.0.0.1:8777".to_owned());
+            built
+        },
+        &[("OWNSERP_TRUSTED_PROXIES", "10.0.0.0/8")],
     )
     .expect("settings");
     assert!(refusal_texts(&settings).is_empty());
@@ -1383,11 +1421,12 @@ fn review_a_bearer_token_with_a_sequential_run_is_refused() {
 #[test]
 fn review_a_per_call_ceiling_alone_leaves_spending_uncapped() {
     let dir = ScratchDir::new("review-ceiling-only");
-    let ceiling_only = strict(
-        overrides(&dir, ""),
-        &[("OWNSERP_PER_CALL_CREDIT_CEILING", "10")],
-    )
-    .expect("settings");
+    let ceiling_only =
+        strict(overrides(&dir, "per_call_credit_ceiling = 10\n"), &[]).expect("settings");
+    assert_eq!(
+        row(&ceiling_only.describe(), "per_call_credit_ceiling").value,
+        "10"
+    );
     assert!(!ceiling_only.spending_is_capped());
     assert!(Settings::UNCAPPED_SPEND_WARNING.contains("session_budget_credits"));
     let budget = strict(overrides(&dir, SPEND_CAP_PROFILE), &[]).expect("settings");

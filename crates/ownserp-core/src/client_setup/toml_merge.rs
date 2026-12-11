@@ -294,7 +294,7 @@ mod tests {
             "url = \"http://old\"\n",
             "\n",
             "[mcp_servers.ownserp.env]\n",
-            "OWNSERP_PACK = \"starter\"\n",
+            "OWNSERP_LEDGER_DIR = \"/srv/ownserp/ledger\"\n",
             "\n",
             "[profile]\n",
             "name = \"x\"\n",
@@ -307,7 +307,10 @@ mod tests {
         assert_eq!(entry["command"].as_str(), Some("ownserp"));
         assert_eq!(entry["startup_timeout_sec"].as_integer(), Some(30));
         assert!(entry.get("url").is_none());
-        assert_eq!(entry["env"]["OWNSERP_PACK"].as_str(), Some("starter"));
+        assert_eq!(
+            entry["env"]["OWNSERP_LEDGER_DIR"].as_str(),
+            Some("/srv/ownserp/ledger")
+        );
         assert_eq!(document["profile"]["name"].as_str(), Some("x"));
         assert!(merged.starts_with("model = \"o4\"\n\n[mcp_servers.ownserp]\n"));
         assert_eq!(merge(Some(&merged)).expect("again"), merged);

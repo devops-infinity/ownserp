@@ -123,7 +123,7 @@ Each piece of work that runs outside a request, with what starts it and what sto
 
 ### Configuration
 
-`config/` resolves one value per setting. A flag wins over an environment variable, which wins over the profile, which wins over the default. `serve`, `config show`, and the tool commands refuse a bad value with `ownserp.config_error`. `doctor` loads the settings in tolerant mode: it lists each problem and shows the default with the source `default, after a problem`.
+`config/` resolves one value per setting. A flag wins over an environment variable, which wins over the profile, which wins over the default. Only the values the process needs to start, reach Serper, or accept traffic have an environment variable; every other setting comes from its profile key or its flag, and `REMOVED_VARIABLES` in `config/resolve.rs` names each variable that is no longer read so a warning can point at its replacement. `serve`, `config show`, and the tool commands refuse a bad value with `ownserp.config_error`. `doctor` loads the settings in tolerant mode: it lists each problem and shows the default with the source `default, after a problem`.
 
 ### Testing
 

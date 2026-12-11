@@ -7,8 +7,8 @@ source "$REPO/tools/lib.sh"
 require_bash 4.4
 shopt -s inherit_errexit
 
-INSTALL_DIR="${OWNSERP_INSTALL_DIR:-${HOME:+$HOME/.local/bin}}"
-STALE_DAYS="${OWNSERP_STALE_DAYS:-7}"
+INSTALL_DIR="${HOME:+$HOME/.local/bin}"
+STALE_DAYS=7
 BUILD_LIMIT_GB="$DEFAULT_BUILD_LIMIT_GB"
 CHECK_ONLY=0
 PRUNE_ONLY=0
@@ -59,10 +59,6 @@ completions and the manual page, and adds the MCP entry to the AI tools that
 miss it. A process started before the install keeps the old build, so restart
 it. ownserp doctor runs last. A setup that cannot finish is a warning, and the
 last line repeats the command that finishes it.
-
-Environment:
-  OWNSERP_INSTALL_DIR   same as --dir
-  OWNSERP_STALE_DAYS    same as --stale-days
 
 Example:
   tools/install-local.sh --gate

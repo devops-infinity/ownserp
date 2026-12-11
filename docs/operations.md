@@ -44,18 +44,21 @@ The image is `ghcr.io/devops-infinity/ownserp`. It runs `ownserp serve --http` a
 
 `/var/lib/ownserp` is a volume, so the ledger, its key, and the token store survive a new container. Mount a volume there; without one the token store is lost with the container. A health check reads `/readyz` every 30 seconds; it needs no token.
 
-The bind reaches beyond the container, so the server needs a bearer token, an allowed host list, and a session budget. The server speaks plain HTTP, so publish the port on loopback, as below, or on a private interface address that only trusted clients reach, such as `-p 10.0.0.5:8777:8777` with `OWNSERP_ALLOWED_HOSTS=10.0.0.5:8777`. Never publish it on a public interface. Without `OWNSERP_SESSION_BUDGET_CREDITS` the container refuses to start. Add `OWNSERP_PER_CALL_CREDIT_CEILING` to cap one call too:
+The bind reaches beyond the container, so the server needs a bearer token, an allowed host list, and a session budget. The server speaks plain HTTP, so publish the port on loopback, as below, or on a private interface address that only trusted clients reach, such as `-p 10.0.0.5:8777:8777` with `OWNSERP_ALLOWED_HOSTS=10.0.0.5:8777`. Never publish it on a public interface. Without the `session_budget_credits` profile key the container refuses to start, and `per_call_credit_ceiling` caps one call too. The second `docker run` below writes a profile with both onto the volume, owned by uid 10001, and the server reads it through `OWNSERP_PROFILE`:
 
 ```sh
 docker volume create ownserp-data
 docker run --rm -v ownserp-data:/var/lib/ownserp \
   ghcr.io/devops-infinity/ownserp:latest token create docker
+docker run --rm -v ownserp-data:/var/lib/ownserp --entrypoint sh \
+  ghcr.io/devops-infinity/ownserp:latest \
+  -c 'printf "session_budget_credits = 5000\nper_call_credit_ceiling = 100\n" > /var/lib/ownserp/profile.toml'
 docker run -d --name ownserp \
   -p 127.0.0.1:8777:8777 \
   -v ownserp-data:/var/lib/ownserp \
   -e SERPER_API_KEY \
   -e OWNSERP_ALLOWED_HOSTS=localhost,127.0.0.1 \
-  -e OWNSERP_SESSION_BUDGET_CREDITS=5000 \
+  -e OWNSERP_PROFILE=/var/lib/ownserp/profile.toml \
   ghcr.io/devops-infinity/ownserp:latest
 ```
 
@@ -298,14 +301,19 @@ The server speaks plain HTTP and has no TLS. Bearer tokens, queries, and results
 - Bind it to loopback, the default, when every client runs on the same machine.
 - Bind it to a private network address, such as a LAN or VPN interface, when clients run on other machines. Keep the port closed to the public internet with the host firewall.
 
+The profile holds the spending caps:
+
+```toml
+session_budget_credits = 5000
+per_call_credit_ceiling = 100
+```
+
 ```sh
-OWNSERP_SESSION_BUDGET_CREDITS=5000 \
-OWNSERP_PER_CALL_CREDIT_CEILING=100 \
 ownserp serve --http --bind 10.0.0.5:8777
 ```
 
 - The allowed host list built from that bind accepts `10.0.0.5` and `10.0.0.5:8777`. When clients use a hostname, list it and the address in `OWNSERP_ALLOWED_HOSTS`, such as `serp.internal.example,10.0.0.5`.
-- A bind beyond loopback brings callers from beyond this machine, so the server needs a bearer token and `OWNSERP_SESSION_BUDGET_CREDITS`. `OWNSERP_PER_CALL_CREDIT_CEILING` caps one call.
+- A bind beyond loopback brings callers from beyond this machine, so the server needs a bearer token and the `session_budget_credits` profile key. `per_call_credit_ceiling` caps one call.
 - The server takes its tokens from the store that `ownserp token create` fills; `--bearer-token-file` adds static tokens from a file.
 - A client connects to `http://10.0.0.5:8777/mcp` with `Authorization: Bearer <token>`.
 

@@ -158,13 +158,12 @@ fn a_disabled_batch_tool_exits_with_the_tool_disabled_code() {
 
 #[test]
 fn the_args_file_is_read_and_a_flag_beside_it_overrides_its_field() {
-    let (dir, profile) = scratch_with_profile("args-file");
+    let (dir, profile) = scratch_with_profile_text("args-file", "per_call_credit_ceiling = 0\n");
     let file = dir.join("args.json");
     std::fs::write(&file, r#"{"q":"rust","num":20}"#).expect("args file");
     let from_file = format!("@{}", file.display());
     let run = |extra: &[&str]| {
         isolated(&dir)
-            .env("OWNSERP_PER_CALL_CREDIT_CEILING", "0")
             .args(["images", "--args", from_file.as_str()])
             .args(extra)
             .args(profile_flags(&dir, &profile))
@@ -236,8 +235,8 @@ fn a_tool_help_ends_with_its_rest_route_and_mcp_tool() {
 }
 
 fn listed_tools(dir: &std::path::Path, profile: &std::path::Path, batch: bool) -> Vec<String> {
+    std::fs::write(profile, format!("enable_batch = {batch}\n")).expect("profile");
     let output = isolated(dir)
-        .env("OWNSERP_ENABLE_BATCH", if batch { "true" } else { "false" })
         .args(["tools", "--json", "--profile"])
         .arg(profile)
         .output()
@@ -352,9 +351,13 @@ fn profile_flags(dir: &std::path::Path, profile: &std::path::Path) -> [std::ffi:
 }
 
 fn scratch_with_profile(name: &str) -> (ScratchFolder, std::path::PathBuf) {
+    scratch_with_profile_text(name, "")
+}
+
+fn scratch_with_profile_text(name: &str, text: &str) -> (ScratchFolder, std::path::PathBuf) {
     let dir = scratch_folder("cli", name);
     let profile = dir.join("profile.toml");
-    std::fs::write(&profile, "").expect("profile");
+    std::fs::write(&profile, text).expect("profile");
     (dir, profile)
 }
 
@@ -366,12 +369,13 @@ fn parse_json(bytes: &[u8]) -> ownserp_core::serde_json::Value {
 
 #[test]
 fn doctor_lists_every_row_and_every_problem_then_exits_one() {
-    let (dir, profile) = scratch_with_profile("doctor-problems");
+    let (dir, profile) = scratch_with_profile_text(
+        "doctor-problems",
+        "request_timeout_secs = 0\nrate_limit_per_minute = 100001\n",
+    );
     let output = isolated(&dir)
         .args(["doctor"])
         .args(profile_flags(&dir, &profile))
-        .env("OWNSERP_REQUEST_TIMEOUT_SECS", "0")
-        .env("OWNSERP_PACK", "gold")
         .env("OWNSERP_BIND", "127.0.0.1:2222")
         .output()
         .expect("run");
@@ -381,8 +385,11 @@ fn doctor_lists_every_row_and_every_problem_then_exits_one() {
         text.contains("bind: 127.0.0.1:2222 (environment, OWNSERP_BIND)"),
         "{text}"
     );
-    assert!(text.contains("OWNSERP_REQUEST_TIMEOUT_SECS is 0"), "{text}");
-    assert!(text.contains("OWNSERP_PACK"), "{text}");
+    assert!(
+        text.contains("request_timeout_secs is 0; use 1 to 600"),
+        "{text}"
+    );
+    assert!(text.contains("rate_limit_per_minute is 100001"), "{text}");
     assert!(text.contains("problems: 2"), "{text}");
     assert!(
         text.contains("api_key: ****-key (environment, SERPER_API_KEY)"),
@@ -393,17 +400,22 @@ fn doctor_lists_every_row_and_every_problem_then_exits_one() {
 
 #[test]
 fn doctor_json_is_one_document_with_rows_problems_and_the_probe() {
-    let (dir, profile) = scratch_with_profile("doctor-json");
+    let (dir, profile) = scratch_with_profile_text("doctor-json", "enable_batch = \"maybe\"\n");
     let output = isolated(&dir)
         .args(["doctor", "--json"])
         .args(profile_flags(&dir, &profile))
-        .env("OWNSERP_ENABLE_BATCH", "maybe")
         .output()
         .expect("run");
     assert_eq!(output.status.code(), Some(1));
     let value = parse_json(&output.stdout);
     assert_eq!(value["ok"], false);
     assert_eq!(value["problems"].as_array().map(Vec::len), Some(1));
+    assert!(
+        value["problems"][0]
+            .as_str()
+            .is_some_and(|problem| problem.contains("in enable_batch")),
+        "{value}"
+    );
     assert_eq!(value["upstream"]["probed"], false);
     let rows = value["settings"].as_array().expect("rows");
     assert!(
@@ -424,7 +436,10 @@ fn doctor_previews_the_http_refusals() {
     let text = String::from_utf8(output.stdout).expect("utf8");
     assert!(text.contains("reaches beyond this machine"), "{text}");
     assert!(text.contains("needs a spending cap"), "{text}");
-    assert!(text.contains("OWNSERP_SESSION_BUDGET_CREDITS"), "{text}");
+    assert!(
+        text.contains("set the session_budget_credits profile key"),
+        "{text}"
+    );
     assert!(
         text.contains("http: true (flag, --http/--no-http)"),
         "{text}"
@@ -443,8 +458,14 @@ fn spend_cap_serve_refuses_an_open_bind_with_every_problem_in_one_error() {
     let text = String::from_utf8_lossy(&output.stderr).to_string();
     assert!(text.contains("needs a bearer token"), "{text}");
     assert!(text.contains("needs a spending cap"), "{text}");
-    assert!(text.contains("OWNSERP_SESSION_BUDGET_CREDITS"), "{text}");
-    assert!(text.contains("OWNSERP_PER_CALL_CREDIT_CEILING"), "{text}");
+    assert!(
+        text.contains("set the session_budget_credits profile key"),
+        "{text}"
+    );
+    assert!(
+        text.contains("the per_call_credit_ceiling profile key to cap one call"),
+        "{text}"
+    );
     assert!(
         text.contains("ownserp doctor --http --bind 0.0.0.0:0"),
         "{text}"
@@ -508,7 +529,7 @@ fn serve_refuses_to_start_without_a_token_by_default() {
     for expected in [
         "require_token is on by default and no usable bearer token is configured",
         "ownserp token create <name>",
-        "OWNSERP_REQUIRE_TOKEN=false",
+        "set require_token = false in the profile",
         "the stdio transport needs no token",
     ] {
         assert!(text.contains(expected), "{expected}: {text}");
@@ -769,17 +790,19 @@ fn audit_verify_json_reports_a_missing_named_ledger() {
 
 #[test]
 fn a_bad_setting_on_a_tool_command_exits_one() {
-    let (dir, profile) = scratch_with_profile("tool-config");
+    let (dir, profile) = scratch_with_profile_text("tool-config", "request_timeout_secs = 0\n");
     let output = isolated(&dir)
         .args(["search", "rust"])
         .args(profile_flags(&dir, &profile))
-        .env("OWNSERP_REQUEST_TIMEOUT_SECS", "0")
         .output()
         .expect("run");
     assert_eq!(output.status.code(), Some(1));
     assert!(output.stdout.is_empty());
     let text = String::from_utf8(output.stderr).expect("utf8");
-    assert!(text.contains("OWNSERP_REQUEST_TIMEOUT_SECS"), "{text}");
+    assert!(
+        text.contains("request_timeout_secs is 0; use 1 to 600"),
+        "{text}"
+    );
     assert!(text.contains("ownserp doctor"), "{text}");
 }
 
@@ -1135,18 +1158,25 @@ fn each_failure_class_exits_with_its_documented_code() {
     let usage = run_in(&dir, &profile, &["search", "rust", "--num", "many"]);
     assert_eq!(usage.status.code(), Some(2), "{}", text_of(&usage));
 
+    let bad_pack = dir.join("bad-pack.toml");
+    std::fs::write(&bad_pack, "pack = \"gold\"\n").expect("profile");
     let config = isolated(&dir)
-        .env("OWNSERP_PACK", "gold")
         .args(["search", "rust"])
-        .args(profile_flags(&dir, &profile))
+        .args(profile_flags(&dir, &bad_pack))
         .output()
         .expect("run");
     assert_eq!(config.status.code(), Some(1), "{}", text_of(&config));
+    assert!(
+        text_of(&config).contains("unknown variant `gold`"),
+        "{}",
+        text_of(&config)
+    );
 
+    let zero_ceiling = dir.join("zero-ceiling.toml");
+    std::fs::write(&zero_ceiling, "per_call_credit_ceiling = 0\n").expect("profile");
     let refused = isolated(&dir)
-        .env("OWNSERP_PER_CALL_CREDIT_CEILING", "0")
         .args(["search", "rust"])
-        .args(profile_flags(&dir, &profile))
+        .args(profile_flags(&dir, &zero_ceiling))
         .output()
         .expect("run");
     assert_eq!(refused.status.code(), Some(4), "{}", text_of(&refused));
@@ -1192,19 +1222,21 @@ fn every_command_that_reads_settings_warns_about_a_removed_variable_once() {
         vec!["config", "show"],
     ] {
         let output = isolated(&dir)
-            .env("OWN_SERPER_BIND", "0.0.0.0:1")
+            .env("OWNSERP_CACHE_TTL_SECS", "900")
             .args(&words)
             .output()
             .expect("run");
         let stderr = String::from_utf8_lossy(&output.stderr).to_string();
         let warnings = stderr
             .lines()
-            .filter(|line| line.contains("OWN_SERPER_BIND is now OWNSERP_BIND"))
+            .filter(|line| {
+                line.contains("OWNSERP_CACHE_TTL_SECS is now the cache_ttl_secs profile key")
+            })
             .count();
         assert_eq!(warnings, 1, "{words:?}: {stderr}");
     }
     let quiet = isolated(&dir)
-        .env("OWN_SERPER_BIND", "0.0.0.0:1")
+        .env("OWNSERP_CACHE_TTL_SECS", "900")
         .args(["completions", "bash"])
         .output()
         .expect("run");
@@ -1216,40 +1248,51 @@ fn every_command_that_reads_settings_warns_about_a_removed_variable_once() {
 
 #[test]
 fn removed_variables_draw_one_warning_line_and_change_nothing() {
-    let (dir, profile) = scratch_with_profile("journey-renamed");
+    let (dir, profile) =
+        scratch_with_profile_text("journey-renamed", "per_call_credit_ceiling = 0\n");
     let tool = isolated(&dir)
-        .env("OWN_SERPER_LEDGER_DIR", "/elsewhere")
-        .env("OWN_SERPER_BIND", "0.0.0.0:1")
+        .env("OWNSERP_DEFAULT_FRESHNESS", "/elsewhere")
+        .env("OWNSERP_CACHE_TTL_SECS", "900")
         .env("OWNSERP_TRUSTED_PROXIES", "10.0.0.0/8")
-        .env("OWNSERP_PER_CALL_CREDIT_CEILING", "0")
+        .env("OWNSERP_PER_CALL_CREDIT_CEILING", "500")
         .args(["search", "rust"])
         .args(profile_flags(&dir, &profile))
         .output()
         .expect("run");
     assert_eq!(tool.status.code(), Some(4), "{}", text_of(&tool));
     let stderr = String::from_utf8_lossy(&tool.stderr).to_string();
+    assert!(
+        stderr.contains("1 credits is above the per-call ceiling of 0"),
+        "{stderr}"
+    );
     let warnings: Vec<&str> = stderr
         .lines()
         .filter(|line| line.contains("ignored removed variables"))
         .collect();
     assert_eq!(warnings.len(), 1, "{stderr}");
     assert!(
-        warnings[0].contains("OWN_SERPER_BIND is now OWNSERP_BIND"),
+        warnings[0].contains("OWNSERP_CACHE_TTL_SECS is now the cache_ttl_secs profile key"),
         "{stderr}"
     );
     assert!(
-        warnings[0].contains("OWN_SERPER_LEDGER_DIR is now OWNSERP_LEDGER_DIR"),
+        warnings[0].contains("OWNSERP_DEFAULT_FRESHNESS is now the default_freshness profile key"),
         "{stderr}"
     );
     assert!(
         warnings[0].contains("OWNSERP_TRUSTED_PROXIES is removed with no replacement"),
         "{stderr}"
     );
+    assert!(
+        warnings[0].contains(
+            "OWNSERP_PER_CALL_CREDIT_CEILING is now the per_call_credit_ceiling profile key"
+        ),
+        "{stderr}"
+    );
     assert!(!warnings[0].contains("10.0.0.0/8"), "{stderr}");
     assert!(!warnings[0].contains("/elsewhere"), "{stderr}");
 
     let serve = isolated(&dir)
-        .env("OWN_SERPER_PROFILE", "/elsewhere/profile.toml")
+        .env("OWNSERP_REQUIRE_TOKEN", "false")
         .args(["serve", "--http"])
         .args(profile_flags(&dir, &profile))
         .output()
@@ -1257,22 +1300,60 @@ fn removed_variables_draw_one_warning_line_and_change_nothing() {
     assert_eq!(serve.status.code(), Some(1), "{}", text_of(&serve));
     assert!(
         String::from_utf8_lossy(&serve.stderr)
-            .contains("OWN_SERPER_PROFILE is now OWNSERP_PROFILE"),
+            .contains("OWNSERP_REQUIRE_TOKEN is now the require_token profile key"),
         "{}",
         text_of(&serve)
     );
 
+    let doctor_profile = dir.join("doctor-profile.toml");
+    std::fs::write(
+        &doctor_profile,
+        "session_budget_credits = 50\nrequest_timeout_secs = 0\n",
+    )
+    .expect("profile");
     let doctor = isolated(&dir)
-        .env("OWN_SERPER_BIND", "0.0.0.0:1")
-        .env("OWNSERP_SESSION_BUDGET_CREDITS", "50")
-        .args(["doctor", "--json"])
-        .args(profile_flags(&dir, &profile))
+        .env("OWNSERP_CACHE_TTL_SECS", "900")
+        .env("OWNSERP_SESSION_BUDGET_CREDITS", "0")
         .env("OWNSERP_PACK", "gold")
+        .args(["doctor", "--json"])
+        .args(profile_flags(&dir, &doctor_profile))
         .output()
         .expect("run");
     let value = parse_json(&doctor.stdout);
-    assert_eq!(value["problems"].as_array().map(Vec::len), Some(1));
-    assert_eq!(value["warnings"].as_array().map(Vec::len), Some(1));
+    assert_eq!(
+        value["problems"].as_array().map(Vec::len),
+        Some(1),
+        "{value}"
+    );
+    assert!(
+        value["problems"][0]
+            .as_str()
+            .is_some_and(|problem| problem.contains("request_timeout_secs is 0")),
+        "{value}"
+    );
+    assert_eq!(
+        value["warnings"].as_array().map(Vec::len),
+        Some(1),
+        "{value}"
+    );
+    let warning = value["warnings"][0].as_str().expect("warning");
+    assert!(
+        warning.contains("OWNSERP_PACK is now the pack profile key"),
+        "{warning}"
+    );
+    assert!(
+        warning.contains(
+            "OWNSERP_SESSION_BUDGET_CREDITS is now the session_budget_credits profile key"
+        ),
+        "{warning}"
+    );
+    let rows = value["settings"].as_array().expect("rows");
+    let budget = rows
+        .iter()
+        .find(|row| row["name"] == "session_budget_credits")
+        .expect("budget row");
+    assert_eq!(budget["value"], "50", "{budget}");
+    assert_eq!(budget["source"], "profile", "{budget}");
 }
 
 #[test]
@@ -1680,10 +1761,10 @@ fn passage_model_status_a_dry_run_sync_and_doctor_name_the_folder_and_download_n
     assert!(text.contains("dry run: nothing was downloaded"), "{text}");
     assert!(!folder.exists(), "a dry run creates nothing");
 
+    std::fs::write(&profile, "enable_batch = \"maybe\"\n").expect("profile");
     let doctor = isolated(&dir)
         .args(["doctor", "--json"])
         .args(profile_flags(&dir, &profile))
-        .env("OWNSERP_ENABLE_BATCH", "maybe")
         .output()
         .expect("run");
     let value = parse_json(&doctor.stdout);

@@ -15,9 +15,6 @@ COVERAGE_FLOOR=80
 SHELL_TEST_JOBS=4
 CHECK_OUTPUT=""
 FAILED_LOG="$REPO/target/verify-failed.log"
-if [[ "${OWNSERP_STRICT_GATE:-0}" == "1" ]]; then
-	STRICT=1
-fi
 
 usage() {
 	cat <<'USAGE'
@@ -48,9 +45,6 @@ checks, the secret scans, the advisories, and the semver check run every time.
                           build data limit in GB before cargo clean (default 200,
                           off to disable)
   -h, --help              show this
-
-Environment:
-  OWNSERP_STRICT_GATE=1  the same as --strict; tools/release.sh sets it
 
 A failing step prints its last 40 lines and keeps the full output in
 target/verify-failed.log. Every run removes the earlier pass record and the
@@ -268,6 +262,7 @@ JQ_REPORT="$(jq --version 2>&1 </dev/null || true)"
 require_minimum_version jq "$JQ_REPORT"
 
 export CARGO_INCREMENTAL=0
+umask 022
 trim_build_artifacts "$REPO" "$BUILD_LIMIT_GB"
 VERSION="$(workspace_version "$REPO")"
 MSRV="$(workspace_rust_version "$REPO")"
