@@ -487,7 +487,7 @@ fn insert_operations_paths(paths: &mut Map<String, Value>) {
             "content": { "application/json": { "schema": { "type": "object" } } },
         }),
     );
-    for status in [401, 403, 405] {
+    for status in [401, 403, 405, 429] {
         metrics.insert(status.to_string(), status_response(status));
     }
     paths.insert(

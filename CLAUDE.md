@@ -25,7 +25,7 @@ That script is the gate. A change is ready only when it passes. The cheap checks
 - the version stamps in the manifests
 - `python3 tools/check-suppressions.py`, which checks the recheck dates in `deny.toml` against `.cargo/audit.toml`
 - `cargo machete`
-- two Gitleaks scans with `--redact --verbose`: the tree and the commit history
+- two Gitleaks scans with `--redact --verbose`: the tree, with `.gitleaks-tree.toml`, which skips `target/` and `dist/`, and the commit history, with `.gitleaks.toml`, which skips neither, as the pre-commit hook does
 - `cargo audit --deny warnings` and `cargo deny check`
 
 Then the cargo steps run:

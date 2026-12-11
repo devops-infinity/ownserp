@@ -58,6 +58,21 @@ pub(crate) fn open_read_no_follow(path: &Path) -> std::io::Result<File> {
     options.open(path)
 }
 
+pub(crate) fn open_regular_no_follow(path: &Path) -> std::io::Result<File> {
+    let refusal = |reason: &str| std::io::Error::new(std::io::ErrorKind::InvalidInput, reason);
+    let handle = open_read_no_follow(path).map_err(|error| {
+        if std::fs::symlink_metadata(path).is_ok_and(|found| found.file_type().is_symlink()) {
+            refusal("it is a symbolic link, which ownserp does not follow")
+        } else {
+            error
+        }
+    })?;
+    if !handle.metadata()?.is_file() {
+        return Err(refusal("it is not a regular file"));
+    }
+    Ok(handle)
+}
+
 fn open_private(path: &Path, options: &mut OpenOptions) -> std::io::Result<File> {
     #[cfg(unix)]
     {

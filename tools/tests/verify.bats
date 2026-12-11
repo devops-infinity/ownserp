@@ -274,7 +274,7 @@ line_of() {
 	fake_gate_tools
 	run gate "$repository"
 	[ "$status" -eq 0 ]
-	grep -q '^gitleaks dir \. --redact --verbose --exit-code 1 --config .gitleaks.toml$' "$GATE_LOG"
+	grep -q '^gitleaks dir \. --redact --verbose --exit-code 1 --config \.gitleaks-tree\.toml$' "$GATE_LOG"
 	grep -q '^gitleaks git --redact --verbose --exit-code 1 --config .gitleaks.toml$' "$GATE_LOG"
 	run grep -q '^gitleaks detect ' "$GATE_LOG"
 	[ "$status" -ne 0 ]

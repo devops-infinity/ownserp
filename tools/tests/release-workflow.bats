@@ -123,8 +123,15 @@ tag_check_repository() {
 	TAG_WORK="$BATS_TEST_TMPDIR/tag-work"
 	mkdir -p "$TAG_WORK"
 	printf 'one\n' >"$TAG_WORK/file"
+	command -v ssh-keygen >/dev/null || skip "ssh-keygen is not installed"
+	ssh-keygen -q -t ed25519 -N "" -C "" -f "$BATS_TEST_TMPDIR/tag-key"
+	printf 't@example.test namespaces="git" %s\n' "$(cut -d' ' -f1,2 "$BATS_TEST_TMPDIR/tag-key.pub")" >"$TAG_WORK/allowed_signers"
 	commit_all "$TAG_WORK"
 	git -C "$TAG_WORK" update-ref refs/remotes/origin/main HEAD
+}
+
+signed_tag() {
+	tag_git -c gpg.format=ssh -c user.signingkey="$BATS_TEST_TMPDIR/tag-key" tag -s "$1" -m "OwnSERP ${1#v}"
 }
 
 tag_git() {
@@ -140,14 +147,29 @@ tag_check_run() {
 	TAG="$1" GITHUB_OUTPUT="$GITHUB_OUTPUT" run bash -c 'cd "$1" && bash -e "$2"' _ "$TAG_WORK" "$script"
 }
 
-@test "the tag check runs before every build and passes an annotated tag on main" {
+@test "the tag check runs before every build and passes a signed tag on main" {
 	[ "$(grep -n -m 1 '^  verify-tag:$' "$REPO/$WORKFLOW_FILE" | cut -d: -f1)" -lt "$(grep -n -m 1 '^  build:$' "$REPO/$WORKFLOW_FILE" | cut -d: -f1)" ]
 	grep -qx '          fetch-depth: 0' "$REPO/$WORKFLOW_FILE"
 	tag_check_repository
-	tag_git tag -a v1.2.3 -m "OwnSERP 1.2.3"
+	signed_tag v1.2.3
 	tag_check_run v1.2.3
 	[ "$status" -eq 0 ]
 	[ "$(<"$GITHUB_OUTPUT")" = "commit=$(git -C "$TAG_WORK" rev-parse HEAD)" ]
+}
+
+@test "the tag check refuses a tag that no key in allowed_signers signed" {
+	tag_check_repository
+	tag_git tag -a v1.2.3 -m "OwnSERP 1.2.3"
+	tag_check_run v1.2.3
+	[ "$status" -eq 1 ]
+	[[ "$output" == *"::error::tag v1.2.3 is not signed by a key in allowed_signers"* ]]
+	[ ! -s "$GITHUB_OUTPUT" ]
+	ssh-keygen -q -t ed25519 -N "" -C "" -f "$BATS_TEST_TMPDIR/other-key"
+	tag_git tag -d v1.2.3 >/dev/null
+	tag_git -c gpg.format=ssh -c user.signingkey="$BATS_TEST_TMPDIR/other-key" tag -s v1.2.3 -m "OwnSERP 1.2.3"
+	tag_check_run v1.2.3
+	[ "$status" -eq 1 ]
+	[[ "$output" == *"::error::tag v1.2.3 is not signed by a key in allowed_signers"* ]]
 }
 
 @test "the tag check refuses a lightweight tag" {

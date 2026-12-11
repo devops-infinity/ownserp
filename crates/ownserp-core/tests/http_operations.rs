@@ -105,7 +105,7 @@ async fn metrics_report_routes_status_classes_and_the_ledger() {
 }
 
 #[tokio::test]
-async fn a_locked_address_still_admits_a_valid_token_and_refuses_the_rest() {
+async fn a_locked_address_cannot_test_a_static_token_until_the_lock_ends() {
     let server = start("lockout-valid-token", false, env_lookup(&[named_tokens()])).await;
     let port = server.port;
     let wrong = [("Authorization", "Bearer wrong")];
@@ -124,8 +124,9 @@ async fn a_locked_address_still_admits_a_valid_token_and_refuses_the_rest() {
                 .and_then(|value| value.parse().ok()),
             "the body and the header name one wait"
         );
-        let admitted = get(port, "/v1/usage", &[("Authorization", &ci)]).await;
-        assert_eq!(admitted.status, 200, "{}", admitted.text());
+        let valid = get(port, "/v1/usage", &[("Authorization", &ci)]).await;
+        assert_eq!(valid.status, 429, "{}", valid.text());
+        assert_eq!(valid.json()["code"], "ownserp.auth_rate_limited");
     }
     assert_eq!(get(port, "/v1/usage", &[]).await.status, 429);
 }

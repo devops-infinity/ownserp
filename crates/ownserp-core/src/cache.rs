@@ -19,6 +19,11 @@ pub(crate) struct CachedBody {
     pub(crate) bytes: usize,
 }
 
+pub(crate) fn cache_key(tool: &str, args_hash: &str) -> String {
+    let caller = crate::caller_policy::scoped_caller().unwrap_or_default();
+    format!("{caller}:{tool}:{args_hash}")
+}
+
 type FlightAnswer = Option<CachedBody>;
 type Flights = HashMap<String, watch::Sender<FlightAnswer>>;
 

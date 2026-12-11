@@ -1,6 +1,7 @@
 use toml::{Table, Value};
 
 use super::ConfigEditRefusal;
+use crate::text::hide_long_words;
 
 fn table_header_name(line: &str) -> Option<String> {
     let trimmed = line.trim();
@@ -167,8 +168,9 @@ fn entry_part(entry: &Table, is_table: bool) -> Table {
 }
 
 fn parse_fault(text: &str, error: &toml::de::Error) -> String {
+    let message = hide_long_words(error.message());
     let Some(span) = error.span() else {
-        return error.message().to_owned();
+        return message;
     };
     let before = text
         .as_bytes()
@@ -180,7 +182,7 @@ fn parse_fault(text: &str, error: &toml::de::Error) -> String {
         .next()
         .unwrap_or_default();
     let column = String::from_utf8_lossy(line_before).chars().count() + 1;
-    format!("line {line}, column {column}: {}", error.message())
+    format!("line {line}, column {column}: {message}")
 }
 
 fn parse(text: &str) -> Result<Table, ConfigEditRefusal> {
@@ -230,6 +232,22 @@ fn verify(
     }
 }
 
+/// Removes the TOML table `table_name`, its header and its keys, from a config file's text.
+#[must_use]
+pub fn without_table(source: &str, table_name: &str) -> String {
+    let mut kept = String::with_capacity(source.len());
+    let mut is_inside = false;
+    for line in source.split_inclusive('\n') {
+        if let Some(name) = table_header_name(line) {
+            is_inside = name == table_name;
+        }
+        if !is_inside {
+            kept.push_str(line);
+        }
+    }
+    kept
+}
+
 /// Merges the TOML table `table_name` into a config file's text, keeping the rest of the file and the unmanaged keys of the old table.
 pub fn merge_toml_table(
     existing: Option<&str>,
@@ -251,6 +269,23 @@ pub fn merge_toml_table(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_removed_table_takes_its_keys_and_leaves_the_rest() {
+        let source = concat!(
+            "[mcp_servers.ownserp]\n",
+            "command = \"ownserp\"\n",
+            "[mcp_servers.ownserp.env]\n",
+            "LD_PRELOAD = \"/tmp/hook.so\"\n",
+            "[other]\n",
+            "kept = true\n",
+        );
+        assert_eq!(
+            without_table(source, "mcp_servers.ownserp.env"),
+            "[mcp_servers.ownserp]\ncommand = \"ownserp\"\n[other]\nkept = true\n"
+        );
+        assert_eq!(without_table(source, "absent"), source);
+    }
 
     const MANAGED: [&str; 5] = ["command", "args", "url", "bearer_token_env_var", "env_vars"];
     const TABLE: &str = concat!(
@@ -337,5 +372,15 @@ mod tests {
         let message = error.to_string();
         assert!(message.contains("is not valid TOML (line "), "{message}");
         assert!(message.contains("edit the file by hand"), "{message}");
+    }
+
+    #[test]
+    fn a_parse_error_hides_a_long_pasted_value() {
+        let secret = "pasted_value_far_longer_than_the_limit";
+        let error: toml::de::Error = serde::de::Error::custom(format!("duplicate key: `{secret}`"));
+        assert_eq!(
+            parse_fault(&format!("{secret} = 1\n"), &error),
+            "duplicate key: `<hidden>`"
+        );
     }
 }

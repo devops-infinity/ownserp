@@ -12,3 +12,5 @@ __pycache__/
 *.tokens
 .npmrc
 *.profraw
+.cargo/credentials.toml
+.cargo/credentials

@@ -2,6 +2,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use serde_json::{Map, Value};
 
+use super::{is_blocked_link, is_link_key};
 use crate::text::{cap, sanitize};
 
 type Node = Map<String, Value>;
@@ -240,7 +241,8 @@ impl<'a> Graph<'a> {
             if name.is_empty() || out.contains_key(&name) {
                 continue;
             }
-            if let Some(cleaned) = self.clean(value, depth.saturating_add(1)) {
+            let cleaned = self.clean(value, depth.saturating_add(1));
+            if let Some(cleaned) = cleaned.and_then(|cleaned| safe_links(&name, cleaned)) {
                 out.insert(name, cleaned);
             }
         }
@@ -307,6 +309,26 @@ fn list_item_name(map: &Node) -> Option<String> {
         })
         .or_else(|| item.and_then(Value::as_str))
         .and_then(|name| clean_text(name, MAX_TEXT_CHARS))
+}
+
+fn safe_links(key: &str, value: Value) -> Option<Value> {
+    if !is_link_key(key) {
+        return Some(value);
+    }
+    if is_blocked_link(&value, None) {
+        return None;
+    }
+    match value {
+        Value::Array(mut items) => {
+            items.retain(|item| !is_blocked_link(item, None));
+            if items.len() > 1 {
+                Some(Value::Array(items))
+            } else {
+                items.pop()
+            }
+        }
+        other => Some(other),
+    }
 }
 
 fn inlined(node: Map<String, Value>) -> Value {
@@ -798,5 +820,33 @@ mod tests {
         assert_eq!(ranked.words("keywords"), ["rust", "async"]);
         assert_eq!(ranked.primary_type().as_deref(), Some("BlogPosting"));
         assert!(Ranked::new(None).texts("datePublished").is_empty());
+    }
+
+    #[test]
+    fn image_and_video_links_with_unsafe_schemes_leave_the_data() {
+        let jsonld = json!({
+            "@type": "VideoObject",
+            "name": "Clip",
+            "description": "Note: a colon in text stays",
+            "thumbnailUrl": ["javascript:alert(1)", "https://example.com/t.png"],
+            "contentUrl": "javascript:alert(2)",
+            "embedUrl": " JavaScript:alert(3)",
+            "image": {
+                "@type": "ImageObject",
+                "url": "javascript:alert(4)",
+                "contentUrl": "https://example.com/i.png"
+            },
+            "logo": ["javascript:alert(5)"]
+        });
+        assert_eq!(
+            simplify(&jsonld),
+            vec![json!({
+                "@type": "VideoObject",
+                "name": "Clip",
+                "description": "Note: a colon in text stays",
+                "thumbnailUrl": "https://example.com/t.png",
+                "image": "https://example.com/i.png"
+            })]
+        );
     }
 }

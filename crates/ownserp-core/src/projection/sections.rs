@@ -239,6 +239,20 @@ fn web_links(raw: &Value, key: &str, page: Option<&Url>) -> Option<Vec<String>> 
     (!kept.is_empty()).then_some(kept)
 }
 
+fn web_videos(raw: &Value, page: Option<&Url>) -> Option<Vec<Value>> {
+    let mut videos = text_or_object_array(raw, "videos")?;
+    videos.retain_mut(|video| match video {
+        Value::Object(map) => {
+            map.retain(|key, value| {
+                !(page::is_link_key(key) && page::is_blocked_link(value, page))
+            });
+            !map.is_empty()
+        }
+        other => !page::is_blocked_link(other, page),
+    });
+    (!videos.is_empty()).then_some(videos)
+}
+
 pub(crate) fn scrape_window(raw: &Value, request: ScrapeRequest<'_>) -> ScrapeContent {
     let ScrapeRequest {
         preset,
@@ -290,7 +304,7 @@ pub(crate) fn scrape_window(raw: &Value, request: ScrapeRequest<'_>) -> ScrapeCo
             .then(|| web_links(raw, "links", page))
             .flatten(),
         videos: (asked.videos || preset == Preset::Full)
-            .then(|| text_or_object_array(raw, "videos"))
+            .then(|| web_videos(raw, page))
             .flatten(),
         next_offset,
         outline,
@@ -532,6 +546,29 @@ mod tests {
                 json!({"url": "https://example.org/b.mp4", "tags": ["x y"]}),
             ])
         );
+    }
+
+    #[test]
+    fn scrape_drops_video_links_with_unsafe_schemes() {
+        let raw = json!({"videos": [
+            "javascript:alert(1)",
+            "https://example.org/a.mp4",
+            {"url": "javascript:alert(2)", "title": "Clip: one"},
+            {"embedUrl": "JavaScript:alert(3)"},
+            "v"
+        ]});
+        let content = scrape_content(&raw, Preset::Full, ScrapeLists::default());
+        assert_eq!(
+            content.videos,
+            Some(vec![
+                json!("https://example.org/a.mp4"),
+                json!({"title": "Clip: one"}),
+                json!("v"),
+            ])
+        );
+        let only_unsafe = json!({"videos": ["javascript:alert(1)"]});
+        let content = scrape_content(&only_unsafe, Preset::Full, ScrapeLists::default());
+        assert_eq!(content.videos, None);
     }
 
     #[test]

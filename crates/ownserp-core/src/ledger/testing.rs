@@ -109,6 +109,7 @@ pub(super) fn row_with(seq: u64, previous: &str, format_version: u64) -> LedgerR
         tokens_saved: 0,
         cache_hit: false,
         caller: None,
+        carried_calls: 0,
         v: format_version,
         prev: previous.to_owned(),
         hash: String::new(),

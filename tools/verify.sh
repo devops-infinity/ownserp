@@ -349,7 +349,7 @@ while IFS= read -r suppression_line; do
 	fi
 done <<<"$CHECK_OUTPUT"
 run_check "unused dependencies" "remove the dependency machete reports" cargo machete
-run_check "secret scan" "gitleaks found a credential pattern in the tree, or could not scan" gitleaks dir . --redact --verbose --exit-code 1 --config .gitleaks.toml
+run_check "secret scan" "gitleaks found a credential pattern in the tree, or could not scan" gitleaks dir . --redact --verbose --exit-code 1 --config .gitleaks-tree.toml
 run_check "secret scan (history)" "gitleaks found a credential pattern in the commit history, or could not scan" gitleaks git --redact --verbose --exit-code 1 --config .gitleaks.toml
 run_check "advisories" "a dependency advisory is open; see deny.toml" cargo audit --deny warnings
 run_check "policy" "cargo deny failed" cargo deny check

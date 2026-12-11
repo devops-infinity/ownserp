@@ -17,7 +17,7 @@ const TASK_POLL_INTERVAL_MS: u64 = 2_000;
 const TASK_POLL_INTERVAL: Duration = Duration::from_millis(TASK_POLL_INTERVAL_MS);
 const RUNNING_RETRY_SECS: u64 = TASK_POLL_INTERVAL_MS / 1_000;
 const MAX_RUNNING_TASKS: usize = 64;
-const MAX_RUNNING_TASKS_PER_CALLER: usize = 32;
+const MAX_RUNNING_TASKS_PER_CALLER: usize = MAX_RUNNING_TASKS / 4;
 const MAX_KEPT_TASKS_PER_CALLER: usize = 512;
 const MAX_ECHOED_ID_CHARS: usize = 64;
 const OWN_RUNNING_REMEDY: &str = "Too many tasks are running. Wait the seconds in retryAfterSecs for one to finish, or cancel one of yours with tasks/cancel, then call again. The refused call was not sent and nothing was billed.";
@@ -803,6 +803,37 @@ mod tests {
         assert!(has_started, "a slot frees once the task ends");
         for id in &ids {
             let _ = hub.cancel(Some("reader"), id);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_caller_is_refused_its_seventeenth_running_task_while_another_still_starts() {
+        assert_eq!(MAX_RUNNING_TASKS_PER_CALLER, 16);
+        let hub = TaskHub::default();
+        let mut ids = Vec::new();
+        for _ in 0..16 {
+            ids.push(
+                hub.start(Some("greedy"), TASK_TTL, false, waiting_work())
+                    .expect("under the caller cap")
+                    .task_id,
+            );
+        }
+        let refused = hub
+            .start(Some("greedy"), TASK_TTL, false, waiting_work())
+            .expect_err("the seventeenth task");
+        assert_eq!(refused.code(), "ownserp.busy");
+        assert!(
+            refused
+                .to_string()
+                .contains("this caller already runs 16 tasks"),
+            "{refused}"
+        );
+        let other = hub
+            .start(Some("patient"), TASK_TTL, false, waiting_work())
+            .expect("another caller still starts one");
+        let _ = hub.cancel(Some("patient"), &other.task_id);
+        for id in &ids {
+            let _ = hub.cancel(Some("greedy"), id);
         }
     }
 

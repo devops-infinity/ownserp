@@ -47,7 +47,7 @@ Over MCP, the body is the `structuredContent` of a result with `isError: true`. 
   - Fix: send `Authorization: Bearer <token>` with an active token. The operator runs `ownserp token list` to see which store tokens are active, and `ownserp token create <name>` to make one. Every HTTP request to `/mcp`, `/v1`, and `/metrics` needs a token on every bind, loopback included; a client that cannot send one connects over stdio instead.
 - `ownserp.auth_rate_limited`: five failed tokens from one client address within 60 seconds lock that address for 30 seconds.
   - REST status: `429`, with a `WWW-Authenticate: Bearer` header.
-  - Fix: wait the seconds in `Retry-After`. A correct token still works during the lock.
+  - Fix: wait the seconds in `Retry-After`. A token that `ownserp token create` printed still works during the lock; a static token is refused until the lock ends.
 - `ownserp.caller_refused`: the caller policy in `callers.json` does not let this token call the tool or read `/metrics`, or the call alone reserves more than the caller's `creditsPerDay`.
   - REST status: `403`.
   - Fix: call only the tools that `tools/list` or `GET /v1/tools` shows for this token, or pick a cheaper call. Only the operator can change `callers.json`.
@@ -76,7 +76,7 @@ Over MCP, the body is the `structuredContent` of a result with `isError: true`. 
 - `ownserp.rate_limited`: Serper refused the call for its rate limit, or this caller passed `rate_limit_per_minute` on this server.
   - REST status: `429`.
   - Fix: wait `retryAfterSecs` and send the call again. A Serper rate limit waits 60 seconds. The operator can raise `rate_limit_per_minute` in the profile, or set it to `0` to turn the limit off.
-- `ownserp.busy`: the server is full. It already runs 128 requests, a connection cap is reached, the caller holds its share of the request slots, the caller holds the most MCP tasks the server keeps for one caller, 128 calls with `runOnceKey` already run, or the run-once store (or the caller's share of it) is full of calls still running. Nothing was sent or billed; resend after `retryAfterSecs`, with the same `runOnceKey` when the call had one.
+- `ownserp.busy`: the server is full. It already runs 128 requests, a connection cap is reached, the caller holds its share of the request slots, the caller already runs 16 MCP tasks or holds the most finished tasks the server keeps for one caller, 128 calls with `runOnceKey` already run, or the run-once store (or the caller's share of it) is full of calls still running. Nothing was sent or billed; resend after `retryAfterSecs`, with the same `runOnceKey` when the call had one.
   - REST status: `503`.
   - Fix: wait `retryAfterSecs`, then send the request again.
 - `ownserp.update_rate_limited`: GitHub declined the release lookup of `ownserp update`, usually for its rate limit.

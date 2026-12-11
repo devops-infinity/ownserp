@@ -8,6 +8,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::error::{Error, Result, io, json};
+use crate::utc::millis;
 
 use super::callers::Held;
 use super::file::{create_private, file_label, open_read_only, remove_if_present, sync_parent_dir};
@@ -350,10 +351,6 @@ fn millis_since_epoch(now: SystemTime) -> Option<u64> {
 #[cfg(test)]
 pub(super) fn unix_millis() -> u64 {
     millis_since_epoch(SystemTime::now()).unwrap_or_default()
-}
-
-fn millis(span: Duration) -> u64 {
-    u64::try_from(span.as_millis()).unwrap_or(u64::MAX)
 }
 
 fn read_text(path: &Path) -> std::result::Result<Option<String>, BoardFault> {

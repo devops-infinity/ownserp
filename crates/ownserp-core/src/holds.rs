@@ -89,7 +89,9 @@ fn research_hold(arguments: Option<&Map<String, Value>>, reads_allowed: bool) ->
 }
 
 fn parsed<T: DeserializeOwned>(arguments: Option<&Map<String, Value>>) -> Option<T> {
-    serde_json::from_value(Value::Object(arguments.cloned().unwrap_or_default())).ok()
+    let mut given = arguments.cloned().unwrap_or_default();
+    given.remove(crate::tools::RUN_ONCE_KEY);
+    serde_json::from_value(Value::Object(given)).ok()
 }
 
 #[cfg(test)]
@@ -114,5 +116,23 @@ mod tests {
         let plan = json!({"question": "tides", "isPlanOnly": true});
         assert_eq!(hold("research", plan), 0);
         assert_eq!(hold("nope", json!({})), 0);
+    }
+
+    #[test]
+    fn a_run_once_key_does_not_change_the_hold() {
+        let hold = |name: &str, arguments: Value| worst_hold(name, arguments.as_object(), true);
+        let batch = json!({
+            "kind": "news",
+            "queries": [{"q": "a"}, {"q": "b"}],
+            "runOnceKey": "batch-key-01",
+        });
+        assert_eq!(hold("batch", batch), 2);
+        let research = json!({
+            "question": "tides",
+            "angles": ["news"],
+            "maxPages": 1,
+            "runOnceKey": "research-key",
+        });
+        assert_eq!(hold("research", research), 1 + 10);
     }
 }

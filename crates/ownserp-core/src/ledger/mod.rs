@@ -4,6 +4,7 @@ mod file;
 mod inner;
 mod maintenance;
 mod reservations;
+mod rollover;
 #[cfg(test)]
 pub(crate) mod testing;
 
@@ -156,6 +157,8 @@ pub struct LedgerRow {
     pub(crate) cache_hit: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) caller: Option<String>,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub(crate) carried_calls: u64,
     #[serde(default, skip_serializing_if = "is_zero")]
     pub(crate) v: u64,
     /// Hash of the previous row, which links this row into the chain.
@@ -925,6 +928,18 @@ impl Ledger {
         self.inner
             .with_chain(false, self.inner.deadline(), |chain, _| {
                 Ok(chain.cursor.totals.clone())
+            })
+    }
+
+    pub(crate) fn caller_totals(&self, caller: &str) -> Result<Totals> {
+        self.inner
+            .with_chain(false, self.inner.deadline(), |chain, _| {
+                Ok(chain
+                    .cursor
+                    .per_caller
+                    .get(caller)
+                    .cloned()
+                    .unwrap_or_default())
             })
     }
 

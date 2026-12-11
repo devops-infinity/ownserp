@@ -10,6 +10,10 @@ On 2.x? Follow the [UPGRADING.md of the v3.0.0 release](https://github.com/devop
 - High impact: anyone who runs `serve --http` without a bearer token, or with `require_token` in the profile.
 - High impact: anyone who runs several ownserp processes on one ledger folder, or sets `callsPerDay` or `creditsPerDay` in `callers.json`.
 - Medium impact: a REST client that reads the status of a reused `runOnceKey` or of describing a tool its caller policy refuses.
+- Medium impact: several HTTP clients that share one address and use static bearer tokens.
+- Low impact: anyone who keeps extra `env` values in a project-scope ownserp MCP entry and runs `ownserp mcp-config --write --scope project`.
+- Low impact: a client whose bearer token has an entry in `callers.json` and reads ledger-wide totals or the account balance from `usage`. It now sees only its own rows.
+- Medium impact: anyone who sets `allowed_tools` in the profile, or `tools` in `callers.json`, and calls `batch`.
 - Low impact: anyone who passes `OWNSERP_INSTALL_DIR`, `OWNSERP_STALE_DAYS`, or `OWNSERP_STRICT_GATE` to the scripts under `tools/`.
 
 The move takes a few minutes per machine.
@@ -109,6 +113,24 @@ Fix:
 - `GET /v1/tools/{name}` for a tool the caller policy refuses answers `403` with the refusal, in place of `404`.
 
 Fix: update any client that branches on these status codes.
+
+## Static tokens wait out a lockout
+
+When five failed tokens lock an address for 30 seconds, a static token from `OWNSERP_BEARER_TOKENS` or a token file is now refused from that address until the lock ends. Before, a correct static token passed during the lock. Store tokens still pass.
+
+Fix: give clients that share one address, such as those behind one NAT or proxy, store tokens from `ownserp token create`.
+
+## Batch follows the tool allow lists
+
+`batch` now refuses a `kind` whose tool the server's `allowed_tools` or the caller's `tools` in `callers.json` leaves out. It answers that tool's error, `ownserp.tool_disabled` or `ownserp.caller_refused`, and sends nothing. Before, `batch` ran every `kind` once `batch` itself was allowed.
+
+Fix: add each search family that callers run through `batch`, such as `search` or `news`, to `allowed_tools` and to the caller's `tools`. Leave a family out to keep it turned off.
+
+## Project MCP entries keep only ownserp variables
+
+`ownserp mcp-config --write --scope project` now drops the `env` values of an existing ownserp entry other than `OWNSERP_*` and `SERPER_API_KEY`, its `envFile`, and a Codex `[mcp_servers.<name>.env]` table. User scope is unchanged.
+
+Fix: set any other variable the server needs in the user-scope entry or the shell that starts the client, not in a project config file.
 
 ## Verify the upgrade
 

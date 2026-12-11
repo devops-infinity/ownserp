@@ -108,15 +108,12 @@ impl std::fmt::Debug for SerperClient {
 impl SerperClient {
     /// Builds a client from the API key and the request timeout in the settings.
     pub fn new(settings: &Settings) -> Result<Self> {
-        let http = reqwest::Client::builder()
-            .timeout(Duration::from_secs(settings.request_timeout_secs()))
-            .connect_timeout(Duration::from_secs(CONNECT_TIMEOUT_SECS))
-            .redirect(reqwest::redirect::Policy::none())
-            .user_agent(format!("ownserp/{}", crate::VERSION))
-            .tls_backend_preconfigured(tls_client_config()?)
-            .no_proxy()
-            .build()
-            .map_err(|error| Error::network("building the HTTP client", error))?;
+        let http = outbound_client(
+            Duration::from_secs(settings.request_timeout_secs()),
+            Duration::from_secs(CONNECT_TIMEOUT_SECS),
+            reqwest::redirect::Policy::none(),
+            "building the HTTP client",
+        )?;
         let api_key = settings.api_key().cloned();
         let api_key_header = api_key.as_ref().map(key_header).transpose()?;
         Ok(Self {
@@ -550,6 +547,23 @@ fn status_text(code: u16) -> &'static str {
 
 fn install_crypto_provider() {
     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+}
+
+pub(crate) fn outbound_client(
+    timeout: Duration,
+    connect_timeout: Duration,
+    redirect: reqwest::redirect::Policy,
+    purpose: &'static str,
+) -> Result<reqwest::Client> {
+    reqwest::Client::builder()
+        .timeout(timeout)
+        .connect_timeout(connect_timeout)
+        .redirect(redirect)
+        .user_agent(format!("ownserp/{}", crate::VERSION))
+        .tls_backend_preconfigured(tls_client_config()?)
+        .no_proxy()
+        .build()
+        .map_err(|error| Error::network(purpose, error))
 }
 
 pub(crate) fn tls_client_config() -> Result<rustls::ClientConfig> {

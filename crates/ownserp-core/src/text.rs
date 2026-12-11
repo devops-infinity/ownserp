@@ -1,6 +1,7 @@
 pub(crate) const LABEL_CHARS: usize = 64;
 pub(crate) const MESSAGE_CHARS: usize = 300;
 pub(crate) const ARGUMENT_ERROR_CHARS: usize = 400;
+const LONGEST_SHOWN_WORD: usize = 23;
 
 fn is_invisible(character: char) -> bool {
     matches!(
@@ -265,9 +266,37 @@ pub(crate) fn counted(count: u64, one: &str, many: &str) -> String {
     format!("{count} {}", if count == 1 { one } else { many })
 }
 
+// A config parser's message can quote a pasted value; no key name it may cite is this long.
+pub(crate) fn hide_long_words(message: &str) -> String {
+    let in_word = |character: char| {
+        character.is_alphanumeric() || matches!(character, '_' | '-' | '+' | '/' | '=')
+    };
+    message
+        .split_inclusive(|character: char| !in_word(character))
+        .map(|piece| {
+            let word = piece.trim_end_matches(|character: char| !in_word(character));
+            if word.chars().count() > LONGEST_SHOWN_WORD {
+                format!("<hidden>{}", piece.get(word.len()..).unwrap_or_default())
+            } else {
+                piece.to_owned()
+            }
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hide_long_words_hides_only_words_longer_than_the_limit() {
+        let message =
+            "invalid key `pasted_value_far_longer_than_the_limit`, expected `mcp_servers`";
+        assert_eq!(
+            hide_long_words(message),
+            "invalid key `<hidden>`, expected `mcp_servers`"
+        );
+    }
 
     #[test]
     fn cap_marks_the_clipped_string() {

@@ -14,7 +14,7 @@ pub use switch::{
     SkillAutoInstall, SkillAutoInstallReading, read_skill_auto_install, skill_auto_install_file,
     switch_file_obstacle,
 };
-pub use toml_merge::merge_toml_table;
+pub use toml_merge::{merge_toml_table, without_table};
 
 /// Why a client config file was left as it is.
 #[derive(Debug, Clone, PartialEq, Eq)]

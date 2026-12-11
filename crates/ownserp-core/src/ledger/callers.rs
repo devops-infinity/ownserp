@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 
 use serde::{Deserialize, Serialize};
 
@@ -8,7 +8,7 @@ pub(crate) const DAY_SECS: u64 = 86_400;
 pub(crate) struct Spend {
     pub(crate) ts_unix: u64,
     pub(crate) credits: u64,
-    pub(crate) call: bool,
+    pub(crate) calls: u64,
 }
 
 impl Spend {
@@ -50,7 +50,7 @@ impl Held {
 
 #[derive(Clone, Debug, Default)]
 pub(super) struct CallerBook {
-    spends: BTreeMap<String, Vec<Spend>>,
+    spends: BTreeMap<String, VecDeque<Spend>>,
 }
 
 impl CallerBook {
@@ -59,13 +59,17 @@ impl CallerBook {
             return;
         }
         let spends = self.spends.entry(caller.to_owned()).or_default();
-        spends.push(spend);
-        if spends
-            .first()
+        spends.push_back(spend);
+        while spends
+            .front()
             .is_some_and(|oldest| !oldest.counts_at(now_unix))
         {
-            spends.retain(|kept| kept.counts_at(now_unix));
+            spends.pop_front();
         }
+    }
+
+    pub(super) fn callers(&self) -> impl Iterator<Item = &str> {
+        self.spends.keys().map(String::as_str)
     }
 
     pub(super) fn recent(&self, caller: &str, now_unix: u64) -> Vec<Spend> {
@@ -107,7 +111,9 @@ impl CallerUse {
     }
 
     pub(crate) fn day_calls(&self) -> u64 {
-        self.counted().filter(|spend| spend.call).count() as u64
+        self.counted()
+            .map(|spend| spend.calls)
+            .fold(0u64, u64::saturating_add)
     }
 
     pub(crate) fn secs_until_credits_at_most(&self, most: u64) -> u64 {
@@ -125,16 +131,18 @@ impl CallerUse {
     }
 
     pub(crate) fn secs_until_calls_below(&self, limit: u64) -> u64 {
-        let calls: Vec<&Spend> = self.counted().filter(|spend| spend.call).collect();
-        let count = calls.len() as u64;
-        let surplus = count.saturating_add(1).saturating_sub(limit);
+        let surplus = self.day_calls().saturating_add(1).saturating_sub(limit);
         if surplus == 0 {
             return 0;
         }
-        usize::try_from(surplus.saturating_sub(1))
-            .ok()
-            .and_then(|index| calls.get(index))
-            .map_or(DAY_SECS, |spend| self.leaves_in(spend))
+        let mut aged = 0u64;
+        for spend in self.counted() {
+            aged = aged.saturating_add(spend.calls);
+            if aged >= surplus {
+                return self.leaves_in(spend);
+            }
+        }
+        DAY_SECS
     }
 
     fn leaves_in(&self, spend: &Spend) -> u64 {
@@ -154,7 +162,7 @@ mod tests {
         Spend {
             ts_unix,
             credits,
-            call: true,
+            calls: 1,
         }
     }
 
@@ -168,6 +176,43 @@ mod tests {
         let recent = book.recent("alpha", now);
         assert_eq!(recent, vec![spend(now - 10, 2)]);
         assert!(book.recent("gamma", now).is_empty());
+        assert_eq!(book.callers().collect::<Vec<_>>(), ["alpha", "beta"]);
+    }
+
+    #[test]
+    fn a_spend_that_carries_several_calls_counts_each_and_ages_out_as_one() {
+        let now = 1_000_000;
+        let carried = Spend {
+            ts_unix: now - 100,
+            credits: 30,
+            calls: 10,
+        };
+        let usage = CallerUse {
+            now_unix: now,
+            recent: vec![carried, spend(now - 10, 1)],
+            held: Held::default(),
+        };
+        assert_eq!(usage.day_calls(), 11);
+        assert_eq!(usage.day_credits(), 31);
+        assert_eq!(usage.secs_until_calls_below(12), 0);
+        assert_eq!(usage.secs_until_calls_below(11), DAY_SECS - 100);
+        assert_eq!(usage.secs_until_calls_below(2), DAY_SECS - 100);
+        assert_eq!(usage.secs_until_calls_below(1), DAY_SECS - 10);
+    }
+
+    #[test]
+    fn spends_older_than_a_day_leave_from_the_front_as_new_ones_arrive() {
+        let now = 1_000_000;
+        let mut book = CallerBook::default();
+        for offset in 0..5 {
+            book.note(
+                "alpha",
+                spend(now - DAY_SECS + offset, 1),
+                now - DAY_SECS + offset,
+            );
+        }
+        book.note("alpha", spend(now + 2, 1), now + 2);
+        assert_eq!(book.recent("alpha", now + 2).len(), 3);
     }
 
     #[test]

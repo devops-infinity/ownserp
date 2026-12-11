@@ -1,4 +1,4 @@
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 pub(crate) const SECONDS_PER_DAY: u64 = 86_400;
 pub(crate) const LATEST_RFC3339_SECS: u64 = 253_402_300_799;
@@ -8,6 +8,10 @@ pub fn unix_now() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |elapsed| elapsed.as_secs())
+}
+
+pub(crate) fn millis(span: Duration) -> u64 {
+    u64::try_from(span.as_millis()).unwrap_or(u64::MAX)
 }
 
 /// Formats Unix seconds as an RFC 3339 timestamp in UTC; a time after 9999-12-31T23:59:59Z prints as that time.
@@ -95,6 +99,14 @@ pub(crate) fn whole_seconds_up(wait: std::time::Duration) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_span_counts_whole_milliseconds_and_saturates_at_the_largest_count() {
+        assert_eq!(millis(Duration::ZERO), 0);
+        assert_eq!(millis(Duration::from_micros(2_999)), 2);
+        assert_eq!(millis(Duration::from_secs(600)), 600_000);
+        assert_eq!(millis(Duration::MAX), u64::MAX);
+    }
 
     #[test]
     fn a_timestamp_formats_and_parses_back_to_the_same_second() {

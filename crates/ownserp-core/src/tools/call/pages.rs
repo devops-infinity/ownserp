@@ -12,7 +12,7 @@ use super::record::{
     recorded_holding, reported_credits, reserve_budget_at, shaped,
 };
 use super::search_shaping::result_count;
-use crate::cache::{CachedBody, SCRAPE_CACHE_TTL_SECS};
+use crate::cache::{CachedBody, SCRAPE_CACHE_TTL_SECS, cache_key};
 use crate::cost::{Endpoint, SCRAPE_RESERVATION_CREDITS};
 use crate::error::Result;
 use crate::ledger::{CallRecord, CallStatus, Reservation};
@@ -38,7 +38,7 @@ pub(super) async fn scrape(
     let body = args.body()?;
     let window = args.window()?;
     let hashed = args_hash(ctx, &body)?;
-    let key = format!("{}:{hashed}", endpoint.tool_name());
+    let key = cache_key(endpoint.tool_name(), &hashed);
     if window.offset.is_some()
         && let Some((answer, age)) = ctx.scrape_cache.get(&key)
     {

@@ -49,6 +49,7 @@ jobs:
           [ "$(git rev-parse HEAD)" = "$COMMIT" ] || { echo "::error::the checkout is not the commit tag $TAG points at; a branch named $TAG hides the tag"; exit 1; }
           git rev-parse -q --verify refs/remotes/origin/main >/dev/null || { echo "::error::origin/main was not fetched"; exit 1; }
           git merge-base --is-ancestor "$COMMIT" refs/remotes/origin/main || { echo "::error::tag $TAG points at $COMMIT, which is not on main; tag a commit merged into main"; exit 1; }
+          git -c gpg.ssh.allowedSignersFile="$PWD/allowed_signers" verify-tag "refs/tags/$TAG" || { echo "::error::tag $TAG is not signed by a key in allowed_signers; create it with tools/release.sh --tag"; exit 1; }
           printf 'commit=%s\n' "$COMMIT" >> "$GITHUB_OUTPUT"
 
   build:

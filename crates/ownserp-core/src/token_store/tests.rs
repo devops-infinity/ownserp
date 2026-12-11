@@ -1,7 +1,11 @@
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
+
+use rmcp::model::CallToolResult;
+use serde_json::json;
 
 use super::*;
 use crate::scratch_dir::ScratchDir;
+use crate::server::run_once::{Claim, RunOnceStore};
 
 const NOW: u64 = 1_800_000_000;
 const DAY: u64 = 86_400;
@@ -818,4 +822,41 @@ fn the_emptied_store_warning_names_the_tokens_that_still_work() {
             "{messages:?}"
         );
     }
+}
+
+#[test]
+fn a_name_no_token_keeps_loses_its_run_once_answers() {
+    let scratch = ScratchDir::new("store-forget-answers");
+    let path = store_in(&scratch);
+    let ledger = scratch.join("ledger");
+    create(&path, "ci", None);
+    create(&path, "ops", None);
+    let answers = RunOnceStore::in_ledger_dir(&ledger);
+    let now = SystemTime::now();
+    let running = Duration::from_secs(60);
+    for name in ["ci", "ops"] {
+        let claimed = answers.claim(Some(name), "scrape", "token-0001", None, now, running);
+        let Ok(Claim::Run(ticket)) = claimed else {
+            panic!("the key of {name} must be free");
+        };
+        let body = CallToolResult::structured(json!({"answer": name}));
+        answers.settle(ticket, &body);
+    }
+    let forget = |name: &str, static_names: &[String]| {
+        TokenStore::load(&path)
+            .expect("load")
+            .forget_run_once_answers(name, &ledger, static_names, NOW)
+            .expect("forget")
+    };
+    assert_eq!(forget("ci", &[]), 0, "an active token keeps them");
+    remove_token(&path, "ci").expect("remove");
+    assert_eq!(forget("ci", &["ci".to_owned()]), 0);
+    assert_eq!(forget("ci", &[]), 1);
+    let again = answers.claim(Some("ci"), "scrape", "token-0001", None, now, running);
+    assert!(matches!(again, Ok(Claim::Run(_))), "{again:?}");
+    drop(again);
+    let kept = answers.claim(Some("ops"), "scrape", "token-0001", None, now, running);
+    assert!(matches!(kept, Ok(Claim::Replay(_))), "{kept:?}");
+    revoke_token(&path, "ops", NOW).expect("revoke");
+    assert_eq!(forget("ops", &[]), 1, "a revoked token keeps nothing");
 }

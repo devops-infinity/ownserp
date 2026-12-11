@@ -10,7 +10,7 @@ use super::pages::scrape;
 use super::record::{Payload, cost_info, deliver, placeholder_cost, shaped};
 use super::research_notes::{research_line, run_notes, with_clip_note};
 use super::search::search_from_args;
-use crate::caller_policy::scoped_tool_refusal;
+use super::sub_call_refusal;
 use crate::client::call_deadline;
 use crate::cost::{Endpoint, SCRAPE_RESERVATION_CREDITS};
 use crate::error::{BudgetCause, Error, Result};
@@ -26,7 +26,6 @@ use crate::tools::research::{
     self, Candidate, NextCallInputs, ReadAccess, ReadPage, Reads, ResearchRequest, StopKind,
     WordOverlap, rank_passages,
 };
-use crate::tools::specs;
 use crate::types::{Preset, TextMode};
 
 const PAGE_READ_CHARS: u32 = 40_000;
@@ -120,18 +119,6 @@ impl Withheld {
         }
         notes
     }
-}
-
-fn sub_call_refusal(ctx: &ToolContext, tool: &str) -> Option<Error> {
-    let disabled = specs::find(tool).and_then(|spec| {
-        ctx.settings
-            .disabled_by(spec.name, specs::switch(spec))
-            .map(|switch| Error::ToolDisabled {
-                name: tool.to_owned(),
-                switch,
-            })
-    });
-    disabled.or_else(|| scoped_tool_refusal(tool))
 }
 
 #[derive(Debug, Clone, Copy)]

@@ -57,7 +57,7 @@ pub use client_setup::{
     SkillAutoInstall, SkillAutoInstallReading, SkillCopy, auto_install_folders, client_home,
     inspect_skill_copy, is_newer_build, json_server_entry, merge_json_server, merge_toml_table,
     read_skill_auto_install, recorded_skill_build, skill_auto_install_file, skill_build_record,
-    switch_file_obstacle,
+    switch_file_obstacle, without_table,
 };
 pub use config::{
     API_KEY_ENV, KeychainDeletion, KeychainLookup, Overrides, SettingRow, SettingSource, Settings,

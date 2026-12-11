@@ -369,6 +369,38 @@ STUB
 	[[ "$output" == *"gitleaks says: boom"* ]]
 }
 
+fake_private_key() {
+	local line=ownserpFakeTestKeyNotRealOwnserpFakeTestKeyNotReal0123456789abcdef
+	printf -- '-----BEGIN %s PRIVATE KEY-----\n%s\n%s\n-----END %s PRIVATE KEY-----\n' RSA "$line" "$line" RSA
+}
+
+@test "the pre-commit hook reports a secret staged under dist/" {
+	command -v gitleaks >/dev/null || skip "gitleaks is not installed"
+	local root="$BATS_TEST_TMPDIR/staged"
+	mkdir -p "$root/dist"
+	printf 'fixture\n' >"$root/README.md"
+	commit_all "$root" first
+	fake_private_key >"$root/dist/leak.txt"
+	git -C "$root" add dist/leak.txt
+	cd "$root"
+	run "$REPO/.githooks/pre-commit"
+	[ "$status" -eq 1 ]
+	[[ "$output" == *"a credential pattern is staged"* ]]
+}
+
+@test "only the tree scan config skips dist/ and target/" {
+	command -v gitleaks >/dev/null || skip "gitleaks is not installed"
+	local root="$BATS_TEST_TMPDIR/tree"
+	mkdir -p "$root/dist" "$root/target"
+	fake_private_key >"$root/dist/leak.txt"
+	fake_private_key >"$root/target/leak.txt"
+	cd "$root"
+	run gitleaks dir . --redact --exit-code 1 --config "$REPO/.gitleaks-tree.toml"
+	[ "$status" -eq 0 ]
+	run gitleaks dir . --redact --exit-code 1 --config "$REPO/.gitleaks.toml"
+	[ "$status" -eq 1 ]
+}
+
 @test "replace_file keeps the mode of the file it replaces and uses 644 for a new file" {
 	local directory="$BATS_TEST_TMPDIR/modes"
 	mkdir -p "$directory"

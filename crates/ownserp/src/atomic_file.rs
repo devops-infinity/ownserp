@@ -4,12 +4,52 @@ use std::path::Path;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::Context;
-use ownserp_core::{is_temporary_of, remove_stale_files, temporary_name};
+use ownserp_core::{ClientScope, is_temporary_of, remove_stale_files, temporary_name};
+
+use crate::exit::CommandExit;
 
 pub(crate) const OWNER_ONLY: u32 = 0o600;
 pub(crate) const WORLD_READABLE: u32 = 0o644;
 
 const STALE_AFTER: Duration = Duration::from_secs(60);
+
+pub(crate) fn create_private_folder(folder: &Path) -> anyhow::Result<()> {
+    let mut builder = std::fs::DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+    builder
+        .create(folder)
+        .with_context(|| format!("creating {}", folder.display()))
+}
+
+pub(crate) fn refuse_link_out_of_project(scope: &ClientScope, file: &Path) -> anyhow::Result<()> {
+    let ClientScope::Project(root) = scope else {
+        return Ok(());
+    };
+    let Ok(inside) = file.strip_prefix(root) else {
+        return Ok(());
+    };
+    let mut path = root.clone();
+    for part in inside.components() {
+        path.push(part);
+        match std::fs::symlink_metadata(&path) {
+            Ok(found) if found.file_type().is_symlink() => {
+                return Err(CommandExit::usage(format!(
+                    "{} is a symbolic link, so the write could land outside {}; replace the link with a regular file or folder",
+                    path.display(),
+                    root.display()
+                )));
+            }
+            Ok(_) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(error) => {
+                return Err(error).with_context(|| format!("inspecting {}", path.display()));
+            }
+        }
+    }
+    Ok(())
+}
 
 pub(crate) fn write_atomically(file: &Path, bytes: &[u8], mode: u32) -> anyhow::Result<()> {
     let folder = match file.parent() {
@@ -112,6 +152,60 @@ mod tests {
         write_atomically(&file, b"new\n", OWNER_ONLY).expect("write");
         assert_eq!(std::fs::read(&file).expect("read"), b"new\n");
         assert_eq!(leftover_temporaries(&base), 0);
+        std::fs::remove_dir_all(&base).expect("cleanup");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_project_path_through_a_symbolic_link_is_refused() {
+        let base = scratch_folder("atomic", "project-link");
+        let outside = base.join("outside");
+        let root = base.join("project");
+        std::fs::create_dir_all(outside.join(".cursor")).expect("outside");
+        std::fs::create_dir_all(&root).expect("project");
+        let project = ClientScope::Project(root.clone());
+        let mcp_json = root.join(".mcp.json");
+        refuse_link_out_of_project(&project, &mcp_json).expect("a missing file is accepted");
+        std::os::unix::fs::symlink(outside.join("user.json"), &mcp_json).expect("file link");
+        let cursor = root.join(".cursor").join("mcp.json");
+        std::os::unix::fs::symlink(outside.join(".cursor"), root.join(".cursor"))
+            .expect("folder link");
+        for linked in [&mcp_json, &cursor] {
+            let error = refuse_link_out_of_project(&project, linked).expect_err("link");
+            let code = error.downcast_ref::<CommandExit>().map(|exit| exit.code);
+            assert_eq!(code, Some(crate::exit::USAGE));
+            assert!(error.to_string().contains("symbolic link"), "{error}");
+        }
+        refuse_link_out_of_project(&ClientScope::User, &mcp_json).expect("user scope follows");
+        let codex = root.join(".codex").join("config.toml");
+        std::fs::create_dir_all(root.join(".codex")).expect("codex folder");
+        std::fs::write(&codex, "").expect("codex file");
+        refuse_link_out_of_project(&project, &codex).expect("regular files are accepted");
+        assert!(!outside.join("user.json").exists());
+        std::fs::remove_dir_all(&base).expect("cleanup");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_private_folder_and_its_missing_parents_are_closed_to_others() {
+        use std::os::unix::fs::PermissionsExt;
+        let base = scratch_folder("atomic", "private-folder");
+        let parent = base.join("client");
+        let folder = parent.join("skills");
+        create_private_folder(&folder).expect("create");
+        for created in [&parent, &folder] {
+            let mode = std::fs::metadata(created)
+                .expect("meta")
+                .permissions()
+                .mode();
+            assert_eq!(
+                mode & 0o777,
+                0o700,
+                "{} is open to others",
+                created.display()
+            );
+        }
+        create_private_folder(&folder).expect("an existing folder is accepted");
         std::fs::remove_dir_all(&base).expect("cleanup");
     }
 

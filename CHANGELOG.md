@@ -8,6 +8,7 @@ The minimum supported Rust version is 1.94. Raising it is recorded in this file 
 
 ### Added
 
+- On Linux and macOS, the ledger rotates by itself once a write leaves it larger than 64 MiB. The fresh chain carries the spent credits, abandoned credits, and each caller's last 24 hours, so budgets and caller limits keep counting.
 - `GET /v1/tasks/{taskId}` reads a task and `POST /v1/tasks/{taskId}/cancel` cancels it, for the same bearer token that started it over MCP.
 - `powerCredits` in `callers.json` lets a named token's paid calls run up to that many credits of the shared ledger spend.
 - `/metrics` reports `auth.usableTokens`.
@@ -17,6 +18,7 @@ The minimum supported Rust version is 1.94. Raising it is recorded in this file 
 
 ### Changed
 
+- `ownserp audit rotate` carries each caller's last 24 hours into the fresh chain, so `callsPerDay` and `creditsPerDay` keep holding. The session budget still starts again at zero.
 - **Breaking:** the binary no longer reads `OWNSERP_PACK`, `OWNSERP_USD_PER_1K`, `OWNSERP_CACHE_TTL_SECS`, `OWNSERP_CACHE_MAX_BYTES`, `OWNSERP_PER_CALL_CREDIT_CEILING`, `OWNSERP_SESSION_BUDGET_CREDITS`, `OWNSERP_RATE_LIMIT_PER_MINUTE`, `OWNSERP_ENABLE_BATCH`, `OWNSERP_ALLOWED_TOOLS`, `OWNSERP_DEFAULT_FRESHNESS`, `OWNSERP_AUTO_RESOLVE_LINKS`, `OWNSERP_REQUEST_TIMEOUT_SECS`, or `OWNSERP_REQUIRE_TOKEN`. Each setting comes only from its profile key, such as `cache_ttl_secs`, or from its flag. A variable still set prints one warning and has no effect, so a spending cap set through the environment stops applying. See `UPGRADING.md`.
 - **Breaking:** the scripts under `tools/` no longer read `OWNSERP_INSTALL_DIR`, `OWNSERP_STALE_DAYS`, or `OWNSERP_STRICT_GATE`. Pass `--dir <path>`, `--stale-days <n>`, or `tools/verify.sh --strict` instead.
 - **Breaking:** the removed-variables warning and `ownserp doctor` no longer name a variable from before 3.0.0. Such a variable still has no effect.
@@ -36,6 +38,8 @@ The minimum supported Rust version is 1.94. Raising it is recorded in this file 
 
 ### Fixed
 
+- A paid search whose answer cannot be measured after it arrives still writes its ledger row.
+- A process with no session budget refuses a paid call during a ledger fault when another process on the same ledger has a budget, instead of running it without a claim.
 - A keyed call that panics no longer leaves its `runOnceKey` stuck as in flight.
 - A replayed `runOnceKey` answer reports 0 credits and $0 in `cost` with the current session total, and its text carries the `replayed` note.
 - A run-once store written by a newer build asks the operator to upgrade instead of deleting the store.
@@ -55,6 +59,30 @@ The minimum supported Rust version is 1.94. Raising it is recorded in this file 
 ### Security
 
 - RUSTSEC-2026-0649, RUSTSEC-2026-0650, and RUSTSEC-2026-0659: fixed by moving to `serde` 1.0.230 and `serde_json` 1.0.157, which also leaves the yanked `serde` 1.0.229.
+- `ownserp mcp-config --write --scope project` refuses a config path that passes through a symbolic link, so a link committed to a cloned repository cannot send the write to a file outside the project. Every `--write` refuses a config file that is not a regular file or is larger than 4 MiB.
+- A free tool called with `runOnceKey` no longer takes one of the 128 keyed call slots, so one caller cannot fill them with free calls and turn away the keyed paid calls of other callers.
+- A link on a scraped page whose target names a scheme but does not parse, such as `javascript://[`, is dropped instead of kept as written.
+- **Breaking:** while an address is locked after failed tokens, a static bearer token from that address is refused without being checked until the lock ends, so the lock stops guessing. A store token that `ownserp token create` printed still passes during the lock.
+- The search and scrape caches, and the sharing of identical calls in flight, are kept per bearer token, so one caller cannot tell from a cache hit, its age, or its 0-credit cost that another caller sent the same query.
+- **Breaking:** `usage` called with a bearer token that has an entry in `callers.json` reports only that caller's calls, credits, tokens, and cache hits, and `live` answers `liveBalanceError` in place of the operator's account balance.
+- **Breaking:** the release workflow refuses a tag that no key in the new `allowed_signers` file signed, and `tools/release.sh --tag` drops `--unsigned` and checks its signature against that file.
+- `scrape` and `lens` refuse a `url` on a loopback, private, link-local, or unique-local IP address, or on `localhost`, `*.localhost`, `*.local`, `*.internal`, or `*.home.arpa`, with `ownserp.bad_request`, so no credits are spent on a page Serper cannot reach and no internal host name leaves the machine.
+- IPv6 clients are also capped at 64 connections per /48, so one wide address range cannot hold all 256 connections; `/metrics` reports these refusals as `refusedConnections.perPrefixCap`.
+- `/metrics` counts against the caller's rate limit.
+- The pre-commit and history Gitleaks scans no longer skip `dist/` and `target/`; only the working-tree scan does, through `.gitleaks-tree.toml`. `.gitignore` covers `.cargo/credentials` and `.cargo/credentials.toml`.
+- **Breaking:** `mcp-config --write --scope project` keeps only the `OWNSERP_*` and `SERPER_API_KEY` variables of an existing entry, and drops its other `env` values, an `envFile`, and a Codex `[mcp_servers.<name>.env]` table, so a cloned repository cannot slip `LD_PRELOAD` or similar into the entry. User scope keeps every variable.
+- `skill install --scope project` refuses a skills path that passes through a symbolic link, so the skill file stays inside the project.
+- The passage model files, their revision record, and the skill auto-install switch file are read without following a symbolic link.
+- A TOML parse error in a client config file hides long words the way profile errors do, so a pasted secret is not printed.
+- On macOS, `ownserp doctor` runs `/bin/ps` by its full path.
+- **Breaking:** one caller runs at most 16 MCP tasks at once, down from 32, so a few tokens cannot take all 64 task slots.
+- The MCP initialize instructions and `prompts/get` follow the caller's `tools` rule and `allowed_tools`, as `tools/list` and `prompts/list` do.
+- `token revoke` and `token remove` delete the name's stored `runOnceKey` answers when no other active or static token keeps the name, so a new token given that name cannot replay them.
+- A `research` call reserves no page reads against `creditsPerDay` when `allowed_tools` turns `scrape` off.
+- `scrape` and `research` tidy a page in time that grows with its length, so a hostile page full of `[` or backtick runs no longer ties up a server worker.
+- A scraped autolink, reference definition, `structuredData` link, or video link with a `javascript:` or other unsafe scheme is dropped. In the page outline, an escaped `\[` in a heading stays literal text.
+- **Breaking:** `batch` refuses a `kind` whose tool `allowed_tools` or the caller's `tools` in `callers.json` leaves out, as `research` does for its angles, so a turned-off search family cannot run through `batch`. A server that allows `batch` and not `search` now refuses `batch` with `kind` `search`.
+- A `batch` or `research` call with `runOnceKey` reserves its full worst price against the caller's `creditsPerDay`, so a call that can never fit gets the `ownserp.caller_refused` refusal instead of a retryable limit.
 
 ## [3.0.0] - 2026-12-05
 

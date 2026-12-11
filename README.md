@@ -157,7 +157,7 @@ The script builds the binary, installs it into `~/.local/bin`, installs the agen
    ownserp mcp-config --client claude-code
    ```
 
-   The other clients are `claude-desktop`, `codex`, `cursor`, `vscode`, `windsurf`, `zed`, and `command-code`. `--write` merges the entry into the client's config file for `codex`, `command-code`, `claude-desktop`, `cursor`, and `claude-code` with `--scope project`. The client then starts `ownserp serve` over stdio.
+   The other clients are `claude-desktop`, `codex`, `cursor`, `vscode`, `windsurf`, `zed`, and `command-code`. `--write` merges the entry into the client's config file for `codex`, `command-code`, `claude-desktop`, `cursor`, and `claude-code` with `--scope project`. With `--scope project`, it refuses a config path that passes through a symbolic link, so the write stays inside the project, and it keeps only the `OWNSERP_*` and `SERPER_API_KEY` variables of an existing entry, dropping its other `env` values, an `envFile`, and a Codex `env` table. `skill install --scope project` refuses a skills path that passes through a symbolic link the same way. The client then starts `ownserp serve` over stdio.
 
 ## Settings
 

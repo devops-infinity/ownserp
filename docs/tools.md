@@ -50,6 +50,7 @@ OwnSERP has 19 tools. Each one is defined once, in `SPECS` in `crates/ownserp-co
   - Arguments: exactly one of `cid`, `fid`, or `placeId`, plus `gl`, `hl`, `nextPageToken`, `sortBy`, `topicId`, and `num`.
 - `lens`: reverse image search for a public image.
   - Price: 3 credits. Arguments: `url`, `gl`, and `hl`.
+  - A `url` on a loopback, private, link-local, or unique-local IP address, or on `localhost` or a name ending in `.localhost`, `.local`, `.internal`, or `.home.arpa`, is refused with `ownserp.bad_request` before anything is sent. `scrape` follows the same rule.
 - `scrape`: the readable content of one public page as Markdown, and as text when it differs.
   - Price: 2, 6, or 10 credits by page difficulty. The answer reports the actual figure. The budget reserves 10 credits before the call.
   - Arguments: `url`, `includeMarkdown` (default `true`), `includeImages`, `includeLinks`, `includeVideos`, `maxChars` (1 to 200000), and `offset`.
@@ -67,9 +68,11 @@ OwnSERP has 19 tools. Each one is defined once, in `SPECS` in `crates/ownserp-co
   - Price: the single price of each query, so 50 `search` queries cost 50 credits.
   - Arguments: `kind` (`search`, `images`, `news`, `places`, `videos`, `shopping`, `scholar`, or `patents`) and `queries`, each an object with the arguments of that kind.
   - It is off until `enable_batch` is set.
+  - A `kind` whose tool `allowed_tools` or the caller's `tools` in `callers.json` leaves out is refused with that tool's error, and nothing is sent.
 - `status`: the health of the Serper API.
   - Price: free. Arguments: none.
 - `usage`: calls, credits, dollars, tokens, cache hits, and the budget left, read from the local ledger.
+  - A bearer token with an entry in `callers.json` sees only its own calls and credits, and `live` answers `liveBalanceError` in place of the account balance.
   - Price: free. Arguments: `live`, which also asks Serper for the account balance.
 
 ## Common arguments
@@ -144,6 +147,7 @@ An answer is capped at 256 KiB. Every string from Serper is untrusted data, and 
 - A refusal answers `ownserp.budget_refused`, with its cause in `budgetCause`: `ceiling`, `spent`, `aboveBudget`, `heldHere`, or `heldElsewhere`. Only the last two are retryable.
 - A call Serper refuses before processing it is recorded at 0 credits. A timeout, a cancel, or any other failure is recorded at its estimate, because Serper may have billed it.
 - A cache hit, a call shared with an identical call in flight, and a `replayed` answer cost 0 credits.
+- The cache and the sharing of identical calls in flight are kept per bearer token, so a call only reuses an answer that the same token asked for. stdio and command-line calls share one scope.
 - `ownserp audit rotate` archives the chain, so the budget starts again at 0. `docs/operations.md` covers the ledger.
 
 ## Prompts and the skill

@@ -6,9 +6,35 @@ pub(crate) use markdown::{outline, tidy};
 pub(crate) use meta::{metadata, title};
 
 use serde_json::Value;
+use url::Url;
+
+use crate::urls::{LinkTarget, link_target};
 
 const THIN_PAGE_CHARS: usize = 1_000;
 const PAGE_DATA_HEADING: &str = "## From the page's data";
+const LINK_KEYS: [&str; 9] = [
+    "href",
+    "image",
+    "link",
+    "logo",
+    "poster",
+    "sameas",
+    "src",
+    "thumbnail",
+    "video",
+];
+
+pub(crate) fn is_link_key(key: &str) -> bool {
+    let key = key.to_ascii_lowercase();
+    key.ends_with("url") || LINK_KEYS.contains(&key.as_str())
+}
+
+pub(crate) fn is_blocked_link(value: &Value, page: Option<&Url>) -> bool {
+    let Some(text) = value.as_str() else {
+        return false;
+    };
+    matches!(link_target(text, page), LinkTarget::Blocked)
+}
 
 pub(crate) fn structured_data(raw: &Value) -> Vec<Value> {
     raw.get("jsonld")

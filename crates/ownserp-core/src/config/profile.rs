@@ -9,6 +9,7 @@ use crate::error::{Error, Result};
 #[cfg(unix)]
 use crate::file_safety::effective_uid;
 use crate::fs_read::read_capped_text;
+use crate::text::hide_long_words;
 use crate::types::{PackTier, TimeFilter};
 
 const MAX_PROFILE_BYTES: u64 = 64 * 1024;
@@ -22,7 +23,6 @@ const REMOVED_PROFILE_KEYS: &[(&str, &str)] = &[
         "serve --http now requires a bearer token on every bind, loopback included; delete the key, then run ownserp token create <name> and give the token to each HTTP client, or connect the client over stdio (ownserp serve without --http), which needs no token",
     ),
 ];
-const LONGEST_SHOWN_WORD: usize = 23;
 
 #[derive(Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -207,24 +207,6 @@ fn known_key_at(raw: &str, start: usize) -> Option<&'static str> {
         .iter()
         .filter_map(|knob| knob.profile_key)
         .find(|key| *key == written.trim())
-}
-
-// The message itself can quote a value or key; no profile key is longer than the limit.
-fn hide_long_words(message: &str) -> String {
-    let in_word = |character: char| {
-        character.is_alphanumeric() || matches!(character, '_' | '-' | '+' | '/' | '=')
-    };
-    message
-        .split_inclusive(|character: char| !in_word(character))
-        .map(|piece| {
-            let word = piece.trim_end_matches(|character: char| !in_word(character));
-            if word.chars().count() > LONGEST_SHOWN_WORD {
-                format!("<hidden>{}", piece.get(word.len()..).unwrap_or_default())
-            } else {
-                piece.to_owned()
-            }
-        })
-        .collect()
 }
 
 #[cfg(unix)]
