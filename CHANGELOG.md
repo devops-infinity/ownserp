@@ -41,6 +41,8 @@ The minimum supported Rust version is 1.94. Raising it is recorded in this file 
 - A run-once store written by a newer build asks the operator to upgrade instead of deleting the store.
 - Reordered keys inside nested arguments, such as the objects in `batch` queries, no longer trip `ownserp.run_once_key_reused`.
 - `callsPerDay` holds when a capped caller sends free or cache-served calls at once, because each takes a one-call hold under the ledger lock.
+- `places` and `maps` keep each place's `cid`, `placeId`, and `fid` under `fields` `minimal`, so a `reviews` call can follow a minimal search.
+- A `scrape`, `resolve`, `research`, or `batch` call with bad arguments from a client that runs tasks answers `ownserp.bad_request` at once and starts no task, and `resolve` refuses a link that is not a Google redirect before it checks for the API key.
 - A task stopped by a server shutdown ends `cancelled`, like a task the caller cancelled, and a task whose work failed inside the task runner reads as an `ownserp.*` error with a remedy.
 - A REST call with `runOnceKey` keeps running when the client hangs up, so a retry with the same key replays the stored answer instead of paying again.
 - A page with deeply referenced linked data, long runs of unclosed tags or entities, or very many links no longer ties up a server worker during `scrape` or `research`.

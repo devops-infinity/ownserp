@@ -162,7 +162,7 @@ These arguments apply to `search`, `images`, `news`, `places`, `maps`, `videos`,
 - `location`: a name from `locations`. `ll`: a viewport for `maps`.
 - `autocorrect`: `false` stops Google from changing the spelling.
 - `resolveLinks`: `false` skips the wait for redirect links to resolve, up to about 30 seconds right after a search.
-- `fields`: `minimal` keeps the title, link, rank, and the one price, date, rating, or year field. `standard`, the default, adds the snippet, the date, and the search sections. `full` adds every upstream field.
+- `fields`: `minimal` keeps the title, link, rank, the one price, date, rating, or year field, and a place's `cid`, `placeId`, and `fid`, which `reviews` takes. `standard`, the default, adds the snippet, the date, and the search sections. `full` adds every upstream field.
 
 Query-shaping arguments add search operators to `q` for you, so you never write the syntax by hand. They apply to `search`, `news`, `images`, `videos`, `scholar`, `patents`, each `batch` query of those kinds, and `research`. `places`, `maps`, `shopping`, and a `batch` of `places` or `shopping` refuse them. Each list holds up to 32 items.
 
