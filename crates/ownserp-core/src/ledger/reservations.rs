@@ -784,6 +784,29 @@ mod tests {
     }
 
     #[test]
+    fn a_claim_an_older_build_wrote_is_read_and_rewritten_in_the_current_form() {
+        let older = "{\"v\":1,\"owner\":\"older\",\"credits\":3,\"ts_unix_ms\":5}\n";
+        let claims = super::parse(older).expect("the claim an older build wrote");
+        assert_eq!(claims.len(), 1);
+        assert_eq!(claims[0].budget, None);
+        assert!(claims[0].callers.is_empty());
+        let rewritten = serde_json::to_string(&claims[0]).expect("claim");
+        assert_eq!(
+            format!("{rewritten}\n"),
+            older,
+            "an older claim is written back unchanged"
+        );
+        let newer = format!(
+            "{{\"v\":{},\"owner\":\"next\",\"credits\":1,\"ts_unix_ms\":1}}\n",
+            super::CLAIM_FORMAT + 1
+        );
+        assert!(matches!(
+            super::parse(&newer),
+            Err(super::BoardFault::Newer(2))
+        ));
+    }
+
+    #[test]
     fn a_damaged_reservation_file_fails_closed_until_it_is_removed() {
         let scratch = ScratchDir::new("ledger-board-damaged");
         let path = scratch.join("calls.jsonl");

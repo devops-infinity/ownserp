@@ -12,6 +12,8 @@ The minimum supported Rust version is 1.94. Raising it is recorded in this file 
 - `powerCredits` in `callers.json` lets a named token's paid calls run up to that many credits of the shared ledger spend.
 - `/metrics` reports `auth.usableTokens`.
 - `ownserp audit remove` also deletes the run-once store.
+- `ownserp doctor` warns about each ownserp process that still runs a binary this install replaced, with its process ID and command, because an older process cannot read the ledger rows this build writes.
+- `tools/install-local.sh`, through `tools/set-up-machine.sh`, stops each `ownserp serve` process of this user that still runs the replaced binary, and names every one it stopped or could not stop.
 
 ### Changed
 

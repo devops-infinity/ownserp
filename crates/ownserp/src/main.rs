@@ -15,6 +15,7 @@ mod man;
 mod mcp_client;
 mod mcp_config;
 mod mcp_write;
+mod old_builds;
 mod output;
 mod passage_model;
 mod runtime;

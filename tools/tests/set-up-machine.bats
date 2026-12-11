@@ -196,7 +196,30 @@ esac'
 	touch "$BINARY"
 	run setup_run --binary "$BINARY"
 	[ "$status" -eq 0 ]
-	[[ "$output" == *"1 running ownserp process still runs the build it started with; reconnect or restart it to use this one (process ID 4242)"* ]]
+	[[ "$output" == *"[WARNING] 1 running ownserp process still runs the build it started with; reconnect or restart it to use this one (process ID 4242)"* ]]
+	[[ "$output" != *"stopped the old ownserp servers"* ]]
+}
+
+@test "set-up-machine stops an old ownserp server it owns and leaves another old ownserp command running" {
+	local old="$BATS_TEST_TMPDIR/old" server other
+	mkdir -p "$old"
+	printf '#!/bin/sh\ntrap "exit 0" TERM\nwhile :; do sleep 0.1; done\n' >"$old/ownserp"
+	chmod +x "$old/ownserp"
+	link_tools "$SYSTEM_BIN" sleep
+	"$old/ownserp" serve >/dev/null 2>&1 3>&- &
+	server=$!
+	"$old/ownserp" research >/dev/null 2>&1 3>&- &
+	other=$!
+	fake_tool pgrep "echo $server; echo $other"
+	touch "$BINARY"
+	run setup_run --binary "$BINARY"
+	local other_alive=0
+	kill -0 "$other" 2>/dev/null && other_alive=1
+	kill "$other" "$server" 2>/dev/null || true
+	[ "$status" -eq 0 ]
+	[[ "$output" == *"[WARNING] 2 running ownserp processes still run the build they started with"* ]]
+	[[ "$output" == *"stopped the old ownserp servers (process ID $server)"* ]]
+	[ "$other_alive" -eq 1 ]
 }
 
 @test "set-up-machine names the step and the rerun command when a termination signal stops it, and removes its staged file" {
