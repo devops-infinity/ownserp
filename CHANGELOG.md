@@ -6,6 +6,14 @@ The minimum supported Rust version is 1.94. Raising it is recorded in this file 
 
 ## [Unreleased]
 
+### Changed
+
+- Dependencies move to their newest releases: `serde` 1.0.230, `serde_json` 1.0.157, `rmcp` 3.13.0, `psl` 2.1.276, and `getrandom` 0.4.4, plus 26 transitive updates. `deny.toml` allows the build script of `cpufeatures`, added in 0.3.2, which only writes the rustc target features into `OUT_DIR`.
+
+### Security
+
+- The move to `serde` 1.0.230 and `serde_json` 1.0.157 fixes RUSTSEC-2026-0649, RUSTSEC-2026-0650, and RUSTSEC-2026-0659. It also leaves `serde` 1.0.229, which was yanked.
+
 ## [3.0.0] - 2026-12-05
 
 ### Added

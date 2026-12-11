@@ -43,6 +43,7 @@ allow-build-scripts = [
     { name = "aws-lc-rs" },
     { name = "aws-lc-sys" },
     { name = "borsh" },
+    { name = "cpufeatures" },
     { name = "crc32fast" },
     { name = "crossbeam-deque" },
     { name = "crossbeam-epoch" },
