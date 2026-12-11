@@ -15,7 +15,7 @@ keywords = ["mcp", "serper", "search", "search-api"]
 categories = ["command-line-utilities", "web-programming"]
 
 [workspace.dependencies]
-rmcp = { version = "3.12.1", default-features = false, features = [
+rmcp = { version = "3.13.0", default-features = false, features = [
     "server",
     "transport-io",
     "transport-streamable-http-server",
@@ -23,8 +23,8 @@ rmcp = { version = "3.12.1", default-features = false, features = [
     "schemars",
 ] }
 schemars = "1.2.3"
-serde = { version = "1.0.229", features = ["derive"] }
-serde_json = { version = "1.0.154", features = ["float_roundtrip", "preserve_order"] }
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = { version = "1.0.157", features = ["float_roundtrip", "preserve_order"] }
 tokio = { version = "1.54.1", features = [
     "rt",
     "rt-multi-thread",
@@ -58,7 +58,7 @@ anyhow = "1.0.105"
 sha2 = "0.11.3"
 hex = "0.4.3"
 url = "2.5.9"
-psl = "2.1.272"
+psl = "2.1.276"
 toml = "1.2.3"
 rustls = { version = "0.23.48", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
 rustls-native-certs = "0.8.5"
@@ -68,7 +68,7 @@ wiremock = "0.6.5"
 proptest = "1.12.0"
 tower = "0.5.3"
 hmac = "0.13.0"
-getrandom = "0.4.3"
+getrandom = "0.4.4"
 rustix = { version = "1.1.6", features = ["fs", "process"] }
 rten = "0.28.0"
 rten-tensor = "0.28.0"

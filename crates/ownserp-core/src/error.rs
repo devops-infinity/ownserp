@@ -153,13 +153,13 @@ impl BudgetCause {
     const fn remedy(self) -> &'static str {
         match self {
             Self::Ceiling => {
-                "The call's reserved price is above per_call_credit_ceiling, so nothing was sent. The ceiling is compared with the reservation, which is the worst price: a scrape reserves 10 credits although it usually costs 2. The caller can lower num, split the batch, or pick a cheaper tool. Only the operator can raise per_call_credit_ceiling in the profile or the server's environment and restart the server; a caller that cannot change the settings tells the operator."
+                "The call's reserved price is above per_call_credit_ceiling, so nothing was sent. The ceiling is compared with the reservation, which is the worst price: a scrape reserves 10 credits although it usually costs 2. The caller can lower num, split the batch, or pick a cheaper tool. Only the operator can raise per_call_credit_ceiling in the profile and restart the server; a caller that cannot change the settings tells the operator."
             }
             Self::Spent => {
-                "The credits recorded in the current ledger chain use up session_budget_credits, and waiting does not free them. The caller cannot act on this beyond a cheaper call: tell the operator. The operator raises session_budget_credits in the profile or the server's environment and restarts the server. Abandoned rows, written for calls whose process stopped before they finished, count like any other row: only `ownserp audit rotate` clears them, and it archives the chain and starts the whole count again at zero, so the operator runs it only when a fresh budget is intended."
+                "The credits recorded in the current ledger chain use up session_budget_credits, and waiting does not free them. The caller cannot act on this beyond a cheaper call: tell the operator. The operator raises session_budget_credits in the profile and restarts the server. Abandoned rows, written for calls whose process stopped before they finished, count like any other row: only `ownserp audit rotate` clears them, and it archives the chain and starts the whole count again at zero, so the operator runs it only when a fresh budget is intended."
             }
             Self::AboveBudget => {
-                "This call alone reserves more credits than session_budget_credits allows in total, so it can never run under this budget, whatever was spent. Pick a cheaper call: a lower num, a smaller batch, or research with maxPages 0. Only the operator can raise session_budget_credits in the profile or the server's environment and restart the server; a caller that cannot change the settings tells the operator."
+                "This call alone reserves more credits than session_budget_credits allows in total, so it can never run under this budget, whatever was spent. Pick a cheaper call: a lower num, a smaller batch, or research with maxPages 0. Only the operator can raise session_budget_credits in the profile and restart the server; a caller that cannot change the settings tells the operator."
             }
             Self::HeldHere => {
                 "Calls still in flight in this process hold the rest of the budget. Wait the seconds in retryAfterSecs for them to finish, then call again; a held credit is freed or recorded when its call ends."
@@ -578,7 +578,7 @@ impl Error {
                 "List the tools this server offers with tools/list over MCP or GET /v1/tools over REST, and use only the names it returns."
             }
             Self::ToolDisabled { .. } => {
-                "The server operator turns this tool on by setting the named profile key or environment variable and restarting the server; from the command line, set it and run the command again."
+                "The server operator turns this tool on by setting the named profile key, or the matching serve flag, and restarting the server; from the command line, set the profile key and run the command again."
             }
             Self::CallerRefused(_) => {
                 "Call only the tools that tools/list or GET /v1/tools shows for this bearer token. The operator sets each caller's tools in callers.json, in the folder of tokens.json, and the server reads a changed file within a second."

@@ -26,7 +26,7 @@ const RATE_LIMIT_MIN_BURST: u32 = 10;
 const MAX_RATE_BUCKETS: usize = 4096;
 const RATE_LIMIT_LIMIT: &str = "ratelimit-limit";
 const RATE_LIMIT_REMAINING: &str = "ratelimit-remaining";
-const RATE_LIMIT_REMEDY: &str = "Wait the number of seconds in Retry-After, then send the request again. The operator can raise rate_limit_per_minute (OWNSERP_RATE_LIMIT_PER_MINUTE), or set it to 0 to turn the limit off, and restart the server.";
+const RATE_LIMIT_REMEDY: &str = "Wait the number of seconds in Retry-After, then send the request again. The operator can raise the rate_limit_per_minute profile key, or set it to 0 to turn the limit off, and restart the server.";
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 enum CallerKey {
@@ -709,15 +709,13 @@ mod tests {
     #[tokio::test]
     async fn a_caller_over_its_rate_gets_429_with_retry_after_while_probes_pass() {
         let scratch = ScratchDir::new("rate-limit");
+        std::fs::write(scratch.profile(), "rate_limit_per_minute = 1\n").expect("profile");
         let (router, shared) = full_app(
             &scratch,
-            &[
-                ("OWNSERP_RATE_LIMIT_PER_MINUTE", "1"),
-                (
-                    "OWNSERP_BEARER_TOKENS",
-                    "alpha:alpha-token-0918273645akblcmdneofpgqhr,beta:beta-token-0918273645akblcmdneofpgqhri",
-                ),
-            ],
+            &[(
+                "OWNSERP_BEARER_TOKENS",
+                "alpha:alpha-token-0918273645akblcmdneofpgqhr,beta:beta-token-0918273645akblcmdneofpgqhri",
+            )],
             MAX_CONCURRENT_REQUESTS,
         );
         for _ in 0..10 {
@@ -749,7 +747,7 @@ mod tests {
         assert!(
             body["remedy"]
                 .as_str()
-                .is_some_and(|remedy| remedy.contains("OWNSERP_RATE_LIMIT_PER_MINUTE"))
+                .is_some_and(|remedy| remedy.contains("rate_limit_per_minute profile key"))
         );
         let other = router
             .clone()
@@ -778,11 +776,8 @@ mod tests {
     #[tokio::test]
     async fn mcp_calls_over_http_share_the_rate_of_their_caller() {
         let scratch = ScratchDir::new("rate-limit-mcp");
-        let (router, _) = full_app(
-            &scratch,
-            &[("OWNSERP_RATE_LIMIT_PER_MINUTE", "1")],
-            MAX_CONCURRENT_REQUESTS,
-        );
+        std::fs::write(scratch.profile(), "rate_limit_per_minute = 1\n").expect("profile");
+        let (router, _) = full_app(&scratch, &[], MAX_CONCURRENT_REQUESTS);
         let mcp = || {
             HttpRequest::builder()
                 .method("POST")
@@ -822,11 +817,8 @@ mod tests {
     #[tokio::test]
     async fn gated_and_refused_answers_report_the_bucket_in_ratelimit_headers() {
         let scratch = ScratchDir::new("rate-headers");
-        let (router, _) = full_app(
-            &scratch,
-            &[("OWNSERP_RATE_LIMIT_PER_MINUTE", "1")],
-            MAX_CONCURRENT_REQUESTS,
-        );
+        std::fs::write(scratch.profile(), "rate_limit_per_minute = 1\n").expect("profile");
+        let (router, _) = full_app(&scratch, &[], MAX_CONCURRENT_REQUESTS);
         for remaining in (0..10).rev() {
             let allowed = router
                 .clone()
@@ -860,11 +852,8 @@ mod tests {
     #[tokio::test]
     async fn no_ratelimit_headers_are_sent_while_the_limit_is_off() {
         let scratch = ScratchDir::new("rate-headers-off");
-        let (router, _) = full_app(
-            &scratch,
-            &[("OWNSERP_RATE_LIMIT_PER_MINUTE", "0")],
-            MAX_CONCURRENT_REQUESTS,
-        );
+        std::fs::write(scratch.profile(), "rate_limit_per_minute = 0\n").expect("profile");
+        let (router, _) = full_app(&scratch, &[], MAX_CONCURRENT_REQUESTS);
         let response = router
             .oneshot(get_with("/v1/usage", None))
             .await

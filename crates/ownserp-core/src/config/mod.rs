@@ -35,8 +35,6 @@ const MAX_BEARER_TOKEN_RUN: usize = 8;
 const BEARER_TOKENS_ENV: &str = "OWNSERP_BEARER_TOKENS";
 const BEARER_TOKEN_FILE_ENV: &str = "OWNSERP_BEARER_TOKEN_FILE";
 const TOKEN_STORE_ENV: &str = "OWNSERP_TOKEN_STORE";
-const SESSION_BUDGET_ENV: &str = "OWNSERP_SESSION_BUDGET_CREDITS";
-const PER_CALL_CEILING_ENV: &str = "OWNSERP_PER_CALL_CREDIT_CEILING";
 const ALLOWED_TOOLS_SETTING: &str = "allowed_tools";
 
 /// Settings given as command-line flags; each one wins over the environment and the profile.
@@ -212,7 +210,7 @@ const KNOBS: &[Knob] = &[
     ),
     knob(
         "require_token",
-        Some("OWNSERP_REQUIRE_TOKEN"),
+        None,
         Some("require_token"),
         None,
         show_require_token,
@@ -233,35 +231,29 @@ const KNOBS: &[Knob] = &[
     ),
     knob(
         "rate_limit_per_minute",
-        Some("OWNSERP_RATE_LIMIT_PER_MINUTE"),
+        None,
         Some("rate_limit_per_minute"),
         None,
         show_rate_limit_per_minute,
     ),
-    knob(
-        "pack",
-        Some("OWNSERP_PACK"),
-        Some("pack"),
-        Some("--pack"),
-        show_pack,
-    ),
+    knob("pack", None, Some("pack"), Some("--pack"), show_pack),
     knob(
         "usd_per_1k",
-        Some("OWNSERP_USD_PER_1K"),
+        None,
         Some("usd_per_1k"),
         None,
         show_usd_per_1k,
     ),
     knob(
         "cache_ttl_secs",
-        Some("OWNSERP_CACHE_TTL_SECS"),
+        None,
         Some("cache_ttl_secs"),
         Some("--cache-ttl"),
         show_cache_ttl_secs,
     ),
     knob(
         "cache_max_bytes",
-        Some("OWNSERP_CACHE_MAX_BYTES"),
+        None,
         Some("cache_max_bytes"),
         None,
         show_cache_max_bytes,
@@ -275,49 +267,49 @@ const KNOBS: &[Knob] = &[
     ),
     knob(
         "per_call_credit_ceiling",
-        Some(PER_CALL_CEILING_ENV),
+        None,
         Some("per_call_credit_ceiling"),
         None,
         show_per_call_credit_ceiling,
     ),
     knob(
         "session_budget_credits",
-        Some(SESSION_BUDGET_ENV),
+        None,
         Some("session_budget_credits"),
         None,
         show_session_budget_credits,
     ),
     knob(
         "enable_batch",
-        Some("OWNSERP_ENABLE_BATCH"),
+        None,
         Some("enable_batch"),
         Some("--enable-batch/--no-batch"),
         show_enable_batch,
     ),
     knob(
         ALLOWED_TOOLS_SETTING,
-        Some("OWNSERP_ALLOWED_TOOLS"),
+        None,
         Some("allowed_tools"),
         Some("--allowed-tools"),
         show_allowed_tools,
     ),
     knob(
         "request_timeout_secs",
-        Some("OWNSERP_REQUEST_TIMEOUT_SECS"),
+        None,
         Some("request_timeout_secs"),
         None,
         show_request_timeout_secs,
     ),
     knob(
         "default_freshness",
-        Some("OWNSERP_DEFAULT_FRESHNESS"),
+        None,
         Some("default_freshness"),
         None,
         show_default_freshness,
     ),
     knob(
         "auto_resolve_links",
-        Some("OWNSERP_AUTO_RESOLVE_LINKS"),
+        None,
         Some("auto_resolve_links"),
         None,
         show_auto_resolve_links,
@@ -411,7 +403,7 @@ fn show_usd_per_1k(settings: &Settings) -> String {
                 "<unset; the {} pack rate ${rate:.2} applies>",
                 pack_name(settings.costs.pack)
             ),
-            None => "<unset; set OWNSERP_USD_PER_1K for the custom pack>".to_owned(),
+            None => "<unset; set the usd_per_1k profile key for the custom pack>".to_owned(),
         },
         |rate| rate.to_string(),
     )
@@ -645,7 +637,7 @@ impl Settings {
         }
         self.reach_beyond_this_machine().map(|reason| {
             format!(
-                "{reason} and per_call_credit_ceiling is not set, so one call may spend the whole session budget; set per_call_credit_ceiling ({PER_CALL_CEILING_ENV}, or the per_call_credit_ceiling profile key)"
+                "{reason} and per_call_credit_ceiling is not set, so one call may spend the whole session budget; set the per_call_credit_ceiling profile key"
             )
         })
     }
@@ -786,7 +778,7 @@ impl Settings {
                 )));
             } else if self.access.require_token {
                 refusals.push(Error::Config(format!(
-                    "{} and no usable bearer token is configured; {remedy}; to serve HTTP without a token on purpose, set OWNSERP_REQUIRE_TOKEN=false or require_token = false in the profile; the stdio transport needs no token",
+                    "{} and no usable bearer token is configured; {remedy}; to serve HTTP without a token on purpose, set require_token = false in the profile; the stdio transport needs no token",
                     self.require_token_origin()
                 )));
             }
@@ -945,7 +937,7 @@ fn has_sequential_run(characters: &[char]) -> bool {
 
 pub(crate) fn spend_cap_problem(reason: &str, bind: &str) -> String {
     format!(
-        "{reason}, so the server needs a spending cap; set session_budget_credits ({SESSION_BUDGET_ENV}, or the session_budget_credits profile key) to the most credits all callers may spend together, and per_call_credit_ceiling ({PER_CALL_CEILING_ENV}, or the per_call_credit_ceiling profile key) to cap one call, then check the result with ownserp doctor --http --bind {bind}; a loopback bind such as 127.0.0.1:8777 may run uncapped with a warning when no outside allowed host is set"
+        "{reason}, so the server needs a spending cap; set the session_budget_credits profile key to the most credits all callers may spend together, and the per_call_credit_ceiling profile key to cap one call, then check the result with ownserp doctor --http --bind {bind}; a loopback bind such as 127.0.0.1:8777 may run uncapped with a warning when no outside allowed host is set"
     )
 }
 
@@ -1163,16 +1155,14 @@ mod tests {
             "{refusals:?}"
         );
         assert!(
-            refusals[1].contains("needs a spending cap; set session_budget_credits"),
+            refusals[1]
+                .contains("needs a spending cap; set the session_budget_credits profile key"),
             "{refusals:?}"
         );
         let local = load(
             "outside-host-none",
-            "",
-            &[
-                ("OWNSERP_TRUSTED_PROXIES", "10.0.0.0/8"),
-                ("OWNSERP_REQUIRE_TOKEN", "false"),
-            ],
+            "require_token = false\n",
+            &[("OWNSERP_TRUSTED_PROXIES", "10.0.0.0/8")],
             Overrides {
                 http: Some(true),
                 ..base_overrides()
@@ -1201,19 +1191,28 @@ mod tests {
             refusal.starts_with("configuration: require_token turns require_token on"),
             "{refusal}"
         );
-        let from_env = load(
+        let env_ignored = load(
             "refusal-set-by-env",
             "",
-            &[("OWNSERP_REQUIRE_TOKEN", "true")],
+            &[("OWNSERP_REQUIRE_TOKEN", "false")],
             Overrides {
                 http: Some(true),
                 ..base_overrides()
             },
         )
         .expect("settings");
-        let refusal = from_env.serve_refusals()[0].to_string();
+        assert!(env_ignored.require_token());
+        assert_eq!(env_ignored.source("require_token"), SettingSource::Default);
+        assert_eq!(
+            env_ignored.removed_variables(),
+            vec![(
+                "OWNSERP_REQUIRE_TOKEN".to_owned(),
+                Some("the require_token profile key".to_owned())
+            )]
+        );
+        let refusal = env_ignored.serve_refusals()[0].to_string();
         assert!(
-            refusal.starts_with("configuration: OWNSERP_REQUIRE_TOKEN turns require_token on"),
+            refusal.starts_with("configuration: require_token is on by default"),
             "{refusal}"
         );
     }
@@ -1243,7 +1242,7 @@ mod tests {
             "require_token is on by default and no usable bearer token is configured",
             "ownserp token create <name>",
             "OWNSERP_BEARER_TOKENS",
-            "OWNSERP_REQUIRE_TOKEN=false",
+            "set require_token = false in the profile",
             "the stdio transport needs no token",
         ] {
             assert!(text.contains(expected), "{expected}: {text}");

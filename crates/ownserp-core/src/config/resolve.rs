@@ -1,7 +1,6 @@
 use std::fmt::Display;
 use std::ops::RangeInclusive;
 use std::path::PathBuf;
-use std::str::FromStr;
 use std::time::Duration;
 
 use secrecy::{ExposeSecret, SecretString};
@@ -13,10 +12,10 @@ use super::profile::{Profile, resolve_profile};
 use super::tokens::{bearer_tokens, readable_static_names};
 use super::{
     API_KEY_ENV, Access, BEARER_TOKENS_ENV, Costs, KNOBS, Overrides, SettingSource, Settings,
-    TOKEN_STORE_ENV, TokenSources, ToolDefaults, env_var_named, knob_named, parse_pack_name,
+    TOKEN_STORE_ENV, TokenSources, ToolDefaults, env_var_named, knob_named,
 };
 use crate::error::{Error, Result};
-use crate::types::{ApiKeySource, PackTier, TimeFilter};
+use crate::types::{ApiKeySource, TimeFilter};
 
 const DEFAULT_BIND: &str = "127.0.0.1:8777";
 const DEFAULT_CACHE_MAX_BYTES: usize = 16 * 1024 * 1024;
@@ -28,32 +27,50 @@ const MAX_RATE_LIMIT_PER_MINUTE: u32 = 100_000;
 const API_KEY_MAX_CHARS: usize = 512;
 
 const REMOVED_VARIABLES: &[(&str, Option<&str>)] = &[
-    ("OWN_SERPER_PROFILE", Some("OWNSERP_PROFILE")),
-    ("OWN_SERPER_BIND", Some("OWNSERP_BIND")),
-    ("OWN_SERPER_BEARER_TOKENS", Some("OWNSERP_BEARER_TOKENS")),
-    ("OWN_SERPER_ALLOWED_HOSTS", Some("OWNSERP_ALLOWED_HOSTS")),
-    ("OWN_SERPER_CACHE_TTL_SECS", Some("OWNSERP_CACHE_TTL_SECS")),
-    ("OWN_SERPER_LEDGER_DIR", Some("OWNSERP_LEDGER_DIR")),
-    (
-        "OWN_SERPER_PER_CALL_CREDIT_CEILING",
-        Some("OWNSERP_PER_CALL_CREDIT_CEILING"),
-    ),
-    (
-        "OWN_SERPER_SESSION_BUDGET_CREDITS",
-        Some("OWNSERP_SESSION_BUDGET_CREDITS"),
-    ),
-    (
-        "OWN_SERPER_DEFAULT_FRESHNESS",
-        Some("OWNSERP_DEFAULT_FRESHNESS"),
-    ),
-    (
-        "OWN_SERPER_AUTO_RESOLVE_LINKS",
-        Some("OWNSERP_AUTO_RESOLVE_LINKS"),
-    ),
-    ("OWN_SERPER_LOG_FORMAT", Some("OWNSERP_LOG_FORMAT")),
-    ("OWN_SERPER_IN_CONTAINER", Some("OWNSERP_IN_CONTAINER")),
-    ("SERPER_USD_PER_1K", Some("OWNSERP_USD_PER_1K")),
     ("OWNSERP_TRUSTED_PROXIES", None),
+    ("OWNSERP_PACK", Some("the pack profile key")),
+    ("OWNSERP_USD_PER_1K", Some("the usd_per_1k profile key")),
+    (
+        "OWNSERP_CACHE_TTL_SECS",
+        Some("the cache_ttl_secs profile key"),
+    ),
+    (
+        "OWNSERP_CACHE_MAX_BYTES",
+        Some("the cache_max_bytes profile key"),
+    ),
+    (
+        "OWNSERP_PER_CALL_CREDIT_CEILING",
+        Some("the per_call_credit_ceiling profile key"),
+    ),
+    (
+        "OWNSERP_SESSION_BUDGET_CREDITS",
+        Some("the session_budget_credits profile key"),
+    ),
+    (
+        "OWNSERP_RATE_LIMIT_PER_MINUTE",
+        Some("the rate_limit_per_minute profile key"),
+    ),
+    ("OWNSERP_ENABLE_BATCH", Some("the enable_batch profile key")),
+    (
+        "OWNSERP_ALLOWED_TOOLS",
+        Some("the allowed_tools profile key"),
+    ),
+    (
+        "OWNSERP_DEFAULT_FRESHNESS",
+        Some("the default_freshness profile key"),
+    ),
+    (
+        "OWNSERP_AUTO_RESOLVE_LINKS",
+        Some("the auto_resolve_links profile key"),
+    ),
+    (
+        "OWNSERP_REQUEST_TIMEOUT_SECS",
+        Some("the request_timeout_secs profile key"),
+    ),
+    (
+        "OWNSERP_REQUIRE_TOKEN",
+        Some("the require_token profile key"),
+    ),
 ];
 
 type ApiKeyResolution = (Option<SecretString>, ApiKeySource, Option<String>);
@@ -122,37 +139,19 @@ impl<'a> Resolver<'a> {
         value
     }
 
-    fn pick<T: FromStr>(
-        &mut self,
-        env: &impl Fn(&str) -> Option<String>,
-        name: &'static str,
-        flag: Option<T>,
-        profile: Option<T>,
-    ) -> Result<Option<T>> {
-        let from_env = match env_parse::<T>(env, name) {
-            Ok(value) => value,
-            Err(error) if flag.is_some() || profile.is_some() => {
-                self.report(error)?;
-                None
-            }
-            Err(error) => {
-                self.refuse(name, error)?;
-                None
-            }
-        };
-        Ok(self.choose(name, flag, from_env, profile))
+    fn pick<T>(&mut self, name: &'static str, flag: Option<T>, profile: Option<T>) -> Option<T> {
+        self.choose(name, flag, None, profile)
     }
 
-    fn pick_bounded<T: FromStr + PartialOrd + Display + Copy>(
+    fn pick_bounded<T: PartialOrd + Display + Copy>(
         &mut self,
-        env: &impl Fn(&str) -> Option<String>,
         name: &'static str,
         profile: Option<T>,
         default: T,
         valid: RangeInclusive<T>,
         rule: &str,
     ) -> Result<T> {
-        let value = self.pick(env, name, None, profile)?.unwrap_or(default);
+        let value = self.pick(name, None, profile).unwrap_or(default);
         if valid.contains(&value) {
             return Ok(value);
         }
@@ -317,14 +316,14 @@ impl Settings {
         K: FnOnce() -> Result<Option<SecretString>> + Send + 'static,
     {
         let mut resolver = Resolver::new(tolerated);
-        let removed_variables = removed_variables_in(env);
+        let removed_variables = removed_variables_in(|name| env(name).is_some());
         let (profile_path, mut profile) =
             resolve_profile(&mut resolver, overrides.profile.take(), env)?;
         let (api_key, api_key_source, api_key_error) =
             resolve_api_key(&mut resolver, env, keychain, KEYCHAIN_DEADLINE)?;
         let access = resolve_access(&mut resolver, env, &mut overrides, &mut profile)?;
         let costs = resolve_costs(&mut resolver, env, &mut overrides, &mut profile)?;
-        let tools = resolve_tool_defaults(&mut resolver, env, &overrides, &profile)?;
+        let tools = resolve_tool_defaults(&mut resolver, &overrides, &profile)?;
         resolver.mark_profile_defaults_as_fallback();
         Ok(Self {
             api_key,
@@ -409,7 +408,7 @@ fn resolve_access(
     let bind = resolver.choose("bind", overrides.bind.take(), bind_env, profile.bind.take());
     let (bearer_token_file, bearer_tokens) =
         bearer_tokens(resolver, overrides.bearer_token_file.take(), env)?;
-    let require_token = resolver.pick(env, "require_token", None, profile.require_token)?;
+    let require_token = resolver.pick("require_token", None, profile.require_token);
     let token_store = token_store(
         resolver,
         overrides.token_store.take(),
@@ -417,7 +416,6 @@ fn resolve_access(
         profile.token_store.take(),
     )?;
     let rate_limit_per_minute = resolver.pick_bounded(
-        env,
         "rate_limit_per_minute",
         profile.rate_limit_per_minute,
         DEFAULT_RATE_LIMIT_PER_MINUTE,
@@ -444,17 +442,14 @@ fn resolve_costs(
     overrides: &mut Overrides,
     profile: &mut Profile,
 ) -> Result<Costs> {
-    let pack_env = resolver.tolerate("pack", env_pack(env))?.flatten();
-    let pack = resolver.choose("pack", overrides.pack, pack_env, profile.pack);
-    let usd_per_1k = resolve_usd_rate(resolver, env, profile.usd_per_1k)?;
+    let pack = resolver.pick("pack", overrides.pack, profile.pack);
+    let usd_per_1k = resolve_usd_rate(resolver, profile.usd_per_1k)?;
     let cache_ttl_secs = resolver.pick(
-        env,
         "cache_ttl_secs",
         overrides.cache_ttl_secs,
         profile.cache_ttl_secs,
-    )?;
+    );
     let cache_max_bytes = resolver.pick_bounded(
-        env,
         "cache_max_bytes",
         profile.cache_max_bytes,
         DEFAULT_CACHE_MAX_BYTES,
@@ -474,34 +469,25 @@ fn resolve_costs(
         cache_max_bytes,
         ledger_dir,
         per_call_credit_ceiling: resolver.pick(
-            env,
             "per_call_credit_ceiling",
             None,
             profile.per_call_credit_ceiling,
-        )?,
+        ),
         session_budget_credits: resolver.pick(
-            env,
             "session_budget_credits",
             None,
             profile.session_budget_credits,
-        )?,
+        ),
     })
 }
 
 fn resolve_tool_defaults(
     resolver: &mut Resolver<'_>,
-    env: &impl Fn(&str) -> Option<String>,
     overrides: &Overrides,
     profile: &Profile,
 ) -> Result<ToolDefaults> {
-    let enable_batch = resolver.pick(
-        env,
-        "enable_batch",
-        overrides.enable_batch,
-        profile.enable_batch,
-    )?;
+    let enable_batch = resolver.pick("enable_batch", overrides.enable_batch, profile.enable_batch);
     let request_timeout_secs = resolver.pick_bounded(
-        env,
         "request_timeout_secs",
         profile.request_timeout_secs,
         DEFAULT_REQUEST_TIMEOUT_SECS,
@@ -510,13 +496,11 @@ fn resolve_tool_defaults(
     )?;
     let allowed_tools = resolve_allowed_tools(
         resolver,
-        env,
         overrides.allowed_tools.clone(),
         profile.allowed_tools.clone(),
     )?;
-    let default_freshness = resolve_freshness(resolver, env, profile.default_freshness)?;
-    let auto_resolve_links =
-        resolver.pick(env, "auto_resolve_links", None, profile.auto_resolve_links)?;
+    let default_freshness = resolve_freshness(resolver, profile.default_freshness);
+    let auto_resolve_links = resolver.pick("auto_resolve_links", None, profile.auto_resolve_links);
     Ok(ToolDefaults {
         enable_batch: enable_batch.unwrap_or(false),
         allowed_tools,
@@ -528,14 +512,11 @@ fn resolve_tool_defaults(
 
 fn resolve_allowed_tools(
     resolver: &mut Resolver<'_>,
-    env: &impl Fn(&str) -> Option<String>,
     flag: Option<Vec<String>>,
     profile: Option<Vec<String>>,
 ) -> Result<Option<Vec<String>>> {
     let flag_given = flag.is_some();
-    let from_env = setting_env(env, "allowed_tools")
-        .map(|(_, raw)| raw.split(',').map(str::to_owned).collect::<Vec<_>>());
-    let Some(names) = resolver.choose("allowed_tools", flag, from_env, profile) else {
+    let Some(names) = resolver.pick("allowed_tools", flag, profile) else {
         return Ok(None);
     };
     let origin = if flag_given {
@@ -608,18 +589,14 @@ fn without_userinfo(entry: String) -> String {
     }
 }
 
-fn resolve_usd_rate(
-    resolver: &mut Resolver<'_>,
-    env: &impl Fn(&str) -> Option<String>,
-    profile: Option<f64>,
-) -> Result<Option<f64>> {
-    let rate = resolver.pick(env, "usd_per_1k", None, profile)?;
+fn resolve_usd_rate(resolver: &mut Resolver<'_>, profile: Option<f64>) -> Result<Option<f64>> {
+    let rate = resolver.pick("usd_per_1k", None, profile);
     match rate {
         Some(rate) if !rate.is_finite() || rate < 0.0 => {
             resolver.refuse(
                 "usd_per_1k",
                 Error::Config(format!(
-                    "the USD rate {rate} is not a finite, non-negative number; set OWNSERP_USD_PER_1K or usd_per_1k"
+                    "the USD rate {rate} is not a finite, non-negative number; set the usd_per_1k profile key"
                 )),
             )?;
             Ok(None)
@@ -630,38 +607,13 @@ fn resolve_usd_rate(
 
 fn resolve_freshness(
     resolver: &mut Resolver<'_>,
-    env: &impl Fn(&str) -> Option<String>,
     profile: Option<TimeFilter>,
-) -> Result<Option<TimeFilter>> {
-    let from_env = match setting_env(env, "default_freshness") {
-        Some((var, raw)) => resolver.tolerate(
-            "default_freshness",
-            TimeFilter::from_name(&raw).ok_or_else(|| {
-                Error::Config(format!(
-                    "{var} is {raw}; use hour, day, week, month, year, or all"
-                ))
-            }),
-        )?,
-        None => None,
-    };
-    Ok(
-        match resolver.choose("default_freshness", None, from_env, profile) {
-            None => Some(TimeFilter::Year),
-            Some(TimeFilter::All) => None,
-            Some(filter) => Some(filter),
-        },
-    )
-}
-
-fn env_pack(env: &impl Fn(&str) -> Option<String>) -> Result<Option<PackTier>> {
-    let Some((var, raw)) = setting_env(env, "pack") else {
-        return Ok(None);
-    };
-    parse_pack_name(&raw).map(Some).ok_or_else(|| {
-        Error::Config(format!(
-            "{var} is {raw:?}; use starter, standard, scale, ultimate, or custom"
-        ))
-    })
+) -> Option<TimeFilter> {
+    match resolver.pick("default_freshness", None, profile) {
+        None => Some(TimeFilter::Year),
+        Some(TimeFilter::All) => None,
+        Some(filter) => Some(filter),
+    }
 }
 
 fn checked_key(source: ApiKeySource, value: String) -> Result<SecretString> {
@@ -705,38 +657,21 @@ fn key_shape_error(source: ApiKeySource, key: &str) -> Option<String> {
     })
 }
 
-fn env_parse<T: FromStr>(env: &impl Fn(&str) -> Option<String>, name: &str) -> Result<Option<T>> {
-    let Some((var, raw)) = setting_env(env, name) else {
-        return Ok(None);
-    };
-    raw.parse::<T>().map(Some).map_err(|_| {
-        Error::Config(format!(
-            "{var} is set to {raw:?}; set it to {}, or unset it",
-            accepted_form::<T>()
-        ))
-    })
-}
-
 /// The removed variables set in this process's environment, each with its new name when it has one.
 pub fn removed_variables_set() -> Vec<(String, Option<String>)> {
-    removed_variables_in(&super::process_env)
+    removed_variables_in(|name| std::env::var_os(name).is_some())
 }
 
-fn removed_variables_in(env: &impl Fn(&str) -> Option<String>) -> Vec<(String, Option<String>)> {
+fn removed_variables_in(is_set: impl Fn(&str) -> bool) -> Vec<(String, Option<String>)> {
     REMOVED_VARIABLES
         .iter()
-        .filter(|(old, _)| env(old).is_some())
+        .filter(|(old, _)| is_set(old))
         .map(|(old, new)| ((*old).to_owned(), new.map(str::to_owned)))
         .collect()
 }
 
-fn accepted_form<T>() -> &'static str {
-    match std::any::type_name::<T>() {
-        "bool" => "true or false",
-        "u8" | "u16" | "u32" | "u64" | "usize" => "a whole number of 0 or more",
-        "f32" | "f64" => "a number",
-        other => other,
-    }
+pub(super) fn is_removed_variable(name: &str) -> bool {
+    REMOVED_VARIABLES.iter().any(|(old, _)| *old == name)
 }
 
 pub(super) fn non_empty_env(env: &impl Fn(&str) -> Option<String>, name: &str) -> Option<String> {
@@ -778,51 +713,109 @@ mod tests {
     use crate::config::test_support::{base_overrides, load};
 
     #[test]
-    fn a_value_that_does_not_parse_names_the_accepted_form() {
-        let env = |name: &str| (name == "OWNSERP_REQUIRE_TOKEN").then(|| "yes".to_owned());
-        let error = env_parse::<bool>(&env, "require_token").expect_err("not a bool");
+    fn a_profile_value_of_the_wrong_type_names_its_key() {
+        let error = load(
+            "require-token-text",
+            "require_token = \"yes\"\n",
+            &[],
+            base_overrides(),
+        )
+        .expect_err("not a bool");
+        assert_eq!(error.code(), "ownserp.config_error");
         let text = error.to_string();
-        assert!(text.contains("OWNSERP_REQUIRE_TOKEN"), "{text}");
-        assert!(text.contains("true or false"), "{text}");
-        assert_eq!(accepted_form::<u32>(), "a whole number of 0 or more");
-        assert_eq!(accepted_form::<f64>(), "a number");
+        assert!(text.contains(" in require_token: "), "{text}");
+        assert!(text.contains("a boolean"), "{text}");
     }
 
     #[test]
     fn a_setting_reads_its_variable_name_from_the_knob_table() {
-        let env = |name: &str| (name == "OWNSERP_PACK").then(|| " scale ".to_owned());
+        let env = |name: &str| match name {
+            "OWNSERP_BIND" => Some(" 127.0.0.1:9000 ".to_owned()),
+            "OWNSERP_PACK" => Some("scale".to_owned()),
+            _ => None,
+        };
         assert_eq!(
-            setting_env(&env, "pack"),
-            Some(("OWNSERP_PACK", "scale".to_owned()))
+            setting_env(&env, "bind"),
+            Some(("OWNSERP_BIND", "127.0.0.1:9000".to_owned()))
         );
-        assert_eq!(setting_env(&env, "bind"), None);
+        assert_eq!(setting_env(&env, "pack"), None);
         assert_eq!(setting_env(&env, "http"), None);
         assert_eq!(setting_env(&env, "no_such_setting"), None);
     }
 
     #[test]
-    fn every_setting_read_by_name_has_a_variable() {
+    fn only_the_bootstrap_settings_have_a_variable() {
         for name in [
             "profile",
             "api_key",
             "bind",
-            "require_token",
             "token_store",
             "allowed_hosts",
-            "rate_limit_per_minute",
+            "ledger_dir",
+        ] {
+            assert!(env_var_named(name).is_some(), "{name}");
+        }
+        for name in [
             "pack",
             "usd_per_1k",
             "cache_ttl_secs",
             "cache_max_bytes",
-            "ledger_dir",
             "per_call_credit_ceiling",
             "session_budget_credits",
+            "rate_limit_per_minute",
             "enable_batch",
-            "request_timeout_secs",
+            "allowed_tools",
             "default_freshness",
             "auto_resolve_links",
+            "request_timeout_secs",
+            "require_token",
         ] {
-            assert!(env_var_named(name).is_some(), "{name}");
+            assert_eq!(env_var_named(name), None, "{name}");
+            let old = format!("OWNSERP_{}", name.to_ascii_uppercase());
+            let replacement = format!("the {name} profile key");
+            let expected = (old.as_str(), Some(replacement.as_str()));
+            assert!(REMOVED_VARIABLES.contains(&expected), "{old}");
+        }
+    }
+
+    #[test]
+    fn every_removed_variable_names_a_setting_that_exists_and_is_never_read() {
+        for (old, new) in REMOVED_VARIABLES {
+            assert!(
+                KNOBS.iter().all(|knob| knob.env_var != Some(*old)),
+                "{old} is removed and still read"
+            );
+            let Some(text) = new else {
+                continue;
+            };
+            let knob = KNOBS
+                .iter()
+                .find(|knob| knob.env_var == Some(*text))
+                .or_else(|| {
+                    let key = text.strip_prefix("the ")?.strip_suffix(" profile key")?;
+                    KNOBS.iter().find(|knob| knob.profile_key == Some(key))
+                })
+                .unwrap_or_else(|| panic!("{old} points at {text}, which no setting has"));
+            let settings = load(
+                &format!("removed-{}", knob.name),
+                "",
+                &[(old, "not a value")],
+                base_overrides(),
+            )
+            .unwrap_or_else(|error| panic!("{old} was read: {error}"));
+            assert_eq!(
+                settings.removed_variables(),
+                vec![((*old).to_owned(), Some((*text).to_owned()))]
+            );
+            assert!(
+                !settings
+                    .sources
+                    .iter()
+                    .any(|(name, source)| *name == knob.name
+                        && *source == SettingSource::Environment),
+                "{old} set {} from the environment",
+                knob.name
+            );
         }
     }
 
@@ -836,12 +829,10 @@ mod tests {
 
     #[test]
     fn a_bounded_pick_keeps_a_value_in_range_and_falls_back_on_one_outside() {
-        let env = |name: &str| (name == "OWNSERP_REQUEST_TIMEOUT_SECS").then(|| "700".to_owned());
         let mut problems = Vec::new();
         let mut resolver = Resolver::new(Some(&mut problems));
         let kept = resolver
             .pick_bounded(
-                &|_: &str| None,
                 "request_timeout_secs",
                 Some(5_u64),
                 30,
@@ -852,18 +843,21 @@ mod tests {
         assert_eq!(kept, 5);
         let fallback = resolver
             .pick_bounded(
-                &env,
                 "request_timeout_secs",
-                None,
+                Some(700_u64),
                 30,
                 1..=600,
                 "use 1 to 600",
             )
             .expect("tolerated");
         assert_eq!(fallback, 30);
+        let unset = resolver
+            .pick_bounded("request_timeout_secs", None, 30, 1..=600, "use 1 to 600")
+            .expect("unset");
+        assert_eq!(unset, 30);
         assert_eq!(
             problems.iter().map(ToString::to_string).collect::<Vec<_>>(),
-            vec!["configuration: OWNSERP_REQUEST_TIMEOUT_SECS is 700; use 1 to 600".to_owned()]
+            vec!["configuration: request_timeout_secs is 700; use 1 to 600".to_owned()]
         );
     }
 
@@ -879,7 +873,14 @@ mod tests {
             base_overrides(),
         )
         .expect("settings");
-        assert_eq!(env_set.default_freshness(), Some(TimeFilter::Month));
+        assert_eq!(env_set.default_freshness(), Some(TimeFilter::Year));
+        assert_eq!(
+            env_set.removed_variables(),
+            vec![(
+                "OWNSERP_DEFAULT_FRESHNESS".to_owned(),
+                Some("the default_freshness profile key".to_owned())
+            )]
+        );
 
         let profile_set = load(
             "freshness-profile",
@@ -901,11 +902,16 @@ mod tests {
 
         let bad = load(
             "freshness-bad",
-            "",
-            &[("OWNSERP_DEFAULT_FRESHNESS", "decade")],
+            "default_freshness = \"decade\"\n",
+            &[],
             base_overrides(),
+        )
+        .expect_err("not a freshness name")
+        .to_string();
+        assert!(
+            bad.contains("decade is not hour, day, week, month, year, or all"),
+            "{bad}"
         );
-        assert!(bad.is_err());
     }
 
     #[test]
@@ -924,18 +930,23 @@ mod tests {
     }
 
     #[test]
-    fn the_usd_override_reads_from_the_environment() {
+    fn the_usd_override_reads_from_the_profile_and_never_from_the_environment() {
         let settings = load(
             "usd",
-            "",
-            &[
-                ("SERPER_API_KEY", "test-key"),
-                ("OWNSERP_USD_PER_1K", "0.42"),
-            ],
+            "usd_per_1k = 0.42\n",
+            &[("SERPER_API_KEY", "test-key"), ("OWNSERP_USD_PER_1K", "9")],
             base_overrides(),
         )
         .expect("settings");
         assert_eq!(settings.usd_per_1k(), Some(0.42));
+        assert_eq!(settings.source("usd_per_1k"), SettingSource::Profile);
+        assert_eq!(
+            settings.removed_variables(),
+            vec![(
+                "OWNSERP_USD_PER_1K".to_owned(),
+                Some("the usd_per_1k profile key".to_owned())
+            )]
+        );
     }
 
     #[test]
@@ -958,18 +969,25 @@ mod tests {
     }
 
     #[test]
-    fn a_non_finite_rate_is_refused() {
-        let error = load(
-            "usdnan",
-            "",
-            &[
-                ("SERPER_API_KEY", "test-key"),
-                ("OWNSERP_USD_PER_1K", "NaN"),
-            ],
-            base_overrides(),
-        )
-        .expect_err("must fail");
-        assert!(error.to_string().contains("OWNSERP_USD_PER_1K"));
+    fn a_non_finite_or_negative_rate_is_refused() {
+        for (label, body, shown) in [
+            ("usdnan", "usd_per_1k = nan\n", "NaN"),
+            ("usdneg", "usd_per_1k = -1.5\n", "-1.5"),
+        ] {
+            let error = load(
+                label,
+                body,
+                &[("SERPER_API_KEY", "test-key")],
+                base_overrides(),
+            )
+            .expect_err("must fail");
+            assert_eq!(
+                error.to_string(),
+                format!(
+                    "configuration: the USD rate {shown} is not a finite, non-negative number; set the usd_per_1k profile key"
+                )
+            );
+        }
     }
 
     #[test]
@@ -1091,7 +1109,7 @@ mod tests {
     }
 
     #[test]
-    fn the_credit_limits_come_from_the_environment() {
+    fn the_credit_limits_come_from_the_profile_and_never_from_the_environment() {
         let settings = load(
             "limits-env",
             "per_call_credit_ceiling = 9\nsession_budget_credits = 90\n",
@@ -1103,10 +1121,23 @@ mod tests {
             base_overrides(),
         )
         .expect("settings");
-        assert_eq!(settings.per_call_credit_ceiling(), Some(3));
+        assert_eq!(settings.per_call_credit_ceiling(), Some(9));
         assert_eq!(
             settings.session_budget_credits(),
-            Some(crate::Credits::new(30))
+            Some(crate::Credits::new(90))
+        );
+        assert_eq!(
+            settings.removed_variables(),
+            vec![
+                (
+                    "OWNSERP_PER_CALL_CREDIT_CEILING".to_owned(),
+                    Some("the per_call_credit_ceiling profile key".to_owned())
+                ),
+                (
+                    "OWNSERP_SESSION_BUDGET_CREDITS".to_owned(),
+                    Some("the session_budget_credits profile key".to_owned())
+                ),
+            ]
         );
     }
 
@@ -1114,19 +1145,15 @@ mod tests {
     fn a_non_numeric_credit_limit_is_refused() {
         let error = load(
             "limits-bad",
-            "",
-            &[
-                ("SERPER_API_KEY", "test-key"),
-                ("OWNSERP_PER_CALL_CREDIT_CEILING", "many"),
-            ],
+            "per_call_credit_ceiling = \"many\"\n",
+            &[("SERPER_API_KEY", "test-key")],
             base_overrides(),
         )
         .expect_err("must fail");
-        assert!(
-            error
-                .to_string()
-                .contains("OWNSERP_PER_CALL_CREDIT_CEILING")
-        );
+        assert_eq!(error.code(), "ownserp.config_error");
+        let text = error.to_string();
+        assert!(text.contains(" in per_call_credit_ceiling: "), "{text}");
+        assert!(text.contains("invalid type"), "{text}");
     }
 
     #[test]
@@ -1173,14 +1200,14 @@ mod tests {
         );
         let error = load(
             "bound-text-cache",
-            "",
-            &[("OWNSERP_CACHE_MAX_BYTES", "1073741825")],
+            "cache_max_bytes = 1073741825\n",
+            &[("OWNSERP_CACHE_MAX_BYTES", "1024")],
             base_overrides(),
         )
         .expect_err("must fail");
         assert_eq!(
             error.to_string(),
-            "configuration: OWNSERP_CACHE_MAX_BYTES is 1073741825; the cap is 1073741824 bytes (1 GiB)"
+            "configuration: cache_max_bytes is 1073741825; the cap is 1073741824 bytes (1 GiB)"
         );
     }
 
@@ -1223,15 +1250,18 @@ mod tests {
         let settings = load(
             "removed-usd",
             "",
-            &[("SERPER_API_KEY", "test-key"), ("SERPER_USD_PER_1K", "1.5")],
+            &[
+                ("SERPER_API_KEY", "test-key"),
+                ("OWNSERP_USD_PER_1K", "1.5"),
+            ],
             base_overrides(),
         )
         .expect("settings");
         assert_eq!(
             settings.removed_variables(),
             vec![(
-                "SERPER_USD_PER_1K".to_owned(),
-                Some("OWNSERP_USD_PER_1K".to_owned())
+                "OWNSERP_USD_PER_1K".to_owned(),
+                Some("the usd_per_1k profile key".to_owned())
             )]
         );
         assert_eq!(settings.usd_per_1k(), None);
@@ -1259,7 +1289,7 @@ mod tests {
     }
 
     #[test]
-    fn allowed_tools_reads_the_flag_the_variable_and_the_profile_in_that_order() {
+    fn allowed_tools_reads_the_flag_then_the_profile_and_never_the_environment() {
         let profile = "allowed_tools = [\"search\", \"usage\"]\n";
         let from_profile =
             load("allowed-profile", profile, &[], base_overrides()).expect("settings");
@@ -1268,10 +1298,28 @@ mod tests {
             Some(&["search".to_owned(), "usage".to_owned()][..])
         );
         assert_eq!(from_profile.source("allowed_tools"), SettingSource::Profile);
-        let env = [("OWNSERP_ALLOWED_TOOLS", " news , search,news ")];
-        let from_env = load("allowed-env", profile, &env, base_overrides()).expect("settings");
+        let env = [("OWNSERP_ALLOWED_TOOLS", "news")];
+        let env_ignored = load("allowed-env", profile, &env, base_overrides()).expect("settings");
         assert_eq!(
-            from_env.allowed_tools(),
+            env_ignored.allowed_tools(),
+            Some(&["search".to_owned(), "usage".to_owned()][..])
+        );
+        assert_eq!(
+            env_ignored.removed_variables(),
+            vec![(
+                "OWNSERP_ALLOWED_TOOLS".to_owned(),
+                Some("the allowed_tools profile key".to_owned())
+            )]
+        );
+        let untidy = load(
+            "allowed-untidy",
+            "allowed_tools = [\" news \", \"search\", \"news\"]\n",
+            &[],
+            base_overrides(),
+        )
+        .expect("settings");
+        assert_eq!(
+            untidy.allowed_tools(),
             Some(&["news".to_owned(), "search".to_owned()][..])
         );
         let flagged = load(
@@ -1295,15 +1343,17 @@ mod tests {
     fn allowed_tools_refuses_an_unknown_name_and_an_empty_list() {
         let unknown = load(
             "allowed-unknown",
-            "",
-            &[("OWNSERP_ALLOWED_TOOLS", "search,crawl")],
+            "allowed_tools = [\"search\", \"crawl\"]\n",
+            &[],
             base_overrides(),
         )
         .expect_err("an unknown tool is a config error");
         assert_eq!(unknown.code(), "ownserp.config_error");
         let message = unknown.to_string();
-        assert!(message.contains("OWNSERP_ALLOWED_TOOLS"), "{message}");
-        assert!(message.contains("crawl"), "{message}");
+        assert!(
+            message.starts_with("configuration: allowed_tools names crawl, which is not a tool"),
+            "{message}"
+        );
         let empty = load(
             "allowed-empty",
             "allowed_tools = []\n",
@@ -1329,8 +1379,8 @@ mod tests {
     fn a_tool_left_out_of_allowed_tools_names_that_setting_as_its_switch() {
         let settings = load(
             "allowed-switch",
-            "",
-            &[("OWNSERP_ALLOWED_TOOLS", "search,batch")],
+            "allowed_tools = [\"search\", \"batch\"]\n",
+            &[],
             base_overrides(),
         )
         .expect("settings");

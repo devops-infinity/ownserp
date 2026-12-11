@@ -1456,7 +1456,10 @@ mod tests {
                 "ownserp": {
                     "command": "/old/ownserp",
                     "disabled": false,
-                    "env": { "OWNSERP_PACK": "starter", "SERPER_API_KEY": "sk-literal-key" }
+                    "env": {
+                        "OWNSERP_LEDGER_DIR": "/srv/ownserp/ledger",
+                        "SERPER_API_KEY": "sk-literal-key"
+                    }
                 }
             }
         });
@@ -1486,7 +1489,10 @@ mod tests {
             json!({
                 "command": "ownserp",
                 "args": ["serve"],
-                "env": { "OWNSERP_PACK": "starter", "SERPER_API_KEY": "${env:SERPER_API_KEY}" },
+                "env": {
+                    "OWNSERP_LEDGER_DIR": "/srv/ownserp/ledger",
+                    "SERPER_API_KEY": "${env:SERPER_API_KEY}"
+                },
                 "disabled": false
             })
         );

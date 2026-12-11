@@ -588,7 +588,7 @@ STUB
 	for path in crates/ownserp-core/src/lib.rs tools/verify.sh skills/ownserp/SKILL.md README.md docs/tools.md docs/configuration.md docs/troubleshooting.md Cargo.toml deny.toml; do
 		call_library gate_reads_path "$path"
 	done
-	for path in CHANGELOG.md docs/operations.md RELEASING.md SUPPORT.md; do
+	for path in CHANGELOG.md docs/operations.md RELEASING.md UPGRADING.md; do
 		run call_library gate_reads_path "$path"
 		[ "$status" -eq 1 ]
 	done
@@ -635,8 +635,8 @@ STUB
 		[ "$status" -eq 1 ]
 		[[ "$output" == *"cannot write to $base/locked/bin; pass --dir with a folder you own"* ]]
 	fi
-	run call_library require_install_directory "$base/taken" "set OWNSERP_INSTALL_DIR to a folder you own"
-	[[ "$output" == *"or set OWNSERP_INSTALL_DIR to a folder you own"* ]]
+	run call_library require_install_directory "$base/taken" "make ~/.local/bin a folder you own"
+	[[ "$output" == *"or make ~/.local/bin a folder you own"* ]]
 }
 
 @test "install_binary stages the binary, checks --version, and replaces the old one" {

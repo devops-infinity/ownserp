@@ -744,11 +744,8 @@ mod tests {
     #[tokio::test]
     async fn the_budget_left_is_reported_when_a_budget_is_set() {
         let scratch = ScratchDir::new("budget-left");
-        let (router, _) = full_app(
-            &scratch,
-            &[("OWNSERP_SESSION_BUDGET_CREDITS", "40")],
-            MAX_CONCURRENT_REQUESTS,
-        );
+        std::fs::write(scratch.profile(), "session_budget_credits = 40\n").expect("profile");
+        let (router, _) = full_app(&scratch, &[], MAX_CONCURRENT_REQUESTS);
         let metrics = router
             .oneshot(get_with("/metrics", None))
             .await
@@ -762,11 +759,8 @@ mod tests {
     #[tokio::test]
     async fn the_budget_left_counts_claims_held_by_other_processes() {
         let scratch = ScratchDir::new("budget-left-elsewhere");
-        let (router, _) = full_app(
-            &scratch,
-            &[("OWNSERP_SESSION_BUDGET_CREDITS", "40")],
-            MAX_CONCURRENT_REQUESTS,
-        );
+        std::fs::write(scratch.profile(), "session_budget_credits = 40\n").expect("profile");
+        let (router, _) = full_app(&scratch, &[], MAX_CONCURRENT_REQUESTS);
         let path = crate::ledger::ledger_file_path(scratch.path());
         let other = Ledger::open(&path).expect("another handle");
         let held = other

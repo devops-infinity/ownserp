@@ -164,12 +164,15 @@ fn the_batch_tool_appears_only_when_enabled() {
         .expect("batch is listed once enabled");
     let description = batch.description.as_deref().expect("description");
     for switch in [
-        "enable_batch = true",
-        "OWNSERP_ENABLE_BATCH=true",
+        "enable_batch = true is set in the profile",
         "`ownserp serve --enable-batch`",
     ] {
         assert!(description.contains(switch), "{switch}: {description}");
     }
+    assert!(
+        !description.contains("OWNSERP_ENABLE_BATCH"),
+        "{description}"
+    );
     assert!(
         !description.contains("or the --enable-batch flag"),
         "{description}"

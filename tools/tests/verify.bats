@@ -33,6 +33,7 @@ fake_gate_tools() {
 echo "cargo $*" >>"$GATE_LOG"
 [ "$1" != clippy ] || echo "incremental ${CARGO_INCREMENTAL:-unset}" >>"$GATE_LOG"
 [ "$1" != llvm-cov ] || echo "build-dir ${CARGO_BUILD_BUILD_DIR:-unset}" >>"$GATE_LOG"
+[ "$1" != llvm-cov ] || [ "$2" = clean ] || echo "umask $(umask)" >>"$GATE_LOG"
 [ "$1" != doc ] || [ -z "${FAKE_DOC_WRITES:-}" ] || : >written-during-the-gate
 [ "$1" != llvm-cov ] || [ "$2" = clean ] || [ -z "${FAKE_COVERAGE_FAILS:-}" ] || { echo "coverage is 79 percent"; exit 1; }
 [ "$1" != "${FAKE_CARGO_FAILS_ON:-none}" ] || { echo "the $1 step broke"; exit 1; }
@@ -81,7 +82,6 @@ line_of() {
 	run "$REPO/tools/verify.sh" --help
 	[ "$status" -eq 0 ]
 	[[ "$output" == *"Usage: tools/verify.sh [--strict]"* ]]
-	[[ "$output" == *"OWNSERP_STRICT_GATE=1"* ]]
 	[[ "$output" == *"target/verify-failed.log"* ]]
 	[[ "$output" == *"--fresh"* ]]
 	[[ "$output" == *"--build-limit-gb <n|off>"* ]]
@@ -236,15 +236,15 @@ line_of() {
 	[[ "$output" == *"--strict needs every check to run"* ]]
 }
 
-@test "OWNSERP_STRICT_GATE=1 works like --strict" {
+@test "only --strict makes the gate strict, and OWNSERP_STRICT_GATE is ignored" {
 	local repository
 	repository="$(gate_repository)"
 	fake_gate_tools
 	rm "$FAKE_BIN/ruff"
-	OWNSERP_STRICT_GATE=1 run gate "$repository"
+	run gate "$repository" --strict
 	[ "$status" -eq 1 ]
 	[[ "$output" == *"ruff was skipped"* ]]
-	OWNSERP_STRICT_GATE=0 run gate "$repository"
+	OWNSERP_STRICT_GATE=1 run gate "$repository"
 	[ "$status" -eq 0 ]
 }
 
@@ -527,6 +527,16 @@ line_of() {
 	CARGO_INCREMENTAL=1 run gate "$repository"
 	[ "$status" -eq 0 ]
 	grep -qx 'incremental 0' "$GATE_LOG"
+}
+
+@test "verify runs the tests under umask 022, so a test file is never writable by the group" {
+	local repository
+	repository="$(gate_repository)"
+	fake_gate_tools
+	umask 002
+	run gate "$repository"
+	[ "$status" -eq 0 ]
+	grep -qx 'umask 0022' "$GATE_LOG"
 }
 
 @test "verify runs each Bats file on its own and checks the Bats files with shfmt" {

@@ -2,7 +2,7 @@ use std::ffi::OsString;
 use std::path::PathBuf;
 
 use super::API_KEY_ENV;
-use super::resolve::{Resolver, setting_env};
+use super::resolve::{Resolver, is_removed_variable, setting_env};
 use crate::error::{Error, Result};
 use crate::token_store::TOKEN_STORE_FILE;
 
@@ -45,7 +45,7 @@ fn refuse_non_utf8(variables: impl Iterator<Item = (OsString, OsString)>) -> Res
         .filter(|(_, value)| value.to_str().is_none())
         .filter_map(|(name, _)| name.into_string().ok())
         .filter(|name| {
-            name.starts_with("OWNSERP_")
+            (name.starts_with("OWNSERP_") && !is_removed_variable(name))
                 || name == API_KEY_ENV
                 || LOCATION_VARIABLES.contains(&name.as_str())
         })
@@ -196,12 +196,40 @@ mod tests {
             super::refuse_non_utf8(
                 [
                     (OsString::from("LANG"), bad()),
-                    (OsString::from("OWNSERP_PACK"), OsString::from("scale"))
+                    (OsString::from("OWNSERP_BIND"), OsString::from(":8777"))
                 ]
                 .into_iter()
             )
             .is_ok()
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_non_utf8_removed_variable_is_never_read_so_it_never_blocks_a_command() {
+        use std::ffi::OsString;
+        use std::os::unix::ffi::OsStringExt;
+        let bad = || OsString::from_vec(vec![b's', 0xff]);
+        assert!(
+            super::refuse_non_utf8(
+                [
+                    (OsString::from("OWNSERP_PACK"), bad()),
+                    (OsString::from("OWNSERP_TRUSTED_PROXIES"), bad()),
+                ]
+                .into_iter()
+            )
+            .is_ok()
+        );
+        let live = super::refuse_non_utf8(
+            [
+                (OsString::from("OWNSERP_PACK"), bad()),
+                (OsString::from("OWNSERP_BIND"), bad()),
+            ]
+            .into_iter(),
+        )
+        .expect_err("a live variable is still refused");
+        assert!(live.to_string().contains("OWNSERP_BIND"), "{live}");
+        assert!(!live.to_string().contains("OWNSERP_PACK"), "{live}");
     }
 
     #[cfg(unix)]
@@ -291,38 +319,45 @@ mod tests {
     }
 
     #[test]
-    fn a_bad_variable_names_the_source_whose_value_is_used_in_a_tolerant_load() {
-        let scratch = ScratchDir::new("tolerant-bad-variable");
-        let profile = scratch.join("profile.toml");
-        std::fs::write(&profile, "cache_ttl_secs = 60\n").expect("profile");
-        for (profile_value, expected_source, expected_ttl) in [
-            (Some(profile.clone()), SettingSource::Profile, 60),
-            (None, SettingSource::Fallback, 0),
+    fn a_bad_profile_value_names_the_source_whose_value_is_used_in_a_tolerant_load() {
+        let scratch = ScratchDir::new("tolerant-bad-value");
+        let good = scratch.join("good.toml");
+        std::fs::write(&good, "cache_ttl_secs = 60\n").expect("good profile");
+        let bad = scratch.join("bad.toml");
+        std::fs::write(&bad, "cache_ttl_secs = \"abc\"\n").expect("bad profile");
+        let map = environment(&[
+            ("SERPER_API_KEY", "test-key"),
+            ("HOME", "/home/someone"),
+            ("OWNSERP_CACHE_TTL_SECS", "abc"),
+        ]);
+        for (profile, flag, expected_problems, expected_source, expected_ttl) in [
+            (good, None, 0, SettingSource::Profile, 60),
+            (bad.clone(), None, 1, SettingSource::Fallback, 0),
+            (bad, Some(5), 1, SettingSource::Flag, 5),
         ] {
-            let map = environment(&[
-                ("SERPER_API_KEY", "test-key"),
-                ("HOME", "/home/someone"),
-                ("OWNSERP_CACHE_TTL_SECS", "abc"),
-            ]);
-            let empty = scratch.join("empty.toml");
-            std::fs::write(&empty, "").expect("empty profile");
             let (settings, problems) = Settings::load_tolerant_with_keychain(
                 Overrides {
-                    profile: Some(profile_value.unwrap_or(empty)),
+                    profile: Some(profile),
+                    cache_ttl_secs: flag,
                     ..Overrides::default()
                 },
                 |name| map.get(name).cloned(),
                 || Ok(None),
             )
             .expect("tolerant");
-            assert_eq!(problems.len(), 1, "{problems:?}");
+            assert_eq!(problems.len(), expected_problems, "{problems:?}");
             assert!(
-                problems[0].contains("OWNSERP_CACHE_TTL_SECS"),
+                problems
+                    .iter()
+                    .all(|problem| problem.contains(" in cache_ttl_secs: ")),
                 "{problems:?}"
             );
-            assert!(
-                problems[0].contains("a whole number of 0 or more"),
-                "{problems:?}"
+            assert_eq!(
+                settings.removed_variables(),
+                vec![(
+                    "OWNSERP_CACHE_TTL_SECS".to_owned(),
+                    Some("the cache_ttl_secs profile key".to_owned())
+                )]
             );
             assert_eq!(settings.source("cache_ttl_secs"), expected_source);
             assert_eq!(settings.cache_ttl_secs(), expected_ttl);

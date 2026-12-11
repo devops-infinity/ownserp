@@ -6,7 +6,7 @@ setup() {
 	common_setup
 	unset SDKROOT SOURCE_DATE_EPOCH
 	BARE="$BATS_TEST_TMPDIR/bare"
-	export OWNSERP_INSTALL_DIR="$BATS_TEST_TMPDIR/installed"
+	INSTALLED="$HOME/.local/bin"
 }
 
 fake_release_tools() {
@@ -14,7 +14,7 @@ fake_release_tools() {
 	if command -v sha256sum >/dev/null; then
 		checksum_tool=sha256sum
 	fi
-	link_tools "$BARE" awk basename cat chmod cp cut date dirname env find git grep head install jq ln ls mkdir mktemp mv rm sed "$checksum_tool" sort stat tail tar touch tr uname wc
+	link_tools "$BARE" awk basename cat chmod cp cut date dirname env find git grep gzip head install jq ln ls mkdir mktemp mv rm sed "$checksum_tool" sort stat tail tar touch tr uname wc
 	export FAKE_BINARY_SRC="$BATS_TEST_TMPDIR/fake-ownserp"
 	cat >"$FAKE_BINARY_SRC" <<'BINARY'
 #!/bin/sh
@@ -93,7 +93,7 @@ package_repository() {
 	export PKG_ROOT
 	mkdir -p "$PKG_ROOT/tools" "$PKG_ROOT/mcpb"
 	cp "$REPO/tools/release.sh" "$REPO/tools/lib.sh" "$PKG_ROOT/tools/"
-	printf '#!/bin/sh\necho "verify strict=${OWNSERP_STRICT_GATE:-0}" >>"$CALL_LOG"\n' >"$PKG_ROOT/tools/verify.sh"
+	printf '#!/bin/sh\necho "verify $*" >>"$CALL_LOG"\n' >"$PKG_ROOT/tools/verify.sh"
 	chmod +x "$PKG_ROOT/tools/verify.sh"
 	printf '[workspace.package]\nversion = "1.2.3"\nrepository = "https://github.com/example-org/example"\n' >"$PKG_ROOT/Cargo.toml"
 	printf '# Changelog\n\n## [Unreleased]\n\n## [1.2.3] - 2026-01-01\n\n- Entry.\n\n[Unreleased]: https://github.com/example-org/example/compare/v1.2.3...HEAD\n' >"$PKG_ROOT/CHANGELOG.md"
@@ -165,7 +165,7 @@ log_position() {
 	signing_key
 	run release_run --package
 	[ "$status" -eq 0 ]
-	grep -q '^verify strict=1$' "$CALL_LOG"
+	grep -qx 'verify --strict' "$CALL_LOG"
 	[ "$(log_position '^verify ')" -lt "$(log_position '^dist plan ')" ]
 	[ "$(log_position '^dist plan ')" -lt "$(log_position '^dist build .*--artifacts=local')" ]
 	[ "$(log_position '^dist build .*--artifacts=local')" -lt "$(log_position '^dist build .*--artifacts=global')" ]
@@ -192,21 +192,32 @@ log_position() {
 	package_repository
 	run release_run --package
 	[ "$status" -eq 0 ]
-	[[ "$output" == *"installed ownserp 1.2.3 with dist swapped to $OWNSERP_INSTALL_DIR/ownserp"* ]]
-	[ -z "$(find "$OWNSERP_INSTALL_DIR" -mindepth 1 -name '.ownserp.new.*')" ]
-	[ -x "$OWNSERP_INSTALL_DIR/ownserp" ]
+	[[ "$output" == *"installed ownserp 1.2.3 with dist swapped to $INSTALLED/ownserp"* ]]
+	[ -z "$(find "$INSTALLED" -mindepth 1 -name '.ownserp.new.*')" ]
+	[ -x "$INSTALLED/ownserp" ]
+}
+
+@test "package installs into the folder --dir names, starting a relative path from the folder it ran in" {
+	package_repository
+	mkdir -p "$BATS_TEST_TMPDIR/caller"
+	cd "$BATS_TEST_TMPDIR/caller"
+	run release_run --package --dir chosen-bin
+	[ "$status" -eq 0 ]
+	[[ "$output" == *"installed ownserp 1.2.3 with dist swapped to $BATS_TEST_TMPDIR/caller/chosen-bin/ownserp"* ]]
+	[ -x "$BATS_TEST_TMPDIR/caller/chosen-bin/ownserp" ]
+	[ ! -e "$INSTALLED/ownserp" ]
 }
 
 @test "package keeps the installed binary and reports no success when the new one cannot run" {
 	package_repository
-	mkdir -p "$OWNSERP_INSTALL_DIR"
-	printf 'previous\n' >"$OWNSERP_INSTALL_DIR/ownserp"
+	mkdir -p "$INSTALLED"
+	printf 'previous\n' >"$INSTALLED/ownserp"
 	FAKE_VERSION_FAILS=1 run release_run --package
 	[ "$status" -eq 1 ]
-	[[ "$output" == *"the new binary does not run, so $OWNSERP_INSTALL_DIR/ownserp was left as it was"* ]]
+	[[ "$output" == *"the new binary does not run, so $INSTALLED/ownserp was left as it was"* ]]
 	[[ "$output" != *"[SUCCESS] installed"* ]]
-	[ "$(<"$OWNSERP_INSTALL_DIR/ownserp")" = "previous" ]
-	[ -z "$(find "$OWNSERP_INSTALL_DIR" -name '.ownserp.new.*')" ]
+	[ "$(<"$INSTALLED/ownserp")" = "previous" ]
+	[ -z "$(find "$INSTALLED" -name '.ownserp.new.*')" ]
 }
 
 @test "package warns that the checksums are unsigned when there is no signing key" {
@@ -227,7 +238,7 @@ log_position() {
 	[ "$status" -eq 1 ]
 	[[ "$output" == *"the signature does not verify against"* ]]
 	[ -f "$PKG_ROOT/dist/marker" ]
-	[ ! -e "$OWNSERP_INSTALL_DIR" ]
+	[ ! -e "$INSTALLED" ]
 }
 
 @test "package keeps the old dist and leaves no temp folder when a target fails to build" {
@@ -240,7 +251,7 @@ log_position() {
 	[ -f "$PKG_ROOT/dist/marker" ]
 	[ ! -e "$PKG_ROOT/dist/COMMIT" ]
 	[ -z "$(find "$PKG_ROOT/target" -maxdepth 1 -name 'dist-build.*')" ]
-	[ ! -e "$OWNSERP_INSTALL_DIR" ]
+	[ ! -e "$INSTALLED" ]
 }
 
 @test "package fails the run and keeps the old dist when the SBOM step fails" {
@@ -252,7 +263,7 @@ log_position() {
 	[[ "$output" == *"ownserp sbom failed"* ]]
 	[ -f "$PKG_ROOT/dist/marker" ]
 	[ -z "$(find "$PKG_ROOT/target" -maxdepth 1 -name 'dist-build.*' -o -maxdepth 1 -name '*-stage')" ]
-	[ ! -e "$OWNSERP_INSTALL_DIR" ]
+	[ ! -e "$INSTALLED" ]
 }
 
 @test "package refuses a partial target set unless OWNSERP_ALLOW_PARTIAL=1" {
@@ -351,7 +362,7 @@ log_position() {
 @test "release refuses two bump choices and --unsigned outside --tag with the usage code" {
 	package_repository
 	local arguments
-	for arguments in "--prepare --patch --version 9.9.9" "--prepare --version 9.9.9 --patch" "--prepare --patch --minor" "--prepare --unsigned --patch" "--package --unsigned"; do
+	for arguments in "--prepare --patch --version 9.9.9" "--prepare --version 9.9.9 --patch" "--prepare --patch --minor" "--prepare --unsigned --patch" "--package --unsigned" "--tag --dir bin" "--package --dir"; do
 		# shellcheck disable=SC2086 # each case is split into its flags on purpose
 		run --separate-stderr release_run $arguments
 		[ "$status" -eq 2 ]
@@ -373,15 +384,15 @@ log_position() {
 	printf '%s %s plain\n' "$(git -C "$PKG_ROOT" rev-parse 'HEAD^{tree}')" "$(date +%s)" >"$PKG_ROOT/.git/ownserp-gate-passed"
 	run release_run --package
 	[ "$status" -eq 0 ]
-	grep -q '^verify strict=1$' "$CALL_LOG"
+	grep -qx 'verify --strict' "$CALL_LOG"
 }
 
 @test "package checks the install folder before the gate runs" {
 	package_repository
-	mkdir -p "$OWNSERP_INSTALL_DIR/ownserp"
+	mkdir -p "$INSTALLED/ownserp"
 	run release_run --package
 	[ "$status" -eq 1 ]
-	[[ "$output" == *"$OWNSERP_INSTALL_DIR/ownserp is a folder, so no binary can be installed there; move that folder away, or set OWNSERP_INSTALL_DIR to a folder you own"* ]]
+	[[ "$output" == *"$INSTALLED/ownserp is a folder, so no binary can be installed there; move that folder away, or pass --dir with a folder you own"* ]]
 	run grep -q '^verify ' "$CALL_LOG"
 	[ "$status" -ne 0 ]
 }
@@ -485,7 +496,7 @@ tag_fixture() {
 	cat >"$root/tools/verify.sh" <<STUB
 #!/usr/bin/env bash
 cd "\$(dirname "\$0")/.."
-echo "strict=\${OWNSERP_STRICT_GATE:-0}" >>"$BATS_TEST_TMPDIR/gate-runs"
+echo "verify \$*" >>"$BATS_TEST_TMPDIR/gate-runs"
 [ -z "\${STUB_FAILS:-}" ] || exit 1
 [ -z "\${STUB_MOVES_HEAD:-}" ] || git -c user.name=t -c user.email=t@example.test -c commit.gpgsign=false commit -q --allow-empty -m moved
 [ -z "\${STUB_WRITES:-}" ] || echo late >late-file
@@ -566,7 +577,7 @@ record_strict_pass() {
 	tag_fixture
 	run "$TAG_ROOT/tools/release.sh" --tag --unsigned
 	[ "$status" -eq 0 ]
-	[ "$(cat "$BATS_TEST_TMPDIR/gate-runs")" = "strict=1" ]
+	[ "$(cat "$BATS_TEST_TMPDIR/gate-runs")" = "verify --strict" ]
 	[ "$(git -C "$TAG_ROOT" cat-file -t v1.2.3)" = "tag" ]
 	[ "$(git -C "$TAG_ROOT" rev-parse 'v1.2.3^{commit}')" = "$(git -C "$TAG_ROOT" rev-parse HEAD)" ]
 	[[ "$output" == *"created tag v1.2.3 at $(git -C "$TAG_ROOT" rev-parse --short=12 HEAD) (not pushed)"* ]]

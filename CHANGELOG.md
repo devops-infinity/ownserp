@@ -6,6 +6,21 @@ The minimum supported Rust version is 1.94. Raising it is recorded in this file 
 
 ## [Unreleased]
 
+### Changed
+
+- **Breaking:** the binary no longer reads `OWNSERP_PACK`, `OWNSERP_USD_PER_1K`, `OWNSERP_CACHE_TTL_SECS`, `OWNSERP_CACHE_MAX_BYTES`, `OWNSERP_PER_CALL_CREDIT_CEILING`, `OWNSERP_SESSION_BUDGET_CREDITS`, `OWNSERP_RATE_LIMIT_PER_MINUTE`, `OWNSERP_ENABLE_BATCH`, `OWNSERP_ALLOWED_TOOLS`, `OWNSERP_DEFAULT_FRESHNESS`, `OWNSERP_AUTO_RESOLVE_LINKS`, `OWNSERP_REQUEST_TIMEOUT_SECS`, or `OWNSERP_REQUIRE_TOKEN`. Each setting comes only from its profile key, such as `cache_ttl_secs`, or from its flag. A variable still set prints one warning and has no effect, so a spending cap set through the environment stops applying. See `UPGRADING.md`.
+- **Breaking:** the scripts under `tools/` no longer read `OWNSERP_INSTALL_DIR`, `OWNSERP_STALE_DAYS`, or `OWNSERP_STRICT_GATE`. Pass `--dir <path>`, `--stale-days <n>`, or `tools/verify.sh --strict` instead.
+- **Breaking:** the removed-variables warning and `ownserp doctor` no longer name a variable from before 3.0.0. Such a variable still has no effect.
+
+### Fixed
+
+- A tool call with bad arguments and no API key answers `ownserp.bad_request` instead of `ownserp.auth_missing`. A valid call with no key still answers `ownserp.auth_missing`.
+- `tools/verify.sh` passes on a machine whose umask lets the group write new files.
+
+### Security
+
+- RUSTSEC-2026-0649, RUSTSEC-2026-0650, and RUSTSEC-2026-0659: fixed by moving to `serde` 1.0.230 and `serde_json` 1.0.157, which also leaves the yanked `serde` 1.0.229.
+
 ## [3.0.0] - 2026-12-05
 
 ### Added
@@ -43,7 +58,7 @@ The minimum supported Rust version is 1.94. Raising it is recorded in this file 
 - `ownserp sbom` carries a content-derived `serialNumber`, the `pre-build` lifecycle, workspace authors, and explicit `unknown` properties.
 - `ownserp mcp-config --client <client>` prints the server entry for Claude Code, Claude Desktop, Codex, Cursor, VS Code, Windsurf, Zed, or Command Code, and `--url <url>` prints a Streamable HTTP entry. A plain `http://` URL is accepted only for a loopback host or a private IP literal (`10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`, `169.254.0.0/16`, `fc00::/7`, `fe80::/10`); `tools/smoke.sh` applies the same rule before it sends a token. Any other hostname over `http://` is refused.
 - `--json` on `ownserp doctor`, `ownserp config show`, `ownserp audit verify`, and `ownserp audit clear-reservations`.
-- `ownserp doctor --http`, `--bind`, `--bearer-token-file`, and `--token-store` preview every refusal `serve --http` would raise. Doctor also checks the bind address, that the ledger directory can be written, the ledger file's state, the reservation file, and the arguments key. A damaged ledger or reservation file is a problem. A new warnings section names old `OWN_SERPER_*` variables, `SERPER_USD_PER_1K`, and other removed variables when still set, a ledger file above 64 MiB, a ledger with a partial last line that the next write trims, `spending is not capped; set session_budget_credits to cap what all callers spend together, because per_call_credit_ceiling alone caps only one call` when no session budget is set, and a missing `per_call_credit_ceiling` when an HTTP server that callers beyond this machine reach has a session budget but no ceiling. The warnings also name a write probe in the ledger directory that could not be removed. A new notes section lists the live claims in the reservation file and the credits held in `abandoned` rows. The warnings and notes also appear in `--json`, and none of them changes the exit code.
+- `ownserp doctor --http`, `--bind`, `--bearer-token-file`, and `--token-store` preview every refusal `serve --http` would raise. Doctor also checks the bind address, that the ledger directory can be written, the ledger file's state, the reservation file, and the arguments key. A damaged ledger or reservation file is a problem. A new warnings section names removed variables when still set, a ledger file above 64 MiB, a ledger with a partial last line that the next write trims, `spending is not capped; set session_budget_credits to cap what all callers spend together, because per_call_credit_ceiling alone caps only one call` when no session budget is set, and a missing `per_call_credit_ceiling` when an HTTP server that callers beyond this machine reach has a session budget but no ceiling. The warnings also name a write probe in the ledger directory that could not be removed. A new notes section lists the live claims in the reservation file and the credits held in `abandoned` rows. The warnings and notes also appear in `--json`, and none of them changes the exit code.
 - `ownserp audit clear-reservations [--ledger-file <path>] [--json] [--yes]` deletes `calls.reservations.jsonl` and its `.tmp` path, a link or a folder there included, under the ledger lock, so paid calls that a damaged reservation file refuses can run again. Without `--yes` it lists the files and the live and expired claims with their credits, and exits 2. The dry run and the real run print one JSON shape: `removed`, `wouldRemove`, `note`, and `claims`. While a running process holds the lock for the whole 1 second wait, it removes nothing and exits 1 with `ownserp.ledger_fault`. It runs without the lock only when `calls.jsonl` does not exist. Each running process writes its claim again at its next heartbeat, within 60 seconds.
 - `ownserp audit verify` also inspects the reservation file. It prints a `reservation file:` line with the live claims, their credits, and the seconds until the soonest expires, or a `reservation file check failed:` line with the next step, and it exits 1 when the file is damaged. It names the credits held in `abandoned` rows. `--json` gains `reservations` with `state`, `detail`, and `nextStep`.
 - When `audit verify` or `audit clear-reservations` checks a ledger that is not the default one, each `ownserp audit` command in its next step carries `--ledger-file <path>`.
@@ -150,7 +165,7 @@ The minimum supported Rust version is 1.94. Raising it is recorded in this file 
 - **Breaking:** `serve --http` requires a bearer token by default on every bind, loopback included, because `require_token` now defaults to `true`. With no active store token and no static token it refuses to start and names `ownserp token create <name>`. Set `OWNSERP_REQUIRE_TOKEN=false` or `require_token = false` to run a loopback server open on purpose, with a warning. See UPGRADING.md.
 - **Breaking:** the tools have plain names: `serper_search` is now `search`, `serper_images` is `images`, `serper_news` is `news`, `serper_places` is `places`, `serper_maps` is `maps`, `serper_videos` is `videos`, `serper_shopping` is `shopping`, `serper_scholar` is `scholar`, `serper_patents` is `patents`, `serper_autocomplete` is `autocomplete`, `serper_reviews` is `reviews`, `serper_lens` is `lens`, `serper_scrape` is `scrape`, `serper_locations` is `locations`, `serper_resolve` is `resolve`, `serper_search_batch` is `batch`, `serper_health` is `status`, and `serper_session` is `usage`. A call to an old name is refused with `ownserp.tool_not_found`.
 - **Breaking:** every error code moved from `serper.*` to `ownserp.*`, such as `serper.budget_refused` to `ownserp.budget_refused`.
-- **Breaking:** every `OWN_SERPER_*` environment variable is now `OWNSERP_*`, and `SERPER_USD_PER_1K` is now `OWNSERP_USD_PER_1K`. The old names are ignored, spending caps set through them included. `serve`, the tool commands, and `doctor` print one warning line that names each old variable still set, `SERPER_USD_PER_1K` included, and its new name. The script variables moved the same way: `OWNSERP_STRICT_GATE`, `OWNSERP_INSTALL_DIR`, `OWNSERP_ALLOW_PARTIAL`, `OWNSERP_STALE_DAYS`, and `OWNSERP_PROTOCOL_VERSION`.
+- **Breaking:** every environment variable now uses the `OWNSERP_` prefix, and the dollar rate variable is now `OWNSERP_USD_PER_1K`. The old names are ignored, spending caps set through them included. `serve`, the tool commands, and `doctor` print one warning line that names each old variable still set and its new name. The script variables moved the same way: `OWNSERP_STRICT_GATE`, `OWNSERP_INSTALL_DIR`, `OWNSERP_ALLOW_PARTIAL`, `OWNSERP_STALE_DAYS`, and `OWNSERP_PROTOCOL_VERSION`.
 - **Breaking:** tool arguments are camelCase: `resolve_links` is now `resolveLinks`, `result_text` is `resultText`, `next_page_token` is `nextPageToken`, `sort_by` is `sortBy`, `topic_id` is `topicId`, `include_markdown` is `includeMarkdown`, `include_images` is `includeImages`, `include_links` is `includeLinks`, and `include_videos` is `includeVideos`. `placeId` keeps its name. An old name is refused as an unknown field.
 - **Breaking:** every bearer token is a named `name:token` entry. The name is 1 to 32 characters of `a-z`, `0-9`, `_`, and `-`. The token is at least 32 printable ASCII characters with at least 10 distinct characters, does not repeat one block, and holds no run of 8 or more consecutive characters such as `abcdefgh` or `87654321`, and the refusal of a short or easily guessed token suggests `openssl rand -base64 48`. A bare token, a repeated name, or two names with one token is refused. The client still sends only the token part.
 - **Breaking:** exit codes follow the error class: 2 for a usage error, a bad argument, or an unknown or disabled tool; 3 for a missing or rejected key; 4 for a budget, credit, or rate refusal, `ownserp.auth_rate_limited` and `ownserp.update_rate_limited` included; 5 for an upstream failure or a deadline; 130 for a cancel, or 143 or 129 when SIGTERM or SIGHUP stopped a tool command; 1 for other failures. `ownserp doctor` exits 3 with no key or a rejected key and 5 when api.serper.dev/health does not answer or answers with a status that is not a success, where it exited 1 before. A refused `ownserp config set-api-key` (standard input is a terminal, or the key is empty, longer than 512 characters, holds whitespace or a control character, or is not UTF-8) exits 2, where it exited 1 before.
@@ -361,7 +376,7 @@ The minimum supported Rust version is 1.94. Raising it is recorded in this file 
 
 ### Added
 
-- `auto_resolve_links` in the profile and `OWN_SERPER_AUTO_RESOLVE_LINKS` in the environment control whether a search resolves its Google redirect links before answering. It is on by default and free, and a call passes `resolve_links: false` to leave the links as Google sent them.
+- `auto_resolve_links` in the profile and its environment variable control whether a search resolves its Google redirect links before answering. It is on by default and free, and a call passes `resolve_links: false` to leave the links as Google sent them.
 
 ### Changed
 
@@ -372,7 +387,7 @@ The minimum supported Rust version is 1.94. Raising it is recorded in this file 
 
 ### Added
 
-- `default_freshness` in the profile and `OWN_SERPER_DEFAULT_FRESHNESS` in the environment set the window a web search asks for, and `tbs: all` searches every year.
+- `default_freshness` in the profile and its environment variable set the window a web search asks for, and `tbs: all` searches every year.
 
 ### Changed
 
@@ -437,7 +452,7 @@ The minimum supported Rust version is 1.94. Raising it is recorded in this file 
 
 ### Added
 
-- `OWN_SERPER_PER_CALL_CREDIT_CEILING` and `OWN_SERPER_SESSION_BUDGET_CREDITS` set the two spending limits from the environment, so a container can carry them without a profile.
+- Two environment variables set the two spending limits, so a container can carry them without a profile.
 - `ownserp config show` accepts `--profile` and `--ledger-dir`.
 - A knowledge graph, answer box, or people-also-ask object carries a `truncated` marker when one of its text fields was cut.
 
@@ -517,7 +532,7 @@ The minimum supported Rust version is 1.94. Raising it is recorded in this file 
 
 - Release packaging moved to cargo-dist: prebuilt archives for macOS, Linux, and Windows, shell and PowerShell installers, a Homebrew formula that installs the binary, and an npm package that selects the platform archive.
 - Releases are built by `.github/workflows/release.yml` on a macOS runner when a `v*` tag is pushed; the workflow attaches every archive, the installers, the formula, the npm package, and the MCPB bundle to the release.
-- The Docker example sets `OWN_SERPER_ALLOWED_HOSTS`, because the image binds `0.0.0.0` and the derived allowlist matches no client Host.
+- The Docker example sets the allowed hosts variable, because the image binds `0.0.0.0` and the derived allowlist matches no client Host.
 
 ### Fixed
 
@@ -528,9 +543,9 @@ The minimum supported Rust version is 1.94. Raising it is recorded in this file 
 ### Changed
 
 - Release tooling: the npm loader stamp comes from the `x86_64-unknown-linux-gnu` archive, the line is verified after writing, and `--tag` refuses unless the pinned digest is committed.
-- `tools/verify.sh` names every skipped check, and `OWN_SERPER_STRICT_GATE=1` turns a skip into a failure; the release runs that way.
+- `tools/verify.sh` names every skipped check, and a strict switch turns a skip into a failure; the release runs that way.
 - `cache_max_bytes` is capped at 1 GiB, `request_timeout_secs` must be 1 to 600, and `ledger_dir` must be an absolute path; each is refused at load with a message that names the field.
-- The container copies only `.cargo/config.toml`, ignores `.cargo` registry credentials, and reads the healthcheck port from `OWN_SERPER_BIND`.
+- The container copies only `.cargo/config.toml`, ignores `.cargo` registry credentials, and reads the healthcheck port from the bind variable.
 - The Codex setup example uses `env_vars`, so the API key never enters a command line.
 
 ### Fixed
@@ -539,7 +554,7 @@ The minimum supported Rust version is 1.94. Raising it is recorded in this file 
 - A failed or cancelled call was booked at zero credits even when the request may have reached Serper. It now charges the estimate, so a timeout cannot spend outside the session budget.
 - A profile that fails a stat fell back to defaults that carry no spend cap. It is now an error, the file must be regular, and the read is capped at 64 KiB.
 - The ledger checks the file type before reading, compares the opened descriptor with the path, and sets permissions through the descriptor, so a symlink or directory swap is refused.
-- The ledger lock error names `OWN_SERPER_LEDGER_DIR` as the way to run a second client.
+- The ledger lock error names the ledger directory variable as the way to run a second client.
 - The HTTP rate limiter runs before the bearer gate, connections are capped at 256, the Host check accepts the HTTP/2 authority, and shutdown joins the server task after the grace period.
 - `SerperClient::with_base_url` requires https outside loopback and sends the API key only to a Serper host or a loopback test server.
 
@@ -579,7 +594,7 @@ The minimum supported Rust version is 1.94. Raising it is recorded in this file 
 - The MCP Registry entry for 0.1.3 lists the npm package, and the README carries the `mcp-name` marker so a later crate release can list the cargo package too.
 - The HTTP request deadline is 120 seconds, down from 300.
 - The HTTP transport rejects any request that carries an `Origin` header and answers a missing or bad bearer token with `WWW-Authenticate: Bearer`.
-- A loopback bind accepts `localhost`, `127.0.0.1`, and `::1` as the Host, and `OWN_SERPER_ALLOWED_HOSTS` is resolved with the rest of the settings instead of read at serve time.
+- A loopback bind accepts `localhost`, `127.0.0.1`, and `::1` as the Host, and the allowed hosts variable is resolved with the rest of the settings instead of read at serve time.
 - The archive and the container image are built with the `dist` profile.
 - `tools/release.sh --prepare` stamps the `ownserp-core` requirement, the README install version, the npm package and loader, and the Dockerfile label, and it verifies `Cargo.lock` and every other stamp before it reports success.
 - A 5xx response is still retried within the attempt cap, on the rule that a failed call is not billed; the 0.1.3 note that described connect-only retries is superseded.

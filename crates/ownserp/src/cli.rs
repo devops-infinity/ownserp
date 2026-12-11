@@ -397,7 +397,7 @@ pub(crate) struct ServeArgs {
         long = "allowed-tools",
         value_name = "TOOLS",
         value_delimiter = ',',
-        help = "Serve only these tools, as a comma-separated list such as search,usage; OWNSERP_ALLOWED_TOOLS and the allowed_tools profile key set the same"
+        help = "Serve only these tools, as a comma-separated list such as search,usage; the allowed_tools profile key sets the same"
     )]
     pub(crate) allowed_tools: Vec<String>,
 }

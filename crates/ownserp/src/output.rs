@@ -126,7 +126,7 @@ pub(crate) fn removed_variables_warning(removed: &[(String, Option<String>)]) ->
         })
         .collect();
     Some(format!(
-        "ignored removed variables: {}; set the new names and unset the removed ones, because the old ones have no effect",
+        "ignored removed variables: {}; move each value to the profile key or name shown, then unset the removed variables, because they have no effect",
         pairs.join(", ")
     ))
 }
@@ -207,30 +207,45 @@ mod tests {
         assert!(removed_variables_warning(&[]).is_none());
         let line = removed_variables_warning(&[
             (
-                "OWN_SERPER_BIND".to_owned(),
-                Some("OWNSERP_BIND".to_owned()),
+                "OWNSERP_CACHE_TTL_SECS".to_owned(),
+                Some("the cache_ttl_secs profile key".to_owned()),
             ),
             (
-                "OWN_SERPER_LEDGER_DIR".to_owned(),
-                Some("OWNSERP_LEDGER_DIR".to_owned()),
+                "OWNSERP_DEFAULT_FRESHNESS".to_owned(),
+                Some("the default_freshness profile key".to_owned()),
+            ),
+            (
+                "OWNSERP_SESSION_BUDGET_CREDITS".to_owned(),
+                Some("the session_budget_credits profile key".to_owned()),
             ),
             ("OWNSERP_TRUSTED_PROXIES".to_owned(), None),
         ])
         .expect("warning");
         assert!(!line.contains('\n'));
         assert!(
-            line.contains("OWN_SERPER_BIND is now OWNSERP_BIND"),
+            line.contains("OWNSERP_CACHE_TTL_SECS is now the cache_ttl_secs profile key"),
             "{line}"
         );
         assert!(
-            line.contains("OWN_SERPER_LEDGER_DIR is now OWNSERP_LEDGER_DIR"),
+            line.contains("OWNSERP_DEFAULT_FRESHNESS is now the default_freshness profile key"),
+            "{line}"
+        );
+        assert!(
+            line.contains(
+                "OWNSERP_SESSION_BUDGET_CREDITS is now the session_budget_credits profile key"
+            ),
             "{line}"
         );
         assert!(
             line.contains("OWNSERP_TRUSTED_PROXIES is removed with no replacement"),
             "{line}"
         );
-        assert!(line.contains("no effect"), "{line}");
+        assert!(
+            line.ends_with(
+                "move each value to the profile key or name shown, then unset the removed variables, because they have no effect"
+            ),
+            "{line}"
+        );
     }
 
     #[test]

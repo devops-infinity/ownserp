@@ -16,7 +16,7 @@ mod common;
 mod live_server;
 
 use common::{ScratchDir, settings_in};
-use live_server::{Reply, TOKEN, exchange, request, serving_settings, start};
+use live_server::{Reply, TOKEN, exchange, request, serving_settings, start, start_with_profile};
 
 const OTHER_TOKEN: &str = "ZQYRXSWTVU9081726354zqyrxswtvuJAIBHCGDFE";
 const UNBOUND_PORT: u16 = 0;
@@ -133,13 +133,11 @@ async fn a_locked_address_still_admits_a_valid_token_and_refuses_the_rest() {
 #[tokio::test]
 async fn a_weak_static_token_is_refused_on_loopback_even_when_no_token_is_required() {
     let scratch = ScratchDir::new("weak-loopback");
+    std::fs::write(scratch.profile(), "require_token = false\n").expect("profile");
     let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
     let settings = load(
         &scratch,
-        &[
-            ("OWNSERP_BEARER_TOKENS", format!("ci:{}", "a".repeat(40))),
-            ("OWNSERP_REQUIRE_TOKEN", "false".to_owned()),
-        ],
+        &[("OWNSERP_BEARER_TOKENS", format!("ci:{}", "a".repeat(40)))],
     )
     .expect("settings load");
     let text = serve_http_on(listener, settings)
@@ -154,13 +152,11 @@ async fn a_weak_static_token_is_refused_on_loopback_even_when_no_token_is_requir
 
 #[tokio::test]
 async fn a_caller_past_its_rate_limit_gets_429_with_retry_after() {
-    let server = start(
+    let server = start_with_profile(
         "rate-limit",
         false,
-        env_lookup(&[
-            named_tokens(),
-            ("OWNSERP_RATE_LIMIT_PER_MINUTE", "1".to_owned()),
-        ]),
+        "rate_limit_per_minute = 1\n",
+        env_lookup(&[named_tokens()]),
     )
     .await;
     let port = server.port;
@@ -244,8 +240,14 @@ async fn spend_cap_an_open_bind_without_a_budget_is_refused_before_the_server_bi
         .expect_err("must fail")
         .to_string();
     assert!(text.contains("needs a spending cap"), "{text}");
-    assert!(text.contains("OWNSERP_SESSION_BUDGET_CREDITS"), "{text}");
-    assert!(text.contains("OWNSERP_PER_CALL_CREDIT_CEILING"), "{text}");
+    assert!(
+        text.contains("session_budget_credits profile key"),
+        "{text}"
+    );
+    assert!(
+        text.contains("per_call_credit_ceiling profile key"),
+        "{text}"
+    );
     assert!(!text.contains(TOKEN), "{text}");
 
     let settings = open_bind_settings(&scratch, UNBOUND_PORT, &[]).expect("settings load");
@@ -260,17 +262,10 @@ async fn spend_cap_an_open_bind_without_a_budget_is_refused_before_the_server_bi
 #[tokio::test]
 async fn spend_cap_an_open_bind_with_a_budget_starts() {
     let scratch = ScratchDir::new("spend-cap-budget");
+    std::fs::write(scratch.profile(), "session_budget_credits = 500\n").expect("profile");
     let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
     let port = listener.local_addr().expect("address").port();
-    let settings = open_bind_settings(
-        &scratch,
-        port,
-        &[
-            named_tokens(),
-            ("OWNSERP_SESSION_BUDGET_CREDITS", "500".to_owned()),
-        ],
-    )
-    .expect("settings load");
+    let settings = open_bind_settings(&scratch, port, &[named_tokens()]).expect("settings load");
     assert!(settings.serve_refusals().is_empty());
     let server = tokio::spawn(serve_http_on(listener, settings));
     assert!(
@@ -332,7 +327,7 @@ async fn by_default_the_http_server_refuses_to_start_without_a_token_and_names_t
     for expected in [
         "require_token is on by default and no usable bearer token is configured",
         "ownserp token create <name>",
-        "OWNSERP_REQUIRE_TOKEN=false",
+        "set require_token = false in the profile",
         "the stdio transport needs no token",
     ] {
         assert!(text.contains(expected), "{expected}: {text}");
@@ -341,10 +336,11 @@ async fn by_default_the_http_server_refuses_to_start_without_a_token_and_names_t
 
 #[tokio::test]
 async fn require_token_false_runs_the_server_open_on_purpose() {
-    let server = start(
+    let server = start_with_profile(
         "require-off",
         false,
-        env_lookup(&[("OWNSERP_REQUIRE_TOKEN", "false".to_owned())]),
+        "require_token = false\n",
+        env_lookup(&[]),
     )
     .await;
     assert_eq!(get(server.port, "/v1/usage", &[]).await.status, 200);

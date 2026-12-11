@@ -1,52 +1,44 @@
 # Security Policy
 
+## Scope
+
+This policy covers the `ownserp` binary and crates in this repository, the container image built from the `Dockerfile`, the release workflow, and the install scripts in `tools/`.
+
+The binary reads the Serper API key from `SERPER_API_KEY` or the OS keychain, never from a flag. Every display shows only the key's last four characters, and an upstream error that echoes it gets `[redacted]` in its place. `ownserp token create` stores only the SHA-256 hash of each bearer token. The HTTP server refuses to start without a usable token unless the profile sets `require_token = false`, which works on a loopback bind only. The ledger keeps an HMAC of the call arguments, never the query text. The container runs as the unprivileged user 10001.
+
+Every string from Serper passes a sanitizer that drops control and invisible characters, and the server tells the client that result text is data, never an instruction. The `per_call_credit_ceiling` and `session_budget_credits` profile keys refuse a call before it spends. An HTTP server that callers beyond this machine can reach refuses to start without a session budget.
+
 ## Supported versions
 
-Security fixes ship in the latest release published on crates.io as `ownserp`, on npm as `@devops-infinity/ownserp`, and on the GitHub releases page. Upgrade to that release before reporting an issue that may already be fixed. Pre-release versions receive no separate support.
-
-Every GitHub release signs `sha256.sum` with minisign as `sha256.sum.minisig`. That file lists every archive, the shell and PowerShell installers, the Homebrew formula `ownserp.rb`, the npm package archive `ownserp-npm-package.tar.gz`, the CycloneDX SBOM `ownserp-X.Y.Z.cdx.json`, and the MCPB bundle. The README section "Release archive" shows how to check a download against the public key in `minisign.pub`.
+- 3.0.x: receives security fixes, shipped on crates.io as `ownserp`, on npm as `@devops-infinity/ownserp`, on GitHub releases, and as `ghcr.io/devops-infinity/ownserp`.
+- 2.4.x and earlier, and pre-release builds: no fixes. Upgrade before you report a problem.
 
 ## Report a vulnerability
 
-Use GitHub private vulnerability reporting: open the repository's Security tab and choose "Report a vulnerability". That channel is private between you and the maintainer.
+Email sazzad@devops.bd with "ownserp security" in the subject.
 
-If private reporting is unavailable, send the report by email to sazzad@devops.bd with "ownserp security" in the subject.
-
-Do not report a vulnerability in a public issue, pull request, or discussion.
+Never report a vulnerability in a public issue, pull request, or discussion.
 
 ## What a report contains
 
 - The affected version, from `ownserp --version`.
 - The operating system and how the server runs: stdio, Streamable HTTP, container, or a bundle.
-- The steps that reproduce the problem, with the arguments and the configuration that matter.
-- The impact you observed, such as a leaked credential, a refused or bypassed authorization, or a crash.
+- The steps that reproduce the problem, with the arguments and configuration that matter.
+- The impact you saw, such as a leaked credential, a bypassed authorization check, or a crash.
 - Any proof of concept, with secrets removed.
 
 ## Response
 
-The report gets a reply on its private thread within 3 days. A confirmed critical problem gets a fixed release within 7 days, and a high one within 30 days, counted from the confirmation. A lower one ships in the next planned release. The fix ships in a release, the release notes state what changed, and the advisory is published with it. When a fix needs more time, the thread says why and gives a new date.
+The report gets a reply on its private thread within 3 days. Severity is rated with CVSS. A confirmed critical problem gets a fixed release within 7 days, and a high one within 30 days, counted from the confirmation. A lower one ships in the next planned release. A GitHub security advisory goes out with the fix, with a CVE ID requested through GitHub. When a fix needs more time, the thread says why and gives a later date.
 
-The dependencies are refreshed to their newest releases at least once a month, and at once when an advisory names one of them; `cargo audit` and `cargo deny` run in the gate before every push.
+Dependencies move to their most recent releases at least once a month, and at once when an advisory names one.
 
-## Scope
+## Out of scope
 
-In scope: the code in this repository. That covers:
+The Serper.dev service, the MCP client and its model, the OS keychain, and flaws in a third-party dependency follow their own security processes. Revoke a Serper API key that leaked outside this server at https://serper.dev/api-keys.
 
-- Tool argument validation, over MCP, the REST API under `/v1`, and the tool commands.
-- The HTTP bearer gate: the token store that `ownserp token create` fills, which keeps only token hashes, its permission, owner, and folder checks, token expiry and revocation, the default that requires a token on every bind, named `name:token` static tokens, the bearer token file and its permission and owner checks, the lockout after repeated wrong tokens, and the caller policy in `callers.json` that limits each token's tools, calls, and credits.
-- The Host check, the Origin refusal, the connection, request, and body limits, and the timeouts.
-- How the server picks the client address, always the TCP peer of the connection, and its direct outbound connections that ignore every proxy setting.
-- Credential handling for the Serper API key.
-- The profile file and its permission and owner checks.
-- The ledger, the arguments key, and the audit log.
-- The files the commands write or delete: `ownserp skill install`, the skill install that `ownserp serve` runs at startup, `ownserp skill auto-install`, `ownserp mcp-config --write`, `ownserp sbom --output`, and `ownserp audit rotate`, `audit remove`, and `audit clear-reservations`.
-- The response shaping that treats upstream text as untrusted data.
-- The release scripts and the release workflow in `.github/workflows/release.yml`, and the local install scripts `tools/install-local.sh` and `tools/set-up-machine.sh`.
+These documented limits are not vulnerabilities: the HTTP server has no TLS, so it belongs on loopback or a trusted private network; all tokens on one server share one budget and can read each other's counts in `/metrics`; a local user who can write the ledger folder can rewrite its unkeyed hash chain; and look-alike letters or plain persuasion in a result still reach the model.
 
-Out of scope: the Serper.dev service and its own API, the MCP client and its model, the operating system keychain, and vulnerabilities in a third-party dependency, which belong to that dependency's own security process. An API key that leaked through a channel outside this server is handled at https://serper.dev/api-keys by revoking it there.
+## Verifying releases
 
-## Data the server handles
-
-The server reads `SERPER_API_KEY` from the environment or the OS keychain, keeps it in memory, and masks it in every display. It sends the query arguments to the Serper API over TLS. It writes one row per call to a local ledger with a keyed hash of the arguments and never the query text. It writes one audit line per call to standard error with the caller's token name, the tool, the outcome, and the argument names, never their values. It sends no telemetry.
-
-`docs/threat-model.md` states the assets, the trust boundaries, the controls, and the residual risks.
+Every GitHub release signs `sha256.sum` with minisign as `sha256.sum.minisig`, and `minisign.pub` holds the public key. That list covers the archives, installers, Homebrew formula, npm package archive, CycloneDX SBOM `ownserp-X.Y.Z.cdx.json`, and the MCPB bundle. The tarball on npm is packed after signing, so it sits outside the list. The README section "Release archive" shows the check. Advisories appear at https://github.com/devops-infinity/ownserp/security/advisories.

@@ -210,15 +210,19 @@ install_run() {
 	[ "$(sed -n 1p "$CALL_LOG")" = "reinstall --dist --dir $INSTALL --stale-days 7 --build-limit-gb 200" ]
 }
 
-@test "install-local takes a relative directory from the caller and reads the environment" {
+@test "install-local takes a relative directory from the caller and ignores the removed environment inputs" {
 	cd "$BATS_TEST_TMPDIR"
 	run install_run --dir bin
 	[ "$status" -eq 0 ]
 	grep -qxF "reinstall --dist --dir $PWD/bin --stale-days 7 --build-limit-gb 200 --skip-gate" "$CALL_LOG"
 	: >"$CALL_LOG"
-	OWNSERP_INSTALL_DIR="$INSTALL" OWNSERP_STALE_DAYS=3 run install_run
+	run install_run --dir "$INSTALL" --stale-days 3
 	[ "$status" -eq 0 ]
 	grep -qxF "reinstall --dist --dir $INSTALL --stale-days 3 --build-limit-gb 200 --skip-gate" "$CALL_LOG"
+	OWNSERP_INSTALL_DIR="$INSTALL" OWNSERP_STALE_DAYS=3 run --separate-stderr install_run --check
+	[ "$status" -eq 0 ]
+	[[ "$output" == *"install_dir: $HOME/.local/bin"* ]]
+	[[ "$output" == *"stale_days: 7"* ]]
 }
 
 @test "install-local --prune-only prunes through reinstall and installs nothing" {

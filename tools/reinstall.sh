@@ -9,14 +9,14 @@ require_bash 4.4
 shopt -s inherit_errexit
 
 PROFILE="release"
-INSTALL_DIR="${OWNSERP_INSTALL_DIR:-${HOME:+$HOME/.local/bin}}"
+INSTALL_DIR="${HOME:+$HOME/.local/bin}"
 SKIP_GATE=0
 RUN_DOCTOR=0
 FULL_CLEAN=0
 KEEP_BUILD=0
 PRUNE_ONLY=0
 DRY_RUN=0
-STALE_DAYS="${OWNSERP_STALE_DAYS:-7}"
+STALE_DAYS=7
 BUILD_LIMIT_GB="$DEFAULT_BUILD_LIMIT_GB"
 KEEP_INCREMENTAL=8
 TARGET_DIR=""
@@ -65,8 +65,6 @@ is staged beside the old one and must answer --version within 30 seconds
 before it replaces the old one.
 
 Environment:
-  OWNSERP_INSTALL_DIR   same as --dir
-  OWNSERP_STALE_DAYS    same as --stale-days
   CARGO_BUILD_TARGET    must be unset, so the binary lands where this looks
 
 Exit codes:
@@ -341,12 +339,12 @@ stale_hashes_orphaned() {
 	if [[ -d "$dir/deps" ]]; then
 		find "$dir/deps" -mindepth 1 -maxdepth 1 2>/dev/null |
 			sed -n 's|.*/[^/]*-\([0-9a-f]\{16\}\)\(\..*\)\{0,1\}$|\1|p' | sort -u |
-			comm -23 - <(printf '%s\n' "$live") || true
+			comm -23 - <(printf '%s\n' "$live" | sort -u) || true
 	fi
 	if [[ -d "$dir/build" ]]; then
 		find "$dir/build" -mindepth 1 -maxdepth 1 -type d 2>/dev/null |
 			sed -n 's|.*-\([0-9a-f]\{16\}\)$|\1|p' | sort -u |
-			comm -23 - <(printf '%s\n' "$live") || true
+			comm -23 - <(printf '%s\n' "$live" | sort -u) || true
 	fi
 }
 

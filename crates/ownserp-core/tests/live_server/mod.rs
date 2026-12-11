@@ -55,11 +55,25 @@ where
     })
 }
 
+#[allow(dead_code, reason = "some test binaries never call it")]
 pub(crate) async fn start<F>(label: &str, enable_batch: bool, env: F) -> LiveServer
 where
     F: Fn(&str) -> Option<String>,
 {
+    start_with_profile(label, enable_batch, "", env).await
+}
+
+pub(crate) async fn start_with_profile<F>(
+    label: &str,
+    enable_batch: bool,
+    profile: &str,
+    env: F,
+) -> LiveServer
+where
+    F: Fn(&str) -> Option<String>,
+{
     let scratch = ScratchDir::new(label);
+    std::fs::write(scratch.profile(), profile).expect("profile");
     let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
     let port = listener.local_addr().expect("address").port();
     let settings = serving_settings(&scratch, port, enable_batch, env).expect("settings load");

@@ -628,13 +628,22 @@ mod tests {
     use crate::scratch::scratch_folder;
 
     fn report(label: &str, pairs: &[(&str, &str)], overrides: Overrides) -> Resolved {
+        report_with_profile(label, pairs, "", overrides)
+    }
+
+    fn report_with_profile(
+        label: &str,
+        pairs: &[(&str, &str)],
+        profile_text: &str,
+        overrides: Overrides,
+    ) -> Resolved {
         let map: BTreeMap<String, String> = pairs
             .iter()
             .map(|(key, value)| ((*key).to_owned(), (*value).to_owned()))
             .collect();
         let dir = scratch_folder("doctor", label);
         let profile = dir.join("profile.toml");
-        std::fs::write(&profile, "").expect("profile");
+        std::fs::write(&profile, profile_text).expect("profile");
         let overrides = {
             let mut built = overrides;
             built.profile = Some(profile);
@@ -693,20 +702,22 @@ mod tests {
 
     #[test]
     fn every_bad_setting_is_listed_and_the_rest_still_print() {
-        let report = finished(report(
+        let report = finished(report_with_profile(
             "many",
             &[
                 ("SERPER_API_KEY", "abcdefgh-test-key"),
-                ("OWNSERP_REQUEST_TIMEOUT_SECS", "0"),
-                ("OWNSERP_ENABLE_BATCH", "maybe"),
                 ("OWNSERP_BIND", "127.0.0.1:2222"),
             ],
+            "request_timeout_secs = 0\ncache_max_bytes = 2147483648\n",
             Overrides::default(),
         ));
         assert_eq!(report.problems.len(), 2, "{:?}", report.problems);
         let text = report.text_lines().join("\n");
-        assert!(text.contains("OWNSERP_REQUEST_TIMEOUT_SECS is 0"), "{text}");
-        assert!(text.contains("OWNSERP_ENABLE_BATCH"), "{text}");
+        assert!(
+            text.contains("request_timeout_secs is 0; use 1 to 600"),
+            "{text}"
+        );
+        assert!(text.contains("cache_max_bytes is 2147483648"), "{text}");
         assert!(
             text.contains("bind: 127.0.0.1:2222 (environment, OWNSERP_BIND)"),
             "{text}"
@@ -762,12 +773,10 @@ mod tests {
 
     #[test]
     fn the_json_document_carries_rows_problems_and_the_probe() {
-        let report = finished(report(
+        let report = finished(report_with_profile(
             "json",
-            &[
-                ("SERPER_API_KEY", "abcdefgh-test-key"),
-                ("OWNSERP_PACK", "gold"),
-            ],
+            &[("SERPER_API_KEY", "abcdefgh-test-key")],
+            "pack = \"gold\"\n",
             Overrides::default(),
         ));
         let value = report.to_json();
@@ -781,7 +790,7 @@ mod tests {
             .find(|row| row["name"] == "pack")
             .expect("pack row");
         assert_eq!(pack["source"], "fallback");
-        assert_eq!(pack["envVar"], "OWNSERP_PACK");
+        assert!(pack["envVar"].is_null(), "{pack}");
         assert_eq!(pack["profileKey"], "pack");
         let key = rows
             .iter()
@@ -920,26 +929,26 @@ mod tests {
 
     #[test]
     fn renamed_variables_are_one_warning_and_leave_the_exit_code_alone() {
-        let report = finished(report(
+        let report = finished(report_with_profile(
             "renamed",
             &[
                 ("SERPER_API_KEY", "abcdefgh-test-key"),
-                ("OWN_SERPER_BIND", "0.0.0.0:1"),
-                ("OWN_SERPER_SESSION_BUDGET_CREDITS", "50"),
+                ("OWNSERP_CACHE_TTL_SECS", "900"),
                 ("OWNSERP_SESSION_BUDGET_CREDITS", "50"),
             ],
+            "session_budget_credits = 50\n",
             Overrides::default(),
         ));
         assert!(report.problems.is_empty(), "{:?}", report.problems);
         assert_eq!(report.warnings.len(), 1, "{:?}", report.warnings);
         let warning = &report.warnings[0];
         assert!(
-            warning.contains("OWN_SERPER_BIND is now OWNSERP_BIND"),
+            warning.contains("OWNSERP_CACHE_TTL_SECS is now the cache_ttl_secs profile key"),
             "{warning}"
         );
         assert!(
             warning.contains(
-                "OWN_SERPER_SESSION_BUDGET_CREDITS is now OWNSERP_SESSION_BUDGET_CREDITS"
+                "OWNSERP_SESSION_BUDGET_CREDITS is now the session_budget_credits profile key"
             ),
             "{warning}"
         );
@@ -965,21 +974,17 @@ mod tests {
         assert!(text.contains("warnings: 1"), "{text}");
         assert!(text.contains(UNCAPPED_SPEND_WARNING), "{text}");
         assert_eq!(open.to_json()["warnings"][0], UNCAPPED_SPEND_WARNING);
-        let capped = finished(report(
+        let capped = finished(report_with_profile(
             "capped-budget",
-            &[
-                ("SERPER_API_KEY", "abcdefgh-test-key"),
-                ("OWNSERP_SESSION_BUDGET_CREDITS", "10"),
-            ],
+            &[("SERPER_API_KEY", "abcdefgh-test-key")],
+            "session_budget_credits = 10\n",
             Overrides::default(),
         ));
         assert!(capped.warnings.is_empty(), "{:?}", capped.warnings);
-        let ceiling_only = finished(report(
+        let ceiling_only = finished(report_with_profile(
             "capped-ceiling",
-            &[
-                ("SERPER_API_KEY", "abcdefgh-test-key"),
-                ("OWNSERP_PER_CALL_CREDIT_CEILING", "10"),
-            ],
+            &[("SERPER_API_KEY", "abcdefgh-test-key")],
+            "per_call_credit_ceiling = 10\n",
             Overrides::default(),
         ));
         assert_eq!(
@@ -993,10 +998,9 @@ mod tests {
         "ci:cccccccc-0918273645AKBLCMDNEOFPGQHR",
     );
 
-    fn open_bind_report(label: &str, extra: &[(&str, &str)]) -> Report {
-        let mut pairs = vec![("SERPER_API_KEY", "abcdefgh-test-key"), CI_TOKEN];
-        pairs.extend_from_slice(extra);
-        finished(report(label, &pairs, {
+    fn open_bind_report(label: &str, profile_text: &str) -> Report {
+        let pairs = [("SERPER_API_KEY", "abcdefgh-test-key"), CI_TOKEN];
+        finished(report_with_profile(label, &pairs, profile_text, {
             let mut overrides = Overrides::default();
             overrides.http = Some(true);
             overrides.bind = Some("0.0.0.0:8777".to_owned());
@@ -1006,12 +1010,12 @@ mod tests {
 
     #[test]
     fn spend_cap_the_http_preview_refuses_an_open_bind_without_a_budget() {
-        let uncapped = open_bind_report("spend-cap-uncapped", &[]);
+        let uncapped = open_bind_report("spend-cap-uncapped", "");
         assert_eq!(uncapped.problems.len(), 1, "{:?}", uncapped.problems);
         let problem = &uncapped.problems[0];
         for expected in [
-            "OWNSERP_SESSION_BUDGET_CREDITS",
-            "OWNSERP_PER_CALL_CREDIT_CEILING",
+            "set the session_budget_credits profile key",
+            "the per_call_credit_ceiling profile key to cap one call",
             "ownserp doctor --http --bind 0.0.0.0:8777",
             "loopback bind",
         ] {
@@ -1022,10 +1026,7 @@ mod tests {
 
     #[test]
     fn spend_cap_a_budget_lifts_the_open_bind_refusal_and_the_loopback_only_warns() {
-        let budget_only = open_bind_report(
-            "spend-cap-budget",
-            &[("OWNSERP_SESSION_BUDGET_CREDITS", "500")],
-        );
+        let budget_only = open_bind_report("spend-cap-budget", "session_budget_credits = 500\n");
         assert!(
             budget_only.problems.is_empty(),
             "{:?}",
@@ -1033,17 +1034,14 @@ mod tests {
         );
         assert_eq!(budget_only.warnings.len(), 1, "{:?}", budget_only.warnings);
         assert!(
-            budget_only.warnings[0].contains("OWNSERP_PER_CALL_CREDIT_CEILING"),
+            budget_only.warnings[0].contains("set the per_call_credit_ceiling profile key"),
             "{:?}",
             budget_only.warnings
         );
 
         let both = open_bind_report(
             "spend-cap-both",
-            &[
-                ("OWNSERP_SESSION_BUDGET_CREDITS", "500"),
-                ("OWNSERP_PER_CALL_CREDIT_CEILING", "100"),
-            ],
+            "session_budget_credits = 500\nper_call_credit_ceiling = 100\n",
         );
         assert!(both.problems.is_empty(), "{:?}", both.problems);
         assert!(both.warnings.is_empty(), "{:?}", both.warnings);
@@ -1063,14 +1061,14 @@ mod tests {
 
     #[test]
     fn the_removed_trusted_proxies_variable_is_a_warning_and_changes_nothing() {
-        let report = finished(report(
+        let report = finished(report_with_profile(
             "removed-proxies",
             &[
                 ("SERPER_API_KEY", "abcdefgh-test-key"),
-                ("OWNSERP_SESSION_BUDGET_CREDITS", "10"),
                 ("OWNSERP_TRUSTED_PROXIES", "10.0.0.0/8"),
                 DOCTOR_TOKEN,
             ],
+            "session_budget_credits = 10\n",
             {
                 let mut overrides = Overrides::default();
                 overrides.http = Some(true);
@@ -1471,12 +1469,10 @@ mod tests {
 
     #[test]
     fn running_open_on_purpose_is_a_warning() {
-        let report = finished(report(
+        let report = finished(report_with_profile(
             "require-off",
-            &[
-                ("SERPER_API_KEY", "abcdefgh-test-key"),
-                ("OWNSERP_REQUIRE_TOKEN", "false"),
-            ],
+            &[("SERPER_API_KEY", "abcdefgh-test-key")],
+            "require_token = false\n",
             {
                 let mut overrides = Overrides::default();
                 overrides.http = Some(true);
@@ -1499,12 +1495,10 @@ mod tests {
         let now = ownserp_core::unix_now();
         ownserp_core::create_token(&store, "old", None, now, &[]).expect("create");
         ownserp_core::revoke_token(&store, "old", now).expect("revoke");
-        let report = finished(report(
+        let report = finished(report_with_profile(
             "store-revoked-only",
-            &[
-                ("SERPER_API_KEY", "abcdefgh-test-key"),
-                ("OWNSERP_REQUIRE_TOKEN", "false"),
-            ],
+            &[("SERPER_API_KEY", "abcdefgh-test-key")],
+            "require_token = false\n",
             {
                 let mut overrides = Overrides::default();
                 overrides.token_store = Some(store);
