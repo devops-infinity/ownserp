@@ -39,7 +39,7 @@ Use the path of your own key. Without a signing key, `tag` stops. A key that `al
    scripts/release.sh prepare -- --patch
    ```
 
-   Use `--minor`, `--major`, or `--version X.Y.Z` in place of `--patch`, and add `--dry-run` to preview. The script stamps the version into the manifests, moves the `[Unreleased]` notes under a `## [X.Y.Z] - DATE` heading in `CHANGELOG.md`, and adds the compare link. If it fails partway, it restores every file it touched.
+   Use `--minor`, `--major`, or `--version X.Y.Z` in place of `--patch`, and add `--dry-run` to preview. The script stamps the version into the manifests, the README, the supported line of `SECURITY.md`, and every `[Unreleased]` of `UPGRADING.md`, moves the `[Unreleased]` notes under a `## [X.Y.Z] - DATE` heading in `CHANGELOG.md`, and adds the compare link. If it fails partway, it restores every file it touched.
 
 2. Read the changelog entries under the heading. Then commit, open a pull request, and merge it.
 
@@ -89,7 +89,7 @@ Use the path of your own key. Without a signing key, `tag` stops. A key that `al
    cargo publish -p ownserp-core --locked
    cargo publish -p ownserp --locked
    mcp-publisher publish
-   docker buildx build --platform linux/amd64 -t ghcr.io/devops-infinity/ownserp:X.Y.Z -t ghcr.io/devops-infinity/ownserp:latest --push .
+   docker buildx build --platform linux/amd64 --build-arg OWNSERP_BUILD_COMMIT="$(git rev-parse --short=12 HEAD)" --build-arg SOURCE_DATE_EPOCH="$(git log -1 --format=%ct)" -t ghcr.io/devops-infinity/ownserp:X.Y.Z -t ghcr.io/devops-infinity/ownserp:latest --push .
    git switch main
    ```
 
@@ -101,9 +101,21 @@ Use the path of your own key. Without a signing key, `tag` stops. A key that `al
 ## What the workflow does
 
 - `verify-tag` fails the run unless the tag is `vX.Y.Z`, annotated, and on a commit in `main`.
-- `build` builds each target on its own native runner with `cargo auditable`. The x86_64 Linux job also writes the CycloneDX SBOM.
+- `build` builds each target in its own job with `cargo auditable`: Linux and Windows on a machine of the same architecture, and both macOS targets on an Intel Mac, which cross-builds the Apple Silicon binary. No step runs a macOS binary, so run the installed one on a Mac after the release. The x86_64 Linux job also writes the CycloneDX SBOM.
 - `release` waits for a reviewer, then builds the installers and the MCPB bundle, lists every file in `sha256.sum`, and signs it with `MINISIGN_KEY`. It fails when the key or the changelog section for the version is missing.
 - The release notes are the `## [X.Y.Z]` section of `CHANGELOG.md`. The job uploads into a draft and publishes it only once every file is attached. It never replaces a published release, so fix a bad one with a higher version.
+
+## Withdraw a release
+
+A published version is never replaced or deleted, because lockfiles and checksums name it. Publish a fixed higher version first. Then withdraw the bad one only when it leaks a secret, loses data, spends credits it should not, has an open security problem, or does not build:
+
+```sh
+cargo yank --version X.Y.Z ownserp
+cargo yank --version X.Y.Z ownserp-core
+npm deprecate @devops-infinity/ownserp@X.Y.Z "Use the next version: <reason>"
+```
+
+Say so in one line at the top of the GitHub release and under the version in `CHANGELOG.md`. A yank stops new installs only: it hides no content, so revoke a leaked secret first. Every other fault is fixed by the next version alone. A tag that was pushed and never published stays as it is, and the next version takes a new number.
 
 ## Verify a release
 
