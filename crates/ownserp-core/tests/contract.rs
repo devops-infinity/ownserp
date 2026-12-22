@@ -215,7 +215,7 @@ async fn a_reported_credit_count_is_not_charged_again_on_a_cache_hit() {
         .and(path("/search"))
         .respond_with(ResponseTemplate::new(200).set_body_json(json!({
             "credits": 2,
-            "organic": []
+            "organic": [{"title": "Apple", "link": "https://a.example/", "position": 1}]
         })))
         .expect(1)
         .mount(&server)

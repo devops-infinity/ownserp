@@ -6,7 +6,9 @@ use crate::error::file_label;
 use crate::error::{Error, Result};
 use crate::fs_read::read_capped_text;
 
-pub(crate) fn create_private_dir(path: &Path) -> std::io::Result<()> {
+/// Creates a folder and its missing parents, each open to its owner alone.
+#[doc(hidden)]
+pub fn create_private_dir(path: &Path) -> std::io::Result<()> {
     let mut builder = std::fs::DirBuilder::new();
     builder.recursive(true);
     #[cfg(unix)]
@@ -73,26 +75,47 @@ pub(crate) fn open_regular_no_follow(path: &Path) -> std::io::Result<File> {
     Ok(handle)
 }
 
-fn open_private(path: &Path, options: &mut OpenOptions) -> std::io::Result<File> {
+pub(crate) fn create_new_private_file(path: &Path) -> std::io::Result<File> {
+    let mut options = OpenOptions::new();
+    options.create_new(true).write(true);
+    open_private(path, &mut options)
+}
+
+pub(crate) fn owner_only(options: &mut OpenOptions) {
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
         options.mode(0o600);
     }
     no_follow(options);
+}
+
+fn open_private(path: &Path, options: &mut OpenOptions) -> std::io::Result<File> {
+    owner_only(options);
     let file = options.open(path)?;
     restrict_to_owner(&file)?;
     Ok(file)
 }
 
 #[cfg(unix)]
-fn restrict_to_owner(file: &File) -> std::io::Result<()> {
+pub(crate) fn restrict_path_to_owner(path: &Path) -> std::io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
+}
+
+#[cfg(not(unix))]
+pub(crate) fn restrict_path_to_owner(_path: &Path) -> std::io::Result<()> {
+    Ok(())
+}
+
+#[cfg(unix)]
+pub(crate) fn restrict_to_owner(file: &File) -> std::io::Result<()> {
     use std::os::unix::fs::PermissionsExt;
     file.set_permissions(std::fs::Permissions::from_mode(0o600))
 }
 
 #[cfg(not(unix))]
-fn restrict_to_owner(_file: &File) -> std::io::Result<()> {
+pub(crate) fn restrict_to_owner(_file: &File) -> std::io::Result<()> {
     Ok(())
 }
 
@@ -118,6 +141,35 @@ pub(crate) fn effective_uid() -> u32 {
     rustix::process::geteuid().as_raw()
 }
 
+pub(crate) fn hard_links_unsupported(error: &std::io::Error) -> bool {
+    error.kind() == std::io::ErrorKind::Unsupported || is_platform_link_refusal(error)
+}
+
+// Linux answers EPERM, not "unsupported", for a file system that has no link operation.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn is_platform_link_refusal(error: &std::io::Error) -> bool {
+    rustix::io::Errno::from_io_error(error) == Some(rustix::io::Errno::PERM)
+}
+
+// Windows answers ERROR_INVALID_FUNCTION (1) on FAT and exFAT volumes.
+#[cfg(windows)]
+fn is_platform_link_refusal(error: &std::io::Error) -> bool {
+    error.raw_os_error() == Some(1)
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "android", windows)))]
+fn is_platform_link_refusal(_error: &std::io::Error) -> bool {
+    false
+}
+
+pub(crate) fn path_names_file(path: &Path, file: &File) -> std::io::Result<bool> {
+    match std::fs::symlink_metadata(path) {
+        Ok(found) => Ok(same_file(&found, &file.metadata()?)),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error),
+    }
+}
+
 #[cfg(unix)]
 fn same_file(first: &Metadata, second: &Metadata) -> bool {
     use std::os::unix::fs::MetadataExt;
@@ -138,6 +190,39 @@ pub(crate) fn file_shared_with_others(metadata: &Metadata) -> bool {
 #[cfg(not(unix))]
 pub(crate) fn file_shared_with_others(_metadata: &Metadata) -> bool {
     false
+}
+
+#[cfg(unix)]
+pub(crate) fn writable_by_others(metadata: &Metadata) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    metadata.permissions().mode() & 0o022 != 0
+}
+
+#[cfg(not(unix))]
+pub(crate) fn writable_by_others(_metadata: &Metadata) -> bool {
+    false
+}
+
+#[cfg(unix)]
+pub(crate) fn close_folder_to_others(folder: &Path, metadata: &Metadata) -> bool {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    if !writable_by_others(metadata) {
+        return true;
+    }
+    let closed = std::fs::Permissions::from_mode(metadata.permissions().mode() & 0o7755);
+    if metadata.uid() != effective_uid() || std::fs::set_permissions(folder, closed).is_err() {
+        return false;
+    }
+    tracing::warn!(
+        folder = %folder.display(),
+        "the group or other users could write this folder, so that permission was removed"
+    );
+    true
+}
+
+#[cfg(not(unix))]
+pub(crate) fn close_folder_to_others(_folder: &Path, _metadata: &Metadata) -> bool {
+    true
 }
 
 #[cfg(unix)]
@@ -208,13 +293,19 @@ fn read_attempt(path: &Path, label: &str, cap: u64) -> std::result::Result<Strin
     if !same_file(&link, &metadata) {
         return Err(ReadFailure::Swapped);
     }
-    if file_shared_with_others(&metadata) {
-        return Err(refused(
-            "is readable or writable by the group or other users; run chmod 600 on it".to_owned(),
-        ));
-    }
     if let Some(reason) = owner_problem(&metadata, path) {
         return Err(refused(reason));
+    }
+    if file_shared_with_others(&metadata) {
+        restrict_to_owner(&file).map_err(|error| {
+            refused(format!(
+                "is readable or writable by the group or other users, and its mode could not be set to 600: {}",
+                error.kind()
+            ))
+        })?;
+        tracing::warn!(
+            "{label} was readable or writable by the group or other users, so its mode was set to 600; replace any token or rule in it that another user may have read or written"
+        );
     }
     if metadata.len() > cap {
         return Err(refused(format!("is larger than {cap} bytes")));
@@ -261,6 +352,7 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&path).expect("read"), "");
         let lock = scratch.join("lock");
         drop(open_private_read_write(&lock).expect("create the lock file"));
+        assert!(create_new_private_file(&lock).is_err(), "the file exists");
         let mode = std::fs::metadata(&lock).expect("stat").permissions().mode();
         assert_eq!(mode & 0o777, 0o600);
         let link = scratch.join("link");

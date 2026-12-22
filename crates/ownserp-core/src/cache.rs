@@ -6,7 +6,7 @@ use serde_json::Value;
 use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 
-use crate::error::{Error, Result};
+use crate::error::{Result, cancelled_waiting};
 use crate::sync::lock;
 
 const ENTRY_OVERHEAD_BYTES: usize = 128;
@@ -70,7 +70,7 @@ impl FlightWait {
             }
             tokio::select! {
                 biased;
-                () = cancellation.cancelled() => return Err(Error::Cancelled),
+                () = cancellation.cancelled() => return Err(cancelled_waiting()),
                 changed = self.0.changed() => {
                     if changed.is_err() {
                         return Ok(self.0.borrow().clone());
@@ -155,6 +155,11 @@ impl ResponseCache {
     }
 
     pub(crate) fn get(&self, key: &str) -> Option<(CachedBody, u64)> {
+        self.get_within(key, self.ttl)
+    }
+
+    /// The stored answer when it is no older than `limit`; an older one stays for a caller that takes it.
+    pub(crate) fn get_within(&self, key: &str, limit: Duration) -> Option<(CachedBody, u64)> {
         if !self.enabled() {
             return None;
         }
@@ -168,7 +173,7 @@ impl ResponseCache {
             }
             return None;
         }
-        Some((entry.body.clone(), age.as_secs()))
+        (age <= limit).then(|| (entry.body.clone(), age.as_secs()))
     }
 
     #[cfg(test)]
@@ -328,6 +333,16 @@ mod tests {
     }
 
     #[test]
+    fn a_caller_with_a_shorter_window_gets_no_older_answer_and_leaves_it_for_the_others() {
+        let cache = ResponseCache::new(60, 4096);
+        store(&cache, "k", serde_json::json!({"organic": []}));
+        std::thread::sleep(Duration::from_millis(20));
+        assert!(cache.get_within("k", Duration::from_millis(5)).is_none());
+        assert!(cache.get_within("k", Duration::from_secs(5)).is_some());
+        assert!(cache.get("k").is_some());
+    }
+
+    #[test]
     fn a_hit_reports_its_age() {
         let cache = ResponseCache::new(60, 1024);
         store(&cache, "k", json!({"a": 1}));
@@ -427,7 +442,12 @@ mod tests {
         let outcome = tokio::time::timeout(Duration::from_secs(1), wait.answer(&cancellation))
             .await
             .expect("a cancelled follower must return at once");
-        assert!(matches!(outcome, Err(Error::Cancelled)));
+        let Err(cancelled) = outcome else {
+            panic!("a cancelled follower has no answer");
+        };
+        assert_eq!(cancelled.code(), "ownserp.cancelled");
+        assert_eq!(cancelled.to_json()["mayBeBilled"], false);
+        assert!(!cancelled.may_be_billed());
     }
 
     #[test]

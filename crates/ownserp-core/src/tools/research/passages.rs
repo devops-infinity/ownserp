@@ -175,7 +175,7 @@ struct Passage {
 
 impl Passage {
     fn new(window: String, heading: Option<&str>) -> Self {
-        let is_sentence = window.split_whitespace().count() >= MIN_SENTENCE_WORDS;
+        let is_sentence = !is_short(&window);
         match heading.filter(|_| !is_sentence) {
             Some(heading) => {
                 let prefix = format!("{heading}: ");

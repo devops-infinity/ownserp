@@ -18,7 +18,7 @@ use crate::error::Result;
 use crate::ledger::{CallRecord, CallStatus, Reservation};
 use crate::projection::{self, MAX_RESULT_BYTES};
 use crate::response::{Note, note, note_clauses};
-use crate::text;
+use crate::text::{self, counted};
 use crate::tools::args::{
     DEFAULT_RESULT_COUNT, LensArgs, MAX_PAGE_TOKEN_CHARS, PresentedArgs, ReviewsArgs, SearchArgs,
 };
@@ -99,16 +99,12 @@ fn paging(endpoint: Endpoint, body: &Value) -> Option<Paging> {
     })
 }
 
-const fn credit_unit(credits: u32) -> &'static str {
-    if credits == 1 { "credit" } else { "credits" }
-}
-
 const fn is_nearly_full(result_count: usize, size: usize) -> bool {
     result_count > 0 && result_count.saturating_mul(5) >= size.saturating_mul(4)
 }
 
 fn next_page_note(tool: &str, paging: Paging, result_count: usize) -> Option<Note> {
-    let unit = credit_unit(paging.credits);
+    let price = counted(paging.credits.into(), "credit", "credits");
     is_nearly_full(result_count, paging.size).then(|| {
         let held = if result_count >= paging.size {
             format!("the page is full with {result_count} results")
@@ -122,8 +118,8 @@ fn next_page_note(tool: &str, paging: Paging, result_count: usize) -> Option<Not
             note::NEXT_PAGE,
             format!("{held}, so more may follow"),
             format!(
-                "call {tool} again with the same arguments and page {} for the next results; it costs {} {unit}",
-                paging.next, paging.credits
+                "call {tool} again with the same arguments and page {} for the next results; it costs {price}",
+                paging.next
             ),
         )
     })
@@ -163,7 +159,7 @@ fn thin_result_note(
     default_window: Option<&str>,
     credits: u32,
 ) -> Option<Note> {
-    let price = format!("it costs {credits} {}", credit_unit(credits));
+    let price = format!("it costs {}", counted(credits.into(), "credit", "credits"));
     if result_count == 0 {
         let next_step = match default_window {
             Some(window) => format!(
@@ -453,6 +449,19 @@ async fn search_and_record(
     )
 }
 
+// An answer about the last hour is out of date once it is an hour old, whatever the cache keeps.
+fn usable_age(default_window: Option<&str>) -> Duration {
+    match default_window {
+        Some("qdr:h") => Duration::from_secs(60 * 60),
+        Some("qdr:d") => Duration::from_secs(24 * 60 * 60),
+        _ => Duration::MAX,
+    }
+}
+
+fn has_results(plan: &SearchPlan, raw: &Value) -> bool {
+    project(plan.endpoint, raw, plan.preset).is_ok_and(|found| found.result_count > 0)
+}
+
 async fn fetch_or_join(
     context: &ToolContext,
     plan: &SearchPlan,
@@ -461,7 +470,8 @@ async fn fetch_or_join(
 ) -> Result<Fetched> {
     let is_cacheable = plan.cache == CachePolicy::Use;
     let key = cache_key(attempt.tool, attempt.args_hash);
-    if is_cacheable && let Some((answer, age)) = context.cache.get(&key) {
+    let usable_age = usable_age(plan.default_window.as_deref());
+    if is_cacheable && let Some((answer, age)) = context.cache.get_within(&key, usable_age) {
         return Ok(Fetched::shared(
             answer,
             age,
@@ -474,7 +484,7 @@ async fn fetch_or_join(
         }
         Joined::Lead(lead) => lead,
     };
-    if is_cacheable && let Some((answer, age)) = context.cache.get(&key) {
+    if is_cacheable && let Some((answer, age)) = context.cache.get_within(&key, usable_age) {
         lead.finish(&answer);
         return Ok(Fetched::shared(
             answer,
@@ -496,7 +506,7 @@ async fn fetch_or_join(
         body: Arc::new(raw),
         bytes,
     };
-    if is_cacheable && is_storable {
+    if is_cacheable && is_storable && has_results(plan, &answer.body) {
         context.cache.put(key, answer.clone());
     }
     lead.finish(&answer);
@@ -677,6 +687,15 @@ mod tests {
     const SHORTENED_NOTE: &str =
         "; long text or related lists are shortened: use fields=full to see them whole";
     const UNRESOLVED_NOTE: &str = "; some links are still Google redirects: pass them to the resolve tool to get their targets";
+
+    #[test]
+    fn a_default_window_of_an_hour_caps_the_age_of_a_cached_answer() {
+        assert_eq!(usable_age(Some("qdr:h")), Duration::from_secs(3_600));
+        assert_eq!(usable_age(Some("qdr:d")), Duration::from_secs(86_400));
+        for wide in [Some("qdr:w"), Some("qdr:y"), None] {
+            assert_eq!(usable_age(wide), Duration::MAX);
+        }
+    }
 
     #[test]
     fn a_full_page_names_the_next_page_and_its_price() {

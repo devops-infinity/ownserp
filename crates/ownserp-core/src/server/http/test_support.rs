@@ -141,7 +141,6 @@ pub(super) fn state_with(scratch: &ScratchDir, credentials: Credentials) -> Http
         caller_gate: None,
         rate_limiter: None,
         clock: Clock::system(),
-        readiness_failure: None,
         readiness_log: Arc::new(LogLimiter::new(Duration::from_secs(READINESS_LOG_SECS))),
         draining: Arc::new(AtomicBool::new(false)),
         accepted_hosts: Arc::new(AcceptedHosts::new("127.0.0.1:8777", None)),

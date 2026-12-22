@@ -118,41 +118,40 @@ fn an_active_store_token_satisfies_the_token_rule_and_only_dead_ones_do_not() {
 }
 
 #[test]
-fn a_store_name_that_a_static_token_also_uses_is_refused() {
+fn a_store_name_that_a_static_token_also_uses_stops_no_start() {
     let dir = ScratchDir::new("store-clash");
     let store = dir.join("config").join("tokens.json");
     ownserp_core::create_token(&store, "ci", None, ownserp_core::unix_now(), &[]).expect("create");
     let settings = strict(store_overrides(&dir, &store), &[SPEND_CAP_TOKEN]).expect("settings");
-    let refusals = refusal_texts(&settings);
-    assert_eq!(refusals.len(), 1, "{refusals:?}");
     assert!(
-        refusals[0].contains("the token name ci is used both by the token store"),
-        "{refusals:?}"
+        refusal_texts(&settings).is_empty(),
+        "the static token works"
     );
-    assert!(!refusals[0].contains("jjjjjjjj"), "{refusals:?}");
 }
 
 #[cfg(unix)]
 #[test]
-fn a_store_that_others_can_read_or_a_symlinked_store_refuses_the_http_start() {
+fn a_store_others_can_read_is_closed_and_a_symlinked_one_refuses_a_start_without_another_token() {
     use std::os::unix::fs::PermissionsExt;
     let dir = ScratchDir::new("store-shared");
     let store = dir.join("config").join("tokens.json");
     ownserp_core::create_token(&store, "ci", None, ownserp_core::unix_now(), &[]).expect("create");
     std::fs::set_permissions(&store, std::fs::Permissions::from_mode(0o644)).expect("chmod");
     let refusals = refusal_texts(&strict(store_overrides(&dir, &store), &[]).expect("settings"));
-    assert_eq!(refusals.len(), 2, "{refusals:?}");
-    assert!(refusals[0].contains("run chmod 600 on it"), "{refusals:?}");
-    assert!(refusals[0].contains("ownserp doctor"), "{refusals:?}");
-    assert!(
-        refusals[1].contains("needs a bearer token on every bind"),
-        "{refusals:?}"
-    );
-    std::fs::set_permissions(&store, std::fs::Permissions::from_mode(0o600)).expect("chmod");
+    assert!(refusals.is_empty(), "{refusals:?}");
+    let mode = std::fs::metadata(&store)
+        .expect("stat")
+        .permissions()
+        .mode();
+    assert_eq!(mode & 0o777, 0o600);
     let link = dir.join("config").join("linked.json");
     std::os::unix::fs::symlink(&store, &link).expect("link");
     let refusals = refusal_texts(&strict(store_overrides(&dir, &link), &[]).expect("settings"));
+    assert_eq!(refusals.len(), 2, "{refusals:?}");
     assert!(refusals[0].contains("is a symbolic link"), "{refusals:?}");
+    assert!(refusals[0].contains("ownserp doctor"), "{refusals:?}");
+    let beside_static = strict(store_overrides(&dir, &link), &[SPEND_CAP_TOKEN]).expect("settings");
+    assert!(refusal_texts(&beside_static).is_empty());
 }
 
 #[test]

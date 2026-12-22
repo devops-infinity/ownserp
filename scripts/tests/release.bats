@@ -101,6 +101,8 @@ package_repository() {
 	printf '{"version": "1.2.3"}\n' >"$PKG_ROOT/mcpb/manifest.json"
 	printf '{"version": "1.2.3", "packages": [{"version": "1.2.3"}]}\n' >"$PKG_ROOT/server.json"
 	printf 'LABEL org.opencontainers.image.version="1.2.3"\n' >"$PKG_ROOT/Dockerfile"
+	printf -- '- 1.2.x: receives security fixes.\n' >"$PKG_ROOT/SECURITY.md"
+	printf '# From 1.2.3 to [Unreleased]\n' >"$PKG_ROOT/UPGRADING.md"
 	printf 'pub\n' >"$PKG_ROOT/minisign.pub"
 	printf '/target\n/dist\n' >"$PKG_ROOT/.gitignore"
 	commit_all "$PKG_ROOT"
@@ -320,6 +322,9 @@ log_position() {
 
 @test "prepare stamps every file, keeps them readable, and prints no undo hint" {
 	package_repository
+	run release_run release-prepare --version 1.3.0 --dry-run
+	[ "$status" -eq 0 ]
+	[[ "$output" == *"the supported line of SECURITY.md, and every [Unreleased] of UPGRADING.md"* ]]
 	run release_run release-prepare --patch
 	[ "$status" -eq 0 ]
 	[[ "$output" == *"prepared 1.2.4"* ]]
@@ -329,6 +334,8 @@ log_position() {
 	[ "$(jq -r '.packages[0].version' "$PKG_ROOT/server.json")" = "1.2.4" ]
 	[ "$(jq -r .version "$PKG_ROOT/mcpb/manifest.json")" = "1.2.4" ]
 	grep -qF 'org.opencontainers.image.version="1.2.4"' "$PKG_ROOT/Dockerfile"
+	grep -qx -- '- 1.2.x: receives security fixes.' "$PKG_ROOT/SECURITY.md"
+	grep -qx '# From 1.2.3 to 1.2.4' "$PKG_ROOT/UPGRADING.md"
 	[[ "$(ls -ld "$PKG_ROOT/server.json")" == "-rw-r--r--"* ]]
 	[[ "$(ls -ld "$PKG_ROOT/mcpb/manifest.json")" == "-rw-r--r--"* ]]
 	[[ "$(ls -ld "$PKG_ROOT/CHANGELOG.md")" == "-rw-r--r--"* ]]
@@ -367,7 +374,7 @@ log_position() {
 	run release_run release-prepare --patch
 	[ "$status" -eq 1 ]
 	[[ "$output" == *"an interrupted prepare left .stamp.ABC123 Cargo.toml.bak"* ]]
-	[[ "$output" == *"git checkout -- Cargo.toml server.json mcpb/manifest.json Dockerfile CHANGELOG.md"* ]]
+	[[ "$output" == *"git checkout -- Cargo.toml server.json mcpb/manifest.json Dockerfile SECURITY.md UPGRADING.md CHANGELOG.md"* ]]
 	grep -qx 'version = "1.2.3"' "$PKG_ROOT/Cargo.toml"
 	rm "$PKG_ROOT/.stamp.ABC123" "$PKG_ROOT/Cargo.toml.bak"
 	: >"$PKG_ROOT/.stamp.prepare"

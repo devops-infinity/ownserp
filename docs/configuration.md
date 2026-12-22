@@ -10,6 +10,7 @@ OwnSERP reads each setting from a command line flag, an environment variable, th
 - A variable that is set but empty counts as unset.
 - An `OWNSERP_*` variable, `SERPER_API_KEY`, `HOME`, `XDG_CONFIG_HOME`, `XDG_DATA_HOME`, `APPDATA`, or `LOCALAPPDATA` that holds bytes that are not UTF-8 is refused by name with `ownserp.config_error`.
 - `serve`, `config show`, and every tool command refuse a bad value with `ownserp.config_error`. `ownserp doctor` lists the problem and shows the default in its place.
+- A list loads without its bad entries: a bearer token, an `allowed_hosts` entry, or an `allowed_tools` name that cannot be used is skipped, and the log and `ownserp doctor` name it. The error stays only when `allowed_hosts` or `allowed_tools` has no good entry left.
 
 ## The profile file
 
@@ -20,7 +21,7 @@ OwnSERP reads each setting from a command line flag, an environment variable, th
 - In a profile of version 1, two removed keys are refused with `ownserp.config_error`, and the message says to delete the key:
   - `trusted_proxies`: the server reads each client address from its own TCP connection.
   - `require_token`: `serve --http` requires a bearer token on every bind. Delete the key, run `ownserp token create <name>`, and give the token to each HTTP client, or connect the client over stdio, which needs no token. `OWNSERP_REQUIRE_TOKEN` is removed with no replacement too, and a set value is named in the removed-variables warning.
-- On Linux and macOS the profile is refused when the group or other users can write it, or when its owner is neither the user that runs ownserp nor root. Mode `644` and `600` both pass. A symbolic link is followed, and the file it points at is checked. Windows skips these checks.
+- On Linux and macOS, a profile that the group or other users can write gets mode 600 when this user owns it, with a warning in the log, so a file made under Ubuntu's umask 002 works. It is refused when its owner is neither the user that runs ownserp nor root, or when root owns it and others can write it. Mode `644` and `600` both stay as they are. A symbolic link is followed, and the file it points at is checked. Windows skips these checks.
 - The API key and the bearer tokens never go in the profile.
 
 ```toml
@@ -46,7 +47,7 @@ Each entry starts with the profile key. A flag or a variable is listed only when
 - `bind`: the listen address in HTTP mode.
   - Flag: `--bind`. Variable: `OWNSERP_BIND`.
   - Default: `127.0.0.1:8777`.
-  - `serve --http` always needs a usable bearer token, on every bind, loopback included. A bind beyond loopback also needs `session_budget_credits`. The stdio transport needs no token.
+  - `serve --http` always needs a usable bearer token, on every bind, loopback included. The stdio transport needs no token.
 - `token_store`: the file of token hashes that `ownserp token create` writes.
   - Flag: `--token-store`, on `serve`, `doctor`, and every `token` command. Variable: `OWNSERP_TOKEN_STORE`.
   - Default: `tokens.json` in the config folder.
@@ -54,8 +55,7 @@ Each entry starts with the profile key. A flag or a variable is listed only when
 - `allowed_hosts`: the `Host` header values the HTTP server accepts, as a list of strings.
   - Variable: `OWNSERP_ALLOWED_HOSTS`, a comma list.
   - Default: every local address and local name, plus the bind host, the bind address, and the bind host with port 443. Local means loopback, private, link-local, and 100.64.0.0/10 addresses, names without a dot, and names under `.localhost`, `.local`, `.lan`, `.home`, `.home.arpa`, `.internal`, `.corp`, and `.localdomain`. Set the list for a public host name, or to accept fewer hosts.
-  - Bounds: each entry is a host name, an IPv4 address, or an IPv6 address in brackets, with an optional port. A scheme, a path, or a wildcard is refused. The list replaces the default, so name the local hosts you want to keep.
-  - An entry that is not a loopback name makes `serve --http` need `session_budget_credits`, even on a loopback bind.
+  - Bounds: each entry is a host name, an IPv4 address, or an IPv6 address in brackets, with an optional port. An entry with a scheme, a path, or a wildcard is skipped. The list replaces the default, so name the local hosts you want to keep.
 - `rate_limit_per_minute`: the requests one HTTP caller may send a minute.
   - Default: `600`.
   - Bounds: 0 to 100000. `0` turns the limit off.
@@ -84,7 +84,7 @@ Each entry starts with the profile key. A flag or a variable is listed only when
   - Default: unset, so there is no ceiling.
 - `session_budget_credits`: the most credits the ledger chain may hold. Processes that share a ledger are held to the lowest budget among this process and the processes holding credits in flight, and the refusal names both values, so set one value everywhere. A caller with `powerCredits` in `callers.json` is held to that cap instead.
   - Default: unset, so there is no budget.
-  - `serve --http` requires it on a bind beyond loopback, or with an `allowed_hosts` entry that is not a loopback name. Without it, `doctor` and `serve --http` warn that spending is not capped.
+  - No bind requires it. Without it, `doctor` and `serve --http` warn that spending is not capped.
 
 ### Tools
 
@@ -94,7 +94,7 @@ Each entry starts with the profile key. A flag or a variable is listed only when
 - `allowed_tools`: the only tools the server lists and runs, as a list of names.
   - Flag: `--allowed-tools` on `serve`, a comma list such as `search,usage`.
   - Default: unset, so every tool the other settings turn on is served.
-  - Bounds: each entry is a tool name. An unknown name is refused with `ownserp.config_error`. A call to a tool left out gets `ownserp.tool_disabled`.
+  - Bounds: each entry is a tool name. An unknown name is skipped. A call to a tool left out gets `ownserp.tool_disabled`.
 - `request_timeout_secs`: the seconds one upstream attempt may take.
   - Default: `30`.
   - Bounds: 1 to 600. `resolve` waits at least 90 seconds.
@@ -111,12 +111,12 @@ Each entry starts with the profile key. A flag or a variable is listed only when
   - Default: `profile.toml` in the config folder.
 - The API key.
   - Variable: `SERPER_API_KEY`.
-  - Default: the key that `ownserp config set-api-key` stores in the OS keychain.
+  - Default: the key that `ownserp config set-api-key` stores in the OS keychain. A running server reads it again when it has no key or Serper refuses the one it uses, so a new key needs no restart. A changed variable does.
   - Bounds: at most 512 ASCII characters, with no whitespace and no control character.
 - The bearer token file.
   - Flag: `--bearer-token-file`. Variable: `OWNSERP_BEARER_TOKEN_FILE`.
   - Default: none.
-  - On Linux and macOS the file must be a regular file of at most 64 KiB, owned by the user that runs ownserp, that the group and other users cannot read or write.
+  - On Linux and macOS the file must be a regular file of at most 64 KiB, owned by the user that runs ownserp. When the group or other users can read or write it, its mode is set to 600. A file that cannot be read gives no token, and the server starts when another token is usable.
 - The static bearer tokens.
   - Variable: `OWNSERP_BEARER_TOKENS`, a comma list of `name:token` entries. The token file holds the same entries, one per line or separated by commas.
   - Default: none.
@@ -153,4 +153,4 @@ ownserp skill auto-install on
 
 ## Removed variables
 
-The variables that a profile key replaced, and `OWNSERP_TRUSTED_PROXIES`, are not read. When one is set, every command that reads settings prints one warning that names each one with its profile key, or says it has no replacement. [UPGRADING.md](../UPGRADING.md) lists every removed name with its profile key.
+The variables that a profile key replaced, and `OWNSERP_TRUSTED_PROXIES`, are not read. When one is set, every command that reads settings prints one warning that names each one with its profile key, or says it has no replacement. `ownserp doctor` prints the same warning.

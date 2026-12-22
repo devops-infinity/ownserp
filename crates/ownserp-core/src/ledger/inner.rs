@@ -13,6 +13,8 @@ use crate::utc::unix_now;
 use super::callers::{CallerUse, Held};
 use super::chain::{ChainState, Cursor, WriteFault, Written};
 use super::file::{FileId, Gate, file_len};
+use super::heal::heal;
+use super::maintenance::archive_path;
 use super::reservations::{
     Board, Claim, ClaimSummary, Share, Timing, board_path, clock_millis, new_owner, probe_write,
 };
@@ -26,6 +28,7 @@ const QUEUE_CAPACITY: usize = 256;
 const FLUSH_FIRST_RETRY: Duration = Duration::from_millis(500);
 const FLUSH_MAX_RETRY: Duration = Duration::from_secs(30);
 const FLUSH_LOCK_WAIT: Duration = Duration::from_secs(1);
+const MAX_HEALS: u8 = 3;
 const STUCK_QUEUE_WARNING: Duration = Duration::from_secs(60);
 pub(super) const ABANDONED_STATUS: CallStatus = CallStatus::Error("ownserp.abandoned");
 pub(super) const ABANDONED_TOOL: &str = "abandoned";
@@ -91,6 +94,7 @@ pub(super) struct Inner {
     pub(super) flusher: Arc<AtomicBool>,
     pub(super) heartbeat: Arc<AtomicBool>,
     heartbeat_signal: Arc<Signal>,
+    stale_since: Mutex<BTreeMap<String, Instant>>,
     #[cfg(test)]
     pub(super) faults: Mutex<VecDeque<WriteFault>>,
     #[cfg(test)]
@@ -108,7 +112,7 @@ impl Drop for Inner {
             if unwritten.is_empty() {
                 tracing::warn!(
                     %error,
-                    "the ledger's reservation file could not be updated at shutdown; once this process's claim goes unrenewed for 600 seconds, the next reservation records its credits as an abandoned row"
+                    "the ledger's reservation file could not be updated at shutdown; this process's claim keeps counting until a running server that has seen it unrenewed records its credits as an abandoned row"
                 );
                 return;
             }
@@ -160,6 +164,7 @@ impl Inner {
             flusher: Arc::new(AtomicBool::new(false)),
             heartbeat: Arc::new(AtomicBool::new(false)),
             heartbeat_signal: Arc::new(Signal::default()),
+            stale_since: Mutex::new(BTreeMap::new()),
             rotate_after: AtomicU64::new(ROTATE_AFTER_BYTES),
             #[cfg(test)]
             faults: Mutex::new(VecDeque::new()),
@@ -199,7 +204,7 @@ impl Inner {
                     )
                 }),
             };
-            if let Err(error) = self.publish_board(&board) {
+            if let Err(error) = self.publish_board(&board, chain) {
                 if held.is_ok() {
                     self.settle(credits, caller, false);
                 }
@@ -213,10 +218,11 @@ impl Inner {
         self.with_chain(true, self.deadline(), |chain, file| {
             let board = self.read_board_and_book_expired(chain, file)?;
             if let Some(refusal) = self.caller_refusal(chain, &board, Some(caps), 0) {
+                self.publish_board(&board, chain)?;
                 return Err(refusal);
             }
             self.note_caller_hold(&caps.name, 0);
-            if let Err(error) = self.publish_board(&board) {
+            if let Err(error) = self.publish_board(&board, chain) {
                 self.settle(0, Some(&caps.name), false);
                 return Err(error);
             }
@@ -316,7 +322,8 @@ impl Inner {
     }
 
     pub(super) fn caller_use(&self, caller: &str) -> Result<CallerUse> {
-        self.with_chain(false, self.deadline(), |chain, _| {
+        self.with_chain(true, self.deadline(), |chain, file| {
+            self.sync_board(chain, file);
             let board = self.read_board()?;
             Ok(self.caller_use_in(chain, &board, caller))
         })
@@ -417,7 +424,8 @@ impl Inner {
         deadline: Instant,
         work: impl FnOnce(&mut ChainState, &File) -> Result<T>,
     ) -> Result<T> {
-        let gate = Gate::open(&self.path, is_exclusive, deadline)
+        let gate = self
+            .synced_gate(is_exclusive, deadline)
             .map_err(|error| self.chain_unreadable(error))?;
         let mut chain = lock(&self.chain);
         chain
@@ -428,6 +436,25 @@ impl Inner {
         let outcome = work(&mut chain, &gate.file);
         self.publish(&chain.cursor.totals);
         outcome.map_err(ledger_fault)
+    }
+
+    fn synced_gate(&self, is_exclusive: bool, deadline: Instant) -> Result<Gate> {
+        for _ in 0..MAX_HEALS {
+            let gate = Gate::open(&self.path, is_exclusive, deadline)?;
+            let synced = lock(&self.chain).sync_with(&gate.file, &self.path, is_exclusive);
+            match synced {
+                Ok(()) => return Ok(gate),
+                Err(error @ Error::Ledger(_)) => {
+                    drop(gate);
+                    let writer = Gate::open(&self.path, true, deadline)?;
+                    if !heal(&writer.file, &self.path)? {
+                        return Err(error);
+                    }
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        Gate::open(&self.path, is_exclusive, deadline)
     }
 
     // An I/O failure can clear by itself; a chain or file the ledger refuses waits for the operator.
@@ -478,7 +505,7 @@ impl Inner {
             return;
         };
         let rows = carried_rows(&chain.cursor, Some(&board), Carry::Everything, unix_now());
-        match start_carried_chain(&self.path, rows) {
+        match start_carried_chain(file, &self.path, archive_path(&self.path), rows) {
             Ok(archive) => tracing::info!(
                 archive = %archive.display(),
                 "the ledger passed its size limit, so it was archived and a new chain carries its spend and each caller's last 24 hours"
@@ -598,11 +625,11 @@ impl Inner {
     }
 
     fn record_abandoned(&self, chain: &mut ChainState, file: &File, board: &Board) -> Result<()> {
-        let expired = unrecorded_expired(board, &self.owner, &chain.cursor);
+        let expired =
+            self.seen_stale_long_enough(unrecorded_expired(board, &self.owner, &chain.cursor));
         if expired.is_empty() {
             return Ok(());
         }
-        // A clock jump can make a live claim look expired; its owner's real row then counts too, which overcounts on the safe side.
         book_abandoned(chain, file, &self.path, &expired, self.next_fault())?;
         tracing::warn!(
             claims = expired.len(),
@@ -615,18 +642,34 @@ impl Inner {
         Ok(())
     }
 
-    pub(super) fn publish_board(&self, board: &Board) -> Result<()> {
-        self.store_board(board, false)
+    // A sleep or a clock jump makes a live claim look expired until its owner's next heartbeat.
+    fn seen_stale_long_enough(&self, expired: Vec<Claim>) -> Vec<Claim> {
+        let now = Instant::now();
+        let mut stale_since = lock(&self.stale_since);
+        let known = std::mem::take(&mut *stale_since);
+        expired
+            .into_iter()
+            .filter(|claim| {
+                let id = claim.ledger_id();
+                let since = known.get(&id).copied().unwrap_or(now);
+                stale_since.insert(id, since);
+                now.saturating_duration_since(since) >= self.timing.book_after
+            })
+            .collect()
+    }
+
+    pub(super) fn publish_board(&self, board: &Board, chain: &ChainState) -> Result<()> {
+        self.store_board(board, Some(&chain.cursor.recorded_claims))
     }
 
     fn refresh_board(&self) -> Result<()> {
         let _gate =
             Gate::open(&self.path, true, Instant::now() + FLUSH_LOCK_WAIT).map_err(ledger_fault)?;
         let board = self.read_board()?;
-        self.store_board(&board, true)
+        self.store_board(&board, None)
     }
 
-    fn store_board(&self, board: &Board, should_refresh: bool) -> Result<()> {
+    fn store_board(&self, board: &Board, recorded: Option<&[String]>) -> Result<()> {
         self.board_dirty.store(false, Ordering::Release);
         let share = self.own_share();
         // A publish with nothing to change writes nothing, so it cannot show that a failed write cleared.
@@ -636,11 +679,10 @@ impl Inner {
             Ok(())
         };
         let published = probed.and_then(|()| {
-            if should_refresh {
-                board.refresh(&self.board_path, &self.owner, &share)
-            } else {
-                board.publish(&self.board_path, &self.owner, &share)
-            }
+            recorded.map_or_else(
+                || board.refresh(&self.board_path, &self.owner, &share),
+                |recorded| board.publish(&self.board_path, &self.owner, &share, recorded),
+            )
         });
         match &published {
             Ok(()) => {
@@ -659,7 +701,7 @@ impl Inner {
     fn sync_board(&self, chain: &mut ChainState, file: &File) {
         let synced = self
             .read_board_and_book_expired(chain, file)
-            .and_then(|board| self.publish_board(&board));
+            .and_then(|board| self.publish_board(&board, chain));
         if let Err(error) = synced {
             self.board_dirty.store(true, Ordering::Release);
             lock(&self.board_fault).get_or_insert_with(|| error.to_string());
@@ -1046,27 +1088,28 @@ fn unrecorded_others(owner: &str, board: &Board, cursor: &Cursor) -> ClaimSummar
 }
 
 fn abandoned_rows(claim: &Claim) -> Vec<Queued> {
-    let id = claim.ledger_id();
     let mut left = claim.credits;
     let mut rows = Vec::new();
     for (caller, held) in &claim.callers {
         let credits = held.credits.min(left);
         if credits > 0 {
             left = left.saturating_sub(credits);
-            rows.push(abandoned_row(&id, credits, Some(caller)));
+            rows.push(abandoned_row(claim, credits, Some(caller)));
         }
     }
     if left > 0 || rows.is_empty() {
-        rows.push(abandoned_row(&id, left, None));
+        rows.push(abandoned_row(claim, left, None));
     }
     rows
 }
 
-fn abandoned_row(id: &str, credits: u64, caller: Option<&str>) -> Queued {
+fn abandoned_row(claim: &Claim, credits: u64, caller: Option<&str>) -> Queued {
     let credits = u32::try_from(credits).unwrap_or(u32::MAX);
     let mut row = ledger_written_row(ABANDONED_TOOL, ABANDONED_STATUS, credits);
-    row.record.args_hash = id.to_owned();
+    row.record.args_hash = claim.ledger_id();
     row.record.caller = caller.map(str::to_owned);
+    // The claim's own time, so a caller's day ends 24 hours after the call and not after this row.
+    row.observed_unix = row.observed_unix.min(claim.ts_unix_ms / 1_000);
     row
 }
 
@@ -1124,8 +1167,8 @@ mod tests {
     use crate::ledger::reservations::{Claim, board_path, temp_path, unix_millis};
     use crate::ledger::testing::{
         SHORT, append_claim, append_raw, busy_ledger, claims_on_disk, exclusive_holder,
-        expired_stamp, finishes_under_a_held_lock, inject, line_of, open_timed, plant_claim,
-        record, record_cost, row_with, wait_until,
+        expired_stamp, finishes_under_a_held_lock, inject, line_of, open_booking, open_timed,
+        plant_claim, record, record_cost, row_with, wait_until,
     };
     use crate::ledger::{Ledger, LedgerRow, verify};
     use crate::scratch_dir::ScratchDir;
@@ -1492,7 +1535,7 @@ mod tests {
     fn readiness_stays_off_while_an_expired_claim_cannot_be_recorded() {
         let scratch = ScratchDir::new("ledger-probe-abandoned");
         let path = scratch.join("calls.jsonl");
-        let ledger = Ledger::open(&path).expect("ledger");
+        let ledger = open_booking(&path);
         ledger.inner.flusher.store(true, Ordering::Release);
         plant_expired(&path, 6);
         inject(&ledger, WriteFault::Sync);
@@ -1536,7 +1579,7 @@ mod tests {
     fn an_expired_claim_is_recorded_once_while_the_reservation_file_cannot_be_rewritten() {
         let scratch = ScratchDir::new("ledger-abandoned-once");
         let path = scratch.join("calls.jsonl");
-        let ledger = Ledger::open(&path).expect("ledger");
+        let ledger = open_booking(&path);
         ledger.inner.flusher.store(true, Ordering::Release);
         plant_expired(&path, 6);
         let live = Claim::new("elsewhere".to_owned(), 1, unix_millis());
@@ -1575,7 +1618,7 @@ mod tests {
     fn a_failed_write_left_on_disk_is_read_before_an_expired_claim_is_recorded() {
         let scratch = ScratchDir::new("ledger-kept-then-abandoned");
         let path = scratch.join("calls.jsonl");
-        let ledger = Ledger::open(&path).expect("ledger");
+        let ledger = open_booking(&path);
         ledger.append(record()).expect("first row");
         plant_expired(&path, 6);
         inject(&ledger, WriteFault::SyncAndTruncate);

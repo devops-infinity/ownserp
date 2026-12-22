@@ -2,20 +2,23 @@
 
 FROM rust:1.100.1-trixie@sha256:a3bc561ec852be20425a44271bb91b77669b42e6a46e6798b3e1d4d7f4666674 AS builder
 WORKDIR /src
+RUN cargo install --locked cargo-auditable --version 0.7.8
 COPY .cargo/config.toml ./.cargo/config.toml
 COPY Cargo.toml Cargo.lock rust-toolchain.toml ./
 COPY crates ./crates
+ARG OWNSERP_BUILD_COMMIT
+ARG SOURCE_DATE_EPOCH
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
     --mount=type=cache,target=/usr/local/cargo/git \
     --mount=type=cache,target=/src/target \
-    cargo build --profile dist --locked --bin ownserp \
+    cargo auditable build --profile dist --locked --bin ownserp \
     && cp target/dist/ownserp /tmp/ownserp
 
 FROM debian:trixie-slim@sha256:62bd423aeee912639ca8ee681c2b762cb3e25137e0a92b20be455898a9f034ad
 LABEL org.opencontainers.image.title="OwnSERP" \
       org.opencontainers.image.description="OwnSERP, an MCP server and REST API for the Serper.dev search API" \
       org.opencontainers.image.source="https://github.com/devops-infinity/ownserp" \
-      org.opencontainers.image.version="6.0.0" \
+      org.opencontainers.image.version="7.0.0" \
       org.opencontainers.image.licenses="MIT OR Apache-2.0"
 RUN apt-get update \
     && apt-get install -y --no-install-recommends ca-certificates curl \

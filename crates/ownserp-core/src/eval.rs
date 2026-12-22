@@ -492,6 +492,18 @@ fn returned_results(structured: &Value) -> Vec<ReturnedResult> {
         .unwrap_or_default()
 }
 
+// An error carries no cost, and the ledger counts a call that may have been billed at its price.
+fn counted_without_cost(case: &GoldenCase, answer: &Value) -> u64 {
+    let may_be_billed = answer
+        .get(crate::error::MAY_BE_BILLED)
+        .and_then(Value::as_bool)
+        == Some(true);
+    case.spec()
+        .and_then(ToolSpec::estimated_credits)
+        .filter(|_| may_be_billed)
+        .map_or(0, u64::from)
+}
+
 /// Runs one golden case through the handler, so the call is budgeted and written to the ledger, and scores it.
 pub async fn run_case(
     handler: &OwnserpHandler,
@@ -514,7 +526,7 @@ pub async fn run_case(
     let credits = structured
         .pointer("/cost/credits")
         .and_then(Value::as_u64)
-        .unwrap_or(0);
+        .unwrap_or_else(|| counted_without_cost(case, &structured));
     let is_failed = answer.is_error == Some(true);
     let results = if is_failed {
         Vec::new()
@@ -901,5 +913,27 @@ mod tests {
         );
         assert!(score.is_failed());
         assert_eq!(score.result_count, 0);
+    }
+
+    #[tokio::test]
+    async fn a_failed_case_that_may_be_billed_costs_what_the_ledger_counts() {
+        for (status, credits) in [(502, 1), (400, 0)] {
+            let upstream = wiremock::MockServer::start().await;
+            wiremock::Mock::given(wiremock::matchers::method("POST"))
+                .respond_with(wiremock::ResponseTemplate::new(status))
+                .mount(&upstream)
+                .await;
+            let scratch = ScratchDir::new("eval-billed-error");
+            let settings = settings_in(&scratch, &[("SERPER_API_KEY", "test-key")], |overrides| {
+                overrides
+            });
+            let context = ToolContext::with_base_url(settings, &upstream.uri()).expect("context");
+            let ledger = context.ledger.clone();
+            let handler = OwnserpHandler::from_context(context, None).expect("handler");
+            let golden = case(r#"{"query": "x", "expectHosts": ["a.example"]}"#);
+            let score = run_case(&handler, &golden, 1, &CancellationToken::new()).await;
+            assert_eq!(score.credits, credits, "{status}");
+            assert_eq!(ledger.totals().expect("totals").credits, credits);
+        }
     }
 }

@@ -17,9 +17,10 @@ type BearerTokens = Vec<(String, SecretString)>;
 
 pub(super) fn bearer_tokens(
     resolver: &mut Resolver<'_>,
+    is_http: bool,
     flag_file: Option<PathBuf>,
     env: &impl Fn(&str) -> Option<String>,
-) -> Result<(Option<PathBuf>, BearerTokens)> {
+) -> (Option<PathBuf>, BearerTokens) {
     let env_file = non_empty_env(env, BEARER_TOKEN_FILE_ENV).map(PathBuf::from);
     let label_base = if flag_file.is_some() {
         "--bearer-token-file"
@@ -30,26 +31,31 @@ pub(super) fn bearer_tokens(
     if let Some(path) = file {
         resolver.record("bearer_tokens", SettingSource::File);
         let label = format!("{label_base} {}", path.display());
-        let tokens = resolver
-            .tolerate(
-                "bearer_tokens",
-                read_token_file(&path, &label).and_then(|raw| parse_bearer_tokens(&label, &raw)),
-            )?
-            .unwrap_or_default();
-        return Ok((Some(path), tokens));
+        let tokens = match read_token_file(&path, &label) {
+            Ok(raw) => usable_tokens(resolver, is_http, &label, &raw),
+            Err(error) => {
+                resolver.skip(format!("{}; no token was read from it", config_text(error)));
+                Vec::new()
+            }
+        };
+        return (Some(path), tokens);
     }
     let Some(raw) = non_empty_env(env, BEARER_TOKENS_ENV) else {
         resolver.record("bearer_tokens", SettingSource::Default);
-        return Ok((None, Vec::new()));
+        return (None, Vec::new());
     };
     resolver.record("bearer_tokens", SettingSource::Environment);
-    let tokens = resolver
-        .tolerate(
-            "bearer_tokens",
-            parse_bearer_tokens(BEARER_TOKENS_ENV, &raw),
-        )?
-        .unwrap_or_default();
-    Ok((None, tokens))
+    (
+        None,
+        usable_tokens(resolver, is_http, BEARER_TOKENS_ENV, &raw),
+    )
+}
+
+fn config_text(error: Error) -> String {
+    match error {
+        Error::Config(message) => message,
+        other => other.to_string(),
+    }
 }
 
 fn read_token_file(path: &Path, label: &str) -> Result<String> {
@@ -84,50 +90,69 @@ pub(super) fn readable_static_names(
     .unwrap_or_default()
 }
 
-fn parse_bearer_tokens(source: &str, raw: &str) -> Result<BearerTokens> {
+fn usable_tokens(
+    resolver: &mut Resolver<'_>,
+    is_http: bool,
+    source: &str,
+    raw: &str,
+) -> BearerTokens {
     let mut tokens: BearerTokens = Vec::new();
     let entries = raw
         .split(',')
         .map(str::trim)
         .filter(|entry| !entry.is_empty());
     for (index, entry) in entries.enumerate() {
-        let position = index + 1;
-        let Some((name, token)) = entry.split_once(':') else {
-            return Err(Error::Config(format!(
-                "{source} entry {position} has no name; write every entry as name:token, for example ci:<token>"
-            )));
-        };
-        let name = name.trim();
-        if !valid_token_name(name) {
-            return Err(Error::Config(format!(
-                "{source} entry {position} has a name that is not 1 to {MAX_TOKEN_NAME_CHARS} characters of a-z, 0-9, _ and -; write every entry as name:token"
-            )));
+        match read_entry(&tokens, is_http, index + 1, entry) {
+            Ok(token) => tokens.push(token),
+            Err(problem) => resolver.skip(format!(
+                "{source} {problem}; that entry is skipped and lets nobody in"
+            )),
         }
-        if tokens.iter().any(|(known, _)| known == name) {
-            return Err(Error::Config(format!(
-                "{source} names {name} more than once; give every token its own name"
-            )));
-        }
-        let token = token.trim();
-        if token.is_empty() {
-            return Err(Error::Config(format!(
-                "{source} entry {name} has no token after the colon"
-            )));
-        }
-        if let Some((other, _)) = tokens
-            .iter()
-            .find(|(_, known)| known.expose_secret() == token)
-        {
-            return Err(Error::Config(format!(
-                "{source} gives {name} the same token as {other}; give every name its own token"
-            )));
-        }
-        tokens.push((name.to_owned(), SecretString::from(token)));
     }
-    Ok(tokens)
+    tokens
 }
 
-pub(super) fn token_problem(name: &str, token: &str) -> Option<String> {
+fn read_entry(
+    tokens: &[(String, SecretString)],
+    is_http: bool,
+    position: usize,
+    entry: &str,
+) -> std::result::Result<(String, SecretString), String> {
+    let Some((name, token)) = entry.split_once(':') else {
+        return Err(format!(
+            "entry {position} has no name; write every entry as name:token, for example ci:<token>"
+        ));
+    };
+    let name = name.trim();
+    if !valid_token_name(name) {
+        return Err(format!(
+            "entry {position} has a name that is not 1 to {MAX_TOKEN_NAME_CHARS} characters of a-z, 0-9, _ and -; write every entry as name:token"
+        ));
+    }
+    if tokens.iter().any(|(known, _)| known == name) {
+        return Err(format!(
+            "names {name} more than once, and the first one is used; give every token its own name"
+        ));
+    }
+    let token = token.trim();
+    if token.is_empty() {
+        return Err(format!("entry {name} has no token after the colon"));
+    }
+    if let Some((other, _)) = tokens
+        .iter()
+        .find(|(_, known)| known.expose_secret() == token)
+    {
+        return Err(format!(
+            "gives {name} the same token as {other}, and the first one is used; give every name its own token"
+        ));
+    }
+    if let Some(problem) = token_problem(name, token).filter(|_| is_http) {
+        return Err(format!("entry {position}: {problem}"));
+    }
+    Ok((name.to_owned(), SecretString::from(token)))
+}
+
+fn token_problem(name: &str, token: &str) -> Option<String> {
     let remedy = "generate one with openssl rand -base64 48";
     if token.chars().count() < MIN_BEARER_TOKEN_CHARS {
         return Some(format!(
@@ -225,16 +250,18 @@ mod tests {
     }
 
     #[test]
-    fn a_bare_bearer_token_is_refused_without_echoing_it() {
-        let error = load(
+    fn a_bare_bearer_token_is_skipped_without_echoing_it() {
+        let settings = load(
             "tokens-bare",
             "",
-            &[("OWNSERP_BEARER_TOKENS", "ci:first,secretvalue")],
+            &[("OWNSERP_BEARER_TOKENS", "secretvalue,ci:first")],
             base_overrides(),
         )
-        .expect_err("must fail");
-        let text = error.to_string();
-        assert!(text.contains("entry 2 has no name"), "{text}");
+        .expect("the good entry loads");
+        assert_eq!(settings.static_token_names(), ["ci"]);
+        let text = settings.skipped_entries().join("\n");
+        assert!(text.contains("entry 1 has no name"), "{text}");
+        assert!(text.contains("lets nobody in"), "{text}");
         assert!(!text.contains("secretvalue"), "{text}");
     }
 
@@ -248,23 +275,27 @@ mod tests {
     }
 
     #[test]
-    fn a_bad_or_repeated_token_name_is_refused() {
+    fn a_bad_or_repeated_token_entry_is_skipped_and_named() {
         let long = format!("{}:value", "a".repeat(33));
-        for (label, raw, expected) in [
-            ("tokens-upper", "CI:value", "a-z, 0-9"),
-            ("tokens-long", long.as_str(), "a-z, 0-9"),
-            ("tokens-empty-name", ":value", "a-z, 0-9"),
-            ("tokens-twice", "ci:one,ci:two", "more than once"),
-            ("tokens-no-token", "ci:", "no token"),
+        for (label, raw, expected, kept) in [
+            ("tokens-upper", "CI:value,ok:t", "a-z, 0-9", &["ok"][..]),
+            ("tokens-long", long.as_str(), "a-z, 0-9", &[]),
+            ("tokens-empty-name", ":value,ok:t", "a-z, 0-9", &["ok"]),
+            ("tokens-twice", "ci:one,ci:two", "more than once", &["ci"]),
+            ("tokens-same", "ci:one,ops:one", "same token as ci", &["ci"]),
+            ("tokens-no-token", "ci:,ok:t", "no token", &["ok"]),
         ] {
-            let error = load(
+            let settings = load(
                 label,
                 "",
                 &[("OWNSERP_BEARER_TOKENS", raw)],
                 base_overrides(),
             )
-            .expect_err("must fail");
-            assert!(error.to_string().contains(expected), "{label}: {error}");
+            .expect("settings");
+            let skipped = settings.skipped_entries();
+            assert_eq!(skipped.len(), 1, "{label}: {skipped:?}");
+            assert!(skipped[0].contains(expected), "{label}: {skipped:?}");
+            assert_eq!(settings.static_token_names(), kept, "{label}");
         }
     }
 }

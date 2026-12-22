@@ -118,7 +118,7 @@ pub enum BudgetCause {
     HeldElsewhere,
 }
 
-const HELD_RETRY_SECS: u64 = 5;
+pub(crate) const HELD_RETRY_SECS: u64 = 5;
 
 impl BudgetCause {
     /// Every cause, in a fixed order.
@@ -159,19 +159,19 @@ impl BudgetCause {
     const fn remedy(self) -> &'static str {
         match self {
             Self::Ceiling => {
-                "The call's reserved price is above per_call_credit_ceiling, so nothing was sent. The ceiling is compared with the reservation, which is the worst price: a scrape reserves 10 credits although it usually costs 2. The caller can lower num, split the batch, or pick a cheaper tool. Only the operator can raise per_call_credit_ceiling in the profile and restart the server; a caller that cannot change the settings tells the operator."
+                "Lower num, split the batch, or pick a cheaper tool: the call's reserved price is above per_call_credit_ceiling, so nothing was sent. The ceiling is compared with the reservation, which is the worst price: a scrape reserves 10 credits although it usually costs 2. When no cheaper call does the job, tell the operator, who raises per_call_credit_ceiling in the profile and restarts the server."
             }
             Self::Spent => {
-                "The credits recorded in the current ledger chain use up session_budget_credits, and waiting does not free them. The caller cannot act on this beyond a cheaper call: tell the operator. The operator raises session_budget_credits in the profile and restarts the server. Abandoned rows, written for calls whose process stopped before they finished, count like any other row: only `ownserp audit rotate` clears them, and it archives the chain and starts the whole count again at zero, so the operator runs it only when a fresh budget is intended."
+                "Send a cheaper call when nextCalls offers one, or work from what you have and tell the operator: the credits recorded in the current ledger chain use up session_budget_credits, and waiting does not free them. The operator raises session_budget_credits in the profile and restarts the server. Abandoned rows, written for calls whose process stopped before they finished, count like any other row: only `ownserp audit rotate` clears them, and it archives the chain and starts the whole count again at zero, so the operator runs it only when a fresh budget is intended."
             }
             Self::AboveBudget => {
-                "This call alone reserves more credits than session_budget_credits allows in total, so it can never run under this budget, whatever was spent. Pick a cheaper call: a lower num, a smaller batch, or research with maxPages 0. Only the operator can raise session_budget_credits in the profile and restart the server; a caller that cannot change the settings tells the operator."
+                "Pick a cheaper call: a lower num, a smaller batch, or research with maxPages 0. This call alone reserves more credits than session_budget_credits allows in total, so it can never run under this budget, whatever was spent. When no cheaper call does the job, tell the operator, who raises session_budget_credits in the profile and restarts the server."
             }
             Self::HeldHere => {
                 "Calls still in flight in this process hold the rest of the budget. Wait the seconds in retryAfterSecs for them to finish, then call again; a held credit is freed or recorded when its call ends."
             }
             Self::HeldElsewhere => {
-                "Another ownserp process on the same ledger holds the rest of the budget for its calls in flight. Wait the seconds in retryAfterSecs and call again: the credits come back when those calls end. If that process died, its claim is released at the expiry the message names. Only the operator can stop the other process or give each server its own ledger directory."
+                "Another ownserp process on the same ledger holds the rest of the budget for its calls in flight. Wait the seconds in retryAfterSecs and call again: the credits come back when those calls end. If that process died, its credits keep counting as spent. Only the operator can stop the other process or give each server its own ledger directory."
             }
         }
     }
@@ -352,6 +352,18 @@ pub enum Error {
     },
 }
 
+const LEFT_FOR_SERPER_REMEDY: &str = "The request had already left for Serper, so the call may already have been billed. `usage` already counts it at its price, and Serper does not say whether it billed it. Check network reachability, then send the call again only when its answer is worth paying for twice.";
+const CANCELLED_REMEDY: &str = "Call the tool again only if the work is still needed: the cancelled call may already have been billed. `usage` already counts it at its price, and Serper does not say whether it billed it.";
+const CANCELLED_WAITING_REMEDY: &str = "Call the tool again if the work is still needed: the cancelled call only waited for an identical call, so it was not sent and nothing was billed for it.";
+
+pub(crate) fn cancelled_waiting() -> Error {
+    Error::Refused {
+        code: code::CANCELLED,
+        message: "request cancelled while it waited for an identical call".to_owned(),
+        remedy: CANCELLED_WAITING_REMEDY,
+    }
+}
+
 impl Error {
     /// A budget refusal for `cause` with `detail` as its message.
     pub fn budget(cause: BudgetCause, detail: &str) -> Self {
@@ -495,7 +507,7 @@ impl Error {
     }
 
     pub(crate) fn billed_credits(&self, estimate: u32) -> u32 {
-        if self.may_be_billed() { estimate } else { 0 }
+        if self.may_have_charged() { estimate } else { 0 }
     }
 
     pub(crate) fn retry_after_secs(&self) -> Option<u64> {
@@ -536,10 +548,10 @@ impl Error {
     pub fn remedy(&self) -> &'static str {
         match self {
             Self::MissingApiKey { cause: None } => {
-                "Set SERPER_API_KEY in the server's environment, or run `ownserp config set-api-key`, then restart the server; a CLI command reads the key on its next run."
+                "Run `ownserp config set-api-key` as the user that runs ownserp: a running server and a CLI command read the stored key on the next call. Or set SERPER_API_KEY in the server's environment and restart it."
             }
             Self::MissingApiKey { cause: Some(_) } => {
-                "The OS keychain could not be read. Set SERPER_API_KEY in the server's environment, or start a keyring service and run `ownserp config set-api-key`, then restart the server; a CLI command reads the key on its next run."
+                "The OS keychain could not be read. Start a keyring service and run `ownserp config set-api-key`: a running server and a CLI command read the stored key on the next call. Or set SERPER_API_KEY in the server's environment and restart it."
             }
             Self::InvalidArgs(_) | Self::InvalidField { .. } => {
                 "Fix the argument the message describes and call the tool again."
@@ -547,7 +559,7 @@ impl Error {
             Self::Upstream { status, .. } => match status {
                 400 | 422 => "Fix the request the message names, then try again.",
                 401 | 403 => {
-                    "Check the API key at https://serper.dev/api-keys and set a valid one. The server reads the key when it starts, so restart it after changing the key."
+                    "Check the API key at https://serper.dev/api-keys and store a valid one with `ownserp config set-api-key`: a running server reads it on the next call, with no restart. A key in SERPER_API_KEY wins over the stored one, and changing it needs a restart."
                 }
                 429 => {
                     "Wait for the rate window to pass, or check the credit balance on the dashboard."
@@ -557,7 +569,7 @@ impl Error {
                     "Serper refused the request before processing it, so nothing was billed, and a redirect or a missing endpoint does not clear on retry. Run `ownserp update` to check for a newer release, and check https://serper.betteruptime.com if it persists."
                 }
                 _ => {
-                    "The answer does not prove Serper refused the request before processing it, so the call may already have been billed and counts against the budget. Do not repeat it unchanged: call `usage` first, then retry later, and check https://serper.betteruptime.com if it repeats."
+                    "The answer does not prove Serper refused the request before processing it, so the call may already have been billed. `usage` already counts it at its price, and Serper does not say whether it billed it. Call `status`, then send the call again only when its answer is worth paying for twice, and check https://serper.betteruptime.com if it repeats."
                 }
             },
             Self::RateLimited { .. } => {
@@ -568,9 +580,7 @@ impl Error {
             }
             Self::BudgetRefused { cause, .. } => cause.remedy(),
             Self::Network { context, .. } => match *context {
-                CALLING_SERPER | READING_SERPER => {
-                    "The request had already left for Serper, so the call may already have been billed. Do not repeat it unchanged: call `usage` first, then check network reachability and retry."
-                }
+                CALLING_SERPER | READING_SERPER => LEFT_FOR_SERPER_REMEDY,
                 _ => "Check network reachability, then retry.",
             },
             Self::Config(_) => {
@@ -589,14 +599,14 @@ impl Error {
                 "The answer was read but could not be shaped. Report the tool and the arguments."
             }
             Self::Ledger(_) => {
-                "The cost ledger cannot be read or written, so paid calls stop until it can. A caller cannot fix this: tell the operator. The operator runs `ownserp audit verify`, which names the ledger's state and the exact next step; common causes are directory permissions, a full disk, or a damaged hash chain."
+                "The cost ledger cannot be read or written, so paid calls stop until it can. A caller cannot fix this: tell the operator. The operator runs `ownserp audit verify`, which names the ledger's state and the exact next step; common causes are directory permissions, a full disk, or a file that a newer ownserp build wrote."
             }
             Self::Io { context, .. } => io_remedy(context),
             Self::UnknownTool { .. } => {
                 "List the tools this server offers with tools/list over MCP or GET /v1/tools over REST, and use only the names it returns."
             }
             Self::ToolDisabled { .. } => {
-                "The server operator turns this tool on by changing the named profile key, or the matching serve flag, and restarting the server; from the command line, change the profile key and run the command again."
+                "Use one of the tools that tools/list over MCP or GET /v1/tools over REST shows. When only this one does the job, ask the operator, who changes the named profile key, or the matching serve flag, and restarts the server; from the command line, change the profile key and run the command again."
             }
             Self::CallerRefused(_) => {
                 "Call only the tools that tools/list or GET /v1/tools shows for this bearer token. The operator sets each caller's tools in callers.json, in the folder of tokens.json, and the server reads a changed file within a second."
@@ -604,11 +614,9 @@ impl Error {
             Self::CallerRateLimited { .. } => {
                 "Wait the seconds in retryAfterSecs, then call again. callsPerDay and creditsPerDay count this caller's rows and calls in flight in the shared ledger over the last 24 hours, so they hold across every ownserp process on that ledger and across a restart; callsPerMinute is counted in memory by each server process. The operator raises callsPerMinute, callsPerDay, or creditsPerDay for this caller in callers.json, and the server reads a changed file within a second."
             }
-            Self::Cancelled => {
-                "The call may already have been billed. Check `usage` first, and call the tool again only if the work is still needed."
-            }
+            Self::Cancelled => CANCELLED_REMEDY,
             Self::DeadlineExceeded => {
-                "The call may already have been billed, so do not repeat it unchanged. Check `usage` first, then retry with a narrower request, or raise request_timeout_secs and restart the server or run the command again."
+                "Send a narrower request: fewer pages, a lower num, or a smaller batch. The stopped call may already have been billed: `usage` already counts it at its price, and Serper does not say whether it billed it, so the same call may be paid twice. When every call is too slow, the operator raises request_timeout_secs and restarts the server."
             }
             Self::ConnectFailed { .. } => "Check network reachability, then retry.",
             Self::Busy { remedy, .. } | Self::Refused { remedy, .. } => remedy,
@@ -640,6 +648,8 @@ impl Error {
             self,
             Self::Network { .. }
                 | Self::ConnectFailed { .. }
+                | Self::Io { .. }
+                | Self::Keychain { .. }
                 | Self::MissingApiKey { cause: Some(_) }
         ) {
             let causes: Vec<String> = self
@@ -684,7 +694,7 @@ fn io_remedy(context: &str) -> &'static str {
     } else if context.contains("HTTP") {
         "The HTTP server stopped unexpectedly. Check the server log for the cause, then start the server again."
     } else if context.contains("reservation file") {
-        "The reservation file calls.reservations.jsonl, which shares held credits between ownserp processes, could not be read or written. Check the ledger directory's permissions and free space. If the file is damaged, run `ownserp audit clear-reservations --yes`, which deletes it under the ledger lock, or stop the other ownserp processes on that ledger and delete calls.reservations.jsonl by hand."
+        "The reservation file calls.reservations.jsonl, which shares held credits between ownserp processes, could not be read or written. Check the ledger directory's permissions and free space. If a folder or a link stands in its way, run `ownserp audit clear-reservations --yes`, which removes it under the ledger lock."
     } else if context.contains("arguments key") {
         "The ledger's arguments key args.key could not be created or read. Check the ledger directory's permissions and free space, and keep args.key owner-only. Remove it only on purpose: the ledger chain goes on, but a new key makes the argument hashes of older rows stop matching new calls."
     } else if context.contains("locking the ledger") {
@@ -752,6 +762,22 @@ mod tests {
         let text = causes[0].as_str().expect("cause");
         assert!(text.contains("connection reset"));
         assert!(!body.to_string().contains("secret"));
+    }
+
+    #[test]
+    fn a_file_and_a_keychain_error_name_their_cleaned_cause() {
+        let source = || std::io::Error::other("no space left for /home/someone/ledger/calls.jsonl");
+        for error in [
+            super::io("writing the ledger")(source()),
+            Error::keychain("using the OS keychain", source()),
+        ] {
+            let body = error.to_json();
+            let cause = body["causes"][0].as_str().expect("cause");
+            assert!(cause.starts_with("no space left"), "{cause}");
+            assert!(cause.contains("calls.jsonl"), "{cause}");
+            assert!(!body.to_string().contains("/home/"), "{body}");
+        }
+        assert!(Error::Cancelled.to_json().get("causes").is_none());
     }
 
     fn every_variant() -> Vec<(Error, bool)> {
@@ -882,7 +908,7 @@ mod tests {
         for context in [CALLING_SERPER, READING_SERPER] {
             assert_eq!(
                 failed(context).remedy(),
-                "The request had already left for Serper, so the call may already have been billed. Do not repeat it unchanged: call `usage` first, then check network reachability and retry.",
+                LEFT_FOR_SERPER_REMEDY,
                 "{context}"
             );
             assert_eq!(failed(context).code(), "ownserp.upstream_failed");
@@ -899,10 +925,9 @@ mod tests {
                 "{context}"
             );
         }
-        assert_eq!(
-            Error::Cancelled.remedy(),
-            "The call may already have been billed. Check `usage` first, and call the tool again only if the work is still needed."
-        );
+        assert!(LEFT_FOR_SERPER_REMEDY.contains("may already have been billed"));
+        assert!(LEFT_FOR_SERPER_REMEDY.contains("does not say whether it billed it"));
+        assert_eq!(Error::Cancelled.remedy(), CANCELLED_REMEDY);
         assert_eq!(
             Error::connect_failed(std::io::Error::other("refused")).remedy(),
             "Check network reachability, then retry."
@@ -1336,28 +1361,54 @@ mod tests {
     }
 
     #[test]
-    fn the_damaged_reservation_remedy_offers_the_clear_command_first() {
+    fn the_reservation_remedy_offers_the_clear_command_and_no_rotate() {
         let remedy = io_remedy("reading the reservation file");
-        let command = remedy
-            .find("ownserp audit clear-reservations")
-            .expect("command");
-        let by_hand = remedy.find("by hand").expect("by hand");
-        assert!(command < by_hand, "{remedy}");
+        assert!(
+            remedy.contains("ownserp audit clear-reservations"),
+            "{remedy}"
+        );
         assert!(!remedy.contains("audit rotate"), "{remedy}");
         let key = io_remedy("reading the ledger's arguments key");
         assert!(!key.contains("starts a new ledger chain"), "{key}");
     }
 
     #[test]
-    fn a_rejected_key_says_the_key_is_read_at_start() {
-        for status in [401, 403] {
-            let remedy = Error::Upstream {
-                status,
-                message: String::new(),
+    fn a_rejected_or_missing_key_says_that_a_running_server_reads_a_stored_one() {
+        let rejected = |status| Error::Upstream {
+            status,
+            message: String::new(),
+        };
+        for error in [
+            rejected(401),
+            rejected(403),
+            Error::MissingApiKey { cause: None },
+        ] {
+            let remedy = error.remedy();
+            assert!(remedy.contains("ownserp config set-api-key"), "{remedy}");
+            assert!(remedy.contains("on the next call"), "{remedy}");
+        }
+    }
+
+    #[test]
+    fn a_remedy_leads_with_a_step_the_caller_can_take() {
+        let remedies = [
+            budget_refused(BudgetCause::Ceiling, "x").remedy(),
+            budget_refused(BudgetCause::Spent, "x").remedy(),
+            budget_refused(BudgetCause::AboveBudget, "x").remedy(),
+            Error::DeadlineExceeded.remedy(),
+            Error::ToolDisabled {
+                name: "batch".to_owned(),
+                switch: "enable_batch",
             }
-            .remedy();
-            assert!(remedy.contains("restart"), "{remedy}");
-            assert!(remedy.contains("when it starts"), "{remedy}");
+            .remedy(),
+        ];
+        for remedy in remedies {
+            let first = remedy.split_whitespace().next().unwrap_or_default();
+            assert!(
+                ["Lower", "Send", "Pick", "Use"].contains(&first),
+                "{remedy}"
+            );
+            assert!(remedy.contains("operator"), "{remedy}");
         }
     }
 

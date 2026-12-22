@@ -8,12 +8,17 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::error::{Error, Result, io, json};
+use crate::file_safety::open_read_no_follow;
 use crate::utc::millis;
 
 use super::callers::Held;
-use super::file::{create_private, file_label, open_read_only, remove_if_present, sync_parent_dir};
+use super::file::{
+    create_private, file_label, hard_link, keep_aside, remove_if_present, sync_parent_dir,
+};
+use super::maintenance::aside_path;
 
 pub(super) const RESERVATION_STALE_AFTER: Duration = Duration::from_secs(600);
+pub(super) const BOOK_AFTER: Duration = Duration::from_secs(120);
 const REFRESH_AFTER: Duration = Duration::from_secs(60);
 const MAX_FILE_BYTES: u64 = 1024 * 1024;
 const FILE_SUFFIX: &str = ".reservations.jsonl";
@@ -87,12 +92,14 @@ impl Share {
 pub(super) struct Timing {
     pub(super) refresh_after: Duration,
     pub(super) stale_after: Duration,
+    pub(super) book_after: Duration,
 }
 
 impl Timing {
     pub(super) const STANDARD: Self = Self {
         refresh_after: REFRESH_AFTER,
         stale_after: RESERVATION_STALE_AFTER,
+        book_after: BOOK_AFTER,
     };
 }
 
@@ -101,19 +108,33 @@ pub(super) struct Board {
     claims: Vec<Claim>,
     now_ms: Option<u64>,
     timing: Timing,
+    damage: Option<String>,
 }
 
 #[derive(Debug)]
 pub(super) enum BoardFault {
-    Damaged(String),
     Newer(u64),
     Unreadable(Error),
+}
+
+#[derive(Debug, Default)]
+struct Parsed {
+    claims: Vec<Claim>,
+    damage: Option<String>,
+}
+
+impl Parsed {
+    fn unreadable(damage: impl Into<String>) -> Self {
+        Self {
+            claims: Vec::new(),
+            damage: Some(damage.into()),
+        }
+    }
 }
 
 impl BoardFault {
     pub(super) fn into_error(self, path: &Path) -> Error {
         match self {
-            Self::Damaged(detail) => damaged(path, &detail),
             Self::Newer(version) => Error::Ledger(format!(
                 "{} was written by a newer ownserp build (claim format {version}), so this build cannot count the credits it holds; run the newest ownserp build on this ledger",
                 file_label(path)
@@ -124,7 +145,6 @@ impl BoardFault {
 
     pub(super) fn reason(&self) -> String {
         match self {
-            Self::Damaged(detail) => detail.clone(),
             Self::Newer(version) => {
                 format!("it was written by a newer ownserp build (claim format {version})")
             }
@@ -160,15 +180,25 @@ impl Board {
         now_ms: Option<u64>,
         timing: Timing,
     ) -> std::result::Result<Self, BoardFault> {
-        let claims = match read_text(path)? {
-            Some(text) => parse(&text)?,
-            None => Vec::new(),
-        };
+        let Parsed { claims, damage } = read_claims(path)?;
         Ok(Self {
             claims,
             now_ms,
             timing,
+            damage,
         })
+    }
+
+    pub(super) fn damage(&self) -> Option<&str> {
+        self.damage.as_deref()
+    }
+
+    pub(super) fn recorded(&self, recorded: &[String]) -> Vec<Claim> {
+        self.claims
+            .iter()
+            .filter(|claim| claim.is_recorded_in(recorded))
+            .cloned()
+            .collect()
     }
 
     pub(super) fn others(&self, owner: &str, recorded: &[String]) -> ClaimSummary {
@@ -235,11 +265,22 @@ impl Board {
             .collect()
     }
 
-    pub(super) fn publish(&self, path: &Path, owner: &str, share: &Share) -> Result<()> {
-        if !self.needs_write(owner, share) {
+    /// Writes the owner's share; another process's claim leaves only once the chain holds its credits.
+    pub(super) fn publish(
+        &self,
+        path: &Path,
+        owner: &str,
+        share: &Share,
+        recorded: &[String],
+    ) -> Result<()> {
+        if !self.needs_write(owner, share, recorded) {
             return Ok(());
         }
-        self.write_with(path, owner, share, self.others_live(owner))
+        let others = self
+            .claims
+            .iter()
+            .filter(|claim| claim.owner != owner && self.is_kept(claim, recorded));
+        self.write_with(path, owner, share, others)
     }
 
     pub(super) fn refresh(&self, path: &Path, owner: &str, share: &Share) -> Result<()> {
@@ -261,17 +302,22 @@ impl Board {
                     .holding(share),
             );
         }
+        if let Some(damage) = &self.damage {
+            move_aside(path, damage)?;
+        }
         write(path, &next)
     }
 
-    fn others_live<'a>(&'a self, owner: &'a str) -> impl Iterator<Item = &'a Claim> + 'a {
-        self.claims
-            .iter()
-            .filter(move |claim| claim.owner != owner && self.is_live(claim))
+    fn is_kept(&self, claim: &Claim, recorded: &[String]) -> bool {
+        !claim.is_recorded_in(recorded) && (claim.credits > 0 || self.is_live(claim))
     }
 
-    fn needs_write(&self, owner: &str, share: &Share) -> bool {
-        if self.claims.iter().any(|claim| !self.is_live(claim)) {
+    fn needs_write(&self, owner: &str, share: &Share, recorded: &[String]) -> bool {
+        let has_leaver = self
+            .claims
+            .iter()
+            .any(|claim| claim.owner != owner && !self.is_kept(claim, recorded));
+        if has_leaver || self.damage.is_some() {
             return true;
         }
         match self.claims.iter().find(|claim| claim.owner == owner) {
@@ -353,13 +399,15 @@ pub(super) fn unix_millis() -> u64 {
     millis_since_epoch(SystemTime::now()).unwrap_or_default()
 }
 
-fn read_text(path: &Path) -> std::result::Result<Option<String>, BoardFault> {
+fn read_claims(path: &Path) -> std::result::Result<Parsed, BoardFault> {
     match std::fs::symlink_metadata(path) {
         Ok(found) if found.file_type().is_symlink() || !found.is_file() => {
-            return Err(BoardFault::Damaged("it is not a regular file".to_owned()));
+            return Ok(Parsed::unreadable("it is not a regular file"));
         }
         Ok(_) => {}
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(Parsed::default());
+        }
         Err(source) => {
             return Err(BoardFault::Unreadable(Error::Io {
                 context: "reading the reservation file",
@@ -367,9 +415,11 @@ fn read_text(path: &Path) -> std::result::Result<Option<String>, BoardFault> {
             }));
         }
     }
-    let file = match open_read_only(path) {
+    let file = match open_read_no_follow(path) {
         Ok(file) => file,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(Parsed::default());
+        }
         Err(source) => {
             return Err(BoardFault::Unreadable(Error::Io {
                 context: "opening the reservation file",
@@ -378,11 +428,15 @@ fn read_text(path: &Path) -> std::result::Result<Option<String>, BoardFault> {
         }
     };
     let bytes = crate::fs_read::read_capped(file, MAX_FILE_BYTES)
-        .map_err(|source| BoardFault::Unreadable(io("reading the reservation file")(source)))?
-        .ok_or_else(|| BoardFault::Damaged(format!("it passes the {MAX_FILE_BYTES} byte cap")))?;
-    String::from_utf8(bytes)
-        .map(Some)
-        .map_err(|_| BoardFault::Damaged("it is not UTF-8 text".to_owned()))
+        .map_err(|source| BoardFault::Unreadable(io("reading the reservation file")(source)))?;
+    bytes.map_or_else(
+        || {
+            Ok(Parsed::unreadable(format!(
+                "it passes the {MAX_FILE_BYTES} byte cap"
+            )))
+        },
+        |bytes| parse(&String::from_utf8_lossy(&bytes)),
+    )
 }
 
 fn newer_format(line: &str) -> Option<u64> {
@@ -393,13 +447,8 @@ fn newer_format(line: &str) -> Option<u64> {
         .filter(|version| *version > CLAIM_FORMAT)
 }
 
-fn parse(text: &str) -> std::result::Result<Vec<Claim>, BoardFault> {
-    if !text.is_empty() && !text.ends_with('\n') {
-        return Err(BoardFault::Damaged(
-            "it ends with a partial line".to_owned(),
-        ));
-    }
-    let mut claims: Vec<Claim> = Vec::new();
+fn parse(text: &str) -> std::result::Result<Parsed, BoardFault> {
+    let mut found = Parsed::default();
     for (index, line) in text.lines().enumerate() {
         let line_number = index.saturating_add(1);
         if line.trim().is_empty() {
@@ -408,19 +457,53 @@ fn parse(text: &str) -> std::result::Result<Vec<Claim>, BoardFault> {
         if let Some(version) = newer_format(line) {
             return Err(BoardFault::Newer(version));
         }
-        let claim: Claim = serde_json::from_str(line).map_err(|error| {
-            BoardFault::Damaged(format!(
-                "line {line_number} is not a reservation record: {error}"
-            ))
-        })?;
-        if claim.owner.is_empty() || claims.iter().any(|held| held.owner == claim.owner) {
-            return Err(BoardFault::Damaged(format!(
-                "line {line_number} lacks its owner or repeats one"
-            )));
-        }
-        claims.push(claim);
+        let damage = match serde_json::from_str::<Claim>(line) {
+            Err(error) => format!("line {line_number} is not a reservation record: {error}"),
+            Ok(claim) if claim.owner.is_empty() => format!("line {line_number} lacks its owner"),
+            Ok(claim) => match found
+                .claims
+                .iter_mut()
+                .find(|held| held.owner == claim.owner)
+            {
+                None => {
+                    found.claims.push(claim);
+                    continue;
+                }
+                Some(held) => {
+                    if claim.ts_unix_ms > held.ts_unix_ms {
+                        *held = claim;
+                    }
+                    format!("line {line_number} repeats an owner")
+                }
+            },
+        };
+        found.damage.get_or_insert(damage);
     }
-    Ok(claims)
+    Ok(found)
+}
+
+fn move_aside(path: &Path, damage: &str) -> Result<()> {
+    let ledger = path.with_file_name(
+        file_label(path)
+            .strip_suffix(FILE_SUFFIX)
+            .map_or_else(|| file_label(path), |stem| format!("{stem}.jsonl")),
+    );
+    let aside = aside_path(&ledger, "reservations-damaged");
+    let is_regular_file = std::fs::symlink_metadata(path)
+        .map_err(io("reading the reservation file"))?
+        .is_file();
+    if is_regular_file {
+        let file = open_read_no_follow(path).map_err(io("opening the reservation file"))?;
+        keep_aside(&file, path, &aside, hard_link)?;
+    } else {
+        std::fs::rename(path, &aside).map_err(io("moving the reservation file aside"))?;
+    }
+    tracing::warn!(
+        kept = %file_label(&aside),
+        damage,
+        "the reservation file was damaged, so it was moved aside and every claim that could be read was written to a new one; a running process whose claim was lost writes it again within 60 seconds"
+    );
+    Ok(())
 }
 
 fn write(path: &Path, claims: &[Claim]) -> Result<()> {
@@ -455,13 +538,6 @@ pub(super) fn probe_write(board: &Path) -> Result<()> {
     remove_if_present(&temporary, "removing the reservation file's temporary copy").map(|_| ())
 }
 
-fn damaged(path: &Path, detail: &str) -> Error {
-    Error::Ledger(format!(
-        "{} is damaged ({detail}), so credits reserved by other processes cannot be counted against the session budget; an operator runs `ownserp audit clear-reservations --yes`, or deletes the file by hand",
-        file_label(path)
-    ))
-}
-
 #[cfg(test)]
 mod tests {
     use std::path::Path;
@@ -477,7 +553,7 @@ mod tests {
     use crate::error::Error;
     use crate::ledger::testing::{
         SHORT, assert_the_heartbeat_exits_with_the_last_handle, claims_on_disk, expired_stamp,
-        open_pair, open_timed, plant_claim, record, record_cost, wait_until,
+        open_booking, open_pair, open_timed, plant_claim, record, record_cost, wait_until,
     };
     use crate::ledger::{Ledger, LedgerRow, rotate, verify};
     use crate::scratch_dir::ScratchDir;
@@ -587,8 +663,19 @@ mod tests {
         );
     }
 
+    fn moved_aside(folder: &ScratchDir) -> Vec<std::path::PathBuf> {
+        std::fs::read_dir(folder.path())
+            .expect("folder")
+            .map(|entry| entry.expect("entry").path())
+            .filter(|path| {
+                path.to_string_lossy()
+                    .ends_with("-reservations-damaged.jsonl")
+            })
+            .collect()
+    }
+
     #[test]
-    fn the_heartbeat_reports_a_damaged_file_and_heals_once_it_is_removed() {
+    fn the_heartbeat_moves_a_damaged_file_aside_and_writes_its_claim_again() {
         let scratch = ScratchDir::new("ledger-board-heartbeat-damaged");
         let path = scratch.join("calls.jsonl");
         let ledger = open_timed(&path, SHORT);
@@ -599,15 +686,11 @@ mod tests {
         std::fs::write(&damaged, b"{not a record}\n").expect("damage");
         std::fs::rename(&damaged, board_path(&path)).expect("swap in the damage");
         assert!(
-            wait_until(Duration::from_secs(1), || !ledger.healthy()),
-            "a damaged file seen by the heartbeat must show in readiness"
+            wait_until(Duration::from_secs(2), || !moved_aside(&scratch).is_empty()),
+            "the next beat moves the damaged file aside"
         );
-        std::fs::remove_file(board_path(&path)).expect("remove");
-        assert!(
-            wait_until(Duration::from_secs(1), || ledger.healthy()
-                && stamp_of(&path, 4).is_some()),
-            "the next beat writes the record again and clears the fault"
-        );
+        assert!(wait_until(Duration::from_secs(2), || stamp_of(&path, 4).is_some()));
+        assert!(ledger.healthy());
         drop(held);
         drop(ledger);
     }
@@ -711,11 +794,11 @@ mod tests {
     fn an_expired_claim_becomes_an_abandoned_row_and_still_counts() {
         let scratch = ScratchDir::new("ledger-board-abandoned");
         let path = scratch.join("calls.jsonl");
-        let first = Ledger::open(&path).expect("first handle");
+        let first = open_booking(&path);
         first.append(record()).expect("row");
         let window = millis(RESERVATION_STALE_AFTER);
         plant_claim(&path, "killed", 6, expired_stamp());
-        let second = Ledger::open(&path).expect("second handle");
+        let second = open_booking(&path);
         assert!(
             matches!(
                 second.reserve(crate::Credits::new(5), crate::Credits::new(10)),
@@ -762,7 +845,7 @@ mod tests {
     fn an_expired_claim_counts_once_on_the_call_that_records_it() {
         let scratch = ScratchDir::new("ledger-board-abandoned-boundary");
         let path = scratch.join("calls.jsonl");
-        let ledger = Ledger::open(&path).expect("ledger");
+        let ledger = open_booking(&path);
         ledger.append(record()).expect("one recorded credit");
         plant_claim(&path, "killed", 6, expired_stamp());
         let held = ledger
@@ -783,7 +866,9 @@ mod tests {
     #[test]
     fn a_claim_an_older_build_wrote_is_read_and_rewritten_in_the_current_form() {
         let older = "{\"v\":1,\"owner\":\"older\",\"credits\":3,\"ts_unix_ms\":5}\n";
-        let claims = super::parse(older).expect("the claim an older build wrote");
+        let claims = super::parse(older)
+            .expect("the claim an older build wrote")
+            .claims;
         assert_eq!(claims.len(), 1);
         assert_eq!(claims[0].budget, None);
         assert!(claims[0].callers.is_empty());
@@ -804,59 +889,62 @@ mod tests {
     }
 
     #[test]
-    fn a_damaged_reservation_file_fails_closed_until_it_is_removed() {
+    fn a_bad_line_is_moved_aside_and_the_good_claims_still_count() {
         let scratch = ScratchDir::new("ledger-board-damaged");
         let path = scratch.join("calls.jsonl");
         let ledger = Ledger::open(&path).expect("ledger");
-        std::fs::write(board_path(&path), b"{not a record}\n").expect("damage");
-        let message = ledger
-            .reserve(crate::Credits::new(1), crate::Credits::new(100))
-            .expect_err("a damaged file must refuse")
-            .to_string();
-        assert!(
-            message.contains("calls.reservations.jsonl is damaged"),
-            "{message}"
+        plant_claim(&path, "elsewhere", 6, unix_millis());
+        let whole = std::fs::read_to_string(board_path(&path)).expect("read");
+        let repeated = "{\"owner\":\"elsewhere\",\"credits\":1,\"ts_unix_ms\":1}";
+        let damaged = format!(
+            "{{not a record}}\n{}\n{repeated}\n{{\"owner\":",
+            whole.trim_end()
         );
-        assert!(!ledger.healthy(), "readiness must show the fault");
-        std::fs::remove_file(board_path(&path)).expect("remove");
-        assert!(ledger.recover_if_unhealthy(), "a removed file heals");
-        assert!(ledger.healthy());
+        std::fs::write(board_path(&path), &damaged).expect("damage");
+        let view = ledger
+            .budget_view(Some(10))
+            .expect("a read counts what it can");
+        assert_eq!(view.held_elsewhere, 6);
         assert!(
+            matches!(
+                ledger.reserve(crate::Credits::new(5), crate::Credits::new(10)),
+                Err(Error::BudgetRefused { .. })
+            ),
+            "the good claim still counts"
+        );
+        drop(
             ledger
-                .reserve(crate::Credits::new(1), crate::Credits::new(100))
-                .is_ok()
+                .reserve(crate::Credits::new(4), crate::Credits::new(10))
+                .expect("paid calls go on"),
         );
+        assert!(ledger.healthy());
+        let aside = moved_aside(&scratch);
+        assert_eq!(aside.len(), 1, "{aside:?}");
+        assert_eq!(std::fs::read_to_string(&aside[0]).expect("kept"), damaged);
+        let claims = claims_on_disk(&path);
+        assert!(claims.iter().any(|claim| claim.credits == 6), "{claims:?}");
         drop(ledger);
     }
 
     #[test]
-    fn a_truncated_reservation_file_fails_closed_until_it_is_repaired() {
-        let scratch = ScratchDir::new("ledger-board-truncated");
+    fn a_claim_of_a_newer_build_still_refuses_and_leaves_the_file() {
+        let scratch = ScratchDir::new("ledger-board-newer");
         let path = scratch.join("calls.jsonl");
         let ledger = Ledger::open(&path).expect("ledger");
-        plant_claim(&path, "elsewhere", 2, unix_millis());
-        let whole = std::fs::read(board_path(&path)).expect("read");
-        let cut = whole.get(..whole.len().saturating_sub(1)).expect("cut");
-        std::fs::write(board_path(&path), cut).expect("truncate");
-        let message = ledger
-            .reserve(crate::Credits::new(1), crate::Credits::new(100))
-            .expect_err("a truncated file must refuse")
-            .to_string();
-        assert!(message.contains("partial line"), "{message}");
-        std::fs::write(board_path(&path), &whole).expect("repair");
-        assert!(
-            ledger
-                .reserve(crate::Credits::new(1), crate::Credits::new(100))
-                .is_ok(),
-            "the next reservation heals once the file is whole"
+        let text = "{broken}\n{\"v\":9,\"owner\":\"next\",\"lane\":\"x\"}\n";
+        std::fs::write(board_path(&path), text).expect("write");
+        let refused = ledger.reserve(crate::Credits::new(1), crate::Credits::new(100));
+        assert!(refused.is_err(), "{refused:?}");
+        assert_eq!(
+            std::fs::read_to_string(board_path(&path)).expect("read"),
+            text
         );
-        assert!(ledger.healthy());
-        drop(ledger);
+        assert!(moved_aside(&scratch).is_empty());
     }
 
     #[cfg(unix)]
     #[test]
-    fn a_symlinked_reservation_file_is_refused() {
+    fn a_link_in_place_of_the_reservation_file_is_moved_aside_and_never_followed() {
         use std::os::unix::fs::symlink;
         let scratch = ScratchDir::new("ledger-board-link");
         let path = scratch.join("calls.jsonl");
@@ -864,14 +952,67 @@ mod tests {
         let target = scratch.join("target");
         std::fs::write(&target, b"").expect("target");
         symlink(&target, board_path(&path)).expect("link");
-        assert!(
-            ledger
-                .reserve(crate::Credits::new(1), crate::Credits::new(100))
-                .is_err(),
-            "a link must be refused"
-        );
+        let held = ledger
+            .reserve(crate::Credits::new(1), crate::Credits::new(100))
+            .expect("paid calls go on");
         assert_eq!(std::fs::read(&target).expect("read"), b"");
+        assert_eq!(claims_on_disk(&path).len(), 1);
+        assert_eq!(moved_aside(&scratch).len(), 1);
+        drop(held);
         drop(ledger);
+    }
+
+    #[test]
+    fn a_claim_that_only_looks_expired_is_booked_after_its_owner_had_time_to_renew_it() {
+        let scratch = ScratchDir::new("ledger-board-woken");
+        let path = scratch.join("calls.jsonl");
+        let owner = Ledger::open(&path).expect("the owner");
+        let watcher = open_timed(
+            &path,
+            Timing {
+                book_after: Duration::from_millis(400),
+                ..Timing::STANDARD
+            },
+        );
+        let held = owner
+            .reserve(crate::Credits::new(6), crate::Credits::new(100))
+            .expect("a live call");
+        let mut asleep = claims_on_disk(&path);
+        asleep[0].ts_unix_ms = expired_stamp();
+        let line = format!("{}\n", serde_json::to_string(&asleep[0]).expect("claim"));
+        std::fs::write(board_path(&path), line).expect("the clock jumped");
+        drop(
+            watcher
+                .reserve(crate::Credits::new(1), crate::Credits::new(100))
+                .expect("reserve"),
+        );
+        let view = watcher.budget_view(Some(100)).expect("view");
+        assert_eq!(
+            (view.abandoned, view.expired_elsewhere),
+            (0, 6),
+            "counted once"
+        );
+        owner
+            .append_reserved(record_cost(6), Some(held))
+            .expect("the call ends");
+        std::thread::sleep(Duration::from_millis(500));
+        drop(
+            watcher
+                .reserve(crate::Credits::new(1), crate::Credits::new(100))
+                .expect("reserve"),
+        );
+        assert_eq!(watcher.totals().expect("totals").credits, 6, "never twice");
+        plant_claim(&path, "killed", 4, expired_stamp());
+        for expected in [6, 10] {
+            drop(
+                watcher
+                    .reserve(crate::Credits::new(1), crate::Credits::new(100))
+                    .expect("reserve"),
+            );
+            assert_eq!(watcher.totals().expect("totals").credits, expected);
+            std::thread::sleep(Duration::from_millis(500));
+        }
+        drop((owner, watcher));
     }
 
     #[test]

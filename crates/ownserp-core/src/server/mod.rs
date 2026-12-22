@@ -64,6 +64,8 @@ const PROGRESS_FLUSH_GRACE: Duration = Duration::from_secs(2);
 const PROGRESS_BACKLOG: usize = 128;
 const CALL_DRAIN_WAIT: Duration = Duration::from_secs(3);
 const KEYED_DRAIN_CAP: Duration = Duration::from_secs(300);
+const SECOND_STOP_NOTICE: &str =
+    "a second stop signal: running calls are cancelled and the ledger is written";
 const DISPATCH_SETTLE: Duration = Duration::from_millis(100);
 const TASK_TTL_MARGIN: Duration = Duration::from_secs(60);
 const MAX_ECHOED_METHOD_CHARS: usize = 64;
@@ -1362,8 +1364,7 @@ struct TaskHold {
     keyed: Option<OwnedSemaphorePermit>,
 }
 
-const CANCELLED_TASK_STATUS: &str =
-    "cancelled; the call may already have been billed, so call usage before you start it again";
+const CANCELLED_TASK_STATUS: &str = "cancelled; the call may already have been billed: usage counts it at its price, and Serper does not say whether it billed it, so start it again only if the work is still needed";
 
 fn is_paid(name: &str) -> bool {
     tools::specs::find(name).is_some_and(|spec| !tools::specs::free(spec))
@@ -1384,7 +1385,14 @@ fn with_next_calls(
     call_result: CallToolResult,
 ) -> CallToolResult {
     let content = call_result.structured_content.as_ref();
-    if content.is_some_and(|body| body.get("nextCalls").is_some()) {
+    let is_complete = content.is_some_and(|body| {
+        body.get("nextCalls").is_some()
+            || body
+                .get(crate::error::MAY_BE_BILLED)
+                .and_then(Value::as_bool)
+                == Some(false)
+    });
+    if is_complete {
         return call_result;
     }
     let error = match content

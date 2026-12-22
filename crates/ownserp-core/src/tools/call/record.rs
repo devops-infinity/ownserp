@@ -14,6 +14,7 @@ use crate::error::{BudgetCause, Error, Result, budget_refused, json};
 use crate::ledger::{CallRecord, CallStatus, Reservation};
 use crate::projection::{self, MAX_RESULT_BYTES};
 use crate::response::{CostInfo, Note};
+use crate::tools::specs::USAGE_TOOL;
 use crate::types::TextMode;
 
 const NOTE_FIT_ROUNDS: usize = 3;
@@ -272,6 +273,9 @@ pub(super) async fn check_caller_day(
     let Some(caps) = caller_policy::scoped_caps().filter(CallerCaps::counts_day) else {
         return Ok(());
     };
+    if tool == USAGE_TOOL {
+        return Ok(());
+    }
     let hold = caller_policy::scoped_hold(tool, arguments);
     let ledger = context.ledger.clone();
     let caller = caps.name.clone();
@@ -607,6 +611,39 @@ mod tests {
             .expect("stdio has no caller, so no day cap applies");
         let stdio = reserve_budget(&second, 2).await.expect("stdio reserves");
         assert!(stdio.is_some());
+    }
+
+    #[tokio::test]
+    async fn a_caller_with_no_calls_left_can_still_read_its_usage() {
+        let scratch = ScratchDir::new("record-usage-day");
+        crate::caller_policy::write_policy(
+            &scratch,
+            r#"{"callers": {"alpha": {"callsPerDay": 1}}}"#,
+        );
+        let store = scratch.join("tokens.json");
+        let pairs = [
+            (
+                "OWNSERP_BEARER_TOKENS",
+                "alpha:alpha-token-0918273645akblcmdneofpgqhr",
+            ),
+            ("OWNSERP_TOKEN_STORE", store.to_str().expect("utf-8 path")),
+        ];
+        let settings = settings_in(&scratch, &pairs, |overrides| overrides);
+        let policy = std::sync::Arc::new(
+            crate::caller_policy::CallerPolicy::load(&settings).expect("policy"),
+        );
+        let context = ToolContext::new(settings).expect("context");
+        caller_policy::acting_for(&policy, Some("alpha"), async {
+            let attempt = Attempt::new("search", "/search", "0", 1);
+            append_call_or_log(&context, attempt.success(Some(1), 0), None).await;
+            check_caller_day(&context, "status", None)
+                .await
+                .expect_err("the one call of the day is used");
+            check_caller_day(&context, "usage", None)
+                .await
+                .expect("usage says when the next call is free");
+        })
+        .await;
     }
 
     #[tokio::test]

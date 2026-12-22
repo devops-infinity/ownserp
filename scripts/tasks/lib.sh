@@ -44,7 +44,7 @@ remove_temp_files() {
 
 readonly DEFAULT_BUILD_LIMIT_GB=200
 readonly GATE_PASS_MAX_AGE_SECS=86400
-readonly VERSION_STAMPED_FILES=(Cargo.toml crates/ownserp/Cargo.toml Cargo.lock README.md server.json mcpb/manifest.json Dockerfile)
+readonly VERSION_STAMPED_FILES=(Cargo.toml crates/ownserp/Cargo.toml Cargo.lock README.md server.json mcpb/manifest.json Dockerfile SECURITY.md UPGRADING.md)
 
 minimum_version() {
 	case "$1" in
@@ -590,6 +590,8 @@ stamp_text_file() {
 	crates/ownserp/Cargo.toml) expression="s|(ownserp-core = \{ path = \"\.\./ownserp-core\", version = \")[0-9][0-9.]*(\" \})|\1$to\2|" ;;
 	README.md) expression="s|^VERSION=[0-9][0-9.]*$|VERSION=$to|" ;;
 	Dockerfile) expression="s/org.opencontainers.image.version=\"[0-9.]*\"/org.opencontainers.image.version=\"$to\"/" ;;
+	SECURITY.md) expression="s/^- [0-9]+\.[0-9]+\.x: receives/- ${to%.*}.x: receives/" ;;
+	UPGRADING.md) expression="s/\[Unreleased\]/$to/g" ;;
 	*) die "no version stamp is defined for $file" ;;
 	esac
 	sed -i.bak -E "$expression" "$path"
@@ -637,6 +639,10 @@ verify_version_stamps() {
 	fi
 	if [[ -f "$root/README.md" ]] && ! grep -qF "VERSION=$want" "$root/README.md"; then
 		warn "README.md does not show VERSION=$want"
+		mismatch=1
+	fi
+	if [[ -f "$root/SECURITY.md" ]] && ! grep -qF -- "- ${want%.*}.x: receives" "$root/SECURITY.md"; then
+		warn "SECURITY.md does not name ${want%.*}.x as the supported line"
 		mismatch=1
 	fi
 	if [[ -f "$root/Cargo.lock" ]]; then

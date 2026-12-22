@@ -1,4 +1,5 @@
 use std::collections::BTreeMap;
+use std::fs::File;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
@@ -6,9 +7,8 @@ use crate::error::{Result, io, json};
 use crate::file_safety::create_private_file;
 
 use super::chain::{Cursor, GENESIS, LEDGER_VERSION, chain_hash};
-use super::file::{remove_if_present, sync_parent_dir};
+use super::file::{hard_link, keep_aside, remove_if_present, sync_parent_dir};
 use super::inner::{ABANDONED_STATUS, ABANDONED_TOOL, CARRIED_STATUS, CARRIED_TOOL};
-use super::maintenance::archive_path;
 use super::reservations::{Board, Claim};
 use super::{LedgerRow, ledger_stem};
 
@@ -45,13 +45,8 @@ pub(super) fn carried_rows(
             rows.push(row);
         }
     }
-    let stuck: Vec<Claim> = board.map_or_else(Vec::new, |board| {
-        board
-            .expired("")
-            .into_iter()
-            .filter(|claim| claim.is_recorded_in(&cursor.recorded_claims))
-            .collect()
-    });
+    let stuck: Vec<Claim> =
+        board.map_or_else(Vec::new, |board| board.recorded(&cursor.recorded_claims));
     let mut booked_again: BTreeMap<String, u64> = BTreeMap::new();
     for claim in &stuck {
         if carry == Carry::Everything {
@@ -163,8 +158,22 @@ fn chained_lines(mut rows: Vec<LedgerRow>) -> Result<String> {
     Ok(lines)
 }
 
-pub(super) fn start_carried_chain(path: &Path, rows: Vec<LedgerRow>) -> Result<PathBuf> {
-    let archive = archive_path(path);
+pub(super) fn start_carried_chain(
+    file: &File,
+    path: &Path,
+    archive: PathBuf,
+    rows: Vec<LedgerRow>,
+) -> Result<PathBuf> {
+    start_carried_chain_linking(file, path, archive, rows, hard_link)
+}
+
+fn start_carried_chain_linking(
+    file: &File,
+    path: &Path,
+    archive: PathBuf,
+    rows: Vec<LedgerRow>,
+    link: impl Fn(&Path, &Path) -> std::io::Result<()>,
+) -> Result<PathBuf> {
     if rows.is_empty() {
         std::fs::rename(path, &archive).map_err(io("archiving the ledger"))?;
         sync_parent_dir(path);
@@ -183,9 +192,9 @@ pub(super) fn start_carried_chain(path: &Path, rows: Vec<LedgerRow>) -> Result<P
         let _ = std::fs::remove_file(&fresh);
         return Err(error);
     }
-    if let Err(error) = std::fs::hard_link(path, &archive) {
+    if let Err(error) = keep_aside(file, path, &archive, link) {
         let _ = std::fs::remove_file(&fresh);
-        return Err(io("archiving the ledger")(error));
+        return Err(error);
     }
     if let Err(error) = std::fs::rename(&fresh, path) {
         let _ = std::fs::remove_file(&archive);
@@ -196,7 +205,7 @@ pub(super) fn start_carried_chain(path: &Path, rows: Vec<LedgerRow>) -> Result<P
     Ok(archive)
 }
 
-fn fresh_chain_path(path: &Path) -> PathBuf {
+pub(super) fn fresh_chain_path(path: &Path) -> PathBuf {
     let parent = path.parent().unwrap_or_else(|| Path::new("."));
     let stem = path
         .file_stem()
@@ -277,7 +286,7 @@ mod tests {
         use crate::ledger::testing::{expired_stamp, plant_claim};
         let scratch = ScratchDir::new("ledger-rollover-claim");
         let path = scratch.join("calls.jsonl");
-        let ledger = Ledger::open(&path).expect("ledger");
+        let ledger = crate::ledger::testing::open_booking(&path);
         plant_claim(&path, "killed", 6, expired_stamp());
         let blocker = temp_path(&board_path(&path));
         std::fs::create_dir(&blocker).expect("block the rewrite");
@@ -309,7 +318,7 @@ mod tests {
         use crate::ledger::testing::expired_stamp;
         let scratch = ScratchDir::new("ledger-rotate-stuck-claim");
         let path = scratch.join("calls.jsonl");
-        let ledger = Ledger::open(&path).expect("ledger");
+        let ledger = crate::ledger::testing::open_booking(&path);
         let mut claim = Claim::new("killed", 6, expired_stamp());
         claim.callers.insert("alpha".to_owned(), Held::one_call(6));
         let line = format!("{}\n", serde_json::to_string(&claim).expect("claim"));
@@ -345,6 +354,57 @@ mod tests {
         assert_eq!(verify(&archive).expect("the archive verifies"), 2);
         assert_eq!(ledger.totals().expect("totals").credits, 0);
         assert_eq!(day_use(&ledger, "alpha"), (5, 1));
+    }
+
+    fn no_links(_source: &Path, _target: &Path) -> std::io::Result<()> {
+        Err(std::io::ErrorKind::Unsupported.into())
+    }
+
+    #[test]
+    fn a_file_system_without_hard_links_keeps_a_copy_and_carries_the_same_rows() {
+        let scratch = ScratchDir::new("ledger-rotate-no-links");
+        let path = scratch.join("calls.jsonl");
+        let ledger = Ledger::open(&path).expect("ledger");
+        ledger.append(spent_by("alpha", 5)).expect("alpha");
+        let before = std::fs::read(&path).expect("ledger bytes");
+        let file = File::open(&path).expect("open");
+        let archive = scratch.join("calls-1.jsonl");
+        let rows = vec![carried_row(CARRIED_TOOL, CARRIED_STATUS, 5, 1)];
+        start_carried_chain_linking(&file, &path, archive.clone(), rows, no_links)
+            .expect("rotate without links");
+        assert_eq!(std::fs::read(&archive).expect("archive"), before);
+        assert_eq!(ledger.totals().expect("totals").credits, 5);
+        assert_eq!(verify(&path).expect("the new chain verifies"), 1);
+        let left: Vec<PathBuf> = std::fs::read_dir(scratch.path())
+            .expect("folder")
+            .map(|entry| entry.expect("entry").path())
+            .filter(|found| found.extension().is_some_and(|name| name == "tmp"))
+            .collect();
+        assert!(left.is_empty(), "{left:?}");
+        let full = |_: &Path, _: &Path| Err(std::io::ErrorKind::StorageFull.into());
+        let kept = std::fs::read(&path).expect("ledger bytes");
+        let file = File::open(&path).expect("open");
+        let rows = vec![carried_row(CARRIED_TOOL, CARRIED_STATUS, 5, 1)];
+        start_carried_chain_linking(&file, &path, scratch.join("calls-2.jsonl"), rows, full)
+            .expect_err("another failure changes nothing");
+        assert_eq!(std::fs::read(&path).expect("ledger bytes"), kept);
+    }
+
+    #[test]
+    fn a_manual_rotate_keeps_the_credits_of_a_killed_call_in_its_caller_window() {
+        use crate::ledger::callers::Held;
+        use crate::ledger::reservations::board_path;
+        use crate::ledger::testing::expired_stamp;
+        let scratch = ScratchDir::new("ledger-rotate-killed-window");
+        let path = scratch.join("calls.jsonl");
+        let ledger = Ledger::open(&path).expect("ledger");
+        ledger.append(record()).expect("a row");
+        let mut claim = Claim::new("killed", 6, expired_stamp());
+        claim.callers.insert("alpha".to_owned(), Held::one_call(6));
+        let line = format!("{}\n", serde_json::to_string(&claim).expect("claim"));
+        std::fs::write(board_path(&path), line).expect("plant a claim");
+        rotate(&path).expect("rotate");
+        assert_eq!(day_use(&ledger, "alpha").0, 6);
     }
 
     #[test]

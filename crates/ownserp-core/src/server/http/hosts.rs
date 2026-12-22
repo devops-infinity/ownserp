@@ -7,7 +7,7 @@ use super::{HttpState, refusal, request_id_of};
 use crate::config::{HostIdentity, bind_host, is_local_host, parse_host};
 use crate::error::{Error, code};
 
-pub(super) const HOST_REMEDY: &str = "The operator must add this Host to OWNSERP_ALLOWED_HOSTS or the profile's allowed_hosts and restart the server. With neither set, every local address and local name is accepted.";
+pub(super) const HOST_REMEDY: &str = "Call the server by a name or address it accepts: every local address and local name when no list is set, else a host on the operator's list. For another name, the operator adds this Host to OWNSERP_ALLOWED_HOSTS or the profile's allowed_hosts and restarts the server.";
 pub(super) const ORIGIN_REMEDY: &str = "Call the server from a page on a local address or name, from a client that sends no Origin header and no cross-site Sec-Fetch-Site header, or over stdio.";
 const SEC_FETCH_SITE: &str = "sec-fetch-site";
 

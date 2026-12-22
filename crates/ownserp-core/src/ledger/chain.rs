@@ -10,6 +10,7 @@ use crate::utc::unix_now;
 
 use super::callers::{CallerBook, Spend};
 use super::file::{FileId, file_identity, file_label, file_len, lock_down_file};
+use super::heal::newer_format;
 use super::inner::{Queued, is_abandoned, is_bookkeeping, is_carried};
 use super::{LedgerRow, Totals, record_credits};
 
@@ -29,7 +30,7 @@ pub(super) struct Cursor {
 }
 
 impl Cursor {
-    fn genesis() -> Self {
+    pub(super) fn genesis() -> Self {
         Self {
             offset: 0,
             seq: 0,
@@ -41,7 +42,7 @@ impl Cursor {
         }
     }
 
-    fn absorb(&mut self, row: &LedgerRow) {
+    pub(super) fn absorb(&mut self, row: &LedgerRow) {
         accumulate(&mut self.totals, row);
         if is_abandoned(&row.tool, &row.status) && !row.args_hash.is_empty() {
             self.recorded_claims.push(row.args_hash.clone());
@@ -500,6 +501,9 @@ where
                 break;
             }
             (Line::Garbage(error), true) => {
+                if let Some(version) = newer_version(&raw) {
+                    return Err(newer_format(path, version));
+                }
                 return Err(Error::Ledger(format!("unreadable ledger line: {error}")));
             }
             (Line::Garbage(error), false) => {
@@ -545,13 +549,17 @@ fn unterminated_tail(
 
 fn check_version(row: &LedgerRow, path: &Path) -> Result<()> {
     if row.v > LEDGER_VERSION {
-        return Err(Error::Ledger(format!(
-            "{} is ledger format version {}, newer than this binary supports ({LEDGER_VERSION}); upgrade ownserp to read it",
-            file_label(path),
-            row.v
-        )));
+        return Err(newer_format(path, row.v));
     }
     Ok(())
+}
+
+pub(super) fn newer_version(raw: &[u8]) -> Option<u64> {
+    serde_json::from_slice::<serde_json::Value>(raw)
+        .ok()?
+        .get("v")
+        .and_then(serde_json::Value::as_u64)
+        .filter(|version| *version > LEDGER_VERSION)
 }
 
 pub(super) fn settle_tail(
@@ -706,7 +714,6 @@ mod tests {
     use std::path::Path;
 
     use super::{GENESIS, MAX_LINE_BYTES, WriteFault, append_and_sync, chain_hash};
-    use crate::error::Error;
     use crate::ledger::testing::{append_raw, line_of, record, row_with, write_rows};
     use crate::ledger::{Ledger, LedgerRow, LedgerState, verify};
     use crate::scratch_dir::ScratchDir;
@@ -787,7 +794,7 @@ mod tests {
     }
 
     #[test]
-    fn a_ledger_shortened_in_place_to_a_damaged_chain_is_refused_by_name() {
+    fn a_ledger_shortened_in_place_to_a_damaged_chain_carries_its_rows() {
         let scratch = ScratchDir::new("ledger-shrunk-damaged");
         let path = scratch.join("calls.jsonl");
         let ledger = Ledger::open(&path).expect("ledger");
@@ -796,13 +803,13 @@ mod tests {
         }
         let lines = lines_of(&path);
         rewrite_in_place(&path, format!("{}{}", lines[0], lines[2]).as_bytes());
-        match ledger.reserve(crate::Credits::new(1), crate::Credits::new(100)) {
-            Err(Error::Ledger(message)) => {
-                assert!(message.contains("calls.jsonl"), "{message}");
-                assert!(message.contains("hash chain broken"), "{message}");
-            }
-            other => panic!("a damaged shorter chain must be refused: {other:?}"),
-        }
+        drop(
+            ledger
+                .reserve(crate::Credits::new(1), crate::Credits::new(100))
+                .expect("paid calls go on"),
+        );
+        assert_eq!(ledger.totals().expect("totals").credits, 2);
+        assert_eq!(crate::ledger::damaged_ledgers(&path).len(), 1);
         drop(ledger);
     }
 

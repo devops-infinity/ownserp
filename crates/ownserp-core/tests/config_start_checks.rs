@@ -56,7 +56,7 @@ fn the_serve_checks_refuse_a_missing_token_on_every_bind_and_a_short_token() {
     )
     .expect("settings");
     let refusals = short.serve_refusals();
-    assert_eq!(refusals.len(), 1);
+    assert_eq!(refusals.len(), 2);
     let text = refusals[0].to_string();
     assert!(
         text.contains("bearer token ci is shorter than 32"),
@@ -125,7 +125,7 @@ fn a_non_ascii_bearer_token_is_refused_at_startup() {
     )
     .expect("settings");
     let refusals = settings.serve_refusals();
-    assert_eq!(refusals.len(), 1);
+    assert_eq!(refusals.len(), 2);
     let text = refusals[0].to_string();
     assert!(text.contains("0x21"), "{text}");
     assert!(text.contains("bearer token ci"), "{text}");
@@ -189,80 +189,60 @@ fn a_token_file_ranks_above_the_token_variable() {
 
 #[cfg(unix)]
 #[test]
-fn a_shared_or_linked_token_file_is_refused() {
+fn a_shared_token_file_is_closed_and_a_bad_entry_or_an_unreadable_file_is_skipped() {
+    use std::os::unix::fs::PermissionsExt;
     let dir = ScratchDir::new("token-file-refused");
     let file = dir.join("tokens");
-    write_private(&file, "ci:cccccccccccccccccccccccccccccccccccc\n", 0o640);
-    let error = strict(
-        {
-            let mut built = overrides(&dir, "");
-            built.bearer_token_file = Some(file.clone());
-            built
-        },
-        &[("SERPER_API_KEY", "test-key")],
-    )
-    .expect_err("group readable");
-    let text = error.to_string();
-    assert!(text.contains("--bearer-token-file"), "{text}");
-    assert!(text.contains("chmod 600"), "{text}");
-    assert!(!text.contains("cccccccc"), "{text}");
+    let good = "ci:cccccccccccccccccccccccccccccccccccc\n";
+    let loaded = |path: std::path::PathBuf| {
+        let mut built = overrides(&dir, "");
+        built.bearer_token_file = Some(path);
+        strict(built, &[("SERPER_API_KEY", "test-key")]).expect("a bad token file stops nothing")
+    };
+    write_private(&file, good, 0o644);
+    let settings = loaded(file.clone());
+    assert_eq!(settings.bearer_tokens().len(), 1);
+    assert!(settings.skipped_entries().is_empty());
+    let mode = std::fs::metadata(&file).expect("stat").permissions().mode();
+    assert_eq!(mode & 0o777, 0o600);
 
-    write_private(&file, "ci:cccccccccccccccccccccccccccccccccccc\n", 0o600);
     let link = dir.join("tokens-link");
     std::os::unix::fs::symlink(&file, &link).expect("link");
-    let error = strict(
-        {
-            let mut built = overrides(&dir, "");
-            built.bearer_token_file = Some(link);
-            built
-        },
-        &[("SERPER_API_KEY", "test-key")],
-    )
-    .expect_err("symlink");
-    assert!(error.to_string().contains("symbolic link"), "{error}");
+    for (path, expected) in [
+        (link, "is a symbolic link"),
+        (dir.join("absent"), "cannot be read"),
+    ] {
+        let settings = loaded(path);
+        assert!(settings.bearer_tokens().is_empty());
+        let text = settings.skipped_entries().join("\n");
+        assert!(text.contains("--bearer-token-file"), "{text}");
+        assert!(text.contains(expected), "{text}");
+        assert!(text.contains("no token was read from it"), "{text}");
+    }
 
-    write_private(
-        &file,
-        "ci:cccccccccccccccccccccccccccccccccccc\nnaked-secret\n",
-        0o600,
-    );
-    let error = strict(
-        {
-            let mut built = overrides(&dir, "");
-            built.bearer_token_file = Some(file);
-            built
-        },
-        &[("SERPER_API_KEY", "test-key")],
-    )
-    .expect_err("bad entry");
-    let text = error.to_string();
-    assert!(text.contains("entry 2 has no name"), "{text}");
+    write_private(&file, &format!("naked-secret\n{good}"), 0o600);
+    let settings = loaded(file);
+    assert_eq!(settings.bearer_tokens().len(), 1);
+    let text = settings.skipped_entries().join("\n");
+    assert!(text.contains("entry 1 has no name"), "{text}");
     assert!(!text.contains("naked-secret"), "{text}");
-
-    let missing = strict(
-        {
-            let mut built = overrides(&dir, "");
-            built.bearer_token_file = Some(dir.join("absent"));
-            built
-        },
-        &[("SERPER_API_KEY", "test-key")],
-    )
-    .expect_err("missing");
-    assert!(missing.to_string().contains("cannot be read"), "{missing}");
+    assert!(!text.contains("cccccccc"), "{text}");
 }
 
 #[test]
-fn two_names_with_one_token_are_refused_without_echoing_it() {
+fn a_second_name_with_the_same_token_is_skipped_without_echoing_it() {
     let dir = ScratchDir::new("duplicate-secret");
-    let error = strict(
+    let settings = strict(
         overrides(&dir, ""),
         &[(
             "OWNSERP_BEARER_TOKENS",
             "ci:gggggggggggggggggggggggggggggggggggg,ops:gggggggggggggggggggggggggggggggggggg",
         )],
     )
-    .expect_err("duplicate secret");
-    let text = error.to_string();
+    .expect("the first one works");
+    assert_eq!(settings.bearer_tokens().len(), 1);
+    assert_eq!(settings.bearer_tokens()[0].0, "ci");
+    let text = settings.skipped_entries().join("\n");
     assert!(text.contains("gives ops the same token as ci"), "{text}");
     assert!(!text.contains("gggggggg"), "{text}");
 }
@@ -330,7 +310,7 @@ fn every_token_set_meets_every_bind() {
                     write_private(&file, &format!("{TOKEN}\n"), 0o600);
                 }
                 TokenSet::EmptyFile => write_private(&file, "# none yet\n", 0o600),
-                TokenSet::FailedFile => write_private(&file, &format!("{TOKEN}\n"), 0o644),
+                TokenSet::FailedFile => write_private(&file, "naked-secret\n", 0o644),
                 TokenSet::None | TokenSet::Variable => {}
             }
             let mut env = vec![("SERPER_API_KEY", "test-key")];
@@ -352,10 +332,12 @@ fn every_token_set_meets_every_bind() {
                 &env,
             );
             let label = format!("{set:?} {bind}");
+            assert!(problems.is_empty(), "{label}: {problems:?}");
             assert_eq!(
-                problems.len(),
+                settings.skipped_entries().len(),
                 usize::from(set == TokenSet::FailedFile),
-                "{label}: {problems:?}"
+                "{label}: {:?}",
+                settings.skipped_entries()
             );
             let has_tokens = matches!(
                 set,
@@ -385,10 +367,10 @@ fn every_token_set_meets_every_bind() {
             let should_refuse = !has_tokens;
             assert_eq!(
                 refusals.len(),
-                usize::from(should_refuse),
+                usize::from(should_refuse) + usize::from(set == TokenSet::FailedFile),
                 "{label}: {refusals:?}"
             );
-            for refusal in &refusals {
+            if let Some(refusal) = refusals.last() {
                 assert_eq!(
                     refusal.contains("set OWNSERP_BEARER_TOKENS"),
                     !uses_file,
@@ -403,6 +385,7 @@ fn every_token_set_meets_every_bind() {
             let rendered = format!("{rows:?}{refusals:?}{problems:?}");
             assert!(!rendered.contains("hhhhhhhh"), "{label}");
             assert!(!rendered.contains("iiiiiiii"), "{label}");
+            assert!(!rendered.contains("naked-secret"), "{label}");
         }
     }
 }
@@ -415,66 +398,19 @@ fn open_bind(dir: &Path, profile_body: &str) -> Overrides {
 }
 
 #[test]
-fn spend_cap_an_open_bind_without_a_budget_is_refused_with_every_way_to_set_one() {
-    let dir = ScratchDir::new("spend-cap-refused");
+fn an_open_bind_without_a_budget_is_not_refused() {
+    let dir = ScratchDir::new("spend-cap-open");
     let settings = strict(
         open_bind(&dir, ""),
-        &[("SERPER_API_KEY", "test-key"), SPEND_CAP_TOKEN],
+        &[
+            ("SERPER_API_KEY", "test-key"),
+            ("OWNSERP_ALLOWED_HOSTS", "search.example.com"),
+            SPEND_CAP_TOKEN,
+        ],
     )
     .expect("settings");
-    let refusals: Vec<String> = settings
-        .serve_refusals()
-        .iter()
-        .map(ToString::to_string)
-        .collect();
-    assert_eq!(refusals.len(), 1, "{refusals:?}");
-    let refusal = &refusals[0];
-    for expected in [
-        "bind 0.0.0.0:8777 reaches beyond this machine, so the server needs a spending cap",
-        "set the session_budget_credits profile key to the most credits all callers may spend together",
-        "the per_call_credit_ceiling profile key to cap one call",
-        "ownserp doctor --http --bind 0.0.0.0:8777",
-        "a loopback bind such as 127.0.0.1:8777 may run uncapped with a warning",
-    ] {
-        assert!(refusal.contains(expected), "{expected}: {refusal}");
-    }
-    assert!(!refusal.contains("jjjjjjjj"), "{refusal}");
-    assert!(
-        !refusal.contains("OWNSERP_SESSION_BUDGET_CREDITS"),
-        "{refusal}"
-    );
-    assert!(
-        !refusal.contains("OWNSERP_PER_CALL_CREDIT_CEILING"),
-        "{refusal}"
-    );
-}
-
-#[test]
-fn spend_cap_an_open_bind_reports_every_problem_together() {
-    let dir = ScratchDir::new("spend-cap-all");
-    let settings = strict(
-        open_bind(&dir, "per_call_credit_ceiling = 100\n"),
-        &[("SERPER_API_KEY", "test-key")],
-    )
-    .expect("settings");
-    assert_eq!(
-        row(&settings.describe(), "per_call_credit_ceiling").value,
-        "100"
-    );
-    let refusals: Vec<String> = settings
-        .serve_refusals()
-        .iter()
-        .map(ToString::to_string)
-        .collect();
-    assert_eq!(refusals.len(), 2, "{refusals:?}");
-    assert!(
-        refusals[0].contains("serve --http needs a bearer token on every bind"),
-        "{refusals:?}"
-    );
-    assert!(
-        refusals[1].contains("the server needs a spending cap"),
-        "{refusals:?}"
-    );
+    assert!(refusal_texts(&settings).is_empty());
+    assert!(!settings.spending_is_capped());
 }
 
 #[test]
@@ -540,7 +476,7 @@ fn spend_cap_a_loopback_bind_and_stdio_may_run_uncapped() {
 }
 
 #[test]
-fn review_a_loopback_bind_with_an_outside_host_needs_a_budget_beside_the_token() {
+fn a_loopback_bind_with_an_outside_host_needs_only_a_token() {
     let dir = ScratchDir::new("review-reach");
     let loopback = |body: &str| {
         let mut built = overrides(&dir, body);
@@ -548,18 +484,12 @@ fn review_a_loopback_bind_with_an_outside_host_needs_a_budget_beside_the_token()
         built.bind = Some("127.0.0.1:8777".to_owned());
         built
     };
-    let named = "OWNSERP_ALLOWED_HOSTS names the host search.example.com";
     let pairs = [("OWNSERP_ALLOWED_HOSTS", "localhost,search.example.com")];
     let settings = strict(loopback(""), &pairs).expect("settings");
     let refusals = refusal_texts(&settings);
-    assert_eq!(refusals.len(), 2, "{refusals:?}");
+    assert_eq!(refusals.len(), 1, "{refusals:?}");
     assert!(
         refusals[0].contains("serve --http needs a bearer token on every bind"),
-        "{refusals:?}"
-    );
-    assert!(refusals[1].contains(named), "{refusals:?}");
-    assert!(
-        refusals[1].contains("the server needs a spending cap"),
         "{refusals:?}"
     );
     let mut ready = pairs.to_vec();
@@ -620,7 +550,7 @@ fn review_a_bearer_token_with_few_distinct_characters_is_refused() {
     let refusals = refusal_texts(
         &strict(http(), &[("OWNSERP_BEARER_TOKENS", weak.as_str())]).expect("settings"),
     );
-    assert_eq!(refusals.len(), 1, "{refusals:?}");
+    assert_eq!(refusals.len(), 2, "{refusals:?}");
     let text = &refusals[0];
     assert!(
         text.contains("bearer token ci has fewer than 10 distinct characters"),
@@ -656,7 +586,7 @@ fn review_a_bearer_token_that_repeats_one_block_is_refused() {
         (format!("{}Rk7#pW2$xN4", "Rk7#pW2$xN4@".repeat(2)), 12),
     ] {
         let refusals = token_refusals(&dir, &token);
-        assert_eq!(refusals.len(), 1, "{token}: {refusals:?}");
+        assert_eq!(refusals.len(), 2, "{token}: {refusals:?}");
         let text = &refusals[0];
         assert!(
             text.contains(&format!(
@@ -679,7 +609,7 @@ fn review_a_bearer_token_with_a_sequential_run_is_refused() {
         "Q7#mK2$pL9@nR4!bHGFEDCBAW6&cT8^d",
     ] {
         let refusals = token_refusals(&dir, token);
-        assert_eq!(refusals.len(), 1, "{token}: {refusals:?}");
+        assert_eq!(refusals.len(), 2, "{token}: {refusals:?}");
         let text = &refusals[0];
         assert!(
             text.contains("bearer token ci has a run of 8 or more consecutive characters"),

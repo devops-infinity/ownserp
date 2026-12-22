@@ -102,7 +102,7 @@ fn the_store_file_is_owner_only_and_a_new_folder_is_private() {
 
 #[cfg(unix)]
 #[test]
-fn a_symlinked_shared_or_exposed_store_is_refused() {
+fn a_symlinked_store_is_refused_and_a_shared_one_is_closed_with_its_folder() {
     use std::os::unix::fs::{PermissionsExt, symlink};
     let scratch = ScratchDir::new("store-refusals");
     let path = store_in(&scratch);
@@ -112,17 +112,18 @@ fn a_symlinked_shared_or_exposed_store_is_refused() {
     let error = TokenStore::load(&link).expect_err("a link is refused");
     assert!(error.to_string().contains("is a symbolic link"), "{error}");
     std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o640)).expect("chmod");
-    let error = TokenStore::load(&path).expect_err("a shared file is refused");
-    assert!(error.to_string().contains("chmod 600"), "{error}");
-    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).expect("chmod");
+    let store = TokenStore::load(&path).expect("a shared file is closed and read");
+    assert_eq!(store.tokens().len(), 1);
+    let mode = std::fs::metadata(&path).expect("stat").permissions().mode();
+    assert_eq!(mode & 0o777, 0o600);
     let folder = path.parent().expect("folder");
     std::fs::set_permissions(folder, std::fs::Permissions::from_mode(0o777)).expect("chmod");
-    let error = TokenStore::load(&path).expect_err("a writable folder is refused");
-    assert!(error.to_string().contains("chmod 700"), "{error}");
-    let error = create_token(&path, "ops", None, NOW, &[]).expect_err("no write either");
-    assert!(error.to_string().contains("chmod 700"), "{error}");
-    std::fs::set_permissions(folder, std::fs::Permissions::from_mode(0o700)).expect("chmod");
     assert_eq!(TokenStore::load(&path).expect("load").tokens().len(), 1);
+    let mode = std::fs::metadata(folder)
+        .expect("stat")
+        .permissions()
+        .mode();
+    assert_eq!(mode & 0o777, 0o755);
 }
 
 #[test]
@@ -159,8 +160,12 @@ fn names_must_be_valid_and_unique_across_the_store_and_the_static_sources() {
     }
     let store = TokenStore::load(&path).expect("load");
     assert_eq!(store.tokens().len(), 1);
-    assert_eq!(store.name_clash(["deploy", "ci"]), Some("ci".to_owned()));
-    assert_eq!(store.name_clash(["deploy"]), None);
+    let mut store = store;
+    store.skip_static_names(&path, &["deploy".to_owned()]);
+    assert_eq!(store.skipped().count(), 0);
+    store.skip_static_names(&path, &["deploy".to_owned(), "ci".to_owned()]);
+    assert_eq!(store.skipped().count(), 1);
+    assert!(store.find("ci").is_none());
 }
 
 #[test]
@@ -260,7 +265,7 @@ fn verification_accepts_active_tokens_and_refuses_revoked_expired_and_unknown_on
 }
 
 #[test]
-fn a_malformed_store_is_refused_with_its_reason() {
+fn a_bad_entry_is_skipped_with_its_reason_and_the_good_one_works() {
     let path = Path::new("/store/tokens.json");
     let entry = |id: &str, name: &str, hash: &str, created: &str| {
         format!(
@@ -276,28 +281,39 @@ fn a_malformed_store_is_refused_with_its_reason() {
         )
     };
     assert_eq!(parse(&good, 1).expect("good").tokens().len(), 1);
-    for (tokens, version, expected) in [
-        (good.clone(), 2, "is version 2"),
-        (format!("{good},{good}"), 1, "holds the id 0a1b2c3d twice"),
+    let error = parse(&good, 2).expect_err("a newer store");
+    assert!(error.to_string().contains("is version 2"), "{error}");
+    let ops = entry("1a1b2c3d", "ops", &hash, "2027-01-15T08:00:00Z");
+    for (tokens, expected) in [
+        (good.clone(), "repeats the id 0a1b2c3d"),
+        (
+            entry("2a1b2c3d", "ci", &hash, "2027-01-15T08:00:00Z"),
+            "repeats the name ci",
+        ),
+        ("{\"secret-looking\": 5}".to_owned(), "is not a token entry"),
         (
             entry("0A1B2C3D", "ci", &hash, "2027-01-15T08:00:00Z"),
-            1,
             "8 lowercase hex",
         ),
         (
             entry("0a1b2c3d", "CI", &hash, "2027-01-15T08:00:00Z"),
-            1,
             "a-z, 0-9",
         ),
         (
             entry("0a1b2c3d", "ci", &"A".repeat(64), "2027-01-15T08:00:00Z"),
-            1,
             "64 lowercase hex",
         ),
-        (entry("0a1b2c3d", "ci", &hash, "yesterday"), 1, "createdAt"),
+        (entry("0a1b2c3d", "ci", &hash, "yesterday"), "createdAt"),
     ] {
-        let error = parse(&tokens, version).expect_err("refused");
-        assert!(error.to_string().contains(expected), "{expected}: {error}");
+        let store = parse(&format!("{good},{tokens},{ops}"), 1).expect("the good ones load");
+        let names: Vec<&str> = store.tokens().iter().map(StoredToken::name).collect();
+        assert_eq!(names, ["ci", "ops"], "{expected}");
+        let skipped: Vec<&str> = store.skipped().collect();
+        assert_eq!(skipped.len(), 1, "{expected}: {skipped:?}");
+        assert!(skipped[0].contains(expected), "{expected}: {skipped:?}");
+        assert!(skipped[0].contains("entry 2"), "{skipped:?}");
+        assert!(!skipped[0].contains(&hash), "{skipped:?}");
+        assert!(!skipped[0].contains("secret-looking"), "{skipped:?}");
     }
     let error = file::parse_for_test(path, "{\"version\":1}").expect_err("no tokens");
     assert!(
@@ -372,7 +388,7 @@ fn a_live_store_sees_a_revocation_within_one_second_and_keeps_the_last_good_copy
 }
 
 #[test]
-fn a_live_store_refuses_a_reload_whose_name_clashes_with_a_static_token() {
+fn a_store_token_whose_name_a_static_token_has_is_skipped_and_the_others_stay_live() {
     let scratch = ScratchDir::new("store-live-clash");
     let path = store_in(&scratch);
     create(&path, "ci", None);
@@ -386,8 +402,55 @@ fn a_live_store_refuses_a_reload_whose_name_clashes_with_a_static_token() {
             .tokens()
             .len(),
         1,
-        "the clashing copy is not loaded"
+        "the clashing token is skipped"
     );
+    revoke_token(&path, "ci", NOW).expect("revoke");
+    let view = live.current(start + Duration::from_secs(2));
+    assert!(!view.reload_failing, "a clash never blocks a later change");
+    assert_eq!(view.usable_store_tokens, 0);
+}
+
+#[test]
+fn a_repeated_entry_never_lets_a_revoked_or_removed_token_in() {
+    let scratch = ScratchDir::new("store-repeated");
+    let path = store_in(&scratch);
+    let first = create(&path, "ci", None);
+    let text = std::fs::read_to_string(&path).expect("store");
+    revoke_token(&path, "ci", NOW).expect("revoke");
+    let mut revoked: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&path).expect("store")).expect("json");
+    let mut both: serde_json::Value = serde_json::from_str(&text).expect("json");
+    let mut twin = both["tokens"][0].clone();
+    twin["id"] = "0a1b2c3d".into();
+    let copies = revoked["tokens"].as_array_mut().expect("tokens");
+    let entries = both["tokens"].as_array_mut().expect("tokens");
+    entries.append(copies);
+    entries.push(twin);
+    std::fs::write(&path, both.to_string()).expect("a merged file");
+    let store = TokenStore::load(&path).expect("load");
+    assert_eq!(store.tokens().len(), 1);
+    assert_eq!(store.skipped().count(), 2);
+    assert!(
+        matches!(
+            store.verify(&secret_of(&first), NOW),
+            StoreVerdict::Refused {
+                status: TokenStatus::Revoked,
+                ..
+            }
+        ),
+        "the revoked copy wins"
+    );
+    create(&path, "ops", None);
+    let kept = TokenStore::load(&path).expect("load");
+    assert_eq!(
+        kept.skipped().count(),
+        2,
+        "a write keeps the skipped entries"
+    );
+    remove_token(&path, "ci").expect("remove").expect("found");
+    let left = TokenStore::load(&path).expect("load");
+    assert!(left.find("ci").is_none(), "no twin takes its place");
+    assert_eq!((left.tokens().len(), left.skipped().count()), (1, 0));
 }
 
 #[test]
@@ -596,17 +659,28 @@ fn a_create_that_would_cross_the_size_cap_writes_nothing() {
 
 #[cfg(unix)]
 #[test]
-fn the_first_write_into_a_folder_others_can_write_is_refused() {
+fn the_first_write_into_a_folder_others_can_write_closes_the_folder() {
     use std::os::unix::fs::PermissionsExt;
     let scratch = ScratchDir::new("store-first-write");
     let path = store_in(&scratch);
     let folder = path.parent().expect("folder").to_path_buf();
     std::fs::create_dir_all(&folder).expect("folder");
     std::fs::set_permissions(&folder, std::fs::Permissions::from_mode(0o777)).expect("chmod");
-    let error = create_token(&path, "ci", None, NOW, &[]).expect_err("an exposed folder");
-    assert!(error.to_string().contains("chmod 700"), "{error}");
-    assert!(!path.exists(), "nothing was written");
-    std::fs::set_permissions(&folder, std::fs::Permissions::from_mode(0o700)).expect("chmod");
+    create(&path, "ci", None);
+    let mode = std::fs::metadata(&folder)
+        .expect("stat")
+        .permissions()
+        .mode();
+    assert_eq!(mode & 0o777, 0o755);
+    let foreign = Path::new("/tmp/ownserp-test-never-written.json");
+    let shared = std::fs::metadata("/tmp").expect("stat");
+    let is_foreign =
+        std::os::unix::fs::MetadataExt::uid(&shared) != crate::file_safety::effective_uid();
+    if is_foreign && crate::file_safety::writable_by_others(&shared) {
+        let error = create_token(foreign, "ci", None, NOW, &[]).expect_err("another owner");
+        assert!(error.to_string().contains("chmod 700"), "{error}");
+        assert!(!foreign.exists(), "nothing was written");
+    }
 }
 
 #[test]
@@ -622,8 +696,13 @@ fn a_name_shaped_like_an_id_is_refused_and_an_exact_id_wins_a_lookup() {
             r#"{{"version":1,"tokens":[{{"id":"0a1b2c3d","name":"{first_name}","hash":"{hash}","createdAt":"2027-01-15T08:00:00Z","expiresAt":null,"revokedAt":null}},{{"id":"9f8e7d6c","name":"second","hash":"{hash}","createdAt":"2027-01-15T08:00:00Z","expiresAt":null,"revokedAt":null}}]}}"#
         )
     };
-    let error = file::parse_for_test(&path, &raw("9f8e7d6c")).expect_err("id-shaped name");
-    assert!(error.to_string().contains("shape of a token id"), "{error}");
+    let skipping = file::parse_for_test(&path, &raw("9f8e7d6c")).expect("the good entry loads");
+    assert_eq!(skipping.tokens().len(), 1);
+    assert!(
+        skipping
+            .skipped()
+            .all(|reason| reason.contains("shape of a token id"))
+    );
     let store = file::parse_for_test(&path, &raw("first")).expect("parse");
     assert_eq!(
         store.find("9f8e7d6c").map(StoredToken::name),
@@ -771,16 +850,19 @@ fn a_permission_change_on_a_healthy_store_or_its_folder_is_noticed() {
         std::thread::sleep(Duration::from_millis(50));
         std::fs::set_permissions(target, std::fs::Permissions::from_mode(mode)).expect("chmod");
     };
-    for (step, target, open_mode, private_mode) in
-        [(1, &path, 0o644, 0o600), (3, &folder, 0o777, 0o700)]
-    {
-        chmod(target, open_mode);
-        let exposed = live.current(start + Duration::from_secs(step));
-        assert!(exposed.reload_failing, "{open_mode:o}");
-        chmod(target, private_mode);
-        let healed = live.current(start + Duration::from_secs(step + 1));
-        assert!(!healed.reload_failing, "{private_mode:o}");
-    }
+    chmod(&path, 0o644);
+    let closed = live.current(start + Duration::from_secs(1));
+    assert!(!closed.reload_failing);
+    let mode = std::fs::metadata(&path).expect("stat").permissions().mode();
+    assert_eq!(mode & 0o777, 0o600, "the reload closes the file");
+    chmod(&folder, 0o777);
+    let closed = live.current(start + Duration::from_secs(3));
+    assert!(!closed.reload_failing);
+    let mode = std::fs::metadata(&folder)
+        .expect("stat")
+        .permissions()
+        .mode();
+    assert_eq!(mode & 0o777, 0o755, "the reload closes the folder");
 }
 
 #[test]

@@ -1,16 +1,19 @@
+use std::collections::BTreeMap;
 use std::fs::File;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Duration;
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
 
 use super::files::{
-    MODEL_FILES, MODEL_REPOSITORY_URL, MODEL_REVISION, ModelFile, PassageModelFileReport,
-    download_client, sync_files,
+    DOWNLOAD_SILENCE, MODEL_FILES, MODEL_REPOSITORY_URL, MODEL_REVISION, ModelFile,
+    PassageModelFileReport, download_client, sync_files,
 };
 use super::{Fallback, PassageModelState};
 use crate::error::{Error, Result, io};
 use crate::file_safety::{create_private_dir, create_private_file, open_private_read_write};
 use crate::fs_read::read_capped_text;
+use crate::sync::lock;
 use crate::text::{self, MESSAGE_CHARS};
 use crate::utc::{parse_rfc3339, rfc3339, unix_now};
 
@@ -20,7 +23,10 @@ const MAX_FAILURE_BYTES: u64 = 4 * 1024;
 const RETRY_AFTER_SECS: u64 = 600;
 const LOCK_POLL: Duration = Duration::from_millis(500);
 
-static RUNS_HERE: AtomicBool = AtomicBool::new(false);
+static RUNNING_HERE: AtomicUsize = AtomicUsize::new(0);
+// A full disk also refuses the failure file, so the failure is kept here until the file takes it.
+static UNRECORDED_FAILURES: Mutex<BTreeMap<PathBuf, (Instant, String)>> =
+    Mutex::new(BTreeMap::new());
 
 /// What the download of the passage model is doing, in this process or another one.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -57,7 +63,7 @@ pub fn passage_model_download(directory: &Path) -> PassageModelDownload {
 /// Whether this process started a download in the background and it has not ended, as after the runtime that ran it stopped.
 #[must_use]
 pub fn passage_model_download_is_unfinished() -> bool {
-    RUNS_HERE.load(Ordering::Acquire)
+    RUNNING_HERE.load(Ordering::Acquire) > 0
 }
 
 fn last_failure(directory: &Path) -> Option<PassageModelDownload> {
@@ -72,11 +78,17 @@ fn last_failure(directory: &Path) -> Option<PassageModelDownload> {
 }
 
 fn failed_lately(directory: &Path) -> Option<String> {
+    let unrecorded = lock(&UNRECORDED_FAILURES).get(directory).cloned();
+    if let Some((failed_at, reason)) = unrecorded {
+        return (failed_at.elapsed().as_secs() < RETRY_AFTER_SECS).then_some(reason);
+    }
     let PassageModelDownload::Failed { failed_at, reason } = last_failure(directory)? else {
         return None;
     };
-    let retry_at = parse_rfc3339(&failed_at)?.saturating_add(RETRY_AFTER_SECS);
-    (unix_now() < retry_at).then_some(reason)
+    let failed_at = parse_rfc3339(&failed_at)?;
+    let now = unix_now();
+    // A time in the future comes from a clock that was set back since, and says nothing about now.
+    (failed_at <= now && now < failed_at.saturating_add(RETRY_AFTER_SECS)).then_some(reason)
 }
 
 fn failure_text(error: &Error) -> String {
@@ -101,8 +113,16 @@ fn record_outcome<T>(directory: &Path, outcome: &Result<T>) {
                 .and_then(|mut file| std::io::Write::write_all(&mut file, line.as_bytes()))
         }
     };
+    let mut unrecorded = lock(&UNRECORDED_FAILURES);
+    unrecorded.remove(directory);
     if let Err(error) = recorded {
         tracing::warn!(%error, "the outcome of the passage model download was not recorded");
+        if let Err(failure) = outcome {
+            unrecorded.insert(
+                directory.to_path_buf(),
+                (Instant::now(), failure_text(failure)),
+            );
+        }
     }
 }
 
@@ -150,14 +170,14 @@ pub(super) struct Source {
 impl Source {
     fn pinned() -> Result<Self> {
         Ok(Self {
-            client: download_client()?,
+            client: download_client(DOWNLOAD_SILENCE)?,
             base_url: format!("{MODEL_REPOSITORY_URL}/{MODEL_REVISION}"),
             files: MODEL_FILES.to_vec(),
             revision: MODEL_REVISION,
         })
     }
 
-    async fn sync(
+    pub(super) async fn sync(
         &self,
         directory: &Path,
         starting: impl Fn(&PassageModelFileReport),
@@ -190,10 +210,7 @@ pub async fn sync_passage_model(
 /// Starts the download that `fallback` calls for in the background, and returns what the caller of research is told.
 pub(crate) fn repaired(fallback: Fallback, directory: Option<PathBuf>) -> Fallback {
     match directory {
-        Some(directory) if needs_download(&fallback) => match Source::pinned() {
-            Ok(source) => start(source, directory),
-            Err(error) => Fallback::DownloadFailed(failure_text(&error)),
-        },
+        Some(directory) if needs_download(&fallback) => start(Source::pinned, directory),
         _ => fallback,
     }
 }
@@ -210,7 +227,10 @@ const fn needs_download(fallback: &Fallback) -> bool {
     )
 }
 
-pub(super) fn start(source: Source, directory: PathBuf) -> Fallback {
+pub(super) fn start(
+    source: impl FnOnce() -> Result<Source> + Send + 'static,
+    directory: PathBuf,
+) -> Fallback {
     if let Some(reason) = failed_lately(&directory) {
         return Fallback::DownloadFailed(reason);
     }
@@ -219,10 +239,18 @@ pub(super) fn start(source: Source, directory: PathBuf) -> Fallback {
         Ok(None) => return Fallback::Downloading,
         Err(error) => return Fallback::DownloadFailed(error.to_string()),
     };
-    RUNS_HERE.store(true, Ordering::Release);
+    RUNNING_HERE.fetch_add(1, Ordering::AcqRel);
     tokio::spawn(async move {
         let _lock = lock;
-        match source.sync(&directory, |_| {}).await {
+        let outcome = match source() {
+            Ok(source) => source.sync(&directory, |_| {}).await,
+            Err(error) => {
+                let refused = Err(error);
+                record_outcome(&directory, &refused);
+                refused
+            }
+        };
+        match outcome {
             Ok(_) => {
                 tracing::info!("the passage model is installed, and research uses it from now on")
             }
@@ -231,7 +259,7 @@ pub(super) fn start(source: Source, directory: PathBuf) -> Fallback {
                 "the passage model could not be downloaded, so research picks passages by word match and tries again later"
             ),
         }
-        RUNS_HERE.store(false, Ordering::Release);
+        RUNNING_HERE.fetch_sub(1, Ordering::AcqRel);
     });
     Fallback::Downloading
 }

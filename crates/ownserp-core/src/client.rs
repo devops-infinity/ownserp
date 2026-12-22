@@ -2,9 +2,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use reqwest::Response;
-use reqwest::header::{CONTENT_TYPE, HeaderValue};
+use reqwest::header::CONTENT_TYPE;
 use rustls::pki_types::CertificateDer;
-use secrecy::{ExposeSecret, SecretString};
+use secrecy::ExposeSecret;
 use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
 use url::Url;
@@ -13,6 +13,7 @@ use crate::capped_body::{CappedBody, read_body_capped};
 use crate::config::Settings;
 use crate::cost::{Endpoint, Host};
 use crate::error::{CALLING_SERPER, Error, READING_SERPER, Result};
+use crate::live_key::{ApiKey, LiveKey};
 use crate::projection::sanitize_value;
 use crate::text::{self, MESSAGE_CHARS};
 
@@ -79,8 +80,7 @@ enum Unsent {
 #[derive(Clone)]
 pub struct SerperClient {
     http: reqwest::Client,
-    api_key: Option<SecretString>,
-    api_key_header: Option<HeaderValue>,
+    key: Arc<LiveKey>,
     base_override: Option<Arc<str>>,
     should_send_key: bool,
     request_timeout_secs: u64,
@@ -92,7 +92,7 @@ impl std::fmt::Debug for SerperClient {
             .debug_struct("SerperClient")
             .field(
                 "api_key",
-                &if self.api_key.is_some() {
+                &if self.key.current().is_some() {
                     "<set>"
                 } else {
                     "<unset>"
@@ -109,17 +109,14 @@ impl SerperClient {
     /// Builds a client from the API key and the request timeout in the settings.
     pub fn new(settings: &Settings) -> Result<Self> {
         let http = outbound_client(
-            Duration::from_secs(settings.request_timeout_secs()),
+            AnswerLimit::Total(Duration::from_secs(settings.request_timeout_secs())),
             Duration::from_secs(CONNECT_TIMEOUT_SECS),
             reqwest::redirect::Policy::none(),
             "building the HTTP client",
         )?;
-        let api_key = settings.api_key().cloned();
-        let api_key_header = api_key.as_ref().map(key_header).transpose()?;
         Ok(Self {
             http,
-            api_key,
-            api_key_header,
+            key: Arc::new(LiveKey::from_settings(settings)?),
             base_override: None,
             should_send_key: true,
             request_timeout_secs: settings.request_timeout_secs(),
@@ -176,14 +173,14 @@ impl SerperClient {
             context: "encoding the request body",
             source: error,
         })?;
-        self.send_with_retry(cancellation, false, || {
+        self.send_with_retry(cancellation, false, |key| {
             let request = self
                 .http
                 .post(&url)
                 .timeout(timeout)
                 .header(CONTENT_TYPE, "application/json")
                 .body(bytes.clone());
-            self.with_key(request)
+            with_key(request, key)
         })
         .await
     }
@@ -209,37 +206,30 @@ impl SerperClient {
         }
         let requires_key = endpoint.requires_key();
         let timeout = self.timeout_for(endpoint);
-        self.send_with_retry(cancellation, true, || {
+        self.send_with_retry(cancellation, true, |key| {
             let request = self.http.get(url.clone()).timeout(timeout);
-            if requires_key {
-                self.with_key(request)
-            } else {
-                request
-            }
+            with_key(request, key.filter(|_| requires_key))
         })
         .await
     }
 
-    fn attached_key(&self) -> Option<&HeaderValue> {
-        self.api_key_header
-            .as_ref()
-            .filter(|_| self.should_send_key)
+    fn attached_key(&self) -> Option<Arc<ApiKey>> {
+        self.key.current().filter(|_| self.should_send_key)
     }
 
-    fn with_key(&self, request: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
-        match self.attached_key() {
-            Some(header) => request.header(API_KEY_HEADER, header.clone()),
-            None => request,
+    async fn replacement_for(&self, refused: Option<&ApiKey>) -> Option<Arc<ApiKey>> {
+        if !self.should_send_key {
+            return None;
         }
+        self.key.replacement_for(refused).await
+    }
+
+    pub(crate) async fn require_key(&self) -> Result<()> {
+        self.key.require().await
     }
 
     pub(crate) fn scrub_key(&self, text: &str) -> String {
-        match &self.api_key {
-            Some(api_key) if !api_key.expose_secret().is_empty() => {
-                text.replace(api_key.expose_secret(), SCRUBBED_KEY)
-            }
-            _ => text.to_owned(),
-        }
+        scrubbed(self.key.current().as_deref(), text)
     }
 
     pub(crate) fn default_timeout(&self) -> Duration {
@@ -275,14 +265,39 @@ impl SerperClient {
 
     /// Asks Serper for the account and its credit balance.
     pub async fn account_probe(&self, cancellation: &CancellationToken) -> AccountProbe {
-        let Some(api_key) = self.attached_key() else {
+        let first = match self.attached_key() {
+            Some(key) => Some(key),
+            None => self.replacement_for(None).await,
+        };
+        let Some(key) = first else {
             return AccountProbe::NoKey;
         };
+        let answer = self.account_probe_with(&key, cancellation).await;
+        if !matches!(
+            answer,
+            AccountProbe::Answered {
+                status: 401 | 403,
+                ..
+            }
+        ) {
+            return answer;
+        }
+        match self.replacement_for(Some(&key)).await {
+            Some(newer) => self.account_probe_with(&newer, cancellation).await,
+            None => answer,
+        }
+    }
+
+    async fn account_probe_with(
+        &self,
+        key: &ApiKey,
+        cancellation: &CancellationToken,
+    ) -> AccountProbe {
         let url = format!("{}{ACCOUNT_PATH}", self.base_for(Host::Google));
         let request = self
             .http
             .get(&url)
-            .header(API_KEY_HEADER, api_key.clone())
+            .header(API_KEY_HEADER, key.header.clone())
             .timeout(Duration::from_secs(HEALTH_TIMEOUT_SECS));
         let response = match probe(request, cancellation, "account").await {
             Ok(response) => response,
@@ -315,17 +330,28 @@ impl SerperClient {
         build_request: F,
     ) -> Result<Value>
     where
-        F: Fn() -> reqwest::RequestBuilder,
+        F: Fn(Option<&ApiKey>) -> reqwest::RequestBuilder,
     {
         let mut attempt = 0u32;
+        let mut key = self.attached_key();
+        let mut has_new_key = false;
         loop {
             attempt = attempt.saturating_add(1);
             let sent = tokio::select! {
-                result = build_request().send() => result,
+                result = build_request(key.as_deref()).send() => result,
                 () = cancellation.cancelled() => return Err(Error::Cancelled),
             };
             match sent {
                 Ok(response) => {
+                    // Serper refuses a bad key before it does any work, so the second send costs nothing extra.
+                    if matches!(response.status().as_u16(), 401 | 403)
+                        && !has_new_key
+                        && let Some(newer) = self.replacement_for(key.as_deref()).await
+                    {
+                        has_new_key = true;
+                        key = Some(newer);
+                        continue;
+                    }
                     if should_retry_server_errors
                         && retryable_status(response.status().as_u16())
                         && attempt < MAX_ATTEMPTS
@@ -334,7 +360,7 @@ impl SerperClient {
                         continue;
                     }
                     return tokio::select! {
-                        result = read_response(response, |text| self.scrub_key(text)) => result,
+                        result = read_response(response, |text| scrubbed(key.as_deref(), text)) => result,
                         () = cancellation.cancelled() => Err(Error::Cancelled),
                     };
                 }
@@ -402,15 +428,18 @@ fn probe_reason(error: &(dyn std::error::Error + 'static)) -> String {
     text::clean(&reason, MESSAGE_CHARS)
 }
 
-fn key_header(api_key: &SecretString) -> Result<HeaderValue> {
-    let mut header = HeaderValue::from_str(api_key.expose_secret()).map_err(|_| {
-        Error::Config(
-            "the Serper API key holds a character an HTTP header cannot carry; copy the key again"
-                .into(),
-        )
-    })?;
-    header.set_sensitive(true);
-    Ok(header)
+fn with_key(request: reqwest::RequestBuilder, key: Option<&ApiKey>) -> reqwest::RequestBuilder {
+    match key {
+        Some(key) => request.header(API_KEY_HEADER, key.header.clone()),
+        None => request,
+    }
+}
+
+fn scrubbed(key: Option<&ApiKey>, text: &str) -> String {
+    match key.map(|key| key.secret.expose_secret()) {
+        Some(secret) if !secret.is_empty() => text.replace(secret, SCRUBBED_KEY),
+        _ => text.to_owned(),
+    }
 }
 
 fn key_allowed_for(url: &Url) -> bool {
@@ -558,14 +587,25 @@ fn install_crypto_provider() {
 // GitHub refuses a request without a user agent, and no request names this tool.
 const USER_AGENT: &str = "Mozilla/5.0";
 
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum AnswerLimit {
+    Total(Duration),
+    /// The answer may take any time, as long as it is never silent for this long.
+    Silence(Duration),
+}
+
 pub(crate) fn outbound_client(
-    timeout: Duration,
+    limit: AnswerLimit,
     connect_timeout: Duration,
     redirect: reqwest::redirect::Policy,
     purpose: &'static str,
 ) -> Result<reqwest::Client> {
-    reqwest::Client::builder()
-        .timeout(timeout)
+    let builder = reqwest::Client::builder();
+    let builder = match limit {
+        AnswerLimit::Total(time) => builder.timeout(time),
+        AnswerLimit::Silence(time) => builder.read_timeout(time),
+    };
+    builder
         .connect_timeout(connect_timeout)
         .redirect(redirect)
         .user_agent(USER_AGENT)
@@ -671,7 +711,23 @@ pub(crate) mod direct_probe {
 
 #[cfg(test)]
 mod tests {
+    use secrecy::SecretString;
+
     use super::*;
+
+    fn keychain_settings(key: Option<&'static str>) -> Settings {
+        let scratch = crate::scratch_dir::ScratchDir::new("client-keychain");
+        Settings::load_with_keychain(
+            crate::config::Overrides {
+                profile: Some(scratch.profile()),
+                ledger_dir: Some(scratch.path().to_path_buf()),
+                ..crate::config::Overrides::default()
+            },
+            |_| None,
+            move || Ok(key.map(SecretString::from)),
+        )
+        .expect("settings")
+    }
 
     fn settings() -> Settings {
         let scratch = crate::scratch_dir::ScratchDir::new("client");
@@ -784,10 +840,76 @@ mod tests {
     #[test]
     fn the_key_header_is_marked_sensitive() {
         let client = SerperClient::new(&settings()).expect("client");
-        let header = client.attached_key().expect("key header");
+        let header = client.attached_key().expect("key").header.clone();
         assert!(header.is_sensitive());
         assert!(!format!("{header:?}").contains("test-key"));
-        assert!(key_header(&SecretString::from("bad\u{e9}key")).is_err());
+    }
+
+    #[tokio::test]
+    async fn a_refused_or_missing_key_is_read_again_and_the_call_is_sent_once_more() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let hits = Arc::new(AtomicUsize::new(0));
+        let app = {
+            let hits = Arc::clone(&hits);
+            axum::Router::new().fallback(move |headers: axum::http::HeaderMap| {
+                hits.fetch_add(1, Ordering::SeqCst);
+                async move {
+                    let key = headers
+                        .get(API_KEY_HEADER)
+                        .and_then(|key| key.to_str().ok());
+                    if key == Some("new-key") {
+                        (axum::http::StatusCode::OK, "{\"credits\": 1}")
+                    } else {
+                        (axum::http::StatusCode::UNAUTHORIZED, "{}")
+                    }
+                }
+            })
+        };
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let base = format!("http://{}", listener.local_addr().expect("address"));
+        tokio::spawn(async move { axum::serve(listener, app).await });
+        let search = async |client: &SerperClient| {
+            client
+                .post(
+                    Endpoint::Search,
+                    &json!({"q": "x"}),
+                    &CancellationToken::new(),
+                )
+                .await
+        };
+        let stored = |key: &'static str| -> crate::config::KeyReader {
+            Arc::new(move || Ok(Some(SecretString::from(key))))
+        };
+        for (first, sends) in [(Some("test-key"), 2), (None, 1)] {
+            hits.store(0, Ordering::SeqCst);
+            let settings = keychain_settings(first).reading_keys_with(stored("new-key"));
+            let client = SerperClient::with_base_url(&settings, &base).expect("client");
+            client.require_key().await.expect("a key");
+            search(&client).await.expect("the new key works");
+            assert_eq!(hits.load(Ordering::SeqCst), sends);
+            search(&client).await.expect("the new key stays in use");
+            assert_eq!(hits.load(Ordering::SeqCst), sends + 1);
+        }
+        hits.store(0, Ordering::SeqCst);
+        let same = keychain_settings(Some("test-key")).reading_keys_with(stored("test-key"));
+        let client = SerperClient::with_base_url(&same, &base).expect("client");
+        let refused = search(&client)
+            .await
+            .expect_err("the same key is not sent again");
+        assert!(matches!(refused, Error::Upstream { status: 401, .. }));
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+        let from_env = settings().reading_keys_with(stored("new-key"));
+        let client = SerperClient::with_base_url(&from_env, &base).expect("client");
+        assert!(search(&client).await.is_err(), "SERPER_API_KEY wins");
+        let empty: crate::config::KeyReader = Arc::new(|| Ok(None));
+        let keyless = keychain_settings(None).reading_keys_with(empty);
+        let client = SerperClient::with_base_url(&keyless, &base).expect("client");
+        assert!(matches!(
+            client.require_key().await,
+            Err(Error::MissingApiKey { .. })
+        ));
     }
 
     #[test]

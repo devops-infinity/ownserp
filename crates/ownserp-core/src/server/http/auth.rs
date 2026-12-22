@@ -24,7 +24,7 @@ const FAILED_AUTH_WINDOW_SECS: u64 = 60;
 const LOCKOUT_SECS: u64 = 30;
 const MAX_FAILED_AUTH_ENTRIES: usize = 1024;
 const AUTH_LOG_SECS: u64 = 60;
-const LOCKOUT_REMEDY: &str = "Send an active token that ownserp token create printed, or the token part of an entry in OWNSERP_BEARER_TOKENS or in the file named by --bearer-token-file or OWNSERP_BEARER_TOKEN_FILE, as an Authorization: Bearer header; a token that ownserp token create printed is admitted during the lock, and any other request, a correct static token included, is refused until the seconds in Retry-After pass.";
+const LOCKOUT_REMEDY: &str = "Send an active token that ownserp token create printed, or the token part of an entry in OWNSERP_BEARER_TOKENS or in the file named by --bearer-token-file or OWNSERP_BEARER_TOKEN_FILE, as an Authorization: Bearer header; a correct token of either kind is admitted during the lock, and every other request is refused until the seconds in Retry-After pass.";
 const UNAUTHORIZED_REMEDY: &str = "Send an active token that ownserp token create printed, or the token part of an entry in OWNSERP_BEARER_TOKENS or in the file named by --bearer-token-file or OWNSERP_BEARER_TOKEN_FILE, as an Authorization: Bearer header. A token holder who believes the token should work asks the operator, who runs ownserp token list on the server host to see which store tokens are active.";
 const AUTHORIZATION_HEADER_REMEDY: &str = "Send exactly one Authorization header of the form Bearer <token>, with the token as one word and nothing after it, where the token is one that ownserp token create printed or an entry of OWNSERP_BEARER_TOKENS; this refusal does not count toward the lock on failed attempts.";
 const CHALLENGE: &str = "Bearer";
@@ -1333,6 +1333,7 @@ mod tests {
 
     #[test]
     fn the_token_remedies_name_the_token_file_too() {
+        assert!(LOCKOUT_REMEDY.contains("a correct token of either kind is admitted"));
         for remedy in [UNAUTHORIZED_REMEDY, LOCKOUT_REMEDY] {
             assert!(remedy.contains("ownserp token create"), "{remedy}");
             assert!(remedy.contains("OWNSERP_BEARER_TOKENS"), "{remedy}");

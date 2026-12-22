@@ -548,6 +548,19 @@ installer_fixture() {
 	grep -qF 'require_tool cargo-auditable' "$REPO/scripts/tasks/build-artifacts.sh"
 }
 
+@test "the container is built like the archives, and the release names its commit and date" {
+	local step build_line argument
+	step="$(sed -n '/^RUN --mount/,/[^\\]$/p' "$REPO/Dockerfile")"
+	[[ "$step" == *"cargo auditable build --profile dist --locked"* ]]
+	[ "$(grep -oE 'cargo-auditable --version [0-9.]+' "$REPO/Dockerfile" | awk '{print $3}')" = "$(grep -oE 'cargo-auditable@[0-9.]+' "$REPO/$WORKFLOW_FILE" | cut -d@ -f2)" ]
+	build_line="$(grep -n '^RUN --mount' "$REPO/Dockerfile" | cut -d: -f1)"
+	for argument in OWNSERP_BUILD_COMMIT SOURCE_DATE_EPOCH; do
+		[ "$(grep -n "^ARG $argument\$" "$REPO/Dockerfile" | cut -d: -f1)" -lt "$build_line" ]
+		grep 'docker buildx build' "$REPO/RELEASING.md" | grep -qF -- "--build-arg $argument="
+	done
+	grep -qx -F '*.profraw' "$REPO/.dockerignore"
+}
+
 @test "the dist config does not promise a homebrew publish job" {
 	run grep -q '^publish-jobs' "$REPO/Cargo.toml"
 	[ "$status" -ne 0 ]
@@ -555,8 +568,18 @@ installer_fixture() {
 	[ "$status" -ne 0 ]
 }
 
+@test "both macOS targets build on an Intel machine that installs their target and never runs their binary" {
+	local matrix
+	matrix="$(awk '/^          - target: / { target = $3 } /^            runner: / { print target, $2 }' "$REPO/$WORKFLOW_FILE")"
+	[ "$(grep -c apple-darwin <<<"$matrix")" -eq 2 ]
+	[ "$(grep apple-darwin <<<"$matrix" | awk '{print $2}' | sort -u)" = macos-15-intel ]
+	grep -qF 'targets: ${{ matrix.target }}' "$REPO/$WORKFLOW_FILE"
+	[ "$(grep -cF '/ownserp" sbom' "$REPO/$WORKFLOW_FILE")" -eq 1 ]
+	grep -A 1 -F -- '- name: Build the SBOM' "$REPO/$WORKFLOW_FILE" | grep -qF "if: matrix.target == 'x86_64-unknown-linux-gnu'"
+}
+
 @test "the release workflow stops a doomed matrix early, bounds its jobs, and drops build artifacts after a week" {
 	grep -qx '      fail-fast: true' "$REPO/$WORKFLOW_FILE"
 	grep -qx '          retention-days: 7' "$REPO/$WORKFLOW_FILE"
-	[ "$(grep -o 'timeout-minutes: [0-9]*' "$REPO/$WORKFLOW_FILE" | awk '{print $2}' | tr '\n' ' ')" = "5 15 10 " ]
+	[ "$(grep -o 'timeout-minutes: [0-9]*' "$REPO/$WORKFLOW_FILE" | awk '{print $2}' | tr '\n' ' ')" = "5 60 10 " ]
 }

@@ -56,7 +56,7 @@ class StubRequestHandler(http.server.BaseHTTPRequestHandler):
                 self.send_body(200, json.dumps({"taskId": self.path.rsplit("/", 1)[-1], "status": "working"}))
             else:
                 self.send_body(404, json.dumps({"status": 404, "code": "ownserp.bad_request", "remedy": "start the call again"}))
-        elif self.path in ("/metrics", "/v1/scripts/tasks", "/v1/usage", "/v1/openapi.json", "/v1/capabilities", "/v1/skill"):
+        elif self.path in ("/metrics", "/v1/tools", "/v1/usage", "/v1/openapi.json", "/v1/capabilities", "/v1/skill"):
             if self.authorized():
                 self.send_body(200, "ok", "text/plain")
             else:
@@ -124,6 +124,23 @@ PYSERVER
 	[[ "$output" == *"/v1/tasks/<random id>"* ]]
 	[[ "$output" == *"exits 2 before it probes anything"* ]]
 	[[ "$output" == *"Exit codes:"* ]]
+}
+
+# shellcheck disable=SC2016 # the pattern names a variable of the script
+@test "smoke asks only for routes the server has" {
+	local core="$REPO/crates/ownserp-core/src" path tool probed=0
+	while IFS= read -r path; do
+		path="${path#\$BASE}"
+		path="${path/\$TASK_ID/\{taskId\}}"
+		probed=$((probed + 1))
+		[[ "$path" != / ]] || continue
+		tool="${path#/v1/}"
+		grep -qF "_PATH: &str = \"$path\";" "$core/server/rest.rs" || grep -qE "(name:|_TOOL: &str =) \"$tool\"[,;]" "$core/tools/specs.rs" || {
+			printf 'no route of the server is %s\n' "$path" >&2
+			return 1
+		}
+	done < <(grep -oE '\$BASE/[^" ]*' "$REPO/scripts/tasks/smoke.sh")
+	[ "$probed" -ge 12 ]
 }
 
 @test "smoke usage errors exit 2" {

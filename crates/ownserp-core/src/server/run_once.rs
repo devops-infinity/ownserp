@@ -10,10 +10,13 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 
-use super::run_once_files::{Fault, Files, STORE_FILE, answer_label, is_claim_id};
+use super::run_once_files::{
+    FAILED_REMEDY, Fault, Files, NEWER_REMEDY, STORE_FILE, answer_label, is_claim_id,
+};
 use crate::error::{Error, MAY_BE_BILLED, code};
 use crate::response::{Note, note};
 use crate::sync::lock;
+use crate::text;
 use crate::utc::millis;
 
 const KEY_ARGUMENT: &str = crate::tools::RUN_ONCE_KEY;
@@ -31,7 +34,7 @@ const CALLER_FULL_MESSAGE: &str = "this caller holds the most run-once keys kept
 const STORE_FULL_MESSAGE: &str =
     "the run-once store is full of calls that still run or whose outcome is unknown";
 const FULL_REMEDY: &str = "Every run-once slot is held by a call that still runs or whose outcome is unknown, so nothing was sent or billed. Wait the seconds in retryAfterSecs and send the same call with the same runOnceKey.";
-const UNKNOWN_REMEDY: &str = "The first call with this runOnceKey may have been billed, so nothing was sent again. Call usage to see whether it was billed. Send a new runOnceKey only when you accept to pay for the call again. This key is held for 24 hours after its first call.";
+pub(super) const UNKNOWN_REMEDY: &str = "Send the call with a new runOnceKey only when its answer is worth paying for twice. The first call with this key may have been billed, so nothing was sent again: usage already counts it at its price, and Serper does not say whether it billed it. This key is held for 24 hours after its first call.";
 const IN_FLIGHT_REMEDY: &str = "The first call with this runOnceKey is still running. Wait the seconds in retryAfterSecs and send the same call with the same key: it returns that call's answer without paying again.";
 const REUSED_REMEDY: &str = "This runOnceKey already belongs to a call with other arguments. Send a new key for new work, or the original arguments to get the stored answer.";
 
@@ -249,10 +252,22 @@ fn canonical_form(value: &Value) -> Value {
     }
 }
 
-fn replayed(result: CallToolResult) -> CallToolResult {
+fn age_text(seconds: u64) -> String {
+    let (count, one, many) = match seconds {
+        0..120 => (seconds, "second", "seconds"),
+        120..7_200 => (seconds / 60, "minute", "minutes"),
+        _ => (seconds / 3_600, "hour", "hours"),
+    };
+    text::counted(count, one, many)
+}
+
+fn replayed(result: CallToolResult, age_secs: u64) -> CallToolResult {
     let replay_note = Note::new(
         note::REPLAYED,
-        "this is the stored answer of the first call with this runOnceKey; nothing was sent again, and this answer cost 0 credits",
+        format!(
+            "this is the stored answer of the first call with this runOnceKey, {} old; nothing was sent again, and this answer cost 0 credits",
+            age_text(age_secs)
+        ),
         "send a new runOnceKey to run the call again",
     );
     let clause = replay_note.clause();
@@ -373,7 +388,7 @@ impl RunOnceStore {
         let _held = shared.files.lock().map_err(Fault::into_error)?;
         let mut entries = shared.load(now_ms).map_err(Fault::into_error)?;
         if let Some(entry) = entries.iter().find(|entry| entry.is_for(&scope)) {
-            return shared.answer_held(entry, &fingerprint);
+            return shared.answer_held(entry, &fingerprint, now_ms);
         }
         shared.make_slot(&mut entries, &scope.caller, now_ms)?;
         let claim_id = new_claim_id();
@@ -440,10 +455,20 @@ fn is_known_unbilled(result: &CallToolResult) -> bool {
 
 impl Shared {
     fn load(&self, now_ms: u64) -> Result<Vec<Entry>, Fault> {
-        let mut entries = match self.files.read_store()? {
-            Some(text) => parse(&text)?,
-            None => Vec::new(),
+        let Parsed {
+            mut entries,
+            damage,
+        } = match self.files.read_store()? {
+            Ok(text) => parse(&text)?,
+            Err(damage) => Parsed {
+                entries: Vec::new(),
+                damage: Some(damage),
+            },
         };
+        if let Some(damage) = damage {
+            self.files.move_store_aside(&damage)?;
+            self.commit(&entries)?;
+        }
         entries.retain(|entry| entry.is_live(now_ms));
         for entry in &mut entries {
             if entry.passed_its_deadline(now_ms) {
@@ -474,7 +499,7 @@ impl Shared {
         Ok(())
     }
 
-    fn answer_held(&self, entry: &Entry, fingerprint: &str) -> Result<Claim, Error> {
+    fn answer_held(&self, entry: &Entry, fingerprint: &str, now_ms: u64) -> Result<Claim, Error> {
         if entry.fingerprint != fingerprint {
             return Err(Error::Refused {
                 code: code::RUN_ONCE_KEY_REUSED,
@@ -493,9 +518,16 @@ impl Shared {
                 message: UNKNOWN_MESSAGE.to_owned(),
                 remedy: UNKNOWN_REMEDY,
             }),
-            Settled::Answered { bytes, sha256, .. } => self
+            Settled::Answered {
+                answered_unix_ms,
+                bytes,
+                sha256,
+            } => self
                 .read_answer(&entry.claim_id, *bytes, sha256)
-                .map(|result| Claim::Replay(replayed(result)))
+                .map(|result| {
+                    let age_secs = now_ms.saturating_sub(*answered_unix_ms) / 1_000;
+                    Claim::Replay(replayed(result, age_secs))
+                })
                 .map_err(Fault::into_error),
         }
     }
@@ -509,13 +541,13 @@ impl Shared {
         let cap = u64::try_from(bytes).unwrap_or(u64::MAX);
         let stored = self.files.read_answer(claim_id, cap)?;
         if stored.len() != bytes || hex::encode(Sha256::digest(&stored)) != sha256 {
-            return Err(Fault::damaged(
+            return Err(Fault::answer_lost(
                 answer_label(claim_id),
                 "it does not match the digest the store recorded",
             ));
         }
         serde_json::from_slice(&stored)
-            .map_err(|_| Fault::damaged(answer_label(claim_id), "it is not a stored answer"))
+            .map_err(|_| Fault::answer_lost(answer_label(claim_id), "it is not a stored answer"))
     }
 
     fn make_slot(&self, entries: &mut Vec<Entry>, caller: &str, now_ms: u64) -> Result<(), Error> {
@@ -614,11 +646,14 @@ fn newer_format(line: &str) -> Option<u64> {
         .filter(|version| *version > STORE_FORMAT)
 }
 
-fn parse(text: &str) -> Result<Vec<Entry>, Fault> {
-    if !text.is_empty() && !text.ends_with('\n') {
-        return Err(Fault::damaged(STORE_FILE, "it ends with a partial line"));
-    }
-    let mut entries: Vec<Entry> = Vec::new();
+#[derive(Debug, Default)]
+struct Parsed {
+    entries: Vec<Entry>,
+    damage: Option<String>,
+}
+
+fn parse(text: &str) -> Result<Parsed, Fault> {
+    let mut found = Parsed::default();
     let mut claim_ids: HashSet<String> = HashSet::new();
     let mut scopes: HashSet<(String, String, String)> = HashSet::new();
     for (index, line) in text.lines().enumerate() {
@@ -632,22 +667,35 @@ fn parse(text: &str) -> Result<Vec<Entry>, Fault> {
                 version,
             });
         }
-        let mut entry: Entry = serde_json::from_str(line).map_err(|_| {
-            Fault::damaged(STORE_FILE, format!("line {number} is not a run-once entry"))
-        })?;
+        let Ok(mut entry) = serde_json::from_str::<Entry>(line) else {
+            found
+                .damage
+                .get_or_insert_with(|| format!("line {number} is not a run-once entry"));
+            continue;
+        };
         entry.v = STORE_FORMAT;
         let is_new = is_claim_id(&entry.claim_id)
             && claim_ids.insert(entry.claim_id.clone())
             && scopes.insert((entry.caller.clone(), entry.tool.clone(), entry.key.clone()));
-        if !is_new {
-            return Err(Fault::damaged(
-                STORE_FILE,
-                format!("line {number} has a malformed claim id or repeats a key"),
-            ));
+        if is_new {
+            found.entries.push(entry);
+        } else {
+            found.damage.get_or_insert_with(|| {
+                format!("line {number} has a malformed claim id or repeats a key")
+            });
         }
-        entries.push(entry);
     }
-    Ok(entries)
+    Ok(found)
+}
+
+pub(crate) fn is_store_fault(error: &Error) -> bool {
+    matches!(
+        error,
+        Error::Refused {
+            remedy: NEWER_REMEDY | FAILED_REMEDY,
+            ..
+        }
+    )
 }
 
 fn store_full(message: &str, retry_after_secs: u64) -> Error {
@@ -763,7 +811,9 @@ mod tests {
 
     fn stored_entries(scratch: &ScratchDir) -> Vec<Entry> {
         let text = std::fs::read_to_string(scratch.join(STORE_FILE)).unwrap_or_default();
-        parse(&text).expect("the store parses")
+        let parsed = parse(&text).expect("the store parses");
+        assert_eq!(parsed.damage, None);
+        parsed.entries
     }
 
     fn answer_files(scratch: &ScratchDir) -> Vec<std::path::PathBuf> {
@@ -1389,37 +1439,29 @@ mod tests {
     }
 
     #[test]
-    fn a_damaged_store_file_refuses_with_its_name() {
-        let newer = format!(
-            "{}\n",
-            json!({"v": STORE_FORMAT + 1, "caller": "", "tool": "search"})
-        );
-        for damaged in ["not json\n", "{\"v\":1}", newer.as_str()] {
-            let scratch = ScratchDir::new("run-once-damaged");
-            std::fs::write(scratch.join(STORE_FILE), damaged).expect("damage");
-            let refused = store_in(&scratch)
-                .claim(
-                    Some("reader"),
-                    "search",
-                    "damaged-0001",
-                    None,
-                    SystemTime::now(),
-                    RUNNING_FOR,
-                )
-                .expect_err("a damaged store never runs or replays");
-            assert_eq!(refused.code(), "ownserp.ledger_fault");
-            assert!(!refused.is_retryable());
-            assert!(refused.to_string().contains(STORE_FILE), "{refused}");
-            assert!(refused.remedy().contains(STORE_FILE));
-            assert_eq!(
-                std::fs::read_to_string(scratch.join(STORE_FILE)).expect("kept"),
-                damaged
-            );
-        }
+    fn a_damaged_store_is_moved_aside_and_the_keys_that_can_be_read_still_hold() {
+        let scratch = ScratchDir::new("run-once-damaged");
+        let store = store_in(&scratch);
+        let now = SystemTime::now();
+        let ticket = run(store.claim(None, "search", "kept-0001", None, now, RUNNING_FOR));
+        store.settle(ticket, &answer("kept"));
+        let good = std::fs::read_to_string(scratch.join(STORE_FILE)).expect("store");
+        let damaged = format!("not json\n{good}{{\"v\":1}}");
+        std::fs::write(scratch.join(STORE_FILE), &damaged).expect("damage");
+        let body = replay(store.claim(None, "search", "kept-0001", None, now, RUNNING_FOR));
+        assert_eq!(body["answer"], "kept", "nothing is paid again");
+        run(store.claim(None, "search", "fresh-0001", None, now, RUNNING_FOR));
+        let aside: Vec<std::path::PathBuf> = std::fs::read_dir(scratch.path())
+            .expect("folder")
+            .map(|entry| entry.expect("entry").path())
+            .filter(|path| path.to_string_lossy().ends_with("-damaged.jsonl"))
+            .collect();
+        assert_eq!(aside.len(), 1, "{aside:?}");
+        assert_eq!(std::fs::read_to_string(&aside[0]).expect("kept"), damaged);
     }
 
     #[test]
-    fn a_damaged_stored_answer_refuses_with_its_name() {
+    fn a_lost_stored_answer_is_an_unknown_outcome_with_its_name() {
         let scratch = ScratchDir::new("run-once-damaged-answer");
         let store = store_in(&scratch);
         let now = SystemTime::now();
@@ -1434,7 +1476,8 @@ mod tests {
         let refused = store
             .claim(None, "search", "tamper-0001", None, now, RUNNING_FOR)
             .expect_err("a tampered answer is never replayed");
-        assert_eq!(refused.code(), "ownserp.ledger_fault");
+        assert_eq!(refused.code(), "ownserp.run_once_unknown");
+        assert!(refused.remedy().contains("new runOnceKey"));
         let name = stored
             .file_name()
             .and_then(|name| name.to_str())
@@ -1499,27 +1542,42 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn a_symbolic_link_in_place_of_the_store_is_refused() {
+    fn a_symbolic_link_in_place_of_the_store_is_moved_aside_and_never_followed() {
         use std::os::unix::fs::symlink;
         let scratch = ScratchDir::new("run-once-link");
         let target = scratch.join("elsewhere");
         std::fs::write(&target, "").expect("target");
         symlink(&target, scratch.join(STORE_FILE)).expect("link");
-        let refused = store_in(&scratch)
-            .claim(
-                None,
-                "search",
-                "link-0001",
-                None,
-                SystemTime::now(),
-                RUNNING_FOR,
-            )
-            .expect_err("a link is refused");
-        assert_eq!(refused.code(), "ownserp.ledger_fault");
-        assert!(
-            refused.to_string().contains("not a regular file"),
-            "{refused}"
-        );
+        run(store_in(&scratch).claim(
+            None,
+            "search",
+            "link-0001",
+            None,
+            SystemTime::now(),
+            RUNNING_FOR,
+        ));
+        assert_eq!(std::fs::read(&target).expect("target"), b"");
+        let found = std::fs::symlink_metadata(scratch.join(STORE_FILE)).expect("store");
+        assert!(found.is_file());
+    }
+
+    #[test]
+    fn a_replay_names_the_age_of_its_answer() {
+        let scratch = ScratchDir::new("run-once-replay-age");
+        let store = store_in(&scratch);
+        let now = SystemTime::now();
+        let ticket = run(store.claim(None, "search", "aged-0001", None, now, RUNNING_FOR));
+        store.settle(ticket, &paid_answer());
+        for (later, expected) in [
+            (Duration::from_secs(30), "seconds old"),
+            (Duration::from_secs(600), "minutes old"),
+            (Duration::from_secs(5 * 3_600 + 60), "5 hours old"),
+        ] {
+            let body =
+                replay(store.claim(None, "search", "aged-0001", None, now + later, RUNNING_FOR));
+            let notes = body["notes"].to_string();
+            assert!(notes.contains(expected), "{expected}: {notes}");
+        }
     }
 
     #[test]

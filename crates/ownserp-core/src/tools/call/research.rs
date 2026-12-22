@@ -13,7 +13,7 @@ use super::search::search_from_args;
 use super::sub_call_refusal;
 use crate::client::call_deadline;
 use crate::cost::{Endpoint, SCRAPE_RESERVATION_CREDITS};
-use crate::error::{BudgetCause, Error, Result};
+use crate::error::{BudgetCause, Error, Result, code};
 use crate::passage_model::Fallback;
 use crate::projection::{self, ResearchHit};
 use crate::response::{
@@ -38,6 +38,7 @@ const PROGRESS_STEPS: usize = 4;
 #[derive(Debug)]
 pub(super) enum Stop {
     Budget { detail: String, cause: BudgetCause },
+    Wait { detail: String, after_secs: u64 },
     Deadline,
 }
 
@@ -45,6 +46,7 @@ impl Stop {
     fn reason(&self) -> String {
         match self {
             Self::Budget { detail, .. } => format!("the budget refused a sub-call ({detail})"),
+            Self::Wait { detail, .. } => format!("a sub-call has to wait ({detail})"),
             Self::Deadline => {
                 "too little of the run's deadline was left for another sub-call".to_owned()
             }
@@ -54,6 +56,7 @@ impl Stop {
     const fn kind(&self) -> StopKind {
         match self {
             Self::Budget { .. } => StopKind::Budget,
+            Self::Wait { after_secs, .. } => StopKind::Wait(*after_secs),
             Self::Deadline => StopKind::Deadline,
         }
     }
@@ -62,6 +65,10 @@ impl Stop {
         let next_step = match self {
             Self::Budget { .. } => format!(
                 "call usage to see the budget left, or pass a lower maxPages: each page read reserves {SCRAPE_RESERVATION_CREDITS} credits"
+            ),
+            Self::Wait { after_secs, .. } => format!(
+                "work from what came back, or run the research again after {}",
+                text::counted(*after_secs, "second", "seconds")
             ),
             Self::Deadline => "lower effort or maxPages so the run fits its deadline".to_owned(),
         };
@@ -155,7 +162,8 @@ impl Run {
     fn absorb(&mut self, error: Error, estimate: u32) -> Absorbed {
         self.credits = self.credits.saturating_add(error.billed_credits(estimate));
         match error {
-            Error::Cancelled => Absorbed::Fatal(Error::Cancelled),
+            // An earlier part of the run may be billed, also when this part was never sent.
+            error if error.code() == code::CANCELLED => Absorbed::Fatal(Error::Cancelled),
             error @ Error::BudgetRefused { .. } => {
                 if self.stop.is_none()
                     && let Error::BudgetRefused { cause, message, .. } = &error
@@ -165,6 +173,14 @@ impl Run {
                         cause: *cause,
                     });
                 }
+                self.keep(error);
+                Absorbed::Stopped
+            }
+            error @ (Error::CallerRateLimited { .. } | Error::LedgerBusy(_)) => {
+                self.stop.get_or_insert_with(|| Stop::Wait {
+                    detail: text::clean(&error.to_string(), MESSAGE_CHARS),
+                    after_secs: error.retry_after_secs().unwrap_or(1),
+                });
                 self.keep(error);
                 Absorbed::Stopped
             }
@@ -1055,6 +1071,63 @@ mod tests {
         assert_eq!(spent, 2);
         assert_eq!(body["cost"]["credits"], spent, "{body}");
         assert_eq!(context.ledger.totals().expect("totals").credits, spent);
+    }
+
+    #[test]
+    fn a_paid_answer_that_cannot_be_shaped_counts_in_the_research_cost() {
+        let mut run = Run::default();
+        run.absorb(Error::Projection("shape".to_owned()), 1);
+        run.absorb(
+            Error::Upstream {
+                status: 503,
+                message: String::new(),
+            },
+            1,
+        );
+        assert_eq!(run.credits, 1);
+    }
+
+    #[tokio::test]
+    async fn a_used_up_day_stops_the_run_with_its_wait_and_offers_no_new_read() {
+        let server = upstream(200).await;
+        let scratch = ScratchDir::new("research-day-limit");
+        crate::caller_policy::write_policy(
+            &scratch,
+            r#"{"callers": {"alpha": {"callsPerDay": 3}}}"#,
+        );
+        let store = scratch.join("tokens.json");
+        let settings = settings_in(
+            &scratch,
+            &[
+                ("SERPER_API_KEY", "test-key"),
+                (
+                    "OWNSERP_BEARER_TOKENS",
+                    "alpha:alpha-token-0918273645akblcmdneofpgqhr",
+                ),
+                ("OWNSERP_TOKEN_STORE", store.to_str().expect("utf-8 path")),
+            ],
+            |overrides| overrides,
+        );
+        let policy = Arc::new(crate::caller_policy::CallerPolicy::load(&settings).expect("policy"));
+        let context = ToolContext::with_base_url(settings, &server.uri()).expect("context");
+        let arguments = json!({"question": QUESTION, "angles": ["search"], "maxPages": 4});
+        let value = crate::caller_policy::acting_for(
+            &policy,
+            Some("alpha"),
+            run_research(&context, arguments),
+        )
+        .await;
+        assert_eq!(value["isError"], Value::Bool(false), "{value}");
+        let body = &value["structuredContent"];
+        let codes = note_codes(body);
+        assert!(codes.contains(&"research_stopped"), "{body}");
+        assert!(!codes.contains(&"read_failed"), "{body}");
+        assert!(!codes.contains(&"pages_backfilled"), "{body}");
+        assert_eq!(page_reads(&server).await, 2, "no replacement was tried");
+        assert_eq!(body["coverage"]["pagesFailed"], 0, "{body}");
+        for offered in body["nextCalls"].as_array().into_iter().flatten() {
+            assert!(offered["afterSecs"].as_u64().is_some(), "{offered}");
+        }
     }
 
     #[tokio::test]

@@ -25,6 +25,8 @@ TOML
 	printf '[[package]]\nname = "ownserp"\nversion = "1.2.3"\n\n[[package]]\nname = "ownserp-core"\nversion = "1.2.3"\n' >"$directory/Cargo.lock"
 	printf 'VERSION=1.2.3\n' >"$directory/README.md"
 	printf 'LABEL org.opencontainers.image.version="1.2.3"\n' >"$directory/Dockerfile"
+	printf -- '- 1.2.x: receives security fixes.\n- 1.1.x and earlier: no fixes.\n' >"$directory/SECURITY.md"
+	printf '# From 1.2.3 to [Unreleased]\n\nIn [Unreleased], since 1.2.3.\n' >"$directory/UPGRADING.md"
 	printf '{"version": "1.2.3"}\n' >"$directory/server.json"
 	printf '{"version": "1.2.3"}\n' >"$directory/mcpb/manifest.json"
 	printf '%s\n' "$directory"
@@ -75,6 +77,7 @@ TOML
 	printf 'LABEL org.opencontainers.image.version="1.2.2"\n' >"$directory/Dockerfile"
 	printf '[dependencies]\nownserp-core = { path = "../ownserp-core", version = "1.2.2" }\n' >"$directory/crates/ownserp/Cargo.toml"
 	printf 'VERSION=1.2.2\n' >"$directory/README.md"
+	printf -- '- 1.1.x: receives security fixes.\n' >"$directory/SECURITY.md"
 	printf '[[package]]\nname = "ownserp"\nversion = "1.2.2"\n\n[[package]]\nname = "ownserp-core"\nversion = "1.2.3"\n' >"$directory/Cargo.lock"
 	run call_library verify_version_stamps "$directory" 1.2.3
 	[ "$status" -eq 1 ]
@@ -83,6 +86,7 @@ TOML
 	[[ "$output" == *"Dockerfile does not label 1.2.3"* ]]
 	[[ "$output" == *"crates/ownserp/Cargo.toml does not require ownserp-core 1.2.3"* ]]
 	[[ "$output" == *"README.md does not show VERSION=1.2.3"* ]]
+	[[ "$output" == *"SECURITY.md does not name 1.2.x as the supported line"* ]]
 	[[ "$output" == *"Cargo.lock does not report 1.2.3 for ownserp"* ]]
 	[[ "$output" == *"the version stamp did not reach every file for 1.2.3"* ]]
 }
@@ -274,6 +278,8 @@ suppression_repository() {
 	grep -qF 'org.opencontainers.image.version="1.3.0"' "$directory/Dockerfile"
 	grep -qF 'ownserp-core = { path = "../ownserp-core", version = "1.3.0" }' "$directory/crates/ownserp/Cargo.toml"
 	grep -qF 'VERSION=1.3.0' "$directory/README.md"
+	[ "$(<"$directory/SECURITY.md")" = $'- 1.3.x: receives security fixes.\n- 1.1.x and earlier: no fixes.' ]
+	[ "$(<"$directory/UPGRADING.md")" = $'# From 1.2.3 to 1.3.0\n\nIn 1.3.0, since 1.2.3.' ]
 	[[ "$(ls -ld "$directory/server.json")" == "-rw-r--r--"* ]]
 	[[ "$(ls -ld "$directory/mcpb/manifest.json")" == "-rw-r--r--"* ]]
 	[ -z "$(find "$directory" -name '.stamp*' -o -name '*.bak')" ]

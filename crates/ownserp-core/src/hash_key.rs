@@ -1,4 +1,4 @@
-use std::fs::{File, Metadata, OpenOptions, TryLockError};
+use std::fs::{File, Metadata, TryLockError};
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime};
@@ -6,9 +6,14 @@ use std::time::{Duration, Instant, SystemTime};
 use secrecy::SecretBox;
 
 use crate::error::{Error, Result, code, file_label, io};
-use crate::file_safety::{file_shared_with_others, lock_down_dir, no_follow, sync_dir};
+use crate::file_safety::{
+    close_folder_to_others, create_new_private_file, create_private_dir, file_shared_with_others,
+    hard_links_unsupported, lock_down_dir, open_private_read_write, restrict_path_to_owner,
+    sync_dir, writable_by_others,
+};
 use crate::ledger::{ARGS_KEY_LOCK_FILE, args_key_path};
 use crate::stale_files::remove_stale_files;
+use crate::utc::unix_now;
 
 const KEY_BYTES: usize = 32;
 const TEMPORARY_PREFIX: &str = "args.key.";
@@ -18,8 +23,7 @@ const STALE_TEMPORARY_AGE: Duration = Duration::from_secs(60);
 const LOCK_WAIT: Duration = Duration::from_secs(5);
 const LOCK_STEP: Duration = Duration::from_millis(10);
 const RANDOM_SOURCE_REMEDY: &str = "Let this process read the OS random source: allow the getrandom system call or /dev/urandom in the sandbox or seccomp profile, or run on a kernel that provides it, then start ownserp again.";
-const REMOVE_ON_PURPOSE: &str =
-    "the ledger chain goes on, but argument hashes from before the new key stop matching new calls";
+const DAMAGED_PREFIX: &str = "args.key.damaged-";
 
 struct PendingKeyFile(PathBuf);
 
@@ -45,11 +49,13 @@ fn load_key_linking(
     ledger_dir: &Path,
     link: impl Fn(&Path, &Path) -> std::io::Result<()>,
 ) -> Result<[u8; KEY_BYTES]> {
-    std::fs::create_dir_all(ledger_dir).map_err(io("creating the ledger directory"))?;
+    create_private_dir(ledger_dir).map_err(io("creating the ledger directory"))?;
     lock_down_key_dir(ledger_dir)?;
-    checked_ledger_dir(ledger_dir)?;
+    checked_ledger_dir(ledger_dir, close_folder_to_others)?;
     sweep_stale_temporaries(ledger_dir);
     let path = args_key_path(ledger_dir);
+    close_to_others(&path);
+    set_damaged_key_aside(ledger_dir, &path)?;
     if let Some(key) = existing_key(&path)? {
         // A crash can leave the lock behind, and it guards nothing once the key exists.
         let _ = std::fs::remove_file(ledger_dir.join(ARGS_KEY_LOCK_FILE));
@@ -62,10 +68,8 @@ fn load_key_linking(
         std::process::id(),
         hex::encode(tag)
     )));
-    let mut file = private_options()
-        .create_new(true)
-        .open(&temporary.0)
-        .map_err(io("creating the ledger's arguments key"))?;
+    let mut file =
+        create_new_private_file(&temporary.0).map_err(io("creating the ledger's arguments key"))?;
     file.write_all(&key)
         .map_err(io("writing the ledger's arguments key"))?;
     file.sync_all()
@@ -83,38 +87,6 @@ fn load_key_linking(
         }
         Err(error) => Err(not_in_place(&path, error.kind())),
     }
-}
-
-fn private_options() -> OpenOptions {
-    let mut options = OpenOptions::new();
-    options.write(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
-    }
-    options
-}
-
-fn hard_links_unsupported(error: &std::io::Error) -> bool {
-    error.kind() == std::io::ErrorKind::Unsupported || is_platform_link_refusal(error)
-}
-
-// Linux answers EPERM, not "unsupported", for a file system that has no link operation.
-#[cfg(any(target_os = "linux", target_os = "android"))]
-fn is_platform_link_refusal(error: &std::io::Error) -> bool {
-    rustix::io::Errno::from_io_error(error) == Some(rustix::io::Errno::PERM)
-}
-
-// Windows answers ERROR_INVALID_FUNCTION (1) on FAT and exFAT volumes.
-#[cfg(windows)]
-fn is_platform_link_refusal(error: &std::io::Error) -> bool {
-    error.raw_os_error() == Some(1)
-}
-
-#[cfg(not(any(target_os = "linux", target_os = "android", windows)))]
-fn is_platform_link_refusal(_error: &std::io::Error) -> bool {
-    false
 }
 
 // A rename replaces its target, so the check and the rename share one lock.
@@ -144,10 +116,7 @@ fn rename_under_lock(
 }
 
 fn lock_key_creation(lock_path: &Path, wait: Duration) -> Result<File> {
-    let mut options = private_options();
-    options.create(true).truncate(false);
-    no_follow(&mut options);
-    let file = options.open(lock_path).map_err(|error| {
+    let file = open_private_read_write(lock_path).map_err(|error| {
         Error::Config(format!(
             "cannot open {}: {}; remove it while no ownserp process is starting",
             file_label(lock_path),
@@ -183,21 +152,17 @@ fn not_in_place(path: &Path, kind: std::io::ErrorKind) -> Error {
 }
 
 fn read_key(path: &Path) -> Result<[u8; KEY_BYTES]> {
-    let metadata =
-        std::fs::symlink_metadata(path).map_err(io("reading the ledger's arguments key"))?;
-    read_checked(path, &metadata)
+    existing_key(path)?.ok_or_else(|| {
+        io("reading the ledger's arguments key")(std::io::ErrorKind::NotFound.into())
+    })
 }
 
 fn existing_key(path: &Path) -> Result<Option<[u8; KEY_BYTES]>> {
-    match std::fs::symlink_metadata(path) {
-        Ok(metadata) => read_checked(path, &metadata).map(Some),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(error) => Err(Error::Config(format!(
-            "cannot inspect {}: {}",
-            file_label(path),
-            error.kind()
-        ))),
-    }
+    key_or_damage(path)?
+        .map(|found| {
+            found.map_err(|damage| Error::Config(format!("{} {damage}", file_label(path))))
+        })
+        .transpose()
 }
 
 /// Why serve would refuse the arguments key or its ledger directory, if it would; creates and changes nothing.
@@ -222,9 +187,11 @@ fn inspect_key(ledger_dir: &Path, data_dir: &Path) -> Result<()> {
     }
     // Serve makes a folder under the default data directory owner-only before it checks it.
     if !ledger_dir.starts_with(data_dir) {
-        checked_ledger_dir(ledger_dir)?;
+        checked_ledger_dir(ledger_dir, |_, metadata| {
+            foreign_owner(metadata).is_none() || !writable_by_others(metadata)
+        })?;
     }
-    existing_key(&args_key_path(ledger_dir)).map(|_| ())
+    key_damage(&args_key_path(ledger_dir)).map(|_| ())
 }
 
 fn random_bytes<const N: usize>() -> Result<[u8; N]> {
@@ -241,51 +208,119 @@ fn random_source_failed(error: getrandom::Error) -> Error {
     }
 }
 
-fn read_checked(path: &Path, metadata: &Metadata) -> Result<[u8; KEY_BYTES]> {
+type KeyOrDamage = std::result::Result<[u8; KEY_BYTES], String>;
+
+// Another starter can move a damaged key aside between any two steps here, and a file that is gone is no damage.
+fn key_or_damage(path: &Path) -> Result<Option<KeyOrDamage>> {
+    let found =
+        std::fs::symlink_metadata(path).and_then(|metadata| inspect_key_file(path, &metadata));
+    match found {
+        Ok(found) => Ok(Some(found)),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(io("reading the ledger's arguments key")(error)),
+    }
+}
+
+fn inspect_key_file(path: &Path, metadata: &Metadata) -> std::io::Result<KeyOrDamage> {
     if metadata.file_type().is_symlink() || !metadata.is_file() {
-        return Err(Error::Config(format!(
-            "{} is not a regular file; point the ledger at a directory only you can write",
-            file_label(path)
+        return Ok(Err("is not a regular file".to_owned()));
+    }
+    if let Some(owner) = foreign_owner(metadata) {
+        return Ok(Err(format!(
+            "belongs to user {owner}, who does not run ownserp"
         )));
     }
-    if file_shared_with_others(metadata) {
-        return Err(Error::Config(format!(
-            "{} is readable or writable by another user; run chmod 600 on it, or remove it on purpose to make a new key: {REMOVE_ON_PURPOSE}",
-            file_label(path)
-        )));
-    }
-    check_owner(path, metadata)?;
-    let bytes = std::fs::read(path).map_err(io("reading the ledger's arguments key"))?;
-    <[u8; KEY_BYTES]>::try_from(bytes.as_slice()).map_err(|_| {
-        Error::Config(format!(
-            "{} is {} bytes, not the {KEY_BYTES}-byte arguments key; restore it, or remove it on purpose to make a new key: {REMOVE_ON_PURPOSE}",
-            file_label(path),
+    let bytes = std::fs::read(path)?;
+    Ok(<[u8; KEY_BYTES]>::try_from(bytes.as_slice()).map_err(|_| {
+        format!(
+            "is {} bytes, not the {KEY_BYTES}-byte arguments key",
             bytes.len()
-        ))
-    })
+        )
+    }))
 }
 
-#[cfg(unix)]
-fn check_owner(path: &Path, metadata: &Metadata) -> Result<()> {
-    use std::os::unix::fs::MetadataExt;
-    let runner = crate::file_safety::effective_uid();
-    if metadata.uid() == runner {
-        Ok(())
-    } else {
-        Err(Error::Config(format!(
-            "{} belongs to user {}, not to user {runner} who runs ownserp; remove it on purpose to make a new key: {REMOVE_ON_PURPOSE}",
-            file_label(path),
-            metadata.uid()
-        )))
+fn key_damage(path: &Path) -> Result<Option<String>> {
+    Ok(key_or_damage(path)?.and_then(std::result::Result::err))
+}
+
+/// What is wrong with the arguments key file, when the next start would move it aside and make a new one; changes nothing.
+pub fn args_key_damage(ledger_dir: &Path) -> Option<String> {
+    key_damage(&args_key_path(ledger_dir)).ok().flatten()
+}
+
+fn set_damaged_key_aside(ledger_dir: &Path, path: &Path) -> Result<()> {
+    if key_damage(path)?.is_none() {
+        return Ok(());
     }
-}
-
-#[cfg(not(unix))]
-fn check_owner(_path: &Path, _metadata: &Metadata) -> Result<()> {
+    let _lock = lock_key_creation(&ledger_dir.join(ARGS_KEY_LOCK_FILE), LOCK_WAIT)?;
+    // Another starter can have put a good key in place while this one waited.
+    let Some(damage) = key_damage(path)? else {
+        return Ok(());
+    };
+    let aside = damaged_key_path(ledger_dir);
+    std::fs::rename(path, &aside).map_err(|error| not_in_place(path, error.kind()))?;
+    sync_dir(ledger_dir);
+    tracing::warn!(
+        kept = %file_label(&aside),
+        damage,
+        "the arguments key was damaged, so it was moved aside and a new one is made; the ledger chain goes on, and argument hashes from before the new key no longer match new calls"
+    );
     Ok(())
 }
 
-fn checked_ledger_dir(ledger_dir: &Path) -> Result<()> {
+fn damaged_key_path(ledger_dir: &Path) -> PathBuf {
+    let stamp = unix_now();
+    let mut aside = ledger_dir.join(format!("{DAMAGED_PREFIX}{stamp}"));
+    let mut counter = 1u32;
+    while std::fs::symlink_metadata(&aside).is_ok() {
+        aside = ledger_dir.join(format!("{DAMAGED_PREFIX}{stamp}-{counter}"));
+        counter = counter.saturating_add(1);
+    }
+    aside
+}
+
+pub(crate) fn is_damaged_key(name: &str) -> bool {
+    name.strip_prefix(DAMAGED_PREFIX).is_some_and(|stamp| {
+        stamp.starts_with(|first: char| first.is_ascii_digit())
+            && stamp
+                .bytes()
+                .all(|byte| byte.is_ascii_digit() || byte == b'-')
+    })
+}
+
+fn close_to_others(path: &Path) {
+    let is_open = std::fs::symlink_metadata(path).is_ok_and(|found| {
+        found.is_file() && foreign_owner(&found).is_none() && file_shared_with_others(&found)
+    });
+    if !is_open {
+        return;
+    }
+    match restrict_path_to_owner(path) {
+        Ok(()) => tracing::warn!(
+            "the arguments key was readable or writable by another user, so its mode was set to 600"
+        ),
+        Err(error) => tracing::warn!(
+            %error,
+            "the arguments key is readable or writable by another user and its mode could not be set to 600"
+        ),
+    }
+}
+
+#[cfg(unix)]
+fn foreign_owner(metadata: &Metadata) -> Option<u32> {
+    use std::os::unix::fs::MetadataExt;
+    Some(metadata.uid()).filter(|owner| *owner != crate::file_safety::effective_uid())
+}
+
+#[cfg(not(unix))]
+fn foreign_owner(_metadata: &Metadata) -> Option<u32> {
+    None
+}
+
+fn checked_ledger_dir(
+    ledger_dir: &Path,
+    is_closed: impl FnOnce(&Path, &Metadata) -> bool,
+) -> Result<()> {
     let metadata = std::fs::metadata(ledger_dir).map_err(|error| {
         Error::Config(format!(
             "cannot inspect the ledger directory {}: {}",
@@ -299,24 +334,13 @@ fn checked_ledger_dir(ledger_dir: &Path) -> Result<()> {
             file_label(ledger_dir)
         )));
     }
-    if dir_writable_by_others(&metadata) {
+    if !is_closed(ledger_dir, &metadata) {
         return Err(Error::Config(format!(
             "the ledger directory {} can be written by its group or by other users; run chmod go-w on it or point the ledger at a directory only you can write",
             file_label(ledger_dir)
         )));
     }
     Ok(())
-}
-
-#[cfg(unix)]
-fn dir_writable_by_others(metadata: &Metadata) -> bool {
-    use std::os::unix::fs::PermissionsExt;
-    metadata.permissions().mode() & 0o022 != 0
-}
-
-#[cfg(not(unix))]
-fn dir_writable_by_others(_metadata: &Metadata) -> bool {
-    false
 }
 
 fn sweep_stale_temporaries(ledger_dir: &Path) {
@@ -481,25 +505,51 @@ mod tests {
     }
 
     #[cfg(unix)]
-    #[test]
-    fn a_group_or_other_writable_ledger_directory_is_refused() {
+    fn mode_of(path: &Path) -> u32 {
         use std::os::unix::fs::PermissionsExt;
-        for mode in [0o720, 0o702, 0o777] {
+        std::fs::metadata(path).expect("stat").permissions().mode() & 0o777
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_ledger_directory_of_this_user_that_others_can_write_is_closed_and_used() {
+        use std::os::unix::fs::PermissionsExt;
+        for (mode, expected) in [
+            (0o720, 0o700),
+            (0o702, 0o700),
+            (0o777, 0o755),
+            (0o775, 0o755),
+        ] {
             let ledger_dir = fresh_dir(&format!("writable-{mode:o}"));
             std::fs::set_permissions(&ledger_dir, std::fs::Permissions::from_mode(mode))
                 .expect("open the dir");
-            let Err(error) = load_hash_key(&ledger_dir) else {
-                panic!("mode {mode:o} was accepted");
-            };
-            assert!(error.to_string().contains("chmod go-w"), "{error}");
-            assert_names_only_the_file(&error.to_string(), &ledger_dir);
-            assert!(!args_key_path(&ledger_dir).exists(), "no key is written");
+            load_hash_key(&ledger_dir).expect("a key");
+            assert_eq!(mode_of(&ledger_dir), expected, "{mode:o}");
+            assert!(args_key_path(&ledger_dir).exists());
         }
     }
 
     #[cfg(unix)]
     #[test]
-    fn the_read_only_check_creates_nothing_and_spares_the_default_data_directory() {
+    fn a_writable_ledger_directory_of_another_owner_is_refused() {
+        let shared = Path::new("/tmp");
+        let metadata = std::fs::metadata(shared).expect("stat");
+        if foreign_owner(&metadata).is_none() || !writable_by_others(&metadata) {
+            return;
+        }
+        let Err(error) = load_hash_key(shared) else {
+            panic!("another user's open folder was accepted");
+        };
+        assert!(error.to_string().contains("chmod go-w"), "{error}");
+        assert!(
+            refusal_within(shared, Path::new("/nonexistent-data-dir"))
+                .is_some_and(|message| message.contains("chmod go-w"))
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_read_only_check_creates_nothing_and_changes_no_mode() {
         use std::os::unix::fs::PermissionsExt;
         let ledger_dir = fresh_dir("read-only-check");
         let elsewhere = Path::new("/nonexistent-data-dir");
@@ -508,70 +558,110 @@ mod tests {
         assert!(!args_key_path(&ledger_dir).exists(), "no key is written");
         std::fs::set_permissions(&ledger_dir, std::fs::Permissions::from_mode(0o770))
             .expect("open the dir");
-        assert!(
-            refusal_within(&ledger_dir, elsewhere)
-                .is_some_and(|message| message.contains("chmod go-w"))
+        assert_eq!(
+            refusal_within(&ledger_dir, elsewhere),
+            None,
+            "the next start closes it"
         );
-        assert_eq!(refusal_within(&ledger_dir, &ledger_dir), None);
-        let mode = std::fs::metadata(&ledger_dir)
-            .expect("metadata")
-            .permissions()
-            .mode();
-        assert_eq!(mode & 0o777, 0o770, "the check changes no mode");
+        assert_eq!(mode_of(&ledger_dir), 0o770, "the check changes no mode");
+    }
+
+    #[test]
+    fn a_key_moved_aside_while_it_is_read_is_absent_and_not_a_fault() {
+        let ledger_dir = fresh_dir("moved-while-read");
+        let path = args_key_path(&ledger_dir);
+        std::fs::write(&path, b"short").expect("damage");
+        let metadata = std::fs::symlink_metadata(&path).expect("metadata");
+        std::fs::remove_file(&path).expect("moved aside by another starter");
+        let error = inspect_key_file(&path, &metadata).expect_err("gone");
+        assert_eq!(error.kind(), std::io::ErrorKind::NotFound);
+        assert!(key_or_damage(&path).expect("no fault").is_none());
+        assert!(existing_key(&path).expect("no fault").is_none());
+    }
+
+    #[test]
+    fn a_damaged_key_is_moved_aside_once_and_a_new_one_is_shared_by_every_start() {
+        let ledger_dir = fresh_dir("damaged");
+        let path = args_key_path(&ledger_dir);
+        std::fs::write(&path, b"short").expect("damage");
+        assert!(args_key_damage(&ledger_dir).is_some_and(|text| text.contains("5 bytes")));
+        assert_eq!(
+            std::fs::read(&path).expect("read"),
+            b"short",
+            "a check changes nothing"
+        );
+        let starters: Vec<_> = (0..8)
+            .map(|_| {
+                let ledger_dir = ledger_dir.to_path_buf();
+                std::thread::spawn(move || load_key_bytes(&ledger_dir))
+            })
+            .collect();
+        let keys: Vec<[u8; KEY_BYTES]> = starters
+            .into_iter()
+            .map(|starter| starter.join().expect("join").expect("a start works"))
+            .collect();
+        let on_disk = std::fs::read(&path).expect("the new key");
+        assert!(keys.iter().all(|key| key.as_slice() == on_disk));
+        let aside: Vec<String> = names_in(&ledger_dir)
+            .into_iter()
+            .filter(|name| is_damaged_key(name))
+            .collect();
+        assert_eq!(aside.len(), 1, "{aside:?}");
+        assert_eq!(
+            std::fs::read(ledger_dir.join(&aside[0])).expect("kept"),
+            b"short"
+        );
+        assert_eq!(args_key_damage(&ledger_dir), None);
+    }
+
+    #[test]
+    fn a_folder_or_a_link_in_place_of_the_key_is_moved_aside_too() {
+        let ledger_dir = fresh_dir("not-a-file");
+        let path = args_key_path(&ledger_dir);
+        std::fs::create_dir(&path).expect("a folder");
+        load_hash_key(&ledger_dir).expect("a new key");
+        assert_eq!(std::fs::read(&path).expect("key").len(), KEY_BYTES);
+        #[cfg(unix)]
+        {
+            let target = ledger_dir.join("target");
+            std::fs::write(&target, [9u8; KEY_BYTES]).expect("target");
+            std::fs::remove_file(&path).expect("remove");
+            std::os::unix::fs::symlink(&target, &path).expect("link");
+            load_hash_key(&ledger_dir).expect("a new key");
+            assert_ne!(std::fs::read(&path).expect("key"), [9u8; KEY_BYTES]);
+            assert_eq!(std::fs::read(&target).expect("target"), [9u8; KEY_BYTES]);
+        }
     }
 
     #[cfg(unix)]
     #[test]
-    fn a_key_file_owned_by_another_user_is_refused() {
-        use std::os::unix::fs::MetadataExt;
+    fn a_key_other_users_can_read_is_closed_and_kept() {
+        use std::os::unix::fs::PermissionsExt;
+        let ledger_dir = fresh_dir("shared");
+        let path = args_key_path(&ledger_dir);
+        std::fs::write(&path, [3u8; KEY_BYTES]).expect("key file");
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).expect("mode");
+        assert_eq!(load_key_bytes(&ledger_dir).expect("key"), [3u8; KEY_BYTES]);
+        let mode = std::fs::metadata(&path).expect("stat").permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
+        assert!(
+            !names_in(&ledger_dir)
+                .iter()
+                .any(|name| is_damaged_key(name))
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_file_of_another_user_is_no_key_of_this_one() {
         let ledger_dir = fresh_dir("owner");
         let path = args_key_path(&ledger_dir);
         std::fs::write(&path, [0u8; KEY_BYTES]).expect("key file");
-        let own_key = std::fs::metadata(&path).expect("key metadata");
-        assert_eq!(own_key.uid(), crate::file_safety::effective_uid());
-        assert!(check_owner(&path, &own_key).is_ok());
-        let foreign = std::fs::metadata("/").expect("root metadata");
-        if foreign.uid() != crate::file_safety::effective_uid() {
-            let Err(error) = check_owner(&path, &foreign) else {
-                panic!("a key owned by uid {} was accepted", foreign.uid());
-            };
-            assert!(error.to_string().contains("who runs ownserp"), "{error}");
+        assert_eq!(foreign_owner(&std::fs::metadata(&path).expect("own")), None);
+        if crate::file_safety::effective_uid() != 0 {
+            let root = std::fs::metadata("/").expect("root metadata");
+            assert_eq!(foreign_owner(&root), Some(0));
         }
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn a_refused_key_says_the_chain_goes_on() {
-        use std::os::unix::fs::PermissionsExt;
-        let ledger_dir = fresh_dir("wording");
-        let path = args_key_path(&ledger_dir);
-        std::fs::write(&path, [0u8; KEY_BYTES]).expect("key file");
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).expect("mode");
-        let shared = load_hash_key(&ledger_dir).expect_err("shared").to_string();
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).expect("mode");
-        std::fs::write(&path, [0u8; 5]).expect("short key");
-        let short = load_hash_key(&ledger_dir).expect_err("short").to_string();
-        for message in [shared, short] {
-            assert!(!message.contains("new ledger chain"), "{message}");
-            assert!(message.contains("chain goes on"), "{message}");
-            assert_names_only_the_file(&message, &ledger_dir);
-            assert!(message.contains("args.key"), "{message}");
-        }
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn a_shared_or_short_key_file_is_refused() {
-        use std::os::unix::fs::PermissionsExt;
-        let ledger_dir = fresh_dir("shape");
-        let path = args_key_path(&ledger_dir);
-        std::fs::write(&path, [0u8; KEY_BYTES]).expect("key file");
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).expect("mode");
-        assert!(load_hash_key(&ledger_dir).is_err());
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).expect("mode");
-        assert!(load_hash_key(&ledger_dir).is_ok());
-        std::fs::write(&path, [0u8; 5]).expect("short key");
-        assert!(load_hash_key(&ledger_dir).is_err());
     }
 
     fn without_hard_links(_source: &Path, _target: &Path) -> std::io::Result<()> {
@@ -628,10 +718,7 @@ mod tests {
         let ledger_dir = fresh_dir("no-links-existing");
         let path = args_key_path(&ledger_dir);
         let key = load_key_linking(&ledger_dir, |source, target| {
-            let mut other = private_options()
-                .create_new(true)
-                .open(target)
-                .expect("the other starter");
+            let mut other = create_new_private_file(target).expect("the other starter");
             other.write_all(&[7u8; KEY_BYTES]).expect("its key");
             without_hard_links(source, target)
         })

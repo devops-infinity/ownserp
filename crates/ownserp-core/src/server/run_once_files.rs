@@ -4,15 +4,20 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use crate::error::{Error, code};
+use crate::error::{Error, code, file_label};
 use crate::file_safety::{
-    create_private_dir, create_private_file, open_private_read_write, open_read_no_follow, sync_dir,
+    create_private_dir, create_private_file, open_private_read_write, open_read_no_follow,
+    path_names_file, sync_dir,
 };
 use crate::fs_read::read_capped;
+use crate::utc::unix_now;
 
+use super::run_once::UNKNOWN_REMEDY;
 pub(super) use crate::ledger::{
     RUN_ONCE_DIR as ANSWERS_DIR, RUN_ONCE_LOCK_FILE as LOCK_FILE, RUN_ONCE_STORE_FILE as STORE_FILE,
 };
+const DAMAGED_PREFIX: &str = "run-once-";
+const DAMAGED_SUFFIX: &str = "-damaged.jsonl";
 const ANSWER_SUFFIX: &str = ".json";
 const TEMP_SUFFIX: &str = ".tmp";
 const CLAIM_ID_CHARS: usize = 32;
@@ -20,14 +25,13 @@ const MAX_STORE_BYTES: u64 = 16 * 1024 * 1024;
 const LOCK_WAIT: Duration = Duration::from_secs(5);
 const LOCK_WAIT_STEP: Duration = Duration::from_millis(10);
 const LOCK_RETRY_SECS: u64 = 1;
-const DAMAGED_REMEDY: &str = "The run-once store in the ledger folder is damaged, so this keyed call was neither replayed nor sent, and nothing was billed. A caller cannot fix this: tell the operator. The operator deletes run-once.jsonl and the run-once folder in the ledger folder; every ownserp process on that ledger reads the store again on its next keyed call, and the stored answers are forgotten, so a repeat of an answered key pays again.";
-pub(super) const NEWER_REMEDY: &str = "A newer ownserp build wrote the run-once store run-once.jsonl in the ledger folder, so this build neither replayed nor sent this keyed call, and nothing was billed. A caller cannot fix this: tell the operator, who runs the newest ownserp build on every process that uses this ledger folder. Keep run-once.jsonl and the run-once folder as they are, because they hold the newer build's stored answers.";
-const FAILED_REMEDY: &str = "The run-once store run-once.jsonl in the ledger folder could not be read or written, so this keyed call was neither replayed nor sent, and nothing was billed. A caller cannot fix this: tell the operator, who checks the ledger folder's permissions, owner, and free space.";
+pub(super) const NEWER_REMEDY: &str = "Send the call without its runOnceKey, or tell the operator: a newer ownserp build wrote the run-once store run-once.jsonl in the ledger folder, so this build neither replayed nor sent this keyed call, and nothing was billed. The operator runs the newest ownserp build on every process that uses this ledger folder. Keep run-once.jsonl and the run-once folder as they are, because they hold the newer build's stored answers.";
+pub(super) const FAILED_REMEDY: &str = "Send the call without its runOnceKey, or tell the operator: the run-once store run-once.jsonl in the ledger folder could not be read or written, so this keyed call was neither replayed nor sent, and nothing was billed. The operator checks the ledger folder's permissions, owner, and free space.";
 const BUSY_REMEDY: &str = "Another ownserp process or call held run-once.lock in the ledger folder for the whole wait, so nothing was sent or billed. Wait the seconds in retryAfterSecs and send the same call with the same runOnceKey.";
 
 #[derive(Debug)]
 pub(super) enum Fault {
-    Damaged {
+    AnswerLost {
         file: String,
         detail: String,
     },
@@ -44,8 +48,8 @@ pub(super) enum Fault {
 }
 
 impl Fault {
-    pub(super) fn damaged(file: impl Into<String>, detail: impl Into<String>) -> Self {
-        Self::Damaged {
+    pub(super) fn answer_lost(file: impl Into<String>, detail: impl Into<String>) -> Self {
+        Self::AnswerLost {
             file: file.into(),
             detail: detail.into(),
         }
@@ -61,12 +65,12 @@ impl Fault {
 
     pub(super) fn into_error(self) -> Error {
         match self {
-            Self::Damaged { file, detail } => Error::Refused {
-                code: code::LEDGER_FAULT,
+            Self::AnswerLost { file, detail } => Error::Refused {
+                code: code::RUN_ONCE_UNKNOWN,
                 message: format!(
-                    "the run-once store file {file} is damaged ({detail}), so this keyed call was neither replayed nor sent"
+                    "the first call with this runOnceKey was answered, and its stored answer {file} is lost ({detail})"
                 ),
-                remedy: DAMAGED_REMEDY,
+                remedy: UNKNOWN_REMEDY,
             },
             Self::Newer { line, version } => Error::Refused {
                 code: code::LEDGER_FAULT,
@@ -143,41 +147,62 @@ impl Files {
         create_private_dir(&self.dir)
             .map_err(|error| Fault::failed(LOCK_FILE, "creating the ledger folder", &error))?;
         let path = self.dir.join(LOCK_FILE);
-        inspect(&path, LOCK_FILE)?;
-        let file = open_private_read_write(&path)
-            .map_err(|error| Fault::failed(LOCK_FILE, "opening the lock file", &error))?;
         let deadline = Instant::now().checked_add(LOCK_WAIT);
         loop {
-            match file.try_lock() {
-                Ok(()) => return Ok(StoreLock { file }),
-                Err(TryLockError::WouldBlock) => {}
-                Err(TryLockError::Error(error)) => {
-                    return Err(Fault::failed(LOCK_FILE, "locking the lock file", &error));
-                }
+            if inspect(&path, LOCK_FILE)? == Found::Other {
+                return Err(not_a_file(LOCK_FILE));
             }
-            if deadline.is_none_or(|deadline| Instant::now() >= deadline) {
-                return Err(Fault::Busy);
+            let file = open_private_read_write(&path)
+                .map_err(|error| Fault::failed(LOCK_FILE, "opening the lock file", &error))?;
+            wait_for_lock(&file, deadline)?;
+            // `ownserp audit remove` can delete the file while this process waits for it.
+            if path_names_file(&path, &file)
+                .map_err(|error| Fault::failed(LOCK_FILE, "inspecting the lock file", &error))?
+            {
+                return Ok(StoreLock { file });
             }
-            std::thread::sleep(LOCK_WAIT_STEP);
         }
     }
 
-    pub(super) fn read_store(&self) -> Result<Option<String>, Fault> {
+    /// The store's text, or what makes the whole file unreadable.
+    pub(super) fn read_store(&self) -> Result<Result<String, String>, Fault> {
         let path = self.store();
-        let Some(file) = open_regular(&path, STORE_FILE)? else {
-            return Ok(None);
-        };
+        match inspect(&path, STORE_FILE)? {
+            Found::Nothing => return Ok(Ok(String::new())),
+            Found::Other => return Ok(Err("it is not a regular file".to_owned())),
+            Found::File => {}
+        }
+        let file = open_read_no_follow(&path)
+            .map_err(|error| Fault::failed(STORE_FILE, "opening the file", &error))?;
         let bytes = read_capped(file, MAX_STORE_BYTES)
-            .map_err(|error| Fault::failed(STORE_FILE, "reading the store", &error))?
-            .ok_or_else(|| {
-                Fault::damaged(
-                    STORE_FILE,
-                    format!("it passes the {MAX_STORE_BYTES} byte cap"),
-                )
-            })?;
-        String::from_utf8(bytes)
-            .map(Some)
-            .map_err(|_| Fault::damaged(STORE_FILE, "it is not UTF-8 text"))
+            .map_err(|error| Fault::failed(STORE_FILE, "reading the store", &error))?;
+        Ok(bytes.map_or_else(
+            || Err(format!("it passes the {MAX_STORE_BYTES} byte cap")),
+            |bytes| Ok(String::from_utf8_lossy(&bytes).into_owned()),
+        ))
+    }
+
+    pub(super) fn move_store_aside(&self, damage: &str) -> Result<(), Fault> {
+        let stamp = unix_now();
+        let mut aside = self
+            .dir
+            .join(format!("{DAMAGED_PREFIX}{stamp}{DAMAGED_SUFFIX}"));
+        let mut counter = 1u32;
+        while std::fs::symlink_metadata(&aside).is_ok() {
+            aside = self
+                .dir
+                .join(format!("{DAMAGED_PREFIX}{stamp}-{counter}{DAMAGED_SUFFIX}"));
+            counter = counter.saturating_add(1);
+        }
+        std::fs::rename(self.store(), &aside)
+            .map_err(|error| Fault::failed(STORE_FILE, "moving the damaged file aside", &error))?;
+        sync_dir(&self.dir);
+        tracing::warn!(
+            kept = %file_label(&aside),
+            damage,
+            "the run-once store was damaged, so it was moved aside and every key that could be read was kept; a repeat of a lost key pays again"
+        );
+        Ok(())
     }
 
     pub(super) fn write_store(&self, text: &str) -> Result<(), Fault> {
@@ -187,11 +212,11 @@ impl Files {
     pub(super) fn read_answer(&self, claim_id: &str, cap: u64) -> Result<Vec<u8>, Fault> {
         let label = answer_label(claim_id);
         let Some(file) = open_regular(&self.answer(claim_id), &label)? else {
-            return Err(Fault::damaged(label, "the stored answer is missing"));
+            return Err(Fault::answer_lost(label, "the file is missing"));
         };
         read_capped(file, cap)
             .map_err(|error| Fault::failed(label.clone(), "reading a stored answer", &error))?
-            .ok_or_else(|| Fault::damaged(label, "it is larger than the store recorded"))
+            .ok_or_else(|| Fault::answer_lost(label, "it is larger than the store recorded"))
     }
 
     pub(super) fn write_answer(&self, claim_id: &str, bytes: &[u8]) -> Result<(), Fault> {
@@ -223,20 +248,51 @@ impl Files {
     }
 }
 
-fn inspect(path: &Path, label: &str) -> Result<bool, Fault> {
-    match std::fs::symlink_metadata(path) {
-        Ok(found) if found.file_type().is_symlink() || !found.is_file() => {
-            Err(Fault::damaged(label, "it is not a regular file"))
+fn wait_for_lock(file: &File, deadline: Option<Instant>) -> Result<(), Fault> {
+    loop {
+        match file.try_lock() {
+            Ok(()) => return Ok(()),
+            Err(TryLockError::WouldBlock) => {}
+            Err(TryLockError::Error(error)) => {
+                return Err(Fault::failed(LOCK_FILE, "locking the lock file", &error));
+            }
         }
-        Ok(_) => Ok(true),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        if deadline.is_none_or(|deadline| Instant::now() >= deadline) {
+            return Err(Fault::Busy);
+        }
+        std::thread::sleep(LOCK_WAIT_STEP);
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Found {
+    Nothing,
+    File,
+    Other,
+}
+
+fn not_a_file(label: &str) -> Fault {
+    Fault::Failed {
+        file: label.to_owned(),
+        context: "inspecting the file",
+        detail: "it is not a regular file".to_owned(),
+    }
+}
+
+fn inspect(path: &Path, label: &str) -> Result<Found, Fault> {
+    match std::fs::symlink_metadata(path) {
+        Ok(found) if found.is_file() => Ok(Found::File),
+        Ok(_) => Ok(Found::Other),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Found::Nothing),
         Err(error) => Err(Fault::failed(label, "inspecting the file", &error)),
     }
 }
 
 fn open_regular(path: &Path, label: &str) -> Result<Option<File>, Fault> {
-    if !inspect(path, label)? {
-        return Ok(None);
+    match inspect(path, label)? {
+        Found::Nothing => return Ok(None),
+        Found::Other => return Err(Fault::answer_lost(label, "it is not a regular file")),
+        Found::File => {}
     }
     match open_read_no_follow(path) {
         Ok(file) => Ok(Some(file)),
@@ -266,6 +322,24 @@ fn write_atomic(path: &Path, label: &str, bytes: &[u8]) -> Result<(), Fault> {
 #[cfg(test)]
 mod tests {
     use super::{STORE_FILE, TEMP_SUFFIX};
+
+    #[cfg(unix)]
+    #[test]
+    fn a_lock_file_removed_while_a_process_waits_for_it_is_opened_again() {
+        let scratch = crate::scratch_dir::ScratchDir::new("run-once-lock-removed");
+        let files = super::Files::new(scratch.path());
+        let first = files.lock().expect("the first lock");
+        let waiter = {
+            let files = super::Files::new(scratch.path());
+            std::thread::spawn(move || files.lock().map(|_lock| ()))
+        };
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        let path = scratch.join(super::LOCK_FILE);
+        std::fs::remove_file(&path).expect("audit remove");
+        drop(first);
+        waiter.join().expect("join").expect("the waiter locks");
+        assert!(path.exists(), "it holds the file the path names");
+    }
 
     #[test]
     fn the_ledger_lists_the_store_temp_file_this_module_writes() {

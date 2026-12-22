@@ -3,7 +3,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use crate::error::{Error, Result, io};
-use crate::file_safety::sync_dir;
+use crate::file_safety::{open_read_no_follow, sync_dir};
 use crate::utc::unix_now;
 
 use super::chain::{
@@ -11,14 +11,15 @@ use super::chain::{
     load_chain, parse_line, read_line_capped, read_rows, reader_from, settle_tail,
 };
 use super::file::{
-    ensure_regular_file, ensure_same_file, file_label, file_matches, open_for_rotate,
-    open_read_only, remove_if_present, sync_parent_dir, wait_for_lock,
+    ASIDE_TEMP_EXTENSION, ensure_regular_file, ensure_same_file, file_label, file_matches,
+    open_for_rotate, remove_if_present, wait_for_lock,
 };
+use super::heal::salvage;
 use super::inner::{book_abandoned, is_abandoned, unrecorded_expired};
 use super::reservations::{
     Board, BoardFault, Share, Timing, board_path, clock_millis, temp_fault, temp_path,
 };
-use super::rollover::{Carry, carried_rows, start_carried_chain};
+use super::rollover::{Carry, carried_rows, fresh_chain_path, start_carried_chain};
 use super::{
     ARGS_KEY_FILE, ARGS_KEY_LOCK_FILE, LEDGER_FILE, LOCK_WAIT_LIMIT, LedgerInspection, LedgerRow,
     LedgerState, ReservationState, ledger_stem,
@@ -53,7 +54,7 @@ impl Abandoned {
 /// Checks the hash chain of the ledger file and returns the number of rows.
 pub fn verify(path: &Path) -> Result<u64> {
     ensure_regular_file(path)?;
-    let file = open_read_only(path).map_err(io("opening the ledger"))?;
+    let file = open_read_no_follow(path).map_err(io("opening the ledger"))?;
     ensure_same_file(path, &file)?;
     wait_for_lock(&file, path, Instant::now() + LOCK_WAIT_LIMIT, false)?;
     let counted = count_chain(&file, path);
@@ -71,7 +72,7 @@ pub fn rotate(path: &Path) -> Result<(u64, PathBuf)> {
         let (cursor, board) = book_expired_claims(&file, path, cursor)?;
         let rows = count_chain(&file, path)?;
         let carried = carried_rows(&cursor, board.as_ref(), Carry::CallerWindows, unix_now());
-        start_carried_chain(path, carried).map(|archive| (rows, archive))
+        start_carried_chain(&file, path, archive_path(path), carried).map(|archive| (rows, archive))
     });
     let _ = file.unlock();
     rotated
@@ -99,46 +100,48 @@ fn book_expired_claims(
         identity: None,
     };
     book_abandoned(&mut chain, file, path, &expired, WriteFault::None)?;
-    if let Err(error) = board.publish(&board_file, "", &Share::default()) {
-        tracing::warn!(%error, "the expired claims were recorded in the archived chain and stay in the reservation file, so the fresh chain records them again");
-    }
-    Ok((chain.cursor, Some(board)))
+    let recorded = &chain.cursor.recorded_claims;
+    let board = match board.publish(&board_file, "", &Share::default(), recorded) {
+        Ok(()) => Board::read(&board_file, clock_millis(), Timing::STANDARD).ok(),
+        Err(error) => {
+            tracing::warn!(%error, "the expired claims were recorded in the archived chain and stay in the reservation file, so the fresh chain records them again");
+            Some(board)
+        }
+    };
+    Ok((chain.cursor, board))
 }
 
-/// Archives a damaged ledger so a fresh chain can start; returns the count of rows that verify and the archive path.
+/// Archives a damaged ledger and starts a fresh chain that keeps each caller's last 24 hours; returns the count of rows that verify and the archive path.
 pub fn rotate_damaged(path: &Path) -> Result<(u64, PathBuf)> {
-    archive_ledger(path, |file, path| {
-        let (state, _, detail) = classify(file)?;
+    let file = open_for_rotate(path)?;
+    wait_for_lock(&file, path, Instant::now() + LOCK_WAIT_LIMIT, true)?;
+    let rotated = ensure_same_file(path, &file).and_then(|()| {
+        let (state, _, detail) = classify(&file)?;
         if state == LedgerState::NewerFormat {
             return Err(Error::Ledger(format!(
                 "{}: {detail}; upgrade ownserp to read it. The file was left in place",
                 file_label(path)
             )));
         }
-        valid_prefix(file)
-    })
-}
-
-fn archive_ledger(
-    path: &Path,
-    count_rows: fn(&File, &Path) -> Result<u64>,
-) -> Result<(u64, PathBuf)> {
-    let file = open_for_rotate(path)?;
-    wait_for_lock(&file, path, Instant::now() + LOCK_WAIT_LIMIT, true)?;
-    let archived = ensure_same_file(path, &file)
-        .and_then(|()| count_rows(&file, path))
-        .and_then(|rows| {
-            let archive = archive_path(path);
-            std::fs::rename(path, &archive).map_err(io("archiving the ledger"))?;
-            sync_parent_dir(path);
-            Ok((rows, archive))
-        });
+        let rows = valid_prefix(&file)?;
+        let cursor = salvage(&file)?.cursor;
+        let board = Board::read(&board_path(path), clock_millis(), Timing::STANDARD).ok();
+        let carried = carried_rows(&cursor, board.as_ref(), Carry::CallerWindows, unix_now());
+        start_carried_chain(&file, path, archive_path(path), carried).map(|archive| (rows, archive))
+    });
     let _ = file.unlock();
-    archived
+    rotated
 }
 
 pub(super) fn archive_path(path: &Path) -> PathBuf {
-    let stamp = unix_now();
+    free_path(path, &unix_now().to_string())
+}
+
+pub(super) fn aside_path(path: &Path, mark: &str) -> PathBuf {
+    free_path(path, &format!("{}-{mark}", unix_now()))
+}
+
+fn free_path(path: &Path, stamp: &str) -> PathBuf {
     let parent = path.parent().unwrap_or_else(|| Path::new("."));
     let stem = path
         .file_stem()
@@ -159,11 +162,22 @@ pub fn remove(ledger_dir: &Path) -> (Vec<PathBuf>, Option<Error>) {
         Ok(candidates) => candidates,
         Err(error) => return (Vec::new(), Some(error)),
     };
-    let held = match hold_for_removal(&ledger_dir.join(LEDGER_FILE), REMOVE_BUSY) {
-        Ok(held) => held,
+    let held = match hold_for_removal(&ledger_dir.join(LEDGER_FILE), REMOVE_BUSY)
+        .and_then(|ledger| Ok((ledger, hold_run_once(ledger_dir)?)))
+    {
+        Ok((ledger, run_once)) => ledger.into_iter().chain(run_once).collect(),
         Err(error) => return (Vec::new(), Some(error)),
     };
     remove_all(candidates, remove_ledger_file, Some(ledger_dir), held)
+}
+
+fn hold_run_once(ledger_dir: &Path) -> Result<Option<File>> {
+    let path = ledger_dir.join(RUN_ONCE_LOCK_FILE);
+    // A link or a folder there is no lock any server can hold.
+    if !std::fs::symlink_metadata(&path).is_ok_and(|found| found.is_file()) {
+        return Ok(None);
+    }
+    hold_for_removal(&path, REMOVE_BUSY)
 }
 
 /// Reservation files that exist beside the ledger.
@@ -177,7 +191,7 @@ pub fn reservation_files(ledger: &Path) -> Vec<PathBuf> {
 
 /// Deletes the reservation files under the ledger lock and returns the deleted paths.
 pub fn clear_reservations(ledger: &Path) -> Result<Vec<PathBuf>> {
-    let held = hold_for_removal(ledger, CLEAR_BUSY)?;
+    let held = Vec::from_iter(hold_for_removal(ledger, CLEAR_BUSY)?);
     let board = board_path(ledger);
     let (removed, failure) = remove_all(
         vec![temp_path(&board), board],
@@ -192,7 +206,7 @@ fn remove_all(
     paths: Vec<PathBuf>,
     remover: fn(&Path) -> Result<bool>,
     dir: Option<&Path>,
-    held: Option<File>,
+    held: Vec<File>,
 ) -> (Vec<PathBuf>, Option<Error>) {
     let mut removed = Vec::new();
     let mut failure = None;
@@ -208,7 +222,7 @@ fn remove_all(
     if let (false, Some(dir)) = (removed.is_empty(), dir) {
         sync_dir(dir);
     }
-    if let Some(file) = held {
+    for file in held {
         let _ = file.unlock();
     }
     (removed, failure)
@@ -314,18 +328,36 @@ pub fn removable_files(ledger_dir: &Path) -> Result<Vec<PathBuf>> {
     Ok(found)
 }
 
+fn is_damaged_run_once(name: &str) -> bool {
+    name.strip_prefix("run-once-")
+        .and_then(|rest| rest.strip_suffix("-damaged.jsonl"))
+        .is_some_and(|stamp| {
+            !stamp.is_empty()
+                && stamp
+                    .bytes()
+                    .all(|byte| byte.is_ascii_digit() || byte == b'-')
+        })
+}
+
 fn is_ledger_owned(name: &str) -> bool {
-    let board = board_path(Path::new(LEDGER_FILE));
+    let ledger = Path::new(LEDGER_FILE);
+    let board = board_path(ledger);
     let archive_prefix = format!("{}-", ledger_stem());
     name == LEDGER_FILE
         || Path::new(name) == board
         || Path::new(name) == temp_path(&board)
+        || Path::new(name) == fresh_chain_path(ledger)
         || name == ARGS_KEY_FILE
         || name == ARGS_KEY_LOCK_FILE
         || name == RUN_ONCE_DIR
         || RUN_ONCE_FILES.contains(&name)
+        || is_damaged_run_once(name)
         || crate::hash_key::is_key_temporary(name)
-        || (name.starts_with(&archive_prefix) && name.ends_with(".jsonl"))
+        || crate::hash_key::is_damaged_key(name)
+        || (name.starts_with(&archive_prefix)
+            && Path::new(name)
+                .extension()
+                .is_some_and(|found| found == "jsonl" || found == ASIDE_TEMP_EXTENSION))
 }
 
 pub(super) fn inspect_reservations(ledger: &Path, timing: Timing) -> ReservationState {
@@ -335,6 +367,12 @@ pub(super) fn inspect_reservations(ledger: &Path, timing: Timing) -> Reservation
     }
     match Board::load(&path, clock_millis(), timing) {
         Ok(board) => {
+            if let Some(reason) = board.damage() {
+                return ReservationState::Repairable {
+                    reason: reason.to_owned(),
+                    path,
+                };
+            }
             let claims = board.everyone();
             if claims.live == 0 && claims.expired == 0 && !path.exists() {
                 return ReservationState::Absent;
@@ -391,7 +429,7 @@ fn open_for_inspection(path: &Path, wait: Duration) -> std::result::Result<File,
     if !found.is_file() {
         return Err(not_regular("the ledger path is not a regular file"));
     }
-    let file = open_read_only(path).map_err(|error| {
+    let file = open_read_no_follow(path).map_err(|error| {
         not_regular(format!("the ledger cannot be opened for reading: {error}"))
     })?;
     if !matches!(file_matches(path, &file), Ok(true)) {
@@ -419,11 +457,40 @@ fn not_regular(detail: impl Into<String>) -> LedgerInspection {
     LedgerInspection::report(LedgerState::NotRegular, 0, detail)
 }
 
-fn classify(file: &File) -> Result<Verdict> {
+pub(super) fn classify(file: &File) -> Result<Verdict> {
     classify_counting(file, &mut Abandoned::default())
 }
 
 fn classify_counting(file: &File, abandoned: &mut Abandoned) -> Result<Verdict> {
+    let (state, rows, detail) = classify_chain(file, abandoned)?;
+    if !matches!(state, LedgerState::DamagedChain | LedgerState::Foreign) {
+        return Ok((state, rows, detail));
+    }
+    let found = salvage(file)?;
+    if let Some(version) = found.newer {
+        return Ok(newer_verdict(rows, "a row", version));
+    }
+    if state == LedgerState::Foreign && found.is_ledger() {
+        let detail = format!(
+            "the first row is damaged; {} later rows can still be read",
+            found.rows
+        );
+        return Ok((LedgerState::DamagedChain, 0, detail));
+    }
+    Ok((state, rows, detail))
+}
+
+fn newer_verdict(rows: u64, row: &str, version: u64) -> Verdict {
+    (
+        LedgerState::NewerFormat,
+        rows,
+        format!(
+            "{row} is ledger format version {version}, newer than this binary supports ({LEDGER_VERSION})"
+        ),
+    )
+}
+
+fn classify_chain(file: &File, abandoned: &mut Abandoned) -> Result<Verdict> {
     let mut reader = reader_from(file, 0)?;
     let mut previous = String::from(GENESIS);
     let mut rows = 0u64;
@@ -476,14 +543,7 @@ fn classify_counting(file: &File, abandoned: &mut Abandoned) -> Result<Verdict> 
 
 fn judge_row(row: &LedgerRow, is_terminated: bool, previous: &str, rows: u64) -> Option<Verdict> {
     if row.v > LEDGER_VERSION {
-        return Some((
-            LedgerState::NewerFormat,
-            rows,
-            format!(
-                "row {} is ledger format version {}, newer than this binary supports ({LEDGER_VERSION})",
-                row.seq, row.v
-            ),
-        ));
+        return Some(newer_verdict(rows, &format!("row {}", row.seq), row.v));
     }
     let is_linked = links(previous, rows.saturating_add(1), row);
     if !is_terminated {
@@ -604,8 +664,8 @@ mod tests {
     use crate::ledger::chain::GENESIS;
     use crate::ledger::reservations::{Claim, Timing, board_path, temp_path, unix_millis};
     use crate::ledger::testing::{
-        SHORT, append_raw, exclusive_holder, expired_stamp, line_of, open_timed, plant_claim,
-        record, row_with, wait_until, write_rows,
+        SHORT, append_raw, exclusive_holder, expired_stamp, line_of, open_booking, open_timed,
+        plant_claim, record, row_with, wait_until, write_rows,
     };
     use crate::ledger::{Ledger, LedgerState, ReservationState};
     use crate::scratch_dir::ScratchDir;
@@ -661,6 +721,51 @@ mod tests {
     }
 
     #[test]
+    fn remove_waits_for_a_held_run_once_lock_and_then_removes_nothing() {
+        let scratch = ScratchDir::new("ledger-remove-held-run-once");
+        let path = scratch.join("calls.jsonl");
+        write_rows(&path, 1);
+        let lock = scratch.join("run-once.lock");
+        std::fs::write(&lock, b"").expect("lock file");
+        let holder = exclusive_holder(&lock);
+        let (removed, failed) = remove(&scratch);
+        assert!(removed.is_empty(), "{removed:?}");
+        let failure = failed.expect("a held lock stops the removal");
+        assert!(matches!(failure, Error::LedgerBusy(_)), "{failure}");
+        assert!(failure.to_string().contains("run-once.lock"), "{failure}");
+        assert!(lock.exists() && path.exists());
+        holder.unlock().expect("unlock");
+        let (removed, failed) = remove(&scratch);
+        assert!(failed.is_none(), "{failed:?}");
+        assert!(removed.contains(&lock) && !lock.exists());
+    }
+
+    #[test]
+    fn remove_takes_what_a_killed_rotation_and_a_repair_left_behind() {
+        let scratch = ScratchDir::new("ledger-remove-leftovers");
+        write_rows(&scratch.join("calls.jsonl"), 1);
+        let names = [
+            "args.key.damaged-1700000000",
+            "args.key.damaged-1700000000-1",
+            "calls-1700000000-damaged.jsonl",
+            "calls-1700000000-reservations-damaged.jsonl",
+            "calls-1700000000.tmp",
+            "calls.carry.tmp",
+            "run-once-1700000000-damaged.jsonl",
+        ];
+        for name in names {
+            std::fs::write(scratch.join(name), b"x").expect("write");
+        }
+        std::fs::write(scratch.join("args.key.damaged-note"), b"x").expect("write");
+        let (removed, failed) = remove(&scratch);
+        assert!(failed.is_none(), "{failed:?}");
+        for name in names {
+            assert!(removed.contains(&scratch.join(name)), "{name}: {removed:?}");
+        }
+        assert!(scratch.join("args.key.damaged-note").exists());
+    }
+
+    #[test]
     fn rotate_settles_a_partial_tail_and_the_archive_verifies() {
         let scratch = ScratchDir::new("ledger-rotate-tail");
         let path = scratch.join("calls.jsonl");
@@ -707,12 +812,9 @@ mod tests {
         ));
         std::fs::write(board_path(&path), b"{not a record}\n").expect("damage");
         let damaged = inspect_reservations(&path, timing);
-        assert!(!damaged.is_usable());
-        assert!(
-            damaged
-                .next_step()
-                .contains("ownserp audit clear-reservations")
-        );
+        assert!(damaged.is_usable(), "{damaged:?}");
+        assert_eq!(damaged.as_str(), "repairable");
+        assert!(damaged.next_step().contains("Nothing to do by hand"));
         assert!(damaged.detail().contains("line 1"), "{}", damaged.detail());
         assert_eq!(
             Ledger::inspect(&path).state,
@@ -786,7 +888,7 @@ mod tests {
     fn the_chain_inspection_counts_abandoned_rows() {
         let scratch = ScratchDir::new("ledger-inspect-abandoned");
         let path = scratch.join("calls.jsonl");
-        let ledger = Ledger::open(&path).expect("ledger");
+        let ledger = open_booking(&path);
         ledger.append(record()).expect("row");
         assert_eq!(Ledger::inspect(&path).abandoned_text(), None);
         plant_claim(&path, "killed", 6, expired_stamp());
@@ -818,8 +920,8 @@ mod tests {
     {
         let scratch = ScratchDir::new("ledger-abandoned-once");
         let path = scratch.join("calls.jsonl");
-        let first = Ledger::open(&path).expect("first process");
-        let second = Ledger::open(&path).expect("second process");
+        let first = open_booking(&path);
+        let second = open_booking(&path);
         plant_claim(&path, "killed", 6, expired_stamp());
         let blocker = temp_path(&board_path(&path));
         std::fs::create_dir(&blocker).expect("block the rewrite");
@@ -836,7 +938,7 @@ mod tests {
             "the rewrite is blocked"
         );
         drop((first, second));
-        let restarted = Ledger::open(&path).expect("a restarted process");
+        let restarted = open_booking(&path);
         assert!(
             restarted
                 .reserve(crate::Credits::new(1), crate::Credits::new(100))
@@ -858,7 +960,7 @@ mod tests {
             "rotate leaves a claim the chain already holds alone"
         );
         std::fs::remove_dir(&blocker).expect("unblock");
-        let fresh = Ledger::open(&path).expect("the fresh chain");
+        let fresh = open_booking(&path);
         drop(
             fresh
                 .reserve(crate::Credits::new(1), crate::Credits::new(100))
@@ -996,6 +1098,7 @@ mod tests {
             LedgerState::Absent => Some(0),
             LedgerState::Healthy => Some(2),
             LedgerState::RepairableTail => Some(1),
+            LedgerState::DamagedChain => Some(0),
             _ => None,
         }
     }
@@ -1017,20 +1120,9 @@ mod tests {
         assert_eq!(check.chain.state, state, "{case}");
         assert!(!check.chain.next_step.is_empty(), "{case}");
         assert!(!check.reservations.next_step().is_empty(), "{case}");
-        let is_board_usable = !matches!(board, Board::Damaged);
-        assert_eq!(
-            check.is_usable(),
-            state.is_usable() && is_board_usable,
-            "{case}"
-        );
-        if !is_board_usable {
-            assert!(
-                check
-                    .reservations
-                    .next_step()
-                    .contains("clear-reservations"),
-                "{case}"
-            );
+        assert_eq!(check.is_usable(), state.is_usable(), "{case}");
+        if matches!(board, Board::Damaged) {
+            assert_eq!(check.reservations.as_str(), "repairable", "{case}");
         }
         if let Some(handle) = &handle {
             let seen = handle.totals().ok().map(|totals| totals.calls);
@@ -1122,12 +1214,16 @@ mod tests {
     }
 
     #[test]
-    fn a_torn_first_row_is_foreign_and_names_the_archive_command() {
+    fn a_torn_first_row_is_a_damaged_ledger_that_names_the_archive_command() {
         let scratch = ScratchDir::new("ledger-torn-first-row");
         let path = scratch.join("calls.jsonl");
         std::fs::write(&path, b"{\"seq\":1,\"ts_unix\":").expect("torn first row");
         let inspection = inspect_within(&path, Duration::from_millis(60));
-        assert_eq!(inspection.state, LedgerState::Foreign, "{inspection:?}");
+        assert_eq!(
+            inspection.state,
+            LedgerState::DamagedChain,
+            "{inspection:?}"
+        );
         assert!(
             inspection
                 .next_step

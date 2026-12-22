@@ -13,10 +13,13 @@ use crate::cost::usd_for_credits;
 use crate::error::{Error, HEALTH_RETRY_REMEDY, Result, code};
 use crate::ledger::{BudgetView, Totals};
 use crate::projection::usd_text;
-use crate::response::{LedgerHealth, StatusOutput, ToolUsage, UsageOutput};
+use crate::response::{
+    LedgerHealth, Note, StatusOutput, ToolUsage, UsageOutput, note, note_clauses,
+};
 use crate::text::{self, LABEL_CHARS};
 use crate::tools::args::{StatusArgs, UsageArgs};
 use crate::tools::specs::STATUS_TOOL;
+use crate::utc::SECONDS_PER_DAY;
 
 pub(super) async fn status(
     context: &ToolContext,
@@ -118,7 +121,12 @@ pub(super) async fn usage(
         live_balance,
         live_balance_error,
         ledger: Some(ledger),
-        notes: Vec::new(),
+        notes: reads
+            .moved_aside
+            .as_deref()
+            .map(moved_aside_note)
+            .into_iter()
+            .collect(),
     };
     let payload = shaped(&output)?;
     Ok(tool_result(payload, usage_text(&output, &reads, lost)))
@@ -143,7 +151,9 @@ struct Reads {
     totals: Totals,
     view: BudgetView,
     are_totals_stale: bool,
+    is_own: bool,
     claims_unread: Option<String>,
+    moved_aside: Option<String>,
 }
 
 impl Reads {
@@ -163,12 +173,27 @@ fn usage_text(output: &UsageOutput, reads: &Reads, lost: u64) -> String {
     );
     line.push_str(&budget_text(reads));
     if reads.are_totals_stale {
-        line.push_str("; the ledger totals are the last known snapshot");
+        line.push_str(if reads.is_own {
+            "; this caller's rows could not be read, so its figures show 0 here; call usage again in a moment"
+        } else {
+            "; the ledger totals are the last known snapshot"
+        });
     }
     if lost > 0 {
         line.push_str(&format!("; {lost} earlier calls could not be recorded"));
     }
+    line.push_str(&note_clauses(&output.notes));
     line
+}
+
+fn moved_aside_note(archive: &str) -> Note {
+    Note::new(
+        note::LEDGER_MOVED_ASIDE,
+        format!(
+            "the ledger was damaged in the last 24 hours, so it was moved aside as {archive} and a new chain carries the credits of every row that could still be read"
+        ),
+        "go on as usual; a call whose row could not be read is missing from these totals",
+    )
 }
 
 fn budget_text(reads: &Reads) -> String {
@@ -193,7 +218,7 @@ fn budget_text(reads: &Reads) -> String {
     }
     if view.expired_elsewhere > 0 {
         text.push_str(&format!(
-            "; {} credits in expired claims of stopped processes count too and become abandoned rows at the next reservation",
+            "; {} credits in expired claims of stopped processes count too and become abandoned rows once a server has seen them unrenewed for 120 seconds",
             view.expired_elsewhere
         ));
     }
@@ -216,11 +241,15 @@ async fn read_totals(context: &ToolContext, budget: Option<u64>, own: Option<Str
             None => ledger.totals(),
         };
         let view = ledger.budget_view_for(budget, caps.as_ref());
-        (totals, view)
+        let moved_aside = crate::ledger::damaged_within(ledger.path(), SECONDS_PER_DAY);
+        (totals, view, moved_aside)
     })
     .await;
     match read {
-        Ok((totals, view)) => settle_reads(context, budget, totals, view, is_own),
+        Ok((totals, view, moved_aside)) => Reads {
+            moved_aside,
+            ..settle_reads(context, budget, totals, view, is_own)
+        },
         Err(join_error) => {
             tracing::warn!(
                 %join_error,
@@ -230,7 +259,9 @@ async fn read_totals(context: &ToolContext, budget: Option<u64>, own: Option<Str
                 totals: last_known_totals(context, is_own),
                 view: context.ledger.last_known_budget_view(budget),
                 are_totals_stale: true,
+                is_own,
                 claims_unread: Some("the ledger task failed".to_owned()),
+                moved_aside: None,
             }
         }
     }
@@ -246,7 +277,8 @@ fn settle_reads(
     if let Err(error) = &totals {
         tracing::warn!(
             %error,
-            "the ledger totals could not be caught up; reporting the last known snapshot"
+            is_own,
+            "the ledger totals could not be caught up; usage shows the last known snapshot, or 0 for one caller's own figures"
         );
     }
     let (view, claims_unread) = match view {
@@ -264,9 +296,11 @@ fn settle_reads(
     };
     Reads {
         are_totals_stale: totals.is_err(),
+        is_own,
         totals: totals.unwrap_or_else(|_| last_known_totals(context, is_own)),
         view,
         claims_unread,
+        moved_aside: None,
     }
 }
 
@@ -326,6 +360,12 @@ mod tests {
             .expect("text")
             .to_owned();
         (text, body["structuredContent"].clone())
+    }
+
+    fn booking(label: &str) -> (ScratchDir, ToolContext) {
+        let (scratch, mut context) = budgeted(label);
+        context.ledger = crate::ledger::testing::open_booking(context.ledger.path());
+        (scratch, context)
     }
 
     fn budgeted(label: &str) -> (ScratchDir, ToolContext) {
@@ -403,10 +443,73 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn usage_says_that_a_damaged_ledger_was_moved_aside_for_one_day() {
+        use super::super::record::{Attempt, append_call_or_log};
+        let (scratch, context) = budgeted("usage-moved-aside");
+        let attempt = Attempt::new("search", "/search", "hash", 3);
+        append_call_or_log(&context, attempt.success(Some(3), 0), None).await;
+        let (_, clean) = usage_of(&context).await;
+        assert!(clean["notes"].is_null(), "{clean}");
+        let path = context.ledger.path().to_path_buf();
+        let text = std::fs::read_to_string(&path).expect("ledger");
+        std::fs::write(&path, format!("{text}{{broken}}\n")).expect("damage");
+        let (text, body) = usage_of(&context).await;
+        assert_eq!(body["credits"], 3, "{body}");
+        assert_eq!(body["budgetRemaining"], 7, "{body}");
+        assert_eq!(body["notes"][0]["code"], "ledger_moved_aside", "{body}");
+        assert!(text.contains("-damaged.jsonl"), "{text}");
+        assert!(
+            !text.contains(&scratch.path().display().to_string()),
+            "{text}"
+        );
+        let moved = crate::ledger::damaged_ledgers(&path);
+        std::fs::rename(&moved[0], scratch.join("calls-1-damaged.jsonl")).expect("an old one");
+        let (_, later) = usage_of(&context).await;
+        assert!(later["notes"].is_null(), "{later}");
+    }
+
+    #[test]
+    fn a_callers_figures_that_could_not_be_read_are_not_called_a_snapshot() {
+        let scratch = ScratchDir::new("usage-own-unread");
+        let context =
+            ToolContext::new(settings_in(&scratch, &[], |overrides| overrides)).expect("context");
+        let line = |is_own: bool| {
+            let reads = settle_reads(
+                &context,
+                None,
+                Err(Error::LedgerBusy("held".to_owned())),
+                context.ledger.budget_view_for(None, None),
+                is_own,
+            );
+            let output = UsageOutput {
+                version: String::new(),
+                calls: 0,
+                error_count: 0,
+                credits: 0,
+                usd: None,
+                tokens: 0,
+                tokens_saved: 0,
+                cache_hits: 0,
+                per_tool: Vec::new(),
+                budget_credits: None,
+                budget_remaining: None,
+                live_balance: None,
+                live_balance_error: None,
+                ledger: None,
+                notes: Vec::new(),
+            };
+            usage_text(&output, &reads, 0)
+        };
+        assert!(line(true).contains("could not be read"), "{}", line(true));
+        assert!(!line(true).contains("snapshot"), "{}", line(true));
+        assert!(line(false).contains("last known snapshot"));
+    }
+
+    #[tokio::test]
     async fn usage_names_the_unread_claims_instead_of_a_silent_budget() {
         let (scratch, context) = budgeted("usage-claims-unread");
         let board = scratch.path().join("calls.reservations.jsonl");
-        std::fs::write(&board, b"{not a record}\n").expect("damage");
+        std::fs::write(&board, b"{\"v\":9,\"lane\":\"x\"}\n").expect("a newer claim");
         let (text, body) = usage_of(&context).await;
         assert!(
             text.contains("10 credits left in the budget by this process's count alone"),
@@ -414,7 +517,7 @@ mod tests {
         );
         assert!(
             text.contains("other processes' claims could not be read: ")
-                && text.contains("calls.reservations.jsonl is damaged"),
+                && text.contains("calls.reservations.jsonl was written by a newer"),
             "{text}"
         );
         assert!(
@@ -431,7 +534,7 @@ mod tests {
     #[tokio::test]
     async fn usage_reports_the_version_and_the_failed_calls_but_not_bookkeeping_rows() {
         use super::super::record::{Attempt, append_call_or_log, append_failure};
-        let (scratch, context) = budgeted("usage-errors");
+        let (scratch, context) = booking("usage-errors");
         let stamp = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .expect("clock")
@@ -468,7 +571,7 @@ mod tests {
 
     #[tokio::test]
     async fn usage_names_abandoned_credits_and_counts_only_real_calls() {
-        let (scratch, context) = budgeted("usage-abandoned");
+        let (scratch, context) = booking("usage-abandoned");
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .expect("clock")

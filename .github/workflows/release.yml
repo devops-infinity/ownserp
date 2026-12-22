@@ -56,15 +56,16 @@ jobs:
     name: ${{ matrix.target }}
     needs: verify-tag
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 15
+    timeout-minutes: 60
     strategy:
       fail-fast: true
       matrix:
         include:
+          # No step runs a built macOS binary, so an Intel machine builds both, and GitHub has those free more often.
           - target: aarch64-apple-darwin
-            runner: macos-26
+            runner: macos-15-intel
           - target: x86_64-apple-darwin
-            runner: macos-26
+            runner: macos-15-intel
           - target: x86_64-unknown-linux-gnu
             runner: ubuntu-24.04
           - target: x86_64-unknown-linux-musl

@@ -12,7 +12,7 @@ use ownserp_core::{
 use crate::audit::{ledger_flag, scoped};
 use crate::cli::DoctorArgs;
 use crate::exit::{self, CommandExit};
-use crate::output::{finish_after_print, print, problem_from, removed_variables_warning};
+use crate::output::{finish_after_print, plural, print, problem_from, removed_variables_warning};
 use crate::runtime;
 use crate::ui::{self, Check, Page, Problem, Section, Status};
 
@@ -192,10 +192,7 @@ impl Group {
     }
 
     fn check(&self) -> Check {
-        let counted = |count: usize, one: &str| {
-            let plural = if count == 1 { "" } else { "s" };
-            format!("{count} {one}{plural}, see below")
-        };
+        let counted = |count: usize, one: &str| format!("{}, see below", plural(count, one));
         let (status, value) = match (self.problem_count, self.warning_count) {
             (0, 0) => (Status::Ok, self.fine.clone()),
             (0, warnings) => (Status::Warning, counted(warnings, "warning")),
@@ -446,6 +443,7 @@ fn setting_findings(settings: &Settings, mut problems: Vec<String>) -> Findings 
         warnings: removed_variables_warning(&settings.removed_variables())
             .into_iter()
             .chain(settings.profile_warning().map(str::to_owned))
+            .chain(settings.skipped_entries().iter().cloned())
             .collect(),
         notes: Vec::new(),
     }
@@ -497,12 +495,13 @@ fn token_findings(settings: &Settings, now: u64) -> Findings {
             Ok(store) => {
                 findings.notes.push(store_note(path, &store, now));
                 findings.warnings.extend(expiring_soon(&store, now));
+                findings.warnings.extend(store.skipped().map(str::to_owned));
                 Ok(Some(store))
             }
-            Err(_) if settings.http() => Err(()),
+            Err(_) if settings.http() && settings.bearer_tokens().is_empty() => Err(()),
             Err(error) => {
                 findings.warnings.push(format!(
-                    "{error}; serve --http refuses to start until it is fixed; {STORE_UNREADABLE_CONSEQUENCE}"
+                    "{error}; until it is fixed serve --http accepts only a static bearer token, and refuses to start without one; {STORE_UNREADABLE_CONSEQUENCE}"
                 ));
                 Err(())
             }
@@ -620,6 +619,23 @@ fn ledger_checks(ledger_dir: &Path) -> Findings {
         ));
     }
     findings
+        .notes
+        .extend(ownserp_core::damaged_ledgers(&ledger).last().map(|archive| {
+            format!(
+                "ledger {}: it was damaged once and moved aside as {}; the chain after it carries the credits of every row that could still be read, and the file can be deleted when nobody needs it",
+                ledger.display(),
+                archive.display()
+            )
+        }));
+    findings
+        .warnings
+        .extend(ownserp_core::args_key_damage(ledger_dir).map(|damage| {
+            format!(
+                "arguments key {} {damage}; nothing to do by hand: the next start moves it aside and makes a new one, the ledger chain goes on, and older argument hashes stop matching new calls",
+                ownserp_core::args_key_path(ledger_dir).display()
+            )
+        }));
+    findings
         .problems
         .extend(ownserp_core::args_key_refusal(ledger_dir).map(|refusal| {
             format!(
@@ -641,7 +657,10 @@ pub(crate) fn ledger_findings(ledger: &Path, check: &LedgerCheck, flag: Option<&
     );
     if !chain.state.is_usable() {
         findings.problems.push(line);
-    } else if chain.state == LedgerState::RepairableTail {
+    } else if matches!(
+        chain.state,
+        LedgerState::RepairableTail | LedgerState::DamagedChain
+    ) {
         findings.warnings.push(line);
     }
     findings.notes.extend(
@@ -652,6 +671,11 @@ pub(crate) fn ledger_findings(ledger: &Path, check: &LedgerCheck, flag: Option<&
     let reservations = &check.reservations;
     match reservations {
         ReservationState::Absent => {}
+        ReservationState::Repairable { .. } => findings.warnings.push(format!(
+            "reservation file {}; {}",
+            reservations.detail(),
+            reservations.next_step()
+        )),
         ReservationState::Damaged { .. } | ReservationState::Newer { .. } => {
             findings.problems.push(format!(
                 "reservation file {}; {}",
@@ -1046,7 +1070,11 @@ mod tests {
         ));
         let joined = report.problems.join("\n");
         assert!(joined.contains("bearer token ci is shorter"), "{joined}");
-        assert!(joined.contains("needs a spending cap"), "{joined}");
+        assert!(
+            joined.contains("needs a bearer token on every bind"),
+            "{joined}"
+        );
+        assert!(!joined.contains("spending cap"), "{joined}");
         assert!(!joined.contains("short-secret-value"), "{joined}");
         let text = text_of(&report);
         assert!(text.contains("  failed   settings"), "{text}");
@@ -1389,19 +1417,10 @@ mod tests {
     }
 
     #[test]
-    fn spend_cap_the_http_preview_refuses_an_open_bind_without_a_budget() {
+    fn the_http_preview_of_an_open_bind_without_a_budget_is_a_warning() {
         let uncapped = open_bind_report("spend-cap-uncapped", "");
-        assert_eq!(uncapped.problems.len(), 1, "{:?}", uncapped.problems);
-        let problem = &uncapped.problems[0];
-        for expected in [
-            "set the session_budget_credits profile key",
-            "the per_call_credit_ceiling profile key to cap one call",
-            "ownserp doctor --http --bind 0.0.0.0:8777",
-            "loopback bind",
-        ] {
-            assert!(problem.contains(expected), "{expected}: {problem}");
-        }
-        assert_eq!(uncapped.outcome_code().map(|(code, _)| code), Some(1));
+        assert!(uncapped.problems.is_empty(), "{:?}", uncapped.problems);
+        assert_eq!(uncapped.warnings, [UNCAPPED_SPEND_WARNING.to_owned()]);
     }
 
     #[test]
@@ -1489,11 +1508,7 @@ mod tests {
         let ledger_dir = dir.join("ledger");
         std::fs::create_dir_all(&ledger_dir).expect("ledger dir");
         std::fs::write(ledger_dir.join("calls.jsonl"), "{not a ledger row}\n").expect("ledger");
-        std::fs::write(
-            ledger_dir.join("calls.reservations.jsonl"),
-            "{not a record}\n",
-        )
-        .expect("damage");
+        std::fs::create_dir(ledger_dir.join("calls.reservations.jsonl.tmp")).expect("blocked");
         let flag = ledger_flag(&ledger_dir.join("calls.jsonl")).expect("not the default ledger");
         let problems = ledger_checks(&ledger_dir).problems.join("\n");
         assert!(
@@ -1583,7 +1598,10 @@ mod tests {
             let check = check_of(state, ReservationState::Absent);
             let findings = ledger_findings(ledger, &check, None);
             assert_eq!(findings.problems.is_empty(), state.is_usable(), "{state}");
-            let is_warned = state == LedgerState::RepairableTail;
+            let is_warned = matches!(
+                state,
+                LedgerState::RepairableTail | LedgerState::DamagedChain
+            );
             assert_eq!(!findings.warnings.is_empty(), is_warned, "{state}");
             if is_warned {
                 assert!(
@@ -1599,8 +1617,8 @@ mod tests {
     fn a_reservation_file_is_a_problem_when_damaged_and_a_note_when_live() {
         let ledger = Path::new("/ledger/calls.jsonl");
         let damaged = ReservationState::Damaged {
-            reason: "it ends with a partial line".to_owned(),
-            path: PathBuf::from("/ledger/calls.reservations.jsonl"),
+            reason: "it is not a regular file".to_owned(),
+            path: PathBuf::from("/ledger/calls.reservations.jsonl.tmp"),
         };
         let findings = ledger_findings(ledger, &check_of(LedgerState::Healthy, damaged), None);
         assert_eq!(findings.problems.len(), 1, "{findings:?}");
@@ -1618,7 +1636,7 @@ mod tests {
     }
 
     #[test]
-    fn a_damaged_reservation_file_on_disk_is_a_doctor_problem() {
+    fn a_damaged_reservation_file_on_disk_is_a_warning_with_nothing_to_do() {
         let dir = scratch_folder("doctor", "damaged-reservations");
         let ledger_dir = dir.join("ledger");
         std::fs::create_dir_all(&ledger_dir).expect("ledger dir");
@@ -1630,16 +1648,16 @@ mod tests {
         let findings = ledger_checks(&ledger_dir);
         assert!(
             findings
-                .problems
+                .warnings
                 .iter()
-                .any(|problem| problem.contains("ownserp audit clear-reservations")),
+                .any(|warning| warning.contains("Nothing to do by hand")),
             "{findings:?}"
         );
     }
 
     #[cfg(unix)]
     #[test]
-    fn a_bad_arguments_key_is_a_problem() {
+    fn a_bad_arguments_key_is_a_warning_and_an_open_folder_is_closed_by_the_next_start() {
         use std::os::unix::fs::PermissionsExt;
         let dir = scratch_folder("doctor", "args-key");
         std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).expect("chmod");
@@ -1651,12 +1669,16 @@ mod tests {
         std::fs::set_permissions(&key, std::fs::Permissions::from_mode(0o600)).expect("chmod");
         assert_eq!(problems(), "");
         std::fs::set_permissions(&key, std::fs::Permissions::from_mode(0o644)).expect("chmod");
-        assert!(problems().contains("chmod 600"), "{}", problems());
+        assert_eq!(problems(), "", "the next start closes it");
         std::fs::write(&key, [7_u8; 31]).expect("short key");
         std::fs::set_permissions(&key, std::fs::Permissions::from_mode(0o600)).expect("chmod");
-        assert!(problems().contains("31 bytes"), "{}", problems());
+        assert_eq!(problems(), "");
+        let warnings = ledger_checks(&dir).warnings.join("\n");
+        assert!(warnings.contains("31 bytes"), "{warnings}");
+        assert!(warnings.contains("nothing to do by hand"), "{warnings}");
+        assert_eq!(std::fs::read(&key).expect("key").len(), 31);
         std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o770)).expect("chmod");
-        assert!(problems().contains("chmod go-w"), "{}", problems());
+        assert_eq!(problems(), "", "the next start closes it");
     }
 
     #[test]
@@ -1711,14 +1733,14 @@ mod tests {
         ));
         assert!(private.problems.is_empty(), "{:?}", private.problems);
         assert!(!text_of(&private).contains(&secret));
-        std::fs::set_permissions(&tokens, std::fs::Permissions::from_mode(0o644)).expect("chmod");
+        std::fs::write(&tokens, format!("ci {secret}\n")).expect("a bad entry");
         let shared = finished(report(
             "token-shared",
             &[("SERPER_API_KEY", "abcdefgh-test-key")],
             with_file(),
         ));
         let joined = shared.problems.join("\n");
-        assert!(joined.contains("chmod 600"), "{joined}");
+        assert!(joined.contains("entry 1 has no name"), "{joined}");
         assert!(!joined.contains(&secret), "{joined}");
         assert!(!shared.to_json().to_string().contains(&secret));
         assert_eq!(shared.outcome_code().map(|(code, _)| code), Some(1));
@@ -1960,8 +1982,13 @@ mod tests {
         let notes = good.notes.join("\n");
         assert!(notes.contains("callers.json: rules for 1 (ci)"), "{notes}");
         write(r#"{"callers": {"gamma": {"callsPerDay": 5}}}"#);
+        let unnamed = http("caller-policy-unnamed");
+        assert!(unnamed.problems.is_empty(), "{:?}", unnamed.problems);
+        let notes = unnamed.notes.join("\n");
+        assert!(notes.contains("no bearer token is named gamma"), "{notes}");
+        write(r#"{"callers": {"ci": {"callsPerDay": 0}}}"#);
         let bad = http("caller-policy-bad");
         let problems = bad.problems.join("\n");
-        assert!(problems.contains("gamma"), "{problems}");
+        assert!(problems.contains("callsPerDay of ci is 0"), "{problems}");
     }
 }

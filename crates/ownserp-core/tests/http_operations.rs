@@ -131,22 +131,33 @@ async fn a_correct_static_token_passes_a_lock_that_refuses_every_wrong_one() {
 }
 
 #[tokio::test]
-async fn a_weak_static_token_is_refused_on_loopback() {
+async fn a_weak_static_token_is_skipped_and_the_good_one_works() {
+    let weak = "a".repeat(40);
     let scratch = ScratchDir::new("weak-loopback");
     let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
-    let settings = load(
-        &scratch,
-        &[("OWNSERP_BEARER_TOKENS", format!("ci:{}", "a".repeat(40)))],
-    )
-    .expect("settings load");
+    let settings =
+        load(&scratch, &[("OWNSERP_BEARER_TOKENS", format!("ci:{weak}"))]).expect("settings load");
     let text = serve_http_on(listener, settings)
         .await
-        .expect_err("must fail")
+        .expect_err("no usable token is left")
         .to_string();
     assert!(
         text.contains("bearer token ci has fewer than 10 distinct characters"),
         "{text}"
     );
+    assert!(!text.contains(&weak), "{text}");
+    let tokens = format!("ci:{weak},ops:{OTHER_TOKEN},{TOKEN}");
+    let server = start(
+        "weak-beside-good",
+        false,
+        env_lookup(&[("OWNSERP_BEARER_TOKENS", tokens)]),
+    )
+    .await;
+    for (token, status) in [(weak.as_str(), 401), (TOKEN, 401), (OTHER_TOKEN, 200)] {
+        let header = format!("Bearer {token}");
+        let reply = get(server.port, "/v1/usage", &[("Authorization", &header)]).await;
+        assert_eq!(reply.status, status, "{}", reply.text());
+    }
 }
 
 #[tokio::test]
@@ -181,12 +192,18 @@ async fn a_caller_past_its_rate_limit_gets_429_with_retry_after() {
 }
 
 #[test]
-fn a_bare_bearer_token_is_refused_at_startup() {
+fn a_bare_bearer_token_is_skipped_and_never_echoed() {
     let scratch = ScratchDir::new("bare");
-    let error = load(&scratch, &[("OWNSERP_BEARER_TOKENS", TOKEN.to_owned())])
-        .expect_err("a token with no name must be refused");
-    let text = error.to_string();
+    let settings = load(&scratch, &[("OWNSERP_BEARER_TOKENS", TOKEN.to_owned())])
+        .expect("a token with no name is skipped");
+    let refusals = settings.serve_refusals();
+    let text = refusals
+        .iter()
+        .map(ToString::to_string)
+        .collect::<Vec<_>>()
+        .join("\n");
     assert!(text.contains("has no name"), "{text}");
+    assert!(text.contains("needs a bearer token"), "{text}");
     assert!(!text.contains(TOKEN), "{text}");
 }
 
@@ -230,24 +247,16 @@ async fn healthz_answers(port: u16) -> bool {
 }
 
 #[tokio::test]
-async fn spend_cap_an_open_bind_without_a_budget_is_refused_before_the_server_binds() {
+async fn an_open_bind_without_a_budget_starts_and_still_needs_a_token() {
     let scratch = ScratchDir::new("spend-cap-open");
-    let settings =
-        open_bind_settings(&scratch, UNBOUND_PORT, &[named_tokens()]).expect("settings load");
-    let text = serve_http(settings)
-        .await
-        .expect_err("must fail")
-        .to_string();
-    assert!(text.contains("needs a spending cap"), "{text}");
-    assert!(
-        text.contains("session_budget_credits profile key"),
-        "{text}"
-    );
-    assert!(
-        text.contains("per_call_credit_ceiling profile key"),
-        "{text}"
-    );
-    assert!(!text.contains(TOKEN), "{text}");
+    let listener = TcpListener::bind("0.0.0.0:0").await.expect("bind");
+    let port = listener.local_addr().expect("address").port();
+    let settings = open_bind_settings(&scratch, port, &[named_tokens()]).expect("settings load");
+    assert!(settings.serve_refusals().is_empty());
+    let server = tokio::spawn(serve_http_on(listener, settings));
+    assert!(healthz_answers(port).await, "the server did not start");
+    assert_eq!(get(port, "/v1/usage", &[]).await.status, 401);
+    server.abort();
 
     let settings = open_bind_settings(&scratch, UNBOUND_PORT, &[]).expect("settings load");
     let text = serve_http(settings)
@@ -258,7 +267,6 @@ async fn spend_cap_an_open_bind_without_a_budget_is_refused_before_the_server_bi
         text.contains("needs a bearer token on every bind"),
         "{text}"
     );
-    assert!(text.contains("needs a spending cap"), "{text}");
 }
 
 #[tokio::test]
@@ -275,30 +283,6 @@ async fn spend_cap_an_open_bind_with_a_budget_starts() {
         "the capped server did not start"
     );
     server.abort();
-}
-
-#[tokio::test]
-async fn review_a_loopback_listener_with_an_outside_host_is_refused_without_a_budget() {
-    let scratch = ScratchDir::new("review-outside-host-loopback");
-    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
-    let settings = load(
-        &scratch,
-        &[
-            named_tokens(),
-            ("OWNSERP_ALLOWED_HOSTS", "search.example.com".to_owned()),
-        ],
-    )
-    .expect("settings load");
-    let text = serve_http_on(listener, settings)
-        .await
-        .expect_err("must fail")
-        .to_string();
-    assert!(
-        text.contains("OWNSERP_ALLOWED_HOSTS names the host search.example.com"),
-        "{text}"
-    );
-    assert!(text.contains("needs a spending cap"), "{text}");
-    assert!(!text.contains(TOKEN), "{text}");
 }
 
 #[tokio::test]

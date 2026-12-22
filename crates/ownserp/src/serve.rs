@@ -69,7 +69,7 @@ mod tests {
     #[test]
     fn every_reason_not_to_start_is_one_numbered_problem() {
         let problems = |count: usize| -> Vec<Problem> {
-            ["needs a bearer token", "needs a spending cap"]
+            ["needs a bearer token", "the token store cannot be read"]
                 .iter()
                 .take(count)
                 .map(|what| core_problem(&ownserp_core::Error::Config((*what).to_owned())))
@@ -86,7 +86,7 @@ mod tests {
         let both = shown(2);
         assert!(both.starts_with("error: 1 of 2: "), "{both}");
         assert!(
-            both.contains("\n\nerror: 2 of 2: needs a spending cap\n"),
+            both.contains("\n\nerror: 2 of 2: the token store cannot be read\n"),
             "{both}"
         );
     }

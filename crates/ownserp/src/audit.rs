@@ -339,6 +339,9 @@ impl Claims {
                 plural(*expired_claims, "expired claim"),
                 plural(self.expired_credits.unwrap_or(0), "credit")
             ),
+            ReservationState::Repairable { reason, .. } => format!(
+                "the reservation file is damaged ({reason}); the next paid call keeps the claims that can be read"
+            ),
             ReservationState::Damaged { reason, .. } => {
                 format!(
                     "the reservation file is damaged ({reason}), so its claims cannot be counted"
@@ -365,7 +368,8 @@ impl Claims {
                 "expiredClaims": expired_claims,
                 "expiredCredits": self.expired_credits.unwrap_or(0),
             }),
-            ReservationState::Damaged { reason, .. } => json!({
+            ReservationState::Repairable { reason, .. }
+            | ReservationState::Damaged { reason, .. } => json!({
                 "state": self.state.as_str(),
                 "reason": reason,
             }),
@@ -428,7 +432,11 @@ impl Verification {
 
     fn healthy(&self) -> bool {
         match self {
-            Self::Checked { check, .. } => !self.missing() && check.is_usable(),
+            Self::Checked { check, .. } => {
+                !self.missing()
+                    && check.is_usable()
+                    && check.chain.state != LedgerState::DamagedChain
+            }
             Self::Unresolved(_) => false,
         }
     }
@@ -491,6 +499,10 @@ impl Verification {
                 Status::Ok,
                 format!("{} rows, hash chain intact at {place}", chain.rows),
             ),
+            LedgerState::DamagedChain => (
+                Status::Failed,
+                format!("damaged after {} good rows at {place}", chain.rows),
+            ),
             state if state.is_usable() => (
                 Status::Warning,
                 format!("{} complete rows at {place}", chain.rows),
@@ -538,13 +550,13 @@ impl Verification {
     }
 
     fn reservation_check(&self, state: &ReservationState) -> (Check, Option<(Status, Problem)>) {
-        let status = if state.is_usable() {
-            Status::Ok
-        } else {
-            Status::Failed
+        let status = match state {
+            ReservationState::Repairable { .. } => Status::Warning,
+            state if state.is_usable() => Status::Ok,
+            _ => Status::Failed,
         };
         let fix = scoped(state.next_step(), self.flag());
-        let problem = (!state.is_usable()).then(|| {
+        let problem = (status != Status::Ok).then(|| {
             (
                 status,
                 Problem {
@@ -599,7 +611,7 @@ impl Verification {
                 "nextStep": "check the --ledger-file path, or leave it out to use the ledger directory",
             });
         }
-        if !check.chain.state.is_usable() {
+        if !check.chain.state.is_usable() || check.chain.state == LedgerState::DamagedChain {
             return json!({
                 "code": "ownserp.ledger_fault",
                 "message": check.chain.detail,
@@ -865,7 +877,7 @@ mod tests {
     }
 
     #[test]
-    fn a_damaged_reservation_file_fails_verify_with_its_next_step() {
+    fn a_damaged_reservation_file_is_a_warning_that_repairs_itself() {
         let dir = scratch_folder("audit", "damaged-reservations");
         let path = dir.join("calls.jsonl");
         {
@@ -880,18 +892,11 @@ mod tests {
             "{text}"
         );
         assert!(text.contains("reservation file check failed"), "{text}");
-        assert!(text.contains("ownserp audit clear-reservations"), "{text}");
+        assert!(text.contains("Nothing to do by hand"), "{text}");
         let value = outcome.to_json();
-        assert_eq!(value["verified"], false);
-        assert_eq!(value["reservations"]["state"], "damaged");
-        assert!(
-            value["error"]["nextStep"]
-                .as_str()
-                .is_some_and(|step| step.contains("clear-reservations")),
-            "{value}"
-        );
-        let error = outcome.result().expect_err("damaged");
-        assert_eq!(exit_code_of(&error), Some(exit::FAILURE));
+        assert_eq!(value["verified"], true);
+        assert_eq!(value["reservations"]["state"], "repairable");
+        assert!(outcome.result().is_ok(), "the next paid call repairs it");
     }
 
     #[test]
@@ -1077,9 +1082,13 @@ mod tests {
                 expired_claims: 1,
                 soonest_expiry_secs: None,
             },
-            ReservationState::Damaged {
+            ReservationState::Repairable {
                 reason: "line 1 is not a reservation record".to_owned(),
                 path: PathBuf::from("/ledger/calls.reservations.jsonl"),
+            },
+            ReservationState::Damaged {
+                reason: "it is not a regular file".to_owned(),
+                path: PathBuf::from("/ledger/calls.reservations.jsonl.tmp"),
             },
         ];
         let path = PathBuf::from("/ledger/calls.jsonl");
@@ -1101,7 +1110,9 @@ mod tests {
                     check,
                 };
                 let case = format!("{state} {}", board.as_str());
-                assert_eq!(audit.healthy(), doctor.problems.is_empty(), "{case}");
+                // The next call repairs a damaged chain, and verify still says that it does not verify.
+                let is_verified = doctor.problems.is_empty() && state != LedgerState::DamagedChain;
+                assert_eq!(audit.healthy(), is_verified, "{case}");
                 let text = text_of(&audit);
                 if !audit.healthy() {
                     assert!(text.contains("     fix: "), "{case}: {text}");
@@ -1133,18 +1144,8 @@ mod tests {
             ),
         )
         .expect("plant an expired claim");
-        {
-            let ledger = Ledger::open(&path).expect("ledger");
-            drop(
-                ledger
-                    .reserve(
-                        ownserp_core::Credits::new(1),
-                        ownserp_core::Credits::new(100),
-                    )
-                    .expect("the reservation records the claim"),
-            );
-        }
-        let outcome = verification(Some(path), Overrides::default());
+        let (_, archive) = ownserp_core::rotate(&path).expect("the rotate records the claim");
+        let outcome = verification(Some(archive), Overrides::default());
         let text = text_of(&outcome);
         assert!(
             text.contains("  ok       hash chain    2 rows, hash chain intact"),

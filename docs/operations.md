@@ -26,7 +26,7 @@ ownserp serve --http
 - The server listens on `127.0.0.1:8777`. `--bind` picks another address.
 - It serves MCP over Streamable HTTP on `/mcp`, and the REST routes under `/v1`. It speaks MCP protocol versions `2026-07-28` and `2025-11-25`.
 - It requires a bearer token on every bind and refuses to start without one; a client on this machine that should need no token uses stdio.
-- A bind beyond loopback, or an `allowed_hosts` entry that is not a loopback name, also needs the `session_budget_credits` profile key, or the server refuses to start with `ownserp.config_error`. Set `per_call_credit_ceiling` too, to cap one call.
+- `session_budget_credits` caps what all callers spend together, and `per_call_credit_ceiling` caps one call. Without a budget the server starts on every bind and warns that spending is not capped.
 - The server speaks plain HTTP, so tokens and results cross the network in clear text. Bind it to loopback, or to a private address that only trusted clients reach, and keep the port closed to the public internet.
 - `ownserp doctor --http` checks the settings as `serve --http` would, without starting a server.
 
@@ -44,7 +44,9 @@ ownserp token remove ci --yes
 - `token revoke` marks the token revoked and keeps the entry. `token remove --yes` deletes the entry. When no active store token or static token keeps that name, both also delete the name's stored `runOnceKey` answers, so a new token given the same name cannot replay them.
 - A running server reads the store again within about one second, so a change needs no restart.
 - To rotate a token, create the replacement, move the client to it, then revoke the first one.
-- Static tokens come from `OWNSERP_BEARER_TOKENS`, or from a file of `name:token` lines named by `--bearer-token-file` or `OWNSERP_BEARER_TOKEN_FILE`. The file must be owner-only (`chmod 600`).
+- Static tokens come from `OWNSERP_BEARER_TOKENS`, or from a file of `name:token` lines named by `--bearer-token-file` or `OWNSERP_BEARER_TOKEN_FILE`.
+- A bad entry in the token store, the token file, or `OWNSERP_BEARER_TOKENS` is skipped and lets nobody in, and the good entries work. The log and `ownserp doctor` name each one by its position or name, never by its token. Of two entries with one name, the first one counts, and a static token wins over a store token. `serve --http` refuses to start only when no usable token is left.
+- A token file, token store, or `callers.json` that the group or other users can read or write gets mode 600 when this user owns it, with a warning in the log. The folder of the token store and the ledger folder lose the write permission of others in the same way.
 - A change to the token file or to `OWNSERP_BEARER_TOKENS` needs a restart, while the token store is read again within a second.
 
 ## Routes
@@ -92,6 +94,8 @@ Every answer carries an `X-Request-Id` header, and a problem body names the same
 - `callsPerMinute`, `callsPerDay`, and `creditsPerDay` cap the caller's calls and the credits they spend. Leave one out for no limit.
 - `powerCredits` lets this caller's paid calls run up to that many credits of the shared ledger spend, in place of the lowest session budget. Values are 1 to 1000000000.
 - A caller with no entry, and stdio, have no caller limits. The session budget still caps what all callers spend together.
+- An entry whose name no token has changes nothing, and one warning names it. It holds again as soon as a token gets that name.
+- A free call still works when `creditsPerDay` is used up, and `usage` works when `callsPerDay` is used up too.
 - `callsPerDay` and `creditsPerDay` count the caller's ledger rows of the last 24 hours plus its calls in flight in every process on the ledger, so they hold across processes and restarts. A call is one recorded request, so each research angle and page read counts. Each server process counts `callsPerMinute` in memory. A free call (`locations`, `resolve`, `status`), and a search or scrape answered from the cache or shared with an identical call in flight, also writes a row. For a caller with `callsPerDay` or `creditsPerDay`, it holds one call with no credits under the ledger lock until its row is written. `usage` writes no row and holds nothing.
 - The file must be owner-only, owned by the user that runs the server, and at most 64 KiB. A broken file stops `serve --http` at startup. A running server reads a changed file within a second and keeps the last good copy when the change does not load.
 
@@ -160,18 +164,20 @@ When the server's async runtime makes no progress for 60 seconds, the process ex
 The ledger is `calls.jsonl` in the ledger folder. Each line is one call: the tool, the credits, the duration, the status, and an HMAC of the arguments under the key in `args.key`. Each line holds the SHA-256 hash of the line before it, so an edit or a cut breaks the chain. The session budget counts the credits in one chain.
 
 - Several servers and commands may share one ledger. Each holds a file lock only while it reads or writes, and waits up to 5 seconds for it.
-- `calls.reservations.jsonl` holds the credits each process has reserved but not yet recorded, so the budget holds across processes. A claim not renewed for 600 seconds, because its process died, is recorded as an `abandoned` row.
-- `run-once.jsonl` holds each `runOnceKey` claim: the caller, the tool, the key, a hash of the arguments, whether it still runs, was answered, or has an unknown outcome, and its times. The `run-once` folder holds one file per stored answer, and `run-once.lock` makes the claims atomic across processes. All of them are owner-only. A damaged store refuses keyed calls with `ownserp.ledger_fault` until the operator deletes `run-once.jsonl` and the `run-once` folder, which forgets every stored answer. A store written by a newer ownserp build is refused, not damaged: run the newest build on every process on that ledger folder and keep the store.
+- `calls.reservations.jsonl` holds the credits each process has reserved but not yet recorded, so the budget holds across processes. A claim not renewed for 600 seconds, because its process died, keeps counting, and a server that then sees it unrenewed for 120 seconds of its own running time records it once as an `abandoned` row. So a machine that slept, or a clock that jumped, never counts a live call twice. A damaged file is moved aside as `calls-<unix seconds>-reservations-damaged.jsonl` by the next paid call, and every claim that can still be read is kept.
+- `run-once.jsonl` holds each `runOnceKey` claim: the caller, the tool, the key, a hash of the arguments, whether it still runs, was answered, or has an unknown outcome, and its times. The `run-once` folder holds one file per stored answer, and `run-once.lock` makes the claims atomic across processes. All of them are owner-only. A damaged store is moved aside as `run-once-<unix seconds>-damaged.jsonl` by the next keyed call, and every key that can still be read is kept; a repeat of a lost key pays again. A store written by a newer ownserp build is refused, not damaged: run the newest build on every process on that ledger folder and keep the store.
+- A damaged ledger repairs itself: the next start or call moves the file aside as `calls-<unix seconds>-damaged.jsonl` and starts a new chain that carries the credits of every row that can still be read, and each caller's last 24 hours. The log, `ownserp doctor`, and for 24 hours a note in `usage` say so. A file that a newer ownserp build wrote, a link, and a file that is no ledger stay as they are, and paid calls stop.
+- A damaged `args.key` is moved aside as `args.key.damaged-<unix seconds>`, and a new one is made. The chain goes on.
 - A row that fails to write waits in memory, up to 256 rows, and is retried. Readiness stays off until a write succeeds.
 - The chain is not keyed, so a local user who can write the folder can rewrite it. Keep the folder owner-only.
 
 The commands:
 
-- `ownserp audit verify` checks the chain and the reservation file, and names the state (`absent`, `healthy`, `repairable_tail`, `damaged_chain`, `newer_format`, `foreign`, `not_regular`, or `busy`) with the next step. It exits `0` when the ledger is usable and `1` when it is not. `--json` prints the result as JSON, and `--ledger-file` checks another file, such as an archive.
-- `ownserp audit rotate` verifies the chain and archives it as `calls-<unix seconds>.jsonl`. The fresh chain starts with each caller's ledger rows of the last 24 hours, summed per hour, so `callsPerDay` and `creditsPerDay` keep holding, and the session budget starts again at zero. It deletes nothing. `--archive-damaged` archives a broken chain the same way. A running server on Linux or macOS picks up the fresh chain on its next write. On Windows, restart it. `--dry-run` shows the rows it would archive and changes nothing, and `--json` prints the result as JSON.
+- `ownserp audit verify` checks the chain and the reservation file, and names the state (`absent`, `healthy`, `repairable_tail`, `damaged_chain`, `newer_format`, `foreign`, `not_regular`, or `busy`) with the next step. It exits `0` when the chain verifies and calls can be recorded, and `1` when not. `--json` prints the result as JSON, and `--ledger-file` checks another file, such as an archive.
+- `ownserp audit rotate` verifies the chain and archives it as `calls-<unix seconds>.jsonl`. The fresh chain starts with each caller's ledger rows of the last 24 hours, summed per hour, so `callsPerDay` and `creditsPerDay` keep holding, and the session budget starts again at zero. It deletes nothing. `--archive-damaged` archives a broken chain the same way, with each caller's last 24 hours carried and the session budget at zero. A running server on Linux or macOS picks up the fresh chain on its next write. On Windows, restart it. `--dry-run` shows the rows it would archive and changes nothing, and `--json` prints the result as JSON.
 - On Linux and macOS, the ledger rotates by itself when a write leaves it larger than 64 MiB. The archive is named the same way. The fresh chain carries the credits of the old one, so the session budget keeps counting, plus each caller's last 24 hours and any abandoned credits. `usage` counts calls, tokens, and each caller's own totals again from that point, and lists the carried credits under the `carried` tool.
-- `ownserp audit clear-reservations --yes` deletes the reservation file under the ledger lock. Use it when a damaged reservation file refuses paid calls. Each running process writes its claim again within 60 seconds.
-- `ownserp audit remove --yes` deletes the ledger, its archives, the reservation file, the run-once store, and `args.key`. This removes the spend history.
+- `ownserp audit clear-reservations --yes` deletes the reservation file under the ledger lock. Use it when a folder or a link at `calls.reservations.jsonl.tmp` stands in the way of paid calls. Each running process writes its claim again within 60 seconds.
+- `ownserp audit remove --yes` deletes the ledger, its archives, every file that was moved aside, the reservation file, the run-once store, and `args.key`. It removes nothing while a server uses the ledger or the run-once store. This removes the spend history.
 
 Without `--yes`, `clear-reservations` and `remove` only list what they would delete, and exit `2` when the list is not empty. `--json` prints both lists. Every audit command takes `--profile` and `--ledger-dir`, and needs no API key and no token.
 
@@ -186,27 +192,24 @@ The image is `ghcr.io/devops-infinity/ownserp`. It runs `ownserp serve --http` a
 
 `/var/lib/ownserp` is a volume that holds the ledger, its key, and the token store. Mount a named volume there, or they are lost with the container. A health check reads `/readyz` every 30 seconds.
 
-Every HTTP server needs a bearer token. This bind reaches beyond the container, so it also needs the `session_budget_credits` profile key. Keep the profile on the data volume and name it with `OWNSERP_PROFILE`:
+Every HTTP server needs a bearer token:
 
 ```sh
 docker volume create ownserp-data
 docker run --rm -v ownserp-data:/var/lib/ownserp \
   ghcr.io/devops-infinity/ownserp:latest token create docker
-docker run --rm -v ownserp-data:/var/lib/ownserp --entrypoint sh \
-  ghcr.io/devops-infinity/ownserp:latest \
-  -c 'printf "session_budget_credits = 5000\nper_call_credit_ceiling = 100\n" > /var/lib/ownserp/profile.toml'
 docker run -d --name ownserp --stop-timeout 30 \
   -p 127.0.0.1:8777:8777 \
   -v ownserp-data:/var/lib/ownserp \
   -e SERPER_API_KEY \
-  -e OWNSERP_PROFILE=/var/lib/ownserp/profile.toml \
   ghcr.io/devops-infinity/ownserp:latest
 ```
 
 - The first `docker run` prints the token once. Copy it into the client.
 - Set `SERPER_API_KEY` in your shell first, so the key stays out of your shell history.
 - Manage tokens while the server runs with `docker exec ownserp ownserp token list`, and the same for `create`, `revoke`, and `remove`.
-- The profile must belong to uid 10001 or root and must not be writable by its group or by other users, or the server refuses to start.
+- To cap spending, put `session_budget_credits` and `per_call_credit_ceiling` in a profile on the data volume and name it with `-e OWNSERP_PROFILE=/var/lib/ownserp/profile.toml`.
+- The profile must belong to uid 10001 or root. One of uid 10001 that others can write gets mode 600, and one of root that others can write stops the start.
 - Publish the port on loopback, as above, or on a private address, such as `-p 10.0.0.5:8777:8777`. Clients that call it by a public host name need that name in `OWNSERP_ALLOWED_HOSTS`.
 
 ## Check a deployment

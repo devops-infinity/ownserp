@@ -127,7 +127,7 @@ Each fact lives in one place. Change it there, and the other surfaces follow.
 - A new error code: add its constant to the `code` module and to `code::ALL` in `error.rs`, raise the count in the `ERROR_CODES` length test there, return it from `Error::code()` or an `Error::Refused`, give it a remedy, add it to `STATUS_TABLE`, and map its exit code in `exit.rs` when it is not 1. Then add it to `docs/troubleshooting.md`, and to the skill only when its remedy is not enough for a model, because the skill stays under 5,000 characters. `tests/docs_match_code.rs` fails until the troubleshooting page names it.
 - A new HTTP route or header: add it in `server/http/` or `server/rest.rs`, add its label to `route_label` when it needs its own metrics row, and update `server/openapi.rs`. Then update `docs/operations.md`, `scripts/tasks/smoke.sh`, and `scripts/tests/smoke.bats` when the route should be probed.
 - A new command or flag: add it in `crates/ownserp/src/cli.rs`, dispatch it in `main.rs`, and give a new command its help page in `guide.rs`. Then document it in `README.md` and the page under `docs/` that covers it.
-- A change that breaks a client, a script, or a stored file: add its steps to `UPGRADING.md` and mark it as breaking in `CHANGELOG.md`.
+- A change that breaks a client, a script, or a stored file: add its steps to `UPGRADING.md` and mark it as breaking in `CHANGELOG.md`. Write `[Unreleased]` where `UPGRADING.md` names the coming version: `scripts/release.sh prepare` puts the number there.
 
 ## Reinstall and rehearse
 

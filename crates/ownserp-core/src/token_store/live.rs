@@ -216,16 +216,18 @@ fn admit(last: &mut Option<Instant>, now: Instant) -> bool {
 }
 
 fn checked_load(path: &Path, static_names: &[String]) -> Result<TokenStore> {
-    let store = TokenStore::load(path)?;
-    if let Some(name) = store.name_clash(static_names.iter().map(String::as_str)) {
-        return Err(Error::Config(name_clash_message(path, &name)));
+    let mut store = TokenStore::load(path)?;
+    store.skip_static_names(path, static_names);
+    let skipped: Vec<&str> = store.skipped().collect();
+    if !skipped.is_empty() {
+        tracing::warn!("{}", skipped.join("; "));
     }
     Ok(store)
 }
 
-pub(crate) fn name_clash_message(path: &Path, name: &str) -> String {
+pub(super) fn name_clash_message(path: &Path, name: &str) -> String {
     format!(
-        "the token name {name} is used both by the token store {} and by OWNSERP_BEARER_TOKENS or the bearer token file; rename the static token, or run ownserp token remove {name} --yes and create the store token again under another name",
+        "the token name {name} is used both by the token store {} and by OWNSERP_BEARER_TOKENS or the bearer token file, so the static token works and the store token is skipped; rename the static token, or run ownserp token remove {name} --yes and create the store token again under another name",
         path.display()
     )
 }

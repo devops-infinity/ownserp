@@ -265,8 +265,12 @@ fn a_tolerant_load_collects_every_problem_and_keeps_the_rest() {
             ("OWNSERP_BEARER_TOKENS", "bare-secret-value"),
         ],
     );
-    assert_eq!(problems.len(), 5, "{problems:?}");
-    let joined = problems.join("\n");
+    assert_eq!(problems.len(), 4, "{problems:?}");
+    let joined = format!(
+        "{}\n{}",
+        problems.join("\n"),
+        settings.skipped_entries().join("\n")
+    );
     for expected in [
         "request_timeout_secs is 0; use 1 to 600",
         "USD rate",

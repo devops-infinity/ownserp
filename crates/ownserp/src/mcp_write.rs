@@ -12,8 +12,9 @@ use crate::atomic_file::{OWNER_ONLY, create_private_folder, write_atomically};
 use crate::exit::CommandExit;
 use crate::mcp_client::{
     Client, Profile, Secrets, Transport, codex_table, refuse_desktop_http, server_entry,
-    shell_quote, validate_name,
+    validate_name,
 };
+use crate::output::shell_quote;
 use crate::ui::{Page, Row};
 
 const CODEX_MANAGED_KEYS: [&str; 5] =

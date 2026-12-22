@@ -10,7 +10,7 @@ use super::dirs::config_dir_from;
 use super::resolve::{Resolver, setting_env};
 use crate::error::{Error, Result};
 #[cfg(unix)]
-use crate::file_safety::effective_uid;
+use crate::file_safety::{effective_uid, restrict_to_owner, writable_by_others};
 use crate::fs_read::read_capped_text;
 use crate::text::{hide_long_words, sanitize};
 use crate::types::{PackTier, TimeFilter};
@@ -222,7 +222,7 @@ fn read_profile(path: &Path) -> Result<Profile> {
     };
     let file = std::fs::File::open(path).map_err(unreadable)?;
     let opened = file.metadata().map_err(unreadable)?;
-    if let Some(reason) = access_problem(&opened) {
+    if let Some(reason) = access_problem(path, &file, &opened) {
         return Err(Error::Config(format!(
             "profile {} {reason}",
             path.display()
@@ -309,7 +309,11 @@ fn known_key_at(raw: &str, start: usize) -> Option<&'static str> {
 }
 
 #[cfg(unix)]
-fn access_problem(metadata: &std::fs::Metadata) -> Option<&'static str> {
+fn access_problem(
+    path: &Path,
+    file: &std::fs::File,
+    metadata: &std::fs::Metadata,
+) -> Option<&'static str> {
     use std::os::unix::fs::MetadataExt;
     let owner = metadata.uid();
     if owner != effective_uid() && owner != 0 {
@@ -317,13 +321,27 @@ fn access_problem(metadata: &std::fs::Metadata) -> Option<&'static str> {
             "is owned by another user, who could change its budget, token store, and bind; chown it to the user that runs ownserp",
         );
     }
-    (metadata.mode() & 0o022 != 0).then_some(
-        "is writable by the group or other users, who could change its budget, token store, and bind; run chmod 644 or chmod 600 on it",
-    )
+    if !writable_by_others(metadata) {
+        return None;
+    }
+    if owner != effective_uid() || restrict_to_owner(file).is_err() {
+        return Some(
+            "is writable by the group or other users, who could change its budget, token store, and bind; run chmod 644 or chmod 600 on it",
+        );
+    }
+    tracing::warn!(
+        profile = %path.display(),
+        "the group or other users could write the profile, so its mode was set to 600; check its settings if another user may have changed them"
+    );
+    None
 }
 
 #[cfg(not(unix))]
-const fn access_problem(_metadata: &std::fs::Metadata) -> Option<&'static str> {
+const fn access_problem(
+    _path: &Path,
+    _file: &std::fs::File,
+    _metadata: &std::fs::Metadata,
+) -> Option<&'static str> {
     None
 }
 
@@ -587,31 +605,50 @@ mod tests {
     }
 
     #[cfg(unix)]
+    fn mode_of(path: &std::path::Path) -> u32 {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::metadata(path).expect("stat").permissions().mode() & 0o777
+    }
+
+    #[cfg(unix)]
     #[test]
-    fn a_profile_others_can_write_is_refused() {
+    fn a_profile_of_this_user_that_others_can_write_is_closed_and_used() {
         let scratch = ScratchDir::new("profile-mode");
-        for (name, mode) in [
-            ("open.toml", 0o666),
-            ("group.toml", 0o664),
-            ("other.toml", 0o602),
+        for (name, mode, expected) in [
+            ("open.toml", 0o666, 0o600),
+            ("group.toml", 0o664, 0o600),
+            ("other.toml", 0o602, 0o600),
+            ("shared.toml", 0o644, 0o644),
+            ("private.toml", 0o600, 0o600),
+            ("read.toml", 0o444, 0o444),
         ] {
-            let error = load_with_mode(&scratch, name, mode).expect_err("must fail");
-            let text = error.to_string();
-            assert!(
-                text.contains("is writable by the group or other users"),
-                "{mode:o}: {text}"
-            );
-            assert!(text.contains("chmod 644"), "{mode:o}: {text}");
+            let warnings = crate::audit::capture::warnings_during(|| {
+                let settings = load_with_mode(&scratch, name, mode).expect("the profile loads");
+                assert_eq!(settings.cache_ttl_secs(), 7, "{mode:o}");
+            });
+            assert_eq!(mode_of(&scratch.join(name)), expected, "{mode:o}");
+            let named = warnings
+                .iter()
+                .filter(|warning| warning["message"].to_string().contains("set to 600"))
+                .count();
+            assert_eq!(named, usize::from(mode != expected), "{warnings:?}");
         }
-        for (name, mode) in [
-            ("shared.toml", 0o644),
-            ("private.toml", 0o600),
-            ("read.toml", 0o444),
-        ] {
-            let settings =
-                load_with_mode(&scratch, name, mode).expect("readable by others is fine");
-            assert_eq!(settings.cache_ttl_secs(), 7, "{mode:o}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_writable_profile_of_another_owner_is_refused_and_keeps_its_mode() {
+        use std::os::unix::fs::MetadataExt;
+        let root_owned = std::path::Path::new("/tmp");
+        let metadata = std::fs::metadata(root_owned).expect("stat");
+        if metadata.uid() == effective_uid() || !writable_by_others(&metadata) {
+            return;
         }
+        let opened = std::fs::File::open(root_owned).expect("open");
+        assert!(
+            access_problem(root_owned, &opened, &metadata)
+                .is_some_and(|reason| reason.contains("chmod 644"))
+        );
     }
 
     #[cfg(unix)]
@@ -624,7 +661,7 @@ mod tests {
         std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o666)).expect("chmod");
         let link = scratch.join("profile.toml");
         symlink(&target, &link).expect("link");
-        let error = load_overrides(
+        load_overrides(
             Overrides {
                 profile: Some(link),
                 ledger_dir: Some(scratch.join("ledger")),
@@ -632,13 +669,8 @@ mod tests {
             },
             &[("SERPER_API_KEY", "test-key")],
         )
-        .expect_err("a writable target is refused through the link");
-        assert!(
-            error
-                .to_string()
-                .contains("writable by the group or other users"),
-            "{error}"
-        );
+        .expect("the profile loads through the link");
+        assert_eq!(mode_of(&target), 0o600, "the target is closed");
     }
 
     #[cfg(unix)]

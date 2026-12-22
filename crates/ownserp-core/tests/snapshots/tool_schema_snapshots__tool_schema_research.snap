@@ -563,6 +563,12 @@ expression: contract
           "arguments": true,
           "reason": {
             "type": "string"
+          },
+          "afterSecs": {
+            "type": [
+              "integer",
+              "null"
+            ]
           }
         },
         "required": [

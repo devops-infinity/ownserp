@@ -4,16 +4,27 @@
 
 This policy covers the `ownserp` binary and crates in this repository, the container image built from the `Dockerfile`, the release workflow, and the install scripts in `scripts/`.
 
-The binary reads the Serper API key from `SERPER_API_KEY` or the OS keychain, never from a flag. Every display shows only the key's last four characters, and an upstream error that echoes it gets `[redacted]` in its place. `ownserp token create` stores only the SHA-256 hash of each bearer token. The HTTP server refuses to start without a usable token on every bind, loopback included, and refuses every request to `/mcp`, `/v1`, and `/metrics` that lacks an active token. Those routes also refuse a `Host` header with a public name the operator did not list and an `Origin` header from a public web page, so no public page can reach the server through the browser of a user. Local addresses and names pass by default. The ledger keeps an HMAC of the call arguments, never the query text. The container runs as the unprivileged user 10001.
+The binary reads the Serper API key from `SERPER_API_KEY` or the OS keychain, never from a flag. Every display shows only the key's last four characters, and an upstream error that echoes it gets `[redacted]` in its place. `ownserp token create` stores only the SHA-256 hash of each bearer token. A bad token entry is skipped and lets nobody in. The HTTP server refuses to start without a usable token on every bind, loopback included, and refuses every request to `/mcp`, `/v1`, and `/metrics` that lacks an active token. Those routes also refuse a `Host` header with a public name the operator did not list and an `Origin` header from a public web page, so no public page can reach the server through the browser of a user. Local addresses and names pass by default. The ledger keeps an HMAC of the call arguments, never the query text. The container runs as the unprivileged user 10001.
 
 Outgoing requests go to Serper, to GitHub for `ownserp update`, and to huggingface.co for the passage model, whose files are checked against pinned SHA-256 digests. None of them names this tool or its version.
 
-Every string from Serper passes a sanitizer that drops control and invisible characters, and the server tells the client that result text is data, never an instruction. The `per_call_credit_ceiling` and `session_budget_credits` profile keys refuse a call before it spends. An HTTP server that callers beyond this machine can reach refuses to start without a session budget.
+Every string from Serper passes a sanitizer that drops control and invisible characters, and the server tells the client that result text is data, never an instruction. The `per_call_credit_ceiling` and `session_budget_credits` profile keys refuse a call before it spends. Without a session budget, `serve --http` and `doctor` warn that spending is not capped.
+
+## What is protected, and from whom
+
+- The Serper API key, from result text, logs, and callers: it is read from the environment or the OS keychain, sent only to Serper hosts, and masked or redacted in every output.
+- The credits of the account, from callers of the HTTP server: a bearer token on every route but the health routes, a lock after five wrong tokens, a request rate per caller, the limits in `callers.json`, and the session budget.
+- The server, from a web page in the browser of a user: the `Origin` and `Host` checks run before the token check.
+- The model that reads a result, from the open web: the sanitizers in `text.rs`, and the statement that result text is data.
+- The files on disk, from other users of the machine: private folders, mode 600, no followed links for ownserp's own files, and an owner check before a profile, a token file, or a key is trusted.
+- The passage model and the releases, from a changed download: pinned SHA-256 digests, a signed tag, and signed checksums.
+
+A user who can already act as the account that runs ownserp is outside these limits.
 
 ## Supported versions
 
-- 6.0.x: receives security fixes, shipped on crates.io as `ownserp`, on npm as `@devops-infinity/ownserp`, on GitHub releases, and as `ghcr.io/devops-infinity/ownserp`.
-- 5.0.x and earlier, and pre-release builds: no fixes. Upgrade before you report a problem.
+- 7.0.x: receives security fixes, shipped on crates.io as `ownserp`, on npm as `@devops-infinity/ownserp`, on GitHub releases, and as `ghcr.io/devops-infinity/ownserp`.
+- Every earlier release line, and pre-release builds: no fixes. Upgrade before you report a problem.
 
 ## Report a vulnerability
 

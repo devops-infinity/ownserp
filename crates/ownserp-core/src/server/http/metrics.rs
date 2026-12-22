@@ -538,7 +538,7 @@ fn reservation_metrics(state: &ReservationState) -> Value {
             body.insert("expiredClaims".to_owned(), json!(expired_claims));
             body.insert("soonestExpirySecs".to_owned(), json!(soonest_expiry_secs));
         }
-        ReservationState::Damaged { reason, .. } => {
+        ReservationState::Repairable { reason, .. } | ReservationState::Damaged { reason, .. } => {
             body.insert("reason".to_owned(), json!(reason));
             body.insert("nextStep".to_owned(), json!(state.next_step()));
         }
@@ -598,6 +598,8 @@ mod tests {
         json_of(response).await
     }
 
+    const NEWER_CLAIM: &[u8] = b"{\"v\":9,\"lane\":\"x\"}\n";
+
     #[tokio::test]
     async fn ledger_figures_are_reused_for_one_second_while_counters_stay_live() {
         let scratch = ScratchDir::new("metrics-ledger-reuse");
@@ -630,14 +632,14 @@ mod tests {
         let scratch = ScratchDir::new("metrics-ledger-failed-read");
         let (router, _, _) = clocked_metrics(&scratch);
         let board = scratch.path().join("calls.reservations.jsonl");
-        std::fs::write(&board, b"{not a record}\n").expect("damage");
+        std::fs::write(&board, NEWER_CLAIM).expect("a newer claim");
         let failed = read_metrics(&router).await;
         assert_eq!(failed["ledger"]["stale"], true, "{failed}");
-        assert_eq!(failed["ledger"]["reservations"]["state"], "damaged");
+        assert_eq!(failed["ledger"]["reservations"]["state"], "newer");
         std::fs::remove_file(&board).expect("repair");
         let healed = read_metrics(&router).await;
         assert_eq!(healed["ledger"]["stale"], false, "{healed}");
-        assert_ne!(healed["ledger"]["reservations"]["state"], "damaged");
+        assert_ne!(healed["ledger"]["reservations"]["state"], "newer");
     }
 
     #[test]
@@ -847,11 +849,8 @@ mod tests {
             .expect("response");
         let body = json_of(metrics).await;
         let reservations = &body["ledger"]["reservations"];
-        assert_eq!(reservations["state"], "damaged", "{body}");
-        assert_eq!(
-            body["ledger"]["stale"], true,
-            "an unread budget view marks the ledger figures stale: {body}"
-        );
+        assert_eq!(reservations["state"], "repairable", "{body}");
+        assert_eq!(body["ledger"]["stale"], false, "{body}");
         assert!(
             !body
                 .to_string()
@@ -861,7 +860,7 @@ mod tests {
         assert!(
             reservations["nextStep"]
                 .as_str()
-                .is_some_and(|step| step.contains("clear-reservations")),
+                .is_some_and(|step| step.contains("Nothing to do by hand")),
             "{body}"
         );
     }

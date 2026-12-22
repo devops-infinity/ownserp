@@ -10,11 +10,10 @@ use crate::atomic_file::refuse_link_out_of_project;
 use crate::exit::CommandExit;
 use crate::help_text::{JSON_HELP, OUTPUT};
 use crate::mcp_client::{
-    Client, Profile, Transport, codex_table, refuse_desktop_http, server_entry, shell_quote,
-    validate_name,
+    Client, Profile, Transport, codex_table, refuse_desktop_http, server_entry, validate_name,
 };
 use crate::mcp_write::{WriteMode, claude_code_user_refusal, config_file, write_entry, write_note};
-use crate::output::{as_sentence, print, show_raw, tell};
+use crate::output::{as_sentence, print, shell_quote, show_raw, tell};
 use crate::skill::{ScopeChoice, environment_value};
 use crate::ui::{Page, Row};
 
