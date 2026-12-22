@@ -493,7 +493,7 @@ fn returned_results(structured: &Value) -> Vec<ReturnedResult> {
 }
 
 // An error carries no cost, and the ledger counts a call that may have been billed at its price.
-fn counted_without_cost(case: &GoldenCase, answer: &Value) -> u64 {
+fn possibly_billed_credits(case: &GoldenCase, answer: &Value) -> u64 {
     let may_be_billed = answer
         .get(crate::error::MAY_BE_BILLED)
         .and_then(Value::as_bool)
@@ -526,7 +526,7 @@ pub async fn run_case(
     let credits = structured
         .pointer("/cost/credits")
         .and_then(Value::as_u64)
-        .unwrap_or_else(|| counted_without_cost(case, &structured));
+        .unwrap_or_else(|| possibly_billed_credits(case, &structured));
     let is_failed = answer.is_error == Some(true);
     let results = if is_failed {
         Vec::new()

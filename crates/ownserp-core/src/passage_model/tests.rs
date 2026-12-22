@@ -424,8 +424,8 @@ fn install_source(server: &MockServer) -> impl FnOnce() -> Result<install::Sourc
     }
 }
 
-/// Answers one request with these bytes and a pause after each, then holds the connection open when `then_silent` is set.
-fn dripping_server(body: &'static [u8], pause: Duration, then_silent: bool) -> String {
+/// Answers one request with these bytes and a pause after each, then holds the connection open when `should_go_silent` is set.
+fn dripping_server(body: &'static [u8], pause: Duration, should_go_silent: bool) -> String {
     use std::io::{Read, Write};
     let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
     let url = format!("http://{}", listener.local_addr().expect("address"));
@@ -434,7 +434,7 @@ fn dripping_server(body: &'static [u8], pause: Duration, then_silent: bool) -> S
         let _ = stream.read(&mut [0_u8; 1024]);
         let head = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n", body.len());
         stream.write_all(head.as_bytes()).expect("the head");
-        let sent = if then_silent { 1 } else { body.len() };
+        let sent = if should_go_silent { 1 } else { body.len() };
         for byte in body.iter().take(sent) {
             std::thread::sleep(pause);
             if stream.write_all(&[*byte]).is_err() {
@@ -503,14 +503,14 @@ async fn a_call_during_a_download_or_after_a_failure_builds_no_client() {
     let server = slow_model_server(503).await;
     let scratch = ScratchDir::new("passage-no-client");
     let directory = scratch.join(PASSAGE_MODEL_DIRECTORY);
-    install::start(install_source(&server), directory.clone());
+    install::start_download(install_source(&server), directory.clone());
     assert_eq!(
-        install::start(unused, directory.clone()),
+        install::start_download(unused, directory.clone()),
         Fallback::Downloading
     );
     until_download_ends(&directory).await;
     assert!(matches!(
-        install::start(unused, directory),
+        install::start_download(unused, directory),
         Fallback::DownloadFailed(_)
     ));
 }
@@ -521,7 +521,7 @@ async fn a_client_that_cannot_be_built_is_a_recorded_failure() {
     let directory = scratch.join(PASSAGE_MODEL_DIRECTORY);
     let broken = || Err(crate::Error::Config("no TLS root certificates".to_owned()));
     assert_eq!(
-        install::start(broken, directory.clone()),
+        install::start_download(broken, directory.clone()),
         Fallback::Downloading
     );
     let state = until_download_ends(&directory).await;
@@ -565,7 +565,7 @@ async fn a_missing_model_is_downloaded_once_in_the_background() {
         PassageModelDownload::Idle
     );
     for _ in 0..3 {
-        let told = install::start(install_source(&server), directory.clone());
+        let told = install::start_download(install_source(&server), directory.clone());
         assert_eq!(told, Fallback::Downloading, "the call goes on at once");
         assert_eq!(
             passage_model_download(&directory),
@@ -600,7 +600,7 @@ fn a_download_whose_runtime_stopped_is_unfinished_and_leaves_the_lock_free() {
     let directory = scratch.join(PASSAGE_MODEL_DIRECTORY);
     let short_command = runtime();
     let _entered = short_command.enter();
-    install::start(install_source(&server), directory.clone());
+    install::start_download(install_source(&server), directory.clone());
     drop(_entered);
     short_command.shutdown_timeout(Duration::from_millis(500));
     assert!(passage_model_download_is_unfinished());
@@ -618,13 +618,13 @@ async fn a_failed_download_is_told_and_not_tried_again_at_once() {
     let server = slow_model_server(503).await;
     let scratch = ScratchDir::new("passage-background-failure");
     let directory = scratch.join(PASSAGE_MODEL_DIRECTORY);
-    install::start(install_source(&server), directory.clone());
+    install::start_download(install_source(&server), directory.clone());
     let state = until_download_ends(&directory).await;
     assert!(
         matches!(&state, PassageModelDownload::Failed { reason, .. } if reason.contains("HTTP 503")),
         "{state:?}"
     );
-    let told = install::start(install_source(&server), directory.clone());
+    let told = install::start_download(install_source(&server), directory.clone());
     assert!(
         matches!(&told, Fallback::DownloadFailed(reason) if reason.contains("HTTP 503")),
         "{told:?}"
@@ -635,7 +635,7 @@ async fn a_failed_download_is_told_and_not_tried_again_at_once() {
         "2026-01-01T00:00:00Z\nan old failure",
     )
     .expect("an old failure");
-    let retried = install::start(install_source(&server), directory.clone());
+    let retried = install::start_download(install_source(&server), directory.clone());
     assert_eq!(retried, Fallback::Downloading);
     until_download_ends(&directory).await;
     assert_eq!(server.received_requests().await.expect("sent").len(), 2);
@@ -649,9 +649,9 @@ async fn a_failure_the_disk_refuses_to_keep_is_not_tried_again_at_once_and_a_fut
     let directory = scratch.join(PASSAGE_MODEL_DIRECTORY);
     let failure = directory.join("last-failure");
     std::fs::create_dir_all(&failure).expect("nothing can be written there");
-    install::start(install_source(&server), directory.clone());
+    install::start_download(install_source(&server), directory.clone());
     until_download_ends(&directory).await;
-    let told = install::start(install_source(&server), directory.clone());
+    let told = install::start_download(install_source(&server), directory.clone());
     assert!(matches!(&told, Fallback::DownloadFailed(_)), "{told:?}");
     assert_eq!(server.received_requests().await.expect("sent").len(), 1);
 
@@ -662,7 +662,7 @@ async fn a_failure_the_disk_refuses_to_keep_is_not_tried_again_at_once_and_a_fut
         "2999-01-01T00:00:00Z\nfrom a clock that ran ahead",
     )
     .expect("a failure in the future");
-    let retried = install::start(install_source(&server), ahead.clone());
+    let retried = install::start_download(install_source(&server), ahead.clone());
     assert_eq!(retried, Fallback::Downloading);
     until_download_ends(&ahead).await;
 }
@@ -679,13 +679,13 @@ async fn only_a_missing_or_broken_model_starts_a_download() {
         let scratch = ScratchDir::new("passage-no-download");
         let directory = scratch.join(PASSAGE_MODEL_DIRECTORY);
         assert_eq!(
-            repaired(fallback.clone(), Some(directory.clone())),
+            download_if_needed(fallback.clone(), Some(directory.clone())),
             fallback
         );
         assert!(!directory.exists());
     }
     let absent = Fallback::Model(PassageModelState::Absent);
-    assert_eq!(repaired(absent.clone(), None), absent);
+    assert_eq!(download_if_needed(absent.clone(), None), absent);
 }
 
 #[tokio::test]

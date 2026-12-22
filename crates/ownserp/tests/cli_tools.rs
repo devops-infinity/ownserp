@@ -94,8 +94,12 @@ fn a_tool_usage_refusal_prints_the_json_error_body_and_exits_two() {
     }
 }
 
-fn listed_tools(dir: &std::path::Path, profile: &std::path::Path, batch: bool) -> Vec<String> {
-    std::fs::write(profile, format!("enable_batch = {batch}\n")).expect("profile");
+fn listed_tools(
+    dir: &std::path::Path,
+    profile: &std::path::Path,
+    is_batch_enabled: bool,
+) -> Vec<String> {
+    std::fs::write(profile, format!("enable_batch = {is_batch_enabled}\n")).expect("profile");
     let output = isolated(dir)
         .args(["tools", "--json", "--profile"])
         .arg(profile)

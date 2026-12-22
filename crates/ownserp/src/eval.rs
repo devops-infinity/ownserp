@@ -39,8 +39,8 @@ pub(crate) fn run(args: EvalArgs) -> anyhow::Result<()> {
     let context = ToolContext::new(settings)?;
     let ledger = context.ledger().clone();
     let handler = OwnserpHandler::from_context(context, None)?;
-    let shows_progress = !args.json && std::io::stderr().is_terminal();
-    let run = run_cases(&handler, &ledger, &cases, shows_progress)?;
+    let should_show_progress = !args.json && std::io::stderr().is_terminal();
+    let run = run_cases(&handler, &ledger, &cases, should_show_progress)?;
     flush_before_exit(&ledger);
     drop(handler);
     drop(ledger);
@@ -62,13 +62,13 @@ fn run_cases(
     handler: &OwnserpHandler,
     ledger: &Ledger,
     cases: &[GoldenCase],
-    shows_progress: bool,
+    should_show_progress: bool,
 ) -> anyhow::Result<Run> {
     let runtime = runtime::current_thread()?;
     Ok(runtime::block_on_and_stop(runtime, async {
         let mut signals = ShutdownSignals::register();
         let next_stop = async || signals.next().await;
-        run_cases_until_stopped(handler, ledger, cases, shows_progress, next_stop).await
+        run_cases_until_stopped(handler, ledger, cases, should_show_progress, next_stop).await
     }))
 }
 
@@ -76,7 +76,7 @@ async fn run_cases_until_stopped(
     handler: &OwnserpHandler,
     ledger: &Ledger,
     cases: &[GoldenCase],
-    shows_progress: bool,
+    should_show_progress: bool,
     next_stop: impl AsyncFnMut() -> u8,
 ) -> Run {
     let cancellation = CancellationToken::new();
@@ -87,7 +87,7 @@ async fn run_cases_until_stopped(
                 break;
             }
             let position = index.saturating_add(1);
-            if shows_progress {
+            if should_show_progress {
                 tell(|page| page.sentence(&format!("eval: case {position} of {}", cases.len())));
             }
             scores.push(ownserp_core::run_case(handler, case, position, &cancellation).await);

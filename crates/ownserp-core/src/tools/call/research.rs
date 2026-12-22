@@ -27,7 +27,7 @@ use crate::tools::research::{
     WordOverlap, rank_passages,
 };
 use crate::types::{Preset, TextMode};
-use crate::urls::{LocalRead, local_read};
+use crate::urls::{LocalAddressAdvice, local_address_advice};
 
 const PAGE_READ_CHARS: u32 = 40_000;
 const PAGES_AT_ONCE: usize = 2;
@@ -91,18 +91,21 @@ enum Absorbed {
 #[derive(Debug, Default)]
 pub(super) struct Withheld {
     angles: Vec<ResearchAngle>,
-    reads: bool,
+    are_reads_withheld: bool,
 }
 
 impl Withheld {
     fn from_request(context: &ToolContext, request: &mut ResearchRequest) -> Result<Self> {
         let angles = request.drop_angles(|angle| sub_call_refusal(context, angle.as_str()))?;
-        let reads = request.max_pages > 0
+        let are_reads_withheld = request.max_pages > 0
             && sub_call_refusal(context, Endpoint::Scrape.tool_name()).is_some();
-        if reads {
+        if are_reads_withheld {
             request.max_pages = 0;
         }
-        Ok(Self { angles, reads })
+        Ok(Self {
+            angles,
+            are_reads_withheld,
+        })
     }
 
     pub(super) fn notes(&self) -> Vec<Note> {
@@ -118,7 +121,7 @@ impl Withheld {
                 "pass angles this caller may call, or ask the operator to allow the tool",
             ));
         }
-        if self.reads {
+        if self.are_reads_withheld {
             notes.push(Note::new(
                 note::READS_NOT_ALLOWED,
                 "no page was read, because this server or caller may not call scrape",
@@ -145,7 +148,7 @@ pub(super) struct Run {
     pub(super) passages_fallback: Option<Fallback>,
     pub(super) unanswered: usize,
     pub(super) replacement_reads: Option<(usize, usize)>,
-    pub(super) unread_local: Option<LocalRead>,
+    pub(super) local_address_advice: Option<LocalAddressAdvice>,
     pub(super) withheld: Withheld,
 }
 
@@ -220,7 +223,7 @@ impl Run {
     }
 
     fn read_access(&self, context: &ToolContext) -> ReadAccess {
-        if self.withheld.reads {
+        if self.withheld.are_reads_withheld {
             return ReadAccess::Withheld;
         }
         let is_capped = context
@@ -480,7 +483,10 @@ impl PageRun<'_> {
                         Absorbed::Stopped => {}
                         Absorbed::Failed(_) => {
                             let url = self.kept.get(index).map(|kept| kept.hit.url.as_str());
-                            run.unread_local = run.unread_local.take().or(url.and_then(local_read));
+                            run.local_address_advice = run
+                                .local_address_advice
+                                .take()
+                                .or(url.and_then(local_address_advice));
                             reads.insert(index, None);
                         }
                     },
@@ -530,7 +536,9 @@ impl PageRun<'_> {
                 let directory = directory
                     .ok()
                     .filter(|_| self.context.client.calls_serper());
-                run.passages_fallback = Some(crate::passage_model::repaired(fallback, directory));
+                run.passages_fallback = Some(crate::passage_model::download_if_needed(
+                    fallback, directory,
+                ));
                 pages
                     .iter()
                     .map(|(index, text)| {

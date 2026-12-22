@@ -45,10 +45,11 @@ pub(super) fn carried_rows(
             rows.push(row);
         }
     }
-    let stuck: Vec<Claim> =
-        board.map_or_else(Vec::new, |board| board.recorded(&cursor.recorded_claims));
+    let recorded_claims: Vec<Claim> = board.map_or_else(Vec::new, |board| {
+        board.recorded_claims(&cursor.recorded_claim_ids)
+    });
     let mut booked_again: BTreeMap<String, u64> = BTreeMap::new();
-    for claim in &stuck {
+    for claim in &recorded_claims {
         if carry == Carry::Everything {
             let mut row = abandoned_row(0, now_unix);
             row.args_hash = claim.ledger_id();
@@ -375,12 +376,12 @@ mod tests {
         assert_eq!(std::fs::read(&archive).expect("archive"), before);
         assert_eq!(ledger.totals().expect("totals").credits, 5);
         assert_eq!(verify(&path).expect("the new chain verifies"), 1);
-        let left: Vec<PathBuf> = std::fs::read_dir(scratch.path())
+        let leftover_files: Vec<PathBuf> = std::fs::read_dir(scratch.path())
             .expect("folder")
             .map(|entry| entry.expect("entry").path())
             .filter(|found| found.extension().is_some_and(|name| name == "tmp"))
             .collect();
-        assert!(left.is_empty(), "{left:?}");
+        assert!(leftover_files.is_empty(), "{leftover_files:?}");
         let full = |_: &Path, _: &Path| Err(std::io::ErrorKind::StorageFull.into());
         let kept = std::fs::read(&path).expect("ledger bytes");
         let file = File::open(&path).expect("open");

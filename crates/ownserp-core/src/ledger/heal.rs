@@ -22,14 +22,14 @@ const DAMAGED_MARK: &str = "damaged";
 pub(super) struct Salvage {
     pub(super) cursor: Cursor,
     pub(super) rows: u64,
-    pub(super) newer: Option<u64>,
-    unreadable: u64,
-    begins_as_ledger: bool,
+    pub(super) newer_version: Option<u64>,
+    unreadable_lines: u64,
+    has_ledger_start: bool,
 }
 
 impl Salvage {
     pub(super) const fn is_ledger(&self) -> bool {
-        self.rows > 0 || self.begins_as_ledger
+        self.rows > 0 || self.has_ledger_start
     }
 }
 
@@ -38,9 +38,9 @@ pub(super) fn salvage(file: &File) -> Result<Salvage> {
     let mut found = Salvage {
         cursor: Cursor::genesis(),
         rows: 0,
-        newer: None,
-        unreadable: 0,
-        begins_as_ledger: false,
+        newer_version: None,
+        unreadable_lines: 0,
+        has_ledger_start: false,
     };
     let mut hashes: HashSet<String> = HashSet::new();
     let mut is_first = true;
@@ -49,19 +49,19 @@ pub(super) fn salvage(file: &File) -> Result<Salvage> {
             Ok(Some(raw)) => raw,
             Ok(None) => return Ok(found),
             Err(error) if error.kind() == std::io::ErrorKind::InvalidData => {
-                found.unreadable = found.unreadable.saturating_add(1);
+                found.unreadable_lines = found.unreadable_lines.saturating_add(1);
                 is_first = false;
                 continue;
             }
             Err(source) => return Err(io("reading the ledger")(source)),
         };
         if std::mem::take(&mut is_first) {
-            found.begins_as_ledger = is_cut_row(&raw);
+            found.has_ledger_start = is_cut_row(&raw);
         }
-        found.newer = found.newer.or_else(|| newer_version(&raw));
+        found.newer_version = found.newer_version.or_else(|| newer_version(&raw));
         match row_in(&raw) {
             Line::Blank => {}
-            Line::Garbage(_) => found.unreadable = found.unreadable.saturating_add(1),
+            Line::Garbage(_) => found.unreadable_lines = found.unreadable_lines.saturating_add(1),
             Line::Row(row) => {
                 // The same row written twice is one call, so its credits count once.
                 if hashes.insert(row.hash.clone()) {
@@ -98,7 +98,7 @@ pub(super) fn heal(file: &File, path: &Path) -> Result<bool> {
     if state != LedgerState::DamagedChain {
         return Ok(false);
     }
-    if !is_same_content(file, path)? {
+    if !is_still_in_place(file, path)? {
         return Ok(true);
     }
     let found = salvage(file)?;
@@ -109,7 +109,7 @@ pub(super) fn heal(file: &File, path: &Path) -> Result<bool> {
         archive = %archive.display(),
         damage = %detail,
         rows = found.rows,
-        unreadable = found.unreadable,
+        unreadable = found.unreadable_lines,
         credits = found.cursor.totals.credits,
         "the ledger was damaged, so it was moved aside and a new chain carries the credits of every row that could still be read"
     );
@@ -117,7 +117,7 @@ pub(super) fn heal(file: &File, path: &Path) -> Result<bool> {
 }
 
 // Off Unix a process that waited for the lock can hold a file that another process already replaced.
-fn is_same_content(file: &File, path: &Path) -> Result<bool> {
+fn is_still_in_place(file: &File, path: &Path) -> Result<bool> {
     if !file_matches(path, file)? {
         return Ok(false);
     }
@@ -142,7 +142,7 @@ pub fn damaged_ledgers(ledger: &Path) -> Vec<PathBuf> {
     found
 }
 
-pub(crate) fn damaged_within(ledger: &Path, window_secs: u64) -> Option<String> {
+pub(crate) fn newest_damaged_ledger_within(ledger: &Path, window_secs: u64) -> Option<String> {
     let newest = damaged_ledgers(ledger).pop()?;
     let age = unix_now().saturating_sub(moved_aside_at(ledger, &newest)?);
     (age < window_secs).then(|| file_label(&newest))
@@ -164,7 +164,7 @@ fn moved_aside_at(ledger: &Path, aside: &Path) -> Option<u64> {
     stamp.parse().ok().filter(|_| is_marked)
 }
 
-pub(super) fn newer_format(path: &Path, version: u64) -> Error {
+pub(super) fn newer_format_error(path: &Path, version: u64) -> Error {
     Error::Ledger(format!(
         "{} is ledger format version {version}, newer than this binary supports ({LEDGER_VERSION}); upgrade ownserp to read it",
         file_label(path)

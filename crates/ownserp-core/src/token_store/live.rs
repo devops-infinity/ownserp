@@ -31,9 +31,9 @@ impl LiveState {
     fn view(&self, now: Instant) -> StoreView {
         StoreView {
             store: Arc::clone(&self.store),
-            refuse_store_tokens: self.is_failing_closed,
+            should_refuse_store_tokens: self.is_failing_closed,
             usable_store_tokens: self.usable_store_tokens,
-            reload_failing: self.failing_since.is_some(),
+            is_reload_failing: self.failing_since.is_some(),
             last_good_age: self
                 .confirmed_at
                 .map(|confirmed| now.saturating_duration_since(confirmed)),
@@ -44,9 +44,9 @@ impl LiveState {
 #[derive(Debug, Clone)]
 pub(crate) struct StoreView {
     pub(crate) store: Arc<TokenStore>,
-    pub(crate) refuse_store_tokens: bool,
+    pub(crate) should_refuse_store_tokens: bool,
     pub(crate) usable_store_tokens: usize,
-    pub(crate) reload_failing: bool,
+    pub(crate) is_reload_failing: bool,
     pub(crate) last_good_age: Option<Duration>,
 }
 
@@ -218,9 +218,9 @@ fn admit(last: &mut Option<Instant>, now: Instant) -> bool {
 fn checked_load(path: &Path, static_names: &[String]) -> Result<TokenStore> {
     let mut store = TokenStore::load(path)?;
     store.skip_static_names(path, static_names);
-    let skipped: Vec<&str> = store.skipped().collect();
-    if !skipped.is_empty() {
-        tracing::warn!("{}", skipped.join("; "));
+    let skip_reasons: Vec<&str> = store.skipped().collect();
+    if !skip_reasons.is_empty() {
+        tracing::warn!("{}", skip_reasons.join("; "));
     }
     Ok(store)
 }
@@ -263,10 +263,13 @@ mod tests {
         let cached = live
             .cached(start + Duration::from_millis(500))
             .expect("inside the recheck interval");
-        assert!(!cached.reload_failing);
+        assert!(!cached.is_reload_failing);
         assert!(live.cached(start + RECHECK_EVERY).is_none());
         let known = live.last_known(start + RECHECK_EVERY);
-        assert!(!known.reload_failing, "the last known view reads no file");
-        assert!(live.current(start + RECHECK_EVERY).reload_failing);
+        assert!(
+            !known.is_reload_failing,
+            "the last known view reads no file"
+        );
+        assert!(live.current(start + RECHECK_EVERY).is_reload_failing);
     }
 }

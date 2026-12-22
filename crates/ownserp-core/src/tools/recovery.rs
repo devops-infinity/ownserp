@@ -4,7 +4,7 @@ use crate::cost::SCRAPE_RESERVATION_CREDITS;
 use crate::error::{Error, code};
 use crate::holds::worst_hold;
 use crate::tools::specs::{STATUS_TOOL, ToolKind, ToolSpec, USAGE_TOOL};
-use crate::urls::{LocalRead, local_read};
+use crate::urls::{LocalAddressAdvice, local_address_advice};
 
 const MAX_NEXT_CALLS: usize = 3;
 const SMALLER_RESULT_COUNT: u8 = 10;
@@ -127,11 +127,11 @@ pub(crate) fn next_calls(
 }
 
 /// The advice for a `scrape` or `lens` call on a local address that Serper took and could not answer.
-pub(crate) fn failed_local_read(
+pub(crate) fn failed_local_read_advice(
     spec: &ToolSpec,
     arguments: Option<&Map<String, Value>>,
     error: &Error,
-) -> Option<LocalRead> {
+) -> Option<LocalAddressAdvice> {
     let is_page_read = matches!(spec.kind, ToolKind::Scrape | ToolKind::Lens);
     let was_read_tried = match error {
         Error::Upstream { status, .. } => *status != 429,
@@ -141,11 +141,15 @@ pub(crate) fn failed_local_read(
     if !is_page_read || !was_read_tried {
         return None;
     }
-    local_read(arguments?.get("url")?.as_str()?)
+    local_address_advice(arguments?.get("url")?.as_str()?)
 }
 
 /// Puts the advice in the body, and drops the calls that would only send the same read again.
-pub(crate) fn advise_local_read(body: &mut Value, advice: &LocalRead, error: &Error) {
+pub(crate) fn add_local_address_advice(
+    body: &mut Value,
+    advice: &LocalAddressAdvice,
+    error: &Error,
+) {
     let Some(object) = body.as_object_mut() else {
         return;
     };
@@ -182,11 +186,11 @@ fn without_run_once_key(
     spec: &ToolSpec,
     arguments: Option<&Map<String, Value>>,
 ) -> Option<NextCall> {
-    let mut plain = arguments?.clone();
-    plain.remove(crate::tools::RUN_ONCE_KEY);
+    let mut arguments_without_key = arguments?.clone();
+    arguments_without_key.remove(crate::tools::RUN_ONCE_KEY);
     Some(NextCall {
         tool: spec.name,
-        arguments: Value::Object(plain),
+        arguments: Value::Object(arguments_without_key),
         reason: "Runs the call without a runOnceKey, which needs no store; sending it a second time pays again.".to_owned(),
         after_secs: None,
     })

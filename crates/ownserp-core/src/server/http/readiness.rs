@@ -70,7 +70,9 @@ async fn token_problem(state: &HttpState) -> Option<Value> {
     let now = state.clock.now();
     let reread = tokio::task::spawn_blocking(move || {
         let view = credentials.store_view(now);
-        let refusing = view.as_ref().is_some_and(|view| view.refuse_store_tokens);
+        let refusing = view
+            .as_ref()
+            .is_some_and(|view| view.should_refuse_store_tokens);
         (refusing, credentials.usable_count(view.as_ref()))
     })
     .await;
@@ -171,7 +173,7 @@ mod tests {
             .credentials
             .store_view(state.clock.now())
             .expect("store");
-        assert!(failing.reload_failing && !failing.refuse_store_tokens);
+        assert!(failing.is_reload_failing && !failing.should_refuse_store_tokens);
         let grace = ask(&router, "/readyz").await;
         assert_eq!(
             grace.status, 200,
@@ -184,7 +186,7 @@ mod tests {
             .credentials
             .store_view(state.clock.now())
             .expect("store");
-        assert!(refused.refuse_store_tokens);
+        assert!(refused.should_refuse_store_tokens);
         let unready = ask(&router, "/readyz").await;
         assert_minimal_problem(
             &unready,
@@ -211,7 +213,7 @@ mod tests {
             .credentials
             .store_view(state.clock.now())
             .expect("store");
-        assert!(!view.refuse_store_tokens);
+        assert!(!view.should_refuse_store_tokens);
     }
 
     #[tokio::test]

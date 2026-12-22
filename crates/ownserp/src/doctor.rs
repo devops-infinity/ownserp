@@ -1982,9 +1982,13 @@ mod tests {
         let notes = good.notes.join("\n");
         assert!(notes.contains("callers.json: rules for 1 (ci)"), "{notes}");
         write(r#"{"callers": {"gamma": {"callsPerDay": 5}}}"#);
-        let unnamed = http("caller-policy-unnamed");
-        assert!(unnamed.problems.is_empty(), "{:?}", unnamed.problems);
-        let notes = unnamed.notes.join("\n");
+        let caller_without_token = http("caller-policy-unnamed");
+        assert!(
+            caller_without_token.problems.is_empty(),
+            "{:?}",
+            caller_without_token.problems
+        );
+        let notes = caller_without_token.notes.join("\n");
         assert!(notes.contains("no bearer token is named gamma"), "{notes}");
         write(r#"{"callers": {"ci": {"callsPerDay": 0}}}"#);
         let bad = http("caller-policy-bad");

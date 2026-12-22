@@ -131,7 +131,7 @@ fn parse_store(path: &Path, raw: &str) -> Result<TokenStore> {
             .and_then(|token| unique_among(&mut store.tokens, token));
         match entry {
             Ok(token) => store.tokens.push(token),
-            Err(reason) => store.skipped.push(SkippedToken {
+            Err(reason) => store.skipped_tokens.push(SkippedToken {
                 reason: format!(
                     "token store {} entry {} {reason}; that entry is skipped and lets nobody in",
                     path.display(),
@@ -335,7 +335,12 @@ fn write_store(path: &Path, folder: &Path, store: &TokenStore, allowed: u64) -> 
             .tokens
             .iter()
             .map(encoded)
-            .chain(store.skipped.iter().map(|entry| Ok(entry.raw.clone())))
+            .chain(
+                store
+                    .skipped_tokens
+                    .iter()
+                    .map(|entry| Ok(entry.raw.clone())),
+            )
             .collect::<serde_json::Result<_>>()
             .map_err(|error| refused(path, format!("cannot be encoded: {error}")))?,
     };

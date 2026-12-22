@@ -86,18 +86,18 @@ pub(crate) fn dedupe_key(raw: &str) -> String {
 
 /// What to say when Serper could not read a URL on this machine or a private network.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct LocalRead {
+pub(crate) struct LocalAddressAdvice {
     pub(crate) reason: String,
     pub(crate) next_step: String,
 }
 
-impl LocalRead {
+impl LocalAddressAdvice {
     pub(crate) fn remedy(&self) -> String {
         format!("{}; {}.", self.reason, self.next_step)
     }
 }
 
-pub(crate) fn local_read(raw: &str) -> Option<LocalRead> {
+pub(crate) fn local_address_advice(raw: &str) -> Option<LocalAddressAdvice> {
     let parsed = Url::parse(raw.trim()).ok()?;
     let host = match parsed.host()? {
         Host::Domain(name) => is_local_host(name).then(|| name.to_owned()),
@@ -110,7 +110,7 @@ pub(crate) fn local_read(raw: &str) -> Option<LocalRead> {
             (is_local_host(&shown) || address.is_unspecified()).then_some(shown)
         }
     }?;
-    Some(LocalRead {
+    Some(LocalAddressAdvice {
         reason: format!(
             "Serper reads from the internet, so it cannot reach the local address {host}"
         ),
@@ -254,7 +254,7 @@ mod tests {
                 "`ownsearch fetch http://0.0.0.0/`",
             ),
         ] {
-            let found = local_read(url).expect(url);
+            let found = local_address_advice(url).expect(url);
             assert!(
                 found.reason.ends_with(&format!("the local address {host}")),
                 "{found:?}"
@@ -262,7 +262,7 @@ mod tests {
             assert!(found.next_step.ends_with(command), "{found:?}");
         }
         for url in ["https://example.org/x", "http://8.8.8.8/", "not a url"] {
-            assert_eq!(local_read(url), None, "{url}");
+            assert_eq!(local_address_advice(url), None, "{url}");
         }
     }
 

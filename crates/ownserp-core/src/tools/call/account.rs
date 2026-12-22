@@ -122,7 +122,7 @@ pub(super) async fn usage(
         live_balance_error,
         ledger: Some(ledger),
         notes: reads
-            .moved_aside
+            .moved_aside_ledger
             .as_deref()
             .map(moved_aside_note)
             .into_iter()
@@ -153,7 +153,7 @@ struct Reads {
     are_totals_stale: bool,
     is_own: bool,
     claims_unread: Option<String>,
-    moved_aside: Option<String>,
+    moved_aside_ledger: Option<String>,
 }
 
 impl Reads {
@@ -241,13 +241,14 @@ async fn read_totals(context: &ToolContext, budget: Option<u64>, own: Option<Str
             None => ledger.totals(),
         };
         let view = ledger.budget_view_for(budget, caps.as_ref());
-        let moved_aside = crate::ledger::damaged_within(ledger.path(), SECONDS_PER_DAY);
-        (totals, view, moved_aside)
+        let moved_aside_ledger =
+            crate::ledger::newest_damaged_ledger_within(ledger.path(), SECONDS_PER_DAY);
+        (totals, view, moved_aside_ledger)
     })
     .await;
     match read {
-        Ok((totals, view, moved_aside)) => Reads {
-            moved_aside,
+        Ok((totals, view, moved_aside_ledger)) => Reads {
+            moved_aside_ledger,
             ..settle_reads(context, budget, totals, view, is_own)
         },
         Err(join_error) => {
@@ -261,7 +262,7 @@ async fn read_totals(context: &ToolContext, budget: Option<u64>, own: Option<Str
                 are_totals_stale: true,
                 is_own,
                 claims_unread: Some("the ledger task failed".to_owned()),
-                moved_aside: None,
+                moved_aside_ledger: None,
             }
         }
     }
@@ -300,7 +301,7 @@ fn settle_reads(
         totals: totals.unwrap_or_else(|_| last_known_totals(context, is_own)),
         view,
         claims_unread,
-        moved_aside: None,
+        moved_aside_ledger: None,
     }
 }
 

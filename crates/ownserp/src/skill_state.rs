@@ -11,7 +11,7 @@ use crate::ui::{Check, Section, Status};
 
 /// Whether a person asked for the install or `serve` runs it at startup.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Placement {
+pub(crate) enum InstallTrigger {
     Command,
     Startup,
 }
@@ -34,13 +34,17 @@ pub(crate) struct Decision {
 }
 
 impl Decision {
-    pub(crate) const fn writes(&self) -> bool {
+    pub(crate) const fn should_write(&self) -> bool {
         !self.is_switched_off && matches!(self.verdict, Verdict::Install | Verdict::Replace)
     }
 }
 
-pub(crate) fn decide(switch: SkillAutoInstall, copy: &CopyState, placement: Placement) -> Decision {
-    let verdict = match (copy, placement) {
+pub(crate) fn decide(
+    switch: SkillAutoInstall,
+    copy: &CopyState,
+    trigger: InstallTrigger,
+) -> Decision {
+    let verdict = match (copy, trigger) {
         (Err(error), _) => Verdict::Unreadable(error.clone()),
         (Ok(SkillCopy::Missing), _) => Verdict::Install,
         (Ok(SkillCopy::Current), _) => Verdict::Unchanged,
@@ -49,7 +53,7 @@ pub(crate) fn decide(switch: SkillAutoInstall, copy: &CopyState, placement: Plac
                 newer_build: Some(build),
                 ..
             }),
-            Placement::Startup,
+            InstallTrigger::Startup,
         ) => Verdict::KeepNewer(build.clone()),
         (Ok(SkillCopy::Differs { .. }), _) => Verdict::Replace,
         (Ok(other), _) => Verdict::Unreadable(other.describe()),
@@ -88,15 +92,15 @@ impl CopyRow {
         }
     }
 
-    const fn placement(&self) -> Placement {
+    const fn trigger(&self) -> InstallTrigger {
         match self.scope {
-            CopyScope::User => Placement::Startup,
-            CopyScope::Project => Placement::Command,
+            CopyScope::User => InstallTrigger::Startup,
+            CopyScope::Project => InstallTrigger::Command,
         }
     }
 
     pub(crate) fn decision(&self, switch: SkillAutoInstall) -> Decision {
-        decide(switch, &self.state, self.placement())
+        decide(switch, &self.state, self.trigger())
     }
 
     pub(crate) fn install_command(&self) -> String {

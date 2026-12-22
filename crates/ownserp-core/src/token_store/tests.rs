@@ -308,12 +308,18 @@ fn a_bad_entry_is_skipped_with_its_reason_and_the_good_one_works() {
         let store = parse(&format!("{good},{tokens},{ops}"), 1).expect("the good ones load");
         let names: Vec<&str> = store.tokens().iter().map(StoredToken::name).collect();
         assert_eq!(names, ["ci", "ops"], "{expected}");
-        let skipped: Vec<&str> = store.skipped().collect();
-        assert_eq!(skipped.len(), 1, "{expected}: {skipped:?}");
-        assert!(skipped[0].contains(expected), "{expected}: {skipped:?}");
-        assert!(skipped[0].contains("entry 2"), "{skipped:?}");
-        assert!(!skipped[0].contains(&hash), "{skipped:?}");
-        assert!(!skipped[0].contains("secret-looking"), "{skipped:?}");
+        let skip_reasons: Vec<&str> = store.skipped().collect();
+        assert_eq!(skip_reasons.len(), 1, "{expected}: {skip_reasons:?}");
+        assert!(
+            skip_reasons[0].contains(expected),
+            "{expected}: {skip_reasons:?}"
+        );
+        assert!(skip_reasons[0].contains("entry 2"), "{skip_reasons:?}");
+        assert!(!skip_reasons[0].contains(&hash), "{skip_reasons:?}");
+        assert!(
+            !skip_reasons[0].contains("secret-looking"),
+            "{skip_reasons:?}"
+        );
     }
     let error = file::parse_for_test(path, "{\"version\":1}").expect_err("no tokens");
     assert!(
@@ -406,7 +412,10 @@ fn a_store_token_whose_name_a_static_token_has_is_skipped_and_the_others_stay_li
     );
     revoke_token(&path, "ci", NOW).expect("revoke");
     let view = live.current(start + Duration::from_secs(2));
-    assert!(!view.reload_failing, "a clash never blocks a later change");
+    assert!(
+        !view.is_reload_failing,
+        "a clash never blocks a later change"
+    );
     assert_eq!(view.usable_store_tokens, 0);
 }
 
@@ -462,13 +471,13 @@ fn a_reload_that_keeps_failing_refuses_store_tokens_after_sixty_seconds_and_heal
     let live = LiveTokens::new(&path, Vec::new());
     let start = Instant::now();
     let view = live.current(start);
-    assert!(!view.reload_failing && !view.refuse_store_tokens);
+    assert!(!view.is_reload_failing && !view.should_refuse_store_tokens);
     assert_eq!(view.last_good_age, Some(Duration::ZERO));
     std::fs::write(&path, "{broken").expect("damage");
     let failing = live.current(start + Duration::from_secs(1));
-    assert!(failing.reload_failing);
+    assert!(failing.is_reload_failing);
     assert!(
-        !failing.refuse_store_tokens,
+        !failing.should_refuse_store_tokens,
         "the last good copy serves for a minute"
     );
     assert_eq!(
@@ -476,16 +485,16 @@ fn a_reload_that_keeps_failing_refuses_store_tokens_after_sixty_seconds_and_heal
         StoreVerdict::Accepted(Arc::from("ci"))
     );
     let minute = live.current(start + Duration::from_secs(61));
-    assert!(minute.reload_failing && !minute.refuse_store_tokens);
+    assert!(minute.is_reload_failing && !minute.should_refuse_store_tokens);
     assert_eq!(minute.last_good_age, Some(Duration::from_secs(61)));
     let closed = live.current(start + Duration::from_secs(62));
     assert!(
-        closed.refuse_store_tokens,
+        closed.should_refuse_store_tokens,
         "over 60 seconds of failure fails closed"
     );
     std::fs::write(&path, &good).expect("repair");
     let healed = live.current(start + Duration::from_secs(63));
-    assert!(!healed.reload_failing && !healed.refuse_store_tokens);
+    assert!(!healed.is_reload_failing && !healed.should_refuse_store_tokens);
     assert_eq!(healed.last_good_age, Some(Duration::ZERO));
 }
 
@@ -515,7 +524,7 @@ fn every_recheck_counts_the_usable_store_tokens_and_a_refused_store_counts_none(
         "the last good copy still serves"
     );
     let closed = live.current(start + Duration::from_secs(63));
-    assert!(closed.refuse_store_tokens);
+    assert!(closed.should_refuse_store_tokens);
     assert_eq!(closed.usable_store_tokens, 0);
 }
 
@@ -808,7 +817,7 @@ fn a_store_broken_before_the_first_check_still_reports_the_startup_copy_age() {
     let live = LiveTokens::new(&path, Vec::new());
     std::fs::write(&path, "{broken").expect("damage");
     let view = live.current(Instant::now() + Duration::from_secs(5));
-    assert!(view.reload_failing);
+    assert!(view.is_reload_failing);
     assert_eq!(view.store.tokens().len(), 1);
     assert!(
         view.last_good_age
@@ -826,12 +835,12 @@ fn a_stat_error_other_than_not_found_is_a_failed_reload() {
     let live = LiveTokens::new(&path, Vec::new());
     let start = Instant::now();
     let absent = live.current(start);
-    assert!(!absent.reload_failing);
+    assert!(!absent.is_reload_failing);
     std::fs::write(path.parent().expect("folder"), "not a folder").expect("block the folder");
     let blocked = live.current(start + Duration::from_secs(1));
-    assert!(blocked.reload_failing);
+    assert!(blocked.is_reload_failing);
     let at_startup = LiveTokens::new(&path, Vec::new()).current(start);
-    assert!(at_startup.reload_failing);
+    assert!(at_startup.is_reload_failing);
 }
 
 #[cfg(unix)]
@@ -844,7 +853,7 @@ fn a_permission_change_on_a_healthy_store_or_its_folder_is_noticed() {
     let folder = path.parent().expect("folder").to_path_buf();
     let live = LiveTokens::new(&path, Vec::new());
     let start = Instant::now();
-    assert!(!live.current(start).reload_failing);
+    assert!(!live.current(start).is_reload_failing);
     let chmod = |target: &Path, mode: u32| {
         // Linux file times are coarse, so a change in the same tick keeps the old ctime.
         std::thread::sleep(Duration::from_millis(50));
@@ -852,12 +861,12 @@ fn a_permission_change_on_a_healthy_store_or_its_folder_is_noticed() {
     };
     chmod(&path, 0o644);
     let closed = live.current(start + Duration::from_secs(1));
-    assert!(!closed.reload_failing);
+    assert!(!closed.is_reload_failing);
     let mode = std::fs::metadata(&path).expect("stat").permissions().mode();
     assert_eq!(mode & 0o777, 0o600, "the reload closes the file");
     chmod(&folder, 0o777);
     let closed = live.current(start + Duration::from_secs(3));
-    assert!(!closed.reload_failing);
+    assert!(!closed.is_reload_failing);
     let mode = std::fs::metadata(&folder)
         .expect("stat")
         .permissions()

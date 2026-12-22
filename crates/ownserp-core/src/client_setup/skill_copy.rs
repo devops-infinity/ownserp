@@ -138,11 +138,12 @@ pub fn linked_skill_file(skill_folder: &Path) -> std::io::Result<Option<PathBuf>
 /// The folders whose build record speaks for the skill in `skills_folder`, the real one first when the skill is linked.
 #[must_use]
 pub fn skill_record_folders(skills_folder: &Path, linked_file: Option<&Path>) -> Vec<PathBuf> {
-    let real = linked_file
+    let linked_skills_folder = linked_file
         .and_then(Path::parent)
         .and_then(Path::parent)
         .filter(|folder| folder.join(SKILL_BUILD_RECORD).is_file());
-    real.into_iter()
+    linked_skills_folder
+        .into_iter()
         .chain([skills_folder])
         .map(Path::to_path_buf)
         .collect()
@@ -190,8 +191,8 @@ pub fn inspect_skill_copy(
     record_folder: Option<&Path>,
     document: &str,
 ) -> std::io::Result<SkillCopy> {
-    let linked = linked_skill_file(skill_folder)?;
-    let file = linked
+    let linked_file = linked_skill_file(skill_folder)?;
+    let file = linked_file
         .clone()
         .unwrap_or_else(|| skill_folder.join(SKILL_FILE_NAME));
     let mut handle = match open_regular(&file) {
@@ -212,21 +213,21 @@ pub fn inspect_skill_copy(
         }
     };
     let records: Vec<BuildRecord> = record_folder
-        .map(|folder| skill_record_folders(folder, linked.as_deref()))
+        .map(|folder| skill_record_folders(folder, linked_file.as_deref()))
         .unwrap_or_default()
         .iter()
         .filter_map(|folder| read_record(folder))
         .collect();
     let digest = present.as_deref().map(digest_of);
-    let vouching = records
+    let matching_record = records
         .iter()
         .find(|record| digest.is_some() && record.digest == digest);
     Ok(SkillCopy::Differs {
-        newer_build: vouching
+        newer_build: matching_record
             .or(records.first())
             .map(|record| record.build.clone())
             .filter(|build| is_newer_build(build)),
-        is_edited: vouching.is_none(),
+        is_edited: matching_record.is_none(),
     })
 }
 
@@ -360,15 +361,15 @@ mod tests {
     #[test]
     fn a_link_at_any_part_of_the_client_path_is_followed_and_one_above_it_is_not_named() {
         let base = ScratchDir::new("skill-copy-links");
-        let real = std::fs::canonicalize(&*base)
+        let real_client = std::fs::canonicalize(&*base)
             .expect("real base")
             .join("real");
         seed(
-            &real.join("skills"),
+            &real_client.join("skills"),
             "# theirs\n",
             Some(record_text("0.0.1", b"# theirs\n")),
         );
-        let real_folder = real.join("skills").join(SKILL_NAME);
+        let real_folder = real_client.join("skills").join(SKILL_NAME);
         let real_file = real_folder.join(SKILL_FILE_NAME);
         let linked = |label: &str, link: &str, target: &Path| {
             let client = base.join(label).join(".claude");
@@ -382,8 +383,8 @@ mod tests {
             client.join("skills")
         };
         for skills in [
-            linked("client", "", &real),
-            linked("skills", "skills", &real.join("skills")),
+            linked("client", "", &real_client),
+            linked("skills", "skills", &real_client.join("skills")),
             linked("skill", "skills/ownserp", &real_folder),
             linked("file", "skills/ownserp/SKILL.md", &real_file),
         ] {

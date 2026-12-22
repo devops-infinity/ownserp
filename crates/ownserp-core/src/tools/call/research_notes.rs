@@ -55,11 +55,11 @@ pub(super) fn run_notes(
     if coverage.pages_failed > 0 {
         let tried = coverage.pages_failed.saturating_add(coverage.pages_read);
         let failed = format!("{} of {tried} page reads failed", coverage.pages_failed);
-        notes.push(match &run.unread_local {
-            Some(local) => Note::new(
+        notes.push(match &run.local_address_advice {
+            Some(advice) => Note::new(
                 note::READ_FAILED,
-                format!("{failed}: {}", local.reason),
-                local.next_step.clone(),
+                format!("{failed}: {}", advice.reason),
+                advice.next_step.clone(),
             ),
             None => Note::new(
                 note::READ_FAILED,

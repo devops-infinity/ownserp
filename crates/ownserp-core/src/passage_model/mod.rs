@@ -22,7 +22,7 @@ pub use files::{
     PassageModelFileReport, PassageModelState, passage_model_plan,
     remove_stale_passage_model_downloads,
 };
-pub(crate) use install::repaired;
+pub(crate) use install::download_if_needed;
 pub use install::{
     PassageModelDownload, passage_model_download, passage_model_download_is_unfinished,
     sync_passage_model,

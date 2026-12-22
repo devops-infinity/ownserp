@@ -38,7 +38,7 @@ struct KeyState {
 pub(crate) struct LiveKey {
     state: Mutex<KeyState>,
     reader: Option<KeyReader>,
-    turn: tokio::sync::Mutex<Option<Instant>>,
+    last_read_at: tokio::sync::Mutex<Option<Instant>>,
 }
 
 impl LiveKey {
@@ -54,7 +54,7 @@ impl LiveKey {
                 error: settings.api_key_error().map(str::to_owned),
             }),
             reader: settings.key_reader(),
-            turn: tokio::sync::Mutex::new(None),
+            last_read_at: tokio::sync::Mutex::new(None),
         })
     }
 
@@ -73,16 +73,16 @@ impl LiveKey {
 
     /// A key other than the refused one: the one another call already found, or the one the keychain holds now.
     pub(crate) async fn replacement_for(&self, refused: Option<&ApiKey>) -> Option<Arc<ApiKey>> {
-        let mut read_at = self.turn.lock().await;
+        let mut last_read_at = self.last_read_at.lock().await;
         if let Some(newer) = self.other_than(refused) {
             return Some(newer);
         }
         let reader = Arc::clone(self.reader.as_ref()?);
-        if read_at.is_some_and(|last| last.elapsed() < REREAD_AFTER) {
+        if last_read_at.is_some_and(|last| last.elapsed() < REREAD_AFTER) {
             return None;
         }
         let read = tokio::task::spawn_blocking(move || read_stored_key(reader)).await;
-        *read_at = Some(Instant::now());
+        *last_read_at = Some(Instant::now());
         let found = match read {
             Ok(Ok(found)) => found,
             Ok(Err(cause)) => {

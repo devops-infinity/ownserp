@@ -29,7 +29,7 @@ pub(crate) struct McpClient {
     reader: Lines<BufReader<ReadHalf<DuplexStream>>>,
     writer: WriteHalf<DuplexStream>,
     pub(crate) handler: OwnserpHandler,
-    pub(crate) skipped: Vec<Value>,
+    pub(crate) skipped_messages: Vec<Value>,
     pub(crate) scratch: ScratchDir,
 }
 
@@ -62,7 +62,7 @@ impl McpClient {
             reader: BufReader::new(client_read).lines(),
             writer: client_write,
             handler,
-            skipped: Vec::new(),
+            skipped_messages: Vec::new(),
             scratch,
         };
         let initialized = client
@@ -112,7 +112,7 @@ impl McpClient {
             if message.get("id") == Some(&json!(id)) {
                 return message;
             }
-            self.skipped.push(message);
+            self.skipped_messages.push(message);
         }
     }
 

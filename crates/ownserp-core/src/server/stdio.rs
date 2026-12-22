@@ -390,13 +390,13 @@ mod tests {
         let (mut input, reader) = tokio::io::duplex(64);
         let (writer, mut output) = tokio::io::duplex(1);
         input.write_all(b"{bad\n").await.expect("a line");
-        let is_stopping = CancellationToken::new();
+        let stopping = CancellationToken::new();
         let first = async {
             output.read_exact(&mut [0_u8; 1]).await.expect("a byte");
-            is_stopping.cancel();
+            stopping.cancel();
         };
         let second = async {
-            is_stopping.cancelled().await;
+            stopping.cancelled().await;
             if !has_second_signal {
                 std::future::pending::<()>().await;
             }

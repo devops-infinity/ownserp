@@ -71,7 +71,7 @@ const REMOVED_VARIABLES: &[(&str, Option<&str>)] = &[
     ("OWNSERP_REQUIRE_TOKEN", None),
 ];
 
-static SKIPPED_LOG: std::sync::Once = std::sync::Once::new();
+static SKIPPED_ENTRIES_LOG: std::sync::Once = std::sync::Once::new();
 
 type ApiKeyResolution = (Option<SecretString>, ApiKeySource, Option<String>);
 
@@ -79,7 +79,7 @@ pub(super) struct Resolver<'a> {
     tolerated: Option<&'a mut Vec<Error>>,
     sources: Vec<(&'static str, SettingSource)>,
     failed: Vec<&'static str>,
-    skipped: Vec<String>,
+    skipped_entries: Vec<String>,
 }
 
 impl<'a> Resolver<'a> {
@@ -88,12 +88,12 @@ impl<'a> Resolver<'a> {
             tolerated,
             sources: Vec::new(),
             failed: Vec::new(),
-            skipped: Vec::new(),
+            skipped_entries: Vec::new(),
         }
     }
 
     pub(super) fn skip(&mut self, note: String) {
-        self.skipped.push(note);
+        self.skipped_entries.push(note);
     }
 
     pub(super) fn refuse(&mut self, name: &'static str, error: Error) -> Result<()> {
@@ -256,7 +256,7 @@ impl Settings {
         Ok(TokenSources {
             store,
             static_names,
-            static_problems: resolver.skipped,
+            static_problems: resolver.skipped_entries,
         })
     }
 
@@ -323,9 +323,10 @@ impl Settings {
         let costs = resolve_costs(&mut resolver, env, &mut overrides, &mut profile)?;
         let tools = resolve_tool_defaults(&mut resolver, &overrides, &profile)?;
         resolver.mark_profile_defaults_as_fallback();
-        if resolver.is_strict() && !resolver.skipped.is_empty() {
+        if resolver.is_strict() && !resolver.skipped_entries.is_empty() {
             // One command can read the settings several times, and one warning is enough.
-            SKIPPED_LOG.call_once(|| tracing::warn!("{}", resolver.skipped.join("; ")));
+            SKIPPED_ENTRIES_LOG
+                .call_once(|| tracing::warn!("{}", resolver.skipped_entries.join("; ")));
         }
         Ok(Self {
             api_key,
@@ -339,7 +340,7 @@ impl Settings {
             removed_variables,
             sources: resolver.sources,
             failed: resolver.failed,
-            skipped_entries: resolver.skipped,
+            skipped_entries: resolver.skipped_entries,
             key_reader: None,
         })
     }
@@ -417,7 +418,7 @@ fn resolve_access(
         overrides.bearer_token_file.take(),
         env,
     );
-    let skipped_tokens = resolver.skipped.clone();
+    let skipped_tokens = resolver.skipped_entries.clone();
     let token_store = token_store(
         resolver,
         overrides.token_store.take(),
@@ -542,8 +543,8 @@ fn checked_tool_names(
     origin: &str,
     names: &[String],
 ) -> Result<Vec<String>> {
-    let mut unknown: Vec<String> = Vec::new();
-    let mut checked: Vec<String> = Vec::new();
+    let mut unknown_names: Vec<String> = Vec::new();
+    let mut checked_names: Vec<String> = Vec::new();
     for name in names
         .iter()
         .map(String::as_str)
@@ -551,36 +552,39 @@ fn checked_tool_names(
         .filter(|name| !name.is_empty())
     {
         if crate::tools::specs::find(name).is_none() {
-            unknown.push(crate::text::tool_label(name));
+            unknown_names.push(crate::text::tool_label(name));
             continue;
         }
-        if !checked.iter().any(|known| known == name) {
-            checked.push(name.to_owned());
+        if !checked_names
+            .iter()
+            .any(|checked_name| checked_name == name)
+        {
+            checked_names.push(name.to_owned());
         }
     }
-    let unknown_text = (!unknown.is_empty()).then(|| {
-        let known: Vec<&str> = crate::tools::specs::SPECS
+    let unknown_names_message = (!unknown_names.is_empty()).then(|| {
+        let known_names: Vec<&str> = crate::tools::specs::SPECS
             .iter()
             .map(|spec| spec.name)
             .collect();
         format!(
             "{origin} names {}, which is not a tool; use only these names: {}",
-            unknown.join(", "),
-            known.join(", ")
+            unknown_names.join(", "),
+            known_names.join(", ")
         )
     });
-    if checked.is_empty() {
-        if let Some(text) = unknown_text {
-            return Err(Error::Config(text));
+    if checked_names.is_empty() {
+        if let Some(message) = unknown_names_message {
+            return Err(Error::Config(message));
         }
         return Err(Error::Config(format!(
             "{origin} names no tool; name at least one tool, or unset it to serve every tool the other settings turn on"
         )));
     }
-    if let Some(text) = unknown_text {
-        resolver.skip(format!("{text}; the unknown name is skipped"));
+    if let Some(message) = unknown_names_message {
+        resolver.skip(format!("{message}; the unknown name is skipped"));
     }
-    Ok(checked)
+    Ok(checked_names)
 }
 
 fn resolve_allowed_hosts(
@@ -602,9 +606,9 @@ fn resolve_allowed_hosts(
         return Ok(None);
     };
     let origin = resolver.origin("allowed_hosts");
-    let (good, bad): (Vec<String>, Vec<String>) =
+    let (valid_hosts, invalid_hosts): (Vec<String>, Vec<String>) =
         hosts.into_iter().partition(|entry| is_host_entry(entry));
-    let problems: Vec<String> = bad
+    let problems: Vec<String> = invalid_hosts
         .iter()
         .map(|entry| {
             format!(
@@ -612,7 +616,7 @@ fn resolve_allowed_hosts(
             )
         })
         .collect();
-    if good.is_empty() {
+    if valid_hosts.is_empty() {
         for problem in problems {
             resolver.refuse("allowed_hosts", Error::Config(problem))?;
         }
@@ -621,7 +625,7 @@ fn resolve_allowed_hosts(
     for problem in problems {
         resolver.skip(format!("{problem}; that entry is skipped"));
     }
-    Ok(Some(good))
+    Ok(Some(valid_hosts))
 }
 
 fn without_userinfo(entry: String) -> String {

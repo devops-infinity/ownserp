@@ -94,7 +94,7 @@ impl Credentials {
         let from_static =
             matching_token(&self.static_tokens, presented).map(|token| Arc::clone(&token.name));
         let from_store = view
-            .filter(|view| !view.refuse_store_tokens)
+            .filter(|view| !view.should_refuse_store_tokens)
             .map_or(StoreVerdict::Unknown, |view| {
                 view.store.verify(presented, now)
             });
@@ -337,7 +337,9 @@ pub(super) async fn require_bearer(
         Presented::Token(token) => Some(state.credentials.identify(token, view.as_ref(), unix)),
         Presented::Nothing | Presented::Malformed => None,
     };
-    let is_store_refusing = view.as_ref().is_some_and(|view| view.refuse_store_tokens);
+    let is_store_refusing = view
+        .as_ref()
+        .is_some_and(|view| view.should_refuse_store_tokens);
     let refused = match bearer_outcome(presented, verdict.as_ref(), is_store_refusing, locked) {
         Outcome::Admit(name) => {
             let caller = Caller(name);
@@ -1555,7 +1557,7 @@ mod tests {
                     }
                     let presented = bearer_token(&request);
                     let view = credentials.store_view(Instant::now()).map(|mut view| {
-                        view.refuse_store_tokens = refusing;
+                        view.should_refuse_store_tokens = refusing;
                         view
                     });
                     let verdict = match presented {

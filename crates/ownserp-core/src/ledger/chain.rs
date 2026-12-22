@@ -10,7 +10,7 @@ use crate::utc::unix_now;
 
 use super::callers::{CallerBook, Spend};
 use super::file::{FileId, file_identity, file_label, file_len, lock_down_file};
-use super::heal::newer_format;
+use super::heal::newer_format_error;
 use super::inner::{Queued, is_abandoned, is_bookkeeping, is_carried};
 use super::{LedgerRow, Totals, record_credits};
 
@@ -24,7 +24,7 @@ pub(super) struct Cursor {
     pub(super) seq: u64,
     pub(super) last_hash: String,
     pub(super) totals: Totals,
-    pub(super) recorded_claims: Vec<String>,
+    pub(super) recorded_claim_ids: Vec<String>,
     pub(super) callers: CallerBook,
     pub(super) per_caller: BTreeMap<String, Totals>,
 }
@@ -36,7 +36,7 @@ impl Cursor {
             seq: 0,
             last_hash: String::from(GENESIS),
             totals: Totals::default(),
-            recorded_claims: Vec::new(),
+            recorded_claim_ids: Vec::new(),
             callers: CallerBook::default(),
             per_caller: BTreeMap::new(),
         }
@@ -45,7 +45,7 @@ impl Cursor {
     pub(super) fn absorb(&mut self, row: &LedgerRow) {
         accumulate(&mut self.totals, row);
         if is_abandoned(&row.tool, &row.status) && !row.args_hash.is_empty() {
-            self.recorded_claims.push(row.args_hash.clone());
+            self.recorded_claim_ids.push(row.args_hash.clone());
         }
         if let Some(caller) = &row.caller {
             accumulate(self.per_caller.entry(caller.clone()).or_default(), row);
@@ -502,7 +502,7 @@ where
             }
             (Line::Garbage(error), true) => {
                 if let Some(version) = newer_version(&raw) {
-                    return Err(newer_format(path, version));
+                    return Err(newer_format_error(path, version));
                 }
                 return Err(Error::Ledger(format!("unreadable ledger line: {error}")));
             }
@@ -549,7 +549,7 @@ fn unterminated_tail(
 
 fn check_version(row: &LedgerRow, path: &Path) -> Result<()> {
     if row.v > LEDGER_VERSION {
-        return Err(newer_format(path, row.v));
+        return Err(newer_format_error(path, row.v));
     }
     Ok(())
 }

@@ -46,7 +46,7 @@ fn main() -> ExitCode {
         .default_filter(invocation.is_server());
     logging::init_tracing(fallback);
     let result = run(invocation);
-    passage_model::finish_download_alone();
+    passage_model::finish_download_detached();
     exit_code(result)
 }
 

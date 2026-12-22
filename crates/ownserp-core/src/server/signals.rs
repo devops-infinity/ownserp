@@ -41,9 +41,9 @@ impl ShutdownSignals {
     #[cfg(unix)]
     pub async fn next(&mut self) -> u8 {
         tokio::select! {
-            () = received(self.interrupt.as_mut()) => INTERRUPT_EXIT,
-            () = received(self.terminate.as_mut()) => TERMINATE_EXIT,
-            () = received(self.hangup.as_mut()) => HANGUP_EXIT,
+            () = wait_for_signal(self.interrupt.as_mut()) => INTERRUPT_EXIT,
+            () = wait_for_signal(self.terminate.as_mut()) => TERMINATE_EXIT,
+            () = wait_for_signal(self.hangup.as_mut()) => HANGUP_EXIT,
         }
     }
 
@@ -95,7 +95,7 @@ fn registered<S>(registration: std::io::Result<S>) -> Option<S> {
 }
 
 #[cfg(unix)]
-async fn received(signal: Option<&mut Signal>) {
+async fn wait_for_signal(signal: Option<&mut Signal>) {
     let is_received = match signal {
         Some(signal) => signal.recv().await.is_some(),
         None => false,
