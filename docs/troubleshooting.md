@@ -10,6 +10,7 @@ Every surface returns the same fields:
 - `message`: what went wrong. A file path in it is cut to its last part.
 - `remedy`: the next step.
 - `isRetryable`: `true` when the same call may work after a wait.
+- `mayBeBilled`: `true` when the failed call may still have been billed, so check `usage` before you repeat it. `false` means that nothing was charged.
 - `retryAfterSecs`: the seconds to wait, when the server knows them.
 - `upstreamStatus`: the HTTP status Serper answered, when Serper refused the call.
 - `budgetCause`: the cap that refused a paid call.
@@ -18,7 +19,7 @@ Every surface returns the same fields:
 
 A failed tool call can also carry `nextCalls`: typed calls that may help, such as a free `usage` call.
 
-Over MCP, the body is the `structuredContent` of a result with `isError: true`. Over REST, it is an RFC 9457 `application/problem+json` body with the status listed below, and every retryable `429` or `503` carries a `Retry-After` header. On the command line, it goes to standard error, and the process exits with a code from the exit code list.
+Over MCP, the body is the `structuredContent` of a result with `isError: true`. Over REST, it is an RFC 9457 `application/problem+json` body with the status listed below, and every retryable `429` or `503` carries a `Retry-After` header. On the command line, it goes to standard error, as JSON in a pipe or with `--json` and as a short text with the cause, the fix, and the code on a terminal, and the process exits with a code from the exit code list.
 
 ## Error codes
 
@@ -39,6 +40,9 @@ Over MCP, the body is the `structuredContent` of a result with `isError: true`. 
 - `ownserp.run_once_in_flight`: the first call with this `runOnceKey` is still running.
   - REST status: `409`.
   - Fix: wait `retryAfterSecs`, then send the same call with the same key. It returns the first call's answer without paying again.
+- `ownserp.run_once_unknown`: the first call with this `runOnceKey` ended with no stored answer, and it may have been billed: the connection was lost, the deadline passed, the call was cancelled, Serper answered `502` or `504`, the answer could not be stored, or the process died. Nothing was sent for this repeat.
+  - REST status: `409`.
+  - Fix: check `usage`. Send a new key only when you accept to pay for the call again. The key is held for 24 hours after its first call.
 
 ### Access
 
@@ -47,7 +51,7 @@ Over MCP, the body is the `structuredContent` of a result with `isError: true`. 
   - Fix: send `Authorization: Bearer <token>` with an active token. The operator runs `ownserp token list` to see which store tokens are active, and `ownserp token create <name>` to make one. Every HTTP request to `/mcp`, `/v1`, and `/metrics` needs a token on every bind, loopback included; a client that cannot send one connects over stdio instead.
 - `ownserp.auth_rate_limited`: five failed tokens from one client address within 60 seconds lock that address for 30 seconds.
   - REST status: `429`, with a `WWW-Authenticate: Bearer` header.
-  - Fix: wait the seconds in `Retry-After`. A token that `ownserp token create` printed still works during the lock; a static token is refused until the lock ends.
+  - Fix: wait the seconds in `Retry-After`. A correct token still works during the lock, also a static one, so this answer means that the token itself is wrong or missing.
 - `ownserp.caller_refused`: the caller policy in `callers.json` does not let this token call the tool or read `/metrics`, or the call alone reserves more than the caller's `creditsPerDay`.
   - REST status: `403`.
   - Fix: call only the tools that `tools/list` or `GET /v1/tools` shows for this token, or pick a cheaper call. Only the operator can change `callers.json`.
@@ -76,7 +80,7 @@ Over MCP, the body is the `structuredContent` of a result with `isError: true`. 
 - `ownserp.rate_limited`: Serper refused the call for its rate limit, or this caller passed `rate_limit_per_minute` on this server.
   - REST status: `429`.
   - Fix: wait `retryAfterSecs` and send the call again. A Serper rate limit waits 60 seconds. The operator can raise `rate_limit_per_minute` in the profile, or set it to `0` to turn the limit off.
-- `ownserp.busy`: the server is full. It already runs 128 requests, a connection cap is reached, the caller holds its share of the request slots, the caller already runs 16 MCP tasks or holds the most finished tasks the server keeps for one caller, 128 calls with `runOnceKey` already run, or the run-once store (or the caller's share of it) is full of calls still running. Nothing was sent or billed; resend after `retryAfterSecs`, with the same `runOnceKey` when the call had one.
+- `ownserp.busy`: the server is full. It already runs 128 requests, a connection cap is reached, the caller holds its share of the request slots, the caller already runs 16 MCP tasks or holds the most finished tasks the server keeps for one caller, 128 calls with `runOnceKey` already run, or the run-once store (or the caller's share of it) is full of calls that still run or whose outcome is unknown. Nothing was sent or billed; resend after `retryAfterSecs`, with the same `runOnceKey` when the call had one.
   - REST status: `503`.
   - Fix: wait `retryAfterSecs`, then send the request again.
 - `ownserp.update_rate_limited`: GitHub declined the release lookup of `ownserp update`, usually for its rate limit.
@@ -112,7 +116,7 @@ Over MCP, the body is the `structuredContent` of a result with `isError: true`. 
   - Fix: top up the account at https://serper.dev/dashboard.
 - `ownserp.upstream_failed`: Serper failed or could not be reached. The release lookup of `ownserp update` uses this code for a GitHub failure too.
   - REST status: `502`.
-  - Fix: when the remedy says Serper refused the request before processing it, nothing was billed, so retry later. Otherwise the call may have been billed: call `usage` before you repeat it. When it keeps failing, check https://serper.betteruptime.com.
+  - Fix: when the remedy says Serper refused the request before processing it, nothing was billed, so retry later. Otherwise the call may have been billed: call `usage` before you repeat it. `mayBeBilled` tells the two apart. The rule rests on one sentence of the FAQ on https://serper.dev/, read on December 22, 2026: "Every time you receive successful responses to queries, we will deduct credits from your account balance." A `500` or `503` that arrived is not a successful response, so it counts as not billed and may be retried. An answer that never arrived, after a lost connection, a timeout, a `502`, or a `504`, stays uncertain and counts at its estimate. A successful answer with no results counts as billed. When it keeps failing, check https://serper.betteruptime.com.
 - `ownserp.deadline_exceeded`: the call ran past its deadline.
   - REST status: `504`.
   - Fix: the call may have been billed, so check `usage` first. Then retry with a narrower request, or raise the `request_timeout_secs` profile key.
@@ -135,11 +139,11 @@ Over MCP, the body is the `structuredContent` of a result with `isError: true`. 
 - `1`: a failure not listed below, including `ownserp.busy`, `ownserp.config_error`, `ownserp.host_refused`, `ownserp.internal_error`, `ownserp.keychain_error`, `ownserp.ledger_busy`, `ownserp.ledger_fault`, `ownserp.origin_refused`, `ownserp.shutting_down`, `ownserp.token_store_unreadable`, and `ownserp.unauthorized`.
 - `2`: a bad command line, or `ownserp.bad_request`, `ownserp.tool_not_found`, `ownserp.tool_disabled`, `ownserp.caller_refused`, or `ownserp.run_once_key_reused`. A command that needs `--yes`, such as `ownserp token remove` or `ownserp audit remove`, also exits `2` when it only lists what it would remove.
 - `3`: `ownserp.auth_missing` or `ownserp.auth_failed`.
-- `4`: `ownserp.budget_refused`, `ownserp.credits_exhausted`, `ownserp.rate_limited`, `ownserp.caller_rate_limited`, `ownserp.auth_rate_limited`, `ownserp.update_rate_limited`, or `ownserp.run_once_in_flight`.
-- `5`: `ownserp.upstream_failed` or `ownserp.deadline_exceeded`.
+- `4`: `ownserp.budget_refused`, `ownserp.credits_exhausted`, `ownserp.rate_limited`, `ownserp.caller_rate_limited`, `ownserp.auth_rate_limited`, `ownserp.update_rate_limited`, `ownserp.run_once_in_flight`, or `ownserp.run_once_unknown`.
+- `5`: `ownserp.upstream_failed` or `ownserp.deadline_exceeded`. `ownserp batch` also exits `5` when every one of its queries failed, with the document still on standard output, and `ownserp eval` exits with the code of its first failed call.
 - `75`: the HTTP server made no progress for 60 seconds and exited, so its supervisor can restart it.
 - `129`, `130`, and `143`: SIGHUP, Ctrl-C, or SIGTERM stopped a tool command, `ownserp eval`, or `ownserp passage-model sync`. `130` is also the exit code of `ownserp.cancelled`.
 
 ## A removed variable is ignored
 
-When a removed variable is set, each command prints `ownserp: warning: ignored removed variables:` on standard error, and `ownserp doctor` lists the same warning. The warning names each removed variable and the profile key that replaced it, or says it has no replacement. Move the value to that key in the profile, then unset the variable, because it has no effect. `UPGRADING.md` lists every removed variable.
+When a removed variable is set, each command prints `warning: ignored removed variables` on standard error with one line per variable, and `ownserp doctor` lists the same warning. The warning names each removed variable and the profile key that replaced it, or says it has no replacement. Move the value to that key in the profile, then unset the variable, because it has no effect. `UPGRADING.md` lists every removed variable.

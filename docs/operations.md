@@ -1,6 +1,6 @@
 # Operations
 
-How to run the server, what each HTTP route does, the limits it holds, the ledger commands, and how to run it in a container. `docs/configuration.md` lists every setting named here, and `docs/troubleshooting.md` lists every error code.
+How to run the server, what each HTTP route does, the limits it holds, the commands for the ledger (the record of every call and its credits), and how to run it in a container. `docs/configuration.md` lists every setting named here, and `docs/troubleshooting.md` lists every error code.
 
 ## Run the server
 
@@ -12,7 +12,9 @@ ownserp serve
 
 An MCP client starts this command and talks over standard input and output. `ownserp mcp-config --client <client>` prints the entry for the client's config file. Stdio needs no token and has no rate limit.
 
-Before it serves, over stdio or HTTP, `ownserp serve` writes the built-in agent skill into the skills folder of each client it finds under the home folder. `ownserp skill auto-install off` turns this off.
+Before it serves, over stdio or HTTP, `ownserp serve` writes the built-in agent skill into the skills folder of each client it finds under the home folder. It keeps a copy that you changed, with a warning, and it writes nothing through a symbolic link, whether the link is the file, the skill folder, the skills folder, or the client folder. `ownserp doctor` names the command that replaces a kept copy. `ownserp skill auto-install off` turns the install off.
+
+When the client closes the input, calls without a `runOnceKey` are cancelled, and the process waits for calls with one up to their own deadlines, 5 minutes at most, so their answers are stored. A stop signal ends that wait and cancels them.
 
 ### Over HTTP
 
@@ -75,7 +77,7 @@ Every answer carries an `X-Request-Id` header, and a problem body names the same
 - Timing: the headers must arrive within 10 seconds and the body within 30 seconds. A late body gets `408`.
 - In flight: the server runs 128 requests at once. With a token store or more than one static token, one caller may hold 112 of them. A request over either cap gets `503` with `ownserp.busy`.
 - Connections: 256 at once, 16 for each client address (an IPv6 client counts as its /64), and 64 for each IPv6 /48. Loopback clients are exempt from both address caps. A connection closes after 10 minutes, or when its client stops reading for 30 seconds.
-- Lockout: five failed tokens from one address within 60 seconds lock that address for 30 seconds, with `429` and `ownserp.auth_rate_limited`. A token that `ownserp token create` printed still works during the lock. A static token, from `OWNSERP_BEARER_TOKENS` or a token file, is refused without being checked until the lock ends, so the lock also stops guessing. Clients behind one shared address should use store tokens.
+- Lockout: five failed tokens from one address within 60 seconds lock that address for 30 seconds, with `429` and `ownserp.auth_rate_limited`. A correct token still works during the lock, both one that `ownserp token create` printed and a static one from `OWNSERP_BEARER_TOKENS` or a token file. Every wrong or missing token is refused until the lock ends. Behind a reverse proxy every client has the proxy's address, so a stranger can start this lock for all of them; it then costs a client with a correct token nothing. The remaining risk is that a static token can be guessed at during a lock too, which its 32 characters with at least 10 distinct ones make hopeless.
 - Deadline: a request that runs 10 seconds past the longest tool deadline gets `504` with `ownserp.deadline_exceeded`. `request_timeout_secs` sets the time for one request to Serper.
 
 ## Caller policy
@@ -143,11 +145,13 @@ All logs go to standard error. Every tool call writes one audit line under the t
 
 On Ctrl-C, SIGTERM, or SIGHUP, the server stops in steps:
 
-1. `/readyz` answers `503`, and connections are still accepted for 3 seconds, so a load balancer can move away.
+1. `/readyz` answers `503`, and connections are still accepted for 3 seconds, so a load balancer can move away. A server on a loopback address with nothing in flight skips these 3 seconds.
 2. The listener stops. Running calls get up to 10 seconds to finish.
 3. Calls still running are cancelled. A cancelled paid call is recorded at its estimate.
 4. Connections still open after 3 more seconds are closed.
-5. Ledger rows still queued in memory are written.
+5. Calls that were cancelled get up to 3 seconds to record their row, and ledger rows still queued in memory are written.
+
+Together that is up to 19 seconds. A second signal cancels the running calls at once and goes straight to step 5. `docker stop` kills a container after 10 seconds, so give it more: `docker run --stop-timeout 30`, or `stop_grace_period: 30s` in a Compose file.
 
 When the server's async runtime makes no progress for 60 seconds, the process exits with code `75`, so its supervisor restarts it.
 
@@ -157,19 +161,19 @@ The ledger is `calls.jsonl` in the ledger folder. Each line is one call: the too
 
 - Several servers and commands may share one ledger. Each holds a file lock only while it reads or writes, and waits up to 5 seconds for it.
 - `calls.reservations.jsonl` holds the credits each process has reserved but not yet recorded, so the budget holds across processes. A claim not renewed for 600 seconds, because its process died, is recorded as an `abandoned` row.
-- `run-once.jsonl` holds each `runOnceKey` claim: the caller, the tool, the key, a hash of the arguments, whether it still runs or was answered, and its times. The `run-once` folder holds one file per stored answer, and `run-once.lock` makes the claims atomic across processes. All of them are owner-only. A damaged store refuses keyed calls with `ownserp.ledger_fault` until the operator deletes `run-once.jsonl` and the `run-once` folder, which forgets every stored answer. A store written by a newer ownserp build is refused, not damaged: run the newest build on every process on that ledger folder and keep the store.
+- `run-once.jsonl` holds each `runOnceKey` claim: the caller, the tool, the key, a hash of the arguments, whether it still runs, was answered, or has an unknown outcome, and its times. The `run-once` folder holds one file per stored answer, and `run-once.lock` makes the claims atomic across processes. All of them are owner-only. A damaged store refuses keyed calls with `ownserp.ledger_fault` until the operator deletes `run-once.jsonl` and the `run-once` folder, which forgets every stored answer. A store written by a newer ownserp build is refused, not damaged: run the newest build on every process on that ledger folder and keep the store.
 - A row that fails to write waits in memory, up to 256 rows, and is retried. Readiness stays off until a write succeeds.
 - The chain is not keyed, so a local user who can write the folder can rewrite it. Keep the folder owner-only.
 
 The commands:
 
 - `ownserp audit verify` checks the chain and the reservation file, and names the state (`absent`, `healthy`, `repairable_tail`, `damaged_chain`, `newer_format`, `foreign`, `not_regular`, or `busy`) with the next step. It exits `0` when the ledger is usable and `1` when it is not. `--json` prints the result as JSON, and `--ledger-file` checks another file, such as an archive.
-- `ownserp audit rotate` verifies the chain and archives it as `calls-<unix seconds>.jsonl`. The fresh chain starts with each caller's ledger rows of the last 24 hours, summed per hour, so `callsPerDay` and `creditsPerDay` keep holding, and the session budget starts again at zero. It deletes nothing. `--archive-damaged` archives a broken chain the same way. A running server on Linux or macOS picks up the fresh chain on its next write. On Windows, restart it.
+- `ownserp audit rotate` verifies the chain and archives it as `calls-<unix seconds>.jsonl`. The fresh chain starts with each caller's ledger rows of the last 24 hours, summed per hour, so `callsPerDay` and `creditsPerDay` keep holding, and the session budget starts again at zero. It deletes nothing. `--archive-damaged` archives a broken chain the same way. A running server on Linux or macOS picks up the fresh chain on its next write. On Windows, restart it. `--dry-run` shows the rows it would archive and changes nothing, and `--json` prints the result as JSON.
 - On Linux and macOS, the ledger rotates by itself when a write leaves it larger than 64 MiB. The archive is named the same way. The fresh chain carries the credits of the old one, so the session budget keeps counting, plus each caller's last 24 hours and any abandoned credits. `usage` counts calls, tokens, and each caller's own totals again from that point, and lists the carried credits under the `carried` tool.
 - `ownserp audit clear-reservations --yes` deletes the reservation file under the ledger lock. Use it when a damaged reservation file refuses paid calls. Each running process writes its claim again within 60 seconds.
 - `ownserp audit remove --yes` deletes the ledger, its archives, the reservation file, the run-once store, and `args.key`. This removes the spend history.
 
-Without `--yes`, `clear-reservations` and `remove` only list what they would delete, and exit `2` when the list is not empty. Every audit command takes `--profile` and `--ledger-dir`, and needs no API key and no token.
+Without `--yes`, `clear-reservations` and `remove` only list what they would delete, and exit `2` when the list is not empty. `--json` prints both lists. Every audit command takes `--profile` and `--ledger-dir`, and needs no API key and no token.
 
 ## Run in a container
 
@@ -191,7 +195,7 @@ docker run --rm -v ownserp-data:/var/lib/ownserp \
 docker run --rm -v ownserp-data:/var/lib/ownserp --entrypoint sh \
   ghcr.io/devops-infinity/ownserp:latest \
   -c 'printf "session_budget_credits = 5000\nper_call_credit_ceiling = 100\n" > /var/lib/ownserp/profile.toml'
-docker run -d --name ownserp \
+docker run -d --name ownserp --stop-timeout 30 \
   -p 127.0.0.1:8777:8777 \
   -v ownserp-data:/var/lib/ownserp \
   -e SERPER_API_KEY \
@@ -209,21 +213,21 @@ docker run -d --name ownserp \
 ## Check a deployment
 
 ```sh
-OWNSERP_BEARER_TOKEN="$(ownserp token create smoke --expires-in-days 1)" tools/smoke.sh http://127.0.0.1:8777
+OWNSERP_BEARER_TOKEN="$(ownserp token create smoke --expires-in-days 1)" scripts/smoke.sh -- http://127.0.0.1:8777
 ownserp token remove smoke --yes
 ```
 
-`tools/smoke.sh` probes a running server and starts none. It checks the probes, `/metrics`, the MCP handshake and `tools/list`, `/v1/tools`, `/v1/usage`, `/v1/openapi.json`, `/v1/capabilities`, `/v1/skill`, a call to `/v1/status`, and that `/v1/tasks/<random id>` answers `404` with `ownserp.bad_request`. It sends a token over plain HTTP only to a loopback host or a private IP address. It exits `0` when every check passes, `1` when one fails, and `2` on a bad command line or when no token is set.
+`scripts/smoke.sh` probes a running server and starts none. It checks the probes, `/metrics`, the MCP handshake and `tools/list`, `/v1/tools`, `/v1/usage`, `/v1/openapi.json`, `/v1/capabilities`, `/v1/skill`, a call to `/v1/status`, and that `/v1/tasks/<random id>` answers `404` with `ownserp.bad_request`. It sends a token over plain HTTP only to a loopback host or a private IP address. It exits `0` when every check passes and `1` when one fails, when the base URL is not valid, or when no token is set.
 
 ## Score search quality
 
 `ownserp eval` sends a set of queries and scores the results against what each query should return:
 
 ```sh
-ownserp eval --file tools/eval/example-golden.json --max-credits 10
+ownserp eval --file docs/example-golden.json --max-credits 10
 ```
 
-The file is a golden file: a JSON array of cases. `tools/eval/example-golden.json` holds an example. Each case takes these fields, and any other field is refused:
+The file is a golden file: a JSON array of cases. `docs/example-golden.json` holds an example. Each case takes these fields, and any other field is refused:
 
 - `query`: the text to search for. It is required and may not be blank.
 - `tool`: the search tool to call, one of `search`, `images`, `news`, `places`, `maps`, `videos`, `shopping`, `scholar`, and `patents`. The default is `search`.
@@ -243,7 +247,7 @@ Each case is a paid call at the price of its tool. It is reserved against the bu
 - `--min-hit-rate`, `--min-recall`, `--min-reciprocal-rank`, and `--min-freshness`, each from 0 to 1. `--min-freshness` also fails when no case measured freshness.
 - `--max-p95-ms`, the highest 95th percentile latency in milliseconds.
 
-A malformed golden file, or a plan over `--max-credits`, exits `2`. `--json` prints the report as JSON.
+When the call of any case fails, the command exits with the code of the first one, such as `5` for `ownserp.upstream_failed`. A case that ran and missed its expectations changes the exit code only through a threshold. A malformed golden file, or a plan over `--max-credits`, exits `2`. `--json` prints the report as JSON.
 
 ## The passage model
 
@@ -254,4 +258,4 @@ ownserp passage-model sync
 ownserp passage-model status
 ```
 
-`sync` downloads the model files and checks each one against its pinned size and SHA-256 before it saves it. `--dry-run` lists the files and downloads nothing. Without the model, `research` picks passages by word match and adds a `passages_by_words` note.
+`sync` downloads the model files and checks each one against its pinned size and SHA-256 before it saves it. It names each file on standard error before it downloads it. `--dry-run` lists the files and downloads nothing, and `--json` prints the list as JSON. Without the model, `research` picks passages by word match and adds a `passages_by_words` note.

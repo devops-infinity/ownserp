@@ -18,22 +18,23 @@ Install Rust through rustup from https://rustup.rs, then the toolchain that `rus
 cargo install --locked cargo-audit cargo-deny cargo-machete
 git clone https://github.com/devops-infinity/ownserp.git
 cd ownserp
-tools/install-hooks.sh
+scripts/setup.sh
+scripts/doctor.sh
 ```
 
-The pre-commit hook scans the staged content with Gitleaks. The pre-push hook runs the gate.
+`scripts/setup.sh` turns on the hooks, and `scripts/doctor.sh` names every missing tool. The pre-commit hook scans the staged content with Gitleaks. The pre-push hook runs the gate.
 
 Some tools are optional: `cargo-nextest` 0.9.150 or later, `cargo-llvm-cov`, `cargo-semver-checks`, `bats`, `ruff`, and the Rust release named by `rust-version` in `Cargo.toml`. When one is missing, the gate skips its check and lists the skip in a warning. `cargo install --locked` installs each `cargo-*` tool.
 
 ## Run the gate
 
 ```sh
-tools/verify.sh
+scripts/verify.sh
 ```
 
 A change is ready when this passes. It runs the shell checks and the Bats tests, formatting, Clippy at `-D warnings`, the tests under an 80 percent line coverage floor, the MSRV build, a semver check of `ownserp-core`, the doc tests, rustdoc, `cargo audit`, `cargo deny`, `cargo machete`, and two Gitleaks scans. A missing required tool stops it and names the install command for your system. A failing step prints its last 40 lines and keeps the full log in `target/verify-failed.log`.
 
-The gate skips a slow step that passed in the last 24 hours when nothing it reads has changed. `--fresh` runs every step again, and `--strict` turns a skipped check into a failure.
+The gate skips a slow step that passed in the last 24 hours when nothing it reads has changed. `scripts/verify.sh -- --fresh` runs every step again, and `scripts/verify.sh --strict` turns a skipped check into a failure.
 
 To run one test:
 
@@ -62,7 +63,7 @@ cargo nextest run -p ownserp-core --all-features --locked <test-name>
 - Keep one change in each pull request, with its test and the documentation it needs.
 - Link the issue it closes.
 - A change that breaks a client, a script, or a stored file adds its steps to `UPGRADING.md` and marks the entry as breaking in `CHANGELOG.md`.
-- The maintainer reviews the pull request and merges it once `tools/verify.sh` passes. The maintainer also cuts every release, following `RELEASING.md`.
+- The maintainer reviews the pull request and merges it once `scripts/verify.sh` passes. The maintainer also cuts every release, following `RELEASING.md`.
 
 ## License
 

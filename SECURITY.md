@@ -2,7 +2,7 @@
 
 ## Scope
 
-This policy covers the `ownserp` binary and crates in this repository, the container image built from the `Dockerfile`, the release workflow, and the install scripts in `tools/`.
+This policy covers the `ownserp` binary and crates in this repository, the container image built from the `Dockerfile`, the release workflow, and the install scripts in `scripts/`.
 
 The binary reads the Serper API key from `SERPER_API_KEY` or the OS keychain, never from a flag. Every display shows only the key's last four characters, and an upstream error that echoes it gets `[redacted]` in its place. `ownserp token create` stores only the SHA-256 hash of each bearer token. The HTTP server refuses to start without a usable token on every bind, loopback included, and refuses every request to `/mcp`, `/v1`, and `/metrics` that lacks an active token. The ledger keeps an HMAC of the call arguments, never the query text. The container runs as the unprivileged user 10001.
 
@@ -10,8 +10,8 @@ Every string from Serper passes a sanitizer that drops control and invisible cha
 
 ## Supported versions
 
-- 3.0.x: receives security fixes, shipped on crates.io as `ownserp`, on npm as `@devops-infinity/ownserp`, on GitHub releases, and as `ghcr.io/devops-infinity/ownserp`.
-- 2.4.x and earlier, and pre-release builds: no fixes. Upgrade before you report a problem.
+- 4.0.x: receives security fixes, shipped on crates.io as `ownserp`, on npm as `@devops-infinity/ownserp`, on GitHub releases, and as `ghcr.io/devops-infinity/ownserp`.
+- 3.0.x and earlier, and pre-release builds: no fixes. Upgrade before you report a problem.
 
 ## Report a vulnerability
 
@@ -37,7 +37,7 @@ Dependencies move to their most recent releases at least once a month, and at on
 
 The Serper.dev service, the MCP client and its model, the OS keychain, and flaws in a third-party dependency follow their own security processes. Revoke a Serper API key that leaked outside this server at https://serper.dev/api-keys.
 
-These documented limits are not vulnerabilities: the HTTP server has no TLS, so it belongs on loopback or a trusted private network; all tokens on one server share one budget, a token with no entry in `callers.json` can read every caller's counts in `/metrics` and `usage`, and `cost.sessionCredits` on every result shows the shared total; a local user who can write the ledger folder can rewrite its unkeyed hash chain; and look-alike letters or plain persuasion in a result still reach the model.
+These documented limits are not vulnerabilities: five wrong tokens lock an address for 30 seconds, also the address of a reverse proxy that all clients share, while a correct token still passes; the HTTP server has no TLS, so it belongs on loopback or a trusted private network; all tokens on one server share one budget, a token with no entry in `callers.json` can read every caller's counts in `/metrics` and `usage`, and `cost.sessionCredits` on every result shows the shared total; a local user who can write the ledger folder can rewrite its unkeyed hash chain; and look-alike letters or plain persuasion in a result still reach the model.
 
 ## Verifying releases
 

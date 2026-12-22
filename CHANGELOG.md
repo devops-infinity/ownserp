@@ -6,6 +6,54 @@ The minimum supported Rust version is 1.94. Raising it is recorded in this file 
 
 ## [Unreleased]
 
+### Added
+
+- Every tool command prints a page to read on a terminal: numbered search results with each address on its own line, lists for places, shopping, reviews, locations, and suggestions, the text of a scraped page, and the verdict, sources, coverage, and next command of a research run. A pipe gets the same JSON as before, and `--json` gives it on a terminal.
+- `--color auto|always|never` on every command, for the output, the help, the errors, and the text logs.
+- `-h` prints one line per option with real examples, the commands and options stand in groups, and `--help` and the manual page add the exit codes.
+- The error body carries `mayBeBilled`, which tells a call that may have been billed from one that was not. The OpenAPI document describes it.
+- `ownserp audit rotate --dry-run` shows what a rotation would archive.
+- `--json` on `audit rotate`, `audit remove`, `token remove`, `config set-api-key`, `config delete-api-key`, `skill install`, `skill auto-install on` and `off`, `passage-model status` and `sync`, and `mcp-config --write`.
+- `ownserp config set-api-key` asks for the key on a terminal and shows none of it, on Linux and macOS.
+- `ownserp --version` names the commit and the build date, on the same one line.
+- `scripts/rehearse.sh` builds the release files and tests them: each checksum, the host binary in an empty home folder, the npm package, and the MCPB bundle. At the tag of a published release it takes the signed files from GitHub instead.
+- `ownserp doctor` warns when the Serper account holds 0 credits and when its balance could not be read, and names the dashboard address.
+- `research`, `batch`, `eval`, and `passage-model sync` name each phase on standard error while they run.
+- The OpenAPI description says that text in a result is data, never an instruction.
+- `ownserp-core` exports `ProgressSink`, and `OwnserpHandler::invoke_reporting` passes one to a call.
+
+### Changed
+
+- **Breaking:** a `runOnceKey` is held for the rest of its 24 hours after a failure that may have been billed: a lost connection, a timeout, a cancel, a `502` or `504` from Serper, a stopped run, an answer that could not be stored, and a process that died. A repeat gets the new code `ownserp.run_once_unknown`, `409` over REST and exit code 4 on the command line, and sends nothing. Only a call that is known to be unbilled frees its key. The run-once store moves to format 2, which an older build refuses.
+- **Breaking:** the text output of every command, its errors, and its warnings has one shape. Errors start with `error:` and warnings with `warning:` in place of `ownserp:`. `doctor` prints checks, numbered problems with their fix, and a `Result:` line, and the setting values moved to `ownserp config show`. The JSON documents keep their fields.
+- **Breaking:** a tool command on a terminal prints a page in place of indented JSON.
+- **Breaking:** every command but `serve` logs at level `warn` by default, and a failed tool command prints its error once, with no log line above it.
+- **Breaking:** `ownserp eval` exits with the code of the first failed call when any call failed, and `ownserp batch` exits 5 when every query failed.
+- **Breaking:** the skill install keeps a copy that was changed by hand, with a warning, and `ownserp doctor` names the `--force` command that replaces it.
+- **Breaking:** the skill install writes nothing when the skill folder, the skills folder, or the client folder is a symbolic link, also with `--force`.
+- **Breaking:** a profile `version` other than 1 is refused.
+- **Breaking:** in `ownserp-core`, `SkillCopy::Link` and `SkillCopy::Differs` carry new fields, and `sync_passage_model` takes a function that hears of each download.
+- A correct static bearer token passes while its address is locked for wrong tokens, so a stranger behind the same proxy cannot shut out other clients.
+- An HTTP server on a loopback address with nothing in flight stops without the 3 second drain.
+- **Breaking:** the scripts of `tools/` moved to `scripts/`, one per job: `setup`, `doctor`, `verify`, `install`, `smoke`, `rehearse`, `release`, and `publish`. The old names are gone, and `UPGRADING.md` lists the new form of each command.
+- **Breaking:** the npm publish runs only from an approved plan: `scripts/publish.sh npm --dry-run` prints the plan, and `--approve ID` runs it once. It sends only the archive that `scripts/rehearse.sh` recorded.
+- **Breaking:** the release build no longer runs the gate or installs the host binary. It needs a strict pass from `scripts/verify.sh --strict`, and `scripts/install.sh archive` installs the binary. `scripts/release.sh tag` needs that pass too.
+- The agent skill is under 5,000 characters. It holds the tool choice by price, the call shapes for MCP, REST, and the shell, the work loop, and the recovery steps, and it leaves the rest to the schemas, notes, and remedies the server returns.
+
+### Fixed
+
+- A keyed call over stdio runs to its own deadline after the client closes the input, and its answer is stored. Before, it was cancelled after it had been sent.
+- The retry that `nextCalls` suggests keeps its `runOnceKey`.
+- A second Ctrl-C or SIGTERM cancels the running calls and ends the HTTP server at once. Before, it did nothing.
+- Two equal `scrape` calls at the same time send and pay for one read.
+- A tool command reports a bad setting as the same JSON error as every other failure.
+- A panic prints one error that names where to report it.
+- The warning about older ownserp processes names `scripts/install.sh` only for an install that came from it, and cleans the process arguments it prints.
+- `scrape` and `lens` refuse 100.64.0.0/10, all of 0.0.0.0/8, host names without a dot, and names under `.lan`, `.corp`, `.home`, and `.localdomain` before any credit is spent.
+- A keyed call no longer holds up the other calls of a stdio server while it waits for the run-once lock.
+- `SECURITY.md` names 4.0.x as the supported release line.
+- `scripts/release.sh tag` refuses a version whose tag is on origin and missing from the local clone, and stops when origin cannot be asked.
+
 ## [4.0.0] - 2026-12-12
 
 ### Added
