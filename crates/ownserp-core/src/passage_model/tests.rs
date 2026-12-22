@@ -352,7 +352,9 @@ async fn a_sync_saves_verified_files_once_and_refuses_a_file_whose_sha256_does_n
     let directory = scratch.join(PASSAGE_MODEL_DIRECTORY);
     let client = test_client();
     let good = pinned_file("good", b"weights");
-    let first = sync_files(&client, &server.uri(), &directory, &[good], "pinned")
+    let started = std::sync::Mutex::new(Vec::new());
+    let note = |file: &PassageModelFileReport| started.lock().expect("lock").push(file.name);
+    let first = sync_files(&client, &server.uri(), &directory, &[good], "pinned", note)
         .await
         .expect("first");
     assert!(first.iter().all(|report| report.needs_download));
@@ -360,9 +362,14 @@ async fn a_sync_saves_verified_files_once_and_refuses_a_file_whose_sha256_does_n
         std::fs::read(directory.join("good")).expect("saved"),
         b"weights"
     );
-    let second = sync_files(&client, &server.uri(), &directory, &[good], "pinned")
+    let second = sync_files(&client, &server.uri(), &directory, &[good], "pinned", note)
         .await
         .expect("second");
+    assert_eq!(
+        *started.lock().expect("lock"),
+        ["good"],
+        "only a download is announced, before it starts"
+    );
     assert!(second.iter().all(|report| !report.needs_download));
     for (file, reason) in [
         (
@@ -372,9 +379,16 @@ async fn a_sync_saves_verified_files_once_and_refuses_a_file_whose_sha256_does_n
         (pinned_file("long", b"short"), "larger than its pinned"),
         (pinned_file("absent", b"x"), "answered HTTP 404"),
     ] {
-        let error = sync_files(&client, &server.uri(), &directory, &[file], "pinned")
-            .await
-            .expect_err("refused");
+        let error = sync_files(
+            &client,
+            &server.uri(),
+            &directory,
+            &[file],
+            "pinned",
+            |_| {},
+        )
+        .await
+        .expect_err("refused");
         assert!(error.to_string().contains(reason), "{error}");
         assert_eq!(error.code(), "ownserp.upstream_failed", "{error}");
         assert!(

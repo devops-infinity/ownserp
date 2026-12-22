@@ -167,9 +167,9 @@ fn names_must_be_valid_and_unique_across_the_store_and_the_static_sources() {
 fn revoke_and_remove_find_a_token_by_id_or_name() {
     let scratch = ScratchDir::new("store-revoke");
     let path = store_in(&scratch);
-    let ci = create(&path, "ci", None);
+    let ci_token = create(&path, "ci", None);
     create(&path, "ops", None);
-    let revoked = revoke_token(&path, ci.entry().id(), NOW + 5).expect("revoke");
+    let revoked = revoke_token(&path, ci_token.entry().id(), NOW + 5).expect("revoke");
     assert!(
         matches!(&revoked, Revocation::Revoked(token) if token.revoked_at() == Some(NOW + 5)),
         "{revoked:?}"
@@ -327,11 +327,11 @@ fn base64url_matches_the_rfc_4648_vectors_without_padding() {
 fn a_live_store_sees_a_revocation_within_one_second_and_keeps_the_last_good_copy() {
     let scratch = ScratchDir::new("store-live");
     let path = store_in(&scratch);
-    let ci = create(&path, "ci", None);
+    let ci_token = create(&path, "ci", None);
     let live = LiveTokens::new(&path, Vec::new());
     let start = Instant::now();
-    let token = secret_of(&ci);
-    let verdict = |at: Duration| live.current(start + at).store.verify(&token, NOW);
+    let token = secret_of(&ci_token);
+    let verdict = |elapsed: Duration| live.current(start + elapsed).store.verify(&token, NOW);
     assert_eq!(
         verdict(Duration::ZERO),
         StoreVerdict::Accepted(Arc::from("ci"))
@@ -394,7 +394,7 @@ fn a_live_store_refuses_a_reload_whose_name_clashes_with_a_static_token() {
 fn a_reload_that_keeps_failing_refuses_store_tokens_after_sixty_seconds_and_heals() {
     let scratch = ScratchDir::new("store-live-fail-closed");
     let path = store_in(&scratch);
-    let ci = create(&path, "ci", None);
+    let ci_token = create(&path, "ci", None);
     let good = std::fs::read(&path).expect("store");
     let live = LiveTokens::new(&path, Vec::new());
     let start = Instant::now();
@@ -409,7 +409,7 @@ fn a_reload_that_keeps_failing_refuses_store_tokens_after_sixty_seconds_and_heal
         "the last good copy serves for a minute"
     );
     assert_eq!(
-        failing.store.verify(&secret_of(&ci), NOW),
+        failing.store.verify(&secret_of(&ci_token), NOW),
         StoreVerdict::Accepted(Arc::from("ci"))
     );
     let minute = live.current(start + Duration::from_secs(61));

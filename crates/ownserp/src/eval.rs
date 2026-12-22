@@ -1,3 +1,4 @@
+use std::io::IsTerminal;
 use std::sync::{Arc, OnceLock};
 
 use ownserp_core::serde_json::{Value, json};
@@ -8,9 +9,10 @@ use ownserp_core::{
 
 use crate::cli::EvalArgs;
 use crate::exit::{self, CommandExit};
-use crate::output;
+use crate::output::{finish_after_print, plural, print, tell};
 use crate::runtime;
 use crate::tool::flush_before_exit;
+use crate::ui::{Check, Page, Problem, Report, Section, Status};
 
 #[derive(Debug)]
 struct Run {
@@ -38,19 +40,30 @@ pub(crate) fn run(args: EvalArgs) -> anyhow::Result<()> {
     let context = ToolContext::new(settings)?;
     let ledger = context.ledger().clone();
     let handler = OwnserpHandler::from_context(context, None)?;
-    let run = run_cases(&handler, &cases)?;
+    let shows_progress = !args.json && std::io::stderr().is_terminal();
+    let run = run_cases(&handler, &cases, shows_progress)?;
     flush_before_exit(&ledger);
     drop(handler);
     drop(ledger);
     let summary = ownserp_core::summarize(&run.scores);
     let unmet = summary.unmet_thresholds(&thresholds);
     let value = report_json(&run.scores, &summary, planned, args.max_credits, &unmet);
-    let lines = report_lines(&run.scores, &summary, planned);
-    let printed = output::print(args.json, &value, &lines);
-    output::finish_after_print(verdict(&run, &summary, cases.len(), &unmet), printed)
+    let failure = failure_of(&run, &summary, cases.len(), &unmet);
+    let outcome = match &failure {
+        None => Ok(()),
+        Some((code, message)) if args.json => Err(CommandExit::error(*code, message.clone())),
+        Some((code, _)) => Err(CommandExit::silent(*code)),
+    };
+    let report = report_of(&run, &summary, planned, &unmet, failure.as_ref());
+    let printed = print(args.json, &value, |page: &mut Page| page.report(&report));
+    finish_after_print(outcome, printed)
 }
 
-fn run_cases(handler: &OwnserpHandler, cases: &[GoldenCase]) -> anyhow::Result<Run> {
+fn run_cases(
+    handler: &OwnserpHandler,
+    cases: &[GoldenCase],
+    shows_progress: bool,
+) -> anyhow::Result<Run> {
     let runtime = runtime::current_thread()?;
     Ok(runtime::block_on_and_stop(runtime, async {
         let cancellation = CancellationToken::new();
@@ -67,6 +80,9 @@ fn run_cases(handler: &OwnserpHandler, cases: &[GoldenCase]) -> anyhow::Result<R
                 break;
             }
             let position = index.saturating_add(1);
+            if shows_progress {
+                tell(|page| page.sentence(&format!("eval: case {position} of {}", cases.len())));
+            }
             scores.push(ownserp_core::run_case(handler, case, position, &cancellation).await);
         }
         interrupt.abort();
@@ -77,14 +93,14 @@ fn run_cases(handler: &OwnserpHandler, cases: &[GoldenCase]) -> anyhow::Result<R
     }))
 }
 
-fn verdict(
+fn failure_of(
     run: &Run,
     summary: &EvalSummary,
     case_count: usize,
     unmet: &[String],
-) -> anyhow::Result<()> {
+) -> Option<(u8, String)> {
     if let Some(code) = run.stopped_by {
-        return Err(CommandExit::error(
+        return Some((
             code,
             format!(
                 "interrupted after {} of {case_count} cases; the report covers the cases that ran",
@@ -92,27 +108,21 @@ fn verdict(
             ),
         ));
     }
-    if summary.case_count > 0 && summary.error_count == summary.case_count {
-        let first_code = run
-            .scores
-            .iter()
-            .find_map(|score| score.error.as_deref())
-            .unwrap_or_default();
-        return Err(CommandExit::error(
-            exit::code_for(first_code),
+    if let Some(first) = run.scores.iter().find_map(|score| score.error.as_deref()) {
+        return Some((
+            exit::code_for(first),
             format!(
-                "every case failed, the first with {first_code}; the report names each error code"
+                "{} of {} calls failed, the first with {first}; the report names each error code",
+                summary.error_count, summary.case_count
             ),
         ));
     }
-    if unmet.is_empty() {
-        Ok(())
-    } else {
-        Err(CommandExit::error(
+    (!unmet.is_empty()).then(|| {
+        (
             exit::FAILURE,
             format!("threshold not met: {}", unmet.join("; ")),
-        ))
-    }
+        )
+    })
 }
 
 fn report_json(
@@ -135,87 +145,126 @@ fn rate_text(rate: Option<f64>) -> String {
     rate.map_or_else(|| "n/a".to_owned(), |rate| format!("{rate:.2}"))
 }
 
-fn case_line(score: &CaseScore) -> String {
-    let status = if score.is_failed() { "FAIL" } else { "PASS" };
-    let mut parts = vec![
-        format!("hit {}", if score.is_hit { "yes" } else { "no" }),
-        format!("recall {:.2}", score.recall),
-        format!("reciprocal rank {:.2}", score.reciprocal_rank),
-        format!("freshness {}", rate_text(score.freshness)),
-        format!("{} results", score.result_count),
-        format!("{} ms", score.elapsed_ms),
-        format!("{} credits", score.credits),
-    ];
-    if let Some(code) = &score.error {
-        parts.push(format!("error {code}"));
+fn case_check(score: &CaseScore) -> Check {
+    Check {
+        status: if score.is_failed() {
+            Status::Failed
+        } else {
+            Status::Ok
+        },
+        name: format!("{}. {}", score.case, score.tool),
+        value: format!(
+            "{}: recall {:.2}, reciprocal rank {:.2}, freshness {}, {} results, {} ms, {}",
+            score.query,
+            score.recall,
+            score.reciprocal_rank,
+            rate_text(score.freshness),
+            score.result_count,
+            score.elapsed_ms,
+            plural(score.credits, "credit")
+        ),
     }
-    if !score.missing.is_empty() {
-        parts.push(format!("missing {:?}", score.missing));
-    }
-    format!(
-        "{status} case {} ({} {:?}): {}",
-        score.case,
-        score.tool,
-        score.query,
-        parts.join(", ")
-    )
 }
 
-fn report_lines(scores: &[CaseScore], summary: &EvalSummary, planned: u64) -> Vec<String> {
+fn case_problem(score: &CaseScore) -> Problem {
+    let what = if score.error.is_some() {
+        "the call failed"
+    } else {
+        "no expected result came back"
+    };
+    Problem {
+        what: format!("case {}, {}: {what}", score.case, score.query),
+        causes: score
+            .missing
+            .iter()
+            .map(|missing| format!("missing {missing}"))
+            .collect(),
+        code: score.error.clone().unwrap_or_default(),
+        ..Problem::default()
+    }
+}
+
+fn scores_note(summary: &EvalSummary, planned: u64) -> String {
     let freshness = summary.freshness.map_or_else(
         || "n/a".to_owned(),
         |rate| format!("{rate:.4} over {} cases", summary.freshness_case_count),
     );
-    let failed = if summary.failed_cases.is_empty() {
-        "none".to_owned()
-    } else {
-        summary
-            .failed_cases
-            .iter()
-            .map(ToString::to_string)
-            .collect::<Vec<_>>()
-            .join(", ")
+    format!(
+        "Hit rate {:.4}, mean recall {:.4}, mean reciprocal rank {:.4}, freshness {freshness}, latency p50 {} ms and p95 {} ms, {} of {planned} planned credits spent.",
+        summary.hit_rate,
+        summary.mean_recall,
+        summary.mean_reciprocal_rank,
+        summary.latency_p50_ms,
+        summary.latency_p95_ms,
+        summary.credits_spent
+    )
+}
+
+fn report_of(
+    run: &Run,
+    summary: &EvalSummary,
+    planned: u64,
+    unmet: &[String],
+    failure: Option<&(u8, String)>,
+) -> Report {
+    let failed_cases = run.scores.iter().filter(|score| score.is_failed());
+    let mut problems: Vec<(Status, Problem)> = failed_cases
+        .map(|score| (Status::Failed, case_problem(score)))
+        .collect();
+    problems.extend(unmet.iter().map(|bar| {
+        let problem = Problem {
+            what: bar.clone(),
+            ..Problem::default()
+        };
+        (Status::Failed, problem)
+    }));
+    if let Some((_, message)) = failure.filter(|_| run.stopped_by.is_some()) {
+        problems.push((Status::Failed, crate::output::problem_from(message)));
+    }
+    let result = match (failure, problems.is_empty()) {
+        (Some(_), _) => Status::Failed,
+        (None, false) => Status::Warning,
+        (None, true) => Status::Ok,
     };
-    let mut lines: Vec<String> = scores.iter().map(case_line).collect();
-    lines.extend([
-        format!(
-            "cases: {}, errors: {}",
-            summary.case_count, summary.error_count
-        ),
-        format!("hit rate: {:.4}", summary.hit_rate),
-        format!("mean recall: {:.4}", summary.mean_recall),
-        format!("mean reciprocal rank: {:.4}", summary.mean_reciprocal_rank),
-        format!("freshness: {freshness}"),
-        format!(
-            "latency: p50 {} ms, p95 {} ms",
-            summary.latency_p50_ms, summary.latency_p95_ms
-        ),
-        format!(
-            "credits spent: {} of {planned} planned",
-            summary.credits_spent
-        ),
-        format!("failed cases: {failed}"),
-    ]);
-    lines
+    Report {
+        title: format!("ownserp {} eval", ownserp_core::VERSION),
+        sections: vec![
+            Section {
+                heading: "Cases",
+                checks: run.scores.iter().map(case_check).collect(),
+                note: String::new(),
+            },
+            Section {
+                heading: "Scores",
+                checks: Vec::new(),
+                note: scores_note(summary, planned),
+            },
+        ],
+        not_run: Vec::new(),
+        not_run_reason: String::new(),
+        problems,
+        result,
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::output::fixtures::at_both_widths;
 
-    fn score(case: usize, hit: bool, error: Option<&str>) -> CaseScore {
+    fn score(case: usize, is_hit: bool, error: Option<&str>) -> CaseScore {
         let mut score = CaseScore::default();
         score.case = case;
         score.query = "rust \"async\"".to_owned();
         score.tool = "search".to_owned();
-        score.is_hit = hit;
-        score.recall = if hit { 1.0 } else { 0.0 };
-        score.reciprocal_rank = if hit { 0.5 } else { 0.0 };
+        score.is_hit = is_hit;
+        score.recall = if is_hit { 1.0 } else { 0.0 };
+        score.reciprocal_rank = if is_hit { 0.5 } else { 0.0 };
         score.freshness = None;
         score.result_count = 10;
         score.elapsed_ms = 120;
         score.credits = 1;
-        score.missing = if hit {
+        score.missing = if is_hit {
             Vec::new()
         } else {
             vec!["a.example".to_owned()]
@@ -226,15 +275,6 @@ mod tests {
 
     fn run_of(scores: Vec<CaseScore>, stopped_by: Option<u8>) -> Run {
         Run { scores, stopped_by }
-    }
-
-    fn code_and_message(result: anyhow::Result<()>) -> (u8, String) {
-        let error = result.expect_err("refused");
-        let command_exit = error.downcast_ref::<CommandExit>().expect("command exit");
-        (
-            command_exit.code,
-            command_exit.message.clone().unwrap_or_default(),
-        )
     }
 
     #[test]
@@ -259,25 +299,27 @@ mod tests {
             thresholds
         });
         let run = run_of(scores, None);
-        let (code, message) = code_and_message(verdict(&run, &summary, 2, &unmet));
+        let (code, message) = failure_of(&run, &summary, 2, &unmet).expect("a failure");
         assert_eq!(code, exit::FAILURE);
         assert!(
             message.starts_with("threshold not met: hit rate 0.5"),
             "{message}"
         );
-        assert!(verdict(&run, &summary, 2, &[]).is_ok());
+        assert_eq!(failure_of(&run, &summary, 2, &[]), None);
     }
 
     #[test]
-    fn every_failed_case_exits_with_the_code_of_the_first_error() {
+    fn one_failed_call_exits_with_the_code_of_the_first_error() {
         let scores = vec![
-            score(1, false, Some("ownserp.budget_refused")),
-            score(2, false, Some("ownserp.upstream_failed")),
+            score(1, true, None),
+            score(2, false, Some("ownserp.budget_refused")),
+            score(3, false, Some("ownserp.upstream_failed")),
         ];
         let summary = ownserp_core::summarize(&scores);
         let failed = run_of(scores, None);
-        let (code, message) = code_and_message(verdict(&failed, &summary, 2, &[]));
+        let (code, message) = failure_of(&failed, &summary, 3, &[]).expect("a failure");
         assert_eq!(code, exit::REFUSED);
+        assert!(message.starts_with("2 of 3 calls failed"), "{message}");
         assert!(message.contains("ownserp.budget_refused"), "{message}");
     }
 
@@ -286,7 +328,7 @@ mod tests {
         let scores = vec![score(1, true, None)];
         let summary = ownserp_core::summarize(&scores);
         let stopped = run_of(scores, Some(143));
-        let (code, message) = code_and_message(verdict(&stopped, &summary, 3, &[]));
+        let (code, message) = failure_of(&stopped, &summary, 3, &[]).expect("a failure");
         assert_eq!(code, 143);
         assert!(
             message.contains("interrupted after 1 of 3 cases"),
@@ -299,30 +341,30 @@ mod tests {
         let scores = vec![
             score(1, true, None),
             score(2, false, Some("ownserp.upstream_failed")),
+            score(3, false, None),
         ];
         let summary = ownserp_core::summarize(&scores);
-        let lines = report_lines(&scores, &summary, 2);
-        let first = "PASS case 1 (search \"rust \\\"async\\\"\"): hit yes";
-        assert!(lines[0].starts_with(first), "{lines:?}");
-        assert!(lines[1].starts_with("FAIL case 2"), "{lines:?}");
-        assert!(
-            lines[1].contains("error ownserp.upstream_failed"),
-            "{lines:?}"
-        );
-        assert!(lines[1].contains("missing [\"a.example\"]"), "{lines:?}");
-        assert!(lines.contains(&"hit rate: 0.5000".to_owned()), "{lines:?}");
-        assert!(lines.contains(&"freshness: n/a".to_owned()), "{lines:?}");
-        assert!(
-            lines.contains(&"credits spent: 2 of 2 planned".to_owned()),
-            "{lines:?}"
-        );
-        assert!(lines.contains(&"failed cases: 2".to_owned()), "{lines:?}");
-        let value = report_json(&scores, &summary, 2, 5, &["hit rate".to_owned()]);
-        assert_eq!(value["summary"]["hitRate"], 0.5);
-        assert_eq!(value["summary"]["creditsSpent"], 2);
-        assert_eq!(value["plannedCredits"], 2);
+        let run = run_of(scores, None);
+        let failure = failure_of(&run, &summary, 3, &[]);
+        let mut report = report_of(&run, &summary, 3, &[], failure.as_ref());
+        report.title = "ownserp 0.0.0 eval".to_owned();
+        insta::assert_snapshot!("eval", at_both_widths(|page| page.report(&report)));
+        let value = report_json(&run.scores, &summary, 3, 5, &["hit rate".to_owned()]);
+        assert_eq!(value["summary"]["creditsSpent"], 3);
+        assert_eq!(value["plannedCredits"], 3);
         assert_eq!(value["maxCredits"], 5);
         assert_eq!(value["cases"][1]["error"], "ownserp.upstream_failed");
         assert_eq!(value["unmetThresholds"][0], "hit rate");
+    }
+
+    #[test]
+    fn a_missed_case_without_a_threshold_is_a_warning_and_no_failure() {
+        let scores = vec![score(1, true, None), score(2, false, None)];
+        let summary = ownserp_core::summarize(&scores);
+        let run = run_of(scores, None);
+        assert_eq!(
+            report_of(&run, &summary, 2, &[], None).result,
+            Status::Warning
+        );
     }
 }

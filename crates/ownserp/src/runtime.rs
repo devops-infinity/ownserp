@@ -38,10 +38,10 @@ mod tests {
         let runtime = current_thread().expect("runtime");
         let (release, wait) = std::sync::mpsc::channel::<()>();
         let finished = Arc::new(AtomicBool::new(false));
-        let flag = Arc::clone(&finished);
+        let finished_in_task = Arc::clone(&finished);
         let _blocking = runtime.spawn_blocking(move || {
             let _ = wait.recv_timeout(Duration::from_secs(60));
-            flag.store(true, Ordering::SeqCst);
+            finished_in_task.store(true, Ordering::SeqCst);
         });
         let answer = block_on_and_stop(runtime, async { 7 });
         assert_eq!(answer, 7);

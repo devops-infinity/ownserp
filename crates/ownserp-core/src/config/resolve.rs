@@ -421,7 +421,7 @@ fn resolve_access(
     Ok(Access {
         http: http.unwrap_or(false),
         bind: bind.unwrap_or_else(|| DEFAULT_BIND.to_owned()),
-        ignored_token_variable: bearer_token_file.is_some()
+        has_ignored_token_variable: bearer_token_file.is_some()
             && non_empty_env(env, BEARER_TOKENS_ENV).is_some(),
         bearer_tokens,
         bearer_token_file,
@@ -510,11 +510,11 @@ fn resolve_allowed_tools(
     flag: Option<Vec<String>>,
     profile: Option<Vec<String>>,
 ) -> Result<Option<Vec<String>>> {
-    let flag_given = flag.is_some();
+    let is_flag_given = flag.is_some();
     let Some(names) = resolver.pick("allowed_tools", flag, profile) else {
         return Ok(None);
     };
-    let origin = if flag_given {
+    let origin = if is_flag_given {
         "--allowed-tools"
     } else {
         resolver.origin("allowed_tools")
@@ -679,8 +679,8 @@ pub(super) fn setting_env(
     env: &impl Fn(&str) -> Option<String>,
     name: &str,
 ) -> Option<(&'static str, String)> {
-    let var = env_var_named(name)?;
-    non_empty_env(env, var).map(|value| (var, value))
+    let env_var = env_var_named(name)?;
+    non_empty_env(env, env_var).map(|value| (env_var, value))
 }
 
 fn normalized_hosts<'a>(hosts: impl Iterator<Item = &'a str>) -> Vec<String> {
@@ -765,10 +765,10 @@ mod tests {
             "request_timeout_secs",
         ] {
             assert_eq!(env_var_named(name), None, "{name}");
-            let old = format!("OWNSERP_{}", name.to_ascii_uppercase());
+            let removed_name = format!("OWNSERP_{}", name.to_ascii_uppercase());
             let replacement = format!("the {name} profile key");
-            let expected = (old.as_str(), Some(replacement.as_str()));
-            assert!(REMOVED_VARIABLES.contains(&expected), "{old}");
+            let expected = (removed_name.as_str(), Some(replacement.as_str()));
+            assert!(REMOVED_VARIABLES.contains(&expected), "{removed_name}");
         }
         assert!(knob_named("require_token").is_none());
         assert!(REMOVED_VARIABLES.contains(&("OWNSERP_REQUIRE_TOKEN", None)));
@@ -776,10 +776,10 @@ mod tests {
 
     #[test]
     fn every_removed_variable_names_a_setting_that_exists_and_is_never_read() {
-        for (old, new) in REMOVED_VARIABLES {
+        for (removed_name, new) in REMOVED_VARIABLES {
             assert!(
-                KNOBS.iter().all(|knob| knob.env_var != Some(*old)),
-                "{old} is removed and still read"
+                KNOBS.iter().all(|knob| knob.env_var != Some(*removed_name)),
+                "{removed_name} is removed and still read"
             );
             let Some(text) = new else {
                 continue;
@@ -791,17 +791,17 @@ mod tests {
                     let key = text.strip_prefix("the ")?.strip_suffix(" profile key")?;
                     KNOBS.iter().find(|knob| knob.profile_key == Some(key))
                 })
-                .unwrap_or_else(|| panic!("{old} points at {text}, which no setting has"));
+                .unwrap_or_else(|| panic!("{removed_name} points at {text}, which no setting has"));
             let settings = load(
                 &format!("removed-{}", knob.name),
                 "",
-                &[(old, "not a value")],
+                &[(removed_name, "not a value")],
                 base_overrides(),
             )
-            .unwrap_or_else(|error| panic!("{old} was read: {error}"));
+            .unwrap_or_else(|error| panic!("{removed_name} was read: {error}"));
             assert_eq!(
                 settings.removed_variables(),
-                vec![((*old).to_owned(), Some((*text).to_owned()))]
+                vec![((*removed_name).to_owned(), Some((*text).to_owned()))]
             );
             assert!(
                 !settings
@@ -809,7 +809,7 @@ mod tests {
                     .iter()
                     .any(|(name, source)| *name == knob.name
                         && *source == SettingSource::Environment),
-                "{old} set {} from the environment",
+                "{removed_name} set {} from the environment",
                 knob.name
             );
         }

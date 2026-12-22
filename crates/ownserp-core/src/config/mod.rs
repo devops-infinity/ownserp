@@ -477,7 +477,7 @@ struct Access {
     bind: String,
     bearer_tokens: Vec<(String, SecretString)>,
     bearer_token_file: Option<PathBuf>,
-    ignored_token_variable: bool,
+    has_ignored_token_variable: bool,
     token_store: Option<PathBuf>,
     allowed_hosts: Option<Vec<String>>,
     rate_limit_per_minute: u32,
@@ -723,7 +723,7 @@ impl Settings {
 
     fn note(&self, name: &str) -> Option<String> {
         match name {
-            "bearer_tokens" if self.access.ignored_token_variable => Some(format!(
+            "bearer_tokens" if self.access.has_ignored_token_variable => Some(format!(
                 "{BEARER_TOKENS_ENV} is set and ignored, because the bearer token file is in use"
             )),
             _ => None,
@@ -871,11 +871,14 @@ const fn pack_name(pack: PackTier) -> &'static str {
 }
 
 pub(crate) fn mask(secret: &str) -> String {
-    let count = secret.chars().count();
-    if count <= 4 {
+    let character_count = secret.chars().count();
+    if character_count <= 4 {
         return "****".to_owned();
     }
-    let tail: String = secret.chars().skip(count.saturating_sub(4)).collect();
+    let tail: String = secret
+        .chars()
+        .skip(character_count.saturating_sub(4))
+        .collect();
     format!("****{tail}")
 }
 
@@ -1218,11 +1221,11 @@ mod tests {
                         load("startup-matrix-profile", "", &env, overrides).expect("settings");
                     let case = format!("{source:?} {state:?} {bind}");
                     let refusals = refusal_texts(&settings);
-                    let usable = source != StaticSource::Nothing || state == StoreState::Active;
+                    let is_usable = source != StaticSource::Nothing || state == StoreState::Active;
                     let token_refusal = refusals
                         .iter()
                         .any(|text| text.contains("needs a bearer token on every bind"));
-                    assert_eq!(token_refusal, !usable, "{case}: {refusals:?}");
+                    assert_eq!(token_refusal, !is_usable, "{case}: {refusals:?}");
                     let store_refusal = refusals
                         .iter()
                         .any(|text| text.contains("is not valid token store JSON"));

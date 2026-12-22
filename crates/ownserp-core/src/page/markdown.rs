@@ -30,8 +30,14 @@ fn fence_run(line: &str) -> Option<(u8, usize, &str)> {
     if marker != b'`' && marker != b'~' {
         return None;
     }
-    let length = rest.bytes().take_while(|byte| *byte == marker).count();
-    (length >= 3).then(|| (marker, length, rest.get(length..).unwrap_or_default()))
+    let marker_count = rest.bytes().take_while(|byte| *byte == marker).count();
+    (marker_count >= 3).then(|| {
+        (
+            marker,
+            marker_count,
+            rest.get(marker_count..).unwrap_or_default(),
+        )
+    })
 }
 
 impl Fence {
@@ -107,35 +113,35 @@ pub(crate) fn front_matter_tags(markdown: &str) -> Vec<(String, String)> {
         .collect()
 }
 
-pub(crate) fn tidy(markdown: &str, page: Option<&Url>, keep_images: bool) -> String {
+pub(crate) fn tidy(markdown: &str, page: Option<&Url>, should_keep_images: bool) -> String {
     let markdown = front_matter(markdown).map_or(markdown, |(_, rest)| rest);
     let mut out = String::with_capacity(markdown.len());
-    let mut after_blank = true;
+    let mut is_after_blank = true;
     for (line, in_code) in lines_with_fences(markdown) {
         if in_code {
             out.push_str(line);
             out.push('\n');
-            after_blank = false;
+            is_after_blank = false;
             continue;
         }
         if is_skip_link(line) || is_blocked_definition(line, page) {
             continue;
         }
         let rewritten = if line.contains(['[', '<']) {
-            rewrite_prose(line, page, keep_images)
+            rewrite_prose(line, page, should_keep_images)
         } else {
             line.to_owned()
         };
         if rewritten.trim().is_empty() {
-            if !after_blank {
+            if !is_after_blank {
                 out.push('\n');
             }
-            after_blank = true;
+            is_after_blank = true;
             continue;
         }
         out.push_str(&rewritten);
         out.push('\n');
-        after_blank = false;
+        is_after_blank = false;
     }
     out.truncate(out.trim_end().len());
     out
@@ -222,9 +228,9 @@ fn pairs(bytes: &[u8], open: u8, close: u8, limit: usize) -> Vec<(usize, usize)>
 }
 
 fn closer(found: &[(usize, usize)], open: usize, end: usize) -> Option<usize> {
-    let at = found.binary_search_by_key(&open, |pair| pair.0).ok()?;
+    let position = found.binary_search_by_key(&open, |pair| pair.0).ok()?;
     found
-        .get(at)
+        .get(position)
         .map(|(_, close)| *close)
         .filter(|close| *close < end)
 }
@@ -304,8 +310,8 @@ impl<'a> Scan<'a> {
         self.backticks
             .get_or_init(|| backtick_runs(bytes))
             .get(&run)
-            .and_then(|starts| starts.get(starts.partition_point(|at| *at < from)))
-            .map(|at| at.saturating_add(run))
+            .and_then(|starts| starts.get(starts.partition_point(|run_start| *run_start < from)))
+            .map(|run_start| run_start.saturating_add(run))
             .filter(|close| *close <= end)
             .unwrap_or(from)
     }
@@ -342,14 +348,14 @@ impl<'a> Scan<'a> {
 struct Prose<'a> {
     scan: Scan<'a>,
     page: Option<&'a Url>,
-    keep_images: bool,
+    should_keep_images: bool,
 }
 
-fn rewrite_prose(text: &str, page: Option<&Url>, keep_images: bool) -> String {
+fn rewrite_prose(text: &str, page: Option<&Url>, should_keep_images: bool) -> String {
     let prose = Prose {
         scan: Scan::new(text),
         page,
-        keep_images,
+        should_keep_images,
     };
     let mut out = String::with_capacity(text.len());
     prose.rewrite(0, text.len(), &mut out);
@@ -399,7 +405,7 @@ impl Prose<'_> {
     }
 
     fn write_link(&self, link: &Link<'_>, is_image: bool, out: &mut String) {
-        if is_image && !self.keep_images {
+        if is_image && !self.should_keep_images {
             return;
         }
         let (label_start, label_end) = link.label;
@@ -457,11 +463,11 @@ fn heading(line: &str) -> Option<(u8, String)> {
     if line.len().saturating_sub(rest.len()) > MAX_FENCE_INDENT {
         return None;
     }
-    let marks = rest.bytes().take_while(|byte| *byte == b'#').count();
-    let level = u8::try_from(marks)
+    let mark_count = rest.bytes().take_while(|byte| *byte == b'#').count();
+    let level = u8::try_from(mark_count)
         .ok()
         .filter(|level| (1..=6).contains(level))?;
-    let after = rest.get(marks..)?;
+    let after = rest.get(mark_count..)?;
     if !after.is_empty() && !after.starts_with([' ', '\t']) {
         return None;
     }
@@ -484,7 +490,7 @@ impl Scan<'_> {
     fn plain(&self, start: usize, end: usize) -> String {
         let body = self.text.get(start..end).unwrap_or_default();
         let anchor = body.ends_with('}').then(|| body.rfind("{#")).flatten();
-        let end = anchor.map_or(end, |at| start.saturating_add(at));
+        let end = anchor.map_or(end, |anchor_offset| start.saturating_add(anchor_offset));
         let bytes = self.text.as_bytes();
         let mut plain = String::with_capacity(end.saturating_sub(start));
         let mut copied = start;

@@ -180,7 +180,7 @@ fn thin_result_note(
 }
 
 pub(super) async fn search_from_args(
-    ctx: &ToolContext,
+    context: &ToolContext,
     endpoint: Endpoint,
     args: SearchArgs,
     deadline: Option<Instant>,
@@ -188,8 +188,8 @@ pub(super) async fn search_from_args(
 ) -> Result<CallToolResult> {
     let resolve_links = args
         .resolve_links
-        .unwrap_or_else(|| ctx.settings.auto_resolve_links());
-    let mut body = args.body(endpoint, ctx.settings.default_freshness())?;
+        .unwrap_or_else(|| context.settings.auto_resolve_links());
+    let mut body = args.body(endpoint, context.settings.default_freshness())?;
     if resolve_links && let Some(object) = body.as_object_mut() {
         object.insert("resolveLinks".to_owned(), Value::Bool(false));
     }
@@ -222,16 +222,16 @@ pub(super) async fn search_from_args(
         paging,
         default_window,
         dates: DateShaping {
-            newest_first: args.sort == Some(crate::tools::args::ResultOrder::Date),
+            is_newest_first: args.sort == Some(crate::tools::args::ResultOrder::Date),
             after: args.published_after.clone(),
             before: args.published_before.clone(),
         },
     };
-    search_and_record(ctx, plan, cancellation).await
+    search_and_record(context, plan, cancellation).await
 }
 
 pub(super) async fn reviews(
-    ctx: &ToolContext,
+    context: &ToolContext,
     args: ReviewsArgs,
     cancellation: &CancellationToken,
 ) -> Result<CallToolResult> {
@@ -241,11 +241,11 @@ pub(super) async fn reviews(
         args.preset(),
         args.text_mode(),
     );
-    search_and_record(ctx, plan, cancellation).await
+    search_and_record(context, plan, cancellation).await
 }
 
 pub(super) async fn lens(
-    ctx: &ToolContext,
+    context: &ToolContext,
     args: LensArgs,
     cancellation: &CancellationToken,
 ) -> Result<CallToolResult> {
@@ -255,7 +255,7 @@ pub(super) async fn lens(
         args.preset(),
         args.text_mode(),
     );
-    search_and_record(ctx, plan, cancellation).await
+    search_and_record(context, plan, cancellation).await
 }
 
 struct Fetched {
@@ -263,7 +263,7 @@ struct Fetched {
     raw_bytes: usize,
     cache_age: Option<u64>,
     reservation: Option<Reservation>,
-    joined: bool,
+    is_joined: bool,
 }
 
 impl Fetched {
@@ -273,13 +273,13 @@ impl Fetched {
             raw_bytes: answer.bytes,
             cache_age: Some(age),
             reservation: hold,
-            joined: false,
+            is_joined: false,
         }
     }
 
     fn joined(answer: CachedBody, hold: Option<Reservation>) -> Self {
         Self {
-            joined: true,
+            is_joined: true,
             ..Self::shared(answer, 0, hold)
         }
     }
@@ -344,27 +344,27 @@ struct SummaryInputs {
     next_token: Option<String>,
     charged: u32,
     usd: Option<f64>,
-    cached: bool,
-    joined: bool,
-    over_budget: bool,
-    unresolved_links: bool,
+    is_cached: bool,
+    is_joined: bool,
+    is_over_budget: bool,
+    has_unresolved_links: bool,
 }
 
 async fn search_and_record(
-    ctx: &ToolContext,
+    context: &ToolContext,
     plan: SearchPlan,
     cancellation: &CancellationToken,
 ) -> Result<CallToolResult> {
-    let hashed = args_hash(ctx, &plan.body)?;
+    let hashed = args_hash(context, &plan.body)?;
     let attempt = Attempt::new(
         plan.endpoint.tool_name(),
         plan.endpoint.path(),
         &hashed,
         plan.credits,
     );
-    let mut fetched = fetch_or_join(ctx, &plan, &attempt, cancellation).await?;
+    let mut fetched = fetch_or_join(context, &plan, &attempt, cancellation).await?;
     let booking = Booking::new(attempt, &fetched);
-    let mut projection = project_or_record_failure(ctx, &plan, &booking, &mut fetched).await?;
+    let mut projection = project_or_record_failure(context, &plan, &booking, &mut fetched).await?;
     let date_notes = shape_dates(
         &mut projection.envelope,
         &plan.dates,
@@ -374,7 +374,7 @@ async fn search_and_record(
         projection.result_count = result_count(&projection.envelope);
     }
     let whole_bytes = kept_or_recorded(
-        ctx,
+        context,
         booking.record(0),
         &mut fetched.reservation,
         measure(&projection.envelope),
@@ -382,15 +382,20 @@ async fn search_and_record(
     .await?;
     let answer = answer_text(&projection.envelope);
     let shaping = Payload::fitted(projection.envelope);
-    let fitted =
-        kept_or_recorded(ctx, booking.record(0), &mut fetched.reservation, shaping).await?;
+    let fitted = kept_or_recorded(
+        context,
+        booking.record(0),
+        &mut fetched.reservation,
+        shaping,
+    )
+    .await?;
     append_call_or_log(
-        ctx,
+        context,
         booking.delivered(fitted.bytes, fetched.raw_bytes),
         fetched.reservation.take(),
     )
     .await;
-    let cost = cost_info(ctx, booking.charged, fetched.cache_age);
+    let cost = cost_info(context, booking.charged, fetched.cache_age);
     let inputs = SummaryInputs {
         result_count: projection.result_count,
         top_title: projection.top_title,
@@ -398,10 +403,10 @@ async fn search_and_record(
         next_token: projection.next_token,
         charged: booking.charged,
         usd: cost.usd,
-        cached: booking.cache_hit,
-        joined: fetched.joined,
-        over_budget: whole_bytes.saturating_add(measure(&shaped(&cost)?)?) > MAX_RESULT_BYTES,
-        unresolved_links: plan.links == LinkPolicy::Resolve
+        is_cached: booking.cache_hit,
+        is_joined: fetched.is_joined,
+        is_over_budget: whole_bytes.saturating_add(measure(&shaped(&cost)?)?) > MAX_RESULT_BYTES,
+        has_unresolved_links: plan.links == LinkPolicy::Resolve
             && projection::holds_goto_link(&fetched.raw),
     };
     let mut extra = plan.adjusted;
@@ -432,42 +437,50 @@ async fn search_and_record(
 }
 
 async fn fetch_or_join(
-    ctx: &ToolContext,
+    context: &ToolContext,
     plan: &SearchPlan,
     attempt: &Attempt<'_>,
     cancellation: &CancellationToken,
 ) -> Result<Fetched> {
-    let cacheable = plan.cache == CachePolicy::Use;
+    let is_cacheable = plan.cache == CachePolicy::Use;
     let key = cache_key(attempt.tool, attempt.args_hash);
-    if cacheable && let Some((answer, age)) = ctx.cache.get(&key) {
-        return Ok(Fetched::shared(answer, age, hold_caller_call(ctx).await?));
+    if is_cacheable && let Some((answer, age)) = context.cache.get(&key) {
+        return Ok(Fetched::shared(
+            answer,
+            age,
+            hold_caller_call(context).await?,
+        ));
     }
-    let lead = match ctx.cache.join_flight(&key, cancellation).await? {
+    let lead = match context.cache.join_flight(&key, cancellation).await? {
         Joined::Shared(answer) => {
-            return Ok(Fetched::joined(answer, hold_caller_call(ctx).await?));
+            return Ok(Fetched::joined(answer, hold_caller_call(context).await?));
         }
         Joined::Lead(lead) => lead,
     };
-    if cacheable && let Some((answer, age)) = ctx.cache.get(&key) {
+    if is_cacheable && let Some((answer, age)) = context.cache.get(&key) {
         lead.finish(&answer);
-        return Ok(Fetched::shared(answer, age, hold_caller_call(ctx).await?));
+        return Ok(Fetched::shared(
+            answer,
+            age,
+            hold_caller_call(context).await?,
+        ));
     }
-    let mut reservation = reserve_budget(ctx, plan.credits).await?;
-    let outcome = ctx
+    let mut reservation = reserve_budget(context, plan.credits).await?;
+    let outcome = context
         .client
         .post(plan.endpoint, &plan.body, cancellation)
         .await;
-    let mut raw = recorded(ctx, attempt, outcome).await?;
-    let storable = plan.links == LinkPolicy::Keep
-        || resolve_in_place(ctx, &mut raw, plan.deadline, cancellation).await;
+    let mut raw = recorded(context, attempt, outcome).await?;
+    let is_storable = plan.links == LinkPolicy::Keep
+        || resolve_in_place(context, &mut raw, plan.deadline, cancellation).await;
     let paid = attempt.success(reported_credits(&raw), 0);
-    let bytes = kept_or_recorded(ctx, paid, &mut reservation, measure(&raw)).await?;
+    let bytes = kept_or_recorded(context, paid, &mut reservation, measure(&raw)).await?;
     let answer = CachedBody {
         body: Arc::new(raw),
         bytes,
     };
-    if cacheable && storable {
-        ctx.cache.put(key, answer.clone());
+    if is_cacheable && is_storable {
+        context.cache.put(key, answer.clone());
     }
     lead.finish(&answer);
     Ok(Fetched {
@@ -475,12 +488,12 @@ async fn fetch_or_join(
         raw_bytes: answer.bytes,
         cache_age: None,
         reservation,
-        joined: false,
+        is_joined: false,
     })
 }
 
 async fn project_or_record_failure(
-    ctx: &ToolContext,
+    context: &ToolContext,
     plan: &SearchPlan,
     booking: &Booking<'_>,
     fetched: &mut Fetched,
@@ -489,7 +502,7 @@ async fn project_or_record_failure(
         Ok(projection) => Ok(projection),
         Err(error) => {
             append_call_or_log(
-                ctx,
+                context,
                 CallRecord {
                     status: CallStatus::of_error(&error).to_string(),
                     ..booking.record(0)
@@ -517,7 +530,7 @@ fn answer_text(envelope: &Value) -> Option<String> {
 fn search_notes(delivered: &Value, inputs: &SummaryInputs) -> Vec<Note> {
     let mut notes = Vec::new();
     if answer_clipped(delivered) {
-        notes.push(if inputs.over_budget {
+        notes.push(if inputs.is_over_budget {
             Note::new(
                 note::ANSWER_CLIPPED,
                 "clipped to fit the response budget",
@@ -531,7 +544,7 @@ fn search_notes(delivered: &Value, inputs: &SummaryInputs) -> Vec<Note> {
             )
         });
     }
-    if inputs.unresolved_links {
+    if inputs.has_unresolved_links {
         notes.push(Note::new(
             note::LINKS_UNRESOLVED,
             "some links are still Google redirects",
@@ -562,16 +575,16 @@ fn summary_line(delivered: &Value, inputs: &SummaryInputs, notes: &[Note]) -> St
     {
         line.push_str(&format!("; next page token: {token}"));
     }
-    if inputs.joined {
+    if inputs.is_joined {
         line.push_str("; shared with an identical call in flight");
-    } else if inputs.cached {
+    } else if inputs.is_cached {
         line.push_str("; served from cache");
     }
     line
 }
 
 async fn resolve_in_place(
-    ctx: &ToolContext,
+    context: &ToolContext,
     raw: &mut Value,
     deadline: Option<Instant>,
     cancellation: &CancellationToken,
@@ -579,21 +592,22 @@ async fn resolve_in_place(
     if !projection::holds_goto_link(raw) {
         return true;
     }
-    let Some(timeout) = resolve_timeout(ctx, deadline) else {
+    let Some(timeout) = resolve_timeout(context, deadline) else {
         tracing::warn!("no time was left in the call deadline to resolve the redirect links");
         return false;
     };
     let outcome = tokio::time::timeout(
         timeout,
-        ctx.client
+        context
+            .client
             .post_within(Endpoint::Resolve, &*raw, timeout, cancellation),
     )
     .await;
     adopt_resolution(raw, outcome)
 }
 
-fn resolve_timeout(ctx: &ToolContext, deadline: Option<Instant>) -> Option<Duration> {
-    let profile_secs = ctx.client.default_timeout().as_secs();
+fn resolve_timeout(context: &ToolContext, deadline: Option<Instant>) -> Option<Duration> {
+    let profile_secs = context.client.default_timeout().as_secs();
     let own = Duration::from_secs(Endpoint::Resolve.request_timeout_secs(profile_secs));
     let timeout = deadline.map_or(own, |deadline| {
         let remaining = deadline.saturating_duration_since(Instant::now());
@@ -609,11 +623,11 @@ fn adopt_resolution(
     match outcome {
         Ok(Ok(resolved)) => {
             projection::adopt_resolved_links(raw, &resolved);
-            let complete = !projection::holds_goto_link(raw);
-            if !complete {
+            let is_complete = !projection::holds_goto_link(raw);
+            if !is_complete {
                 tracing::warn!("the response held a Google link that resolve did not replace");
             }
-            complete
+            is_complete
         }
         Ok(Err(error)) => {
             tracing::warn!(%error, "the redirect links could not be resolved before answering");
@@ -732,10 +746,10 @@ mod tests {
             next_token: None,
             charged: 1,
             usd: None,
-            cached: false,
-            joined: false,
-            over_budget: true,
-            unresolved_links: true,
+            is_cached: false,
+            is_joined: false,
+            is_over_budget: true,
+            has_unresolved_links: true,
         };
         let delivered = serde_json::json!({"truncated": true});
         let notes = search_notes(&delivered, &inputs);
@@ -751,19 +765,19 @@ mod tests {
     fn the_automatic_resolve_gets_the_resolve_timeout_and_leaves_a_margin() {
         let scratch = ScratchDir::new("resolve-timeout");
         let settings = settings_in(&scratch, &[], |overrides| overrides);
-        let ctx = ToolContext::new(settings).expect("context");
+        let context = ToolContext::new(settings).expect("context");
         let full = Some(Duration::from_secs(90));
-        assert_eq!(resolve_timeout(&ctx, None), full);
+        assert_eq!(resolve_timeout(&context, None), full);
         let distant = Instant::now() + Duration::from_secs(600);
-        assert_eq!(resolve_timeout(&ctx, Some(distant)), full);
+        assert_eq!(resolve_timeout(&context, Some(distant)), full);
         let near = Instant::now() + Duration::from_secs(60);
-        let granted = resolve_timeout(&ctx, Some(near)).expect("time is left");
+        let granted = resolve_timeout(&context, Some(near)).expect("time is left");
         assert!(
             granted <= Duration::from_secs(55) && granted > Duration::from_secs(45),
             "{granted:?}"
         );
         let spent = Instant::now() + RESOLVE_DEADLINE_MARGIN;
-        assert_eq!(resolve_timeout(&ctx, Some(spent)), None);
+        assert_eq!(resolve_timeout(&context, Some(spent)), None);
     }
 
     #[test]
@@ -776,10 +790,10 @@ mod tests {
                 next_token: Some(token),
                 charged: 1,
                 usd: None,
-                cached: false,
-                joined: false,
-                over_budget: false,
-                unresolved_links: false,
+                is_cached: false,
+                is_joined: false,
+                is_over_budget: false,
+                has_unresolved_links: false,
             };
             render_search(&serde_json::json!({}), &inputs)
         };
@@ -814,10 +828,10 @@ mod tests {
             next_token: None,
             charged: 1,
             usd: None,
-            cached: false,
-            joined: false,
-            over_budget: false,
-            unresolved_links: false,
+            is_cached: false,
+            is_joined: false,
+            is_over_budget: false,
+            has_unresolved_links: false,
         };
         let line = render_search(&serde_json::json!({"truncated": true}), &inputs);
         assert!(line.contains(SHORTENED_NOTE), "{line}");
@@ -857,10 +871,10 @@ mod tests {
             next_token: Some("tok\u{200B}en".to_owned()),
             charged: 0,
             usd: Some(0.0),
-            cached: true,
-            joined: false,
-            over_budget: true,
-            unresolved_links: true,
+            is_cached: true,
+            is_joined: false,
+            is_over_budget: true,
+            has_unresolved_links: true,
         };
         let delivered = serde_json::json!({"results": [{"title": "kept"}], "truncated": true});
         let line = render_search(&delivered, &inputs);

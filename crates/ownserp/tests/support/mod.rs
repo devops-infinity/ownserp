@@ -16,7 +16,16 @@ pub(crate) use scratch::{ScratchFolder, scratch_folder};
 #[allow(dead_code, reason = "some test binaries never call it")]
 pub(crate) fn ownserp() -> Command {
     let mut command = Command::new(env!("CARGO_BIN_EXE_ownserp"));
-    command.env_remove("CLICOLOR_FORCE");
+    command.env("TERM", "xterm");
+    for variable in [
+        "NO_COLOR",
+        "CLICOLOR_FORCE",
+        "COLUMNS",
+        "RUST_LOG",
+        "RUST_BACKTRACE",
+    ] {
+        command.env_remove(variable);
+    }
     command
 }
 
@@ -25,6 +34,7 @@ pub(crate) fn isolated(dir: &std::path::Path) -> Command {
     let mut command = ownserp();
     command
         .env_clear()
+        .env("TERM", "xterm")
         .env("HOME", dir)
         .env("RUST_LOG", "off")
         .env("SERPER_API_KEY", "abcdefgh-test-key");

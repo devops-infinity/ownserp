@@ -1,0 +1,73 @@
+---
+source: crates/ownserp/src/ui/tests.rs
+expression: "shown.join(\"\\n\")"
+---
+===== report =====
+ESC[1msample 1.0.0 doctor: 2 ok, 1 warning, 1 failed, 3 not runESC[0m
+
+ESC[1mSetup:ESC[0m
+  ESC[32mokESC[0m       profile file  /home/sam/.config/sample/profiles.toml
+  ESC[1mESC[31mfailedESC[0m   connection    app at 127.0.0.1:6543 did not answer
+
+ESC[1mAgent skill:ESC[0m
+  ESC[33mwarningESC[0m  claude        differs from this build
+  ESC[32mokESC[0m       agents
+  No folder here for: commandcode, and nothing was checked there.
+
+Not run, because the connection failed: TLS, server version, role.
+
+ESC[1mProblems:ESC[0m
+  1. ESC[33mwarningESC[0m: the claude copy of the skill is not this build's copy
+     file: /home/sam/.claude/skills/sample/SKILL.md
+     fix: Replace it:
+       sample skill install --to claude --force
+
+  2. ESC[1mESC[31mfailedESC[0m: the server could not be reached
+     cause: error connecting to server
+            connection refused
+     tried: 127.0.0.1:6543 as app
+            [::1]:6543 as app
+     fix: Start the server on that port, or pass the port that it really listens
+          on:
+       sample doctor --database app --host 127.0.0.1 --port 5432 --format json
+     code: connect.failed
+
+ESC[1mResult:ESC[0m ESC[1mESC[31mfailedESC[0m. 2 ok, 1 warning, 1 failed, 3 not run.
+
+===== record =====
+ESC[1mConnection:ESC[0m
+  database:       app                                       flag
+  allowed hosts:  localhost, 127.0.0.1, db.example.com,
+                  api.example.com                           environment
+  config file:    /home/sam/My Files/a long folder/sample/profiles.toml
+                  built-in default
+
+ESC[1mLimits:ESC[0m
+  row cap:  100  profile
+
+===== list =====
+ESC[1mToolESC[0m    ESC[1mPriceESC[0m            ESC[1mPurposeESC[0m
+search  1 credit         Google web results for one question
+scrape  2 to 10 credits  The readable text of one public page, without its menus
+ＡＢ    3 credits        Google maps results
+
+===== change =====
+Replaced the claude copy of the sample skill.
+  File: /home/sam/.claude/skills/sample/SKILL.md
+  Next: restart the client so that it reads the new copy.
+
+===== error =====
+ESC[1mESC[31merror:ESC[0m the server could not be reached
+  cause: error connecting to server
+         connection refused
+  tried: 127.0.0.1:6543 as app
+         [::1]:6543 as app
+  fix: Start the server on that port, or pass the port that it really listens
+       on:
+    sample doctor --database app --host 127.0.0.1 --port 5432 --format json
+  code: connect.failed
+
+===== empty =====
+No profile is stored yet, so there is nothing to show.
+Write a first one:
+  sample config init

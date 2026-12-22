@@ -37,8 +37,8 @@ fn load_key_bytes(ledger_dir: &Path) -> Result<[u8; KEY_BYTES]> {
     load_key_linking(ledger_dir, hard_link)
 }
 
-fn hard_link(from: &Path, to: &Path) -> std::io::Result<()> {
-    std::fs::hard_link(from, to)
+fn hard_link(source: &Path, target: &Path) -> std::io::Result<()> {
+    std::fs::hard_link(source, target)
 }
 
 fn load_key_linking(
@@ -574,7 +574,7 @@ mod tests {
         assert!(load_hash_key(&ledger_dir).is_err());
     }
 
-    fn without_hard_links(_from: &Path, _to: &Path) -> std::io::Result<()> {
+    fn without_hard_links(_source: &Path, _target: &Path) -> std::io::Result<()> {
         Err(std::io::ErrorKind::Unsupported.into())
     }
 
@@ -608,11 +608,14 @@ mod tests {
         let ledger_dir = fresh_dir("no-links-rename");
         let path = args_key_path(&ledger_dir);
         let written = std::cell::Cell::new(None);
-        load_key_linking(&ledger_dir, |from, to| {
-            let metadata = std::fs::metadata(from).expect("temporary");
+        load_key_linking(&ledger_dir, |source, target| {
+            let metadata = std::fs::metadata(source).expect("temporary");
             written.set(Some((metadata.ino(), metadata.len())));
-            assert!(!to.exists(), "nothing is visible before the key is whole");
-            without_hard_links(from, to)
+            assert!(
+                !target.exists(),
+                "nothing is visible before the key is whole"
+            );
+            without_hard_links(source, target)
         })
         .expect("key");
         let placed = std::fs::metadata(&path).expect("key metadata");
@@ -624,13 +627,13 @@ mod tests {
     fn without_hard_links_a_key_that_appeared_meanwhile_is_kept() {
         let ledger_dir = fresh_dir("no-links-existing");
         let path = args_key_path(&ledger_dir);
-        let key = load_key_linking(&ledger_dir, |from, to| {
+        let key = load_key_linking(&ledger_dir, |source, target| {
             let mut other = private_options()
                 .create_new(true)
-                .open(to)
+                .open(target)
                 .expect("the other starter");
             other.write_all(&[7u8; KEY_BYTES]).expect("its key");
-            without_hard_links(from, to)
+            without_hard_links(source, target)
         })
         .expect("key");
         assert_eq!(key, [7u8; KEY_BYTES]);
@@ -648,9 +651,9 @@ mod tests {
                 let ledger_dir = ledger_dir.to_path_buf();
                 let barrier = std::sync::Arc::clone(&barrier);
                 std::thread::spawn(move || {
-                    load_key_linking(&ledger_dir, |from, to| {
+                    load_key_linking(&ledger_dir, |source, target| {
                         barrier.wait();
-                        without_hard_links(from, to)
+                        without_hard_links(source, target)
                     })
                 })
             })
@@ -717,7 +720,7 @@ mod tests {
         assert!(!args_key_path(&ledger_dir).exists());
     }
 
-    fn full_disk(_from: &Path, _to: &Path) -> std::io::Result<()> {
+    fn full_disk(_source: &Path, _target: &Path) -> std::io::Result<()> {
         Err(std::io::ErrorKind::StorageFull.into())
     }
 

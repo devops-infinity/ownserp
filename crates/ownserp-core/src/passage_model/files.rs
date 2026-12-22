@@ -120,8 +120,11 @@ pub(super) fn remove_stale_temporaries(directory: &Path, files: &[ModelFile], no
     });
 }
 
-/// Downloads each pinned file that has no verified copy and saves it only after its size and SHA-256 match.
-pub async fn sync_passage_model(directory: &Path) -> Result<Vec<PassageModelFileReport>> {
+/// Downloads each pinned file that has no verified copy, tells `starting` first, and saves it only after its size and SHA-256 match.
+pub async fn sync_passage_model(
+    directory: &Path,
+    starting: impl Fn(&PassageModelFileReport),
+) -> Result<Vec<PassageModelFileReport>> {
     let base_url = format!("{MODEL_REPOSITORY_URL}/{MODEL_REVISION}");
     sync_files(
         &download_client()?,
@@ -129,6 +132,7 @@ pub async fn sync_passage_model(directory: &Path) -> Result<Vec<PassageModelFile
         directory,
         &MODEL_FILES,
         MODEL_REVISION,
+        starting,
     )
     .await
 }
@@ -292,6 +296,7 @@ pub(super) async fn sync_files(
     directory: &Path,
     files: &[ModelFile],
     revision: &str,
+    starting: impl Fn(&PassageModelFileReport),
 ) -> Result<Vec<PassageModelFileReport>> {
     create_private_dir(directory).map_err(io("creating the passage model folder"))?;
     remove_stale_temporaries(directory, files, SystemTime::now());
@@ -299,6 +304,7 @@ pub(super) async fn sync_files(
     for file in files {
         let needs_download = !holds_verified_copy(directory, file);
         if needs_download {
+            starting(&report(file, needs_download));
             let url = format!("{base_url}/{}", file.remote_path);
             download(client, &url, directory, file).await?;
         }

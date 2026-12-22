@@ -12,7 +12,7 @@ use super::record::{
     recorded_holding, reported_credits, reserve_budget_at, shaped,
 };
 use super::search_shaping::result_count;
-use crate::cache::{CachedBody, SCRAPE_CACHE_TTL_SECS, cache_key};
+use crate::cache::{CachedBody, Joined, SCRAPE_CACHE_TTL_SECS, cache_key};
 use crate::cost::{Endpoint, SCRAPE_RESERVATION_CREDITS};
 use crate::error::Result;
 use crate::ledger::{CallRecord, CallStatus, Reservation};
@@ -30,61 +30,72 @@ struct ScrapeBooking {
 }
 
 pub(super) async fn scrape(
-    ctx: &ToolContext,
+    context: &ToolContext,
     args: ScrapeArgs,
     cancellation: &CancellationToken,
 ) -> Result<CallToolResult> {
     let endpoint = Endpoint::Scrape;
     let body = args.body()?;
     let window = args.window()?;
-    let hashed = args_hash(ctx, &body)?;
+    let hashed = args_hash(context, &body)?;
     let key = cache_key(endpoint.tool_name(), &hashed);
     if window.offset.is_some()
-        && let Some((answer, age)) = ctx.scrape_cache.get(&key)
+        && let Some((answer, age)) = context.scrape_cache.get(&key)
     {
-        let attempt = Attempt::new(endpoint.tool_name(), endpoint.path(), &hashed, 0);
-        let booking = ScrapeBooking {
-            record: CallRecord {
-                status: CallStatus::Cache.to_string(),
-                cache_hit: true,
-                ..attempt.success(None, 0)
-            },
-            reservation: hold_caller_call(ctx).await?,
-            charged: 0,
-            cache_age: Some(age),
-        };
-        return answer_scrape(ctx, &args, window, &answer.body, booking).await;
+        let booking = unpaid_booking(context, &hashed, age).await?;
+        return answer_scrape(context, &args, window, &answer.body, booking).await;
     }
+    let lead = match context.scrape_cache.join_flight(&key, cancellation).await? {
+        Joined::Shared(answer) => {
+            let booking = unpaid_booking(context, &hashed, 0).await?;
+            return answer_scrape(context, &args, window, &answer.body, booking).await;
+        }
+        Joined::Lead(lead) => lead,
+    };
     let reserved = SCRAPE_RESERVATION_CREDITS;
     let usual = endpoint.estimated_cost(None).get();
-    let reservation = reserve_budget_at(ctx, reserved, usual).await?;
+    let reservation = reserve_budget_at(context, reserved, usual).await?;
     let attempt = Attempt::new(endpoint.tool_name(), endpoint.path(), &hashed, reserved);
-    let outcome = ctx.client.post(endpoint, &body, cancellation).await;
-    let raw = Arc::new(recorded(ctx, &attempt, outcome).await?);
+    let outcome = context.client.post(endpoint, &body, cancellation).await;
+    let raw = Arc::new(recorded(context, &attempt, outcome).await?);
     if let Ok(bytes) = measure(&raw) {
-        ctx.scrape_cache.put(
-            key,
-            CachedBody {
-                body: Arc::clone(&raw),
-                bytes,
-            },
-        );
+        let answer = CachedBody {
+            body: Arc::clone(&raw),
+            bytes,
+        };
+        context.scrape_cache.put(key, answer.clone());
+        lead.finish(&answer);
     }
-    let actual = reported_credits(&raw);
+    let reported = reported_credits(&raw);
     let booking = ScrapeBooking {
         record: CallRecord {
-            credits_estimated: actual.unwrap_or(reserved),
-            ..attempt.success(actual, 0)
+            credits_estimated: reported.unwrap_or(reserved),
+            ..attempt.success(reported, 0)
         },
         reservation,
-        charged: actual.unwrap_or(reserved),
+        charged: reported.unwrap_or(reserved),
         cache_age: None,
     };
-    answer_scrape(ctx, &args, window, &raw, booking).await
+    answer_scrape(context, &args, window, &raw, booking).await
+}
+
+async fn unpaid_booking(context: &ToolContext, hashed: &str, age: u64) -> Result<ScrapeBooking> {
+    let endpoint = Endpoint::Scrape;
+    let attempt = Attempt::new(endpoint.tool_name(), endpoint.path(), hashed, 0);
+    Ok(ScrapeBooking {
+        record: CallRecord {
+            status: CallStatus::Cache.to_string(),
+            cache_hit: true,
+            ..attempt.success(None, 0)
+        },
+        reservation: hold_caller_call(context).await?,
+        charged: 0,
+        cache_age: Some(age),
+    })
 }
 
 async fn answer_scrape(
-    ctx: &ToolContext,
+    context: &ToolContext,
     args: &ScrapeArgs,
     window: PageWindow,
     raw: &Value,
@@ -113,7 +124,7 @@ async fn answer_scrape(
         },
     );
     let hidden_chars = content.hidden_chars;
-    let page_data_added = content.page_data_added;
+    let has_page_data = content.page_data_added;
     let output = ScrapeOutput {
         markdown: content.markdown,
         text: content.text,
@@ -138,9 +149,9 @@ async fn answer_scrape(
         }
         Payload::fitted(value)
     });
-    let payload = kept_or_recorded(ctx, record.clone(), &mut reservation, shaping).await?;
+    let payload = kept_or_recorded(context, record.clone(), &mut reservation, shaping).await?;
     append_call_or_log(
-        ctx,
+        context,
         CallRecord {
             tokens: (payload.bytes / 4) as u64,
             response_bytes: payload.bytes as u64,
@@ -149,12 +160,12 @@ async fn answer_scrape(
         reservation.take(),
     )
     .await;
-    let cost = cost_info(ctx, charged, cache_age);
+    let cost = cost_info(context, charged, cache_age);
     deliver(
         payload,
         &cost,
         args.text_mode(),
-        |delivered| scrape_notes(delivered, hidden_chars, page_data_added),
+        |delivered| scrape_notes(delivered, hidden_chars, has_page_data),
         |delivered, notes| {
             let extra: Vec<Note> = notes
                 .iter()
@@ -177,9 +188,9 @@ fn has_page_text(delivered: &Value) -> bool {
     })
 }
 
-fn scrape_notes(delivered: &Value, hidden_chars: usize, page_data_added: bool) -> Vec<Note> {
+fn scrape_notes(delivered: &Value, hidden_chars: usize, has_page_data: bool) -> Vec<Note> {
     let mut notes = Vec::new();
-    if page_data_added {
+    if has_page_data {
         notes.push(Note::new(
             note::PAGE_DATA_ADDED,
             "the page text was short, so its product, list, or question data from JSON-LD was added under \"From the page's data\"",
@@ -236,7 +247,7 @@ fn scrape_summary(delivered: &Value, cost: &CostInfo) -> String {
 }
 
 pub(super) async fn locations(
-    ctx: &ToolContext,
+    context: &ToolContext,
     args: LocationsArgs,
     cancellation: &CancellationToken,
 ) -> Result<CallToolResult> {
@@ -248,33 +259,33 @@ pub(super) async fn locations(
             .map(|(key, value)| Value::String(format!("{key}={value}")))
             .collect(),
     );
-    let hashed = args_hash(ctx, &pairs)?;
+    let hashed = args_hash(context, &pairs)?;
     let attempt = Attempt::new(endpoint.tool_name(), endpoint.path(), &hashed, 0);
-    let mut hold = hold_caller_call(ctx).await?;
-    let outcome = ctx.client.get(endpoint, &query, cancellation).await;
-    let raw = recorded_holding(ctx, &attempt, &mut hold, outcome).await?;
+    let mut hold = hold_caller_call(context).await?;
+    let outcome = context.client.get(endpoint, &query, cancellation).await;
+    let raw = recorded_holding(context, &attempt, &mut hold, outcome).await?;
     let items = projection::locations(&raw);
     let top = items.first().and_then(|item| item.canonical_name.clone());
     let payload = Payload::measured(shaped(&Envelope::new(items, placeholder_cost()))?)?;
     let bytes = payload.bytes as u64;
-    finish_free(ctx, &attempt, hold, bytes, payload, |delivered| {
+    finish_free(context, &attempt, hold, bytes, payload, |delivered| {
         projection::summary_text(result_count(delivered), top.as_deref(), 0, Some(0.0))
     })
     .await
 }
 
 pub(super) async fn resolve(
-    ctx: &ToolContext,
+    context: &ToolContext,
     args: ResolveArgs,
     cancellation: &CancellationToken,
 ) -> Result<CallToolResult> {
     let endpoint = Endpoint::Resolve;
     let body = args.body()?;
-    let hashed = args_hash(ctx, &body)?;
+    let hashed = args_hash(context, &body)?;
     let attempt = Attempt::new(endpoint.tool_name(), endpoint.path(), &hashed, 0);
-    let mut hold = hold_caller_call(ctx).await?;
-    let outcome = ctx.client.post(endpoint, &body, cancellation).await;
-    let raw = recorded_holding(ctx, &attempt, &mut hold, outcome).await?;
+    let mut hold = hold_caller_call(context).await?;
+    let outcome = context.client.post(endpoint, &body, cancellation).await;
+    let raw = recorded_holding(context, &attempt, &mut hold, outcome).await?;
     let (items, retry_after) = projection::resolved_links(&raw, &args.links);
     let count = items.len();
     let top = items.iter().find_map(|item| item.resolved.clone());
@@ -287,7 +298,7 @@ pub(super) async fn resolve(
     };
     let payload = Payload::measured(shaped(&output)?)?;
     let bytes = payload.bytes as u64;
-    finish_free(ctx, &attempt, hold, bytes, payload, |_| {
+    finish_free(context, &attempt, hold, bytes, payload, |_| {
         let mut text = projection::summary_text(count, top.as_deref(), 0, Some(0.0));
         if let Some(seconds) = retry_after {
             text.push_str(&format!("; retry after {seconds}s"));
@@ -300,6 +311,46 @@ pub(super) async fn resolve(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn two_equal_scrapes_at_once_send_and_pay_for_one_read() {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("POST"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200)
+                    .set_body_json(
+                        serde_json::json!({"text": "page", "markdown": "page", "credits": 2}),
+                    )
+                    .set_delay(std::time::Duration::from_millis(300)),
+            )
+            .mount(&server)
+            .await;
+        let scratch = crate::scratch_dir::ScratchDir::new("scrape-flight");
+        let settings = crate::config::test_support::settings_in(
+            &scratch,
+            &[("SERPER_API_KEY", "test-key")],
+            |overrides| overrides,
+        );
+        let context = ToolContext::with_base_url(settings, &server.uri()).expect("context");
+        let arguments = serde_json::json!({"url": "https://example.org/a"});
+        let cancellation = CancellationToken::new();
+        let read = || super::super::call(&context, "scrape", arguments.as_object(), &cancellation);
+        let (first, second) = tokio::join!(read(), read());
+        let paid: Vec<u64> = [first, second]
+            .iter()
+            .filter_map(|answer| {
+                answer
+                    .structured_content
+                    .as_ref()?
+                    .pointer("/cost/credits")?
+                    .as_u64()
+            })
+            .collect();
+        assert_eq!(paid.iter().sum::<u64>(), 2, "{paid:?}");
+        assert_eq!(paid.len(), 2, "both callers get the page");
+        let sent = server.received_requests().await.unwrap_or_default();
+        assert_eq!(sent.len(), 1, "one request for both");
+    }
 
     #[test]
     fn a_cut_page_names_the_offset_to_read_on_from() {

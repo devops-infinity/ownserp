@@ -156,7 +156,7 @@ fn tools_json_lists_every_enabled_tool_with_its_rest_path_and_price() {
 }
 
 #[test]
-fn tools_prints_one_readable_line_per_enabled_tool() {
+fn tools_prints_a_table_with_the_price_and_purpose_of_each_enabled_tool() {
     let (dir, profile) = scratch_with_profile("tools-text");
     let output = isolated(&dir)
         .args(["tools", "--profile"])
@@ -165,19 +165,48 @@ fn tools_prints_one_readable_line_per_enabled_tool() {
         .expect("run");
     assert_eq!(output.status.code(), Some(0), "{}", text_of(&output));
     let text = String::from_utf8(output.stdout).expect("utf8");
-    let lines: Vec<&str> = text.lines().collect();
-    assert_eq!(lines.len(), ownserp_core::SPECS.len() - 1, "{text}");
-    for line in &lines {
-        let name = line.split(':').next().expect("name");
-        assert!(line.contains(&format!(" /v1/{name}. ")), "{line}");
-        assert!(line.contains(" Arguments: "), "{line}");
-    }
+    let mut lines = text.lines();
+    let header = lines.next().expect("a header");
+    assert!(header.starts_with("Tool          Price"), "{text}");
+    let rows: Vec<&str> = lines.take_while(|line| !line.is_empty()).collect();
+    assert_eq!(rows.len(), ownserp_core::SPECS.len() - 1, "{text}");
     assert!(
-        lines
-            .iter()
-            .any(|line| line.starts_with("search: ") && line.contains("--num <integer>")),
+        rows.iter()
+            .any(|row| row.starts_with("search        1 credit")
+                && row.ends_with("Google web results")),
         "{text}"
     );
+}
+
+#[test]
+fn a_tool_command_writes_only_its_error_to_stderr_and_v_brings_the_log_back() {
+    let (dir, profile) = scratch_with_profile_text("tool-quiet", "per_call_credit_ceiling = 0\n");
+    let run = |flags: &[&str]| {
+        isolated(&dir)
+            .env_remove("RUST_LOG")
+            .args(flags)
+            .args(["search", "rust"])
+            .args(profile_flags(&dir, &profile))
+            .output()
+            .expect("run")
+    };
+    let quiet = run(&[]);
+    assert_eq!(quiet.status.code(), Some(4), "{}", text_of(&quiet));
+    assert_eq!(parse_json(&quiet.stderr)["code"], "ownserp.budget_refused");
+    let loud = run(&["-v"]);
+    let text = text_of(&loud);
+    assert!(text.contains("tool call failed"), "{text}");
+    assert!(text.contains("ownserp::audit"), "{text}");
+}
+
+#[test]
+fn a_bad_setting_is_the_same_json_error_as_every_other_failure() {
+    let (dir, profile) = scratch_with_profile_text("tool-config-json", "version = 0\n");
+    let output = run_in(&dir, &profile, &["search", "rust"]);
+    assert_eq!(output.status.code(), Some(1), "{}", text_of(&output));
+    let body = parse_json(&output.stderr);
+    assert_eq!(body["code"], "ownserp.config_error", "{body}");
+    assert_eq!(body["mayBeBilled"], false, "{body}");
 }
 
 #[test]

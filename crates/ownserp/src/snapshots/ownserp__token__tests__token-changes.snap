@@ -1,0 +1,84 @@
+---
+source: crates/ownserp/src/token.rs
+expression: shown
+---
+===== 80 columns =====
+Created the token ci.
+  Id: 1a2b3c4d
+  Expires: never
+  File: /home/sam/.config/ownserp/tokens.json
+  Shown once: this is the only time the token is shown, because the store keeps
+      only its hash. Copy it now into the client's secret store, such as
+      OWNSERP_BEARER_TOKEN.
+
+===== 40 columns =====
+Created the token ci.
+  Id: 1a2b3c4d
+  Expires: never
+  File: /home/sam/.config/ownserp/tokens.json
+  Shown once: this is the only time the
+      token is shown, because the store
+      keeps only its hash. Copy it now
+      into the client's secret store,
+      such as OWNSERP_BEARER_TOKEN.
+
+===== 80 columns =====
+Revoked the token ci.
+  Id: 1a2b3c4d
+  File: /home/sam/.config/ownserp/tokens.json
+  Answers: 3 stored run-once answers of this caller were deleted.
+  Next: a running server refuses it within about one second once it can read the
+      store. ownserp doctor and /metrics show when it cannot.
+
+===== 40 columns =====
+Revoked the token ci.
+  Id: 1a2b3c4d
+  File: /home/sam/.config/ownserp/tokens.json
+  Answers: 3 stored run-once answers of
+      this caller were deleted.
+  Next: a running server refuses it
+      within about one second once it
+      can read the store. ownserp doctor
+      and /metrics show when it cannot.
+
+===== 80 columns =====
+The token ci was already revoked.
+  Id: 1a2b3c4d
+  File: /home/sam/.config/ownserp/tokens.json
+  Revoked: 2027-01-15T08:00:00Z
+
+===== 40 columns =====
+The token ci was already revoked.
+  Id: 1a2b3c4d
+  File: /home/sam/.config/ownserp/tokens.json
+  Revoked: 2027-01-15T08:00:00Z
+
+===== 80 columns =====
+Would remove the token ci.
+  Id: 1a2b3c4d
+  Status: revoked
+  File: /home/sam/.config/ownserp/tokens.json
+
+===== 40 columns =====
+Would remove the token ci.
+  Id: 1a2b3c4d
+  Status: revoked
+  File: /home/sam/.config/ownserp/tokens.json
+
+===== 80 columns =====
+Removed the token ci.
+  Id: 1a2b3c4d
+  Status: revoked
+  File: /home/sam/.config/ownserp/tokens.json
+  Next: a running server refuses it within about one second once it can read the
+      store. ownserp doctor and /metrics show when it cannot.
+
+===== 40 columns =====
+Removed the token ci.
+  Id: 1a2b3c4d
+  Status: revoked
+  File: /home/sam/.config/ownserp/tokens.json
+  Next: a running server refuses it
+      within about one second once it
+      can read the store. ownserp doctor
+      and /metrics show when it cannot.

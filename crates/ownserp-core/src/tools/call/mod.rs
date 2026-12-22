@@ -96,38 +96,53 @@ impl std::fmt::Debug for ToolContext {
 
 /// Runs one tool by name; a failure comes back as a structured error result.
 pub async fn call(
-    ctx: &ToolContext,
+    context: &ToolContext,
     tool_name: &str,
-    arguments: Option<&Map<String, Value>>,
+    given: Option<&Map<String, Value>>,
     cancellation: &CancellationToken,
 ) -> CallToolResult {
-    let stripped = without_run_once_key(arguments);
-    let arguments = stripped.as_ref().or(arguments);
-    match dispatch(ctx, tool_name, arguments, cancellation).await {
+    let stripped = without_run_once_key(given);
+    let arguments = stripped.as_ref().or(given);
+    match dispatch(context, tool_name, arguments, cancellation).await {
         Ok(result) => result,
         Err(error) => {
-            if is_own_fault(&error) {
-                tracing::error!(
-                    tool = %text::tool_label(tool_name),
-                    code = error.code(),
-                    causes = ?error.causes(),
-                    "tool call failed"
-                );
-            } else {
-                tracing::warn!(
-                    tool = %text::tool_label(tool_name),
-                    code = error.code(),
-                    causes = ?error.causes(),
-                    "tool call failed"
-                );
-            }
-            let mut body = error_body(tool_name, arguments, &error);
+            log_failure(tool_name, &error);
+            let mut body = error_body(tool_name, given, &error);
             recovery::drop_refused_calls(&mut body, tool_name, |tool| {
-                specs::find(tool).is_some_and(|spec| specs::enabled(spec, &ctx.settings))
+                specs::find(tool).is_some_and(|spec| specs::enabled(spec, &context.settings))
             });
             CallToolResult::structured_error(body)
         }
     }
+}
+
+fn log_failure(tool_name: &str, error: &Error) {
+    if is_own_fault(error) {
+        log_own_fault(tool_name, error);
+    } else if crate::audit::prints_its_own_failures() {
+        tracing::debug!(
+            tool = %text::tool_label(tool_name),
+            code = error.code(),
+            causes = ?error.causes(),
+            "tool call failed"
+        );
+    } else {
+        tracing::warn!(
+            tool = %text::tool_label(tool_name),
+            code = error.code(),
+            causes = ?error.causes(),
+            "tool call failed"
+        );
+    }
+}
+
+fn log_own_fault(tool_name: &str, error: &Error) {
+    tracing::error!(
+        tool = %text::tool_label(tool_name),
+        code = error.code(),
+        causes = ?error.causes(),
+        "tool call failed"
+    );
 }
 
 fn is_own_fault(error: &Error) -> bool {
@@ -136,14 +151,15 @@ fn is_own_fault(error: &Error) -> bool {
 
 pub(crate) fn error_body(
     tool_name: &str,
-    arguments: Option<&Map<String, Value>>,
+    given: Option<&Map<String, Value>>,
     error: &Error,
 ) -> Value {
     let mut body = error.to_json();
+    let stripped = without_run_once_key(given);
     let next_calls = specs::find(tool_name)
         .map(|spec| {
-            let mut calls = recovery::next_calls(spec, arguments, error);
-            calls.extend(recovery::retry_call(spec, arguments, error));
+            let mut calls = recovery::next_calls(spec, stripped.as_ref().or(given), error);
+            calls.extend(recovery::retry_call(spec, given, error));
             calls
         })
         .unwrap_or_default();
@@ -164,7 +180,7 @@ pub(crate) fn error_body(
 }
 
 async fn dispatch(
-    ctx: &ToolContext,
+    context: &ToolContext,
     tool_name: &str,
     arguments: Option<&Map<String, Value>>,
     cancellation: &CancellationToken,
@@ -174,16 +190,16 @@ async fn dispatch(
             name: text::tool_label(tool_name),
         });
     };
-    if let Some(switch) = ctx.settings.disabled_by(spec.name, specs::switch(spec)) {
+    if let Some(switch) = context.settings.disabled_by(spec.name, specs::switch(spec)) {
         return Err(Error::ToolDisabled {
             name: tool_name.to_owned(),
             switch,
         });
     }
     check_spec_arguments(spec, arguments)?;
-    record::check_caller_day(ctx, spec.name, arguments).await?;
-    let deadline = Instant::now().checked_add(spec.call_deadline(&ctx.settings));
-    require_key_for(ctx, spec)?;
+    record::check_caller_day(context, spec.name, arguments).await?;
+    let deadline = Instant::now().checked_add(spec.call_deadline(&context.settings));
+    require_key_for(context, spec)?;
     match spec.kind {
         ToolKind::Search => {
             let endpoint = spec.endpoint.ok_or_else(|| {
@@ -194,24 +210,37 @@ async fn dispatch(
             } else {
                 SearchArgs::from(parse::<PlainSearchArgs>(arguments)?)
             };
-            search::search_from_args(ctx, endpoint, args, deadline, cancellation).await
+            search::search_from_args(context, endpoint, args, deadline, cancellation).await
         }
         ToolKind::Autocomplete => {
             let args = SearchArgs::from(parse::<AutocompleteArgs>(arguments)?);
-            search::search_from_args(ctx, Endpoint::Autocomplete, args, deadline, cancellation)
-                .await
+            search::search_from_args(
+                context,
+                Endpoint::Autocomplete,
+                args,
+                deadline,
+                cancellation,
+            )
+            .await
         }
-        ToolKind::Reviews => search::reviews(ctx, parse(arguments)?, cancellation).await,
-        ToolKind::Lens => search::lens(ctx, parse(arguments)?, cancellation).await,
-        ToolKind::Scrape => pages::scrape(ctx, parse(arguments)?, cancellation).await,
-        ToolKind::Locations => pages::locations(ctx, parse(arguments)?, cancellation).await,
-        ToolKind::Resolve => pages::resolve(ctx, parse(arguments)?, cancellation).await,
-        ToolKind::Batch => batch::batch(ctx, parse(arguments)?, cancellation).await,
+        ToolKind::Reviews => search::reviews(context, parse(arguments)?, cancellation).await,
+        ToolKind::Lens => search::lens(context, parse(arguments)?, cancellation).await,
+        ToolKind::Scrape => pages::scrape(context, parse(arguments)?, cancellation).await,
+        ToolKind::Locations => pages::locations(context, parse(arguments)?, cancellation).await,
+        ToolKind::Resolve => pages::resolve(context, parse(arguments)?, cancellation).await,
+        ToolKind::Batch => batch::batch(context, parse(arguments)?, cancellation).await,
         ToolKind::Research => {
-            research::research(ctx, parse(arguments)?, arguments, deadline, cancellation).await
+            research::research(
+                context,
+                parse(arguments)?,
+                arguments,
+                deadline,
+                cancellation,
+            )
+            .await
         }
-        ToolKind::Status => account::status(ctx, parse(arguments)?, cancellation).await,
-        ToolKind::Usage => account::usage(ctx, parse(arguments)?, cancellation).await,
+        ToolKind::Status => account::status(context, parse(arguments)?, cancellation).await,
+        ToolKind::Usage => account::usage(context, parse(arguments)?, cancellation).await,
     }
 }
 
@@ -279,9 +308,10 @@ fn check_spec_arguments(
     Ok(())
 }
 
-pub(super) fn sub_call_refusal(ctx: &ToolContext, tool: &str) -> Option<Error> {
+pub(super) fn sub_call_refusal(context: &ToolContext, tool: &str) -> Option<Error> {
     let disabled = specs::find(tool).and_then(|spec| {
-        ctx.settings
+        context
+            .settings
             .disabled_by(spec.name, specs::switch(spec))
             .map(|switch| Error::ToolDisabled {
                 name: tool.to_owned(),
@@ -291,9 +321,9 @@ pub(super) fn sub_call_refusal(ctx: &ToolContext, tool: &str) -> Option<Error> {
     disabled.or_else(|| crate::caller_policy::scoped_tool_refusal(tool))
 }
 
-fn require_key_for(ctx: &ToolContext, spec: &specs::ToolSpec) -> Result<()> {
+fn require_key_for(context: &ToolContext, spec: &specs::ToolSpec) -> Result<()> {
     if spec.requires_api_key() {
-        ctx.settings.require_api_key()?;
+        context.settings.require_api_key()?;
     }
     Ok(())
 }
@@ -373,6 +403,24 @@ mod tests {
         );
     }
 
+    #[test]
+    fn the_suggested_retry_keeps_its_run_once_key_and_a_changed_call_drops_it() {
+        let arguments = serde_json::json!({"q": "cats", "num": 50, "runOnceKey": "retry-key-0001"});
+        let limited = Error::RateLimited {
+            message: String::new(),
+        };
+        let body = error_body("images", arguments.as_object(), &limited);
+        let retry = retry_entry(&body).expect("a rate limit carries a retry");
+        assert_eq!(retry.get("arguments"), Some(&arguments));
+        let refused = Error::budget(crate::error::BudgetCause::Spent, "2 credits");
+        let body = error_body("images", arguments.as_object(), &refused);
+        let changed = body
+            .pointer("/nextCalls/1/arguments")
+            .expect("a cheaper call");
+        assert_eq!(changed["num"], 10, "{body}");
+        assert!(changed.get("runOnceKey").is_none(), "{body}");
+    }
+
     #[tokio::test(flavor = "current_thread")]
     async fn a_held_ledger_lock_does_not_stall_the_async_thread() {
         let scratch = ScratchDir::new("reserve");
@@ -443,13 +491,13 @@ mod tests {
     }
 
     async fn two_concurrent_searches(
-        ctx: &ToolContext,
+        context: &ToolContext,
         arguments: &Map<String, Value>,
     ) -> (CallToolResult, CallToolResult) {
         let (first_cancel, second_cancel) = (CancellationToken::new(), CancellationToken::new());
         tokio::join!(
-            call(ctx, "search", Some(arguments), &first_cancel),
-            call(ctx, "search", Some(arguments), &second_cancel),
+            call(context, "search", Some(arguments), &first_cancel),
+            call(context, "search", Some(arguments), &second_cancel),
         )
     }
 
@@ -457,13 +505,13 @@ mod tests {
     async fn identical_concurrent_searches_make_one_upstream_request() {
         for cache_ttl_secs in [0, 60] {
             let server = slow_upstream(200).await;
-            let (ctx, _scratch) = keyed_context(
+            let (context, _scratch) = keyed_context(
                 &format!("shared-{cache_ttl_secs}"),
                 &server.uri(),
                 cache_ttl_secs,
             );
             let arguments = same_words();
-            let (first, second) = two_concurrent_searches(&ctx, &arguments).await;
+            let (first, second) = two_concurrent_searches(&context, &arguments).await;
             assert_ne!(first.is_error, Some(true), "ttl {cache_ttl_secs}");
             assert_ne!(second.is_error, Some(true), "ttl {cache_ttl_secs}");
             let requests = server.received_requests().await.expect("recording");
@@ -476,11 +524,15 @@ mod tests {
                 1,
                 "exactly one caller waits on the other"
             );
-            let totals = ctx.ledger.totals().expect("totals");
+            let totals = context.ledger.totals().expect("totals");
             assert_eq!(totals.credits, 1, "ttl {cache_ttl_secs}");
             assert_eq!(totals.cache_hits, 1, "ttl {cache_ttl_secs}");
             if cache_ttl_secs == 0 {
-                assert_eq!(ctx.cache.usage().0, 0, "a disabled cache must stay empty");
+                assert_eq!(
+                    context.cache.usage().0,
+                    0,
+                    "a disabled cache must stay empty"
+                );
             }
         }
     }
@@ -488,17 +540,17 @@ mod tests {
     #[tokio::test]
     async fn one_caller_never_reads_the_cached_or_shared_answer_of_another() {
         let server = slow_upstream(200).await;
-        let (ctx, _scratch) = keyed_context("per-caller-cache", &server.uri(), 60);
+        let (context, _scratch) = keyed_context("per-caller-cache", &server.uri(), 60);
         let policy = Arc::new(crate::caller_policy::CallerPolicy::default());
         let arguments = same_words();
         let search_as = |caller: &'static str| {
-            let (ctx, policy, arguments) = (&ctx, &policy, &arguments);
+            let (context, policy, arguments) = (&context, &policy, &arguments);
             async move {
                 let cancellation = CancellationToken::new();
                 crate::caller_policy::acting_for(
                     policy,
                     Some(caller),
-                    call(ctx, "search", Some(arguments), &cancellation),
+                    call(context, "search", Some(arguments), &cancellation),
                 )
                 .await
             }
@@ -509,15 +561,15 @@ mod tests {
         assert!(served_from_cache(&again), "{again:?}");
         let requests = server.received_requests().await.expect("recording");
         assert_eq!(requests.len(), 2);
-        assert_eq!(ctx.ledger.totals().expect("totals").credits, 2);
+        assert_eq!(context.ledger.totals().expect("totals").credits, 2);
     }
 
     #[tokio::test]
     async fn a_waiter_makes_its_own_call_when_the_first_call_fails() {
         let server = slow_upstream(400).await;
-        let (ctx, _scratch) = keyed_context("fallback", &server.uri(), 60);
+        let (context, _scratch) = keyed_context("fallback", &server.uri(), 60);
         let arguments = same_words();
-        let (first, second) = two_concurrent_searches(&ctx, &arguments).await;
+        let (first, second) = two_concurrent_searches(&context, &arguments).await;
         assert_eq!(first.is_error, Some(true));
         assert_eq!(second.is_error, Some(true));
         let requests = server.received_requests().await.expect("recording");
@@ -527,11 +579,11 @@ mod tests {
     #[tokio::test]
     async fn a_cancelled_waiter_returns_at_once_while_the_first_call_finishes() {
         let server = slow_upstream(200).await;
-        let (ctx, _scratch) = keyed_context("cancelled-waiter", &server.uri(), 0);
+        let (context, _scratch) = keyed_context("cancelled-waiter", &server.uri(), 0);
         let arguments = same_words();
         let waiter_cancel = CancellationToken::new();
         let leader_cancel = CancellationToken::new();
-        let leader = call(&ctx, "search", Some(&arguments), &leader_cancel);
+        let leader = call(&context, "search", Some(&arguments), &leader_cancel);
         let waiter = async {
             tokio::task::yield_now().await;
             let started = std::time::Instant::now();
@@ -540,7 +592,7 @@ mod tests {
                 tokio::time::sleep(std::time::Duration::from_millis(20)).await;
                 cancel.cancel();
             });
-            let result = call(&ctx, "search", Some(&arguments), &waiter_cancel).await;
+            let result = call(&context, "search", Some(&arguments), &waiter_cancel).await;
             (result, started.elapsed())
         };
         let (first, (second, waited)) = tokio::join!(leader, waiter);
@@ -563,7 +615,7 @@ mod tests {
     #[tokio::test]
     async fn a_cancelled_leader_hands_over_to_one_waiter_instead_of_all_of_them() {
         let server = slow_upstream(200).await;
-        let (ctx, _scratch) = keyed_context("re-elect", &server.uri(), 0);
+        let (context, _scratch) = keyed_context("re-elect", &server.uri(), 0);
         let arguments = same_words();
         let leader_cancel = CancellationToken::new();
         let signal = leader_cancel.clone();
@@ -571,15 +623,15 @@ mod tests {
             tokio::time::sleep(std::time::Duration::from_millis(50)).await;
             signal.cancel();
         });
-        let leader = call(&ctx, "search", Some(&arguments), &leader_cancel);
+        let leader = call(&context, "search", Some(&arguments), &leader_cancel);
         let waiters = async {
             tokio::task::yield_now().await;
             let tokens: Vec<CancellationToken> = (0..4).map(|_| CancellationToken::new()).collect();
             let (first, second, third, fourth) = tokio::join!(
-                call(&ctx, "search", Some(&arguments), &tokens[0]),
-                call(&ctx, "search", Some(&arguments), &tokens[1]),
-                call(&ctx, "search", Some(&arguments), &tokens[2]),
-                call(&ctx, "search", Some(&arguments), &tokens[3]),
+                call(&context, "search", Some(&arguments), &tokens[0]),
+                call(&context, "search", Some(&arguments), &tokens[1]),
+                call(&context, "search", Some(&arguments), &tokens[2]),
+                call(&context, "search", Some(&arguments), &tokens[3]),
             );
             vec![first, second, third, fourth]
         };
@@ -645,10 +697,16 @@ mod tests {
     }
 
     async fn searches_sent_for_two_calls(label: &str, server: &wiremock::MockServer) -> usize {
-        let (ctx, _scratch) = keyed_context(label, &server.uri(), 60);
+        let (context, _scratch) = keyed_context(label, &server.uri(), 60);
         let arguments = same_words();
         for _ in 0..2 {
-            let result = call(&ctx, "search", Some(&arguments), &CancellationToken::new()).await;
+            let result = call(
+                &context,
+                "search",
+                Some(&arguments),
+                &CancellationToken::new(),
+            )
+            .await;
             assert_ne!(result.is_error, Some(true), "{result:?}");
         }
         let requests = server.received_requests().await.expect("recording");
@@ -692,9 +750,9 @@ mod tests {
             .and_then(Value::as_str)
     }
 
-    async fn call_once(ctx: &ToolContext, tool: &str, arguments: Value) -> CallToolResult {
+    async fn call_once(context: &ToolContext, tool: &str, arguments: Value) -> CallToolResult {
         let arguments = arguments.as_object().cloned().expect("object");
-        call(ctx, tool, Some(&arguments), &CancellationToken::new()).await
+        call(context, tool, Some(&arguments), &CancellationToken::new()).await
     }
 
     fn batch_context(
@@ -719,23 +777,23 @@ mod tests {
     #[tokio::test]
     async fn a_keyless_batch_is_refused_before_any_request() {
         let server = wiremock::MockServer::start().await;
-        let (ctx, _scratch) = batch_context("keyless-batch", &server.uri(), &[]);
-        let result = call_once(&ctx, "batch", two_queries()).await;
+        let (context, _scratch) = batch_context("keyless-batch", &server.uri(), &[]);
+        let result = call_once(&context, "batch", two_queries()).await;
         assert_eq!(error_code(&result), Some("ownserp.auth_missing"));
         let requests = server.received_requests().await.expect("recording");
         assert!(requests.is_empty(), "{requests:?}");
-        assert_eq!(ctx.ledger.pending(), 0);
+        assert_eq!(context.ledger.pending(), 0);
     }
 
     #[tokio::test]
     async fn a_keyless_call_with_bad_arguments_names_the_arguments_before_the_key() {
         let server = wiremock::MockServer::start().await;
-        let (ctx, _scratch) = batch_context("keyless-bad-args", &server.uri(), &[]);
-        let wrong_type = call_once(&ctx, "search", serde_json::json!({"q": 5})).await;
+        let (context, _scratch) = batch_context("keyless-bad-args", &server.uri(), &[]);
+        let wrong_type = call_once(&context, "search", serde_json::json!({"q": 5})).await;
         assert_eq!(error_code(&wrong_type), Some("ownserp.bad_request"));
-        let unknown = call_once(&ctx, "search", serde_json::json!({"query": "rust"})).await;
+        let unknown = call_once(&context, "search", serde_json::json!({"query": "rust"})).await;
         assert_eq!(error_code(&unknown), Some("ownserp.bad_request"));
-        let valid = call_once(&ctx, "search", serde_json::json!({"q": "rust"})).await;
+        let valid = call_once(&context, "search", serde_json::json!({"q": "rust"})).await;
         assert_eq!(error_code(&valid), Some("ownserp.auth_missing"));
         for (tool, arguments) in [
             ("scrape", serde_json::json!({"url": "not a url"})),
@@ -753,7 +811,7 @@ mod tests {
                 serde_json::json!({"links": ["https://example.org/page"]}),
             ),
         ] {
-            let refused = call_once(&ctx, tool, arguments).await;
+            let refused = call_once(&context, tool, arguments).await;
             assert_eq!(
                 error_code(&refused),
                 Some("ownserp.bad_request"),
@@ -761,14 +819,15 @@ mod tests {
             );
         }
         let valid_page = call_once(
-            &ctx,
+            &context,
             "scrape",
             serde_json::json!({"url": "https://example.org"}),
         )
         .await;
         assert_eq!(error_code(&valid_page), Some("ownserp.auth_missing"));
         for spec in specs::SPECS {
-            let unknown = call_once(&ctx, spec.name, serde_json::json!({"notAnArgument": 1})).await;
+            let unknown =
+                call_once(&context, spec.name, serde_json::json!({"notAnArgument": 1})).await;
             assert_eq!(
                 error_code(&unknown),
                 Some("ownserp.bad_request"),
@@ -797,29 +856,29 @@ mod tests {
             {"organic": [], "credits": 1}
         ]))
         .await;
-        let (ctx, _scratch) = batch_context(
+        let (context, _scratch) = batch_context(
             "batch-billing",
             &server.uri(),
             &[("SERPER_API_KEY", "test-key")],
         );
-        let result = call_once(&ctx, "batch", two_queries()).await;
+        let result = call_once(&context, "batch", two_queries()).await;
         assert_ne!(result.is_error, Some(true), "{result:?}");
-        let totals = ctx.ledger.totals().expect("totals");
+        let totals = context.ledger.totals().expect("totals");
         assert_eq!((totals.calls, totals.credits), (1, 2));
-        assert_eq!(ctx.ledger.pending(), 0);
+        assert_eq!(context.ledger.pending(), 0);
     }
 
     #[tokio::test]
     async fn a_batch_answer_that_is_not_an_array_is_booked_once_at_the_estimate() {
         let server = batch_upstream(serde_json::json!({"organic": []})).await;
-        let (ctx, _scratch) = batch_context(
+        let (context, _scratch) = batch_context(
             "batch-not-array",
             &server.uri(),
             &[("SERPER_API_KEY", "test-key")],
         );
-        let result = call_once(&ctx, "batch", two_queries()).await;
+        let result = call_once(&context, "batch", two_queries()).await;
         assert_eq!(error_code(&result), Some("ownserp.upstream_failed"));
-        let ledger = std::fs::read_to_string(ctx.ledger.path()).expect("ledger");
+        let ledger = std::fs::read_to_string(context.ledger.path()).expect("ledger");
         let rows: Vec<Value> = ledger
             .lines()
             .map(|line| serde_json::from_str(line).expect("row"))
@@ -828,16 +887,16 @@ mod tests {
         assert_eq!(rows[0]["status"], "error:ownserp.upstream_failed");
         assert_eq!(rows[0]["credits_estimated"], 2);
         assert!(rows[0]["credits_actual"].is_null(), "{ledger}");
-        assert_eq!(ctx.ledger.totals().expect("totals").credits, 2);
-        assert_eq!(ctx.ledger.pending(), 0);
+        assert_eq!(context.ledger.totals().expect("totals").credits, 2);
+        assert_eq!(context.ledger.pending(), 0);
     }
 
     #[tokio::test]
     async fn autocomplete_refuses_a_time_window_before_any_request() {
         let server = wiremock::MockServer::start().await;
-        let (ctx, _scratch) = keyed_context("autocomplete-tbs", &server.uri(), 0);
+        let (context, _scratch) = keyed_context("autocomplete-tbs", &server.uri(), 0);
         let arguments = serde_json::json!({"q": "appl", "tbs": "all"});
-        let result = call_once(&ctx, "autocomplete", arguments).await;
+        let result = call_once(&context, "autocomplete", arguments).await;
         assert_eq!(error_code(&result), Some("ownserp.bad_request"));
         let requests = server.received_requests().await.expect("recording");
         assert!(requests.is_empty(), "{requests:?}");
@@ -857,7 +916,7 @@ mod tests {
                 .mount(&server)
                 .await;
         }
-        let (ctx, _scratch) = keyed_context("free-failure", &server.uri(), 0);
+        let (context, _scratch) = keyed_context("free-failure", &server.uri(), 0);
         let calls = [
             (
                 "resolve",
@@ -868,10 +927,10 @@ mod tests {
         ];
         for (tool, arguments) in calls {
             let arguments = arguments.as_object().cloned().expect("object");
-            let result = call(&ctx, tool, Some(&arguments), &CancellationToken::new()).await;
+            let result = call(&context, tool, Some(&arguments), &CancellationToken::new()).await;
             assert_eq!(result.is_error, Some(true), "{tool}");
         }
-        let ledger = std::fs::read_to_string(ctx.ledger.path()).expect("ledger");
+        let ledger = std::fs::read_to_string(context.ledger.path()).expect("ledger");
         for tool in ["resolve", "locations", "status"] {
             assert!(
                 ledger.contains(&format!("\"tool\":\"{tool}\"")),

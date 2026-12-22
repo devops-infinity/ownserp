@@ -1,0 +1,44 @@
+---
+source: crates/ownserp/src/results.rs
+expression: shown
+---
+===== 80 columns =====
+Title:      Release notes
+Address:    https://example.org/notes
+Site:       Example
+Published:  2026-11-02
+Language:   en
+Cost:       2 credits ($0.0020)
+
+# Release notes
+
+The scheduler now wakes one worker at a time, which saves power on small
+machines.
+
+```
+let x = 1;
+```
+
+Read on:
+  ownserp scrape https://example.org/notes --offset 20000
+
+===== 40 columns =====
+Title:      Release notes
+Address:    https://example.org/notes
+Site:       Example
+Published:  2026-11-02
+Language:   en
+Cost:       2 credits ($0.0020)
+
+# Release notes
+
+The scheduler now wakes one worker at a
+time, which saves power on small
+machines.
+
+```
+let x = 1;
+```
+
+Read on:
+  ownserp scrape https://example.org/notes --offset 20000

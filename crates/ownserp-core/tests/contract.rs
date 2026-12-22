@@ -14,7 +14,7 @@ mod tool_calls;
 use ownserp_core::{AnswerBox, KnowledgeGraph, OrganicItem, PeopleAlsoAsk};
 use serde_json::{Value, json};
 use tool_calls::{
-    call, context, error_code, error_message, fixture, mount, note_text, note_with_code, serve,
+    call, error_code, error_message, fixture, mount, note_text, note_with_code, serve, tool_context,
 };
 use wiremock::matchers::{method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
@@ -56,8 +56,8 @@ async fn search_returns_a_typed_envelope_with_cost() {
         .expect(1)
         .mount(&server)
         .await;
-    let ctx = context("search", &server.uri(), 0);
-    let value = call(&ctx, "search", json!({"q": "apple inc", "num": 10})).await;
+    let context = tool_context("search", &server.uri(), 0);
+    let value = call(&context, "search", json!({"q": "apple inc", "num": 10})).await;
     assert_eq!(value.get("isError"), Some(&Value::Bool(false)));
     let body = value.get("structuredContent").expect("structured content");
     assert_eq!(
@@ -97,9 +97,9 @@ async fn minimal_preset_drops_snippets_and_sections() {
         ResponseTemplate::new(200).set_body_json(fixture()),
     )
     .await;
-    let ctx = context("minimal", &server.uri(), 0);
+    let context = tool_context("minimal", &server.uri(), 0);
     let value = call(
-        &ctx,
+        &context,
         "search",
         json!({"q": "apple inc", "fields": "minimal"}),
     )
@@ -119,8 +119,8 @@ async fn unknown_arguments_are_rejected_before_any_request() {
         .expect(0)
         .mount(&server)
         .await;
-    let ctx = context("unknown", &server.uri(), 0);
-    let value = call(&ctx, "search", json!({"q": "apple inc", "bogus": true})).await;
+    let context = tool_context("unknown", &server.uri(), 0);
+    let value = call(&context, "search", json!({"q": "apple inc", "bogus": true})).await;
     assert_eq!(value.get("isError"), Some(&Value::Bool(true)));
     assert_eq!(error_code(&value), Some("ownserp.bad_request"));
     let message = value
@@ -144,8 +144,8 @@ async fn upstream_auth_failure_maps_to_a_stable_error_code() {
         ResponseTemplate::new(401).set_body_json(json!({"message": "Unauthorized"})),
     )
     .await;
-    let ctx = context("auth", &server.uri(), 0);
-    let value = call(&ctx, "search", json!({"q": "apple inc"})).await;
+    let context = tool_context("auth", &server.uri(), 0);
+    let value = call(&context, "search", json!({"q": "apple inc"})).await;
     assert_eq!(error_code(&value), Some("ownserp.auth_failed"));
     let message = error_message(&value);
     assert!(message.contains("401"));
@@ -159,12 +159,12 @@ async fn every_call_lands_in_the_ledger_chain() {
         ResponseTemplate::new(200).set_body_json(fixture()),
     )
     .await;
-    let ctx = context("ledger", &server.uri(), 0);
-    call(&ctx, "search", json!({"q": "apple inc"})).await;
-    let path = ctx.ledger().path().to_owned();
+    let context = tool_context("ledger", &server.uri(), 0);
+    call(&context, "search", json!({"q": "apple inc"})).await;
+    let path = context.ledger().path().to_owned();
     let rows = ownserp_core::verify(&path).expect("chain verifies");
     assert_eq!(rows, 1);
-    let totals = ctx.ledger().totals().expect("totals");
+    let totals = context.ledger().totals().expect("totals");
     assert_eq!(totals.calls, 1);
     assert_eq!(totals.credits, 1);
     assert_eq!(
@@ -182,9 +182,9 @@ async fn a_cache_hit_costs_nothing_and_says_so() {
         .expect(1)
         .mount(&server)
         .await;
-    let ctx = context("cache", &server.uri(), 60);
-    let first = call(&ctx, "search", json!({"q": "apple inc"})).await;
-    let second = call(&ctx, "search", json!({"q": "apple inc"})).await;
+    let context = tool_context("cache", &server.uri(), 60);
+    let first = call(&context, "search", json!({"q": "apple inc"})).await;
+    let second = call(&context, "search", json!({"q": "apple inc"})).await;
     assert_eq!(
         first
             .pointer("/structuredContent/cost/credits")
@@ -203,7 +203,7 @@ async fn a_cache_hit_costs_nothing_and_says_so() {
             .and_then(Value::as_bool),
         Some(true)
     );
-    let totals = ctx.ledger().totals().expect("totals");
+    let totals = context.ledger().totals().expect("totals");
     assert_eq!(totals.cache_hits, 1);
     assert_eq!(totals.credits, 1);
 }
@@ -220,11 +220,11 @@ async fn a_reported_credit_count_is_not_charged_again_on_a_cache_hit() {
         .expect(1)
         .mount(&server)
         .await;
-    let ctx = context("cache-credits", &server.uri(), 60);
+    let context = tool_context("cache-credits", &server.uri(), 60);
     for _ in 0..2 {
-        call(&ctx, "search", json!({"q": "apple inc"})).await;
+        call(&context, "search", json!({"q": "apple inc"})).await;
     }
-    let totals = ctx.ledger().totals().expect("totals");
+    let totals = context.ledger().totals().expect("totals");
     assert_eq!(totals.cache_hits, 1);
     assert_eq!(totals.credits, 2);
 }
@@ -245,8 +245,8 @@ async fn locations_are_free_and_unauthenticated() {
         ])),
     )
     .await;
-    let ctx = context("locations", &server.uri(), 0);
-    let value = call(&ctx, "locations", json!({"q": "dhaka"})).await;
+    let context = tool_context("locations", &server.uri(), 0);
+    let value = call(&context, "locations", json!({"q": "dhaka"})).await;
     assert_eq!(value.get("isError"), Some(&Value::Bool(false)));
     let body = value.get("structuredContent").expect("structured content");
     assert_eq!(
@@ -286,8 +286,8 @@ async fn a_search_answers_with_the_destination_links_by_default() {
         })),
     )
     .await;
-    let ctx = context("auto-resolve", &server.uri(), 0);
-    let value = call(&ctx, "search", json!({"q": "apple"})).await;
+    let context = tool_context("auto-resolve", &server.uri(), 0);
+    let value = call(&context, "search", json!({"q": "apple"})).await;
     assert_eq!(value.get("isError"), Some(&Value::Bool(false)));
     let body = value.get("structuredContent").expect("structured content");
     assert_eq!(
@@ -313,8 +313,13 @@ async fn a_search_leaves_the_redirects_when_resolution_is_off() {
         })),
     )
     .await;
-    let ctx = context("auto-resolve-off", &server.uri(), 0);
-    let value = call(&ctx, "search", json!({"q": "apple", "resolveLinks": false})).await;
+    let context = tool_context("auto-resolve-off", &server.uri(), 0);
+    let value = call(
+        &context,
+        "search",
+        json!({"q": "apple", "resolveLinks": false}),
+    )
+    .await;
     let body = value.get("structuredContent").expect("structured content");
     assert_eq!(
         body.pointer("/results/0/link").and_then(Value::as_str),
@@ -336,9 +341,9 @@ async fn resolve_turns_google_links_into_destinations_for_free() {
         })),
     )
     .await;
-    let ctx = context("resolve", &server.uri(), 0);
+    let context = tool_context("resolve", &server.uri(), 0);
     let value = call(
-        &ctx,
+        &context,
         "resolve",
         json!({"links": [
             "https://www.google.com/goto?url=CAESa",
@@ -374,8 +379,8 @@ async fn the_reviews_tool_requires_exactly_one_identifier() {
         .expect(0)
         .mount(&server)
         .await;
-    let ctx = context("reviews", &server.uri(), 0);
-    let value = call(&ctx, "reviews", json!({"cid": "123", "fid": "456"})).await;
+    let context = tool_context("reviews", &server.uri(), 0);
+    let value = call(&context, "reviews", json!({"cid": "123", "fid": "456"})).await;
     assert_eq!(error_code(&value), Some("ownserp.bad_request"));
 }
 
@@ -450,8 +455,8 @@ async fn every_search_family_tool_projects_its_own_section() {
             ResponseTemplate::new(200).set_body_json(body),
         )
         .await;
-        let ctx = context(&format!("family{tool}"), &server.uri(), 0);
-        let value = call(&ctx, tool, args).await;
+        let context = tool_context(&format!("family{tool}"), &server.uri(), 0);
+        let value = call(&context, tool, args).await;
         assert_eq!(
             value.get("isError"),
             Some(&Value::Bool(false)),
@@ -486,8 +491,8 @@ async fn a_raised_result_count_is_named_in_a_note() {
         ResponseTemplate::new(200).set_body_json(organic_page(3)),
     )
     .await;
-    let ctx = context("note-adjusted", &server.uri(), 0);
-    let value = call(&ctx, "search", json!({"q": "apple", "num": 5})).await;
+    let context = tool_context("note-adjusted", &server.uri(), 0);
+    let value = call(&context, "search", json!({"q": "apple", "num": 5})).await;
     let note = note_with_code(&value, "input_adjusted").expect("an input_adjusted note");
     let message = note_text(note, "message");
     assert!(
@@ -513,8 +518,13 @@ async fn a_full_page_names_the_next_page_and_its_price() {
         ResponseTemplate::new(200).set_body_json(organic_page(10)),
     )
     .await;
-    let ctx = context("note-next-page", &server.uri(), 0);
-    let full = call(&ctx, "search", json!({"q": "apple", "resolveLinks": false})).await;
+    let context = tool_context("note-next-page", &server.uri(), 0);
+    let full = call(
+        &context,
+        "search",
+        json!({"q": "apple", "resolveLinks": false}),
+    )
+    .await;
     let note = note_with_code(&full, "next_page").expect("a next_page note");
     let next_step = note_text(note, "nextStep");
     assert!(next_step.contains("page 2"), "{next_step}");
@@ -526,8 +536,13 @@ async fn a_full_page_names_the_next_page_and_its_price() {
         ResponseTemplate::new(200).set_body_json(organic_page(4)),
     )
     .await;
-    let ctx = context("note-short-page", &short.uri(), 0);
-    let partial = call(&ctx, "search", json!({"q": "apple", "resolveLinks": false})).await;
+    let context = tool_context("note-short-page", &short.uri(), 0);
+    let partial = call(
+        &context,
+        "search",
+        json!({"q": "apple", "resolveLinks": false}),
+    )
+    .await;
     assert!(note_with_code(&partial, "next_page").is_none(), "{partial}");
 }
 
@@ -539,9 +554,9 @@ async fn a_shaped_query_reaches_serper_as_one_operator_string() {
         ResponseTemplate::new(200).set_body_json(json!({"news": []})),
     )
     .await;
-    let ctx = context("query-shaping", &server.uri(), 0);
+    let context = tool_context("query-shaping", &server.uri(), 0);
     let value = call(
-        &ctx,
+        &context,
         "news",
         json!({
             "q": "rate cut",
@@ -559,7 +574,7 @@ async fn a_shaped_query_reaches_serper_as_one_operator_string() {
         "rate cut \"central bank\" site:reuters.com after:2026-01-01"
     );
 
-    let refused = call(&ctx, "news", json!({"q": "x", "filetypes": ["exe"]})).await;
+    let refused = call(&context, "news", json!({"q": "x", "filetypes": ["exe"]})).await;
     assert_eq!(error_code(&refused), Some("ownserp.bad_request"));
 }
 
@@ -576,8 +591,13 @@ async fn places_maps_and_shopping_refuse_a_query_shaping_argument_before_any_req
             ResponseTemplate::new(200).set_body_json(json!({})),
         )
         .await;
-        let ctx = context(&format!("plain{tool}"), &server.uri(), 0);
-        let refused = call(&ctx, tool, json!({"q": "coffee", "sites": ["example.com"]})).await;
+        let context = tool_context(&format!("plain{tool}"), &server.uri(), 0);
+        let refused = call(
+            &context,
+            tool,
+            json!({"q": "coffee", "sites": ["example.com"]}),
+        )
+        .await;
         assert_eq!(
             error_code(&refused),
             Some("ownserp.bad_request"),

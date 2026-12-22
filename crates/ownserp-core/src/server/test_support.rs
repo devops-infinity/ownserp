@@ -86,6 +86,10 @@ impl McpClient {
         self.writer.write_all(line).await.expect("write");
     }
 
+    pub(crate) async fn close_input(&mut self) {
+        self.writer.shutdown().await.expect("close");
+    }
+
     pub(crate) async fn send(&mut self, message: Value) {
         let mut line = message.to_string();
         line.push('\n');

@@ -25,7 +25,7 @@ fn conflicting_transport_flags_are_refused() {
 }
 
 #[test]
-fn doctor_lists_every_row_and_every_problem_then_exits_one() {
+fn doctor_lists_every_check_and_every_problem_then_exits_one() {
     let (dir, profile) = scratch_with_profile_text(
         "doctor-problems",
         "request_timeout_secs = 0\nrate_limit_per_minute = 100001\n",
@@ -39,19 +39,24 @@ fn doctor_lists_every_row_and_every_problem_then_exits_one() {
     assert_eq!(output.status.code(), Some(1));
     let text = String::from_utf8(output.stdout).expect("utf8");
     assert!(
-        text.contains("bind: 127.0.0.1:2222 (environment, OWNSERP_BIND)"),
-        "{text}"
-    );
-    assert!(
-        text.contains("request_timeout_secs is 0; use 1 to 600"),
+        text.contains("failed: request_timeout_secs is 0\n     fix: Use 1 to 600"),
         "{text}"
     );
     assert!(text.contains("rate_limit_per_minute is 100001"), "{text}");
-    assert!(text.contains("problems: 2"), "{text}");
+    assert!(text.contains("2 problems, see below"), "{text}");
     assert!(
-        text.contains("api_key: ****-key (environment, SERPER_API_KEY)"),
+        text.lines()
+            .any(|line| line.starts_with("  ok       API key ")
+                && line.ends_with("****-key from the environment")),
         "{text}"
     );
+    assert!(
+        text.lines()
+            .last()
+            .is_some_and(|line| line.starts_with("Result: failed. ")),
+        "{text}"
+    );
+    assert!(output.stderr.is_empty(), "the verdict is printed once");
     assert!(!text.contains("abcdefgh-test-key"), "{text}");
 }
 
@@ -94,11 +99,7 @@ fn doctor_previews_the_http_refusals() {
     assert!(text.contains("reaches beyond this machine"), "{text}");
     assert!(text.contains("needs a spending cap"), "{text}");
     assert!(
-        text.contains("set the session_budget_credits profile key"),
-        "{text}"
-    );
-    assert!(
-        text.contains("http: true (flag, --http/--no-http)"),
+        text.contains("et the session_budget_credits profile key"),
         "{text}"
     );
 }
@@ -116,9 +117,11 @@ fn spend_cap_serve_refuses_an_open_bind_with_every_problem_in_one_error() {
     assert!(text.contains("needs a bearer token"), "{text}");
     assert!(text.contains("needs a spending cap"), "{text}");
     assert!(
-        text.contains("set the session_budget_credits profile key"),
+        text.contains("et the session_budget_credits profile key"),
         "{text}"
     );
+    assert!(text.starts_with("error: 1 of 2: "), "{text}");
+    assert!(text.contains("\n\nerror: 2 of 2: "), "{text}");
     assert!(
         text.contains("the per_call_credit_ceiling profile key to cap one call"),
         "{text}"
@@ -155,13 +158,13 @@ fn spend_cap_serve_on_loopback_starts_uncapped_and_warns() {
     });
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
     let mut seen = Vec::new();
-    let mut warned = false;
+    let mut was_warned = false;
     while let Some(left) = deadline.checked_duration_since(std::time::Instant::now()) {
         match receiver.recv_timeout(left) {
             Ok(line) => {
-                warned = line.contains("spending is not capped");
+                was_warned = line.contains("spending is not capped");
                 seen.push(line);
-                if warned {
+                if was_warned {
                     break;
                 }
             }
@@ -170,7 +173,7 @@ fn spend_cap_serve_on_loopback_starts_uncapped_and_warns() {
     }
     let _ = child.kill();
     let _ = child.wait();
-    assert!(warned, "{}", seen.join("\n"));
+    assert!(was_warned, "{}", seen.join("\n"));
 }
 
 #[test]
@@ -257,8 +260,8 @@ fn assert_created_token_is_shown_once_and_stored_as_a_hash(
     let listed = token(dir, profile, &["list"]);
     assert_eq!(listed.status.code(), Some(0), "{}", text_of(&listed));
     let text = String::from_utf8(listed.stdout).expect("utf8");
-    assert!(text.starts_with("ID        NAME  STATUS"), "{text}");
-    assert!(text.contains("ci    active"), "{text}");
+    assert!(text.starts_with("Name  Status  Id"), "{text}");
+    assert!(text.contains("\nci    active  "), "{text}");
     assert!(!text.contains(secret), "{text}");
 }
 
@@ -289,7 +292,7 @@ fn revoke_then_remove_the_deploy_token(
     let revoked = token(dir, profile, &["revoke", deploy_id]);
     assert_eq!(revoked.status.code(), Some(0), "{}", text_of(&revoked));
     assert!(
-        text_of(&revoked).contains("revoked token deploy"),
+        text_of(&revoked).starts_with("Revoked the token deploy."),
         "{}",
         text_of(&revoked)
     );
@@ -299,7 +302,7 @@ fn revoke_then_remove_the_deploy_token(
     let preview = token(dir, profile, &["remove", "deploy"]);
     assert_eq!(preview.status.code(), Some(2), "{}", text_of(&preview));
     assert!(
-        text_of(&preview).contains("would remove token deploy"),
+        text_of(&preview).starts_with("Would remove the token deploy."),
         "{}",
         text_of(&preview)
     );
@@ -470,6 +473,6 @@ fn doctor_lists_a_token_file_others_can_read_as_a_problem() {
     assert_eq!(output.status.code(), Some(1), "{}", text_of(&output));
     let text = String::from_utf8_lossy(&output.stdout).to_string();
     assert!(text.contains("chmod 600"), "{text}");
-    assert!(text.contains("problems: "), "{text}");
+    assert!(text.contains("Problems:\n"), "{text}");
     assert!(!text_of(&output).contains("dddddddd"), "{text}");
 }

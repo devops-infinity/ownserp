@@ -199,7 +199,11 @@ pub(crate) fn title(raw: &Value, markdown: Option<&str>) -> Option<String> {
         })
 }
 
-pub(crate) fn metadata(raw: &Value, page: Option<&Url>, with_tags: bool) -> Option<PageMetadata> {
+pub(crate) fn metadata(
+    raw: &Value,
+    page: Option<&Url>,
+    should_add_tags: bool,
+) -> Option<PageMetadata> {
     let tags = Tags::new(raw);
     let ranked = Ranked::new(raw.get("jsonld"));
     let mut published = tags.values(&PUBLISHED_KEYS);
@@ -239,7 +243,11 @@ pub(crate) fn metadata(raw: &Value, page: Option<&Url>, with_tags: bool) -> Opti
             .find_map(|address| web_address(&address, page)),
         kind: tags.first(&TYPE_KEYS).or_else(|| ranked.primary_type()),
         robots: tags.first(&ROBOTS_KEYS),
-        tags: if with_tags { all_tags(&tags) } else { None },
+        tags: if should_add_tags {
+            all_tags(&tags)
+        } else {
+            None
+        },
     };
     (found != PageMetadata::default()).then_some(found)
 }

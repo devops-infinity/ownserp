@@ -1,0 +1,53 @@
+---
+source: crates/ownserp/src/config.rs
+expression: "shown.join(\"\\n\")"
+---
+===== 80 columns =====
+Stored the API key in the OS keychain.
+  Next: restart a running server, because it reads the key when it starts. Check
+      it with:
+    ownserp doctor
+
+===== 40 columns =====
+Stored the API key in the OS keychain.
+  Next: restart a running server,
+      because it reads the key when it
+      starts. Check it with:
+    ownserp doctor
+
+===== 80 columns =====
+Stored the API key in the OS keychain.
+  Warning: SERPER_API_KEY is also set and takes precedence over the keychain, so
+      this stored key will not be used until that variable is unset.
+  Next: restart a running server, because it reads the key when it starts. Check
+      it with:
+    ownserp doctor
+
+===== 40 columns =====
+Stored the API key in the OS keychain.
+  Warning: SERPER_API_KEY is also set
+      and takes precedence over the
+      keychain, so this stored key will
+      not be used until that variable is
+      unset.
+  Next: restart a running server,
+      because it reads the key when it
+      starts. Check it with:
+    ownserp doctor
+
+===== 80 columns =====
+Removed the API key from the OS keychain.
+  Note: SERPER_API_KEY in the environment is untouched.
+
+===== 40 columns =====
+Removed the API key from the OS
+keychain.
+  Note: SERPER_API_KEY in the
+      environment is untouched.
+
+===== 80 columns =====
+There is no API key in the OS keychain, so nothing was removed.
+
+===== 40 columns =====
+There is no API key in the OS keychain,
+so nothing was removed.

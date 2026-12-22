@@ -173,12 +173,12 @@ fn query_term(raw: &str, field: &str) -> Result<String> {
 
 fn query_host(raw: &str, field: &str) -> Result<String> {
     let host = raw.trim().trim_start_matches('.').to_ascii_lowercase();
-    let valid = !host.is_empty()
+    let is_valid = !host.is_empty()
         && host.len() <= MAX_HOST_CHARS
         && host
             .chars()
             .all(|character| character.is_ascii_alphanumeric() || matches!(character, '-' | '.'));
-    if !valid {
+    if !is_valid {
         let shown: String = raw.chars().take(64).collect();
         return Err(Error::InvalidArgs(format!(
             "{field} takes hosts such as example.com, got: {shown}"
@@ -321,11 +321,11 @@ fn validate_language(raw: &str, field: &str) -> Result<String> {
     let mut parts = trimmed.split('-');
     let base = parts.next().unwrap_or_default();
     let region = parts.next();
-    let base_ok = (2..=3).contains(&base.chars().count())
+    let is_base_valid = (2..=3).contains(&base.chars().count())
         && base
             .chars()
             .all(|character| character.is_ascii_alphabetic());
-    let region_ok = match region {
+    let is_region_valid = match region {
         None => true,
         Some(region) => {
             (2..=3).contains(&region.chars().count())
@@ -334,8 +334,8 @@ fn validate_language(raw: &str, field: &str) -> Result<String> {
                     .all(|character| character.is_ascii_alphanumeric())
         }
     };
-    let valid = base_ok && region_ok && parts.next().is_none();
-    if !valid {
+    let is_valid = is_base_valid && is_region_valid && parts.next().is_none();
+    if !is_valid {
         let shown: String = raw.chars().take(16).collect();
         return Err(Error::InvalidArgs(format!(
             "{field} takes a two or three letter code with an optional region, got: {shown}"

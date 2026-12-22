@@ -1,0 +1,83 @@
+---
+source: crates/ownserp/src/audit.rs
+expression: "shown.join(\"\\n\")"
+---
+===== 80 columns =====
+Would archive the ledger and start a fresh one.
+  File: /data/ledger/calls.jsonl
+  Rows: 12 rows verified, hash chain intact
+  Budget: The session budget counts per ledger chain, so the fresh chain starts
+      the budget at zero.
+
+===== 40 columns =====
+Would archive the ledger and start a
+fresh one.
+  File: /data/ledger/calls.jsonl
+  Rows: 12 rows verified, hash chain
+      intact
+  Budget: The session budget counts per
+      ledger chain, so the fresh chain
+      starts the budget at zero.
+
+===== 80 columns =====
+Archived the ledger.
+  File: /data/ledger/calls-1.jsonl
+  Rows: 12 rows verified, hash chain intact
+  Budget: The session budget counts per ledger chain, so the fresh chain starts
+      the budget at zero.
+  Next: the next write starts a fresh chain at /data/ledger/calls.jsonl. A
+      running server on Linux or macOS picks it up on that write, and on Windows
+      it needs a restart.
+
+===== 40 columns =====
+Archived the ledger.
+  File: /data/ledger/calls-1.jsonl
+  Rows: 12 rows verified, hash chain
+      intact
+  Budget: The session budget counts per
+      ledger chain, so the fresh chain
+      starts the budget at zero.
+  Next: the next write starts a fresh
+      chain at /data/ledger/calls.jsonl.
+      A running server on Linux or macOS
+      picks it up on that write, and on
+      Windows it needs a restart.
+
+===== 80 columns =====
+Would remove 1 file.
+  File: /data/ledger/calls.reservations.jsonl
+  Claims: the reservation file holds 1 live claim (4 credits) and 1 expired
+      claim (6 credits)
+
+===== 40 columns =====
+Would remove 1 file.
+  File: /data/ledger/calls.reservations.jsonl
+  Claims: the reservation file holds 1
+      live claim (4 credits) and 1
+      expired claim (6 credits)
+
+===== 80 columns =====
+Removed 1 file.
+  File: /data/ledger/calls.reservations.jsonl
+  Claims: the reservation file held 1 live claim (4 credits) and 1 expired claim
+      (6 credits)
+  Next: each running ownserp process that holds credits writes its claim again
+      at its next heartbeat, within 60 seconds.
+
+===== 40 columns =====
+Removed 1 file.
+  File: /data/ledger/calls.reservations.jsonl
+  Claims: the reservation file held 1
+      live claim (4 credits) and 1
+      expired claim (6 credits)
+  Next: each running ownserp process
+      that holds credits writes its
+      claim again at its next heartbeat,
+      within 60 seconds.
+
+===== 80 columns =====
+There is nothing to remove beside /data/ledger/calls.jsonl.
+
+===== 40 columns =====
+There is nothing to remove beside
+/data/ledger/calls.jsonl.

@@ -73,8 +73,8 @@ impl UpdateStatus {
 /// Asks GitHub for the latest release and compares it with this build.
 pub async fn check_for_update() -> Result<UpdateStatus> {
     let url = LATEST_URL.replace("{owner}", OWNER).replace("{repo}", REPO);
-    let in_container = in_container_from(&process_env) || container_marker_present();
-    check_within(&update_client()?, &url, in_container).await
+    let is_in_container = in_container_from(&process_env) || container_marker_present();
+    check_within(&update_client()?, &url, is_in_container).await
 }
 
 fn update_client() -> Result<reqwest::Client> {
@@ -89,7 +89,7 @@ fn update_client() -> Result<reqwest::Client> {
 async fn check_within(
     client: &reqwest::Client,
     url: &str,
-    in_container: bool,
+    is_in_container: bool,
 ) -> Result<UpdateStatus> {
     let response = client
         .get(url)
@@ -126,7 +126,7 @@ async fn check_within(
         tag.as_deref(),
         crate::VERSION,
         &current_exe(),
-        in_container,
+        is_in_container,
         installer_prefix(&process_env).as_deref(),
     ))
 }
@@ -160,15 +160,16 @@ async fn read_capped(response: reqwest::Response, status: u16) -> Result<Vec<u8>
 
 fn release_tag(tag: &str) -> Option<String> {
     let version = normalize_version(tag);
-    let numeric = |part: &str| !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_digit());
-    (version.split('.').count() == 3 && version.split('.').all(numeric)).then_some(version)
+    let is_numeric =
+        |part: &str| !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_digit());
+    (version.split('.').count() == 3 && version.split('.').all(is_numeric)).then_some(version)
 }
 
 fn describe(
     tag: Option<&str>,
     current: &str,
     executable: &Path,
-    in_container: bool,
+    is_in_container: bool,
     installer_prefix: Option<&Path>,
 ) -> UpdateStatus {
     let latest = tag.and_then(release_tag);
@@ -179,7 +180,7 @@ fn describe(
         current: current.to_owned(),
         latest,
         update_available,
-        command: upgrade_command(executable, in_container, installer_prefix),
+        command: upgrade_command(executable, is_in_container, installer_prefix),
     }
 }
 
@@ -230,10 +231,10 @@ fn put_there_by_installer(executable: &Path, prefix: &Path) -> bool {
 
 fn upgrade_command(
     executable: &Path,
-    container: bool,
+    is_in_container: bool,
     installer_prefix: Option<&Path>,
 ) -> Option<&'static str> {
-    if container {
+    if is_in_container {
         return Some(
             "docker pull ghcr.io/devops-infinity/ownserp:latest, then restart the container",
         );
@@ -306,9 +307,9 @@ mod tests {
         (server, url)
     }
 
-    async fn check(template: ResponseTemplate, in_container: bool) -> Result<UpdateStatus> {
+    async fn check(template: ResponseTemplate, is_in_container: bool) -> Result<UpdateStatus> {
         let (_server, url) = release_answering(template).await;
-        check_within(&update_client()?, &url, in_container).await
+        check_within(&update_client()?, &url, is_in_container).await
     }
 
     #[tokio::test]

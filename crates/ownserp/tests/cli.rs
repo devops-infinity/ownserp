@@ -9,14 +9,18 @@
 
 mod support;
 
-use support::ownserp;
+use support::{isolated, ownserp, scratch_folder};
 
 #[test]
 fn version_prints_the_package_version() {
     let output = ownserp().arg("--version").output().expect("run");
     assert!(output.status.success());
     let text = String::from_utf8(output.stdout).expect("utf8");
-    assert!(text.contains(env!("CARGO_PKG_VERSION")), "got: {text}");
+    assert!(
+        text.starts_with(&format!("OwnSERP {} (commit ", env!("CARGO_PKG_VERSION"))),
+        "got: {text}"
+    );
+    assert_eq!(text.lines().count(), 1, "got: {text}");
 }
 
 #[test]
@@ -30,9 +34,8 @@ fn a_subcommand_accepts_version_too() {
 
 fn listed_commands(help: &str) -> Vec<&str> {
     help.lines()
-        .skip_while(|line| *line != "Commands:")
-        .skip(1)
-        .take_while(|line| !line.is_empty())
+        .skip_while(|line| *line != "Search:")
+        .take_while(|line| *line != "Global options:")
         .filter_map(|line| line.strip_prefix("  "))
         .filter(|entry| !entry.starts_with(' '))
         .filter_map(|entry| entry.split_whitespace().next())
@@ -112,7 +115,7 @@ fn a_tool_help_lists_its_schema_flags() {
     ] {
         assert!(text.contains(flag), "{flag} is missing from search help");
     }
-    assert!(!text.contains("--json"), "search help still lists --json");
+    assert!(text.contains("--json"), "search help lacks --json");
 }
 
 #[test]
@@ -134,14 +137,19 @@ fn the_completions_list_the_tool_commands() {
 }
 
 #[test]
-fn a_tool_help_ends_with_its_rest_route_and_mcp_tool() {
+fn a_tool_help_names_its_price_its_rest_route_and_its_mcp_tool() {
     let output = ownserp().args(["search", "--help"]).output().expect("run");
     assert!(output.status.success());
     let text = String::from_utf8(output.stdout).expect("utf8");
     assert!(
-        text.trim_end()
-            .ends_with("REST: POST /v1/search\nMCP tool: search"),
+        text.contains("\nREST: POST /v1/search\nMCP tool: search\n"),
         "{text}"
+    );
+    let short = ownserp().args(["search", "-h"]).output().expect("run");
+    let short = String::from_utf8(short.stdout).expect("utf8");
+    assert!(
+        short.starts_with("Google web results (1 credit)\n"),
+        "{short}"
     );
 }
 
@@ -195,4 +203,140 @@ fn the_log_flags_are_global_and_exclusive() {
         .output()
         .expect("run");
     assert_eq!(bad.status.code(), Some(2));
+}
+
+const ESCAPE: &str = "\u{1b}[";
+
+fn both_streams(output: &std::process::Output) -> String {
+    support::text_of(output)
+}
+
+#[test]
+fn the_color_flag_rules_the_output_the_help_and_the_errors() {
+    let dir = scratch_folder("cli", "color");
+    let shows_color = |words: &[&str], variables: &[(&str, &str)]| {
+        let output = isolated(&dir)
+            .envs(variables.iter().copied())
+            .args(words)
+            .output()
+            .expect("run");
+        both_streams(&output).contains(ESCAPE)
+    };
+    let commands: [&[&str]; 6] = [
+        &["--help"],
+        &["search", "-h"],
+        &["config"],
+        &["serve", "--htpp"],
+        &["man", "nope"],
+        &["audit", "verify"],
+    ];
+    for command in commands {
+        let with = |flag: &'static str| [&[flag], command].concat();
+        assert!(!shows_color(command, &[]), "{command:?} in a pipe");
+        for setting in ["", "0"] {
+            let unforced = [("CLICOLOR_FORCE", setting)];
+            assert!(!shows_color(command, &unforced), "{command:?} {setting:?}");
+        }
+        assert!(shows_color(&with("--color=always"), &[]), "{command:?}");
+        let forced = [("CLICOLOR_FORCE", "1")];
+        assert!(shows_color(command, &forced), "{command:?} with the force");
+        assert!(!shows_color(&with("--color=never"), &forced), "{command:?}");
+        let refused = [("CLICOLOR_FORCE", "1"), ("NO_COLOR", "1")];
+        assert!(!shows_color(command, &refused), "{command:?} with NO_COLOR");
+        assert!(
+            shows_color(&with("--color=always"), &refused),
+            "{command:?} with the flag over NO_COLOR"
+        );
+    }
+}
+
+#[test]
+fn a_pipe_is_never_wrapped_also_when_the_shell_exports_a_width() {
+    let dir = scratch_folder("cli", "pipe-width");
+    let run = |words: &[&str], columns: Option<&str>| {
+        let mut command = isolated(&dir);
+        if let Some(columns) = columns {
+            command.env("COLUMNS", columns);
+        }
+        both_streams(&command.args(words).output().expect("run"))
+    };
+    for words in [
+        &["--help"][..],
+        &["audit", "verify"],
+        &["config", "show"],
+        &["serve", "--htpp"],
+    ] {
+        assert_eq!(run(words, Some("50")), run(words, None), "{words:?}");
+    }
+}
+
+#[test]
+fn raw_output_carries_no_escape_code_even_when_color_is_forced() {
+    let dir = scratch_folder("cli", "raw-output");
+    let commands: [&[&str]; 19] = [
+        &["--version"],
+        &["tools", "--json"],
+        &["config", "show", "--json"],
+        &["audit", "verify", "--json"],
+        &["audit", "remove", "--json"],
+        &["token", "list", "--json"],
+        &["skill", "show"],
+        &["skill", "auto-install", "status", "--json"],
+        &["passage-model", "status", "--json"],
+        &["passage-model", "sync", "--dry-run", "--json"],
+        &["mcp-config", "--client", "cursor"],
+        &["man"],
+        &["man", "search"],
+        &["man", "audit", "verify"],
+        &["completions", "bash"],
+        &["completions", "elvish"],
+        &["completions", "fish"],
+        &["completions", "powershell"],
+        &["completions", "zsh"],
+    ];
+    for words in commands {
+        let run = |flags: &[&str], force: Option<&str>| {
+            let mut command = isolated(&dir);
+            if let Some(force) = force {
+                command.env("CLICOLOR_FORCE", force);
+            }
+            command
+                .args(flags)
+                .args(words)
+                .output()
+                .expect("run")
+                .stdout
+        };
+        let plain = run(&[], None);
+        assert!(!plain.is_empty(), "{words:?}");
+        for forced in [run(&[], Some("1")), run(&["--color", "always"], None)] {
+            assert!(!forced.contains(&0x1b), "{words:?}");
+            assert_eq!(forced, plain, "{words:?}");
+        }
+    }
+}
+
+#[test]
+fn a_command_line_mistake_names_the_tip_the_help_and_the_code() {
+    let output = ownserp().args(["serve", "--htpp"]).output().expect("run");
+    assert_eq!(output.status.code(), Some(2));
+    let text = String::from_utf8(output.stderr).expect("utf8");
+    assert!(
+        text.starts_with("error: unexpected argument '--htpp' found\n  fix: "),
+        "{text}"
+    );
+    assert!(text.contains("\n    ownserp serve --help\n"), "{text}");
+    assert!(text.ends_with("  code: ownserp.bad_request\n"), "{text}");
+}
+
+#[cfg(unix)]
+#[test]
+fn a_reader_that_closes_early_is_no_failure() {
+    for words in [&["man"][..], &["completions", "bash"], &["--help"]] {
+        let (reader, writer) = std::io::pipe().expect("pipe");
+        drop(reader);
+        let output = ownserp().args(words).stdout(writer).output().expect("run");
+        assert_eq!(output.status.code(), Some(0), "{words:?}");
+        assert!(output.stderr.is_empty(), "{words:?}");
+    }
 }

@@ -9,24 +9,35 @@ pub(crate) const CANCELLED: u8 = 130;
 pub(crate) struct CommandExit {
     pub(crate) code: u8,
     pub(crate) message: Option<String>,
+    pub(crate) commands: Vec<String>,
 }
 
 impl CommandExit {
     pub(crate) fn error(code: u8, message: impl Into<String>) -> anyhow::Error {
-        anyhow::Error::new(Self {
-            code,
-            message: Some(message.into()),
-        })
+        Self::with_commands(code, message, Vec::new())
     }
 
     pub(crate) fn usage(message: impl Into<String>) -> anyhow::Error {
         Self::error(USAGE, message)
     }
 
+    pub(crate) fn with_commands(
+        code: u8,
+        message: impl Into<String>,
+        commands: Vec<String>,
+    ) -> anyhow::Error {
+        anyhow::Error::new(Self {
+            code,
+            message: Some(message.into()),
+            commands,
+        })
+    }
+
     pub(crate) fn silent(code: u8) -> anyhow::Error {
         anyhow::Error::new(Self {
             code,
             message: None,
+            commands: Vec::new(),
         })
     }
 }
@@ -54,6 +65,7 @@ const MAPPED: &[(&str, u8)] = &[
     ("ownserp.auth_rate_limited", REFUSED),
     ("ownserp.update_rate_limited", REFUSED),
     ("ownserp.run_once_in_flight", REFUSED),
+    ("ownserp.run_once_unknown", REFUSED),
     ("ownserp.upstream_failed", UPSTREAM),
     ("ownserp.deadline_exceeded", UPSTREAM),
     ("ownserp.cancelled", CANCELLED),
@@ -68,6 +80,16 @@ pub(crate) fn code_for(code: &str) -> u8 {
 
 pub(crate) fn code_for_error(error: &ownserp_core::Error) -> u8 {
     code_for(error.code())
+}
+
+/// The exit code a failed command ends with.
+pub(crate) fn code_of(error: &anyhow::Error) -> u8 {
+    if let Some(command_exit) = error.downcast_ref::<CommandExit>() {
+        return command_exit.code;
+    }
+    error
+        .downcast_ref::<ownserp_core::Error>()
+        .map_or(FAILURE, code_for_error)
 }
 
 #[cfg(test)]
@@ -111,9 +133,9 @@ mod tests {
     #[test]
     fn every_registry_code_is_decided_once() {
         for code in ERROR_CODES {
-            let mapped = MAPPED.iter().any(|(name, _)| name == code);
-            let plain = PLAIN_FAILURE.contains(code);
-            assert!(mapped != plain, "{code} must sit in exactly one list");
+            let is_mapped = MAPPED.iter().any(|(name, _)| name == code);
+            let is_plain = PLAIN_FAILURE.contains(code);
+            assert!(is_mapped != is_plain, "{code} must sit in exactly one list");
         }
         for (code, _) in MAPPED {
             assert!(ERROR_CODES.contains(code), "{code} is not in the registry");

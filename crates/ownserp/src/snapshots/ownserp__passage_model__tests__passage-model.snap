@@ -1,0 +1,69 @@
+---
+source: crates/ownserp/src/passage_model.rs
+expression: "shown.join(\"\\n\")"
+---
+===== 80 columns =====
+File            Size     Outcome
+model.onnx      128 MB   downloaded and verified
+tokenizer.json  7 bytes  already saved and verified
+
+The passage model is installed.
+  Folder: /data/passage-model
+  Next: a running server uses the model from its next research call.
+
+===== 40 columns =====
+model.onnx
+  size: 128 MB
+  outcome: downloaded and verified
+tokenizer.json
+  size: 7 bytes
+  outcome: already saved and verified
+
+The passage model is installed.
+  Folder: /data/passage-model
+  Next: a running server uses the model
+      from its next research call.
+
+===== 80 columns =====
+File            Size     Outcome
+model.onnx      128 MB   would be downloaded and verified
+tokenizer.json  7 bytes  already saved and verified
+
+Nothing was downloaded, because this is a dry run.
+  Folder: /data/passage-model
+
+===== 40 columns =====
+model.onnx
+  size: 128 MB
+  outcome: would be downloaded and
+    verified
+tokenizer.json
+  size: 7 bytes
+  outcome: already saved and verified
+
+Nothing was downloaded, because this is
+a dry run.
+  Folder: /data/passage-model
+
+===== 80 columns =====
+Model:       cross-encoder/ettin-reranker-32m-v1 (Apache-2.0)
+State:       not installed
+Folder:      /data/passage-model
+Without it:  research picks passages by word match.
+
+Run ownserp passage-model sync on the server to install the passage model, then
+call research again.
+  ownserp passage-model sync
+
+===== 40 columns =====
+Model:       cross-encoder/ettin-reranker-32m-v1
+             (Apache-2.0)
+State:       not installed
+Folder:      /data/passage-model
+Without it:  research picks passages by
+             word match.
+
+Run ownserp passage-model sync on the
+server to install the passage model,
+then call research again.
+  ownserp passage-model sync

@@ -35,13 +35,14 @@ pub fn temporary_name(base: &str, stamp: u128) -> String {
 
 /// Whether `name` has the exact shape `temporary_name` gives a temporary of `base`.
 pub fn is_temporary_of(name: &str, base: &str) -> bool {
-    let numeric = |part: &str| !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_digit());
+    let is_numeric =
+        |part: &str| !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_digit());
     name.strip_prefix('.')
         .and_then(|rest| rest.strip_prefix(base))
         .and_then(|rest| rest.strip_prefix('.'))
         .and_then(|rest| rest.strip_suffix(".tmp"))
         .and_then(|rest| rest.split_once('.'))
-        .is_some_and(|(process, stamp)| numeric(process) && numeric(stamp))
+        .is_some_and(|(process, stamp)| is_numeric(process) && is_numeric(stamp))
 }
 
 #[cfg(test)]

@@ -1,17 +1,20 @@
 use std::io::IsTerminal;
 
-use crate::output;
+use anstream::ColorChoice;
+
+use crate::ui::Problem;
+use crate::{build_info, output};
 
 pub(crate) fn init_tracing(fallback: &str) {
     let rust_log = std::env::var("RUST_LOG").ok();
     let (filter, filter_warning) = tracing_filter(rust_log.as_deref(), fallback);
     if let Some(warning) = filter_warning {
-        output::report(&warning);
+        output::warn(&warning);
     }
     let raw_format = std::env::var("OWNSERP_LOG_FORMAT").ok();
     let (format, warning) = parse_log_format(raw_format.as_deref());
     if let Some(warning) = warning {
-        output::report(&warning);
+        output::warn(&warning);
     }
     if format == LogFormat::Json {
         tracing_subscriber::fmt()
@@ -20,25 +23,45 @@ pub(crate) fn init_tracing(fallback: &str) {
             .json()
             .init();
     } else {
-        let ansi = log_color(
-            std::io::stderr().is_terminal(),
-            std::env::var_os("NO_COLOR").as_deref(),
-            std::env::var_os("CLICOLOR_FORCE").as_deref(),
-        );
+        let has_color = log_color(ColorChoice::global(), std::io::stderr().is_terminal());
         tracing_subscriber::fmt()
             .with_env_filter(filter)
             .with_writer(std::io::stderr)
-            .with_ansi(ansi)
+            .with_ansi(has_color)
             .init();
     }
 }
 
 pub(crate) fn install_panic_hook() {
     let previous = std::panic::take_hook();
-    std::panic::set_hook(Box::new(move |panic_info| {
-        tracing::error!(panic = %panic_info, "process panicked");
-        previous(panic_info);
+    std::panic::set_hook(Box::new(move |panic_details| {
+        let has_backtrace = backtrace_requested();
+        output::tell(|page| page.error(&panic_problem(panic_details, has_backtrace)));
+        if has_backtrace {
+            previous(panic_details);
+        }
     }));
+}
+
+fn panic_problem(panic_details: &std::panic::PanicHookInfo<'_>, has_backtrace: bool) -> Problem {
+    Problem {
+        what: format!(
+            "ownserp {} stopped unexpectedly; this is a bug",
+            build_info::version_line()
+        ),
+        causes: if has_backtrace {
+            Vec::new()
+        } else {
+            vec![panic_details.to_string()]
+        },
+        fix: "Report it with these lines at:".to_owned(),
+        commands: vec![build_info::ISSUES_URL.to_owned()],
+        ..Problem::default()
+    }
+}
+
+fn backtrace_requested() -> bool {
+    std::env::var("RUST_BACKTRACE").is_ok_and(|setting| setting != "0")
 }
 
 fn flag_filter(level: &str) -> tracing_subscriber::EnvFilter {
@@ -74,25 +97,19 @@ fn tracing_filter(
             Err(error) => (
                 flag_filter(fallback),
                 Some(format!(
-                    "RUST_LOG is not a valid filter ({error}); using {fallback}"
+                    "RUST_LOG is not a valid filter ({error}); fix or unset it, because this run logs at {fallback}"
                 )),
             ),
         },
     }
 }
 
-fn log_color(
-    stderr_is_terminal: bool,
-    no_color: Option<&std::ffi::OsStr>,
-    clicolor_force: Option<&std::ffi::OsStr>,
-) -> bool {
-    if no_color.is_some_and(|value| !value.is_empty()) {
-        return false;
+fn log_color(chosen: ColorChoice, stderr_is_terminal: bool) -> bool {
+    match chosen {
+        ColorChoice::Auto => stderr_is_terminal,
+        ColorChoice::Never => false,
+        ColorChoice::Always | ColorChoice::AlwaysAnsi => true,
     }
-    if clicolor_force.is_some_and(|value| !value.is_empty() && value.to_str() != Some("0")) {
-        return true;
-    }
-    stderr_is_terminal
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -109,7 +126,7 @@ fn parse_log_format(raw: Option<&str>) -> (LogFormat, Option<String>) {
         Some(value) => (
             LogFormat::Text,
             Some(format!(
-                "OWNSERP_LOG_FORMAT is {value:?}; use json or text. Using text."
+                "OWNSERP_LOG_FORMAT is {value:?}; use json or text, because this run logs as text"
             )),
         ),
     }
@@ -118,7 +135,6 @@ fn parse_log_format(raw: Option<&str>) -> (LogFormat, Option<String>) {
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeSet;
-    use std::sync::atomic::{AtomicBool, Ordering};
 
     use super::*;
 
@@ -150,7 +166,7 @@ mod tests {
     fn a_bad_rust_log_falls_back_to_the_flag_default_with_a_warning() {
         let (filter, warning) = tracing_filter(Some("=[bad"), "trace");
         assert_eq!(directives(&filter), set_of(&["trace", "rmcp=info"]));
-        assert!(warning.is_some_and(|warning| warning.contains("using trace")));
+        assert!(warning.is_some_and(|warning| warning.contains("logs at trace")));
     }
 
     #[test]
@@ -177,29 +193,53 @@ mod tests {
     }
 
     #[test]
-    fn the_log_color_follows_no_color_and_clicolor_force() {
-        let set = |value: &'static str| Some(std::ffi::OsStr::new(value));
-        assert!(log_color(true, None, None));
-        assert!(!log_color(false, None, None));
-        assert!(log_color(true, set(""), None));
-        assert!(!log_color(true, set("1"), None));
-        assert!(log_color(false, None, set("1")));
-        assert!(!log_color(false, None, set("0")));
-        assert!(!log_color(false, None, set("")));
-        assert!(!log_color(false, set("1"), set("1")));
-        assert!(log_color(false, set(""), set("1")));
+    fn the_log_color_follows_the_one_color_choice() {
+        for (chosen, is_terminal, expected) in [
+            (ColorChoice::Auto, true, true),
+            (ColorChoice::Auto, false, false),
+            (ColorChoice::Always, false, true),
+            (ColorChoice::Never, true, false),
+        ] {
+            assert_eq!(log_color(chosen, is_terminal), expected, "{chosen:?}");
+        }
+    }
+
+    fn report_of(has_backtrace: bool, message: &'static str) -> String {
+        let _guard = PANIC_HOOK_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let captured = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
+        let captured_for_hook = std::sync::Arc::clone(&captured);
+        let previous = std::panic::take_hook();
+        std::panic::set_hook(Box::new(move |panic_details| {
+            if panic_details.to_string().contains("deliberate test panic")
+                && let Ok(mut text) = captured_for_hook.lock()
+            {
+                text.push_str(&crate::output::fixtures::drawn(None, |page| {
+                    page.error(&panic_problem(panic_details, has_backtrace));
+                }));
+            }
+        }));
+        let caught = std::panic::catch_unwind(|| panic!("{message}"));
+        std::panic::set_hook(previous);
+        assert!(caught.is_err());
+        let text = captured.lock().expect("lock");
+        text.clone()
     }
 
     #[test]
-    fn the_panic_hook_keeps_the_previous_one() {
-        static CALLED: AtomicBool = AtomicBool::new(false);
-        let _guard = PANIC_HOOK_LOCK.lock().expect("lock");
-        let previous = std::panic::take_hook();
-        std::panic::set_hook(Box::new(|_| CALLED.store(true, Ordering::SeqCst)));
-        install_panic_hook();
-        let _ = std::panic::catch_unwind(|| panic!("hook test"));
-        std::panic::set_hook(previous);
-        assert!(CALLED.load(Ordering::SeqCst));
+    fn the_panic_report_is_one_error_that_names_where_to_report_it() {
+        let plain = report_of(false, "a deliberate test panic");
+        assert!(plain.starts_with("error: ownserp "), "{plain}");
+        assert_eq!(
+            plain.matches("a deliberate test panic").count(),
+            1,
+            "{plain}"
+        );
+        assert!(plain.contains(build_info::ISSUES_URL), "{plain}");
+        let traced = report_of(true, "a second deliberate test panic");
+        assert!(traced.contains("stopped unexpectedly"), "{traced}");
+        assert!(!traced.contains("panicked at"), "{traced}");
     }
 
     #[test]

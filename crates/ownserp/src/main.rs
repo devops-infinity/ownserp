@@ -4,12 +4,15 @@ use std::process::ExitCode;
 
 mod atomic_file;
 mod audit;
+mod build_info;
 mod cli;
 mod config;
 mod doctor;
 mod eval;
 mod exit;
+mod guide;
 mod help_text;
+mod hidden_input;
 mod logging;
 mod man;
 mod mcp_client;
@@ -18,6 +21,7 @@ mod mcp_write;
 mod old_builds;
 mod output;
 mod passage_model;
+mod results;
 mod runtime;
 mod sbom;
 #[cfg(test)]
@@ -28,6 +32,7 @@ mod skill_state;
 mod token;
 mod tool;
 mod tool_flags;
+mod ui;
 mod update;
 
 fn main() -> ExitCode {
@@ -36,7 +41,10 @@ fn main() -> ExitCode {
         Ok(invocation) => invocation,
         Err(error) => return exit_code(Err(error)),
     };
-    logging::init_tracing(invocation.global_args().default_filter());
+    let fallback = invocation
+        .global_args()
+        .default_filter(invocation.is_server());
+    logging::init_tracing(fallback);
     exit_code(run(invocation))
 }
 
@@ -44,26 +52,13 @@ fn exit_code(result: anyhow::Result<()>) -> ExitCode {
     let Err(error) = result else {
         return ExitCode::SUCCESS;
     };
-    if error
-        .downcast_ref::<output::PrintError>()
-        .is_some_and(output::PrintError::is_broken_pipe)
-    {
-        return ExitCode::SUCCESS;
+    let is_told = error
+        .downcast_ref::<exit::CommandExit>()
+        .is_some_and(|command_exit| command_exit.message.is_none());
+    if !is_told {
+        output::report_failure(&error);
     }
-    if let Some(command_exit) = error.downcast_ref::<exit::CommandExit>() {
-        if let Some(message) = &command_exit.message {
-            output::report(message);
-        }
-        return ExitCode::from(command_exit.code);
-    }
-    output::report(&format!("{error:#}"));
-    match error.downcast_ref::<ownserp_core::Error>() {
-        Some(core_error) => {
-            output::report(core_error.remedy());
-            ExitCode::from(exit::code_for_error(core_error))
-        }
-        None => ExitCode::FAILURE,
-    }
+    ExitCode::from(exit::code_of(&error))
 }
 
 fn run(invocation: cli::Invocation) -> anyhow::Result<()> {
@@ -90,12 +85,12 @@ fn run_builtin(command: cli::Command) -> anyhow::Result<()> {
         cli::Command::Audit(args) => audit::run(args),
         cli::Command::Token(args) => token::run(args),
         cli::Command::Update { json } => update::run(json),
-        cli::Command::Completions { shell } => man::completions(std::io::stdout().lock(), shell),
+        cli::Command::Completions { shell } => man::completions(shell),
         cli::Command::Skill(args) => skill::run(args),
         cli::Command::Sbom(args) => sbom::run(args),
         cli::Command::McpConfig(args) => mcp_config::run(args),
         cli::Command::PassageModel(args) => passage_model::run(args),
-        cli::Command::Man { command } => man::print_man(std::io::stdout().lock(), &command),
+        cli::Command::Man { command } => man::print_man(&command),
     }
 }
 
@@ -128,11 +123,6 @@ mod tests {
     fn a_command_failure_keeps_its_exit_code() {
         let failure = exit::CommandExit::silent(4);
         assert_eq!(exit_code(Err(failure)), ExitCode::from(4));
-        let closed = anyhow::Error::from(output::PrintError::BrokenPipe);
-        assert_eq!(exit_code(Err(closed)), ExitCode::SUCCESS);
-        let wrapped: anyhow::Result<()> =
-            Err(output::PrintError::BrokenPipe).context("rendering the manual page");
-        assert_eq!(exit_code(wrapped), ExitCode::SUCCESS);
         assert_eq!(exit_code(Ok(())), ExitCode::SUCCESS);
     }
 

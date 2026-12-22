@@ -19,14 +19,14 @@ use crate::tools::args::{StatusArgs, UsageArgs};
 use crate::tools::specs::STATUS_TOOL;
 
 pub(super) async fn status(
-    ctx: &ToolContext,
+    context: &ToolContext,
     _args: StatusArgs,
     cancellation: &CancellationToken,
 ) -> Result<CallToolResult> {
-    let hashed = args_hash(ctx, &Value::Object(Map::new()))?;
+    let hashed = args_hash(context, &Value::Object(Map::new()))?;
     let attempt = Attempt::new(STATUS_TOOL, HEALTH_PATH, &hashed, 0);
-    let mut hold = hold_caller_call(ctx).await?;
-    let outcome = match ctx.client.health(cancellation).await {
+    let mut hold = hold_caller_call(context).await?;
+    let outcome = match context.client.health(cancellation).await {
         HealthProbe::Answered(answer) => Ok(answer),
         HealthProbe::Cancelled => Err(Error::Cancelled),
         HealthProbe::Rejected { status } => Err(health_failure(format!(
@@ -36,7 +36,7 @@ pub(super) async fn status(
             "api.serper.dev/health did not answer: {reason}"
         ))),
     };
-    let health = recorded_holding(ctx, &attempt, &mut hold, outcome).await?;
+    let health = recorded_holding(context, &attempt, &mut hold, outcome).await?;
     let service_status = health
         .get("status")
         .and_then(Value::as_str)
@@ -50,12 +50,19 @@ pub(super) async fn status(
         notes: Vec::new(),
     };
     let payload = Payload::measured(shaped(&output)?)?;
-    finish_free(ctx, &attempt, hold, response_bytes as u64, payload, |_| {
-        format!(
-            "service status: {}",
-            service_status.as_deref().unwrap_or("unknown")
-        )
-    })
+    finish_free(
+        context,
+        &attempt,
+        hold,
+        response_bytes as u64,
+        payload,
+        |_| {
+            format!(
+                "service status: {}",
+                service_status.as_deref().unwrap_or("unknown")
+            )
+        },
+    )
     .await
 }
 
@@ -68,20 +75,20 @@ fn health_failure(message: String) -> Error {
 }
 
 pub(super) async fn usage(
-    ctx: &ToolContext,
+    context: &ToolContext,
     args: UsageArgs,
     cancellation: &CancellationToken,
 ) -> Result<CallToolResult> {
-    let budget = ctx
+    let budget = context
         .settings
         .session_budget_credits()
         .map(crate::Credits::get);
     let own = caller_policy::scoped_ruled_caller();
-    let reads = read_totals(ctx, budget, own.clone()).await;
+    let reads = read_totals(context, budget, own.clone()).await;
     let per_tool = tool_usage(&reads.totals);
     let (live_balance, live_balance_error) = match (args.live.unwrap_or(false), &own) {
         (false, _) => (None, None),
-        (true, None) => live_balance(ctx, cancellation).await,
+        (true, None) => live_balance(context, cancellation).await,
         (true, Some(caller)) => (
             None,
             Some(format!(
@@ -89,7 +96,7 @@ pub(super) async fn usage(
             )),
         ),
     };
-    let ledger = ledger_health(ctx, reads.is_stale());
+    let ledger = ledger_health(context, reads.is_stale());
     let lost = ledger.lost;
     let totals = &reads.totals;
     let output = UsageOutput {
@@ -99,8 +106,8 @@ pub(super) async fn usage(
         credits: totals.credits,
         usd: usd_for_credits(
             totals.credits,
-            ctx.settings.pack(),
-            ctx.settings.usd_per_1k(),
+            context.settings.pack(),
+            context.settings.usd_per_1k(),
         ),
         tokens: totals.tokens,
         tokens_saved: totals.tokens_saved,
@@ -135,13 +142,13 @@ fn tool_usage(totals: &Totals) -> Vec<ToolUsage> {
 struct Reads {
     totals: Totals,
     view: BudgetView,
-    totals_stale: bool,
+    are_totals_stale: bool,
     claims_unread: Option<String>,
 }
 
 impl Reads {
     const fn is_stale(&self) -> bool {
-        self.totals_stale || self.claims_unread.is_some()
+        self.are_totals_stale || self.claims_unread.is_some()
     }
 }
 
@@ -155,7 +162,7 @@ fn usage_text(output: &UsageOutput, reads: &Reads, lost: u64) -> String {
         output.tokens_saved
     );
     line.push_str(&budget_text(reads));
-    if reads.totals_stale {
+    if reads.are_totals_stale {
         line.push_str("; the ledger totals are the last known snapshot");
     }
     if lost > 0 {
@@ -199,8 +206,8 @@ fn budget_text(reads: &Reads) -> String {
     text
 }
 
-async fn read_totals(ctx: &ToolContext, budget: Option<u64>, own: Option<String>) -> Reads {
-    let ledger = ctx.ledger.clone();
+async fn read_totals(context: &ToolContext, budget: Option<u64>, own: Option<String>) -> Reads {
+    let ledger = context.ledger.clone();
     let caps = caller_policy::scoped_caps();
     let is_own = own.is_some();
     let read = tokio::task::spawn_blocking(move || {
@@ -213,16 +220,16 @@ async fn read_totals(ctx: &ToolContext, budget: Option<u64>, own: Option<String>
     })
     .await;
     match read {
-        Ok((totals, view)) => settle_reads(ctx, budget, totals, view, is_own),
+        Ok((totals, view)) => settle_reads(context, budget, totals, view, is_own),
         Err(join_error) => {
             tracing::warn!(
                 %join_error,
                 "the ledger task failed; reporting the last known snapshot"
             );
             Reads {
-                totals: last_known_totals(ctx, is_own),
-                view: ctx.ledger.last_known_budget_view(budget),
-                totals_stale: true,
+                totals: last_known_totals(context, is_own),
+                view: context.ledger.last_known_budget_view(budget),
+                are_totals_stale: true,
                 claims_unread: Some("the ledger task failed".to_owned()),
             }
         }
@@ -230,7 +237,7 @@ async fn read_totals(ctx: &ToolContext, budget: Option<u64>, own: Option<String>
 }
 
 fn settle_reads(
-    ctx: &ToolContext,
+    context: &ToolContext,
     budget: Option<u64>,
     totals: Result<Totals>,
     view: Result<BudgetView>,
@@ -250,32 +257,32 @@ fn settle_reads(
                 "the budget could not be read with the other processes' claims; reporting this process's share only"
             );
             (
-                ctx.ledger.last_known_budget_view(budget),
+                context.ledger.last_known_budget_view(budget),
                 Some(error.to_string()),
             )
         }
     };
     Reads {
-        totals_stale: totals.is_err(),
-        totals: totals.unwrap_or_else(|_| last_known_totals(ctx, is_own)),
+        are_totals_stale: totals.is_err(),
+        totals: totals.unwrap_or_else(|_| last_known_totals(context, is_own)),
         view,
         claims_unread,
     }
 }
 
-fn last_known_totals(ctx: &ToolContext, is_own: bool) -> Totals {
+fn last_known_totals(context: &ToolContext, is_own: bool) -> Totals {
     if is_own {
         Totals::default()
     } else {
-        ctx.ledger.snapshot()
+        context.ledger.snapshot()
     }
 }
 
 async fn live_balance(
-    ctx: &ToolContext,
+    context: &ToolContext,
     cancellation: &CancellationToken,
 ) -> (Option<u64>, Option<String>) {
-    let unread = match ctx.client.account_probe(cancellation).await {
+    let unread = match context.client.account_probe(cancellation).await {
         AccountProbe::Answered {
             credits: Some(credits),
             ..
@@ -291,14 +298,14 @@ async fn live_balance(
     (None, Some(format!("not read: {unread}")))
 }
 
-fn ledger_health(ctx: &ToolContext, stale: bool) -> LedgerHealth {
+fn ledger_health(context: &ToolContext, is_stale: bool) -> LedgerHealth {
     LedgerHealth {
-        healthy: ctx.ledger.healthy(),
-        queued: ctx.ledger.queued(),
-        queued_oldest_secs: ctx.ledger.queued_oldest_secs(),
-        lost: ctx.ledger.lost(),
-        lost_credits: ctx.ledger.lost_credits(),
-        credits_stale: stale,
+        healthy: context.ledger.healthy(),
+        queued: context.ledger.queued(),
+        queued_oldest_secs: context.ledger.queued_oldest_secs(),
+        lost: context.ledger.lost(),
+        lost_credits: context.ledger.lost_credits(),
+        credits_stale: is_stale,
     }
 }
 
@@ -308,9 +315,9 @@ mod tests {
     use crate::config::test_support::settings_in;
     use crate::scratch_dir::ScratchDir;
 
-    async fn usage_of(ctx: &ToolContext) -> (String, Value) {
+    async fn usage_of(context: &ToolContext) -> (String, Value) {
         let args: UsageArgs = serde_json::from_value(serde_json::json!({})).expect("args");
-        let result = usage(ctx, args, &CancellationToken::new())
+        let result = usage(context, args, &CancellationToken::new())
             .await
             .expect("usage");
         let body = serde_json::to_value(&result).expect("json");
@@ -324,9 +331,9 @@ mod tests {
     fn budgeted(label: &str) -> (ScratchDir, ToolContext) {
         let scratch = ScratchDir::new(label);
         std::fs::write(scratch.profile(), "session_budget_credits = 10\n").expect("profile");
-        let ctx =
+        let context =
             ToolContext::new(settings_in(&scratch, &[], |overrides| overrides)).expect("context");
-        (scratch, ctx)
+        (scratch, context)
     }
 
     #[tokio::test]
@@ -348,23 +355,23 @@ mod tests {
         let settings = settings_in(&scratch, &pairs, |overrides| overrides);
         let policy =
             std::sync::Arc::new(caller_policy::CallerPolicy::load(&settings).expect("policy"));
-        let ctx = ToolContext::new(settings).expect("context");
+        let context = ToolContext::new(settings).expect("context");
         for (caller, credits) in [("alpha", 2), ("beta", 3)] {
             caller_policy::acting_for(&policy, Some(caller), async {
                 let attempt = Attempt::new("search", "/search", caller, credits);
-                append_call_or_log(&ctx, attempt.success(Some(credits), 0), None).await;
+                append_call_or_log(&context, attempt.success(Some(credits), 0), None).await;
             })
             .await;
         }
         let usage_as = |caller: Option<&'static str>, live: bool| {
-            let (ctx, policy) = (&ctx, &policy);
+            let (context, policy) = (&context, &policy);
             async move {
                 let args: UsageArgs =
                     serde_json::from_value(serde_json::json!({"live": live})).expect("args");
                 let result = caller_policy::acting_for(
                     policy,
                     caller,
-                    usage(ctx, args, &CancellationToken::new()),
+                    usage(context, args, &CancellationToken::new()),
                 )
                 .await
                 .expect("usage");
@@ -397,10 +404,10 @@ mod tests {
 
     #[tokio::test]
     async fn usage_names_the_unread_claims_instead_of_a_silent_budget() {
-        let (scratch, ctx) = budgeted("usage-claims-unread");
+        let (scratch, context) = budgeted("usage-claims-unread");
         let board = scratch.path().join("calls.reservations.jsonl");
         std::fs::write(&board, b"{not a record}\n").expect("damage");
-        let (text, body) = usage_of(&ctx).await;
+        let (text, body) = usage_of(&context).await;
         assert!(
             text.contains("10 credits left in the budget by this process's count alone"),
             "{text}"
@@ -416,7 +423,7 @@ mod tests {
         );
         assert_eq!(body["ledger"]["creditsStale"], true, "{body}");
         std::fs::remove_file(&board).expect("repair");
-        let (text, body) = usage_of(&ctx).await;
+        let (text, body) = usage_of(&context).await;
         assert!(!text.contains("could not be read"), "{text}");
         assert_eq!(body["ledger"]["creditsStale"], false, "{body}");
     }
@@ -424,7 +431,7 @@ mod tests {
     #[tokio::test]
     async fn usage_reports_the_version_and_the_failed_calls_but_not_bookkeeping_rows() {
         use super::super::record::{Attempt, append_call_or_log, append_failure};
-        let (scratch, ctx) = budgeted("usage-errors");
+        let (scratch, context) = budgeted("usage-errors");
         let stamp = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .expect("clock")
@@ -436,14 +443,15 @@ mod tests {
         )
         .expect("plant an expired claim");
         drop(
-            ctx.ledger
+            context
+                .ledger
                 .reserve(crate::Credits::new(1), crate::Credits::new(10))
                 .expect("the claim becomes an abandoned row"),
         );
         let attempt = Attempt::new("search", "/search", "hash", 1);
-        append_failure(&ctx, &attempt, &Error::InvalidArgs("q".to_owned())).await;
+        append_failure(&context, &attempt, &Error::InvalidArgs("q".to_owned())).await;
         append_failure(
-            &ctx,
+            &context,
             &attempt,
             &Error::Upstream {
                 status: 502,
@@ -451,8 +459,8 @@ mod tests {
             },
         )
         .await;
-        append_call_or_log(&ctx, attempt.success(Some(1), 0), None).await;
-        let (_, body) = usage_of(&ctx).await;
+        append_call_or_log(&context, attempt.success(Some(1), 0), None).await;
+        let (_, body) = usage_of(&context).await;
         assert_eq!(body["version"], crate::VERSION, "{body}");
         assert_eq!(body["errorCount"], 2, "{body}");
         assert_eq!(body["calls"], 3, "{body}");
@@ -460,7 +468,7 @@ mod tests {
 
     #[tokio::test]
     async fn usage_names_abandoned_credits_and_counts_only_real_calls() {
-        let (scratch, ctx) = budgeted("usage-abandoned");
+        let (scratch, context) = budgeted("usage-abandoned");
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .expect("clock")
@@ -471,17 +479,18 @@ mod tests {
             format!("{{\"owner\":\"killed\",\"credits\":4,\"ts_unix_ms\":{stamp}}}\n"),
         )
         .expect("plant an expired claim");
-        let (text, _) = usage_of(&ctx).await;
+        let (text, _) = usage_of(&context).await;
         assert!(
             text.contains("4 credits in expired claims of stopped processes"),
             "{text}"
         );
         drop(
-            ctx.ledger
+            context
+                .ledger
                 .reserve(crate::Credits::new(1), crate::Credits::new(10))
                 .expect("the reservation records the claim"),
         );
-        let (text, body) = usage_of(&ctx).await;
+        let (text, body) = usage_of(&context).await;
         assert!(
             text.starts_with("0 calls; 4 credits"),
             "an abandoned row is not a call: {text}"

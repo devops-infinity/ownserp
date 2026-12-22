@@ -14,18 +14,21 @@ use ownserp_core::{
 use crate::atomic_file::{
     OWNER_ONLY, create_private_folder, refuse_link_out_of_project, write_atomically,
 };
-use crate::exit::CommandExit;
-use crate::output::{emit, emit_lines, finish_after_print, write_output};
+use crate::exit::{self, CommandExit};
+use crate::help_text::{JSON_HELP, OUTPUT};
+use crate::output::{finish_after_print, print, report_failure, show_raw};
 use crate::skill_state::{
     Decision, Placement, SkillState, Verdict, decide, project_rows, skill_state_in,
 };
+use crate::ui::{Page, Row};
 
 const AUTO_TARGET: &str = "auto";
 const NO_HOME: &str = "no absolute home folder to install into; set HOME (or USERPROFILE on Windows), or pass --to with a skills folder";
 const NO_CLIENT_FOLDER: &str = ".claude, .agents, .codex, or .commandcode";
 const COMMAND_UNWRITABLE_STEP: &str = "pass --to with a skills folder you can write";
-const SWITCHED_ON: &str = "skill auto install is on: serve installs or refreshes the ownserp skill in each client folder under the home folder";
-const SWITCHED_OFF: &str = "skill auto install is off: serve leaves the ownserp skill as it is; run ownserp skill auto-install on to turn it on again";
+const NEW_COPY: &str = "restart the client so that it reads the new copy.";
+const TARGET: &str = "Target";
+const SAFETY: &str = "Safety";
 
 #[derive(Debug, Args)]
 pub(crate) struct SkillArgs {
@@ -35,11 +38,17 @@ pub(crate) struct SkillArgs {
 
 #[derive(Debug, Subcommand)]
 pub(crate) enum SkillCommand {
-    #[command(about = "Print the built-in agent skill file")]
+    #[command(about = "Print the agent skill")]
     Show,
-    #[command(about = "Write the built-in agent skill file into a client's skills folder")]
+    #[command(
+        about = "Write the skill into a client's folder",
+        long_about = "Write the agent skill into a client's skills folder. A copy that differs is replaced only with --force, and a symbolic link is never followed."
+    )]
     Install(InstallArgs),
-    #[command(about = "Turn on or off the skill install that serve runs at startup, or show it")]
+    #[command(
+        about = "Switch the skill install of serve on or off",
+        long_about = "Switch the skill install that serve runs at startup on or off, or show it."
+    )]
     AutoInstall(AutoInstallArgs),
 }
 
@@ -85,7 +94,9 @@ pub(crate) struct InstallArgs {
         value_enum,
         value_name = "CLIENT",
         conflicts_with = "to",
-        help = "Client whose skills folder receives the skill [default: claude-code]"
+        help_heading = TARGET,
+        help = "claude-code, codex, or command-code",
+        long_help = "Client whose skills folder receives the skill, claude-code when not given."
     )]
     pub(crate) tool: Option<ToolChoice>,
     #[arg(
@@ -93,27 +104,41 @@ pub(crate) struct InstallArgs {
         value_enum,
         value_name = "SCOPE",
         conflicts_with = "to",
-        help = "The client's skills folder under the home folder (user) or the current folder (project) [default: user]"
+        help_heading = TARGET,
+        help = "user or project",
+        long_help = "The client's skills folder under the home folder (user, when not given) or under the current folder (project)."
     )]
     pub(crate) scope: Option<ScopeChoice>,
     #[arg(
         long,
         value_name = "auto|PATH",
-        help = "Skills folder to write ownserp/SKILL.md into, or auto for every client folder under the home folder"
+        help_heading = TARGET,
+        help = "auto for every client, or a folder",
+        long_help = "Skills folder to write ownserp/SKILL.md into, or auto for every client folder under the home folder."
     )]
     pub(crate) to: Option<PathBuf>,
-    #[arg(long, help = "Print what would be written and write nothing")]
+    #[arg(
+        long,
+        help_heading = SAFETY,
+        help = "Show what would happen, change nothing"
+    )]
     pub(crate) dry_run: bool,
     #[arg(
         long,
-        help = "Replace an existing SKILL.md whose content differs from the built-in file"
+        help_heading = SAFETY,
+        help = "Replace a copy that differs",
+        long_help = "Replace a copy whose text differs from the built-in skill, also one that you changed or that a newer build wrote."
     )]
     pub(crate) force: bool,
     #[arg(
         long,
-        help = "Write nothing while ownserp skill auto-install off is set, as serve does"
+        help_heading = SAFETY,
+        help = "Obey ownserp skill auto-install off",
+        long_help = "Write nothing while ownserp skill auto-install off is set, as serve does."
     )]
     pub(crate) if_enabled: bool,
+    #[arg(long, help_heading = OUTPUT, help = JSON_HELP)]
+    pub(crate) json: bool,
 }
 
 #[derive(Debug, Args)]
@@ -124,13 +149,22 @@ pub(crate) struct AutoInstallArgs {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Subcommand)]
 pub(crate) enum AutoInstallAction {
-    #[command(about = "Let serve install or refresh the skill in each client folder it finds")]
-    On,
+    #[command(
+        about = "Let serve keep the skill current",
+        long_about = "Let serve install or refresh the skill in each client folder it finds."
+    )]
+    On {
+        #[arg(long, help_heading = OUTPUT, help = JSON_HELP)]
+        json: bool,
+    },
     #[command(about = "Stop serve from writing the skill")]
-    Off,
-    #[command(about = "Show the switch and the file that holds it")]
+    Off {
+        #[arg(long, help_heading = OUTPUT, help = JSON_HELP)]
+        json: bool,
+    },
+    #[command(about = "Show the switch and its file")]
     Status {
-        #[arg(long, help = crate::help_text::JSON_HELP)]
+        #[arg(long, help_heading = OUTPUT, help = JSON_HELP)]
         json: bool,
     },
 }
@@ -165,50 +199,156 @@ enum InstallOutcome {
     Replaced(PathBuf),
     Unchanged(PathBuf),
     KeptNewer { file: PathBuf, build: String },
+    KeptEdited(PathBuf),
     Left { file: PathBuf, state: String },
     SwitchedOff(PathBuf),
 }
 
 impl InstallOutcome {
-    fn summary(&self) -> String {
+    const fn word(&self) -> &'static str {
         match self {
-            Self::Installed(path) => {
-                format!("installed the {SKILL_NAME} skill at {}", path.display())
-            }
-            Self::Replaced(path) => {
-                format!("replaced the {SKILL_NAME} skill at {}", path.display())
-            }
-            Self::Unchanged(path) => format!(
-                "the {SKILL_NAME} skill at {} is already current",
-                path.display()
-            ),
-            Self::KeptNewer { file, build } => format!(
-                "kept the {SKILL_NAME} skill at {}, because the newer ownserp build {build} wrote it; use that build, or pass --force to a named install to write this one",
-                file.display()
-            ),
-            Self::Left { file, state } => format!(
-                "left {} as it is, because it is {state}; remove it to let ownserp keep a current copy there",
-                file.display()
-            ),
-            Self::SwitchedOff(path) => format!(
-                "skill auto install is off, so --if-enabled wrote nothing to {}; run ownserp skill auto-install on to turn it on again",
-                path.display()
-            ),
+            Self::Installed(_) => "installed",
+            Self::Replaced(_) => "replaced",
+            Self::Unchanged(_) => "unchanged",
+            Self::KeptNewer { .. } => "keptNewer",
+            Self::KeptEdited(_) => "keptEdited",
+            Self::Left { .. } => "left",
+            Self::SwitchedOff(_) => "switchedOff",
         }
     }
 
-    fn line(&self, dry_run: bool) -> String {
-        match (self, dry_run) {
-            (Self::Installed(path), true) => format!(
-                "dry run: would install the {SKILL_NAME} skill at {}",
-                path.display()
-            ),
-            (Self::Replaced(path), true) => format!(
-                "dry run: would replace the {SKILL_NAME} skill at {}",
-                path.display()
-            ),
-            _ => self.summary(),
+    const fn file(&self) -> &PathBuf {
+        match self {
+            Self::Installed(file)
+            | Self::Replaced(file)
+            | Self::Unchanged(file)
+            | Self::KeptNewer { file, .. }
+            | Self::KeptEdited(file)
+            | Self::Left { file, .. }
+            | Self::SwitchedOff(file) => file,
         }
+    }
+
+    fn sentence(&self, copy: &str, dry_run: bool) -> String {
+        match self {
+            Self::Installed(_) if dry_run => format!("Would install {copy}."),
+            Self::Replaced(_) if dry_run => format!("Would replace {copy}."),
+            Self::Installed(_) => format!("Installed {copy}."),
+            Self::Replaced(_) => format!("Replaced {copy}."),
+            Self::Unchanged(_) => format!("Left {copy} as it is, because it is already current."),
+            Self::KeptNewer { build, .. } => {
+                format!("Kept {copy}, because the newer ownserp build {build} wrote it.")
+            }
+            Self::KeptEdited(_) => {
+                format!("Kept {copy}, because it was changed by hand.")
+            }
+            Self::Left { state, .. } => format!("Left {copy} as it is, because it is {state}."),
+            Self::SwitchedOff(_) => {
+                "Skill auto install is off, so --if-enabled wrote nothing.".to_owned()
+            }
+        }
+    }
+
+    const fn next(&self, dry_run: bool) -> Option<&'static str> {
+        match self {
+            Self::Installed(_) | Self::Replaced(_) if !dry_run => Some(NEW_COPY),
+            Self::KeptNewer { .. } => {
+                Some("use that build, or name one client with --tool and pass --force.")
+            }
+            Self::KeptEdited(_) => {
+                Some("name one client with --tool and pass --force to replace it.")
+            }
+            Self::Left { .. } => Some("remove the link to let ownserp keep a current copy there."),
+            Self::SwitchedOff(_) => Some("ownserp skill auto-install on turns it on again."),
+            Self::Installed(_) | Self::Replaced(_) | Self::Unchanged(_) => None,
+        }
+    }
+}
+
+/// What happened to the copy of one client, or to the one folder that `--to` named.
+#[derive(Debug)]
+struct Placed {
+    client: Option<&'static str>,
+    outcome: anyhow::Result<InstallOutcome>,
+}
+
+impl Placed {
+    fn copy(&self) -> String {
+        self.client.map_or_else(
+            || format!("the {SKILL_NAME} skill"),
+            |client| format!("the {client} copy of the {SKILL_NAME} skill"),
+        )
+    }
+
+    fn draw(&self, page: &mut Page, dry_run: bool) {
+        let Ok(outcome) = &self.outcome else {
+            return;
+        };
+        let mut details = vec![Row::path("File", outcome.file())];
+        details.extend(outcome.next(dry_run).map(|step| Row::new("Next", step)));
+        page.change(&outcome.sentence(&self.copy(), dry_run), details);
+    }
+
+    fn to_json(&self, dry_run: bool) -> Value {
+        match &self.outcome {
+            Ok(outcome) => json!({
+                "client": self.client,
+                "file": outcome.file().display().to_string(),
+                "outcome": outcome.word(),
+                "detail": outcome.sentence(&self.copy(), dry_run),
+            }),
+            Err(error) => json!({
+                "client": self.client,
+                "file": Value::Null,
+                "outcome": "failed",
+                "detail": format!("{error:#}"),
+            }),
+        }
+    }
+}
+
+#[derive(Debug)]
+struct Installation {
+    placed: Vec<Placed>,
+    dry_run: bool,
+    home: PathBuf,
+}
+
+impl Installation {
+    fn draw(&self, page: &mut Page) {
+        if self.placed.is_empty() {
+            page.sentence(&format!(
+                "No client folder ({NO_CLIENT_FOLDER}) under {}, so nothing was written.",
+                self.home.display()
+            ));
+            page.sentence("Name the client to install it anyway:");
+            page.command(2, "ownserp skill install --tool claude-code");
+        }
+        for placed in &self.placed {
+            placed.draw(page, self.dry_run);
+        }
+    }
+
+    fn to_json(&self) -> Value {
+        let copies: Vec<Value> = self
+            .placed
+            .iter()
+            .map(|placed| placed.to_json(self.dry_run))
+            .collect();
+        json!({ "dryRun": self.dry_run, "copies": copies })
+    }
+
+    fn result(&self) -> anyhow::Result<()> {
+        let mut failures = self
+            .placed
+            .iter()
+            .filter_map(|placed| placed.outcome.as_ref().err());
+        let Some(first) = failures.next() else {
+            return Ok(());
+        };
+        report_failure(first);
+        failures.for_each(report_failure);
+        Err(CommandExit::silent(exit::code_of(first)))
     }
 }
 
@@ -224,25 +364,35 @@ enum Target {
 
 pub(crate) fn run(args: SkillArgs) -> anyhow::Result<()> {
     match args.command {
-        SkillCommand::Show => write_output(io::stdout().lock(), skill_markdown().as_bytes()),
+        SkillCommand::Show => show_raw(skill_markdown().as_bytes()),
         SkillCommand::Install(install) => {
             let target = target_of(&install)?;
-            let (lines, failure) = install_report(target, &install, &environment_value)?;
-            finish_after_print(failure.map_or(Ok(()), Err), emit_lines(&lines))
+            let installation = install_report(target, &install, &environment_value)?;
+            let printed = print(install.json, &installation.to_json(), |page| {
+                installation.draw(page);
+            });
+            finish_after_print(installation.result(), printed)
         }
-        SkillCommand::AutoInstall(AutoInstallArgs {
-            action: AutoInstallAction::Status { json: true },
-        }) => {
-            let document = status_json(skill_auto_install_file().as_deref());
-            crate::output::print(true, &document, &[])?;
-            Ok(())
-        }
-        SkillCommand::AutoInstall(switch) => {
-            let line = switch_line(switch.action, skill_auto_install_file().as_deref())?;
-            emit(&line)?;
-            Ok(())
+        SkillCommand::AutoInstall(AutoInstallArgs { action }) => {
+            switch_command(action, skill_auto_install_file().as_deref())
         }
     }
+}
+
+fn switch_command(action: AutoInstallAction, switch_file: Option<&Path>) -> anyhow::Result<()> {
+    let (wanted, json) = match action {
+        AutoInstallAction::On { json } => (Some(SkillAutoInstall::On), json),
+        AutoInstallAction::Off { json } => (Some(SkillAutoInstall::Off), json),
+        AutoInstallAction::Status { json } => (None, json),
+    };
+    if let Some(switch) = wanted {
+        change_switch(switch, switch_file)?;
+    }
+    let reading = read_skill_auto_install(switch_file);
+    print(json, &status_json(&reading), |page| match wanted {
+        Some(switch) => draw_switch(page, switch, &reading),
+        None => draw_status(page, &reading),
+    })
 }
 
 pub(crate) fn environment_value(name: &str) -> Option<String> {
@@ -300,32 +450,45 @@ fn install_report(
     target: Target,
     install: &InstallArgs,
     env: &impl Fn(&str) -> Option<String>,
-) -> anyhow::Result<(Vec<String>, Option<anyhow::Error>)> {
+) -> anyhow::Result<Installation> {
     let run = Run::command(honored_switch(install), install.dry_run);
-    let skills = match target {
+    let (client, record, skills) = match target {
         Target::Auto => {
             if install.force {
                 return Err(CommandExit::usage(
-                    "--force applies to one named skills folder; --to auto keeps a copy that a newer build wrote",
+                    "--force applies to one named skills folder; --to auto keeps a copy that a newer build wrote or that you changed",
                 ));
             }
             let home = client_home(env).ok_or_else(|| CommandExit::usage(NO_HOME))?;
-            return Ok(auto_lines(&home, run));
+            return Ok(Installation {
+                placed: auto_install(&home, run)
+                    .into_iter()
+                    .map(|(tool, outcome)| Placed {
+                        client: Some(tool.name()),
+                        outcome,
+                    })
+                    .collect(),
+                dry_run: install.dry_run,
+                home,
+            });
         }
-        Target::Folder(skills) => {
-            let request = named_request(install, run, None);
-            let outcome = place_skill(&skills.join(SKILL_NAME), skill_markdown(), request)?;
-            return Ok((vec![outcome.line(install.dry_run)], None));
-        }
+        Target::Folder(skills) => (None, None, skills),
         Target::Client { tool, scope } => {
             let skills = skills_folder(tool, &scope, env)?;
             refuse_link_out_of_project(&scope, &skills.join(SKILL_NAME))?;
-            skills
+            (Some(tool.name()), Some(skills.clone()), skills)
         }
     };
-    let request = named_request(install, run, Some(&skills));
+    let request = named_request(install, run, record.as_deref());
     let outcome = place_skill(&skills.join(SKILL_NAME), skill_markdown(), request)?;
-    Ok((vec![outcome.line(install.dry_run)], None))
+    Ok(Installation {
+        placed: vec![Placed {
+            client,
+            outcome: Ok(outcome),
+        }],
+        dry_run: install.dry_run,
+        home: skills,
+    })
 }
 
 #[cfg(test)]
@@ -368,6 +531,7 @@ fn outcome_of(
         (Verdict::Replace, _) => Ok(InstallOutcome::Replaced(file)),
         (Verdict::Unchanged, _) => Ok(InstallOutcome::Unchanged(file)),
         (Verdict::KeepNewer(build), _) => Ok(InstallOutcome::KeptNewer { file, build }),
+        (Verdict::KeepEdited, _) => Ok(InstallOutcome::KeptEdited(file)),
         (Verdict::Leave(state), Placement::Automatic) => Ok(InstallOutcome::Left { file, state }),
         (Verdict::Leave(state), Placement::Named { .. }) => Err(CommandExit::usage(format!(
             "{} is {state}; remove it, or pass --to with another skills folder",
@@ -417,12 +581,12 @@ fn place_skill(
     Ok(outcome)
 }
 
-fn record_build(skills: &Path, document: &str, wrote: bool) {
+fn record_build(skills: &Path, document: &str, was_written: bool) {
     let recorded = recorded_skill_build(skills, document.as_bytes());
     let is_behind = recorded
         .as_deref()
         .is_none_or(|build| build != ownserp_core::VERSION && !is_newer_build(build));
-    if !wrote && !is_behind {
+    if !was_written && !is_behind {
         return;
     }
     let record = skill_build_record(document.as_bytes());
@@ -471,29 +635,6 @@ fn auto_install(home: &Path, run: Run<'_>) -> Vec<(ClientTool, anyhow::Result<In
             (tool, outcome)
         })
         .collect()
-}
-
-fn auto_lines(home: &Path, run: Run<'_>) -> (Vec<String>, Option<anyhow::Error>) {
-    let outcomes = auto_install(home, run);
-    if outcomes.is_empty() {
-        let line = format!(
-            "no client folder ({NO_CLIENT_FOLDER}) under {}, so nothing was written; pass --tool or --to <folder> to pick one",
-            home.display()
-        );
-        return (vec![line], None);
-    }
-    let mut lines = Vec::new();
-    let mut failure = None;
-    for (tool, outcome) in outcomes {
-        match outcome {
-            Ok(outcome) => lines.push(format!("{}: {}", tool.name(), outcome.line(run.dry_run))),
-            Err(error) => {
-                lines.push(format!("{}: left as it is: {error:#}", tool.name()));
-                failure.get_or_insert(error);
-            }
-        }
-    }
-    (lines, failure)
 }
 
 pub(crate) fn auto_install_on_serve() {
@@ -589,7 +730,20 @@ fn auto_install_line(
                 reading.switch_step(SkillAutoInstall::Off)
             ),
         )),
-        Ok(outcome @ InstallOutcome::KeptNewer { .. }) => Some((true, outcome.summary())),
+        Ok(InstallOutcome::KeptNewer { file, build }) => Some((
+            true,
+            format!(
+                "kept the {SKILL_NAME} skill at {}, because the newer ownserp build {build} wrote it; use that build, or pass --force to a named install to write this one",
+                file.display()
+            ),
+        )),
+        Ok(InstallOutcome::KeptEdited(file)) => Some((
+            true,
+            format!(
+                "kept the {SKILL_NAME} skill at {}, because it was changed by hand, so it gets no update; ownserp doctor names the command that replaces it",
+                file.display()
+            ),
+        )),
         Ok(InstallOutcome::Left { file, state }) => Some((
             false,
             format!(
@@ -605,20 +759,14 @@ fn auto_install_line(
     }
 }
 
-fn switch_line(action: AutoInstallAction, switch_file: Option<&Path>) -> anyhow::Result<String> {
+fn change_switch(switch: SkillAutoInstall, switch_file: Option<&Path>) -> anyhow::Result<()> {
     let reading = read_skill_auto_install(switch_file);
-    let (switch, line) = match action {
-        AutoInstallAction::Status { .. } => return Ok(status_text(&reading)),
-        AutoInstallAction::On => (SkillAutoInstall::On, SWITCHED_ON),
-        AutoInstallAction::Off => (SkillAutoInstall::Off, SWITCHED_OFF),
-    };
     let Some(file) = reading.file.as_deref() else {
         return Err(CommandExit::usage(
             reading.unavailable().unwrap_or_default(),
         ));
     };
-    write_switch(file, switch)?;
-    Ok(line.to_owned())
+    write_switch(file, switch)
 }
 
 fn write_switch(file: &Path, switch: SkillAutoInstall) -> anyhow::Result<()> {
@@ -635,8 +783,7 @@ fn write_switch(file: &Path, switch: SkillAutoInstall) -> anyhow::Result<()> {
         .context("writing the skill auto install switch")
 }
 
-fn status_json(switch_file: Option<&Path>) -> Value {
-    let reading = read_skill_auto_install(switch_file);
+fn status_json(reading: &SkillAutoInstallReading) -> Value {
     json!({
         "switch": reading.switch.as_str(),
         "switchFile": reading.file.as_ref().map(|file| file.display().to_string()),
@@ -645,12 +792,43 @@ fn status_json(switch_file: Option<&Path>) -> Value {
     })
 }
 
-fn status_text(reading: &SkillAutoInstallReading) -> String {
-    let text = format!("skill auto install: {}", reading.describe());
-    match &reading.problem {
-        Some(problem) => format!("{text}\nproblem: {problem}"),
-        None => text,
-    }
+fn file_row(reading: &SkillAutoInstallReading) -> Row {
+    reading.file.as_ref().map_or_else(
+        || Row::new("File", reading.unavailable().unwrap_or("not set")),
+        |file| Row::path("File", file),
+    )
+}
+
+fn draw_switch(page: &mut Page, switch: SkillAutoInstall, reading: &SkillAutoInstallReading) {
+    let next = if switch == SkillAutoInstall::On {
+        "ownserp serve writes the skill into each client folder at its next start."
+    } else {
+        "ownserp serve leaves the skill as it is from its next start on."
+    };
+    page.change(
+        &format!("Switched the skill install of serve {}.", switch.as_str()),
+        vec![file_row(reading), Row::new("Next", next)],
+    );
+}
+
+fn draw_status(page: &mut Page, reading: &SkillAutoInstallReading) {
+    let decided_by = if reading.is_file_present {
+        "the switch file"
+    } else {
+        "the default, because there is no switch file"
+    };
+    let mut rows = vec![
+        Row::new("Install at startup", reading.switch.as_str()),
+        Row::new("Decided by", decided_by),
+        file_row(reading),
+    ];
+    rows.extend(
+        reading
+            .problem
+            .as_deref()
+            .map(|problem| Row::new("Problem", problem)),
+    );
+    page.record(&[("", rows)]);
 }
 
 pub(crate) fn current_skill_state() -> SkillState {
@@ -669,18 +847,40 @@ mod tests {
 
     use super::*;
     use crate::atomic_file::fixtures::leftover_temporaries;
-    use crate::exit;
+    use crate::output::fixtures::{at_both_widths, drawn};
     use crate::scratch::scratch_folder;
-    use crate::skill_state::fixtures::newer_copy;
+    use crate::skill_state::fixtures::{newer_copy, section_text};
     use crate::skill_state::{CopyRow, CopyScope, CopyState, skill_state};
 
     fn usage_code(error: &anyhow::Error) -> Option<u8> {
         error.downcast_ref::<CommandExit>().map(|exit| exit.code)
     }
 
+    fn text_of(installation: &Installation) -> String {
+        drawn(None, |page| installation.draw(page))
+    }
+
+    fn auto_into(home: &Path) -> Installation {
+        install_report(Target::Auto, &install_args(&[]), &home_env(home)).expect("auto install")
+    }
+
+    fn switched(action: &str, switch_file: &Path) -> anyhow::Result<()> {
+        let switch = match action {
+            "on" => SkillAutoInstall::On,
+            _ => SkillAutoInstall::Off,
+        };
+        change_switch(switch, Some(switch_file))
+    }
+
+    fn status_text(switch_file: &Path) -> String {
+        drawn(None, |page| {
+            draw_status(page, &read_skill_auto_install(Some(switch_file)));
+        })
+    }
+
     fn home_env(home: &Path) -> impl Fn(&str) -> Option<String> {
-        let map = BTreeMap::from([("HOME", home.display().to_string())]);
-        move |name: &str| map.get(name).cloned()
+        let variables = BTreeMap::from([("HOME", home.display().to_string())]);
+        move |name: &str| variables.get(name).cloned()
     }
 
     fn install_args(words: &[&str]) -> InstallArgs {
@@ -703,7 +903,7 @@ mod tests {
         assert_eq!(outcome, InstallOutcome::Installed(file.clone()));
         assert_eq!(std::fs::read_to_string(&file).expect("read"), "# skill\n");
         assert_eq!(leftover_temporaries(&folder), 0);
-        assert!(outcome.summary().contains(&file.display().to_string()));
+        assert_eq!(outcome.file(), &file);
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
@@ -735,11 +935,11 @@ mod tests {
         use std::os::unix::fs::PermissionsExt;
         let base = scratch_folder("skill", "read-only");
         std::fs::set_permissions(&base, std::fs::Permissions::from_mode(0o500)).expect("lock");
-        let writable_anyway = std::fs::write(base.join("probe"), "").is_ok();
+        let is_writable_anyway = std::fs::write(base.join("probe"), "").is_ok();
         let folder = base.join("skills").join("ownserp");
         let outcome = install_skill(&folder, "# skill\n", false);
         std::fs::set_permissions(&base, std::fs::Permissions::from_mode(0o700)).expect("unlock");
-        if writable_anyway {
+        if is_writable_anyway {
             return;
         }
         let error = outcome.expect_err("refused");
@@ -825,7 +1025,7 @@ mod tests {
         assert!(matches!(
             switch.command,
             SkillCommand::AutoInstall(AutoInstallArgs {
-                action: AutoInstallAction::Off
+                action: AutoInstallAction::Off { json: false }
             })
         ));
         let client = install_args(&["--tool", "command-code", "--scope", "project"]);
@@ -846,13 +1046,21 @@ mod tests {
         let home = scratch_folder("skill", "tool-codex");
         let install = install_args(&["--tool", "codex"]);
         let target = target_of(&install).expect("target");
-        let (lines, _) = install_report(target, &install, &home_env(&home)).expect("install");
+        let installed = install_report(target, &install, &home_env(&home)).expect("install");
         let skills = home.join(".agents").join("skills");
         let file = skills.join("ownserp").join(SKILL_FILE_NAME);
         assert_eq!(
-            lines,
-            [format!("installed the ownserp skill at {}", file.display())]
+            text_of(&installed),
+            format!(
+                "Installed the codex copy of the ownserp skill.\n  File: {}\n  Next: {NEW_COPY}\n",
+                file.display()
+            )
         );
+        let document = installed.to_json();
+        assert_eq!(document["dryRun"], false);
+        assert_eq!(document["copies"][0]["client"], "codex");
+        assert_eq!(document["copies"][0]["outcome"], "installed");
+        assert_eq!(document["copies"][0]["file"], file.display().to_string());
         assert_eq!(
             std::fs::read_to_string(&file).expect("skill"),
             skill_markdown()
@@ -890,14 +1098,14 @@ mod tests {
                     .join("skills")
                     .join("ownserp")
                     .join("SKILL.md");
-                let (planned, _) =
-                    install_report(target, &install, &home_env(&home)).expect("plan");
+                let planned = install_report(target, &install, &home_env(&home)).expect("plan");
                 assert_eq!(
-                    planned,
-                    [format!(
-                        "dry run: would install the ownserp skill at {}",
+                    text_of(&planned),
+                    format!(
+                        "Would install the {} copy of the ownserp skill.\n  File: {}\n",
+                        tool.name(),
                         file.display()
-                    )]
+                    )
                 );
                 assert!(!file.exists(), "{tool:?} {scope:?}");
                 let target = Target::Client { tool, scope };
@@ -964,14 +1172,15 @@ mod tests {
     #[test]
     fn auto_install_replaces_a_stale_copy_and_says_when_no_client_is_present() {
         let home = scratch_folder("skill", "auto-stale");
-        let (lines, failure) = auto_lines(&home, Run::command(SkillAutoInstall::On, false));
-        assert!(failure.is_none());
+        let nothing = auto_into(&home);
+        assert!(nothing.result().is_ok());
+        let text = text_of(&nothing);
+        assert!(text.contains("nothing was written"), "{text}");
         assert!(
-            lines
-                .iter()
-                .all(|line| line.contains("nothing was written")),
-            "{lines:?}"
+            text.ends_with("  ownserp skill install --tool claude-code\n"),
+            "{text}"
         );
+        assert_eq!(nothing.to_json()["copies"], json!([]));
         std::fs::create_dir(home.join(".codex")).expect("codex");
         let file = home
             .join(".agents")
@@ -980,19 +1189,121 @@ mod tests {
             .join(SKILL_FILE_NAME);
         std::fs::create_dir_all(file.parent().expect("parent")).expect("folder");
         std::fs::write(&file, "# an older copy\n").expect("stale");
-        let (lines, failure) = auto_lines(&home, Run::command(SkillAutoInstall::On, false));
-        assert!(failure.is_none());
-        assert_eq!(
-            lines,
-            [format!(
-                "codex: replaced the ownserp skill at {}",
-                file.display()
-            )]
+        let replaced = auto_into(&home);
+        assert!(replaced.result().is_ok());
+        assert!(
+            text_of(&replaced).starts_with("Replaced the codex copy of the ownserp skill.\n"),
+            "{}",
+            text_of(&replaced)
         );
         assert_eq!(
             std::fs::read_to_string(&file).expect("skill"),
             skill_markdown()
         );
+    }
+
+    #[test]
+    fn a_copy_changed_by_hand_is_kept_by_auto_install_until_force_replaces_it() {
+        let home = scratch_folder("skill", "edited-kept");
+        std::fs::create_dir(home.join(".claude")).expect("claude");
+        assert!(auto_into(&home).result().is_ok());
+        let file = home
+            .join(".claude")
+            .join("skills")
+            .join("ownserp")
+            .join(SKILL_FILE_NAME);
+        std::fs::write(&file, "# my own words\n").expect("edit");
+        let kept = auto_into(&home);
+        assert_eq!(kept.to_json()["copies"][0]["outcome"], "keptEdited");
+        assert!(
+            text_of(&kept).contains("changed by hand"),
+            "{}",
+            text_of(&kept)
+        );
+        let switch_file = home.join("skill-auto-install");
+        let lines = serve_report(&read_skill_auto_install(Some(&switch_file)), &home, None);
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert!(lines[0].1, "a kept edit is a warning");
+        assert_eq!(
+            std::fs::read_to_string(&file).expect("skill"),
+            "# my own words\n"
+        );
+        let forced = install_args(&["--tool", "claude-code", "--force"]);
+        let target = target_of(&forced).expect("target");
+        install_report(target, &forced, &home_env(&home)).expect("forced");
+        assert_eq!(
+            std::fs::read_to_string(&file).expect("skill"),
+            skill_markdown()
+        );
+        assert_eq!(
+            auto_into(&home).to_json()["copies"][0]["outcome"],
+            "unchanged"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_linked_client_folder_is_left_alone_by_every_placement() {
+        let base = scratch_folder("skill", "linked-folder");
+        let home = base.join("home");
+        let dotfiles = base.join("dotfiles");
+        let theirs = dotfiles.join("ownserp").join(SKILL_FILE_NAME);
+        std::fs::create_dir_all(home.join(".claude")).expect("client");
+        std::fs::create_dir_all(dotfiles.join("ownserp")).expect("dotfiles");
+        std::fs::write(&theirs, "# theirs\n").expect("seed");
+        std::os::unix::fs::symlink(&dotfiles, home.join(".claude").join("skills")).expect("link");
+        let left = auto_into(&home);
+        assert_eq!(left.to_json()["copies"][0]["outcome"], "left");
+        assert!(
+            text_of(&left).contains("symbolic link"),
+            "{}",
+            text_of(&left)
+        );
+        let forced = install_args(&["--tool", "claude-code", "--force"]);
+        let target = target_of(&forced).expect("target");
+        let error = install_report(target, &forced, &home_env(&home)).expect_err("refused");
+        assert_eq!(usage_code(&error), Some(exit::USAGE));
+        assert_eq!(
+            std::fs::read_to_string(&theirs).expect("theirs"),
+            "# theirs\n"
+        );
+        assert!(!dotfiles.join(SKILL_BUILD_RECORD).exists());
+    }
+
+    #[test]
+    fn every_install_outcome_has_its_page() {
+        let file = || PathBuf::from("/home/sam/.claude/skills/ownserp/SKILL.md");
+        let outcomes = [
+            InstallOutcome::Installed(file()),
+            InstallOutcome::Replaced(file()),
+            InstallOutcome::Unchanged(file()),
+            InstallOutcome::KeptNewer {
+                file: file(),
+                build: "9.0.0".to_owned(),
+            },
+            InstallOutcome::KeptEdited(file()),
+            InstallOutcome::Left {
+                file: file(),
+                state: "a symbolic link, which ownserp leaves alone".to_owned(),
+            },
+            InstallOutcome::SwitchedOff(file()),
+        ];
+        let installation = |dry_run| Installation {
+            placed: Vec::new(),
+            dry_run,
+            home: PathBuf::from("/home/sam"),
+        };
+        let mut shown = vec![at_both_widths(|page| installation(false).draw(page))];
+        for outcome in outcomes {
+            let placed = Placed {
+                client: Some("claude-code"),
+                outcome: Ok(outcome),
+            };
+            for dry_run in [false, true] {
+                shown.push(at_both_widths(|page| placed.draw(page, dry_run)));
+            }
+        }
+        insta::assert_snapshot!("skill-install", shown.join("\n"));
     }
 
     #[test]
@@ -1006,27 +1317,26 @@ mod tests {
             .join("skills")
             .join("ownserp")
             .join(SKILL_FILE_NAME);
-        let off = switch_line(AutoInstallAction::Off, Some(&switch_file)).expect("off");
-        assert!(off.starts_with("skill auto install is off"), "{off}");
+        switched("off", &switch_file).expect("off");
         assert!(
             enabled_auto_install(&read_skill_auto_install(Some(&switch_file)), &home).is_empty()
         );
         assert!(!file.exists());
-        let status = switch_line(
-            AutoInstallAction::Status { json: false },
-            Some(&switch_file),
-        )
-        .expect("status");
-        assert_eq!(
-            status,
-            format!("skill auto install: off [{}]", switch_file.display())
+        let status = status_text(&switch_file);
+        assert!(status.starts_with("Install at startup:  off\n"), "{status}");
+        assert!(
+            status.contains(&switch_file.display().to_string()),
+            "{status}"
         );
-        let document = status_json(Some(&switch_file));
+        let document = status_json(&read_skill_auto_install(Some(&switch_file)));
         assert_eq!(document["switch"], "off");
         assert_eq!(document["switchFilePresent"], true);
         assert_eq!(document["problem"], Value::Null);
-        assert_eq!(status_json(None)["switchFile"], Value::Null);
-        switch_line(AutoInstallAction::On, Some(&switch_file)).expect("on");
+        assert_eq!(
+            status_json(&read_skill_auto_install(None))["switchFile"],
+            Value::Null
+        );
+        switched("on", &switch_file).expect("on");
         assert_eq!(
             enabled_auto_install(&read_skill_auto_install(Some(&switch_file)), &home).len(),
             1
@@ -1041,22 +1351,30 @@ mod tests {
             SkillAutoInstall::On
         );
         assert_eq!(read_skill_auto_install(None).switch, SkillAutoInstall::On);
-        let error = switch_line(AutoInstallAction::Off, None).expect_err("no folder");
+        let error = change_switch(SkillAutoInstall::Off, None).expect_err("no folder");
         assert_eq!(usage_code(&error), Some(exit::USAGE));
     }
 
     #[test]
     fn one_decision_covers_every_switch_copy_placement_and_force() {
         let build = || "9999.0.0".to_owned();
-        let copies: [CopyState; 6] = [
+        let link = || SkillCopy::Link {
+            path: PathBuf::from("skills"),
+        };
+        let differs = |newer_build, is_edited| {
+            Ok(SkillCopy::Differs {
+                newer_build,
+                is_edited,
+            })
+        };
+        let copies: [CopyState; 7] = [
             Err("boom".to_owned()),
             Ok(SkillCopy::Missing),
             Ok(SkillCopy::Current),
-            Ok(SkillCopy::Differs { newer_build: None }),
-            Ok(SkillCopy::Differs {
-                newer_build: Some(build()),
-            }),
-            Ok(SkillCopy::Link),
+            differs(None, false),
+            differs(None, true),
+            differs(Some(build()), false),
+            Ok(link()),
         ];
         let placements = [
             Placement::Named { force: false },
@@ -1064,12 +1382,13 @@ mod tests {
             Placement::Automatic,
         ];
         let unreadable = || Verdict::Unreadable("boom".to_owned());
-        let leave = || Verdict::Leave(SkillCopy::Link.describe());
-        let expected: [[Verdict; 3]; 6] = [
+        let leave = || Verdict::Leave(link().describe());
+        let expected: [[Verdict; 3]; 7] = [
             [unreadable(), unreadable(), unreadable()],
             [Verdict::Install, Verdict::Install, Verdict::Install],
             [Verdict::Unchanged, Verdict::Unchanged, Verdict::Unchanged],
             [Verdict::Refuse(None), Verdict::Replace, Verdict::Replace],
+            [Verdict::Refuse(None), Verdict::Replace, Verdict::KeepEdited],
             [
                 Verdict::Refuse(Some(build())),
                 Verdict::Replace,
@@ -1119,12 +1438,12 @@ mod tests {
             "{case}"
         );
         let file = Path::new("skills").join(SKILL_NAME).join(SKILL_FILE_NAME);
-        let refused = !is_off && is_refused(placement, verdict);
+        let is_refusal = !is_off && is_refused(placement, verdict);
         match outcome_of(&file, decision.clone(), placement) {
             Ok(InstallOutcome::SwitchedOff(path)) => assert!(is_off && path == file, "{case}"),
-            Ok(placed) => assert!(!is_off && !refused, "{case}: {placed:?}"),
+            Ok(placed) => assert!(!is_off && !is_refusal, "{case}: {placed:?}"),
             Err(error) => {
-                assert!(refused, "{case}: {error:#}");
+                assert!(is_refusal, "{case}: {error:#}");
                 assert_eq!(usage_code(&error), Some(exit::USAGE), "{case}");
             }
         }
@@ -1196,16 +1515,17 @@ mod tests {
             line.contains("is a symbolic link, which ownserp leaves alone"),
             "{line}"
         );
-        let (lines, failure) = auto_lines(&home, Run::command(SkillAutoInstall::On, false));
-        assert!(failure.is_none(), "{lines:?}");
-        assert!(lines[0].starts_with("claude-code: left "), "{lines:?}");
-        let state = skill_state(Some(&switch_file), Some(&home));
-        let text = state.text_lines().join("\n");
+        let left = text_of(&auto_into(&home));
         assert!(
-            text.contains(&format!(
-                "  claude-code: a symbolic link, which ownserp leaves alone; remove it, then run ownserp skill install --tool claude-code to replace it, at {}",
-                file.display()
-            )),
+            left.starts_with("Left the claude-code copy of the ownserp skill as it is"),
+            "{left}"
+        );
+        let state = skill_state(Some(&switch_file), Some(&home));
+        let text = section_text(&state);
+        assert!(
+            text.contains(
+                "a symbolic link, which ownserp leaves alone; remove it, then run ownserp skill install --tool claude-code to replace it"
+            ),
             "{text}"
         );
         assert_eq!(state.to_json()["copies"][0]["state"], "link");
@@ -1236,11 +1556,11 @@ mod tests {
         let client = home.join(".claude");
         std::fs::create_dir_all(&client).expect("client");
         std::fs::set_permissions(&client, std::fs::Permissions::from_mode(0o500)).expect("lock");
-        let writable_anyway = std::fs::write(client.join("probe"), "").is_ok();
+        let is_writable_anyway = std::fs::write(client.join("probe"), "").is_ok();
         let reading = read_skill_auto_install(Some(&base.join("skill-auto-install")));
         let lines = serve_report(&reading, &home, None);
         std::fs::set_permissions(&client, std::fs::Permissions::from_mode(0o700)).expect("unlock");
-        if writable_anyway {
+        if is_writable_anyway {
             return;
         }
         assert_eq!(lines.len(), 1, "{lines:?}");
@@ -1267,15 +1587,17 @@ mod tests {
         std::fs::write(current.join(SKILL_FILE_NAME), skill_markdown()).expect("current");
         let switch_file = base.join("skill-auto-install");
         let state = skill_state_in(Some(&switch_file), Some(&home), Some(&project));
-        let text = state.text_lines().join("\n");
+        let text = section_text(&state);
         assert!(
-            text.contains(&format!(
-                "  claude-code (project): differs from this build; run ownserp skill install --tool claude-code --scope project --force, at {}",
-                stale.join(SKILL_FILE_NAME).display()
-            )),
+            text.contains(
+                "claude-code (project)  differs from this build; run ownserp skill install --tool claude-code --scope project --force"
+            ),
             "{text}"
         );
-        assert!(text.contains("  codex (project): current, at "), "{text}");
+        assert!(
+            text.contains("  ok       codex (project)        current\n"),
+            "{text}"
+        );
         assert!(!text.contains("command-code (project)"), "{text}");
         let document = state.to_json();
         let states: Vec<&str> = document["projectCopies"]
@@ -1353,22 +1675,10 @@ mod tests {
             problems[0].contains(&format!("{move_away} `ownserp skill auto-install on`")),
             "{problems:?}"
         );
-        let text = doctor.text_lines().join("\n");
-        assert!(
-            text.contains(&format!(
-                "  auto_install problem: {}",
-                switch_file.display()
-            )),
-            "{text}"
-        );
-        assert!(text.contains(move_away), "{text}");
-        let status = switch_line(
-            AutoInstallAction::Status { json: false },
-            Some(&switch_file),
-        )
-        .expect("status");
+        assert!(section_text(&doctor).contains("  failed   auto install"));
+        let status = status_text(&switch_file);
         assert!(status.contains(move_away), "{status}");
-        let error = switch_line(AutoInstallAction::Off, Some(&switch_file)).expect_err("blocked");
+        let error = switched("off", &switch_file).expect_err("blocked");
         assert!(
             error
                 .to_string()

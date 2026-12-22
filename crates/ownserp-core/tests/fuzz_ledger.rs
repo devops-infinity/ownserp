@@ -198,9 +198,9 @@ proptest! {
         let path = case_path("truncated");
         let readings = read_without_writing(&path, &SEED.bytes[..at])?;
         let whole = SEED.line_ends.iter().filter(|end| **end <= at).count() as u64;
-        let at_boundary = at == 0 || SEED.line_ends.contains(&at);
+        let is_at_boundary = at == 0 || SEED.line_ends.contains(&at);
         let lacks_only_newline = SEED.line_ends.contains(&(at + 1));
-        let (expected_state, rows_after_open) = if at_boundary {
+        let (expected_state, rows_after_open) = if is_at_boundary {
             (LedgerState::Healthy, Some(whole))
         } else if lacks_only_newline {
             (LedgerState::RepairableTail, Some(whole + 1))
@@ -212,7 +212,7 @@ proptest! {
         prop_assert!(readings.first.rows <= u64::from(SEED_ROWS));
         prop_assert_eq!(readings.first.rows, whole);
         prop_assert_eq!(readings.first.state, expected_state, "{}", readings.first.detail);
-        if at_boundary {
+        if is_at_boundary {
             prop_assert_eq!(readings.verified.as_ref().ok(), Some(&whole));
         } else {
             prop_assert!(readings.verified.is_err());

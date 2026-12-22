@@ -1,0 +1,96 @@
+---
+source: crates/ownserp/src/tool.rs
+expression: "at_both_widths(|page| draw_tools(page, &entries))"
+---
+===== 80 columns =====
+Tool          Price                         Purpose
+search        1 credit                      Google web results
+images        1 credit, 2 above 10 results  Google image results
+news          1 credit                      Google news results
+places        1 credit                      Businesses in a named area
+maps          3 credits                     Places near a point on the map
+videos        1 credit                      Google video results
+shopping      2 credits                     Google shopping listings with prices
+scholar       1 credit                      Papers from Google Scholar
+patents       1 credit                      Patents from Google Patents
+autocomplete  1 credit                      What Google suggests for a query
+reviews       1 credit                      Reviews of one place
+lens          3 credits                     Pages that show an image
+scrape        2, 6, or 10 credits           The text of one page
+locations     free                          Location names for --location
+resolve       free                          Targets of Google redirect links
+research      about 14 credits              Search, read, and cite in one run
+batch         each at its price             Up to 100 queries at once
+status        free                          Whether the Serper API is up
+usage         free                          Calls, credits, and the budget left
+
+The arguments of one tool:
+  ownserp search --help
+
+===== 40 columns =====
+search
+  price: 1 credit
+  purpose: Google web results
+images
+  price: 1 credit, 2 above 10 results
+  purpose: Google image results
+news
+  price: 1 credit
+  purpose: Google news results
+places
+  price: 1 credit
+  purpose: Businesses in a named area
+maps
+  price: 3 credits
+  purpose: Places near a point on the
+    map
+videos
+  price: 1 credit
+  purpose: Google video results
+shopping
+  price: 2 credits
+  purpose: Google shopping listings with
+    prices
+scholar
+  price: 1 credit
+  purpose: Papers from Google Scholar
+patents
+  price: 1 credit
+  purpose: Patents from Google Patents
+autocomplete
+  price: 1 credit
+  purpose: What Google suggests for a
+    query
+reviews
+  price: 1 credit
+  purpose: Reviews of one place
+lens
+  price: 3 credits
+  purpose: Pages that show an image
+scrape
+  price: 2, 6, or 10 credits
+  purpose: The text of one page
+locations
+  price: free
+  purpose: Location names for --location
+resolve
+  price: free
+  purpose: Targets of Google redirect
+    links
+research
+  price: about 14 credits
+  purpose: Search, read, and cite in one
+    run
+batch
+  price: each at its price
+  purpose: Up to 100 queries at once
+status
+  price: free
+  purpose: Whether the Serper API is up
+usage
+  price: free
+  purpose: Calls, credits, and the
+    budget left
+
+The arguments of one tool:
+  ownserp search --help

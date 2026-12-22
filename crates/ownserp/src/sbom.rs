@@ -1,5 +1,4 @@
 use std::collections::{BTreeMap, BTreeSet};
-use std::io;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -9,7 +8,9 @@ use ownserp_core::serde_json::{self, Map, Value, json};
 
 use crate::atomic_file::{WORLD_READABLE, write_atomically};
 use crate::exit::CommandExit;
-use crate::output::{emit, write_output};
+use crate::help_text::FILES;
+use crate::output::{page, show, show_raw};
+use crate::ui::Row;
 
 const SPEC_VERSION: &str = "1.6";
 const LATEST_EPOCH: u64 = 253_402_300_799;
@@ -24,19 +25,23 @@ pub(crate) struct SbomArgs {
     #[arg(
         long,
         value_name = "PATH",
-        help = "Cargo.lock to read [default: the first Cargo.lock in the current folder or a folder above it]"
+        help_heading = FILES,
+        help = "Cargo.lock to read",
+        long_help = "Cargo.lock to read. Without it, the first one in the current folder or a folder above it counts."
     )]
     pub(crate) lockfile: Option<PathBuf>,
     #[arg(
         long,
         value_name = "PATH",
-        help = "Write the CycloneDX JSON to this file instead of stdout"
+        help_heading = FILES,
+        help = "Write to this file instead of stdout"
     )]
     pub(crate) output: Option<PathBuf>,
     #[arg(
         long,
         requires = "output",
-        help = "Replace the --output file when it already exists"
+        help_heading = FILES,
+        help = "Replace the --output file"
     )]
     pub(crate) force: bool,
 }
@@ -86,10 +91,14 @@ pub(crate) fn run(args: SbomArgs) -> anyhow::Result<()> {
     match args.output {
         Some(path) => {
             write_atomically(&path, &bytes, WORLD_READABLE)?;
-            emit(&format!("wrote {}", path.display()))?;
-            Ok(())
+            let mut page = page();
+            page.change(
+                "Wrote the bill of materials.",
+                vec![Row::path("File", &path)],
+            );
+            show(page)
         }
-        None => write_output(io::stdout().lock(), &bytes),
+        None => show_raw(&bytes),
     }
 }
 

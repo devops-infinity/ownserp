@@ -176,13 +176,13 @@ fn parse_fault(text: &str, error: &toml::de::Error) -> String {
         .as_bytes()
         .get(..span.start.min(text.len()))
         .unwrap_or_default();
-    let line = before.iter().filter(|byte| **byte == b'\n').count() + 1;
+    let line_number = before.iter().filter(|byte| **byte == b'\n').count() + 1;
     let line_before = before
         .rsplit(|byte| *byte == b'\n')
         .next()
         .unwrap_or_default();
     let column = String::from_utf8_lossy(line_before).chars().count() + 1;
-    format!("line {line}, column {column}: {message}")
+    format!("line {line_number}, column {column}: {message}")
 }
 
 fn parse(text: &str) -> Result<Table, ConfigEditRefusal> {

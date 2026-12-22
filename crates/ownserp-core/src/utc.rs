@@ -37,7 +37,7 @@ pub(crate) fn iso_day(text: &str) -> Option<String> {
 
 pub(crate) fn parse_rfc3339(text: &str) -> Option<u64> {
     let bytes = text.as_bytes();
-    let shape_ok = bytes.len() == 20
+    let is_well_formed = bytes.len() == 20
         && bytes.iter().enumerate().all(|(index, byte)| match index {
             4 | 7 => *byte == b'-',
             10 => *byte == b'T',
@@ -45,7 +45,7 @@ pub(crate) fn parse_rfc3339(text: &str) -> Option<u64> {
             19 => *byte == b'Z',
             _ => byte.is_ascii_digit(),
         });
-    if !shape_ok {
+    if !is_well_formed {
         return None;
     }
     let field = |range: std::ops::Range<usize>| text.get(range)?.parse::<i64>().ok();

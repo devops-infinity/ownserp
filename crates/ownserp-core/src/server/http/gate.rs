@@ -284,7 +284,7 @@ async fn hold_slot(
             Some(hold) => Some(hold),
             None => {
                 return busy(
-                    "this caller already holds its share of the in-flight requests",
+                    "this caller already holds its share of the running requests",
                     instance,
                 );
             }

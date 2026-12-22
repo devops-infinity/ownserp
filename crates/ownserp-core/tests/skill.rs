@@ -59,20 +59,48 @@ fn the_skill_uses_no_old_tool_names_and_no_em_dash() {
     assert!(!text.contains('\u{2014}'), "the skill holds an em dash");
 }
 
-const CODES_A_MODEL_CANNOT_ACT_ON: &[&str] = &["ownserp.update_rate_limited"];
+const SKILL_CHARACTER_LIMIT: usize = 5000;
+
+const CODES_THAT_NEED_MORE_THAN_THEIR_REMEDY: &[&str] = &[
+    "ownserp.upstream_failed",
+    "ownserp.deadline_exceeded",
+    "ownserp.cancelled",
+    "ownserp.budget_refused",
+    "ownserp.auth_missing",
+    "ownserp.auth_failed",
+    "ownserp.unauthorized",
+    "ownserp.credits_exhausted",
+    "ownserp.run_once_unknown",
+];
+
+#[test]
+fn the_skill_stays_under_its_character_limit() {
+    let length = skill_markdown().chars().count();
+    assert!(
+        length < SKILL_CHARACTER_LIMIT,
+        "the skill holds {length} characters"
+    );
+}
+
+#[test]
+fn the_skill_shows_a_call_for_each_surface() {
+    let text = skill_markdown();
+    for call in [
+        "`mcp__ownserp__search`",
+        "`POST /v1/search`",
+        "`ownserp search --args",
+    ] {
+        assert!(text.contains(call), "the skill does not show {call}");
+    }
+}
 
 #[test]
 fn the_skill_names_only_error_codes_the_server_can_return() {
     let text = skill_markdown();
-    for code in CODES_A_MODEL_CANNOT_ACT_ON {
-        assert!(ERROR_CODES.contains(code), "{code} is not in the registry");
-    }
-    for code in ERROR_CODES {
-        let taught = text.contains(&format!("`{code}`"));
-        let skipped = CODES_A_MODEL_CANNOT_ACT_ON.contains(code);
+    for code in CODES_THAT_NEED_MORE_THAN_THEIR_REMEDY {
         assert!(
-            taught != skipped,
-            "{code}: taught {taught}, skipped {skipped}"
+            text.contains(&format!("`{code}`")),
+            "the skill does not say what to do on {code}"
         );
     }
     for (index, _) in text.match_indices("`ownserp.") {
@@ -144,4 +172,21 @@ fn the_server_declares_resources_and_points_at_the_skill() {
     assert!(instructions.contains(SKILL_URI));
     let info_json = serde_json::to_value(&info).expect("json");
     assert!(info_json["capabilities"]["resources"].is_object());
+}
+
+#[cfg(unix)]
+#[test]
+fn the_skills_folder_holds_a_link_to_the_embedded_skill() {
+    let link =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../skills/ownserp/SKILL.md");
+    let found = std::fs::symlink_metadata(&link).expect("skills/ownserp/SKILL.md");
+    assert!(
+        found.file_type().is_symlink(),
+        "{} is a copy",
+        link.display()
+    );
+    assert_eq!(
+        std::fs::read_to_string(&link).expect("the link resolves"),
+        skill_markdown()
+    );
 }

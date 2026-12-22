@@ -138,9 +138,9 @@ mod tests {
     #[test]
     fn the_home_folder_must_be_absolute() {
         let home = std::env::temp_dir().join("ownserp-tester");
-        let map = BTreeMap::from([("HOME", home.display().to_string())]);
+        let variables = BTreeMap::from([("HOME", home.display().to_string())]);
         assert_eq!(
-            client_home(&|name: &str| map.get(name).cloned()),
+            client_home(&|name: &str| variables.get(name).cloned()),
             Some(home)
         );
         let relative = BTreeMap::from([("HOME", "relative".to_owned())]);

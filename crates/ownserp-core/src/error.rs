@@ -11,6 +11,8 @@ const RUN_ONCE_RETRY_SECS: u64 = 2;
 const LEDGER_RECOVERY_RETRY_SECS: u64 = crate::ledger::RECOVERY_INTERVAL.as_secs();
 pub(crate) const CALLING_SERPER: &str = "calling Serper";
 pub(crate) const READING_SERPER: &str = "reading the Serper response";
+pub(crate) const RUNNING_TOOL_CALL: &str = "running a tool call";
+pub(crate) const MAY_BE_BILLED: &str = "mayBeBilled";
 pub(crate) const HEALTH_RETRY_REMEDY: &str = "The health route is free, so nothing was billed. Wait, call `status` again, and check https://serper.betteruptime.com if it repeats.";
 pub(crate) const GITHUB_RETRY_REMEDY: &str = "The lookup is free and nothing was changed. Wait a minute and run the command again, and check https://www.githubstatus.com if it repeats.";
 const LEDGER_RECOVERY_REMEDY: &str = "The ledger failed a read or write that ownserp retries by itself, so paid calls resume once it succeeds. Nothing was sent or billed for this call: wait the seconds in retryAfterSecs and call again. If the refusal lasts for minutes, tell the operator, who runs `ownserp audit verify` and checks the ledger directory's permissions and free space.";
@@ -40,6 +42,7 @@ pub(crate) mod code {
     pub(crate) const RATE_LIMITED: &str = "ownserp.rate_limited";
     pub(crate) const RUN_ONCE_IN_FLIGHT: &str = "ownserp.run_once_in_flight";
     pub(crate) const RUN_ONCE_KEY_REUSED: &str = "ownserp.run_once_key_reused";
+    pub(crate) const RUN_ONCE_UNKNOWN: &str = "ownserp.run_once_unknown";
     pub(crate) const SHUTTING_DOWN: &str = "ownserp.shutting_down";
     pub(crate) const TOKEN_STORE_UNREADABLE: &str = "ownserp.token_store_unreadable";
     pub(crate) const TOOL_DISABLED: &str = "ownserp.tool_disabled";
@@ -70,6 +73,7 @@ pub(crate) mod code {
         RATE_LIMITED,
         RUN_ONCE_IN_FLIGHT,
         RUN_ONCE_KEY_REUSED,
+        RUN_ONCE_UNKNOWN,
         SHUTTING_DOWN,
         TOKEN_STORE_UNREADABLE,
         TOOL_DISABLED,
@@ -481,6 +485,15 @@ impl Error {
         ) && !self.is_unbilled()
     }
 
+    fn may_have_charged(&self) -> bool {
+        match self {
+            Self::Network { context, .. } => matches!(*context, CALLING_SERPER | READING_SERPER),
+            Self::Json { .. } | Self::Projection(_) => true,
+            Self::Io { context, .. } => *context == RUNNING_TOOL_CALL,
+            _ => self.may_be_billed(),
+        }
+    }
+
     pub(crate) fn billed_credits(&self, estimate: u32) -> u32 {
         if self.may_be_billed() { estimate } else { 0 }
     }
@@ -602,7 +615,7 @@ impl Error {
         }
     }
 
-    /// Error body for clients: code, message, remedy, retry hints, and for some errors the causes.
+    /// Error body for clients: code, message, remedy, retry and billing facts, and for some errors the causes.
     pub fn to_json(&self) -> Value {
         let message = client_text(&self.to_string(), ERROR_MESSAGE_CHARS);
         let mut body = serde_json::Map::new();
@@ -610,6 +623,7 @@ impl Error {
         body.insert("message".to_owned(), json!(message));
         body.insert("remedy".to_owned(), json!(self.remedy()));
         body.insert("isRetryable".to_owned(), json!(self.is_retryable()));
+        body.insert(MAY_BE_BILLED.to_owned(), json!(self.may_have_charged()));
         if let Some(seconds) = self.retry_after_secs() {
             body.insert("retryAfterSecs".to_owned(), json!(seconds));
         }
@@ -1067,6 +1081,39 @@ mod tests {
     }
 
     #[test]
+    fn an_error_body_says_whether_the_call_may_be_billed() {
+        let shown = |error: &Error| error.to_json()[MAY_BE_BILLED].as_bool();
+        let refused = Error::connect_failed(std::io::Error::other("refused"));
+        let lost = Error::network(CALLING_SERPER, std::io::Error::other("reset"));
+        assert_eq!(refused.code(), lost.code());
+        assert_eq!(shown(&refused), Some(false));
+        assert_eq!(shown(&lost), Some(true));
+        let json = serde_json::from_str::<Value>("{").expect_err("invalid json");
+        for error in [
+            Error::Projection("shape".to_owned()),
+            super::json("shaping a result")(json),
+            io_error(RUNNING_TOOL_CALL),
+            Error::DeadlineExceeded,
+        ] {
+            assert_eq!(shown(&error), Some(true), "{error:?}");
+        }
+        for error in [
+            Error::network(
+                "asking GitHub for the latest release",
+                std::io::Error::other("reset"),
+            ),
+            io_error("binding the HTTP listener"),
+            Error::InvalidArgs("q".to_owned()),
+            Error::Upstream {
+                status: 500,
+                message: String::new(),
+            },
+        ] {
+            assert_eq!(shown(&error), Some(false), "{error:?}");
+        }
+    }
+
+    #[test]
     fn a_gateway_failure_or_request_timeout_may_have_been_billed() {
         for status in [408, 501, 502, 504, 505, 511, 599] {
             let error = Error::Upstream {
@@ -1491,7 +1538,7 @@ mod tests {
 
     #[test]
     fn the_public_code_registry_holds_every_code_once() {
-        assert_eq!(ERROR_CODES.len(), 28);
+        assert_eq!(ERROR_CODES.len(), 29);
         let unique: std::collections::BTreeSet<&str> = ERROR_CODES.iter().copied().collect();
         assert_eq!(unique.len(), ERROR_CODES.len());
         assert!(ERROR_CODES.iter().all(|code| code.starts_with("ownserp.")));

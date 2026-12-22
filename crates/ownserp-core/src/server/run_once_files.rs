@@ -246,16 +246,16 @@ fn open_regular(path: &Path, label: &str) -> Result<Option<File>, Fault> {
 }
 
 fn write_atomic(path: &Path, label: &str, bytes: &[u8]) -> Result<(), Fault> {
-    let mut temp = path.as_os_str().to_owned();
-    temp.push(TEMP_SUFFIX);
-    let temp = PathBuf::from(temp);
-    let mut file = create_private_file(&temp)
+    let mut temporary = path.as_os_str().to_owned();
+    temporary.push(TEMP_SUFFIX);
+    let temporary = PathBuf::from(temporary);
+    let mut file = create_private_file(&temporary)
         .map_err(|error| Fault::failed(label, "creating its temporary copy", &error))?;
     file.write_all(bytes)
         .and_then(|()| file.sync_all())
         .map_err(|error| Fault::failed(label, "writing its temporary copy", &error))?;
     drop(file);
-    std::fs::rename(&temp, path)
+    std::fs::rename(&temporary, path)
         .map_err(|error| Fault::failed(label, "replacing the file", &error))?;
     if let Some(parent) = path.parent() {
         sync_dir(parent);

@@ -2,12 +2,22 @@ use clap::builder::PossibleValuesParser;
 use clap::{Arg, ArgAction, value_parser};
 use ownserp_core::serde_json::{Map, Value};
 
+use crate::guide::{ArgumentGuide, argument_guide};
+
 pub(crate) const ARGS_FLAG: &str = "args";
 pub(crate) const PROFILE_FLAG: &str = "profile";
 pub(crate) const LEDGER_DIR_FLAG: &str = "ledger-dir";
 pub(crate) const SUMMARY_FLAG: &str = "summary";
-pub(crate) const COMMON_FLAGS: [&str; 4] = [ARGS_FLAG, PROFILE_FLAG, LEDGER_DIR_FLAG, SUMMARY_FLAG];
-pub(crate) const ROOT_FLAGS: [&str; 5] = ["help", "version", "verbose", "quiet", "log-level"];
+pub(crate) const JSON_FLAG: &str = "json";
+pub(crate) const COMMON_FLAGS: [&str; 5] = [
+    ARGS_FLAG,
+    PROFILE_FLAG,
+    LEDGER_DIR_FLAG,
+    SUMMARY_FLAG,
+    JSON_FLAG,
+];
+pub(crate) const ROOT_FLAGS: [&str; 6] =
+    ["help", "version", "verbose", "quiet", "log-level", "color"];
 const MAX_REF_DEPTH: u8 = 8;
 
 fn is_reserved(flag: &str) -> bool {
@@ -32,8 +42,25 @@ pub(crate) struct Argument {
     pub(crate) value_name: String,
     pub(crate) help: String,
     pub(crate) description: String,
-    pub(crate) required: bool,
+    pub(crate) is_required: bool,
     pub(crate) shape: Shape,
+    pub(crate) guide: Option<&'static ArgumentGuide>,
+}
+
+impl Argument {
+    pub(crate) fn short_help(&self) -> &str {
+        self.guide.map_or(self.help.as_str(), |guide| guide.help)
+    }
+
+    pub(crate) fn heading(&self) -> Option<&'static str> {
+        self.guide
+            .map(|guide| guide.heading)
+            .filter(|heading| !heading.is_empty())
+    }
+
+    pub(crate) fn rank(&self) -> usize {
+        self.guide.map_or(0, ArgumentGuide::rank)
+    }
 }
 
 fn kebab_case(name: &str) -> String {
@@ -167,10 +194,6 @@ fn json_hint(wrap_key: Option<&str>) -> String {
     }
 }
 
-pub(crate) fn value_name(flag: &str) -> String {
-    flag.replace('-', "_").to_ascii_uppercase()
-}
-
 pub(crate) fn arguments_from_schema(
     schema: &Map<String, Value>,
 ) -> anyhow::Result<(Vec<Argument>, Option<usize>)> {
@@ -203,12 +226,17 @@ pub(crate) fn arguments_from_schema(
             if is_required {
                 help.insert_str(0, "Required. ");
             }
+            let guide = argument_guide(name);
             Ok(Argument {
                 name: name.clone(),
-                value_name: value_name(&flag),
+                value_name: guide.map_or_else(
+                    || flag.replace('-', "_").to_ascii_uppercase(),
+                    |guide| guide.value_name.to_owned(),
+                ),
+                guide,
                 help,
                 description: description.map(str::to_owned).unwrap_or_default(),
-                required: is_required,
+                is_required,
                 flag,
                 shape,
             })
@@ -267,6 +295,8 @@ mod tests {
             "ledger_dir",
             "profile",
             "summary",
+            "json",
+            "color",
             "help",
         ] {
             let schema = serde_json::json!({

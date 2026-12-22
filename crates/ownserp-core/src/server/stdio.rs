@@ -52,13 +52,20 @@ where
     ));
     let forwarder = tokio::spawn(forward_output(from_server, line_sender));
     let line_writer = tokio::spawn(write_lines(writer, line_receiver, output_closed.clone()));
+    let mut shutdown = std::pin::pin!(shutdown);
     let stop = async {
         tokio::select! {
-            () = shutdown => {}
-            () = output_closed.cancelled() => {}
+            () = &mut shutdown => Ending::Signal,
+            () = output_closed.cancelled() => Ending::ClientGone,
         }
     };
     let outcome = run_session(handler, server_input, server_output, stop).await;
+    if !matches!(outcome, Ok(Ending::Signal)) {
+        tokio::select! {
+            () = &mut shutdown => {}
+            () = flusher.finish_keyed_calls() => {}
+        }
+    }
     flusher.flush_ledger().await;
     screener.abort();
     let mut forwarder = forwarder;
@@ -75,7 +82,13 @@ where
         forwarder.abort();
         line_writer.abort();
     }
-    outcome
+    outcome.map(|_| ())
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Ending {
+    ClientGone,
+    Signal,
 }
 
 #[derive(Debug, PartialEq)]
@@ -198,40 +211,44 @@ async fn run_session<R, W>(
     handler: OwnserpHandler,
     reader: R,
     writer: W,
-    shutdown: impl Future<Output = ()>,
-) -> Result<()>
+    stop: impl Future<Output = Ending>,
+) -> Result<Ending>
 where
     R: AsyncRead + Send + Unpin + 'static,
     W: AsyncWrite + Send + Unpin + 'static,
 {
     let handler_cancel = handler.cancellation_token();
-    let mut shutdown = std::pin::pin!(shutdown);
+    let mut stop = std::pin::pin!(stop);
     let service = tokio::select! {
         result = handler.serve((reader, writer)) => match result {
             Ok(service) => service,
-            Err(rmcp::service::ServerInitializeError::ConnectionClosed(_)) => return Ok(()),
+            Err(rmcp::service::ServerInitializeError::ConnectionClosed(_)) => {
+                return Ok(Ending::ClientGone);
+            }
             Err(error) => return Err(session_error("starting the stdio session", error)),
         },
-        () = &mut shutdown => return Ok(()),
+        ending = &mut stop => return Ok(ending),
     };
     let token = service.cancellation_token();
     let mut joined = tokio::spawn(service.waiting());
     tokio::select! {
         result = &mut joined => match result {
-            Ok(Ok(_)) => Ok(()),
+            Ok(Ok(_)) => Ok(Ending::ClientGone),
             Ok(Err(error)) => Err(session_error("running the stdio session", error)),
             Err(error) => Err(Error::Io {
                 context: "waiting for the stdio session",
                 source: std::io::Error::other(error),
             }),
         },
-        () = &mut shutdown => {
-            handler_cancel.cancel();
+        ending = &mut stop => {
+            if ending == Ending::Signal {
+                handler_cancel.cancel();
+            }
             token.cancel();
             if tokio::time::timeout(super::CANCELLED_CALL_GRACE, joined).await.is_err() {
                 tracing::warn!("the stdio session did not stop within the cancel grace period");
             }
-            Ok(())
+            Ok(ending)
         }
     }
 }

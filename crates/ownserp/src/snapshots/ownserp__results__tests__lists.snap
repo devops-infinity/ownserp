@@ -1,0 +1,99 @@
+---
+source: crates/ownserp/src/results.rs
+expression: "shown.join(\"\\n\")"
+---
+===== 80 columns =====
+places: 1 result, 1 credit
+
+North End Coffee
+  rating: 4.5
+  ratings: 120
+  category: Coffee shop
+  phone: +880 1700 000000
+  place id: ChIJN1t_tDeuEmsRUsoyG83frY4
+  address: House 1, Road 2, Dhaka
+
+===== 40 columns =====
+places: 1 result, 1 credit
+
+North End Coffee
+  rating: 4.5
+  ratings: 120
+  category: Coffee shop
+  phone: +880 1700 000000
+  place id: ChIJN1t_tDeuEmsRUsoyG83frY4
+  address: House 1, Road 2, Dhaka
+
+===== 80 columns =====
+shopping: 1 result, 1 credit
+
+Product     Price   Shop  Address
+Headphones  $99.00  Shop  https://shop.example/1
+
+===== 40 columns =====
+shopping: 1 result, 1 credit
+
+Headphones
+  price: $99.00
+  shop: Shop
+  address: https://shop.example/1
+
+===== 80 columns =====
+reviews: 1 result, 1 credit
+
+Rating  Date        Author  Review
+5       a week ago  Sam     Good coffee and quiet rooms.
+
+Next page, with the same command and this flag:
+  --next-page-token abc
+
+===== 40 columns =====
+reviews: 1 result, 1 credit
+
+5
+  date: a week ago
+  author: Sam
+  review: Good coffee and quiet rooms.
+
+Next page, with the same command and
+this flag:
+  --next-page-token abc
+
+===== 80 columns =====
+locations: 1 result, 0 credits
+
+Country  Type  Location
+BD       City  Dhaka,Dhaka Division,Bangladesh
+
+===== 40 columns =====
+locations: 1 result, 0 credits
+
+Country  Type  Location
+BD       City  Dhaka,Dhaka
+               Division,Bangladesh
+
+===== 80 columns =====
+autocomplete: 2 results, 1 credit
+
+Suggestion
+how to tie a tie
+how to boil eggs
+
+===== 40 columns =====
+autocomplete: 2 results, 1 credit
+
+Suggestion
+how to tie a tie
+how to boil eggs
+
+===== 80 columns =====
+resolve: 1 result, 0 credits
+
+Redirect                           Target
+https://www.google.com/goto?url=a  https://example.org/
+
+===== 40 columns =====
+resolve: 1 result, 0 credits
+
+https://www.google.com/goto?url=a
+  target: https://example.org/

@@ -23,8 +23,8 @@ const MAX_ECHOED_ID_CHARS: usize = 64;
 const OWN_RUNNING_REMEDY: &str = "Too many tasks are running. Wait the seconds in retryAfterSecs for one to finish, or cancel one of yours with tasks/cancel, then call again. The refused call was not sent and nothing was billed.";
 const OTHERS_RUNNING_REMEDY: &str = "The server already runs as many tasks as it allows, none of them yours. Wait the seconds in retryAfterSecs and call again. The refused call was not sent and nothing was billed.";
 const KEPT_REMEDY: &str = "The server keeps each finished task for 1 hour after it ends, and that place frees when the soonest one expires. Wait the seconds in retryAfterSecs and call again. The refused call was not sent and nothing was billed.";
-pub(super) const UNKNOWN_TASK_REMEDY: &str = "Call usage first to see whether the earlier call was billed. If that call carried a runOnceKey, send the same call with the same key and the same bearer token within 24 hours, to this or any ownserp process on the same ledger folder: it returns the stored answer at 0 credits, across restarts. Start the call again only when it carried no key. The server keeps a finished task for 1 hour, forgets every task when it restarts, and lets only the caller that started a task read it.";
-const FAILED_TASK_REMEDY: &str = "The task stopped inside the server before the call could answer, and the call may already have been billed. Call usage first to see whether it was. If the call carried a runOnceKey, send the same call with the same key: a stored answer comes back at 0 credits. Otherwise start the call again.";
+pub(super) const UNKNOWN_TASK_REMEDY: &str = "Call usage first to see whether the earlier call was billed. If that call carried a runOnceKey, send the same call with the same key and the same bearer token within 24 hours, to this or any ownserp process on the same ledger folder: it returns the stored answer at 0 credits, across restarts, or ownserp.run_once_unknown when the call ended with no stored answer and may have been billed. Start the call again only when it carried no key. The server keeps a finished task for 1 hour, forgets every task when it restarts, and lets only the caller that started a task read it.";
+const FAILED_TASK_REMEDY: &str = "The task stopped inside the server before the call could answer, and the call may already have been billed. Call usage first to see whether it was. If the call carried a runOnceKey, send the same call with the same key: a stored answer comes back at 0 credits, and ownserp.run_once_unknown means that no answer was stored, so a new key pays again. Otherwise start the call again.";
 const FAILED_TASK_MESSAGE: &str = "the task stopped inside the server before the call answered";
 // rmcp fails a task that outlives its ttlMs with an internal error that starts with this text.
 const EXPIRED_TASK_PREFIX: &str = "task expired";
@@ -65,7 +65,7 @@ impl TaskStage {
         }
     }
 
-    fn of(status: TaskStatus) -> Self {
+    fn from_status(status: TaskStatus) -> Self {
         match status {
             TaskStatus::Completed => Self::Completed,
             TaskStatus::Failed => Self::Failed,
@@ -114,7 +114,7 @@ pub(super) struct TaskFacts<'a> {
     pub(super) stage: Option<TaskStage>,
     pub(super) owner: Option<&'a str>,
     pub(super) reader: Option<&'a str>,
-    pub(super) keyed: bool,
+    pub(super) is_keyed: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -163,7 +163,7 @@ pub(super) fn decide(facts: TaskFacts<'_>) -> TaskDecision {
         Some(stage) if facts.owner == facts.reader => stage,
         _ => return UNKNOWN_TASK,
     };
-    match (stage, facts.keyed) {
+    match (stage, facts.is_keyed) {
         (TaskStage::Working, _) => WORKING_TASK,
         (TaskStage::Completed, _) => COMPLETED_TASK,
         (TaskStage::Failed | TaskStage::Cancelled, true) => ENDED_KEYED_TASK,
@@ -174,7 +174,7 @@ pub(super) fn decide(facts: TaskFacts<'_>) -> TaskDecision {
 #[derive(Debug)]
 struct Owner {
     caller: Option<String>,
-    keyed: bool,
+    is_keyed: bool,
     created: Instant,
     ttl: Duration,
     ended: Arc<OnceLock<Instant>>,
@@ -252,7 +252,7 @@ impl TaskHub {
         &self,
         caller: Option<&str>,
         ttl: Duration,
-        keyed: bool,
+        is_keyed: bool,
         work: F,
     ) -> Result<Task, Error>
     where
@@ -277,7 +277,7 @@ impl TaskHub {
             task.task_id.clone(),
             Owner {
                 caller: caller.map(str::to_owned),
-                keyed,
+                is_keyed,
                 created: now,
                 ttl,
                 ended,
@@ -364,19 +364,21 @@ impl TaskHub {
     ) -> Result<(DetailedTask, TaskDecision), Error> {
         let known = lock(&self.owners)
             .get(task_id)
-            .map(|owner| (owner.caller.clone(), owner.keyed));
+            .map(|owner| (owner.caller.clone(), owner.is_keyed));
         let detailed = known
             .as_ref()
             .and_then(|_| self.manager.get_task(task_id).ok());
         if known.is_some() && detailed.is_none() {
             lock(&self.owners).remove(task_id);
         }
-        let (owner, keyed) = known.unwrap_or((None, false));
+        let (owner, is_keyed) = known.unwrap_or((None, false));
         let decision = decide(TaskFacts {
-            stage: detailed.as_ref().map(|task| TaskStage::of(task.status())),
+            stage: detailed
+                .as_ref()
+                .map(|task| TaskStage::from_status(task.status())),
             owner: owner.as_deref(),
             reader: caller,
-            keyed,
+            is_keyed,
         });
         match detailed {
             Some(mut detailed) if decision.code.is_none() => {
@@ -426,7 +428,7 @@ impl TaskHub {
                 format!("kept-{index}"),
                 Owner {
                     caller: caller.map(str::to_owned),
-                    keyed: false,
+                    is_keyed: false,
                     created: Instant::now(),
                     ttl: TASK_TTL,
                     ended: Arc::default(),
@@ -573,7 +575,7 @@ fn snapshot_of(detailed: DetailedTask) -> TaskSnapshot {
     };
     TaskSnapshot {
         task_id: task.task_id,
-        status: TaskStage::of(task.status),
+        status: TaskStage::from_status(task.status),
         status_message: task.status_message,
         created_at: task.created_at,
         last_updated_at: task.last_updated_at,
@@ -873,7 +875,7 @@ mod tests {
                     format!("kept-{index}"),
                     Owner {
                         caller: Some("reader".to_owned()),
-                        keyed: false,
+                        is_keyed: false,
                         created: Instant::now(),
                         ttl: TASK_TTL,
                         ended: Arc::default(),
@@ -912,7 +914,7 @@ mod tests {
             stage: None,
             owner: None,
             reader: None,
-            keyed: false,
+            is_keyed: false,
         });
         assert_eq!(unknown.code, Some("ownserp.bad_request"));
         assert!(!unknown.actions.is_empty());
@@ -920,14 +922,14 @@ mod tests {
         for stage in TaskStage::ALL {
             for owner in [None, Some("a")] {
                 for reader in [None, Some("a"), Some("b")] {
-                    for keyed in [true, false] {
+                    for is_keyed in [true, false] {
                         let decision = decide(TaskFacts {
                             stage: Some(stage),
                             owner,
                             reader,
-                            keyed,
+                            is_keyed,
                         });
-                        let class = format!("{stage:?} {owner:?} {reader:?} {keyed}");
+                        let class = format!("{stage:?} {owner:?} {reader:?} {is_keyed}");
                         let actions = decision.actions;
                         assert!(!actions.is_empty() || decision.wait.is_some(), "{class}");
                         assert!(is_bounded(decision.wait), "{class}");
@@ -946,7 +948,7 @@ mod tests {
                         if owner == reader && ended {
                             assert!(actions.contains(&TaskAction::CallUsage), "{class}");
                             let resends = actions.contains(&TaskAction::ResendWithSameKey);
-                            assert_eq!(resends, keyed, "{class}");
+                            assert_eq!(resends, is_keyed, "{class}");
                         }
                     }
                 }

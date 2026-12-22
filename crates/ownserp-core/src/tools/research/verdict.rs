@@ -29,7 +29,7 @@ const OTHER_ANGLES: [ResearchAngle; 5] = [
 pub(crate) struct Needs {
     pub(crate) page_budget: u8,
     pub(crate) origins: usize,
-    pub(crate) dates: bool,
+    pub(crate) needs_dates: bool,
 }
 
 pub(crate) fn assess(
@@ -60,7 +60,7 @@ pub(crate) fn assess(
             if pages_needed == 1 { "is" } else { "are" }
         ));
     }
-    if needs.dates && coverage.dated_sources == 0 {
+    if needs.needs_dates && coverage.dated_sources == 0 {
         reasons.push("a publication date range was set, but no source carries a date".to_owned());
     }
     reasons.extend(failed_angles(coverage));
@@ -433,11 +433,11 @@ mod tests {
         }
     }
 
-    const fn needs(page_budget: u8, dates: bool) -> Needs {
+    const fn needs(page_budget: u8, needs_dates: bool) -> Needs {
         Needs {
             page_budget,
             origins: MIN_ORIGINS,
-            dates,
+            needs_dates,
         }
     }
 
@@ -634,9 +634,9 @@ mod tests {
             ..inputs(&given, Verdict::Sufficient)
         };
         assert!(next_calls(&refused).is_empty());
-        let no_search = |tool: &str| tool != "search";
+        let allows_all_but_search = |tool: &str| tool != "search";
         let empty = NextCallInputs {
-            permits: &no_search,
+            permits: &allows_all_but_search,
             ..inputs(&given, Verdict::Empty)
         };
         assert_eq!(tools(&next_calls(&empty)), ["research"]);

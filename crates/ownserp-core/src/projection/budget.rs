@@ -32,9 +32,9 @@ const SHAPED_KEYS: [&str; 20] = [
 struct ByteCount(usize);
 
 impl io::Write for ByteCount {
-    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        self.0 = self.0.saturating_add(buf.len());
-        Ok(buf.len())
+    fn write(&mut self, buffer: &[u8]) -> io::Result<usize> {
+        self.0 = self.0.saturating_add(buffer.len());
+        Ok(buffer.len())
     }
 
     fn flush(&mut self) -> io::Result<()> {
@@ -49,8 +49,8 @@ fn byte_len(value: &Value) -> Option<usize> {
         .map(|()| counter.0)
 }
 
-fn within(size: Option<usize>, max_bytes: usize) -> bool {
-    size.is_some_and(|len| len <= max_bytes)
+fn within(size_bytes: Option<usize>, max_bytes: usize) -> bool {
+    size_bytes.is_some_and(|len| len <= max_bytes)
 }
 
 fn fits_budget(value: &Value, max_bytes: usize) -> bool {
@@ -196,29 +196,29 @@ fn shrink_nested(value: &mut Value, string_budget: usize, item_budget: usize) ->
             }
         }
         Value::Array(items) => {
-            let mut cut = items.len() > item_budget;
+            let mut was_cut = items.len() > item_budget;
             items.truncate(item_budget);
             for item in items.iter_mut() {
-                cut |= shrink_nested(item, string_budget, item_budget);
+                was_cut |= shrink_nested(item, string_budget, item_budget);
             }
-            cut
+            was_cut
         }
         Value::Object(map) => {
-            let mut cut = false;
+            let mut was_cut = false;
             while map.len() > item_budget {
                 let Some(key) = map.keys().nth(item_budget).cloned() else {
                     break;
                 };
                 map.remove(&key);
-                cut = true;
+                was_cut = true;
             }
             for item in map.values_mut() {
-                cut |= shrink_nested(item, string_budget, item_budget);
+                was_cut |= shrink_nested(item, string_budget, item_budget);
             }
-            if cut {
+            if was_cut {
                 map.insert("truncated".to_owned(), Value::Bool(true));
             }
-            cut
+            was_cut
         }
         _ => false,
     }
@@ -387,9 +387,13 @@ fn minimal_envelope(original: &Value, max_bytes: usize) -> Value {
     value
 }
 
-fn shrink_text(value: &mut Value, max_bytes: usize, mut size: Option<usize>) -> Option<usize> {
+fn shrink_text(
+    value: &mut Value,
+    max_bytes: usize,
+    mut size_bytes: Option<usize>,
+) -> Option<usize> {
     for key in ["text", "markdown"] {
-        let current = size.unwrap_or(usize::MAX);
+        let current = size_bytes.unwrap_or(usize::MAX);
         if current <= max_bytes {
             break;
         }
@@ -419,9 +423,9 @@ fn shrink_text(value: &mut Value, max_bytes: usize, mut size: Option<usize>) -> 
         if let Some(object) = value.as_object_mut() {
             object.insert(key.to_owned(), Value::String(capped));
         }
-        size = byte_len(value);
+        size_bytes = byte_len(value);
     }
-    size
+    size_bytes
 }
 
 #[cfg(test)]

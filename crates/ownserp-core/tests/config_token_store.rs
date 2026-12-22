@@ -158,9 +158,10 @@ fn a_store_that_others_can_read_or_a_symlinked_store_refuses_the_http_start() {
 #[test]
 fn token_sources_name_the_store_and_the_static_token_names() {
     let dir = ScratchDir::new("store-sources");
-    let map = environment(&[SPEND_CAP_TOKEN, ("XDG_CONFIG_HOME", "/srv/conf")]);
-    let sources = Settings::token_sources_with(overrides(&dir, ""), |name| map.get(name).cloned())
-        .expect("sources");
+    let variables = environment(&[SPEND_CAP_TOKEN, ("XDG_CONFIG_HOME", "/srv/conf")]);
+    let sources =
+        Settings::token_sources_with(overrides(&dir, ""), |name| variables.get(name).cloned())
+            .expect("sources");
     assert_eq!(
         sources.store,
         PathBuf::from("/srv/conf/ownserp/tokens.json")
@@ -174,11 +175,11 @@ fn token_sources_name_the_store_and_the_static_token_names() {
 #[test]
 fn a_malformed_static_token_variable_never_blocks_the_token_store() {
     let dir = ScratchDir::new("store-sources-malformed");
-    let map = environment(&[
+    let variables = environment(&[
         ("OWNSERP_BEARER_TOKENS", "ci:first-token-value,leakedvalue"),
         ("XDG_CONFIG_HOME", "/srv/conf"),
     ]);
-    let lookup = |name: &str| map.get(name).cloned();
+    let lookup = |name: &str| variables.get(name).cloned();
     let store = Settings::token_store_path_with(overrides(&dir, ""), lookup).expect("store path");
     assert_eq!(store, PathBuf::from("/srv/conf/ownserp/tokens.json"));
     let sources = Settings::token_sources_with(overrides(&dir, ""), lookup).expect("sources");

@@ -79,6 +79,11 @@ pub(super) const STATUS_TABLE: &[(&str, StatusCode, &str)] = &[
         "Run-once key reused",
     ),
     (
+        code::RUN_ONCE_UNKNOWN,
+        StatusCode::CONFLICT,
+        "Run-once outcome unknown",
+    ),
+    (
         code::BUDGET_REFUSED,
         StatusCode::TOO_MANY_REQUESTS,
         "Budget refused",
@@ -463,8 +468,8 @@ async fn read_task(
         .await
     {
         Ok(snapshot) => {
-            let waits = matches!(snapshot.status, TaskStage::Working);
-            task_answer(StatusCode::OK, snapshot, waits, instance.as_deref())
+            let is_working = matches!(snapshot.status, TaskStage::Working);
+            task_answer(StatusCode::OK, snapshot, is_working, instance.as_deref())
         }
         Err(error) => task_refusal(&error, instance.as_deref()),
     }
@@ -525,11 +530,11 @@ fn is_empty_cancel_body(body: &[u8]) -> bool {
 fn task_answer(
     status: StatusCode,
     snapshot: TaskSnapshot,
-    waits: bool,
+    is_working: bool,
     instance: Option<&str>,
 ) -> Response {
     let mut response = (status, Json(task_body(snapshot, instance))).into_response();
-    if waits {
+    if is_working {
         response
             .headers_mut()
             .insert(RETRY_AFTER, HeaderValue::from(TASK_RETRY_SECS));
@@ -641,8 +646,8 @@ async fn answer_tool(state: &HttpState, tool: &str, request: Request) -> Respons
                 .get("traceparent")
                 .and_then(|value| value.to_str().ok()),
         );
-    let enabled = state.handler.tools().iter().any(|known| known.name == tool);
-    if !enabled {
+    let is_enabled = state.handler.tools().iter().any(|known| known.name == tool);
+    if !is_enabled {
         let call = RestCall {
             tool,
             arguments: None,
@@ -815,8 +820,8 @@ fn error_response(error: Value, source: ArgumentSource, instance: Option<&str>) 
 fn pointer_fragment(pointer: &str) -> String {
     let mut fragment = String::from("#");
     for byte in pointer.bytes() {
-        let kept = byte.is_ascii_alphanumeric() || b"-._~!$&'()*+,;=:@/?".contains(&byte);
-        if kept {
+        let is_kept = byte.is_ascii_alphanumeric() || b"-._~!$&'()*+,;=:@/?".contains(&byte);
+        if is_kept {
             fragment.push(char::from(byte));
         } else {
             fragment.push_str(&format!("%{byte:02X}"));
@@ -996,6 +1001,7 @@ mod tests {
             ("ownserp.tool_not_found", 404),
             ("ownserp.run_once_in_flight", 409),
             ("ownserp.run_once_key_reused", 422),
+            ("ownserp.run_once_unknown", 409),
             ("ownserp.budget_refused", 429),
             ("ownserp.rate_limited", 429),
             ("ownserp.caller_rate_limited", 429),
@@ -2343,13 +2349,15 @@ mod tests {
         crate::test_upstream::delayed_search_upstream(std::time::Duration::from_secs(30), 200).await
     }
 
-    fn start_search_task(handler: &OwnserpHandler) -> String {
-        let started = handler.start_task(
-            CallIdentity::rest().with_caller(Some("rest")),
-            "search".to_owned(),
-            json!({"q": "slow"}).as_object().cloned(),
-            None,
-        );
+    async fn start_search_task(handler: &OwnserpHandler) -> String {
+        let started = handler
+            .start_task(
+                CallIdentity::rest().with_caller(Some("rest")),
+                "search".to_owned(),
+                json!({"q": "slow"}).as_object().cloned(),
+                None,
+            )
+            .await;
         let crate::server::TaskStart::Answered(response) = started else {
             panic!("the search was sent back to run now");
         };
@@ -2380,7 +2388,7 @@ mod tests {
         let server = slow_search_upstream().await;
         let (Served { router, _scratch }, handler) =
             served_with_handler("task-read", &server.uri(), OTHER_CALLER_POLICY);
-        let task_id = start_search_task(&handler);
+        let task_id = start_search_task(&handler).await;
         let read = router
             .clone()
             .oneshot(request("GET", &task_uri(&task_id), ""))
@@ -2438,7 +2446,7 @@ mod tests {
         let server = slow_search_upstream().await;
         let (Served { router, _scratch }, handler) =
             served_with_handler("task-cancel", &server.uri(), OTHER_CALLER_POLICY);
-        let task_id = start_search_task(&handler);
+        let task_id = start_search_task(&handler).await;
         let with_arguments = router
             .clone()
             .oneshot(request(

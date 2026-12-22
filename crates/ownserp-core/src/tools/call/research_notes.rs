@@ -60,7 +60,7 @@ pub(super) fn run_notes(
             "call scrape on a source whose page is failed to see its error, or read another source",
         ));
     }
-    if let Some((tried, read)) = run.backfill {
+    if let Some((tried, read)) = run.replacement_reads {
         notes.push(Note::new(
             note::PAGES_BACKFILLED,
             format!(

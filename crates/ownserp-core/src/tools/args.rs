@@ -652,7 +652,16 @@ fn valid_url(raw: &str) -> Result<String> {
     Ok(normalized)
 }
 
-const LOCAL_NAMES: [&str; 4] = ["localhost", "local", "internal", "home.arpa"];
+const LOCAL_NAMES: [&str; 8] = [
+    "localhost",
+    "localdomain",
+    "local",
+    "lan",
+    "home",
+    "corp",
+    "internal",
+    "home.arpa",
+];
 
 fn is_internal_host(host: &Host<&str>) -> bool {
     match host {
@@ -660,10 +669,11 @@ fn is_internal_host(host: &Host<&str>) -> bool {
         Host::Ipv6(address) => is_internal_address(IpAddr::V6(*address)),
         Host::Domain(name) => {
             let name = name.trim_end_matches('.').to_ascii_lowercase();
-            LOCAL_NAMES.iter().any(|&local| {
-                name.strip_suffix(local)
+            let is_local = |local: &&str| {
+                name.strip_suffix(*local)
                     .is_some_and(|rest| rest.is_empty() || rest.ends_with('.'))
-            })
+            };
+            !name.contains('.') || LOCAL_NAMES.iter().any(is_local)
         }
     }
 }
@@ -671,10 +681,13 @@ fn is_internal_host(host: &Host<&str>) -> bool {
 fn is_internal_address(address: IpAddr) -> bool {
     match address.to_canonical() {
         IpAddr::V4(address) => {
+            let [first, second, ..] = address.octets();
+            let is_carrier_shared = first == 100 && (64..128).contains(&second);
             address.is_loopback()
                 || address.is_private()
                 || address.is_link_local()
-                || address.is_unspecified()
+                || first == 0
+                || is_carrier_shared
         }
         IpAddr::V6(address) => {
             address.is_loopback()
@@ -1959,6 +1972,14 @@ mod tests {
             "http://printer.local/",
             "http://db.Internal/",
             "http://router.home.arpa./",
+            "http://100.64.0.1/",
+            "http://100.127.255.254/",
+            "http://0.1.2.3/",
+            "http://intranet/",
+            "http://nas.lan/",
+            "http://git.corp/",
+            "http://media.home/",
+            "http://box.localdomain/",
         ] {
             let args: ScrapeArgs =
                 serde_json::from_value(serde_json::json!({"url": url})).expect("parse");
@@ -1975,6 +1996,9 @@ mod tests {
             "https://localhost.example.org/",
             "https://local.example.com/",
             "https://internalnews.com/",
+            "http://100.128.0.1/",
+            "http://100.63.0.1/",
+            "https://landing.example/",
             "https://example.org./",
         ] {
             let args: ScrapeArgs =

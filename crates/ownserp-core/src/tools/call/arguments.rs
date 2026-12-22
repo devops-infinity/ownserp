@@ -311,14 +311,14 @@ fn schema_type(schema: &Value) -> Option<String> {
     }
 }
 
-fn shown_value(value: &Value, secret: bool) -> String {
+fn shown_value(value: &Value, is_secret: bool) -> String {
     match value {
         Value::Null => "null".to_owned(),
-        Value::Bool(_) if secret => "a boolean".to_owned(),
+        Value::Bool(_) if is_secret => "a boolean".to_owned(),
         Value::Bool(flag) => flag.to_string(),
-        Value::Number(_) if secret => "a number".to_owned(),
+        Value::Number(_) if is_secret => "a number".to_owned(),
         Value::Number(number) => number.to_string(),
-        Value::String(_) if secret => "a string".to_owned(),
+        Value::String(_) if is_secret => "a string".to_owned(),
         Value::String(text) => {
             format!("\"{}\"", text::clean(text, SHOWN_VALUE_CHARS))
         }

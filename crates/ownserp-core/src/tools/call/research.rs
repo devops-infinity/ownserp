@@ -31,7 +31,7 @@ use crate::types::{Preset, TextMode};
 const PAGE_READ_CHARS: u32 = 40_000;
 const PAGES_AT_ONCE: usize = 2;
 const PASSAGE_SCORING_BUDGET: Duration = Duration::from_secs(30);
-const MIN_BACKFILL_TIME: Duration = Duration::from_secs(10);
+const MIN_REPLACEMENT_TIME: Duration = Duration::from_secs(10);
 const PROGRESS_STEPS: usize = 4;
 
 #[derive(Debug)]
@@ -87,10 +87,10 @@ pub(super) struct Withheld {
 }
 
 impl Withheld {
-    fn from_request(ctx: &ToolContext, request: &mut ResearchRequest) -> Result<Self> {
-        let angles = request.drop_angles(|angle| sub_call_refusal(ctx, angle.as_str()))?;
-        let reads =
-            request.max_pages > 0 && sub_call_refusal(ctx, Endpoint::Scrape.tool_name()).is_some();
+    fn from_request(context: &ToolContext, request: &mut ResearchRequest) -> Result<Self> {
+        let angles = request.drop_angles(|angle| sub_call_refusal(context, angle.as_str()))?;
+        let reads = request.max_pages > 0
+            && sub_call_refusal(context, Endpoint::Scrape.tool_name()).is_some();
         if reads {
             request.max_pages = 0;
         }
@@ -136,7 +136,7 @@ pub(super) struct Run {
     pub(super) failed_angles: Vec<(ResearchAngle, &'static str)>,
     pub(super) passages_fallback: Option<Fallback>,
     pub(super) unanswered: usize,
-    pub(super) backfill: Option<(usize, usize)>,
+    pub(super) replacement_reads: Option<(usize, usize)>,
     pub(super) withheld: Withheld,
 }
 
@@ -184,11 +184,11 @@ impl Run {
         }
     }
 
-    fn may_continue(&mut self, ctx: &ToolContext, deadlines: Deadlines) -> bool {
+    fn may_continue(&mut self, context: &ToolContext, deadlines: Deadlines) -> bool {
         if self.stop.is_some() {
             return false;
         }
-        let room = call_deadline(ctx.settings.request_timeout_secs());
+        let room = call_deadline(context.settings.request_timeout_secs());
         let is_late = deadlines
             .call
             .is_some_and(|deadline| time_left(deadline) < room)
@@ -201,11 +201,11 @@ impl Run {
         !is_late
     }
 
-    fn read_access(&self, ctx: &ToolContext) -> ReadAccess {
+    fn read_access(&self, context: &ToolContext) -> ReadAccess {
         if self.withheld.reads {
             return ReadAccess::Withheld;
         }
-        let is_capped = ctx
+        let is_capped = context
             .settings
             .per_call_credit_ceiling()
             .is_some_and(|ceiling| ceiling < SCRAPE_RESERVATION_CREDITS)
@@ -229,17 +229,17 @@ fn time_left(deadline: Instant) -> Duration {
 }
 
 pub(super) async fn research(
-    ctx: &ToolContext,
+    context: &ToolContext,
     args: ResearchArgs,
     arguments: Option<&Map<String, Value>>,
     deadline: Option<Instant>,
     cancellation: &CancellationToken,
 ) -> Result<CallToolResult> {
     let mut request = ResearchRequest::new(&args)?;
-    let withheld = Withheld::from_request(ctx, &mut request)?;
+    let withheld = Withheld::from_request(context, &mut request)?;
     let given = arguments.cloned().unwrap_or_default();
     if request.is_plan_only {
-        return answer_plan(ctx, &request, &given, &withheld);
+        return answer_plan(context, &request, &given, &withheld);
     }
     let deadlines = Deadlines {
         call: deadline,
@@ -261,7 +261,7 @@ pub(super) async fn research(
         withheld,
         ..Run::default()
     };
-    let found = run_searches(ctx, &request, deadlines, cancellation, &mut run).await?;
+    let found = run_searches(context, &request, deadlines, cancellation, &mut run).await?;
     progress::step(
         Some(PROGRESS_STEPS),
         &format!(
@@ -287,7 +287,7 @@ pub(super) async fn research(
         usize::from(request.max_sources),
     );
     let pages = PageRun {
-        ctx,
+        context,
         request: &request,
         kept: &kept,
         deadlines,
@@ -324,11 +324,17 @@ pub(super) async fn research(
         pages_failed: counts.pages_failed,
         pages_with_passages: counts.pages_with_passages,
     };
-    answer_run(ctx, &request, &given, Gathered { sources, coverage }, &run)
+    answer_run(
+        context,
+        &request,
+        &given,
+        Gathered { sources, coverage },
+        &run,
+    )
 }
 
 async fn run_searches(
-    ctx: &ToolContext,
+    context: &ToolContext,
     request: &ResearchRequest,
     deadlines: Deadlines,
     cancellation: &CancellationToken,
@@ -336,13 +342,21 @@ async fn run_searches(
 ) -> Result<Vec<(ResearchAngle, Vec<ResearchHit>)>> {
     let mut found = Vec::new();
     for planned in &request.angles {
-        if !run.may_continue(ctx, deadlines) {
+        if !run.may_continue(context, deadlines) {
             break;
         }
         let angle = planned.endpoint;
         let args = request.search.clone();
         let estimate = angle.endpoint().estimated_cost(args.num).get();
-        match search_from_args(ctx, angle.endpoint(), args, deadlines.call, cancellation).await {
+        match search_from_args(
+            context,
+            angle.endpoint(),
+            args,
+            deadlines.call,
+            cancellation,
+        )
+        .await
+        {
             Ok(result) => {
                 let body = result.structured_content.unwrap_or_default();
                 run.charge(&body);
@@ -359,7 +373,7 @@ async fn run_searches(
 }
 
 struct PageRun<'a> {
-    ctx: &'a ToolContext,
+    context: &'a ToolContext,
     request: &'a ResearchRequest,
     kept: &'a [Candidate],
     deadlines: Deadlines,
@@ -380,26 +394,26 @@ impl PageRun<'_> {
             .filter(|(_, read)| read.is_none())
             .map(|(index, _)| *index)
             .collect();
-        let room = self.backfill_room(run, failed.len());
-        let extra = research::backfill(self.kept, &picked, &failed, room, per_host);
+        let room = self.replacement_room(run, failed.len());
+        let extra = research::replacement_picks(self.kept, &picked, &failed, room, per_host);
         if !extra.is_empty() {
             let before = texts.len();
             self.read_wave(&extra, run, &mut reads, &mut texts).await?;
-            run.backfill = Some((extra.len(), texts.len().saturating_sub(before)));
+            run.replacement_reads = Some((extra.len(), texts.len().saturating_sub(before)));
         }
         self.rank(texts, run, &mut reads).await;
         Ok(reads)
     }
 
     // A replacement read never lifts the page credits past what the plan holds for its reads.
-    fn backfill_room(&self, run: &Run, failed: usize) -> usize {
+    fn replacement_room(&self, run: &Run, failed: usize) -> usize {
         if failed == 0 || run.stop.is_some() {
             return 0;
         }
         let has_time = self
             .deadlines
             .run
-            .is_none_or(|deadline| time_left(deadline) >= MIN_BACKFILL_TIME);
+            .is_none_or(|deadline| time_left(deadline) >= MIN_REPLACEMENT_TIME);
         if !has_time {
             return 0;
         }
@@ -417,7 +431,7 @@ impl PageRun<'_> {
     ) -> Result<()> {
         let before = run.credits;
         for pair in picked.chunks(PAGES_AT_ONCE) {
-            if !run.may_continue(self.ctx, self.deadlines) {
+            if !run.may_continue(self.context, self.deadlines) {
                 break;
             }
             let outcomes = match pair {
@@ -525,7 +539,7 @@ impl PageRun<'_> {
             fields: Some(Preset::Full),
             result_text: Some(TextMode::Summary),
         };
-        let result = scrape(self.ctx, args, self.cancellation).await?;
+        let result = scrape(self.context, args, self.cancellation).await?;
         Ok(result.structured_content.unwrap_or_default())
     }
 }
@@ -543,7 +557,7 @@ struct Gathered {
 }
 
 fn answer_run(
-    ctx: &ToolContext,
+    context: &ToolContext,
     request: &ResearchRequest,
     given: &Map<String, Value>,
     gathered: Gathered,
@@ -557,12 +571,12 @@ fn answer_run(
         &format!("assessed: {}", verdict_word(assessment.verdict)),
     );
     let angles = request.endpoints();
-    let reads = run.read_access(ctx);
+    let reads = run.read_access(context);
     let unread_url = sources
         .iter()
         .find(|source| source.page == PageState::NotRead)
         .map(|source| source.url.as_str());
-    let permits = |tool: &str| sub_call_refusal(ctx, tool).is_none();
+    let permits = |tool: &str| sub_call_refusal(context, tool).is_none();
     let next_calls = research::next_calls(&NextCallInputs {
         given,
         question: &request.question,
@@ -590,7 +604,7 @@ fn answer_run(
         notes: Vec::new(),
     };
     let payload = Payload::fitted(shaped(&output)?)?;
-    let cost = cost_info(ctx, run.credits, None);
+    let cost = cost_info(context, run.credits, None);
     deliver(
         payload,
         &cost,
@@ -609,7 +623,7 @@ const fn verdict_word(verdict: Verdict) -> &'static str {
 }
 
 fn answer_plan(
-    ctx: &ToolContext,
+    context: &ToolContext,
     request: &ResearchRequest,
     given: &Map<String, Value>,
     withheld: &Withheld,
@@ -643,7 +657,7 @@ fn answer_plan(
     let mut notes: Vec<Note> = request.routed_note().into_iter().collect();
     notes.extend(withheld.notes());
     let payload = Payload::fitted(shaped(&output)?)?;
-    let cost = cost_info(ctx, 0, None);
+    let cost = cost_info(context, 0, None);
     deliver(
         payload,
         &cost,
@@ -677,7 +691,7 @@ mod tests {
         ResponseTemplate::new(200).set_body_json(json!({"markdown": page_for(url), "credits": 2}))
     }
 
-    fn context(label: &str, base_url: &str, profile: &str) -> (ToolContext, ScratchDir) {
+    fn tool_context(label: &str, base_url: &str, profile: &str) -> (ToolContext, ScratchDir) {
         let scratch = ScratchDir::new(label);
         std::fs::write(scratch.profile(), profile).expect("profile");
         let settings = settings_in(&scratch, &[("SERPER_API_KEY", "test-key")], |overrides| {
@@ -686,8 +700,8 @@ mod tests {
                 ..overrides
             }
         });
-        let ctx = ToolContext::with_base_url(settings, base_url).expect("context");
-        (ctx, scratch)
+        let context = ToolContext::with_base_url(settings, base_url).expect("context");
+        (context, scratch)
     }
 
     fn organic() -> Value {
@@ -753,15 +767,15 @@ mod tests {
         json!({"organic": results})
     }
 
-    async fn run_research(ctx: &ToolContext, arguments: Value) -> Value {
+    async fn run_research(context: &ToolContext, arguments: Value) -> Value {
         let arguments = arguments.as_object().cloned().expect("object");
         let cancellation = CancellationToken::new();
-        let result = super::super::call(ctx, "research", Some(&arguments), &cancellation).await;
+        let result = super::super::call(context, "research", Some(&arguments), &cancellation).await;
         serde_json::to_value(&result).expect("json")
     }
 
-    fn ledger_tools(ctx: &ToolContext) -> Vec<String> {
-        std::fs::read_to_string(ctx.ledger.path())
+    fn ledger_tools(context: &ToolContext) -> Vec<String> {
+        std::fs::read_to_string(context.ledger.path())
             .unwrap_or_default()
             .lines()
             .map(|line| serde_json::from_str::<Value>(line).expect("row"))
@@ -769,8 +783,8 @@ mod tests {
             .collect()
     }
 
-    fn ledger_credits(ctx: &ToolContext) -> Vec<u64> {
-        std::fs::read_to_string(ctx.ledger.path())
+    fn ledger_credits(context: &ToolContext) -> Vec<u64> {
+        std::fs::read_to_string(context.ledger.path())
             .unwrap_or_default()
             .lines()
             .map(|line| serde_json::from_str::<Value>(line).expect("row"))
@@ -820,8 +834,8 @@ mod tests {
     #[tokio::test]
     async fn research_plans_reads_pages_and_cites_numbered_sources() {
         let server = upstream(200).await;
-        let (ctx, _scratch) = context("research-run", &server.uri(), "");
-        let value = run_research(&ctx, json!({"question": QUESTION, "effort": "quick"})).await;
+        let (context, _scratch) = tool_context("research-run", &server.uri(), "");
+        let value = run_research(&context, json!({"question": QUESTION, "effort": "quick"})).await;
         assert_eq!(value["isError"], Value::Bool(false), "{value}");
         let body = &value["structuredContent"];
         assert_eq!(body["plan"]["effort"], "quick");
@@ -849,13 +863,13 @@ mod tests {
         assert_eq!(body["cost"]["credits"], 7);
         assert!(note_codes(body).contains(&"routed"), "{body}");
         assert_eq!(page_reads(&server).await, 3);
-        let tools = ledger_tools(&ctx);
+        let tools = ledger_tools(&context);
         assert_eq!(tools.len(), 4, "one ledger row per sub-call: {tools:?}");
         assert_eq!(tools.iter().filter(|tool| *tool == "search").count(), 1);
         assert_eq!(tools.iter().filter(|tool| *tool == "scrape").count(), 3);
-        let totals = ctx.ledger.totals().expect("totals");
+        let totals = context.ledger.totals().expect("totals");
         assert_eq!(totals.credits, 7);
-        assert_eq!(ctx.ledger.pending(), 0);
+        assert_eq!(context.ledger.pending(), 0);
         let text = value["content"][0]["text"].as_str().expect("summary");
         assert!(
             text.starts_with("sufficient: 4 sources, 3 pages read; cost: 7 credits"),
@@ -874,8 +888,8 @@ mod tests {
     #[tokio::test]
     async fn without_the_passage_model_research_picks_passages_by_words_and_says_so() {
         let server = upstream(200).await;
-        let (ctx, _scratch) = context("research-words", &server.uri(), "");
-        let value = run_research(&ctx, json!({"question": QUESTION, "effort": "quick"})).await;
+        let (context, _scratch) = tool_context("research-words", &server.uri(), "");
+        let value = run_research(&context, json!({"question": QUESTION, "effort": "quick"})).await;
         assert_eq!(value["isError"], Value::Bool(false), "{value}");
         let body = &value["structuredContent"];
         assert!(note_codes(body).contains(&"passages_by_words"), "{body}");
@@ -898,12 +912,12 @@ mod tests {
     #[tokio::test]
     async fn research_that_reads_no_page_adds_no_passage_note() {
         let server = upstream(200).await;
-        let (ctx, _scratch) = context(
+        let (context, _scratch) = tool_context(
             "research-no-pages",
             &server.uri(),
             "per_call_credit_ceiling = 5\n",
         );
-        let value = run_research(&ctx, json!({"question": QUESTION, "effort": "quick"})).await;
+        let value = run_research(&context, json!({"question": QUESTION, "effort": "quick"})).await;
         let body = &value["structuredContent"];
         assert_eq!(body["coverage"]["pagesRead"], 0, "{body}");
         assert!(!note_codes(body).contains(&"passages_by_words"), "{body}");
@@ -912,12 +926,12 @@ mod tests {
     #[tokio::test]
     async fn a_sub_call_above_the_ceiling_stops_the_run_and_keeps_what_was_gathered() {
         let server = upstream(200).await;
-        let (ctx, _scratch) = context(
+        let (context, _scratch) = tool_context(
             "research-ceiling",
             &server.uri(),
             "per_call_credit_ceiling = 5\n",
         );
-        let value = run_research(&ctx, json!({"question": QUESTION, "effort": "quick"})).await;
+        let value = run_research(&context, json!({"question": QUESTION, "effort": "quick"})).await;
         assert_eq!(value["isError"], Value::Bool(false), "{value}");
         let body = &value["structuredContent"];
         let sources = body["sources"].as_array().expect("sources");
@@ -929,8 +943,8 @@ mod tests {
         assert_eq!(body["nextCalls"][0]["tool"], "usage");
         assert_eq!(body["cost"]["credits"], 1);
         assert_eq!(page_reads(&server).await, 0);
-        assert_eq!(ledger_tools(&ctx), ["search"]);
-        assert_eq!(ctx.ledger.pending(), 0);
+        assert_eq!(ledger_tools(&context), ["search"]);
+        assert_eq!(context.ledger.pending(), 0);
         let text = value["content"][0]["text"].as_str().expect("summary");
         assert!(text.contains("; research stopped early"), "{text}");
     }
@@ -938,21 +952,21 @@ mod tests {
     #[tokio::test]
     async fn a_spent_session_budget_stops_after_the_reads_it_could_hold() {
         let server = upstream(200).await;
-        let (ctx, _scratch) = context(
+        let (context, _scratch) = tool_context(
             "research-budget",
             &server.uri(),
             "session_budget_credits = 12\n",
         );
-        let value = run_research(&ctx, json!({"question": QUESTION, "effort": "quick"})).await;
+        let value = run_research(&context, json!({"question": QUESTION, "effort": "quick"})).await;
         assert_eq!(value["isError"], Value::Bool(false), "{value}");
         let body = &value["structuredContent"];
         assert_eq!(body["coverage"]["pagesRead"], 1, "{body}");
         assert!(note_codes(body).contains(&"research_stopped"), "{body}");
         assert_eq!(body["cost"]["credits"], 3);
         assert_eq!(page_reads(&server).await, 1);
-        assert_eq!(ledger_tools(&ctx).len(), 2);
-        assert_eq!(ctx.ledger.totals().expect("totals").credits, 3);
-        assert_eq!(ctx.ledger.pending(), 0);
+        assert_eq!(ledger_tools(&context).len(), 2);
+        assert_eq!(context.ledger.totals().expect("totals").credits, 3);
+        assert_eq!(context.ledger.pending(), 0);
     }
 
     #[tokio::test]
@@ -963,8 +977,8 @@ mod tests {
             .expect(0)
             .mount(&server)
             .await;
-        let (ctx, _scratch) = context("research-plan", &server.uri(), "");
-        let value = run_research(&ctx, json!({"question": QUESTION, "isPlanOnly": true})).await;
+        let (context, _scratch) = tool_context("research-plan", &server.uri(), "");
+        let value = run_research(&context, json!({"question": QUESTION, "isPlanOnly": true})).await;
         assert_eq!(value["isError"], Value::Bool(false), "{value}");
         let body = &value["structuredContent"];
         assert_eq!(body["isPlanOnly"], true);
@@ -978,7 +992,7 @@ mod tests {
         assert_eq!(rerun, &json!({"question": QUESTION}));
         let requests = server.received_requests().await.expect("recording");
         assert!(requests.is_empty(), "{requests:?}");
-        let totals = ctx.ledger.totals().expect("totals");
+        let totals = context.ledger.totals().expect("totals");
         assert_eq!((totals.calls, totals.credits), (0, 0));
         let text = value["content"][0]["text"].as_str().expect("summary");
         assert!(
@@ -990,8 +1004,8 @@ mod tests {
     #[tokio::test]
     async fn a_failed_angle_is_named_and_the_other_angles_are_kept() {
         let server = upstream(500).await;
-        let (ctx, _scratch) = context("research-angle", &server.uri(), "");
-        let value = run_research(&ctx, json!({"question": QUESTION})).await;
+        let (context, _scratch) = tool_context("research-angle", &server.uri(), "");
+        let value = run_research(&context, json!({"question": QUESTION})).await;
         assert_eq!(value["isError"], Value::Bool(false), "{value}");
         let body = &value["structuredContent"];
         assert!(note_codes(body).contains(&"angle_failed"), "{body}");
@@ -1003,9 +1017,9 @@ mod tests {
     #[tokio::test]
     async fn a_billed_failure_outranks_an_earlier_unbilled_one_in_the_returned_error() {
         let server = answering(&[("/search", 503), ("/news", 502)]).await;
-        let (ctx, _scratch) = context("research-billed-error", &server.uri(), "");
+        let (context, _scratch) = tool_context("research-billed-error", &server.uri(), "");
         let arguments = json!({"question": QUESTION, "angles": ["search", "news"]});
-        let value = run_research(&ctx, arguments).await;
+        let value = run_research(&context, arguments).await;
         assert_eq!(value["isError"], Value::Bool(true), "{value}");
         let body = &value["structuredContent"];
         assert_eq!(body["code"], "ownserp.upstream_failed", "{body}");
@@ -1021,28 +1035,28 @@ mod tests {
     #[tokio::test]
     async fn a_billed_failed_angle_counts_in_the_research_cost_as_in_the_ledger() {
         let server = answering(&[("/search", 200), ("/news", 502)]).await;
-        let (ctx, _scratch) = context("research-billed-cost", &server.uri(), "");
+        let (context, _scratch) = tool_context("research-billed-cost", &server.uri(), "");
         let arguments = json!({"question": QUESTION, "angles": ["search", "news"], "maxPages": 0});
-        let value = run_research(&ctx, arguments).await;
+        let value = run_research(&context, arguments).await;
         assert_eq!(value["isError"], Value::Bool(false), "{value}");
         let body = &value["structuredContent"];
-        let rows = ledger_credits(&ctx);
+        let rows = ledger_credits(&context);
         assert_eq!(rows.len(), 2, "{rows:?}");
         let spent: u64 = rows.iter().sum();
         assert_eq!(spent, 2);
         assert_eq!(body["cost"]["credits"], spent, "{body}");
-        assert_eq!(ctx.ledger.totals().expect("totals").credits, spent);
+        assert_eq!(context.ledger.totals().expect("totals").credits, spent);
     }
 
     #[tokio::test]
     async fn a_search_tool_or_scrape_left_out_of_allowed_tools_is_skipped_with_a_note() {
         let server = upstream(200).await;
-        let (ctx, _scratch) = context(
+        let (context, _scratch) = tool_context(
             "research-allowed",
             &server.uri(),
             "allowed_tools = [\"research\", \"search\"]\n",
         );
-        let value = run_research(&ctx, json!({"question": QUESTION})).await;
+        let value = run_research(&context, json!({"question": QUESTION})).await;
         assert_eq!(value["isError"], Value::Bool(false), "{value}");
         let body = &value["structuredContent"];
         let angles = body["plan"]["angles"].as_array().expect("angles");
@@ -1053,7 +1067,7 @@ mod tests {
         assert!(codes.contains(&"reads_not_allowed"), "{body}");
         assert_eq!(body["coverage"]["pagesRead"], 0, "{body}");
         assert_eq!(page_reads(&server).await, 0);
-        assert_eq!(ledger_tools(&ctx), ["search"]);
+        assert_eq!(ledger_tools(&context), ["search"]);
         assert_eq!(body["cost"]["credits"], 1);
         let rerun = body["nextCalls"].as_array().expect("nextCalls");
         assert!(rerun.iter().all(|call| call["tool"] != "scrape"), "{body}");
@@ -1062,12 +1076,12 @@ mod tests {
     #[tokio::test]
     async fn research_with_no_allowed_angle_gets_the_error_the_search_tool_would() {
         let server = MockServer::start().await;
-        let (ctx, _scratch) = context(
+        let (context, _scratch) = tool_context(
             "research-no-angle",
             &server.uri(),
             "allowed_tools = [\"research\", \"search\"]\n",
         );
-        let value = run_research(&ctx, json!({"question": QUESTION, "angles": ["news"]})).await;
+        let value = run_research(&context, json!({"question": QUESTION, "angles": ["news"]})).await;
         assert_eq!(value["isError"], Value::Bool(true), "{value}");
         let body = &value["structuredContent"];
         assert_eq!(body["code"], "ownserp.tool_disabled", "{body}");
@@ -1106,8 +1120,8 @@ mod tests {
     #[tokio::test]
     async fn research_returns_the_error_when_no_search_answered() {
         let server = upstream(500).await;
-        let (ctx, _scratch) = context("research-failed", &server.uri(), "");
-        let value = run_research(&ctx, json!({"question": QUESTION, "angles": ["news"]})).await;
+        let (context, _scratch) = tool_context("research-failed", &server.uri(), "");
+        let value = run_research(&context, json!({"question": QUESTION, "angles": ["news"]})).await;
         assert_eq!(value["isError"], Value::Bool(true), "{value}");
         assert_eq!(
             value["structuredContent"]["code"],
@@ -1120,10 +1134,14 @@ mod tests {
         use crate::tools::progress::{Progress, recording_sink, reporting};
 
         let server = upstream(200).await;
-        let (ctx, _scratch) = context("research-progress", &server.uri(), "");
+        let (context, _scratch) = tool_context("research-progress", &server.uri(), "");
         let (sink, seen) = recording_sink();
         let arguments = json!({"question": QUESTION, "effort": "quick"});
-        let value = reporting(Progress::reporting_to(sink), run_research(&ctx, arguments)).await;
+        let value = reporting(
+            Progress::reporting_to(sink),
+            run_research(&context, arguments),
+        )
+        .await;
         assert_eq!(value["isError"], Value::Bool(false), "{value}");
         let seen = seen.lock().expect("lock").clone();
         let messages: Vec<&str> = seen.iter().map(|step| step.2.as_str()).collect();
@@ -1147,8 +1165,8 @@ mod tests {
                 .set_body_json(json!({"markdown": page_for("one place"), "credits": 2}))
         };
         let server = upstream_with(200, organic(), same).await;
-        let (ctx, _scratch) = context("research-mirrors", &server.uri(), "");
-        let value = run_research(&ctx, json!({"question": QUESTION, "effort": "quick"})).await;
+        let (context, _scratch) = tool_context("research-mirrors", &server.uri(), "");
+        let value = run_research(&context, json!({"question": QUESTION, "effort": "quick"})).await;
         let body = &value["structuredContent"];
         assert_eq!(body["sources"][0].get("mirrorOf"), None, "{body}");
         assert_eq!(body["sources"][1]["mirrorOf"], "S1", "{body}");
@@ -1167,8 +1185,8 @@ mod tests {
             "https://python.org/attention",
         ];
         let server = upstream_with(200, organic_on(&urls), scraped).await;
-        let (ctx, _scratch) = context("research-origins", &server.uri(), "");
-        let value = run_research(&ctx, json!({"question": QUESTION, "effort": "quick"})).await;
+        let (context, _scratch) = tool_context("research-origins", &server.uri(), "");
+        let value = run_research(&context, json!({"question": QUESTION, "effort": "quick"})).await;
         let body = &value["structuredContent"];
         assert_eq!(body["coverage"]["hosts"], 3, "{body}");
         assert_eq!(body["coverage"]["independentOrigins"], 1, "{body}");
@@ -1192,9 +1210,9 @@ mod tests {
             "https://docs.rs/d/attention",
         ];
         let server = upstream_with(200, organic_on(&urls), scraped).await;
-        let (ctx, _scratch) = context("research-sites", &server.uri(), "");
+        let (context, _scratch) = tool_context("research-sites", &server.uri(), "");
         let arguments = json!({"question": QUESTION, "effort": "quick", "sites": ["docs.rs"]});
-        let value = run_research(&ctx, arguments).await;
+        let value = run_research(&context, arguments).await;
         let body = &value["structuredContent"];
         assert_eq!(body["coverage"]["pagesRead"], 3, "{body}");
         assert_eq!(body["assessment"]["verdict"], "sufficient", "{body}");
@@ -1210,8 +1228,8 @@ mod tests {
             scraped(request)
         };
         let server = upstream_with(200, organic(), gone_on_alpha).await;
-        let (ctx, _scratch) = context("research-backfill", &server.uri(), "");
-        let value = run_research(&ctx, json!({"question": QUESTION, "effort": "quick"})).await;
+        let (context, _scratch) = tool_context("research-replacement", &server.uri(), "");
+        let value = run_research(&context, json!({"question": QUESTION, "effort": "quick"})).await;
         assert_eq!(value["isError"], Value::Bool(false), "{value}");
         let body = &value["structuredContent"];
         assert_eq!(body["sources"][0]["page"], "failed", "{body}");
@@ -1240,8 +1258,8 @@ mod tests {
             "https://gamma.example/attention",
         ];
         let server = upstream_with(200, organic_on(&urls), dated_beta).await;
-        let (ctx, _scratch) = context("research-dates", &server.uri(), "");
-        let value = run_research(&ctx, json!({"question": QUESTION, "effort": "quick"})).await;
+        let (context, _scratch) = tool_context("research-dates", &server.uri(), "");
+        let value = run_research(&context, json!({"question": QUESTION, "effort": "quick"})).await;
         let body = &value["structuredContent"];
         let sources = body["sources"].as_array().expect("sources");
         assert_eq!(sources[1]["publishedAt"], "2025-12-24", "{body}");
@@ -1255,12 +1273,12 @@ mod tests {
     #[tokio::test]
     async fn a_ceiling_below_a_read_offers_research_without_reads_and_never_scrape() {
         let server = upstream(200).await;
-        let (ctx, _scratch) = context(
+        let (context, _scratch) = tool_context(
             "research-ceiling-next",
             &server.uri(),
             "per_call_credit_ceiling = 5\n",
         );
-        let value = run_research(&ctx, json!({"question": QUESTION, "effort": "quick"})).await;
+        let value = run_research(&context, json!({"question": QUESTION, "effort": "quick"})).await;
         let body = &value["structuredContent"];
         let calls = body["nextCalls"].as_array().expect("nextCalls");
         assert!(calls.iter().all(|call| call["tool"] != "scrape"), "{body}");
@@ -1275,12 +1293,12 @@ mod tests {
     #[tokio::test]
     async fn next_calls_leave_out_a_tool_the_caller_may_not_call() {
         let server = upstream(200).await;
-        let (ctx, _scratch) = context(
+        let (context, _scratch) = tool_context(
             "research-next-allowed",
             &server.uri(),
             "session_budget_credits = 12\nallowed_tools = [\"research\", \"search\", \"scrape\"]\n",
         );
-        let value = run_research(&ctx, json!({"question": QUESTION, "effort": "quick"})).await;
+        let value = run_research(&context, json!({"question": QUESTION, "effort": "quick"})).await;
         let body = &value["structuredContent"];
         assert!(note_codes(body).contains(&"research_stopped"), "{body}");
         let calls = body["nextCalls"].as_array().expect("nextCalls");

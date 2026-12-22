@@ -1,0 +1,83 @@
+---
+source: crates/ownserp/src/results.rs
+expression: shown
+---
+===== 80 columns =====
+Credits:
+  Spent:        14 credits ($0.0140)
+  Budget:       100
+  Budget left:  86
+
+Calls:
+  Calls:         12
+  Failed:        1
+  From memory:   2
+  Tokens:        5200
+  Tokens saved:  900
+
+Ledger:
+  State:         healthy
+  Rows waiting:  0
+  Rows lost:     0
+
+Tools:
+  Tool    Calls  Credits  Tokens  From memory
+  search  10     10       4000    2
+
+===== 40 columns =====
+Credits:
+  Spent:        14 credits ($0.0140)
+  Budget:       100
+  Budget left:  86
+
+Calls:
+  Calls: 12
+  Failed: 1
+  From memory: 2
+  Tokens: 5200
+  Tokens saved: 900
+
+Ledger:
+  State: healthy
+  Rows waiting: 0
+  Rows lost: 0
+
+Tools:
+  search
+    calls: 10
+    credits: 10
+    tokens: 4000
+    from memory: 2
+
+===== 80 columns =====
+Serper API:  ok
+Region:      us
+Cost:        0 credits
+
+===== 40 columns =====
+Serper API:  ok
+Region:      us
+Cost:        0 credits
+
+===== 80 columns =====
+batch: 2 queries, 1 failed, 2 credits
+
+apple inc:
+
+1.  Apple
+    https://www.apple.com/
+
+microsoft:
+  failed:  Serper answered 502 for this query
+
+===== 40 columns =====
+batch: 2 queries, 1 failed, 2 credits
+
+apple inc:
+
+1.  Apple
+    https://www.apple.com/
+
+microsoft:
+  failed:  Serper answered 502 for this
+           query

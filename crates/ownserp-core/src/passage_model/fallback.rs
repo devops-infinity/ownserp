@@ -165,8 +165,11 @@ mod tests {
                 "{step}"
             );
         }
-        let data_folder = Fallback::NoDataFolder.next_step();
-        assert!(data_folder.starts_with("set HOME"), "{data_folder}");
+        let data_folder_step = Fallback::NoDataFolder.next_step();
+        assert!(
+            data_folder_step.starts_with("set HOME"),
+            "{data_folder_step}"
+        );
         for fallback in [
             Fallback::Model(PassageModelState::Unloadable {
                 reason: "x".to_owned(),

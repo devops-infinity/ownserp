@@ -463,14 +463,14 @@ mod tests {
 
     #[test]
     fn a_prompt_whose_tool_the_caller_may_not_call_is_refused() {
-        let search_only = |tool: &str| tool == "search";
-        let no_news = |tool: &str| tool != "news";
+        let allows_only_search = |tool: &str| tool == "search";
+        let allows_all_but_news = |tool: &str| tool != "news";
         let topic = object(json!({"topic": "tides"}));
         let news = object(json!({"topic": "tides", "family": "news"}));
         let refused = [
-            get_for(FIND_SOURCES, Some(&topic), &search_only),
-            get_for(CHECK_BUDGET, None, &search_only),
-            get_for(FIND_SOURCES, Some(&news), &no_news),
+            get_for(FIND_SOURCES, Some(&topic), &allows_only_search),
+            get_for(CHECK_BUDGET, None, &allows_only_search),
+            get_for(FIND_SOURCES, Some(&news), &allows_all_but_news),
         ];
         for (outcome, tool) in refused.into_iter().zip(["scrape", "usage", "news"]) {
             let error = outcome.expect_err("refused");
@@ -479,10 +479,10 @@ mod tests {
             let wanted = format!("needs the {tool} tool");
             assert!(message.contains(&wanted), "{message}");
         }
-        let allowed = get_for(FIND_SOURCES, Some(&topic), &no_news);
+        let allowed = get_for(FIND_SOURCES, Some(&topic), &allows_all_but_news);
         let text = text_of(&allowed.expect("allowed"));
         assert!(text.contains("OwnSERP search tool"), "{text}");
-        let unknown = get_for("nothing", None, &search_only);
+        let unknown = get_for("nothing", None, &allows_only_search);
         let message = unknown.expect_err("unknown").message.to_string();
         assert!(message.contains("no prompt is named"), "{message}");
     }

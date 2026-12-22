@@ -1,0 +1,97 @@
+---
+source: crates/ownserp/src/ui/tests.rs
+expression: "shown.join(\"\\n\")"
+---
+===== report =====
+sample 1.0.0 doctor: 2 ok, 1 warning, 1
+failed, 3 not run
+
+Setup:
+  ok       profile file
+    /home/sam/.config/sample/profiles.toml
+  failed   connection
+    app at 127.0.0.1:6543 did not answer
+
+Agent skill:
+  warning  claude
+    differs from this build
+  ok       agents
+  No folder here for: commandcode, and
+  nothing was checked there.
+
+Not run, because the connection failed:
+TLS, server version, role.
+
+Problems:
+  1. warning: the claude copy of the
+     skill is not this build's copy
+     file: /home/sam/.claude/skills/sample/SKILL.md
+     fix: Replace it:
+       sample skill install --to claude --force
+
+  2. failed: the server could not be
+     reached
+     cause: error connecting to server
+            connection refused
+     tried: 127.0.0.1:6543 as app
+            [::1]:6543 as app
+     fix: Start the server on that port,
+          or pass the port that it
+          really listens on:
+       sample doctor --database app --host 127.0.0.1 --port 5432 --format json
+     code: connect.failed
+
+Result: failed. 2 ok, 1 warning, 1
+failed, 3 not run.
+
+===== record =====
+Connection:
+  database: app
+      source: flag
+  allowed hosts: localhost, 127.0.0.1,
+      db.example.com, api.example.com
+      source: environment
+  config file: /home/sam/My Files/a long folder/sample/profiles.toml
+      source: built-in default
+
+Limits:
+  row cap: 100
+      source: profile
+
+===== list =====
+search
+  price: 1 credit
+  purpose: Google web results for one
+    question
+scrape
+  price: 2 to 10 credits
+  purpose: The readable text of one
+    public page, without its menus
+ＡＢ
+  price: 3 credits
+  purpose: Google maps results
+
+===== change =====
+Replaced the claude copy of the sample
+skill.
+  File: /home/sam/.claude/skills/sample/SKILL.md
+  Next: restart the client so that it
+      reads the new copy.
+
+===== error =====
+error: the server could not be reached
+  cause: error connecting to server
+         connection refused
+  tried: 127.0.0.1:6543 as app
+         [::1]:6543 as app
+  fix: Start the server on that port, or
+       pass the port that it really
+       listens on:
+    sample doctor --database app --host 127.0.0.1 --port 5432 --format json
+  code: connect.failed
+
+===== empty =====
+No profile is stored yet, so there is
+nothing to show.
+Write a first one:
+  sample config init

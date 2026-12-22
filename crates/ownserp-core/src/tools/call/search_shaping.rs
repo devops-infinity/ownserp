@@ -11,7 +11,7 @@ use crate::types::Preset;
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(super) struct DateShaping {
-    pub(super) newest_first: bool,
+    pub(super) is_newest_first: bool,
     pub(super) after: Option<String>,
     pub(super) before: Option<String>,
 }
@@ -52,7 +52,7 @@ pub(super) fn shape_dates(envelope: &mut Value, dates: &DateShaping, now: u64) -
             ));
         }
     }
-    if dates.newest_first {
+    if dates.is_newest_first {
         if results.iter().any(|item| age_of(item).is_some()) {
             results.sort_by_key(|item| (age_of(item).is_none(), age_of(item)));
         } else if !results.is_empty() {
@@ -77,7 +77,7 @@ struct Shaped {
     envelope: Value,
     result_count: usize,
     top_title: Option<String>,
-    cut: bool,
+    is_cut: bool,
 }
 
 pub(super) fn project(endpoint: Endpoint, raw: &Value, preset: Preset) -> Result<Projection> {
@@ -111,7 +111,7 @@ pub(super) fn project(endpoint: Endpoint, raw: &Value, preset: Preset) -> Result
     {
         object.insert("nextPageToken".to_owned(), Value::String(token.clone()));
     }
-    if (truncated || shaped.cut)
+    if (truncated || shaped.is_cut)
         && let Some(object) = envelope.as_object_mut()
     {
         object.insert("truncated".to_owned(), Value::Bool(true));
@@ -139,7 +139,7 @@ fn shape(
                 result_count: result_count(&envelope),
                 envelope,
                 top_title,
-                cut,
+                is_cut: cut,
             })
         }
         Endpoint::Images => list_shape(projection::images(raw, preset), |item| item.title.clone()),
@@ -184,7 +184,7 @@ fn list_shape<T: Serialize>(
         result_count: result_count(&envelope),
         envelope,
         top_title,
-        cut,
+        is_cut: cut,
     })
 }
 
@@ -234,7 +234,7 @@ mod tests {
         };
         let mut sorted = page();
         let sort = DateShaping {
-            newest_first: true,
+            is_newest_first: true,
             ..DateShaping::default()
         };
         assert!(shape_dates(&mut sorted, &sort, now).is_empty());

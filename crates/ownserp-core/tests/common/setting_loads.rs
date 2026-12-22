@@ -26,15 +26,19 @@ pub(crate) fn strict(
     overrides: Overrides,
     pairs: &[(&str, &str)],
 ) -> ownserp_core::Result<Settings> {
-    let map = environment(pairs);
-    Settings::load_with_keychain(overrides, |name| map.get(name).cloned(), no_keychain)
+    let variables = environment(pairs);
+    Settings::load_with_keychain(overrides, |name| variables.get(name).cloned(), no_keychain)
 }
 
 #[allow(dead_code, reason = "some test binaries never call it")]
 pub(crate) fn tolerant(overrides: Overrides, pairs: &[(&str, &str)]) -> (Settings, Vec<String>) {
-    let map = environment(pairs);
-    Settings::load_tolerant_with_keychain(overrides, |name| map.get(name).cloned(), no_keychain)
-        .expect("tolerant load")
+    let variables = environment(pairs);
+    Settings::load_tolerant_with_keychain(
+        overrides,
+        |name| variables.get(name).cloned(),
+        no_keychain,
+    )
+    .expect("tolerant load")
 }
 
 #[allow(dead_code, reason = "some test binaries never call it")]

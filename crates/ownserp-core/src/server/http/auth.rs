@@ -300,20 +300,20 @@ fn store_shaped(presented: Presented<'_>) -> bool {
 fn bearer_outcome(
     presented: Presented<'_>,
     verdict: Option<&StoreVerdict>,
-    store_refusing: bool,
+    is_store_refusing: bool,
     locked: Option<u64>,
 ) -> Outcome {
     if presented == Presented::Malformed {
         return Outcome::Refuse(Refusal::Malformed);
     }
+    if let Some(StoreVerdict::Accepted(name)) = verdict {
+        return Outcome::Admit(Arc::clone(name));
+    }
     let shaped = store_shaped(presented);
     if let Some(remaining) = locked.filter(|_| !shaped) {
         return Outcome::Refuse(Refusal::Locked(remaining));
     }
-    if let Some(StoreVerdict::Accepted(name)) = verdict {
-        return Outcome::Admit(Arc::clone(name));
-    }
-    if shaped && store_refusing {
+    if shaped && is_store_refusing {
         return Outcome::Refuse(Refusal::StoreUnreadable);
     }
     Outcome::Refuse(Refusal::Unauthorized {
@@ -334,13 +334,11 @@ pub(super) async fn require_bearer(
     let unix = state.clock.unix_secs();
     let locked = client.and_then(|address| state.failed_auth.locked_for(address, now));
     let verdict = match presented {
-        Presented::Token(token) if shaped || locked.is_none() => {
-            Some(state.credentials.identify(token, view.as_ref(), unix))
-        }
-        Presented::Token(_) | Presented::Nothing | Presented::Malformed => None,
+        Presented::Token(token) => Some(state.credentials.identify(token, view.as_ref(), unix)),
+        Presented::Nothing | Presented::Malformed => None,
     };
-    let store_refusing = view.as_ref().is_some_and(|view| view.refuse_store_tokens);
-    let refused = match bearer_outcome(presented, verdict.as_ref(), store_refusing, locked) {
+    let is_store_refusing = view.as_ref().is_some_and(|view| view.refuse_store_tokens);
+    let refused = match bearer_outcome(presented, verdict.as_ref(), is_store_refusing, locked) {
         Outcome::Admit(name) => {
             let caller = Caller(name);
             request.extensions_mut().insert(caller.clone());
@@ -613,10 +611,10 @@ mod tests {
             ))
             .await
             .expect("response");
-        assert_eq!(valid.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(valid.status(), StatusCode::OK);
         let counts = http_metrics.to_json();
         assert_eq!(counts["auth"]["lockouts"], 1);
-        assert_eq!(counts["auth"]["lockedRefusals"], 3);
+        assert_eq!(counts["auth"]["lockedRefusals"], 2);
         assert_eq!(counts["auth"]["failures"], 6);
     }
 
@@ -647,13 +645,17 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_locked_address_cannot_test_a_static_token_until_the_lock_ends() {
+    async fn a_correct_static_token_passes_a_lock_that_refuses_every_wrong_one() {
         let scratch = ScratchDir::new("locked-flood");
         let (router, clock, address) = locked_router(&scratch).await;
-        for token in ["wrong", "secret"] {
+        for (token, expected) in [
+            ("wrong", StatusCode::TOO_MANY_REQUESTS),
+            ("secret", StatusCode::OK),
+            ("wrong", StatusCode::TOO_MANY_REQUESTS),
+        ] {
             assert_eq!(
                 status_of(&router, token, address).await,
-                StatusCode::TOO_MANY_REQUESTS,
+                expected,
                 "{token}"
             );
         }
@@ -695,12 +697,13 @@ mod tests {
         clock.advance(Duration::from_secs(LOCKOUT_SECS - 1));
         assert_eq!(
             status_of(&router, "secret", address).await,
-            StatusCode::TOO_MANY_REQUESTS,
-            "a valid static token does not lift the lock"
+            StatusCode::OK,
+            "a valid static token passes"
         );
         assert_eq!(
             status_of(&router, "wrong", address).await,
-            StatusCode::TOO_MANY_REQUESTS
+            StatusCode::TOO_MANY_REQUESTS,
+            "and does not lift the lock for the others"
         );
         clock.advance(Duration::from_secs(1));
         assert_eq!(
@@ -1483,7 +1486,7 @@ mod tests {
         Kind::UnknownPlain,
     ];
 
-    fn expected_outcome(kind: Kind, refusing: bool, locked: Option<u64>) -> Outcome {
+    fn expected_outcome(kind: Kind, is_store_refusing: bool, locked: Option<u64>) -> Outcome {
         let unauthorized = |token_sent| Outcome::Refuse(Refusal::Unauthorized { token_sent });
         let guarded = |token_sent| {
             locked.map_or_else(
@@ -1491,7 +1494,7 @@ mod tests {
                 |remaining| Outcome::Refuse(Refusal::Locked(remaining)),
             )
         };
-        let store_shaped = |admitted: Option<&str>| match (refusing, admitted) {
+        let store_shaped = |admitted: Option<&str>| match (is_store_refusing, admitted) {
             (true, _) => Outcome::Refuse(Refusal::StoreUnreadable),
             (false, Some(name)) => Outcome::Admit(Arc::from(name)),
             (false, None) => unauthorized(true),
@@ -1499,10 +1502,7 @@ mod tests {
         match kind {
             Kind::Nothing | Kind::WrongScheme => guarded(false),
             Kind::Malformed => Outcome::Refuse(Refusal::Malformed),
-            Kind::Static => locked.map_or_else(
-                || Outcome::Admit(Arc::from("deploy")),
-                |remaining| Outcome::Refuse(Refusal::Locked(remaining)),
-            ),
+            Kind::Static => Outcome::Admit(Arc::from("deploy")),
             Kind::StoreActive => store_shaped(Some("active")),
             Kind::StoreExpired | Kind::StoreRevoked | Kind::UnknownStoreShaped => {
                 store_shaped(None)
