@@ -12,8 +12,8 @@ Every string from Serper passes a sanitizer that drops control and invisible cha
 
 ## Supported versions
 
-- 5.0.x: receives security fixes, shipped on crates.io as `ownserp`, on npm as `@devops-infinity/ownserp`, on GitHub releases, and as `ghcr.io/devops-infinity/ownserp`.
-- 4.0.x and earlier, and pre-release builds: no fixes. Upgrade before you report a problem.
+- 6.0.x: receives security fixes, shipped on crates.io as `ownserp`, on npm as `@devops-infinity/ownserp`, on GitHub releases, and as `ghcr.io/devops-infinity/ownserp`.
+- 5.0.x and earlier, and pre-release builds: no fixes. Upgrade before you report a problem.
 
 ## Report a vulnerability
 

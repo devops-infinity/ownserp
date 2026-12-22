@@ -1,10 +1,12 @@
 # Upgrading OwnSERP
 
-This page holds the steps to move from 4.0.0 to 5.0.0, and from 5.0.0 to the next release. `CHANGELOG.md` lists every change, including the ones that need no step.
+This page holds the steps to move from 5.0.0 to 6.0.0, and from 4.0.0 to 5.0.0. `CHANGELOG.md` lists every change, including the ones that need no step.
+
+On 4.0.0? Do the steps of both parts, and skip the two that 6.0.0 changed again: they say so.
 
 On 3.x? Follow the [UPGRADING.md of the v4.0.0 release](https://github.com/devops-infinity/ownserp/blob/v4.0.0/UPGRADING.md) first, then come back here.
 
-## From 5.0.0 to the next release
+## From 5.0.0 to 6.0.0
 
 Two changes need a look, and nothing here needs a new setting.
 
@@ -16,7 +18,7 @@ Before: `ownserp skill install` refused a copy that differed unless `--force` wa
 
 After: both replace the copy, and the old text is not kept. A symbolic link stays, and the skill lands in the place it points to. An older build still leaves the copy of a newer build alone at startup.
 
-Fix: drop `--force` from every script, and copy your own text out of the skill folder before you upgrade. To keep your own text in the skill folder, run `ownserp skill auto-install off`, or put your text in a skill of its own under another name.
+Fix: drop `--force` from every script, and copy your own text out of the skill folder before you upgrade. To keep your own text in the skill folder, run `ownserp skill auto-install off`, or put your text in a skill of its own under another name. A script that reads `--json` no longer meets the outcomes `keptEdited` and `left`, or the state `link`: a linked copy carries its real path in `realFile`.
 
 ### Local addresses are sent to Serper
 
@@ -96,6 +98,8 @@ Fix: update a script that reads these exit codes.
 
 ## The agent skill install leaves more copies alone
 
+Skip this step when you go to 6.0.0, which replaces every copy and follows links.
+
 Before: `ownserp serve` replaced any copy that differed, and wrote through a linked folder.
 
 After: it keeps a copy that you changed, with a warning, and it leaves a copy alone when the file, the skill folder, the skills folder, or the client folder is a symbolic link, also with `--force`.
@@ -103,6 +107,8 @@ After: it keeps a copy that you changed, with a warning, and it leaves a copy al
 Fix: to get the built-in text back, run the command that `ownserp doctor` names, such as `ownserp skill install --tool claude-code --force`. To let ownserp keep a copy behind a link current, replace the link with a real folder.
 
 ## Stricter checks
+
+Skip this step when you go to 6.0.0, which loads every profile version and sends local addresses.
 
 - A profile with a `version` other than 1 is refused. Set `version = 1` or delete the line.
 - `scrape` and `lens` refuse 100.64.0.0/10, all of 0.0.0.0/8, host names without a dot, and names under `.lan`, `.corp`, `.home`, and `.localdomain`, before any credit is spent. Serper cannot reach such an address, so pass a public URL.
@@ -134,4 +140,6 @@ Fix: in a checkout that has the git hooks on, pull and go on, because git reads 
 
 ## Roll back
 
-Stop every ownserp process on the ledger folder, delete `run-once.jsonl`, `run-once.lock`, and the `run-once` folder from it, because 4.0.0 cannot read them, then install 4.0.0 through the same channel and start it again. Deleting them forgets the stored answers, so a repeat of a keyed call pays again.
+From 6.0.0 to 5.0.0, set `version = 1` in a profile that holds another version, then install 5.0.0 through the same channel. No stored file changed its format.
+
+From 5.0.0 to 4.0.0, stop every ownserp process on the ledger folder, delete `run-once.jsonl`, `run-once.lock`, and the `run-once` folder from it, because 4.0.0 cannot read them, then install 4.0.0 through the same channel and start it again. Deleting them forgets the stored answers, so a repeat of a keyed call pays again.

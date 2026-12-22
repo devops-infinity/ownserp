@@ -57,7 +57,7 @@ Use the path of your own key. Without a signing key, `tag` stops. A key that `al
    OWNSERP_ALLOW_PARTIAL=1 scripts/rehearse.sh
    ```
 
-   The rehearsal builds every target the host supports into `dist/`, writes the checksums, SBOM, and MCPB bundle, and signs `sha256.sum` when the key is present. Then it checks each file against its checksum, runs the host binary in an empty home folder, and reads the version out of the npm package and the bundle. It refuses a tree without a strict gate pass from the last 24 hours. `scripts/install.sh archive` installs the host binary from `dist/` into `~/.local/bin`. A Mac can't build the Windows target, so `OWNSERP_ALLOW_PARTIAL=1` lets the build skip it. The workflow builds every target on its own.
+   The rehearsal builds every target the host supports into `dist/`, writes the checksums, SBOM, and MCPB bundle, and signs `sha256.sum` when the key is present. Then it checks each file against its checksum, runs the host binary in an empty home folder, and reads the version out of the npm package and the bundle. It refuses a tree without a strict gate pass from the last 24 hours. After a rehearsal that built the files, `scripts/install.sh archive` installs the host binary from `dist/` into `~/.local/bin`; at the tag of a published release `dist/` holds only a part of the files, so run plain `scripts/install.sh` there. A Mac can't build the Windows target, so `OWNSERP_ALLOW_PARTIAL=1` lets the build skip it. The workflow builds every target on its own.
 
 4. Create the tag and push it.
 
