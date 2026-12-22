@@ -23,7 +23,7 @@ A user who can already act as the account that runs ownserp is outside these lim
 
 ## Supported versions
 
-- 6.0.x: receives security fixes, shipped on crates.io as `ownserp`, on npm as `@devops-infinity/ownserp`, on GitHub releases, and as `ghcr.io/devops-infinity/ownserp`.
+- 7.0.x: receives security fixes, shipped on crates.io as `ownserp`, on npm as `@devops-infinity/ownserp`, on GitHub releases, and as `ghcr.io/devops-infinity/ownserp`.
 - Every earlier release line, and pre-release builds: no fixes. Upgrade before you report a problem.
 
 ## Report a vulnerability

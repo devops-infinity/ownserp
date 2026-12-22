@@ -6,6 +6,8 @@ The minimum supported Rust version is 1.94. Raising it is recorded in this file 
 
 ## [Unreleased]
 
+## [7.0.0] - 2026-12-22
+
 `UPGRADING.md` holds the steps for each breaking change. These notes cover everything since 5.0.0, the last published release.
 
 ### Added
@@ -893,7 +895,8 @@ The minimum supported Rust version is 1.94. Raising it is recorded in this file 
 - The workspace README in both packages, so crates.io renders it.
 - A registry manifest, a bundle manifest, and a Dockerfile.
 
-[Unreleased]: https://github.com/devops-infinity/ownserp/compare/v6.0.0...HEAD
+[Unreleased]: https://github.com/devops-infinity/ownserp/compare/v7.0.0...HEAD
+[7.0.0]: https://github.com/devops-infinity/ownserp/compare/v6.0.0...v7.0.0
 [6.0.0]: https://github.com/devops-infinity/ownserp/compare/v5.0.0...v6.0.0
 [5.0.0]: https://github.com/devops-infinity/ownserp/compare/v4.0.0...v5.0.0
 [4.0.0]: https://github.com/devops-infinity/ownserp/compare/v3.0.0...v4.0.0

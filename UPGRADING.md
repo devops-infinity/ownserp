@@ -1,14 +1,14 @@
 # Upgrading OwnSERP
 
-This page holds the steps to move from 5.0.0 to [Unreleased], and from 4.0.0 to 5.0.0. `CHANGELOG.md` lists every change, including the ones that need no step.
+This page holds the steps to move from 5.0.0 to 7.0.0, and from 4.0.0 to 5.0.0. `CHANGELOG.md` lists every change, including the ones that need no step.
 
-6.0.0 was tagged and never published, and [Unreleased] carries its changes, so there is one step from 5.0.0.
+6.0.0 was tagged and never published, and 7.0.0 carries its changes, so there is one step from 5.0.0.
 
 On 4.0.0? Do the steps of both parts, and skip the two that changed again: they say so.
 
 On 3.x? Follow the [UPGRADING.md of the v4.0.0 release](https://github.com/devops-infinity/ownserp/blob/v4.0.0/UPGRADING.md) first, then come back here.
 
-## From 5.0.0 to [Unreleased]
+## From 5.0.0 to 7.0.0
 
 Three changes need a look, and nothing here needs a new setting.
 
@@ -116,7 +116,7 @@ Fix: update a script that reads these exit codes.
 
 ## The agent skill install leaves more copies alone
 
-Skip this step when you go to [Unreleased], which replaces every copy and follows links.
+Skip this step when you go to 7.0.0, which replaces every copy and follows links.
 
 Before: `ownserp serve` replaced any copy that differed, and wrote through a linked folder.
 
@@ -126,7 +126,7 @@ Fix: to get the built-in text back, run the command that `ownserp doctor` names,
 
 ## Stricter checks
 
-Skip this step when you go to [Unreleased], which loads every profile version and sends local addresses.
+Skip this step when you go to 7.0.0, which loads every profile version and sends local addresses.
 
 - A profile with a `version` other than 1 is refused. Set `version = 1` or delete the line.
 - `scrape` and `lens` refuse 100.64.0.0/10, all of 0.0.0.0/8, host names without a dot, and names under `.lan`, `.corp`, `.home`, and `.localdomain`, before any credit is spent. Serper cannot reach such an address, so pass a public URL.
@@ -158,6 +158,6 @@ Fix: in a checkout that has the git hooks on, pull and go on, because git reads 
 
 ## Roll back
 
-From [Unreleased] to 5.0.0, set `version = 1` in a profile that holds another version, then install 5.0.0 through the same channel. No stored file changed its format. A server on a bind beyond this machine needs `session_budget_credits` again.
+From 7.0.0 to 5.0.0, set `version = 1` in a profile that holds another version, then install 5.0.0 through the same channel. No stored file changed its format. A server on a bind beyond this machine needs `session_budget_credits` again.
 
 From 5.0.0 to 4.0.0, stop every ownserp process on the ledger folder, delete `run-once.jsonl`, `run-once.lock`, and the `run-once` folder from it, because 4.0.0 cannot read them, then install 4.0.0 through the same channel and start it again. Deleting them forgets the stored answers, so a repeat of a keyed call pays again.
