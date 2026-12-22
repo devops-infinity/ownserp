@@ -247,7 +247,7 @@ print(f"server {server['version']}, {len(tools)} tools")
 PYJSON
 log_line SUCCESS "mcp handshake and tools/list"
 
-check "rest tool list" curl_authorized "$BASE/v1/scripts/tasks"
+check "rest tool list" curl_authorized "$BASE/v1/tools"
 check "rest usage" curl_authorized "$BASE/v1/usage"
 check "openapi document" curl_authorized "$BASE/v1/openapi.json"
 check "rest capabilities" curl_authorized "$BASE/v1/capabilities"

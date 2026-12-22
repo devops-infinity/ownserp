@@ -47,8 +47,9 @@ usage() {
 Usage: scripts/release.sh prepare -- (--patch | --minor | --major | --version X.Y.Z) [--dry-run]
 
 Set the next version in Cargo.toml, the ownserp-core requirement, Cargo.lock,
-server.json, mcpb/manifest.json, the Dockerfile label, and the README install
-snippet, add the CHANGELOG heading and its compare link, and move any notes
+server.json, mcpb/manifest.json, the Dockerfile label, the README install
+snippet, the supported line of SECURITY.md, and every [Unreleased] of
+UPGRADING.md, add the CHANGELOG heading and its compare link, and move any notes
 under [Unreleased] to the new heading. The diff is left in the working tree for
 review. A failure restores the files it touched, and files an interrupted run
 left behind stop it. Nothing is committed, pushed, or published.
@@ -159,7 +160,7 @@ prepare() {
 	date="$(date +%F)"
 	log_line INFO "preparing $CURRENT -> $new"
 	if [[ "$DRY_RUN" -eq 1 ]]; then
-		log_line INFO "dry run: would set the version in Cargo.toml, the ownserp-core requirement, Cargo.lock, server.json, mcpb/manifest.json, the Dockerfile label, and the README install snippet"
+		log_line INFO "dry run: would set the version in Cargo.toml, the ownserp-core requirement, Cargo.lock, server.json, mcpb/manifest.json, the Dockerfile label, the README install snippet, the supported line of SECURITY.md, and every [Unreleased] of UPGRADING.md"
 		log_line INFO "dry run: would add the CHANGELOG heading ## [$new] - $date, move the [Unreleased] notes under it, and add its compare link"
 		return 0
 	fi

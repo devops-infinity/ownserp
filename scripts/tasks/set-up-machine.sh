@@ -167,8 +167,12 @@ run_limited() {
 	return "$status"
 }
 
+# The command stops by itself when the line stays silent, so a slow download gets all the time it needs.
 sync_passage_model() {
-	run_limited 1200 "$BINARY" passage-model sync
+	local status=0
+	wait_for_timed_command "$BINARY" passage-model sync || status=$?
+	[[ $status -eq 0 ]] || step_problem "$CURRENT_STEP: $(shell_command "$BINARY" passage-model sync) failed with exit status $status; its message, if it printed one, is above"
+	return "$status"
 }
 
 write_output_of() {
@@ -354,13 +358,22 @@ started_before_install() {
 	(($(date +%s) - elapsed < installed_at))
 }
 
-processes_on_another_build() {
+runs_the_replaced_binary() {
+	local process_id="$1" program
+	if [[ -d "/proc/$process_id" ]]; then
+		program="$(readlink "/proc/$process_id/exe" 2>/dev/null || true)"
+		[[ "$program" == *" (deleted)" && "${program% (deleted)}" -ef "$BINARY" ]]
+		return
+	fi
+	program="$(ps -o comm= -p "$process_id" 2>/dev/null || true)"
+	[[ "$program" == /* && "$program" -ef "$BINARY" ]] && started_before_install "$process_id"
+}
+
+processes_on_the_replaced_binary() {
 	local process_id
 	while IFS= read -r process_id; do
 		[[ -n "$process_id" ]] || continue
-		if [[ -e "/proc/$process_id/exe" ]]; then
-			[[ "/proc/$process_id/exe" -ef "$BINARY" ]] || printf '%s\n' "$process_id"
-		elif started_before_install "$process_id"; then
+		if runs_the_replaced_binary "$process_id"; then
 			printf '%s\n' "$process_id"
 		fi
 	done < <(pgrep -x ownserp || true)
@@ -369,7 +382,7 @@ processes_on_another_build() {
 report_running_servers() {
 	local subject pronoun label listed
 	has_command pgrep || return 0
-	mapfile -t OLD_PROCESSES < <(processes_on_another_build)
+	mapfile -t OLD_PROCESSES < <(processes_on_the_replaced_binary)
 	((${#OLD_PROCESSES[@]})) || return 0
 	subject="${#OLD_PROCESSES[@]} running ownserp processes still run the build they started with"
 	pronoun="them"
