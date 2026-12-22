@@ -1,0 +1,63 @@
+---
+source: crates/ownserp/src/mcp_write.rs
+expression: "shown.join(\"\\n\")"
+---
+===== 80 columns =====
+Added the ownserp entry.
+  File: /home/sam/.codex/config.toml
+  Secret: env_vars passes SERPER_API_KEY from the environment Codex starts with;
+      when it is unset, the server uses the key stored with ownserp config
+      set-api-key
+  Next: restart the client so that it reads the entry.
+
+===== 40 columns =====
+Added the ownserp entry.
+  File: /home/sam/.codex/config.toml
+  Secret: env_vars passes SERPER_API_KEY
+      from the environment Codex starts
+      with; when it is unset, the server
+      uses the key stored with ownserp
+      config set-api-key
+  Next: restart the client so that it
+      reads the entry.
+
+===== 80 columns =====
+Would update the ownserp entry.
+  File: /home/sam/.codex/config.toml
+  Secret: env_vars passes SERPER_API_KEY from the environment Codex starts with;
+      when it is unset, the server uses the key stored with ownserp config
+      set-api-key
+
+===== 40 columns =====
+Would update the ownserp entry.
+  File: /home/sam/.codex/config.toml
+  Secret: env_vars passes SERPER_API_KEY
+      from the environment Codex starts
+      with; when it is unset, the server
+      uses the key stored with ownserp
+      config set-api-key
+
+===== 80 columns =====
+Left the ownserp entry as it is, because it is already current.
+  File: /home/sam/.codex/config.toml
+  Secret: env_vars passes SERPER_API_KEY from the environment Codex starts with;
+      when it is unset, the server uses the key stored with ownserp config
+      set-api-key
+
+===== 40 columns =====
+Left the ownserp entry as it is, because
+it is already current.
+  File: /home/sam/.codex/config.toml
+  Secret: env_vars passes SERPER_API_KEY
+      from the environment Codex starts
+      with; when it is unset, the server
+      uses the key stored with ownserp
+      config set-api-key
+
+===== 80 columns =====
+Kept the existing ownserp entry.
+  File: /home/sam/.codex/config.toml
+
+===== 40 columns =====
+Kept the existing ownserp entry.
+  File: /home/sam/.codex/config.toml

@@ -10,7 +10,7 @@ use crate::common::{ScratchDir, no_env, settings_in};
 
 #[allow(dead_code, reason = "some test binaries never call it")]
 pub(crate) struct Scoped {
-    ctx: ToolContext,
+    context: ToolContext,
     _scratch: ScratchDir,
 }
 
@@ -18,12 +18,12 @@ impl Deref for Scoped {
     type Target = ToolContext;
 
     fn deref(&self) -> &ToolContext {
-        &self.ctx
+        &self.context
     }
 }
 
 #[allow(dead_code, reason = "some test binaries never call it")]
-pub(crate) fn context(label: &str, base_url: &str, cache_ttl_secs: u64) -> Scoped {
+pub(crate) fn tool_context(label: &str, base_url: &str, cache_ttl_secs: u64) -> Scoped {
     context_with(label, base_url, cache_ttl_secs, false)
 }
 
@@ -67,13 +67,13 @@ fn test_key(name: &str) -> Option<String> {
 
 #[allow(dead_code, reason = "some test binaries never call it")]
 fn connected(scratch: ScratchDir, settings: Settings, base_url: Option<&str>) -> Scoped {
-    let ctx = match base_url {
+    let context = match base_url {
         Some(base_url) => ToolContext::with_base_url(settings, base_url),
         None => ToolContext::new(settings),
     }
     .expect("context");
     Scoped {
-        ctx,
+        context,
         _scratch: scratch,
     }
 }
@@ -113,9 +113,9 @@ pub(crate) fn error_message(value: &Value) -> &str {
 }
 
 #[allow(dead_code, reason = "some test binaries never call it")]
-pub(crate) async fn call(ctx: &ToolContext, tool: &str, args: Value) -> Value {
+pub(crate) async fn call(context: &ToolContext, tool: &str, args: Value) -> Value {
     let args = arguments(args);
-    let result = call_tool(ctx, tool, Some(&args), &CancellationToken::new()).await;
+    let result = call_tool(context, tool, Some(&args), &CancellationToken::new()).await;
     result_json(&result)
 }
 
@@ -141,10 +141,14 @@ pub(crate) async fn serve(verb: &str, route: &str, response: ResponseTemplate) -
 }
 
 #[allow(dead_code, reason = "some test binaries never call it")]
-pub(crate) fn assert_settled(ctx: &ToolContext, credits: u64) {
-    let totals = ctx.ledger().totals().expect("totals");
+pub(crate) fn assert_settled(context: &ToolContext, credits: u64) {
+    let totals = context.ledger().totals().expect("totals");
     assert_eq!(totals.credits, credits);
-    assert_eq!(ctx.ledger().pending(), 0, "no reservation may stay held");
+    assert_eq!(
+        context.ledger().pending(),
+        0,
+        "no reservation may stay held"
+    );
 }
 
 #[allow(dead_code, reason = "some test binaries never call it")]

@@ -25,7 +25,7 @@ pub(crate) fn scrape_tool() -> Option<&'static str> {
 pub(crate) fn worst_hold(
     name: &str,
     arguments: Option<&Map<String, Value>>,
-    reads_allowed: bool,
+    can_read_pages: bool,
 ) -> u64 {
     let Some(spec) = specs::find(name) else {
         return 0;
@@ -33,7 +33,7 @@ pub(crate) fn worst_hold(
     let held = match spec.kind {
         ToolKind::Scrape => Some(SCRAPE_RESERVATION_CREDITS),
         ToolKind::Batch => batch_hold(arguments),
-        ToolKind::Research => research_hold(arguments, reads_allowed),
+        ToolKind::Research => research_hold(arguments, can_read_pages),
         _ => spec.estimated_credits().map(|usual| {
             let num = arguments
                 .and_then(|given| given.get("num"))
@@ -63,12 +63,12 @@ fn batch_hold(arguments: Option<&Map<String, Value>>) -> Option<u32> {
     }))
 }
 
-fn research_hold(arguments: Option<&Map<String, Value>>, reads_allowed: bool) -> Option<u32> {
+fn research_hold(arguments: Option<&Map<String, Value>>, can_read_pages: bool) -> Option<u32> {
     let args: ResearchArgs = parsed(arguments)?;
     if args.is_plan_only == Some(true) {
         return Some(0);
     }
-    let pages = if reads_allowed {
+    let pages = if can_read_pages {
         args.page_reads().ok()?.min(args.source_count().ok()?)
     } else {
         0

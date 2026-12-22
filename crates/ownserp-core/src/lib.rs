@@ -97,6 +97,7 @@ pub use token_store::{
     create_token, remove_token, revoke_token,
 };
 pub use tokio_util::sync::CancellationToken;
+pub use tools::progress::ProgressSink;
 pub use tools::specs::{SPECS, ToolSpec, tools_closed_by_limits};
 pub use tools::{
     ToolContext, call as call_tool, catalog as tool_catalog, definitions as tool_definitions,

@@ -1,6 +1,6 @@
 # Architecture
 
-OwnSERP serves the Serper.dev search API as MCP tools, as REST routes, and as commands. Every paid call is checked against a budget and written to a local ledger. This page maps the code and states the rules that decide where a change goes. `README.md` describes the product, and `CLAUDE.md` holds the same rules in short form for an AI assistant.
+OwnSERP serves the Serper.dev search API as MCP tools, as REST routes, and as commands. Every paid call is checked against a budget and written to a local ledger, the file that records each call and its credits. This page maps the code and states the rules that decide where a change goes. `README.md` describes the product, and `CLAUDE.md` holds the same rules in short form for an AI assistant.
 
 ## Codemap
 
@@ -24,14 +24,15 @@ The binary, under `crates/ownserp/src/`:
 
 - `main.rs` is the entry point, and `cli.rs` defines the command tree.
 - `tool.rs` builds one command per tool from the registry, and `tool_flags.rs` turns each input schema into its flags.
-- `help_text.rs` holds the help lines that several commands share.
+- `help_text.rs` holds the help lines that several commands share, and `guide.rs` holds the examples, the command groups, the line and price of each tool, and the exit codes that the help and the manual page show.
+- `ui/` draws every page: its shapes, its wrapping, the color choice, and the help layout. It knows nothing about OwnSERP. `results.rs` draws the result of each tool with it.
 - `serve.rs` starts the stdio or HTTP server.
 - `doctor.rs`, `config.rs`, `token.rs`, `audit.rs`, `skill.rs`, `passage_model.rs`, `mcp_config.rs`, `sbom.rs`, `eval.rs`, `update.rs`, and `man.rs` run the other commands.
 - `skill_state.rs` reports the skill copies for `doctor`, `mcp_client.rs` holds the client model and builds each client's config entry, and `mcp_write.rs` merges an entry into a client's config file.
-- `output.rs` holds the helpers that write to stdout and stderr.
+- `output.rs` turns errors and warnings into those shapes and holds the helpers that write to stdout and stderr. `hidden_input.rs` reads the API key from a terminal without showing it, and `build_info.rs` holds the version line that `build.rs` stamps.
 - `exit.rs` maps each error code to an exit code.
 
-Tests live in `crates/ownserp-core/tests/` and `crates/ownserp/tests/`. The shell tools live in `tools/`, with their Bats tests in `tools/tests/`.
+Tests live in `crates/ownserp-core/tests/` and `crates/ownserp/tests/`. The local scripts live in `scripts/`: one launcher per verb, their steps in `scripts/devkit.toml`, their code in `scripts/tasks/`, and their Bats tests in `scripts/tests/`.
 
 ## The single registries
 
@@ -73,7 +74,7 @@ Ledger writes and the reservation heartbeat run on their own threads. Each tool 
 
 ### Testing
 
-`tools/verify.sh` is the gate, and `CONTRIBUTING.md` lists what it runs. HTTP behavior is tested against `wiremock`. `proptest` feeds random input to the readers of untrusted data in `tests/fuzz_*.rs`. `tests/docs_match_code.rs` checks that the docs name every setting, error code, note code, and tool. `tests/skill.rs` checks that the skill names every tool.
+`scripts/verify.sh` is the gate, and `CONTRIBUTING.md` lists what it runs. HTTP behavior is tested against `wiremock`. `proptest` feeds random input to the readers of untrusted data in `tests/fuzz_*.rs`. `tests/docs_match_code.rs` checks that the docs name every setting, error code, note code, and tool. `tests/skill.rs` checks that the skill names every tool.
 
 ### Releases
 

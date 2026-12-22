@@ -148,9 +148,9 @@ impl Endpoint {
         matches!(self, Self::Search | Self::Images | Self::Videos)
     }
 
-    pub(crate) fn estimated_cost(self, num_results: Option<u8>) -> CreditCost {
+    pub(crate) fn estimated_cost(self, result_count: Option<u8>) -> CreditCost {
         let base = self.base_cost();
-        if self == Self::Images && num_results.is_some_and(|count| count > 10) {
+        if self == Self::Images && result_count.is_some_and(|count| count > 10) {
             CreditCost::new(base.get().saturating_mul(2))
         } else {
             base

@@ -1,0 +1,80 @@
+---
+source: crates/ownserp/src/results.rs
+expression: shown
+---
+===== 80 columns =====
+research: thin evidence, 2 sources, 3 credits
+
+  Question: what changed in HTTP/3
+  Only one page was read.
+
+Plan:
+  Searches:          search
+  Effort:            quick
+  Page reads:        3
+  Usual credits:     7
+  Reserved credits:  31
+
+S1  HTTP/3
+    https://www.rfc-editor.org/rfc/rfc9114
+    page read, found by search, 2022-06-06
+    HTTP/3 maps HTTP semantics over QUIC.
+
+S2  HTTP/3 explained
+    https://example.org/http3
+    page not read, found by search
+    A short guide.
+
+Coverage:
+  Searches answered:    1
+  Searches failed:      0
+  Results seen:         10
+  Sources kept:         2
+  Hosts:                2
+  Independent origins:  2
+  Pages read:           1
+  Pages failed:         0
+
+Next:
+  Reads the second source.
+    ownserp scrape --args '{"url":"https://example.org/http3"}'
+
+===== 40 columns =====
+research: thin evidence, 2 sources, 3
+credits
+
+  Question: what changed in HTTP/3
+  Only one page was read.
+
+Plan:
+  Searches: search
+  Effort: quick
+  Page reads: 3
+  Usual credits: 7
+  Reserved credits: 31
+
+S1  HTTP/3
+    https://www.rfc-editor.org/rfc/rfc9114
+    page read, found by search,
+    2022-06-06
+    HTTP/3 maps HTTP semantics over
+    QUIC.
+
+S2  HTTP/3 explained
+    https://example.org/http3
+    page not read, found by search
+    A short guide.
+
+Coverage:
+  Searches answered: 1
+  Searches failed: 0
+  Results seen: 10
+  Sources kept: 2
+  Hosts: 2
+  Independent origins: 2
+  Pages read: 1
+  Pages failed: 0
+
+Next:
+  Reads the second source.
+    ownserp scrape --args '{"url":"https://example.org/http3"}'

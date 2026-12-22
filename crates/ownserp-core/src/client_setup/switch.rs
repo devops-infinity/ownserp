@@ -57,7 +57,7 @@ pub struct SkillAutoInstallReading {
 }
 
 impl SkillAutoInstallReading {
-    fn of(file: &Path, switch: SkillAutoInstall, is_file_present: bool) -> Self {
+    fn from_file(file: &Path, switch: SkillAutoInstall, is_file_present: bool) -> Self {
         Self {
             switch,
             is_file_present,
@@ -163,7 +163,7 @@ pub fn read_skill_auto_install(file: Option<&Path>) -> SkillAutoInstallReading {
         problem: Some(format!(
             "{cause}, so the skill auto install stays on; {REWRITE_STEP}"
         )),
-        ..SkillAutoInstallReading::of(file, SkillAutoInstall::On, true)
+        ..SkillAutoInstallReading::from_file(file, SkillAutoInstall::On, true)
     };
     if let Some(obstacle) = switch_file_obstacle(file) {
         return SkillAutoInstallReading {
@@ -171,20 +171,20 @@ pub fn read_skill_auto_install(file: Option<&Path>) -> SkillAutoInstallReading {
                 "{obstacle}, then {REWRITE_STEP}; until then the skill auto install stays on"
             )),
             obstacle: Some(obstacle),
-            ..SkillAutoInstallReading::of(file, SkillAutoInstall::On, true)
+            ..SkillAutoInstallReading::from_file(file, SkillAutoInstall::On, true)
         };
     }
     let text = match read_switch_text(file) {
         Ok(Some(text)) => text,
         Ok(None) => return broken(format!("{} is too large", file.display())),
         Err(error) if error.kind() == ErrorKind::NotFound => {
-            return SkillAutoInstallReading::of(file, SkillAutoInstall::On, false);
+            return SkillAutoInstallReading::from_file(file, SkillAutoInstall::On, false);
         }
         Err(error) => return broken(format!("{} could not be read ({error})", file.display())),
     };
     match text.trim() {
-        "on" => SkillAutoInstallReading::of(file, SkillAutoInstall::On, true),
-        "off" => SkillAutoInstallReading::of(file, SkillAutoInstall::Off, true),
+        "on" => SkillAutoInstallReading::from_file(file, SkillAutoInstall::On, true),
+        "off" => SkillAutoInstallReading::from_file(file, SkillAutoInstall::Off, true),
         _ => broken(format!("{} holds neither on nor off", file.display())),
     }
 }
@@ -351,9 +351,9 @@ mod tests {
     #[test]
     fn the_switch_file_sits_in_the_config_folder() {
         let config = std::env::temp_dir().join("ownserp-config-home");
-        let map = BTreeMap::from([("XDG_CONFIG_HOME", config.display().to_string())]);
+        let variables = BTreeMap::from([("XDG_CONFIG_HOME", config.display().to_string())]);
         assert_eq!(
-            switch_file_from(&|name: &str| map.get(name).cloned()),
+            switch_file_from(&|name: &str| variables.get(name).cloned()),
             Some(config.join("ownserp").join(SWITCH_FILE))
         );
         assert_eq!(switch_file_from(&|_: &str| None), None);

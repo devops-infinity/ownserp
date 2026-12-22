@@ -30,8 +30,8 @@ pub(super) fn load(
 }
 
 pub(super) fn load_overrides(overrides: Overrides, pairs: &[(&str, &str)]) -> Result<Settings> {
-    let map = environment(pairs);
-    Settings::load_with_keychain(overrides, |name| map.get(name).cloned(), || Ok(None))
+    let variables = environment(pairs);
+    Settings::load_with_keychain(overrides, |name| variables.get(name).cloned(), || Ok(None))
 }
 
 pub(super) fn base_overrides() -> Overrides {

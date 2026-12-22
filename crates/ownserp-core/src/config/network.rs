@@ -37,7 +37,7 @@ pub(super) fn is_host_entry(entry: &str) -> bool {
         return false;
     };
     // The URI parser keeps a bad port as "no port", which would match every port.
-    let port_ok = rest.is_empty()
+    let is_port_valid = rest.is_empty()
         || rest
             .strip_prefix(':')
             .is_some_and(|port| port.parse::<u16>().is_ok());
@@ -53,7 +53,7 @@ pub(super) fn is_host_entry(entry: &str) -> bool {
                     .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_'))
         }
     };
-    port_ok && host_ok
+    is_port_valid && host_ok
 }
 
 pub(crate) fn bind_host(bind: &str) -> &str {

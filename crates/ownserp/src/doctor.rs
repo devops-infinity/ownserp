@@ -12,8 +12,9 @@ use ownserp_core::{
 use crate::audit::{ledger_flag, scoped};
 use crate::cli::DoctorArgs;
 use crate::exit::{self, CommandExit};
-use crate::output::{finish_after_print, print, removed_variables_warning, setting_lines};
+use crate::output::{finish_after_print, print, problem_from, removed_variables_warning};
 use crate::runtime;
+use crate::ui::{self, Check, Page, Problem, Section, Status};
 
 const LARGE_LEDGER_BYTES: u64 = 64 * 1024 * 1024;
 const UNCAPPED_SPEND_WARNING: &str = Settings::UNCAPPED_SPEND_WARNING;
@@ -36,37 +37,91 @@ const fn reported_credits(account: &AccountProbe) -> Option<u64> {
     }
 }
 
-fn health_line(health: &HealthProbe) -> String {
-    match health {
-        HealthProbe::Answered(body) => format!("upstream status: {body}"),
+const HEALTH_ROUTE: &str = "api.serper.dev/health";
+const DASHBOARD_URL: &str = "https://serper.dev/dashboard";
+
+fn health_check(health: &HealthProbe) -> Check {
+    let (status, value) = match health {
+        HealthProbe::Answered(body) => {
+            let word = body
+                .get("status")
+                .and_then(Value::as_str)
+                .map_or_else(|| body.to_string(), str::to_owned);
+            (Status::Ok, format!("{HEALTH_ROUTE} answered {word}"))
+        }
         HealthProbe::Rejected { status } => {
-            format!("upstream status: api.serper.dev/health answered {status}")
+            (Status::Failed, format!("{HEALTH_ROUTE} answered {status}"))
         }
-        HealthProbe::Failed { reason } => {
-            format!("upstream status: no answer from api.serper.dev/health ({reason})")
-        }
-        _ => "upstream status: no answer from api.serper.dev/health".to_owned(),
+        HealthProbe::Failed { reason } => (
+            Status::Failed,
+            format!("no answer from {HEALTH_ROUTE} ({reason})"),
+        ),
+        _ => (Status::Failed, format!("no answer from {HEALTH_ROUTE}")),
+    };
+    Check {
+        status,
+        name: "Serper API".to_owned(),
+        value,
     }
 }
 
-fn account_line(account: &AccountProbe) -> String {
+fn unread_balance(account: &AccountProbe) -> Option<String> {
     match account {
-        AccountProbe::Answered { status, .. } if key_rejected(account) => {
-            format!("account balance: the key was rejected (HTTP {status})")
+        AccountProbe::Answered {
+            status,
+            credits: None,
+        } if !key_rejected(account) => {
+            Some(format!("GET /account answered {status} without a balance"))
         }
+        AccountProbe::Failed { reason } => Some(format!("GET /account failed ({reason})")),
+        _ => None,
+    }
+}
+
+fn account_check(account: &AccountProbe) -> Check {
+    let (status, value) = match account {
+        AccountProbe::Answered { status, .. } if key_rejected(account) => (
+            Status::Failed,
+            format!("the key was rejected (HTTP {status})"),
+        ),
         AccountProbe::Answered {
             credits: Some(credits),
             ..
-        } => format!("account balance: {credits} credits"),
-        AccountProbe::Answered { status, .. } => format!(
-            "account balance: not reported; GET /account answered {status} without a balance"
-        ),
-        AccountProbe::NoKey => "account balance: not reported; no API key is attached".to_owned(),
-        AccountProbe::Failed { reason } => {
-            format!("account balance: not reported; GET /account failed ({reason})")
+        } => {
+            let status = if *credits == 0 {
+                Status::Warning
+            } else {
+                Status::Ok
+            };
+            (status, format!("{credits} credits"))
         }
-        _ => "account balance: not reported; the probe was cancelled".to_owned(),
+        AccountProbe::NoKey => (
+            Status::Warning,
+            "not reported, because no API key is attached".to_owned(),
+        ),
+        _ => (
+            Status::Warning,
+            unread_balance(account).unwrap_or_else(|| "not reported".to_owned()),
+        ),
+    };
+    Check {
+        status,
+        name: "account balance".to_owned(),
+        value,
     }
+}
+
+fn account_warning(account: &AccountProbe) -> Option<String> {
+    if reported_credits(account) == Some(0) {
+        return Some(format!(
+            "the Serper account holds 0 credits, so every paid call fails with ownserp.credits_exhausted; top up the account at {DASHBOARD_URL}"
+        ));
+    }
+    unread_balance(account).map(|reason| {
+        format!(
+            "the account balance could not be read: {reason}; read it on the dashboard at {DASHBOARD_URL}, because a paid call fails without credits"
+        )
+    })
 }
 
 #[derive(Debug)]
@@ -85,8 +140,96 @@ struct Report {
     problems: Vec<String>,
     warnings: Vec<String>,
     notes: Vec<String>,
-    key_missing: bool,
+    is_key_missing: bool,
     upstream: Upstream,
+    groups: Vec<Group>,
+}
+
+/// One row of the report: what was checked, and what its findings say.
+#[derive(Debug)]
+struct Group {
+    heading: &'static str,
+    name: &'static str,
+    fine: String,
+    problem_count: usize,
+    warning_count: usize,
+    notes: Vec<String>,
+}
+
+const SETUP: &str = "Setup";
+const API: &str = "API key and account";
+const MONEY: &str = "Budget and ledger";
+const ACCESS: &str = "Tokens and HTTP";
+
+impl Group {
+    fn new(
+        heading: &'static str,
+        name: &'static str,
+        fine: impl Into<String>,
+        findings: &Findings,
+    ) -> Self {
+        Self {
+            heading,
+            name,
+            fine: fine.into(),
+            problem_count: findings.problems.len(),
+            warning_count: findings.warnings.len(),
+            notes: findings.notes.clone(),
+        }
+    }
+
+    /// The note that starts with `lead` becomes the value of a row without findings.
+    fn stating(mut self, lead: &str) -> Self {
+        if self.problem_count > 0 || self.warning_count > 0 {
+            return self;
+        }
+        if let Some(position) = self.notes.iter().position(|note| note.starts_with(lead)) {
+            let note = self.notes.remove(position);
+            let fact = note.strip_prefix(lead).unwrap_or(&note);
+            self.fine = fact.trim_start_matches([':', ' ']).to_owned();
+        }
+        self
+    }
+
+    fn check(&self) -> Check {
+        let counted = |count: usize, one: &str| {
+            let plural = if count == 1 { "" } else { "s" };
+            format!("{count} {one}{plural}, see below")
+        };
+        let (status, value) = match (self.problem_count, self.warning_count) {
+            (0, 0) => (Status::Ok, self.fine.clone()),
+            (0, warnings) => (Status::Warning, counted(warnings, "warning")),
+            (problems, _) => (Status::Failed, counted(problems, "problem")),
+        };
+        Check {
+            status,
+            name: self.name.to_owned(),
+            value,
+        }
+    }
+}
+
+#[derive(Debug, Default)]
+struct Gathered {
+    findings: Findings,
+    groups: Vec<Group>,
+}
+
+impl Gathered {
+    fn add(
+        &mut self,
+        heading: &'static str,
+        name: &'static str,
+        fine: impl Into<String>,
+        found: Findings,
+    ) {
+        let group = Group::new(heading, name, fine, &found);
+        self.groups
+            .push(group.stating("token store").stating("caller policy"));
+        self.findings.problems.extend(found.problems);
+        self.findings.warnings.extend(found.warnings);
+        self.findings.notes.extend(found.notes);
+    }
 }
 
 #[derive(Debug, Default)]
@@ -105,56 +248,67 @@ pub(crate) fn run(args: DoctorArgs) -> anyhow::Result<()> {
         },
         Resolved::Done(report) => report,
     };
+    if let Upstream::Probed { account, .. } = &report.upstream {
+        report.warnings.extend(account_warning(account));
+    }
     let skill = crate::skill::current_skill_state();
     report.problems.extend(skill.problems());
-    let passage_model = passage_model_rows();
-    report.warnings.extend(passage_model.2);
-    report.warnings.extend(shadowing_binary_warning(
-        std::env::var_os("PATH").as_deref(),
-        std::env::current_exe().ok().as_deref(),
-    ));
-    if let Ok(binary) = std::env::current_exe() {
-        report
-            .warnings
-            .extend(crate::old_builds::warning(&crate::old_builds::running(
-                &binary,
-            )));
-    }
-    let mut extra_lines = skill.text_lines();
-    extra_lines.extend(passage_model.0);
-    let lines = with_skill_lines(report.text_lines(), extra_lines);
-    let mut document = with_skill_json(report.to_json(), skill.to_json());
+    report.warnings.extend(skill.warnings());
+    let (model_section, model_json, model_warning) = passage_model_parts();
+    report.warnings.extend(model_warning);
+    let binary = binary_findings();
+    report.groups.insert(
+        0,
+        Group::new(
+            SETUP,
+            "this program",
+            crate::build_info::version_line(),
+            &binary,
+        ),
+    );
+    report.warnings.extend(binary.warnings);
+    let mut document = report.to_json();
     if let Value::Object(fields) = &mut document {
-        fields.insert("passageModel".to_owned(), passage_model.1);
+        fields.insert("skill".to_owned(), skill.to_json());
+        fields.insert("passageModel".to_owned(), model_json);
     }
-    let printed = print(json, &document, &lines);
-    finish_after_print(report.outcome(), printed)
+    let page = report.page(vec![skill.section(), model_section]);
+    let printed = print(json, &document, |shown: &mut Page| shown.report(&page));
+    finish_after_print(report.outcome(json), printed)
 }
 
-fn with_skill_lines(mut lines: Vec<String>, skill: Vec<String>) -> Vec<String> {
-    let at = lines
-        .iter()
-        .position(|line| line.starts_with("problems:"))
-        .unwrap_or(lines.len());
-    lines.splice(at..at, skill);
-    lines
+fn binary_findings() -> Findings {
+    let current = std::env::current_exe().ok();
+    let mut findings = Findings::default();
+    findings.warnings.extend(shadowing_binary_warning(
+        std::env::var_os("PATH").as_deref(),
+        current.as_deref(),
+    ));
+    if let Some(binary) = &current {
+        let old_builds = crate::old_builds::running(binary);
+        findings
+            .warnings
+            .extend(crate::old_builds::warning(&old_builds, binary));
+    }
+    findings
 }
 
-fn passage_model_rows() -> (Vec<String>, Value, Option<String>) {
+fn passage_model_parts() -> (Section, Value, Option<String>) {
     match ownserp_core::passage_model_directory() {
         Ok(directory) => {
             let state = ownserp_core::passage_model_state(&directory);
             (
-                crate::passage_model::doctor_lines(&state, &directory),
+                crate::passage_model::doctor_section(&state, &directory),
                 crate::passage_model::doctor_json(&state, &directory),
                 crate::passage_model::doctor_warning(&state, &directory),
             )
         }
         Err(error) => (
-            vec![
-                "passage model:".to_owned(),
-                format!("  not checked; {error}"),
-            ],
+            Section {
+                heading: crate::passage_model::HEADING,
+                checks: Vec::new(),
+                note: format!("The model was not checked: {error}."),
+            },
             json!({"state": "notChecked", "detail": error.to_string()}),
             None,
         ),
@@ -192,13 +346,6 @@ fn shadowing_binary_warning(path: Option<&OsStr>, current: Option<&Path>) -> Opt
     ))
 }
 
-fn with_skill_json(mut document: Value, skill: Value) -> Value {
-    if let Value::Object(fields) = &mut document {
-        fields.insert("skill".to_owned(), skill);
-    }
-    document
-}
-
 enum Resolved {
     Ready(Box<Settings>, Report),
     Done(Report),
@@ -208,32 +355,109 @@ fn resolve(
     overrides: Overrides,
     load: impl FnOnce(Overrides) -> ownserp_core::Result<(Settings, Vec<String>)>,
 ) -> Resolved {
-    let (settings, mut problems) = match load(overrides) {
+    let mut gathered = Gathered::default();
+    let (settings, problems) = match load(overrides) {
         Ok(pair) => pair,
         Err(error) => {
-            return Resolved::Done(Report {
-                rows: Vec::new(),
-                keychain_error: None,
+            let found = Findings {
                 problems: vec![error.to_string()],
-                warnings: Vec::new(),
-                notes: Vec::new(),
-                key_missing: false,
-                upstream: Upstream::Skipped("the settings could not be resolved"),
-            });
+                ..Findings::default()
+            };
+            gathered.add(SETUP, "settings", "", found);
+            return Resolved::Done(gathered.into_report(
+                None,
+                Upstream::Skipped("the settings could not be resolved"),
+            ));
         }
     };
+    gathered.add(
+        SETUP,
+        "settings",
+        "every setting is valid; ownserp config show lists them",
+        setting_findings(&settings, problems),
+    );
+    gathered.add(
+        MONEY,
+        "spending",
+        "a session budget caps the paid calls",
+        spending_findings(&settings),
+    );
+    let ledger_dir = settings.ledger_dir();
+    if !ledger_dir.as_os_str().is_empty() {
+        gathered.add(
+            MONEY,
+            "ledger",
+            format!("readable and writable in {}", ledger_dir.display()),
+            ledger_checks(ledger_dir),
+        );
+    }
+    gathered.add(
+        ACCESS,
+        "bearer tokens",
+        "the token store and the static tokens are readable",
+        token_findings(&settings, unix_now()),
+    );
+    gathered.add(
+        ACCESS,
+        "caller policy",
+        "no rule stops a caller by mistake",
+        policy_findings(&settings),
+    );
+    let has_problems = !gathered.findings.problems.is_empty();
+    let is_key_missing = settings.api_key_source() == ApiKeySource::Missing;
+    let report = gathered.into_report(
+        Some(&settings),
+        Upstream::Skipped(if has_problems {
+            "the settings have problems; fix them first"
+        } else {
+            "no API key is configured"
+        }),
+    );
+    if has_problems || is_key_missing {
+        return Resolved::Done(report);
+    }
+    Resolved::Ready(Box::new(settings), report)
+}
+
+impl Gathered {
+    fn into_report(self, settings: Option<&Settings>, upstream: Upstream) -> Report {
+        Report {
+            rows: settings.map(Settings::describe).unwrap_or_default(),
+            keychain_error: settings
+                .and_then(Settings::api_key_error)
+                .map(str::to_owned),
+            is_key_missing: settings
+                .is_some_and(|settings| settings.api_key_source() == ApiKeySource::Missing),
+            upstream,
+            problems: self.findings.problems,
+            warnings: self.findings.warnings,
+            notes: self.findings.notes,
+            groups: self.groups,
+        }
+    }
+}
+
+fn setting_findings(settings: &Settings, mut problems: Vec<String>) -> Findings {
     problems.extend(settings.serve_refusals().iter().map(ToString::to_string));
-    name_store_consequence(&mut problems, &settings);
-    problems.extend(bind_problem(&settings));
-    let mut warnings: Vec<String> = removed_variables_warning(&settings.removed_variables())
-        .into_iter()
-        .collect();
+    name_store_consequence(&mut problems, settings);
+    problems.extend(bind_problem(settings));
+    Findings {
+        problems,
+        warnings: removed_variables_warning(&settings.removed_variables())
+            .into_iter()
+            .collect(),
+        notes: Vec::new(),
+    }
+}
+
+fn spending_findings(settings: &Settings) -> Findings {
+    let mut warnings = Vec::new();
     if !settings.spending_is_capped() {
         warnings.push(UNCAPPED_SPEND_WARNING.to_owned());
     }
     warnings.extend(settings.per_call_ceiling_warning());
     warnings.extend(
-        ownserp_core::tools_closed_by_limits(&settings)
+        ownserp_core::tools_closed_by_limits(settings)
             .into_iter()
             .map(|(tool, reason)| {
                 format!(
@@ -241,45 +465,22 @@ fn resolve(
                 )
             }),
     );
-    let ledger_dir = settings.ledger_dir();
-    let mut notes = Vec::new();
-    if !ledger_dir.as_os_str().is_empty() {
-        let findings = ledger_checks(ledger_dir);
-        problems.extend(findings.problems);
-        warnings.extend(findings.warnings);
-        notes = findings.notes;
+    Findings {
+        warnings,
+        ..Findings::default()
     }
-    let tokens = token_findings(&settings, unix_now());
-    problems.extend(tokens.problems);
-    warnings.extend(tokens.warnings);
-    notes.extend(tokens.notes);
-    match ownserp_core::caller_policy_note(&settings) {
-        Ok(note) => notes.push(note),
-        Err(error) if settings.http() => problems.push(error.to_string()),
-        Err(error) => warnings.push(format!(
+}
+
+fn policy_findings(settings: &Settings) -> Findings {
+    let mut findings = Findings::default();
+    match ownserp_core::caller_policy_note(settings) {
+        Ok(note) => findings.notes.push(note),
+        Err(error) if settings.http() => findings.problems.push(error.to_string()),
+        Err(error) => findings.warnings.push(format!(
             "{error}; serve --http refuses to start until it is fixed"
         )),
     }
-    let key_missing = settings.api_key_source() == ApiKeySource::Missing;
-    let report = Report {
-        rows: settings.describe(),
-        keychain_error: settings.api_key_error().map(str::to_owned),
-        key_missing,
-        upstream: Upstream::Skipped("the settings have problems; fix them first"),
-        problems,
-        warnings,
-        notes,
-    };
-    if !report.problems.is_empty() {
-        return Resolved::Done(report);
-    }
-    if key_missing {
-        return Resolved::Done(Report {
-            upstream: Upstream::Skipped("no API key is configured"),
-            ..report
-        });
-    }
-    Resolved::Ready(Box::new(settings), report)
+    findings
 }
 
 fn token_findings(settings: &Settings, now: u64) -> Findings {
@@ -521,40 +722,107 @@ fn probe(settings: &Settings) -> anyhow::Result<Upstream> {
 }
 
 impl Report {
-    fn text_lines(&self) -> Vec<String> {
-        let mut lines = vec![format!("OwnSERP {}", env!("CARGO_PKG_VERSION"))];
-        if !self.rows.is_empty() {
-            lines.push("settings:".to_owned());
-            lines.extend(self.rows.iter().flat_map(setting_lines));
+    fn page(&self, more: Vec<Section>) -> ui::Report {
+        let mut sections = vec![self.section(SETUP), self.api_section()];
+        sections.extend([MONEY, ACCESS].map(|heading| self.section(heading)));
+        sections.extend(more);
+        let (not_run, not_run_reason) = match &self.upstream {
+            Upstream::Skipped(reason) => (
+                vec!["Serper API".to_owned(), "account balance".to_owned()],
+                reason.split(';').next().unwrap_or(reason).to_owned(),
+            ),
+            Upstream::Probed { .. } => (Vec::new(), String::new()),
+        };
+        let mut problems: Vec<(Status, Problem)> = self
+            .problems
+            .iter()
+            .map(|problem| (Status::Failed, setting_problem(problem)))
+            .collect();
+        problems.extend(
+            self.verdict_problem()
+                .map(|problem| (Status::Failed, problem)),
+        );
+        problems.extend(
+            self.warnings
+                .iter()
+                .map(|warning| (Status::Warning, setting_problem(warning))),
+        );
+        let result = match (self.outcome_code(), problems.is_empty()) {
+            (Some(_), _) => Status::Failed,
+            (None, false) => Status::Warning,
+            (None, true) => Status::Ok,
+        };
+        ui::Report {
+            title: format!("ownserp {} doctor", ownserp_core::VERSION),
+            sections,
+            not_run,
+            not_run_reason,
+            problems,
+            result,
         }
-        if let Some(error) = &self.keychain_error {
-            lines.push(format!("keychain error: {error}"));
+    }
+
+    fn section(&self, heading: &'static str) -> Section {
+        let groups = || self.groups.iter().filter(|group| group.heading == heading);
+        let notes: Vec<String> = groups()
+            .flat_map(|group| &group.notes)
+            .map(|note| format!("{}.", note.trim_end_matches('.')))
+            .collect();
+        Section {
+            heading,
+            checks: groups().map(Group::check).collect(),
+            note: notes.join(" "),
         }
-        if self.problems.is_empty() {
-            lines.push("problems: none".to_owned());
-        } else {
-            lines.push(format!("problems: {}", self.problems.len()));
-            lines.extend(self.problems.iter().map(|problem| format!("  - {problem}")));
+    }
+
+    fn api_section(&self) -> Section {
+        let mut checks = Vec::new();
+        if let Some(row) = self.rows.iter().find(|row| row.name == "api_key") {
+            checks.push(if self.is_key_missing {
+                Check {
+                    status: Status::Failed,
+                    name: "API key".to_owned(),
+                    value: "not set".to_owned(),
+                }
+            } else {
+                Check {
+                    status: Status::Ok,
+                    name: "API key".to_owned(),
+                    value: format!("{} from the {}", row.value, row.source.label()),
+                }
+            });
         }
-        if !self.warnings.is_empty() {
-            lines.push(format!("warnings: {}", self.warnings.len()));
-            lines.extend(self.warnings.iter().map(|warning| format!("  - {warning}")));
+        if let Upstream::Probed { health, account } = &self.upstream {
+            checks.push(health_check(health));
+            checks.push(account_check(account));
         }
-        if !self.notes.is_empty() {
-            lines.push(format!("notes: {}", self.notes.len()));
-            lines.extend(self.notes.iter().map(|note| format!("  - {note}")));
+        Section {
+            heading: API,
+            checks,
+            note: String::new(),
         }
-        match &self.upstream {
-            Upstream::Skipped(reason) => lines.push(format!("upstream probe: skipped, {reason}")),
-            Upstream::Probed { health, account } => {
-                lines.push(health_line(health));
-                lines.push(account_line(account));
+    }
+
+    fn verdict_problem(&self) -> Option<Problem> {
+        if !self.problems.is_empty() {
+            return None;
+        }
+        let (code, message) = self.outcome_code()?;
+        Some(Problem {
+            causes: self
+                .keychain_error
+                .iter()
+                .filter(|_| self.is_key_missing)
+                .cloned()
+                .collect(),
+            code: match code {
+                exit::AUTH if self.is_key_missing => "ownserp.auth_missing",
+                exit::AUTH => "ownserp.auth_failed",
+                _ => "ownserp.upstream_failed",
             }
-        }
-        if self.problems.is_empty() && self.key_missing {
-            lines.push(format!("result: {}", self.missing_key_message()));
-        }
-        lines
+            .to_owned(),
+            ..problem_from(&message)
+        })
     }
 
     fn missing_key_message(&self) -> String {
@@ -603,13 +871,14 @@ impl Report {
                 ),
             ));
         }
-        if self.key_missing {
+        if self.is_key_missing {
             return Some((exit::AUTH, self.missing_key_message()));
         }
         match &self.upstream {
             Upstream::Probed { account, .. } if key_rejected(account) => Some((
                 exit::AUTH,
-                "the API key was rejected; set a valid one".to_owned(),
+                "the API key was rejected; set a valid one from https://serper.dev/api-keys"
+                    .to_owned(),
             )),
             Upstream::Probed {
                 health: HealthProbe::Answered(_),
@@ -628,12 +897,17 @@ impl Report {
         }
     }
 
-    fn outcome(&self) -> anyhow::Result<()> {
+    fn outcome(&self, json: bool) -> anyhow::Result<()> {
         match self.outcome_code() {
-            Some((code, message)) => Err(CommandExit::error(code, message)),
+            Some((code, message)) if json => Err(CommandExit::error(code, message)),
+            Some((code, _)) => Err(CommandExit::silent(code)),
             None => Ok(()),
         }
     }
+}
+
+fn setting_problem(message: &str) -> Problem {
+    problem_from(message.strip_prefix("configuration: ").unwrap_or(message))
 }
 
 #[cfg(test)]
@@ -644,7 +918,12 @@ mod tests {
     use ownserp_core::{ExposeSecret, SecretString};
 
     use super::*;
+    use crate::output::fixtures::{at_both_widths, drawn};
     use crate::scratch::scratch_folder;
+
+    fn text_of(report: &Report) -> String {
+        drawn(None, |page| page.report(&report.page(Vec::new())))
+    }
 
     fn report(label: &str, pairs: &[(&str, &str)], overrides: Overrides) -> Resolved {
         report_with_profile(label, pairs, "", overrides)
@@ -656,7 +935,7 @@ mod tests {
         profile_text: &str,
         overrides: Overrides,
     ) -> Resolved {
-        let map: BTreeMap<String, String> = pairs
+        let variables: BTreeMap<String, String> = pairs
             .iter()
             .map(|(key, value)| ((*key).to_owned(), (*value).to_owned()))
             .collect();
@@ -672,7 +951,7 @@ mod tests {
         resolve(overrides, |overrides| {
             Settings::load_tolerant_with_keychain(
                 overrides,
-                |name| map.get(name).cloned(),
+                |name| variables.get(name).cloned(),
                 || Ok(None::<SecretString>),
             )
         })
@@ -731,19 +1010,21 @@ mod tests {
             Overrides::default(),
         ));
         assert_eq!(report.problems.len(), 2, "{:?}", report.problems);
-        let text = report.text_lines().join("\n");
+        let text = text_of(&report);
         assert!(
-            text.contains("request_timeout_secs is 0; use 1 to 600"),
+            text.contains("failed: request_timeout_secs is 0\n     fix: Use 1 to 600"),
             "{text}"
         );
         assert!(text.contains("cache_max_bytes is 2147483648"), "{text}");
+        assert!(text.contains("  failed   settings"), "{text}");
+        assert!(text.contains("2 problems, see below"), "{text}");
+        assert!(!text.contains("abcdefgh-test-key"));
         assert!(
-            text.contains("bind: 127.0.0.1:2222 (environment, OWNSERP_BIND)"),
+            text.contains(
+                "Not run, because the settings have problems: Serper API, account balance."
+            ),
             "{text}"
         );
-        assert!(text.contains("request_timeout_secs: 30 (default, after a problem)"));
-        assert!(!text.contains("abcdefgh-test-key"));
-        assert!(text.contains("upstream probe: skipped"));
         assert_eq!(report.outcome_code().map(|(code, _)| code), Some(1));
     }
 
@@ -766,8 +1047,8 @@ mod tests {
         assert!(joined.contains("bearer token ci is shorter"), "{joined}");
         assert!(joined.contains("needs a spending cap"), "{joined}");
         assert!(!joined.contains("short-secret-value"), "{joined}");
-        let text = report.text_lines().join("\n");
-        assert!(text.contains("bearer_tokens: ci (environment"), "{text}");
+        let text = text_of(&report);
+        assert!(text.contains("  failed   settings"), "{text}");
         assert!(!text.contains("short-secret-value"), "{text}");
     }
 
@@ -776,8 +1057,16 @@ mod tests {
         let report = finished(report("nokey", &[], Overrides::default()));
         assert!(report.problems.is_empty(), "{:?}", report.problems);
         assert_eq!(report.outcome_code().map(|(code, _)| code), Some(3));
-        let text = report.text_lines().join("\n");
-        assert!(text.contains("result: no API key"));
+        let text = text_of(&report);
+        assert!(text.contains("  failed   API key"), "{text}");
+        assert!(
+            text.contains(". failed: no API key\n     fix: Set SERPER_API_KEY"),
+            "{text}"
+        );
+        assert!(
+            text.contains("       ownserp config set-api-key\n"),
+            "{text}"
+        );
     }
 
     #[test]
@@ -820,23 +1109,98 @@ mod tests {
     }
 
     #[test]
-    fn the_skill_rows_sit_before_the_problems_and_in_the_json_document() {
-        let report = finished(report("skill-rows", &[], Overrides::default()));
-        let skill = vec!["skill:".to_owned(), "  codex: current".to_owned()];
-        let lines = with_skill_lines(report.text_lines(), skill.clone());
-        let at = lines
-            .iter()
-            .position(|line| line == "skill:")
-            .expect("skill");
-        assert_eq!(lines.get(at + 1), skill.get(1));
-        assert!(
-            lines
-                .get(at + 2)
-                .is_some_and(|line| line.starts_with("problems:"))
+    fn the_report_is_pinned_with_a_missing_key_and_with_an_empty_account() {
+        let group = |heading, name, fine: &str, findings: Findings| {
+            Group::new(heading, name, fine, &findings)
+        };
+        let (Resolved::Ready(_, with_key), without_key) = (
+            report(
+                "pinned-key",
+                &[("SERPER_API_KEY", "abcdefgh-test-key")],
+                Overrides::default(),
+            ),
+            finished(report("pinned-no-key", &[], Overrides::default())),
+        ) else {
+            panic!("a key is all that is missing");
+        };
+        let base = |upstream, is_key_missing, rows| Report {
+            rows,
+            keychain_error: None,
+            problems: Vec::new(),
+            warnings: Vec::new(),
+            notes: Vec::new(),
+            is_key_missing,
+            upstream,
+            groups: vec![
+                group(
+                    SETUP,
+                    "settings",
+                    "every setting is valid",
+                    Findings::default(),
+                ),
+                group(
+                    MONEY,
+                    "ledger",
+                    "readable and writable in /data/ledger",
+                    Findings {
+                        notes: vec!["reservation file: 1 live claim".to_owned()],
+                        ..Findings::default()
+                    },
+                ),
+            ],
+        };
+        let missing = base(
+            Upstream::Skipped("no API key is configured"),
+            true,
+            without_key.rows,
         );
-        let document = with_skill_json(report.to_json(), json!({"autoInstall": "off"}));
-        assert_eq!(document["skill"]["autoInstall"], "off");
-        assert!(document["settings"].is_array());
+        let account = AccountProbe::Answered {
+            status: 200,
+            credits: Some(0),
+        };
+        let warning = account_warning(&account);
+        let mut empty = base(
+            Upstream::Probed {
+                health: HealthProbe::Answered(json!({"status": "ok"})),
+                account,
+            },
+            false,
+            with_key.rows,
+        );
+        empty.warnings.extend(warning);
+        let shown = [missing, empty]
+            .iter()
+            .map(|report| {
+                let mut page = report.page(Vec::new());
+                page.title = "ownserp 0.0.0 doctor".to_owned();
+                at_both_widths(|shown| shown.report(&page))
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        insta::assert_snapshot!("doctor", shown);
+    }
+
+    #[test]
+    fn an_empty_or_unread_account_is_a_warning_with_the_dashboard_address() {
+        let answered = |status, credits| AccountProbe::Answered { status, credits };
+        for account in [
+            answered(200, Some(0)),
+            answered(200, None),
+            AccountProbe::Failed {
+                reason: "timed out".to_owned(),
+            },
+        ] {
+            let warning = account_warning(&account).expect("a warning");
+            assert!(warning.contains(DASHBOARD_URL), "{warning}");
+            assert_eq!(account_check(&account).status, Status::Warning);
+        }
+        for account in [
+            answered(200, Some(3)),
+            answered(401, None),
+            AccountProbe::NoKey,
+        ] {
+            assert_eq!(account_warning(&account), None, "{account:?}");
+        }
     }
 
     #[test]
@@ -847,14 +1211,15 @@ mod tests {
             problems: Vec::new(),
             warnings: Vec::new(),
             notes: Vec::new(),
-            key_missing: false,
+            is_key_missing: false,
             upstream: Upstream::Skipped("test"),
+            groups: Vec::new(),
         };
         let answered = |status, credits| AccountProbe::Answered { status, credits };
-        let up = || HealthProbe::Answered(json!({"status": "ok"}));
+        let health_answered = || HealthProbe::Answered(json!({"status": "ok"}));
         let rejected = Report {
             upstream: Upstream::Probed {
-                health: up(),
+                health: health_answered(),
                 account: answered(401, None),
             },
             ..base()
@@ -876,10 +1241,7 @@ mod tests {
         );
         assert_eq!(silent.to_json()["upstream"]["reachable"], false);
         assert!(
-            silent.text_lines().contains(
-                &"upstream status: no answer from api.serper.dev/health (connection refused)"
-                    .to_owned()
-            )
+            text_of(&silent).contains("no answer from api.serper.dev/health (connection refused)")
         );
         let refused = Report {
             upstream: Upstream::Probed {
@@ -894,19 +1256,17 @@ mod tests {
             refused.outcome_code(),
             Some((5, "api.serper.dev/health answered 502".to_owned()))
         );
-        assert!(refused.text_lines().contains(
-            &"account balance: not reported; GET /account failed (timed out)".to_owned()
-        ));
+        assert!(text_of(&refused).contains("GET /account failed (timed out)"));
         let healthy = Report {
             upstream: Upstream::Probed {
-                health: up(),
+                health: health_answered(),
                 account: answered(200, Some(10)),
             },
             ..base()
         };
         assert!(healthy.outcome_code().is_none());
         assert_eq!(healthy.to_json()["upstream"]["balanceCredits"], 10);
-        assert!(healthy.text_lines().join("\n").contains("10 credits"));
+        assert!(text_of(&healthy).contains("10 credits"));
     }
 
     fn report_with_keychain(
@@ -938,8 +1298,8 @@ mod tests {
         assert_eq!(code, 3);
         assert!(message.contains("SERPER_API_KEY"), "{message}");
         assert!(!message.contains("set-api-key"), "{message}");
-        let text = report.text_lines().join("\n");
-        assert!(text.contains("keychain error:"), "{text}");
+        let text = text_of(&report);
+        assert!(text.contains("     cause: "), "{text}");
         assert!(!text.contains("set-api-key"), "{text}");
         let empty = report_with_keychain("keychain-empty", || Ok(None));
         let (_, message) = empty.outcome_code().expect("missing key");
@@ -989,9 +1349,9 @@ mod tests {
         assert!(open.problems.is_empty(), "{:?}", open.problems);
         assert_eq!(open.warnings, vec![UNCAPPED_SPEND_WARNING.to_owned()]);
         assert!(open.outcome_code().is_none());
-        let text = open.text_lines().join("\n");
-        assert!(text.contains("warnings: 1"), "{text}");
-        assert!(text.contains(UNCAPPED_SPEND_WARNING), "{text}");
+        let text = text_of(&open);
+        assert!(text.contains("  1. warning: "), "{text}");
+        assert!(text.contains("Result: warning. "), "{text}");
         assert_eq!(open.to_json()["warnings"][0], UNCAPPED_SPEND_WARNING);
         let capped = finished(report_with_profile(
             "capped-budget",
@@ -1102,7 +1462,7 @@ mod tests {
             "{warning}"
         );
         assert!(!warning.contains("10.0.0.0/8"), "{warning}");
-        let text = report.text_lines().join("\n");
+        let text = text_of(&report);
         assert!(!text.contains("trusted_proxies"), "{text}");
     }
 
@@ -1222,9 +1582,9 @@ mod tests {
             let check = check_of(state, ReservationState::Absent);
             let findings = ledger_findings(ledger, &check, None);
             assert_eq!(findings.problems.is_empty(), state.is_usable(), "{state}");
-            let warned = state == LedgerState::RepairableTail;
-            assert_eq!(!findings.warnings.is_empty(), warned, "{state}");
-            if warned {
+            let is_warned = state == LedgerState::RepairableTail;
+            assert_eq!(!findings.warnings.is_empty(), is_warned, "{state}");
+            if is_warned {
                 assert!(
                     findings.warnings[0].contains(state.next_step()),
                     "{:?}",
@@ -1349,7 +1709,7 @@ mod tests {
             with_file(),
         ));
         assert!(private.problems.is_empty(), "{:?}", private.problems);
-        assert!(!private.text_lines().join("\n").contains(&secret));
+        assert!(!text_of(&private).contains(&secret));
         std::fs::set_permissions(&tokens, std::fs::Permissions::from_mode(0o644)).expect("chmod");
         let shared = finished(report(
             "token-shared",

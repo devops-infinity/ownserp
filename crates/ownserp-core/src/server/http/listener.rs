@@ -44,7 +44,7 @@ pub(super) struct ListenerLimits {
     max_connections: usize,
     max_per_ip: usize,
     max_per_prefix: usize,
-    exempt_loopback: bool,
+    should_exempt_loopback: bool,
     write_idle: Duration,
     max_age: Duration,
 }
@@ -55,7 +55,7 @@ impl Default for ListenerLimits {
             max_connections: MAX_CONNECTIONS,
             max_per_ip: MAX_CONNECTIONS_PER_IP,
             max_per_prefix: MAX_CONNECTIONS_PER_IPV6_48,
-            exempt_loopback: true,
+            should_exempt_loopback: true,
             write_idle: Duration::from_secs(WRITE_IDLE_SECS),
             max_age: Duration::from_secs(MAX_CONNECTION_AGE_SECS),
         }
@@ -168,18 +168,18 @@ pub(super) struct LimitedStream {
     metrics: Arc<HttpMetrics>,
     header_wait: Duration,
     header_timer: Pin<Box<tokio::time::Sleep>>,
-    header_done: bool,
-    response_started: bool,
-    served_any: bool,
-    partial_header: bool,
-    timed_out: bool,
+    is_header_done: bool,
+    has_response_started: bool,
+    has_served_any: bool,
+    has_partial_header: bool,
+    has_timed_out: bool,
     header_tail: Vec<u8>,
-    request_started: bool,
+    has_request_started: bool,
     request_head: Vec<u8>,
     interim_unsent: usize,
     write_idle: Duration,
     write_timer: Pin<Box<tokio::time::Sleep>>,
-    write_stalled: bool,
+    is_write_stalled: bool,
 }
 
 impl LimitedListener {
@@ -203,7 +203,7 @@ impl LimitedListener {
     }
 
     const fn exempt_from_address_cap(&self, address: IpAddr) -> bool {
-        self.limits.exempt_loopback && address.is_loopback()
+        self.limits.should_exempt_loopback && address.is_loopback()
     }
 
     fn hold_client(&self, client: IpAddr) -> Option<AddressHold> {
@@ -355,18 +355,18 @@ impl Listener for LimitedListener {
                     metrics: Arc::clone(&self.metrics),
                     header_wait: self.header_wait,
                     header_timer: Box::pin(tokio::time::sleep(self.header_wait)),
-                    header_done: false,
-                    response_started: false,
-                    served_any: false,
-                    partial_header: false,
-                    timed_out: false,
+                    is_header_done: false,
+                    has_response_started: false,
+                    has_served_any: false,
+                    has_partial_header: false,
+                    has_timed_out: false,
                     header_tail: Vec::with_capacity(4),
-                    request_started: false,
+                    has_request_started: false,
                     request_head: Vec::with_capacity(H2_PRIOR_KNOWLEDGE.len()),
                     interim_unsent: 0,
                     write_idle: self.limits.write_idle,
                     write_timer: Box::pin(tokio::time::sleep(self.limits.write_idle)),
-                    write_stalled: false,
+                    is_write_stalled: false,
                 },
                 address,
             );
@@ -380,12 +380,12 @@ impl Listener for LimitedListener {
 
 impl LimitedStream {
     fn restart_header_clock(&mut self) {
-        self.header_done = false;
-        self.response_started = false;
-        self.served_any = true;
-        self.partial_header = false;
+        self.is_header_done = false;
+        self.has_response_started = false;
+        self.has_served_any = true;
+        self.has_partial_header = false;
         self.header_tail.clear();
-        self.request_started = false;
+        self.has_request_started = false;
         self.request_head.clear();
         self.reset_header_timer();
     }
@@ -397,9 +397,9 @@ impl LimitedStream {
     }
 
     fn header_timeout(&mut self) -> std::io::Error {
-        if !self.timed_out {
-            self.timed_out = true;
-            if !self.served_any || self.partial_header {
+        if !self.has_timed_out {
+            self.has_timed_out = true;
+            if !self.has_served_any || self.has_partial_header {
                 self.metrics.count_header_timeout();
             }
         }
@@ -410,12 +410,12 @@ impl LimitedStream {
     }
 
     fn note_header_bytes(&mut self, fresh: &[u8]) {
-        let fresh = if self.request_started {
+        let fresh = if self.has_request_started {
             fresh
         } else {
             match fresh.iter().position(|byte| !matches!(byte, b'\r' | b'\n')) {
                 Some(start) => {
-                    self.request_started = true;
+                    self.has_request_started = true;
                     fresh.get(start..).unwrap_or_default()
                 }
                 None => return,
@@ -424,7 +424,7 @@ impl LimitedStream {
         if fresh.is_empty() {
             return;
         }
-        self.partial_header = true;
+        self.has_partial_header = true;
         let room = H2_PRIOR_KNOWLEDGE
             .len()
             .saturating_sub(self.request_head.len())
@@ -434,7 +434,7 @@ impl LimitedStream {
         if header_terminator_seen(&self.header_tail, fresh)
             && !self.request_head.starts_with(H2_PRIOR_KNOWLEDGE)
         {
-            self.header_done = true;
+            self.is_header_done = true;
             self.header_tail.clear();
             return;
         }
@@ -450,28 +450,28 @@ impl LimitedStream {
             && (total_bytes == self.interim_unsent || is_interim_response(first_buffer))
     }
 
-    fn note_write_offered(&mut self, interim: bool) {
-        if !interim {
-            self.response_started = self.header_done;
+    fn note_write_offered(&mut self, is_interim: bool) {
+        if !is_interim {
+            self.has_response_started = self.is_header_done;
         }
     }
 
     fn note_write_progress(
         &mut self,
         outcome: &Poll<std::io::Result<usize>>,
-        interim: bool,
+        is_interim: bool,
         total_bytes: usize,
         context: &mut Context<'_>,
     ) {
         let Poll::Ready(Ok(written)) = outcome else {
             return;
         };
-        if interim {
+        if is_interim {
             self.interim_unsent = total_bytes.saturating_sub(*written);
             return;
         }
         self.interim_unsent = 0;
-        if *written > 0 && !self.header_done {
+        if *written > 0 && !self.is_header_done {
             self.reset_header_timer();
             let _ = self.header_timer.as_mut().poll(context);
         }
@@ -483,11 +483,11 @@ impl LimitedStream {
         context: &mut Context<'_>,
     ) -> Poll<std::io::Result<T>> {
         if outcome.is_ready() {
-            self.write_stalled = false;
+            self.is_write_stalled = false;
             return outcome;
         }
-        if !self.write_stalled {
-            self.write_stalled = true;
+        if !self.is_write_stalled {
+            self.is_write_stalled = true;
             self.write_timer
                 .as_mut()
                 .reset(tokio::time::Instant::now() + self.write_idle);
@@ -537,11 +537,11 @@ impl AsyncRead for LimitedStream {
         buffer: &mut ReadBuf<'_>,
     ) -> Poll<std::io::Result<()>> {
         let this = self.get_mut();
-        if this.header_done && this.response_started {
+        if this.is_header_done && this.has_response_started {
             this.restart_header_clock();
         }
         // hyper also reads while a pipelined request runs, when no header is being awaited.
-        if this.header_done || this.requests_in_flight.load(Ordering::SeqCst) > 0 {
+        if this.is_header_done || this.requests_in_flight.load(Ordering::SeqCst) > 0 {
             return Pin::new(&mut this.inner).poll_read(context, buffer);
         }
         if this.header_timer.is_elapsed() {
@@ -570,17 +570,20 @@ impl AsyncWrite for LimitedStream {
         buffer: &[u8],
     ) -> Poll<std::io::Result<usize>> {
         let this = self.get_mut();
-        let interim = this.offers_interim_response(buffer, buffer.len());
-        this.note_write_offered(interim);
+        let is_interim = this.offers_interim_response(buffer, buffer.len());
+        this.note_write_offered(is_interim);
         let outcome = Pin::new(&mut this.inner).poll_write(context, buffer);
-        this.note_write_progress(&outcome, interim, buffer.len(), context);
+        this.note_write_progress(&outcome, is_interim, buffer.len(), context);
         this.guard_write(outcome, context)
     }
 
     fn poll_flush(self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<std::io::Result<()>> {
         let this = self.get_mut();
         let outcome = Pin::new(&mut this.inner).poll_flush(context);
-        if matches!(outcome, Poll::Ready(Ok(()))) && this.header_done && this.response_started {
+        if matches!(outcome, Poll::Ready(Ok(())))
+            && this.is_header_done
+            && this.has_response_started
+        {
             this.restart_header_clock();
             let _ = this.header_timer.as_mut().poll(context);
         }
@@ -602,10 +605,10 @@ impl AsyncWrite for LimitedStream {
             .iter()
             .find(|buffer| !buffer.is_empty())
             .map_or_else(<&[u8]>::default, |buffer| &**buffer);
-        let interim = this.offers_interim_response(first_buffer, total_bytes);
-        this.note_write_offered(interim);
+        let is_interim = this.offers_interim_response(first_buffer, total_bytes);
+        this.note_write_offered(is_interim);
         let outcome = Pin::new(&mut this.inner).poll_write_vectored(context, buffers);
-        this.note_write_progress(&outcome, interim, total_bytes, context);
+        this.note_write_progress(&outcome, is_interim, total_bytes, context);
         this.guard_write(outcome, context)
     }
 
@@ -755,7 +758,7 @@ mod tests {
     async fn one_address_is_capped_and_a_closed_connection_frees_its_slot() {
         let limits = ListenerLimits {
             max_per_ip: 1,
-            exempt_loopback: false,
+            should_exempt_loopback: false,
             ..ListenerLimits::default()
         };
         let (address, metrics) =
@@ -813,7 +816,7 @@ mod tests {
             Duration::from_secs(5),
             ListenerLimits {
                 max_per_ip: 1,
-                exempt_loopback: false,
+                should_exempt_loopback: false,
                 ..ListenerLimits::default()
             },
             Arc::new(HttpMetrics::default()),

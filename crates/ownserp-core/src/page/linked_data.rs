@@ -57,8 +57,8 @@ fn top_nodes<'a>(value: &'a Value, depth: usize, nodes: &mut Vec<&'a Node>) {
     }
 }
 
-fn type_name(map: &Node) -> Option<String> {
-    let name = match map.get("@type")? {
+fn type_name(node: &Node) -> Option<String> {
+    let name = match node.get("@type")? {
         Value::String(kind) => sanitize(kind),
         Value::Array(kinds) => kinds
             .iter()
@@ -72,8 +72,8 @@ fn type_name(map: &Node) -> Option<String> {
     (!name.is_empty()).then_some(name)
 }
 
-fn is_bare_reference(map: &Node) -> bool {
-    map.contains_key("@id") && map.keys().all(|key| key == "@id" || key == "@type")
+fn is_bare_reference(node: &Node) -> bool {
+    node.contains_key("@id") && node.keys().all(|key| key == "@id" || key == "@type")
 }
 
 fn collect_references<'a>(value: &'a Value, depth: usize, found: &mut BTreeSet<&'a str>) {
@@ -219,21 +219,21 @@ impl<'a> Graph<'a> {
         }
     }
 
-    fn clean_object(&mut self, map: &'a Node, depth: usize) -> Option<Value> {
+    fn clean_object(&mut self, node: &'a Node, depth: usize) -> Option<Value> {
         if depth > MAX_DEPTH {
             return None;
         }
-        if is_bare_reference(map) {
-            return self.resolve(map, depth);
+        if is_bare_reference(node) {
+            return self.resolve(node, depth);
         }
-        if let Some(name) = list_item_name(map) {
+        if let Some(name) = list_item_name(node) {
             return Some(Value::String(name));
         }
         let mut out = Map::new();
-        if let Some(kind) = type_name(map) {
+        if let Some(kind) = type_name(node) {
             out.insert("@type".to_owned(), Value::String(kind));
         }
-        for (key, value) in map {
+        for (key, value) in node {
             if key == "@type" || DROPPED_KEYS.contains(&key.as_str()) {
                 continue;
             }
@@ -256,8 +256,8 @@ impl<'a> Graph<'a> {
         })
     }
 
-    fn resolve(&mut self, map: &'a Node, depth: usize) -> Option<Value> {
-        let id = map.get("@id")?.as_str()?;
+    fn resolve(&mut self, node: &'a Node, depth: usize) -> Option<Value> {
+        let id = node.get("@id")?.as_str()?;
         if self.open.contains(&id) {
             self.cuts = self.cuts.saturating_add(1);
             return None;
@@ -294,14 +294,16 @@ impl<'a> Graph<'a> {
     }
 }
 
-fn list_item_name(map: &Node) -> Option<String> {
-    if map.get("@type").and_then(Value::as_str) != Some("ListItem")
-        || !map.keys().all(|key| LIST_ITEM_KEYS.contains(&key.as_str()))
+fn list_item_name(node: &Node) -> Option<String> {
+    if node.get("@type").and_then(Value::as_str) != Some("ListItem")
+        || !node
+            .keys()
+            .all(|key| LIST_ITEM_KEYS.contains(&key.as_str()))
     {
         return None;
     }
-    let item = map.get("item");
-    map.get("name")
+    let item = node.get("item");
+    node.get("name")
         .and_then(Value::as_str)
         .or_else(|| {
             item.and_then(|item| item.get("name"))

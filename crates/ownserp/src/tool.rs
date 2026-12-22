@@ -7,29 +7,33 @@ use anyhow::Context;
 use clap::{Arg, ArgAction, ArgMatches, Args, Command, value_parser};
 use ownserp_core::serde_json::{self, Map, Number, Value, json};
 use ownserp_core::{
-    CallIdentity, CancellationToken, Ledger, Overrides, OwnserpHandler, Settings, ToolContext,
-    ToolSpec, stop_signal,
+    CallIdentity, CancellationToken, Ledger, Overrides, OwnserpHandler, ProgressSink, Settings,
+    ToolContext, ToolSpec, stop_signal,
 };
 
 use crate::exit::{self, CommandExit};
-use crate::help_text::{JSON_HELP, LEDGER_DIR_HELP, PROFILE_HELP};
-use crate::output::{json_line, write_output};
-use crate::runtime;
-use crate::tool_flags::{
-    ARGS_FLAG, Argument, LEDGER_DIR_FLAG, PROFILE_FLAG, SUMMARY_FLAG, Shape, apply_shape,
-    arguments_from_schema,
+use crate::help_text::{
+    FILES, JSON_HELP, LEDGER_DIR_HELP, OUTPUT, PROFILE_HELP, TOOL_JSON_LONG_HELP,
 };
+use crate::output::{core_problem, json_line, problem_of, show_raw, tell, warn};
+use crate::tool_flags::{
+    ARGS_FLAG, Argument, JSON_FLAG, LEDGER_DIR_FLAG, PROFILE_FLAG, SUMMARY_FLAG, Shape,
+    apply_shape, arguments_from_schema,
+};
+use crate::ui::{self, Page, Problem, Stream};
+use crate::{guide, results, runtime};
 
 const COMMON_HEADING: &str = "Common options";
 const INTERRUPT_GRACE: Duration = Duration::from_secs(2);
 const MAX_ARGS_BYTES: u64 = 1024 * 1024;
+const BATCH_TOOL: &str = "batch";
 const UNFLUSHED_RESULT: &str = "rows still queued may be lost, and the credits this process still holds are recorded as an abandoned row once its claim goes unrenewed for 10 minutes";
 
 #[derive(Debug, Args)]
 pub(crate) struct ToolsArgs {
-    #[arg(long, value_name = "PATH", help = PROFILE_HELP)]
+    #[arg(long, value_name = "PATH", help_heading = FILES, help = PROFILE_HELP)]
     pub(crate) profile: Option<PathBuf>,
-    #[arg(long, help = JSON_HELP)]
+    #[arg(long, help_heading = OUTPUT, help = JSON_HELP)]
     pub(crate) json: bool,
 }
 
@@ -39,7 +43,6 @@ pub(crate) struct ToolEntry {
     title: String,
     description: String,
     spec: &'static ToolSpec,
-    after_help: String,
     input_schema: Map<String, Value>,
     arguments: Vec<Argument>,
     positional: Option<usize>,
@@ -77,11 +80,6 @@ fn build_catalog() -> anyhow::Result<Vec<ToolEntry>> {
                     .as_deref()
                     .map(str::to_owned)
                     .unwrap_or_default(),
-                after_help: format!(
-                    "REST: {} {}\nMCP tool: {name}",
-                    spec.rest_methods().join(", "),
-                    spec.rest_path()
-                ),
                 input_schema: tool.input_schema.as_ref().clone(),
                 spec,
                 name,
@@ -94,13 +92,16 @@ fn build_catalog() -> anyhow::Result<Vec<ToolEntry>> {
 
 pub(crate) fn tool_command(entry: &'static ToolEntry) -> Command {
     let mut command = Command::new(entry.name.as_str())
-        .about(entry.title.as_str())
-        .long_about(entry.description.as_str())
-        .after_help(entry.after_help.as_str());
-    for (position, argument) in entry.arguments.iter().enumerate() {
+        .about(guide::tool_line(&entry.name).unwrap_or(entry.title.as_str()))
+        .long_about(entry.description.as_str());
+    let mut arguments: Vec<(usize, &'static Argument)> =
+        entry.arguments.iter().enumerate().collect();
+    arguments.sort_by_key(|(_, argument)| argument.rank());
+    for (position, argument) in arguments {
         let mut arg = Arg::new(argument.flag.as_str())
             .value_name(argument.value_name.as_str())
-            .help(argument.help.as_str());
+            .help(argument.short_help())
+            .long_help(argument.help.as_str());
         if entry.positional == Some(position) {
             arg = apply_shape(arg.index(1), &argument.shape).required_unless_present(ARGS_FLAG);
             if matches!(argument.shape, Shape::List(_)) {
@@ -108,6 +109,9 @@ pub(crate) fn tool_command(entry: &'static ToolEntry) -> Command {
             }
         } else {
             arg = apply_shape(arg.long(argument.flag.as_str()), &argument.shape);
+            if let Some(heading) = argument.heading() {
+                arg = arg.help_heading(heading);
+            }
         }
         command = command.arg(arg);
     }
@@ -117,8 +121,9 @@ pub(crate) fn tool_command(entry: &'static ToolEntry) -> Command {
                 .long(ARGS_FLAG)
                 .value_name("JSON")
                 .help_heading(COMMON_HEADING)
-                .help(
-                    "The whole argument object as JSON, - to read it from stdin, or @FILE to read it from a file; a flag given beside it overrides the same field",
+                .help("All arguments as one JSON object")
+                .long_help(
+                    "The whole argument object as JSON, - to read it from stdin, or @FILE to read it from a file. A flag given beside it overrides the same field.",
                 ),
         )
         .arg(path_arg(PROFILE_FLAG, "PATH", PROFILE_HELP))
@@ -128,7 +133,16 @@ pub(crate) fn tool_command(entry: &'static ToolEntry) -> Command {
                 .long(SUMMARY_FLAG)
                 .action(ArgAction::SetTrue)
                 .help_heading(COMMON_HEADING)
-                .help("Print only the one-line text summary instead of the JSON result"),
+                .conflicts_with(JSON_FLAG)
+                .help("Print one line instead of the result"),
+        )
+        .arg(
+            Arg::new(JSON_FLAG)
+                .long(JSON_FLAG)
+                .action(ArgAction::SetTrue)
+                .help_heading(COMMON_HEADING)
+                .help("Print JSON, also on a terminal")
+                .long_help(TOOL_JSON_LONG_HELP),
         )
 }
 
@@ -275,20 +289,67 @@ fn refusal_body(message: &str) -> Value {
 }
 
 pub(crate) fn refusal(message: &str) -> anyhow::Error {
-    let stderr = std::io::stderr();
-    let body = json_line(&refusal_body(message), stderr.is_terminal());
-    let _ = write_output(stderr.lock(), &body);
+    let is_terminal = std::io::stderr().is_terminal();
+    write_stderr(&json_line(&refusal_body(message), is_terminal));
     CommandExit::silent(exit::USAGE)
 }
 
-fn json_refusal(error: anyhow::Error) -> anyhow::Error {
-    let message = error
-        .downcast_ref::<CommandExit>()
-        .filter(|command_exit| command_exit.code == exit::USAGE)
-        .and_then(|command_exit| command_exit.message.clone());
-    match message {
-        Some(message) => refusal(&message),
-        None => error,
+pub(crate) fn shown_refusal(problem: &Problem) -> anyhow::Error {
+    tell(|page| page.error(problem));
+    CommandExit::silent(exit::USAGE)
+}
+
+fn write_stderr(bytes: &[u8]) {
+    use std::io::Write;
+    let _ = std::io::stderr().lock().write_all(bytes);
+}
+
+/// How one tool command answers: a page for a person, or the JSON document for a script.
+#[derive(Debug, Clone, Copy)]
+struct View {
+    json: bool,
+    summary: bool,
+    is_stdout_terminal: bool,
+    is_stderr_terminal: bool,
+}
+
+impl View {
+    fn from_matches(matches: &ArgMatches) -> Self {
+        Self {
+            json: matches.get_flag(JSON_FLAG),
+            summary: matches.get_flag(SUMMARY_FLAG),
+            is_stdout_terminal: std::io::stdout().is_terminal(),
+            is_stderr_terminal: std::io::stderr().is_terminal(),
+        }
+    }
+
+    const fn draws_result(self) -> bool {
+        self.is_stdout_terminal && !self.json && !self.summary
+    }
+
+    const fn draws_errors(self) -> bool {
+        self.is_stderr_terminal && !self.json
+    }
+
+    fn refuse(self, error: anyhow::Error) -> anyhow::Error {
+        if let Some(command_exit) = error.downcast_ref::<CommandExit>()
+            && let (exit::USAGE, Some(message)) = (command_exit.code, &command_exit.message)
+        {
+            return if self.draws_errors() {
+                shown_refusal(&problem_of(&error))
+            } else {
+                refusal(message)
+            };
+        }
+        let Some(core_error) = error.downcast_ref::<ownserp_core::Error>() else {
+            return error;
+        };
+        if self.draws_errors() {
+            tell(|page| page.error(&core_problem(core_error)));
+        } else {
+            write_stderr(&json_line(&core_error.to_json(), self.is_stderr_terminal));
+        }
+        CommandExit::silent(exit::code_for_error(core_error))
     }
 }
 
@@ -312,52 +373,21 @@ fn choices_of(shape: &Shape) -> &[String] {
     }
 }
 
-fn value_hint(shape: &Shape) -> String {
-    match shape {
-        Shape::Choice(choices) => choices.join("|"),
-        Shape::Boolean => "true|false".to_owned(),
-        Shape::List(item) => format!("{}...", value_hint(item)),
-        Shape::Text | Shape::Integer | Shape::Number | Shape::Json { .. } => {
-            type_label(shape).to_owned()
-        }
-    }
+fn tool_row(entry: &ToolEntry) -> Vec<String> {
+    let line = guide::tool_line(&entry.name).unwrap_or(entry.title.as_str());
+    let (purpose, price) = line
+        .strip_suffix(')')
+        .and_then(|line| line.split_once(" ("))
+        .unwrap_or((line, ""));
+    vec![entry.name.clone(), price.to_owned(), purpose.to_owned()]
 }
 
-fn argument_usage(argument: &Argument, positional: bool) -> String {
-    let hint = value_hint(&argument.shape);
-    let mut usage = if positional {
-        format!("{} <{hint}>", argument.value_name)
-    } else if argument.shape == Shape::Boolean {
-        format!("--{}[=<{hint}>]", argument.flag)
-    } else {
-        format!("--{} <{hint}>", argument.flag)
-    };
-    if argument.required {
-        usage.push_str(" (required)");
-    }
-    usage
-}
-
-fn tool_line(entry: &ToolEntry) -> String {
-    let arguments: Vec<String> = entry
-        .arguments
-        .iter()
-        .enumerate()
-        .map(|(position, argument)| argument_usage(argument, entry.positional == Some(position)))
-        .collect();
-    let arguments = if arguments.is_empty() {
-        "none".to_owned()
-    } else {
-        arguments.join(", ")
-    };
-    format!(
-        "{}: {}. {} {}. {} Arguments: {arguments}.",
-        entry.name,
-        entry.title,
-        entry.spec.rest_methods().join(", "),
-        entry.spec.rest_path(),
-        entry.spec.price()
-    )
+fn draw_tools(page: &mut Page, entries: &[&ToolEntry]) {
+    let rows: Vec<Vec<String>> = entries.iter().map(|entry| tool_row(entry)).collect();
+    page.table(0, &["Tool", "Price", "Purpose"], &rows);
+    page.blank();
+    page.sentence("The arguments of one tool:");
+    page.command(2, "ownserp search --help");
 }
 
 fn tool_json(entry: &ToolEntry) -> Value {
@@ -366,18 +396,18 @@ fn tool_json(entry: &ToolEntry) -> Value {
         .iter()
         .enumerate()
         .map(|(position, argument)| {
-            let positional = entry.positional == Some(position);
+            let is_positional = entry.positional == Some(position);
             let item_type = match &argument.shape {
                 Shape::List(item) => Some(type_label(item)),
                 _ => None,
             };
             json!({
                 "name": argument.name,
-                "flag": (!positional).then(|| format!("--{}", argument.flag)),
-                "positional": positional,
+                "flag": (!is_positional).then(|| format!("--{}", argument.flag)),
+                "positional": is_positional,
                 "valueType": type_label(&argument.shape),
                 "itemType": item_type,
-                "isRequired": argument.required,
+                "isRequired": argument.is_required,
                 "choices": choices_of(&argument.shape),
                 "description": argument.description,
             })
@@ -415,16 +445,15 @@ pub(crate) fn list(args: ToolsArgs) -> anyhow::Result<()> {
         Settings::load_with_keychain(overrides, |name| std::env::var(name).ok(), || Ok(None))?;
     let entries = enabled_entries(&settings)?;
     let tools: Vec<Value> = entries.iter().copied().map(tool_json).collect();
-    let lines: Vec<String> = entries.iter().copied().map(tool_line).collect();
     let value = json!({ "tools": tools });
-    Ok(crate::output::print(args.json, &value, &lines)?)
+    crate::output::print(args.json, &value, |page| draw_tools(page, &entries))
 }
 
 #[derive(Debug)]
 struct Outcome {
     structured: Option<Value>,
     summary: Option<String>,
-    failed: bool,
+    is_failed: bool,
     stopped_by: Option<u8>,
 }
 
@@ -451,7 +480,7 @@ fn exit_after_grace(ledger: Ledger, code: u8) {
 }
 
 fn report_unflushed(cause: &str) {
-    crate::output::report(&format!("{cause}: {UNFLUSHED_RESULT}"));
+    warn(&format!("{cause}, so {UNFLUSHED_RESULT}"));
 }
 
 fn flush_within(ledger: &Ledger, limit: Duration) -> bool {
@@ -471,7 +500,7 @@ fn flush_within(ledger: &Ledger, limit: Duration) -> bool {
 pub(crate) fn flush_before_exit(ledger: &Ledger) {
     if let Err(error) = ledger.flush() {
         report_unflushed(&format!(
-            "warning: the ledger could not be written before exit ({error})"
+            "the ledger could not be written before exit ({error})"
         ));
     }
 }
@@ -482,6 +511,7 @@ fn execute(
     entry: &ToolEntry,
     arguments: &Map<String, Value>,
     cancellation: &CancellationToken,
+    progress: Option<ProgressSink>,
 ) -> anyhow::Result<Outcome> {
     let runtime = runtime::current_thread()?;
     let outcome = runtime::block_on_and_stop(runtime, async {
@@ -495,14 +525,19 @@ fn execute(
             let second_signal = stop_signal().await;
             exit_after_grace(flushed_at_exit, second_signal);
         });
-        let result = handler
-            .invoke_with(
-                &CallIdentity::cli(),
-                &entry.name,
-                Some(arguments),
-                cancellation,
-            )
-            .await;
+        let identity = CallIdentity::cli();
+        let result = match progress {
+            Some(sink) => {
+                handler
+                    .invoke_reporting(&identity, &entry.name, Some(arguments), cancellation, sink)
+                    .await
+            }
+            None => {
+                handler
+                    .invoke_with(&identity, &entry.name, Some(arguments), cancellation)
+                    .await
+            }
+        };
         interrupt.abort();
         Outcome {
             summary: result
@@ -511,7 +546,7 @@ fn execute(
                 .and_then(|block| block.as_text())
                 .map(|text| text.text.clone()),
             structured: result.structured_content,
-            failed: result.is_error == Some(true),
+            is_failed: result.is_error == Some(true),
             stopped_by: stopped_by.get().copied(),
         }
     });
@@ -519,36 +554,119 @@ fn execute(
     Ok(outcome)
 }
 
-fn render(
-    outcome: Outcome,
-    summary_only: bool,
-    stdout_tty: bool,
-    stderr_tty: bool,
-) -> (Vec<u8>, Option<u8>) {
-    let Outcome {
-        structured,
-        summary,
-        failed,
-        stopped_by,
-    } = outcome;
-    if failed {
-        let error = structured.unwrap_or_else(|| Value::String(summary.unwrap_or_default()));
-        let code = error
-            .get("code")
-            .and_then(Value::as_str)
-            .map_or(exit::FAILURE, exit::code_for);
-        let code = match stopped_by {
-            Some(signalled) if code == exit::CANCELLED => signalled,
-            _ => code,
-        };
-        return (json_line(&error, stderr_tty), Some(code));
-    }
-    let bytes = match (summary_only, summary, structured) {
-        (true, Some(text), _) | (false, Some(text), None) => format!("{text}\n").into_bytes(),
-        (_, _, Some(value)) => json_line(&value, stdout_tty),
-        (_, None, None) => Vec::new(),
+#[derive(Debug, PartialEq)]
+enum Shown {
+    Page(String),
+    Bytes(Vec<u8>),
+}
+
+#[derive(Debug)]
+struct Rendered {
+    shown: Shown,
+    is_error: bool,
+    code: Option<u8>,
+}
+
+fn drawn(stream: Stream, draw: impl FnOnce(&mut Page)) -> Shown {
+    let mut page = Page::new(ui::width(stream));
+    draw(&mut page);
+    Shown::Page(page.finish())
+}
+
+fn render_failure(outcome: Outcome, view: View) -> Rendered {
+    let error = outcome
+        .structured
+        .unwrap_or_else(|| Value::String(outcome.summary.unwrap_or_default()));
+    let code = error
+        .get("code")
+        .and_then(Value::as_str)
+        .map_or(exit::FAILURE, exit::code_for);
+    let code = match outcome.stopped_by {
+        Some(signalled) if code == exit::CANCELLED => signalled,
+        _ => code,
     };
-    (bytes, None)
+    let shown = if view.draws_errors() {
+        drawn(Stream::Stderr, |page| {
+            page.error(&results::problem_of_body(&error));
+        })
+    } else {
+        Shown::Bytes(json_line(&error, view.is_stderr_terminal))
+    };
+    Rendered {
+        shown,
+        is_error: true,
+        code: Some(code),
+    }
+}
+
+fn render(outcome: Outcome, view: View, tool: &str, arguments: &Map<String, Value>) -> Rendered {
+    if outcome.is_failed {
+        return render_failure(outcome, view);
+    }
+    let code = outcome
+        .structured
+        .as_ref()
+        .filter(|body| tool == BATCH_TOOL && results::every_query_failed(body))
+        .map(|_| exit::UPSTREAM);
+    let shown = match (outcome.structured, outcome.summary) {
+        (Some(body), _) if view.draws_result() => drawn(Stream::Stdout, |page| {
+            results::draw(page, tool, arguments, &body);
+        }),
+        (Some(body), summary) => match summary.filter(|_| view.summary) {
+            Some(line) => Shown::Bytes(format!("{line}\n").into_bytes()),
+            None => Shown::Bytes(json_line(&body, view.is_stdout_terminal)),
+        },
+        (None, Some(line)) => Shown::Bytes(format!("{line}\n").into_bytes()),
+        (None, None) => Shown::Bytes(Vec::new()),
+    };
+    Rendered {
+        shown,
+        is_error: false,
+        code,
+    }
+}
+
+fn deliver(rendered: Rendered) -> anyhow::Result<()> {
+    let printed = match (rendered.shown, rendered.is_error) {
+        (Shown::Page(text), false) => ui::print(&text).context("writing to standard output"),
+        (Shown::Bytes(bytes), false) => show_raw(&bytes),
+        (Shown::Page(text), true) => {
+            ui::note(&text);
+            Ok(())
+        }
+        (Shown::Bytes(bytes), true) => {
+            write_stderr(&bytes);
+            Ok(())
+        }
+    };
+    match rendered.code {
+        Some(code) => Err(CommandExit::silent(code)),
+        None => printed,
+    }
+}
+
+fn progress_line(tool: &str, position: f64, total: Option<f64>, message: &str) -> String {
+    match total {
+        Some(total) => format!("{tool} {position} of {total}: {message}"),
+        None => format!("{tool}: {message}"),
+    }
+}
+
+fn progress_sink(tool: &str, view: View) -> Option<ProgressSink> {
+    view.draws_errors().then(|| {
+        let tool = tool.to_owned();
+        let sink: ProgressSink = Arc::new(move |position, total, message: &str| {
+            tell(|page| page.sentence(&progress_line(&tool, position, total, message)));
+        });
+        sink
+    })
+}
+
+fn open_handler(matches: &ArgMatches) -> anyhow::Result<(OwnserpHandler, Ledger)> {
+    let settings = Settings::load(overrides_from(matches))?;
+    let context = ToolContext::new(settings)?;
+    let ledger = context.ledger().clone();
+    Ok((OwnserpHandler::from_context(context, None)?, ledger))
 }
 
 pub(crate) fn run(name: &str, matches: &ArgMatches) -> anyhow::Result<()> {
@@ -556,33 +674,20 @@ pub(crate) fn run(name: &str, matches: &ArgMatches) -> anyhow::Result<()> {
         .iter()
         .find(|entry| entry.name == name)
         .ok_or_else(|| CommandExit::usage(format!("{name} is not a tool")))?;
-    let arguments = merged_arguments(entry, matches).map_err(json_refusal)?;
-    let settings = Settings::load(overrides_from(matches))?;
-    let context = ToolContext::new(settings)?;
-    let ledger = context.ledger().clone();
-    let handler = OwnserpHandler::from_context(context, None)?;
+    let view = View::from_matches(matches);
+    let arguments = merged_arguments(entry, matches).map_err(|error| view.refuse(error))?;
+    let (handler, ledger) = open_handler(matches).map_err(|error| view.refuse(error))?;
     let outcome = execute(
         &handler,
         &ledger,
         entry,
         &arguments,
         &CancellationToken::new(),
+        progress_sink(name, view),
     )?;
     drop(handler);
     drop(ledger);
-    let (bytes, failure) = render(
-        outcome,
-        matches.get_flag(SUMMARY_FLAG),
-        std::io::stdout().is_terminal(),
-        std::io::stderr().is_terminal(),
-    );
-    match failure {
-        Some(code) => {
-            let _ = write_output(std::io::stderr().lock(), &bytes);
-            Err(CommandExit::silent(code))
-        }
-        None => write_output(std::io::stdout().lock(), &bytes),
-    }
+    deliver(render(outcome, view, name, &arguments))
 }
 
 #[cfg(test)]
@@ -591,7 +696,8 @@ mod tests {
     use ownserp_core::serde_json::json;
 
     use super::*;
-    use crate::tool_flags::{COMMON_FLAGS, ROOT_FLAGS, value_name};
+    use crate::output::fixtures::at_both_widths;
+    use crate::tool_flags::{COMMON_FLAGS, ROOT_FLAGS};
 
     fn assert_usage(error: &anyhow::Error, expected: &str) {
         let command_exit = error.downcast_ref::<CommandExit>().expect("command exit");
@@ -600,13 +706,46 @@ mod tests {
         assert!(message.contains(expected), "{message}");
     }
 
-    fn outcome(structured: Option<Value>, summary: Option<&str>, failed: bool) -> Outcome {
+    fn outcome(structured: Option<Value>, summary: Option<&str>, is_failed: bool) -> Outcome {
         Outcome {
             structured,
             summary: summary.map(str::to_owned),
-            failed,
+            is_failed,
             stopped_by: None,
         }
+    }
+
+    const PIPE: View = View {
+        json: false,
+        summary: false,
+        is_stdout_terminal: false,
+        is_stderr_terminal: false,
+    };
+    const TERMINAL: View = View {
+        is_stdout_terminal: true,
+        is_stderr_terminal: true,
+        ..PIPE
+    };
+
+    fn bytes_and_code(rendered: Rendered) -> (Vec<u8>, Option<u8>) {
+        match rendered.shown {
+            Shown::Bytes(bytes) => (bytes, rendered.code),
+            Shown::Page(text) => panic!("a page: {text}"),
+        }
+    }
+
+    fn page_and_code(rendered: Rendered) -> (String, Option<u8>) {
+        match rendered.shown {
+            Shown::Page(text) => (
+                anstream::adapter::strip_str(&text).to_string(),
+                rendered.code,
+            ),
+            Shown::Bytes(bytes) => panic!("bytes: {}", String::from_utf8_lossy(&bytes)),
+        }
+    }
+
+    fn rendered(outcome: Outcome, view: View) -> Rendered {
+        render(outcome, view, "search", &Map::new())
     }
 
     fn entry(name: &str) -> &'static ToolEntry {
@@ -705,6 +844,7 @@ mod tests {
                 entry("search"),
                 &arguments,
                 &CancellationToken::new(),
+                None,
             )
             .expect("the call ends");
             assert_eq!(outcome.stopped_by, Some(code), "{signal}");
@@ -713,11 +853,7 @@ mod tests {
                 1,
                 "{signal}"
             );
-            assert_eq!(
-                render(outcome, false, false, false).1,
-                Some(code),
-                "{signal}"
-            );
+            assert_eq!(rendered(outcome, PIPE).code, Some(code), "{signal}");
             upstream.join().expect("upstream");
         }
     }
@@ -732,7 +868,7 @@ mod tests {
                 stopped_by: Some(143),
                 ..outcome(Some(json!({ "code": error })), None, true)
             };
-            assert_eq!(render(stopped, false, false, false).1, Some(expected));
+            assert_eq!(rendered(stopped, PIPE).code, Some(expected));
         }
     }
 
@@ -784,7 +920,7 @@ mod tests {
             .filter_map(Arg::get_long)
             .collect();
         assert_eq!(common, COMMON_FLAGS);
-        let mut root = crate::cli::command().expect("command");
+        let mut root = crate::cli::command(None).expect("command");
         root.build();
         let mut longs: Vec<&str> = root.get_arguments().filter_map(Arg::get_long).collect();
         longs.sort_unstable();
@@ -814,13 +950,33 @@ mod tests {
     }
 
     #[test]
-    fn value_names_follow_the_flag_name() {
-        assert_eq!(value_name("place-id"), "PLACE_ID");
-        assert_eq!(value_name("q"), "Q");
+    fn value_names_and_headings_come_from_the_guide() {
         let help = tool_command(entry("reviews"))
             .render_long_help()
             .to_string();
-        assert!(help.contains("--place-id <PLACE_ID>"), "{help}");
+        assert!(help.contains("--place-id <ID>"), "{help}");
+        let search = tool_command(entry("search"));
+        let sites = search
+            .get_arguments()
+            .find(|arg| arg.get_id().as_str() == "sites")
+            .expect("sites");
+        assert_eq!(sites.get_help_heading(), Some("Query"));
+        let headings: Vec<&str> = search
+            .get_arguments()
+            .filter_map(Arg::get_help_heading)
+            .collect();
+        let mut in_order = headings.clone();
+        in_order.dedup();
+        assert_eq!(
+            in_order,
+            [
+                "Query",
+                "Dates and region",
+                "Results",
+                "Output",
+                COMMON_HEADING
+            ]
+        );
     }
 
     #[test]
@@ -909,7 +1065,7 @@ mod tests {
         let error = parse("search", &["x", "--fields", "huge"]).expect_err("choice");
         assert_eq!(error.kind(), ErrorKind::InvalidValue);
         assert!(error.to_string().contains("huge"), "{error}");
-        let error = parse("search", &["--json", r#"{"q":"x"}"#]).expect_err("flag");
+        let error = parse("search", &["--arguments", r#"{"q":"x"}"#]).expect_err("flag");
         assert_eq!(error.kind(), ErrorKind::UnknownArgument);
         let matches = parse("search", &["--args", r#"{"q":"x"}"#]).expect("args alone");
         assert_eq!(
@@ -976,9 +1132,9 @@ mod tests {
         );
         assert!(body["remedy"].is_string(), "{body}");
         assert_eq!(body["isRetryable"], false);
-        let other = json_refusal(anyhow::anyhow!("not a usage error"));
+        let other = PIPE.refuse(anyhow::anyhow!("not a usage error"));
         assert!(other.downcast_ref::<CommandExit>().is_none());
-        let failure = json_refusal(CommandExit::silent(exit::FAILURE));
+        let failure = PIPE.refuse(CommandExit::silent(exit::FAILURE));
         assert_eq!(
             failure.downcast_ref::<CommandExit>().map(|exit| exit.code),
             Some(exit::FAILURE)
@@ -986,19 +1142,13 @@ mod tests {
     }
 
     #[test]
-    fn every_tool_help_ends_with_its_rest_route_and_mcp_tool() {
-        for entry in catalog().expect("catalog") {
-            let help = tool_command(entry).render_long_help().to_string();
-            let expected = format!(
-                "REST: {} {}\nMCP tool: {}",
-                entry.spec.rest_methods().join(", "),
-                entry.spec.rest_path(),
-                entry.name
-            );
-            assert!(help.trim_end().ends_with(&expected), "{help}");
+    fn a_bad_setting_ends_a_tool_command_with_its_own_code_and_no_second_message() {
+        for view in [PIPE, TERMINAL] {
+            let refused = view.refuse(ownserp_core::Error::Config("bad".to_owned()).into());
+            let command_exit = refused.downcast_ref::<CommandExit>().expect("exit");
+            assert_eq!(command_exit.code, exit::FAILURE);
+            assert!(command_exit.message.is_none());
         }
-        let help = tool_command(entry("usage")).render_help().to_string();
-        assert!(help.contains("REST: GET, POST /v1/usage"), "{help}");
     }
 
     #[test]
@@ -1035,12 +1185,10 @@ mod tests {
             .expect("fields");
         assert_eq!(fields["valueType"], "choice");
         assert_ne!(fields["choices"], json!([]));
-        let line = tool_line(search);
-        assert!(!line.contains('\n'), "{line}");
-        assert!(line.starts_with("search: "), "{line}");
-        assert!(line.contains("POST /v1/search. Costs 1 credit."), "{line}");
-        assert!(line.contains("Q <text> (required)"), "{line}");
-        assert!(line.contains("--num <integer>"), "{line}");
+        assert_eq!(
+            tool_row(search),
+            ["search", "1 credit", "Google web results"]
+        );
         let status = tool_json(entry("status"));
         assert_eq!(status["credits"], 0);
         assert_eq!(status["restMethods"], json!(["GET", "POST"]));
@@ -1106,70 +1254,127 @@ mod tests {
     }
 
     #[test]
-    fn a_result_is_pretty_on_a_terminal_and_one_line_in_a_pipe() {
-        let value = json!({ "calls": 2, "tools": ["search"] });
-        let done = || outcome(Some(value.clone()), Some("2 calls"), false);
-        let (bytes, code) = render(done(), false, true, false);
+    fn the_tool_list_is_a_table_of_name_price_and_purpose() {
+        let entries: Vec<&ToolEntry> = catalog().expect("catalog").iter().collect();
+        insta::assert_snapshot!("tools", at_both_widths(|page| draw_tools(page, &entries)));
+    }
+
+    #[test]
+    fn a_result_is_a_page_on_a_terminal_and_json_in_a_pipe_or_with_the_flag() {
+        let value = json!({ "results": [], "cost": { "credits": 1 } });
+        let done = || outcome(Some(value.clone()), Some("0 results"), false);
+        let (page, code) = page_and_code(rendered(done(), TERMINAL));
+        assert_eq!(code, None);
+        assert_eq!(page, "search: no results, 1 credit\n");
+        let asked = View {
+            json: true,
+            ..TERMINAL
+        };
+        let (bytes, code) = bytes_and_code(rendered(done(), asked));
         assert_eq!(code, None);
         assert_eq!(
             String::from_utf8(bytes).expect("utf8"),
-            "{\n  \"calls\": 2,\n  \"tools\": [\n    \"search\"\n  ]\n}\n"
+            "{\n  \"results\": [],\n  \"cost\": {\n    \"credits\": 1\n  }\n}\n"
         );
-        let (bytes, code) = render(done(), false, false, true);
-        assert_eq!(code, None);
-        assert_eq!(bytes, b"{\"calls\":2,\"tools\":[\"search\"]}\n");
+        for view in [PIPE, View { json: true, ..PIPE }] {
+            let (bytes, code) = bytes_and_code(rendered(done(), view));
+            assert_eq!(code, None);
+            assert_eq!(bytes, b"{\"results\":[],\"cost\":{\"credits\":1}}\n");
+        }
     }
 
     #[test]
     fn the_summary_flag_prints_the_text_line_when_there_is_one() {
         let value = json!({ "calls": 2 });
-        let (bytes, code) = render(
+        let summary = View {
+            summary: true,
+            ..TERMINAL
+        };
+        let (bytes, code) = bytes_and_code(rendered(
             outcome(Some(value.clone()), Some("2 calls"), false),
-            true,
-            true,
-            true,
-        );
+            summary,
+        ));
         assert_eq!((bytes.as_slice(), code), (&b"2 calls\n"[..], None));
-        let (bytes, _) = render(outcome(Some(value), None, false), true, false, false);
+        let piped = View {
+            summary: true,
+            ..PIPE
+        };
+        let (bytes, _) = bytes_and_code(rendered(outcome(Some(value), None, false), piped));
         assert_eq!(bytes, b"{\"calls\":2}\n");
-        let (bytes, _) = render(outcome(None, Some("plain"), false), false, false, false);
+        let (bytes, _) = bytes_and_code(rendered(outcome(None, Some("plain"), false), PIPE));
         assert_eq!(bytes, b"plain\n");
-        let (bytes, code) = render(outcome(None, None, false), false, false, false);
+        let (bytes, code) = bytes_and_code(rendered(outcome(None, None, false), PIPE));
         assert!(bytes.is_empty());
         assert_eq!(code, None);
     }
 
     #[test]
     fn a_failure_goes_to_stderr_with_the_mapped_exit_code() {
-        let refused = json!({ "code": "ownserp.budget_refused", "message": "over the ceiling" });
-        let (bytes, code) = render(
-            outcome(Some(refused.clone()), Some("over the ceiling"), true),
-            true,
-            true,
-            false,
-        );
+        let refused = json!({ "code": "ownserp.budget_refused", "message": "over the ceiling", "remedy": "Raise it." });
+        let failed = || outcome(Some(refused.clone()), Some("over the ceiling"), true);
+        let in_a_pipe = rendered(failed(), PIPE);
+        assert!(in_a_pipe.is_error);
+        let (bytes, code) = bytes_and_code(in_a_pipe);
         assert_eq!(code, Some(exit::REFUSED));
         assert_eq!(bytes, json_line(&refused, false));
-        let (bytes, code) = render(
-            outcome(Some(json!({ "code": "ownserp.auth_failed" })), None, true),
-            false,
-            false,
-            true,
+        let (page, code) = page_and_code(rendered(failed(), TERMINAL));
+        assert_eq!(code, Some(exit::REFUSED));
+        assert_eq!(
+            page,
+            "error: over the ceiling\n  fix: Raise it.\n  code: ownserp.budget_refused\n"
         );
+        let asked = View {
+            json: true,
+            ..TERMINAL
+        };
+        let auth = outcome(Some(json!({ "code": "ownserp.auth_failed" })), None, true);
+        let (bytes, code) = bytes_and_code(rendered(auth, asked));
         assert_eq!(code, Some(exit::AUTH));
         assert_eq!(
             String::from_utf8(bytes).expect("utf8"),
             "{\n  \"code\": \"ownserp.auth_failed\"\n}\n"
         );
-        let (bytes, code) = render(outcome(None, Some("boom"), true), false, false, false);
+        let (bytes, code) = bytes_and_code(rendered(outcome(None, Some("boom"), true), PIPE));
         assert_eq!(code, Some(exit::FAILURE));
         assert_eq!(bytes, b"\"boom\"\n");
-        let (_, code) = render(
-            outcome(Some(json!({ "code": "ownserp.unheard_of" })), None, true),
-            false,
-            false,
-            false,
+        let unknown = outcome(Some(json!({ "code": "ownserp.unheard_of" })), None, true);
+        assert_eq!(rendered(unknown, PIPE).code, Some(exit::FAILURE));
+    }
+
+    #[test]
+    fn a_batch_whose_every_query_failed_keeps_its_document_and_exits_five() {
+        let failed = json!({"query": "a", "results": [], "error": "Serper answered 502"});
+        let answered = json!({"query": "b", "results": []});
+        let batch = |entries: Value| {
+            let body = json!({"entries": entries, "cost": {"credits": 0}});
+            let answer = render(
+                outcome(Some(body.clone()), None, false),
+                PIPE,
+                "batch",
+                &Map::new(),
+            );
+            assert!(!answer.is_error, "the document stays on stdout");
+            let (bytes, code) = bytes_and_code(answer);
+            assert_eq!(bytes, json_line(&body, false));
+            code
+        };
+        assert_eq!(batch(json!([failed, failed])), Some(exit::UPSTREAM));
+        assert_eq!(batch(json!([failed, answered])), None);
+    }
+
+    #[test]
+    fn progress_shows_only_on_a_terminal_and_names_its_step() {
+        assert!(progress_sink("research", PIPE).is_none());
+        assert!(progress_sink("research", TERMINAL).is_some());
+        assert_eq!(
+            progress_line(
+                "research",
+                2.0,
+                Some(4.0),
+                "searched: 1 of 1 angle answered"
+            ),
+            "research 2 of 4: searched: 1 of 1 angle answered"
         );
-        assert_eq!(code, Some(exit::FAILURE));
+        assert_eq!(progress_line("batch", 1.0, None, "sent"), "batch: sent");
     }
 }

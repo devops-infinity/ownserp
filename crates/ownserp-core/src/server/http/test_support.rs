@@ -39,10 +39,10 @@ impl ManualClock {
         ))))
     }
 
-    pub(super) fn advance(&self, by: Duration) {
+    pub(super) fn advance(&self, step: Duration) {
         let mut now = lock(&self.0);
-        now.0 += by;
-        now.1 = now.1.saturating_add(by.as_secs());
+        now.0 += step;
+        now.1 = now.1.saturating_add(step.as_secs());
     }
 
     pub(super) fn unix_secs(&self) -> u64 {

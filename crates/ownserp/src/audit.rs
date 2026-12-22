@@ -7,12 +7,17 @@ use ownserp_core::{
     ledger_file_path,
 };
 
-use crate::cli::{AuditAction, AuditArgs};
+use crate::cli::{AuditAction, AuditArgs, PathArgs};
 use crate::exit::{self, CommandExit};
-use crate::output::{emit, emit_lines, finish_after_print, print};
+use crate::output::{
+    commands_in, core_problem, finish_after_print, plural, print, problem_from, shell_word,
+};
+use crate::ui::{Check, Page, Problem, Report, Row, Section, Status};
 
 const REWRITE_NOTE: &str = "each running ownserp process that holds credits writes its claim again at its next heartbeat, within 60 seconds";
-const NOTHING_REMOVED: &str = "nothing was removed; ";
+const NOTHING_REMOVED: &str = "nothing was removed; pass --yes to remove the files listed above";
+const FRESH_BUDGET: &str =
+    "The session budget counts per ledger chain, so the fresh chain starts the budget at zero.";
 
 pub(crate) fn run(args: AuditArgs) -> anyhow::Result<()> {
     match args.action {
@@ -22,37 +27,32 @@ pub(crate) fn run(args: AuditArgs) -> anyhow::Result<()> {
             json,
         } => {
             let outcome = verification(ledger_file, paths.into_overrides());
-            let printed = print(json, &outcome.to_json(), &outcome.text_lines());
+            let printed = print(json, &outcome.to_json(), |page| {
+                page.report(&outcome.report())
+            });
             finish_after_print(outcome.result(), printed)
         }
         AuditAction::Rotate {
             ledger_file,
             paths,
             archive_damaged,
+            dry_run,
+            json,
         } => {
             let path = resolve(ledger_file, paths.into_overrides())?;
-            let (rows, archive) = if archive_damaged {
-                ownserp_core::rotate_damaged(&path).context("archiving the damaged ledger")?
+            let rotation = if dry_run {
+                Rotation::planned(path, archive_damaged)?
             } else {
-                ownserp_core::rotate(&path).context("rotating the ledger")?
+                Rotation::done(path, archive_damaged)?
             };
-            let counted = if archive_damaged {
-                format!("counted {rows} good rows before archiving")
-            } else {
-                format!("verified {rows} rows, hash chain intact")
-            };
-            emit_lines(&[
-                counted,
-                format!("archived to {}", archive.display()),
-                next_write_message(&path),
-            ])?;
-            Ok(())
+            print(json, &rotation.to_json(), |page| rotation.draw(page))
         }
-        AuditAction::Remove { paths, yes } => remove(
-            &Settings::ledger_dir_only(paths.into_overrides())
-                .context("resolving the ledger directory")?,
-            yes,
-        ),
+        AuditAction::Remove { paths, yes, json } => {
+            let command = format!("ownserp audit remove{} --yes", typed_paths(&paths));
+            let dir = Settings::ledger_dir_only(paths.into_overrides())
+                .context("resolving the ledger directory")?;
+            remove(&dir, yes, json, &command)
+        }
         AuditAction::ClearReservations {
             ledger_file,
             paths,
@@ -65,24 +65,118 @@ pub(crate) fn run(args: AuditArgs) -> anyhow::Result<()> {
     }
 }
 
+fn typed_paths(paths: &PathArgs) -> String {
+    [
+        ("--profile", &paths.profile),
+        ("--ledger-dir", &paths.ledger_dir),
+    ]
+    .into_iter()
+    .filter_map(|(flag, path)| Some(format!(" {flag} {}", path_word(path.as_deref()?))))
+    .collect()
+}
+
+#[derive(Debug)]
+struct Rotation {
+    ledger: PathBuf,
+    rows: u64,
+    archive: Option<PathBuf>,
+    archive_damaged: bool,
+}
+
+impl Rotation {
+    fn done(ledger: PathBuf, archive_damaged: bool) -> anyhow::Result<Self> {
+        let (rows, archive) = if archive_damaged {
+            ownserp_core::rotate_damaged(&ledger).context("archiving the damaged ledger")?
+        } else {
+            ownserp_core::rotate(&ledger).context("rotating the ledger")?
+        };
+        Ok(Self {
+            ledger,
+            rows,
+            archive: Some(archive),
+            archive_damaged,
+        })
+    }
+
+    fn planned(ledger: PathBuf, archive_damaged: bool) -> anyhow::Result<Self> {
+        let chain = Ledger::check(&ledger).chain;
+        let is_archivable = match chain.state {
+            LedgerState::Absent => false,
+            LedgerState::DamagedChain | LedgerState::Foreign => archive_damaged,
+            state => state.is_usable(),
+        };
+        if !is_archivable {
+            let message = if chain.state == LedgerState::Absent {
+                format!(
+                    "no ledger at {}; there is nothing to rotate",
+                    ledger.display()
+                )
+            } else {
+                format!(
+                    "the ledger at {} cannot be rotated ({}); {}",
+                    ledger.display(),
+                    chain.detail,
+                    scoped(&chain.next_step, ledger_flag(&ledger).as_deref())
+                )
+            };
+            return Err(CommandExit::error(exit::FAILURE, message));
+        }
+        Ok(Self {
+            ledger,
+            rows: chain.rows,
+            archive: None,
+            archive_damaged,
+        })
+    }
+
+    fn draw(&self, page: &mut Page) {
+        let rows = if self.archive_damaged {
+            format!("{} good rows counted", self.rows)
+        } else {
+            format!("{} rows verified, hash chain intact", self.rows)
+        };
+        let Some(archive) = &self.archive else {
+            page.change(
+                "Would archive the ledger and start a fresh one.",
+                vec![
+                    Row::path("File", &self.ledger),
+                    Row::new("Rows", &rows),
+                    Row::new("Budget", FRESH_BUDGET),
+                ],
+            );
+            return;
+        };
+        page.change(
+            "Archived the ledger.",
+            vec![
+                Row::path("File", archive),
+                Row::new("Rows", &rows),
+                Row::new("Budget", FRESH_BUDGET),
+                Row::new("Next", &next_write_message(&self.ledger)),
+            ],
+        );
+    }
+
+    fn to_json(&self) -> Value {
+        json!({
+            "dryRun": self.archive.is_none(),
+            "ledger": self.ledger.display().to_string(),
+            "archive": self.archive.as_ref().map(|archive| archive.display().to_string()),
+            "rows": self.rows,
+            "archiveDamaged": self.archive_damaged,
+        })
+    }
+}
+
 pub(crate) fn ledger_flag(path: &Path) -> Option<String> {
     let default = Settings::ledger_dir_only(Overrides::default())
         .ok()
         .map(|dir| ledger_file_path(&dir));
-    (default.as_deref() != Some(path)).then(|| format!("--ledger-file {}", shell_word(path)))
+    (default.as_deref() != Some(path)).then(|| format!("--ledger-file {}", path_word(path)))
 }
 
-fn shell_word(path: &Path) -> String {
-    let text = path.display().to_string();
-    let plain = !text.is_empty()
-        && text
-            .chars()
-            .all(|character| character.is_ascii_alphanumeric() || "/._-+:@%=,".contains(character));
-    if plain {
-        text
-    } else {
-        format!("'{}'", text.replace('\'', r"'\''"))
-    }
+fn path_word(path: &Path) -> String {
+    shell_word(&path.display().to_string())
 }
 
 pub(crate) fn scoped(step: &str, flag: Option<&str>) -> String {
@@ -102,48 +196,56 @@ pub(crate) fn scoped(step: &str, flag: Option<&str>) -> String {
         .join("`")
 }
 
-fn planned_lines(removed: &[PathBuf], planned: &[PathBuf]) -> Vec<String> {
-    removed
-        .iter()
-        .map(|path| format!("removed {}", path.display()))
-        .chain(
-            planned
-                .iter()
-                .map(|path| format!("would remove {}", path.display())),
-        )
-        .collect()
+fn draw_files(page: &mut Page, removed: &[PathBuf], planned: &[PathBuf], details: Vec<Row>) {
+    let (words, files) = if removed.is_empty() {
+        ("Would remove", planned)
+    } else {
+        ("Removed", removed)
+    };
+    let count = match files.len() {
+        1 => "1 file".to_owned(),
+        count => format!("{count} files"),
+    };
+    let rows = files.iter().map(|path| Row::path("File", path));
+    page.change(&format!("{words} {count}."), rows.chain(details).collect());
 }
 
-fn nothing_removed(how: &str) -> String {
-    format!("{NOTHING_REMOVED}{how} to remove the files listed above")
-}
-
-fn remove(dir: &Path, yes: bool) -> anyhow::Result<()> {
-    if !yes {
-        let planned = planned_removals(dir)?;
-        if planned.is_empty() {
-            emit(&format!("nothing to remove in {}", dir.display()))?;
-            return Ok(());
-        }
-        let printed = emit_lines(&planned_lines(&[], &planned));
-        return finish_after_print(
-            Err(CommandExit::usage(nothing_removed("pass --yes"))),
-            printed,
-        );
-    }
-    let (removed, failure) = ownserp_core::remove(dir);
-    let mut lines = planned_lines(&removed, &[]);
-    if removed.is_empty() && failure.is_none() {
-        lines.push(format!("nothing to remove in {}", dir.display()));
-    }
+fn remove(dir: &Path, yes: bool, json: bool, command: &str) -> anyhow::Result<()> {
+    let (removed, planned, failure) = if yes {
+        let (removed, failure) = ownserp_core::remove(dir);
+        (removed, Vec::new(), failure)
+    } else {
+        (Vec::new(), planned_removals(dir)?, None)
+    };
+    let value = json!({
+        "removed": displayed(&removed),
+        "wouldRemove": displayed(&planned),
+    });
+    let is_empty = removed.is_empty() && planned.is_empty();
+    let printed = if is_empty && failure.is_some() && !json {
+        Ok(())
+    } else {
+        print(json, &value, |page| {
+            if is_empty {
+                page.sentence(&format!("There is nothing to remove in {}.", dir.display()));
+            } else {
+                draw_files(page, &removed, &planned, Vec::new());
+            }
+        })
+    };
     let outcome = match failure {
         Some(error) => Err(anyhow::Error::from(error).context(format!(
             "removing the local ledger files stopped after {} of them; the lines above name what is already gone",
             removed.len()
         ))),
-        None => Ok(()),
+        None if planned.is_empty() => Ok(()),
+        None => Err(CommandExit::with_commands(
+            exit::USAGE,
+            NOTHING_REMOVED,
+            vec![command.to_owned()],
+        )),
     };
-    finish_after_print(outcome, emit_lines(&lines))
+    finish_after_print(outcome, printed)
 }
 
 fn planned_removals(dir: &Path) -> anyhow::Result<Vec<PathBuf>> {
@@ -153,48 +255,58 @@ fn planned_removals(dir: &Path) -> anyhow::Result<Vec<PathBuf>> {
 
 fn clear(ledger: &Path, flag: Option<&str>, json: bool, yes: bool) -> anyhow::Result<()> {
     let claims = Claims::inspect(ledger);
-    if !yes {
-        let planned = ownserp_core::reservation_files(ledger);
-        let (value, lines) = clear_report(ledger, &[], &planned, &claims);
-        let printed = print(json, &value, &lines);
-        let outcome = if planned.is_empty() {
-            Ok(())
-        } else {
-            Err(CommandExit::usage(scoped(
-                &nothing_removed("run `ownserp audit clear-reservations --yes`"),
-                flag,
-            )))
-        };
-        return finish_after_print(outcome, printed);
-    }
-    let removed = ownserp_core::clear_reservations(ledger)
-        .with_context(|| format!("clearing the reservation file beside {}", ledger.display()))?;
-    let (value, lines) = clear_report(ledger, &removed, &[], &claims);
-    print(json, &value, &lines)?;
-    Ok(())
+    let (removed, planned) = if yes {
+        let removed = ownserp_core::clear_reservations(ledger).with_context(|| {
+            format!("clearing the reservation file beside {}", ledger.display())
+        })?;
+        (removed, Vec::new())
+    } else {
+        (Vec::new(), ownserp_core::reservation_files(ledger))
+    };
+    let printed = print(json, &clear_json(&removed, &planned, &claims), |page| {
+        draw_clear(page, ledger, &removed, &planned, &claims);
+    });
+    let outcome = if planned.is_empty() {
+        Ok(())
+    } else {
+        let command = scoped("`ownserp audit clear-reservations --yes`", flag);
+        Err(CommandExit::with_commands(
+            exit::USAGE,
+            NOTHING_REMOVED,
+            commands_in(&command),
+        ))
+    };
+    finish_after_print(outcome, printed)
 }
 
-fn clear_report(
+fn draw_clear(
+    page: &mut Page,
     ledger: &Path,
     removed: &[PathBuf],
     planned: &[PathBuf],
     claims: &Claims,
-) -> (Value, Vec<String>) {
-    let mut lines = planned_lines(removed, planned);
-    let note = (!removed.is_empty()).then_some(REWRITE_NOTE);
-    if lines.is_empty() {
-        lines.push(format!("nothing to remove beside {}", ledger.display()));
-    } else {
-        lines.push(claims.line(removed.is_empty()));
+) {
+    if removed.is_empty() && planned.is_empty() {
+        page.sentence(&format!(
+            "There is nothing to remove beside {}.",
+            ledger.display()
+        ));
+        return;
     }
-    lines.extend(note.map(str::to_owned));
-    let value = json!({
+    let mut details = vec![Row::new("Claims", &claims.line(removed.is_empty()))];
+    if !removed.is_empty() {
+        details.push(Row::new("Next", &format!("{REWRITE_NOTE}.")));
+    }
+    draw_files(page, removed, planned, details);
+}
+
+fn clear_json(removed: &[PathBuf], planned: &[PathBuf], claims: &Claims) -> Value {
+    json!({
         "removed": displayed(removed),
         "wouldRemove": displayed(planned),
-        "note": note,
+        "note": (!removed.is_empty()).then_some(REWRITE_NOTE),
         "claims": claims.to_json(),
-    });
-    (value, lines)
+    })
 }
 
 #[derive(Debug)]
@@ -212,8 +324,8 @@ impl Claims {
         }
     }
 
-    fn line(&self, preview: bool) -> String {
-        let verb = if preview { "holds" } else { "held" };
+    fn line(&self, is_preview: bool) -> String {
+        let verb = if is_preview { "holds" } else { "held" };
         match &self.state {
             ReservationState::Healthy {
                 live_claims,
@@ -221,8 +333,11 @@ impl Claims {
                 expired_claims,
                 ..
             } => format!(
-                "the reservation file {verb} {live_claims} live claims ({live_credits} credits) and {expired_claims} expired claims ({} credits)",
-                self.expired_credits.unwrap_or(0)
+                "the reservation file {verb} {} ({}) and {} ({})",
+                plural(*live_claims, "live claim"),
+                plural(*live_credits, "credit"),
+                plural(*expired_claims, "expired claim"),
+                plural(self.expired_credits.unwrap_or(0), "credit")
             ),
             ReservationState::Damaged { reason, .. } => {
                 format!(
@@ -280,7 +395,7 @@ fn displayed(paths: &[PathBuf]) -> Vec<String> {
 enum Verification {
     Checked {
         path: PathBuf,
-        given: bool,
+        is_given: bool,
         flag: Option<String>,
         check: LedgerCheck,
     },
@@ -288,7 +403,7 @@ enum Verification {
 }
 
 fn verification(ledger_file: Option<PathBuf>, overrides: Overrides) -> Verification {
-    let given = ledger_file.is_some();
+    let is_given = ledger_file.is_some();
     let path = match ledger_file {
         Some(path) => path,
         None => match Settings::ledger_dir_only(overrides) {
@@ -300,7 +415,7 @@ fn verification(ledger_file: Option<PathBuf>, overrides: Overrides) -> Verificat
     let flag = ledger_flag(&path);
     Verification::Checked {
         path,
-        given,
+        is_given,
         flag,
         check,
     }
@@ -308,7 +423,7 @@ fn verification(ledger_file: Option<PathBuf>, overrides: Overrides) -> Verificat
 
 impl Verification {
     fn missing(&self) -> bool {
-        matches!(self, Self::Checked { given: true, check, .. } if check.chain.state == LedgerState::Absent)
+        matches!(self, Self::Checked { is_given: true, check, .. } if check.chain.state == LedgerState::Absent)
     }
 
     fn healthy(&self) -> bool {
@@ -325,58 +440,134 @@ impl Verification {
         }
     }
 
-    fn text_lines(&self) -> Vec<String> {
+    fn report(&self) -> Report {
+        let title = format!("ownserp {} audit verify", ownserp_core::VERSION);
         let (path, check) = match self {
             Self::Checked { path, check, .. } => (path, check),
             Self::Unresolved(error) => {
-                return vec![
-                    format!("the ledger directory could not be resolved: {error}"),
-                    format!("next step: {}", error.remedy()),
-                ];
+                return Report {
+                    title,
+                    sections: Vec::new(),
+                    not_run: vec!["hash chain".to_owned(), "reservations".to_owned()],
+                    not_run_reason: "the ledger directory could not be resolved".to_owned(),
+                    problems: vec![(Status::Failed, core_problem(error))],
+                    result: Status::Failed,
+                };
             }
         };
-        let mut lines = self.chain_lines(path, check);
-        lines.extend(
-            check
-                .chain
-                .abandoned_text()
-                .map(|text| scoped(&text, self.flag())),
-        );
-        lines.extend(reservation_lines(&check.reservations, self.flag()));
-        lines
+        let (chain, mut problems) = self.chain_check(path, check);
+        let (reservations, problem) = self.reservation_check(&check.reservations);
+        problems.extend(problem);
+        let result = if !self.healthy() {
+            Status::Failed
+        } else if problems.is_empty() {
+            Status::Ok
+        } else {
+            Status::Warning
+        };
+        Report {
+            title,
+            sections: vec![Section {
+                heading: "Ledger",
+                checks: vec![chain, reservations],
+                note: String::new(),
+            }],
+            not_run: Vec::new(),
+            not_run_reason: String::new(),
+            problems,
+            result,
+        }
     }
 
-    fn chain_lines(&self, path: &Path, check: &LedgerCheck) -> Vec<String> {
-        let inspection = &check.chain;
-        let next_step = scoped(&inspection.next_step, self.flag());
-        match inspection.state {
+    fn chain_check(&self, path: &Path, check: &LedgerCheck) -> (Check, Vec<(Status, Problem)>) {
+        let chain = &check.chain;
+        let place = path.display();
+        let (status, value) = match chain.state {
             LedgerState::Absent if self.missing() => {
-                vec![format!("no ledger at {}", path.display())]
+                (Status::Failed, format!("no ledger at {place}"))
             }
-            LedgerState::Absent => vec![format!("no ledger yet at {}", path.display())],
-            LedgerState::Healthy => vec![format!(
-                "ledger verified: {} rows, hash chain intact at {}",
-                inspection.rows,
-                path.display()
-            )],
-            state if state.is_usable() => vec![
-                format!(
-                    "ledger usable: {} complete rows at {}: {}",
-                    inspection.rows,
-                    path.display(),
-                    inspection.detail
-                ),
-                format!("next step: {next_step}"),
-            ],
-            _ => vec![
-                format!(
-                    "ledger check failed at {}: {}",
-                    path.display(),
-                    inspection.detail
-                ),
-                format!("next step: {next_step}"),
-            ],
+            LedgerState::Absent => (Status::Ok, format!("no ledger yet at {place}")),
+            LedgerState::Healthy => (
+                Status::Ok,
+                format!("{} rows, hash chain intact at {place}", chain.rows),
+            ),
+            state if state.is_usable() => (
+                Status::Warning,
+                format!("{} complete rows at {place}", chain.rows),
+            ),
+            _ => (Status::Failed, format!("not readable at {place}")),
+        };
+        let mut problems = Vec::new();
+        if self.missing() {
+            problems.push((
+                Status::Failed,
+                Problem {
+                    what: "the ledger file does not exist".to_owned(),
+                    file: place.to_string(),
+                    fix:
+                        "Check the --ledger-file path, or leave it out to use the ledger directory."
+                            .to_owned(),
+                    ..Problem::default()
+                },
+            ));
+        } else if status != Status::Ok {
+            let fix = scoped(&chain.next_step, self.flag());
+            problems.push((
+                status,
+                Problem {
+                    what: chain.detail.clone(),
+                    file: place.to_string(),
+                    commands: commands_in(&fix),
+                    fix,
+                    code: "ownserp.ledger_fault".to_owned(),
+                    ..Problem::default()
+                },
+            ));
         }
+        problems.extend(
+            chain
+                .abandoned_text()
+                .map(|text| (Status::Warning, problem_from(&scoped(&text, self.flag())))),
+        );
+        let check = Check {
+            status,
+            name: "hash chain".to_owned(),
+            value,
+        };
+        (check, problems)
+    }
+
+    fn reservation_check(&self, state: &ReservationState) -> (Check, Option<(Status, Problem)>) {
+        let status = if state.is_usable() {
+            Status::Ok
+        } else {
+            Status::Failed
+        };
+        let fix = scoped(state.next_step(), self.flag());
+        let problem = (!state.is_usable()).then(|| {
+            (
+                status,
+                Problem {
+                    what: "the reservation file check failed".to_owned(),
+                    causes: vec![state.detail()],
+                    commands: commands_in(&fix),
+                    fix,
+                    code: "ownserp.ledger_fault".to_owned(),
+                    ..Problem::default()
+                },
+            )
+        });
+        let value = match state {
+            ReservationState::Absent => "no process holds credits".to_owned(),
+            _ if state.is_usable() => state.detail(),
+            _ => "the file cannot be read".to_owned(),
+        };
+        let check = Check {
+            status,
+            name: "reservations".to_owned(),
+            value,
+        };
+        (check, problem)
     }
 
     fn to_json(&self) -> Value {
@@ -434,17 +625,6 @@ impl Verification {
     }
 }
 
-fn reservation_lines(state: &ReservationState, flag: Option<&str>) -> Vec<String> {
-    match state {
-        ReservationState::Absent => Vec::new(),
-        ReservationState::Damaged { .. } | ReservationState::Newer { .. } => vec![
-            format!("reservation file check failed: {}", state.detail()),
-            format!("next step: {}", scoped(state.next_step(), flag)),
-        ],
-        _ => vec![format!("reservation file: {}", state.detail())],
-    }
-}
-
 fn reservation_json(state: &ReservationState, flag: Option<&str>) -> Value {
     json!({
         "state": state.as_str(),
@@ -464,7 +644,7 @@ fn resolve(ledger_file: Option<PathBuf>, overrides: Overrides) -> anyhow::Result
 
 fn next_write_message(path: &Path) -> String {
     format!(
-        "the next write starts a fresh chain at {}; a running server on Linux or macOS picks it up on that write, and on Windows it needs a restart. The session budget counts per ledger chain, so the fresh chain starts the budget at zero",
+        "the next write starts a fresh chain at {}. A running server on Linux or macOS picks it up on that write, and on Windows it needs a restart.",
         path.display()
     )
 }
@@ -472,7 +652,7 @@ fn next_write_message(path: &Path) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::cli::{AuditAction, AuditArgs, PathArgs};
+    use crate::output::fixtures::{at_both_widths, drawn};
     use crate::scratch::scratch_folder;
     use ownserp_core::{CallRecord, Ledger};
 
@@ -492,8 +672,16 @@ mod tests {
                 ledger_file: Some(ledger_file),
                 paths: PathArgs::default(),
                 archive_damaged: false,
+                dry_run: false,
+                json: false,
             },
         }
+    }
+
+    const REMOVE: &str = "ownserp audit remove --yes";
+
+    fn text_of(outcome: &Verification) -> String {
+        drawn(None, |page| page.report(&outcome.report()))
     }
 
     fn record() -> CallRecord {
@@ -535,10 +723,7 @@ mod tests {
         assert!(message.contains("next write"));
         assert!(!message.contains("next start"));
         assert!(message.contains("Windows it needs a restart"), "{message}");
-        assert!(
-            message.contains("budget counts per ledger chain"),
-            "{message}"
-        );
+        assert!(FRESH_BUDGET.contains("starts the budget at zero"));
     }
 
     #[test]
@@ -554,7 +739,7 @@ mod tests {
         assert!(planned.contains(&ledger), "{planned:?}");
         assert!(planned.contains(&archive), "{planned:?}");
         assert!(!planned.contains(&unrelated), "{planned:?}");
-        let refused = remove(&dir, false).expect_err("needs --yes");
+        let refused = remove(&dir, false, false, REMOVE).expect_err("needs --yes");
         assert_eq!(
             refused.downcast_ref::<CommandExit>().map(|exit| exit.code),
             Some(exit::USAGE)
@@ -562,7 +747,7 @@ mod tests {
         assert!(ledger.exists() && archive.exists());
         std::fs::remove_dir_all(&dir).expect("remove the folder");
         assert!(planned_removals(&dir).expect("missing folder").is_empty());
-        assert!(remove(&dir, false).is_ok());
+        assert!(remove(&dir, false, false, REMOVE).is_ok());
     }
 
     #[cfg(unix)]
@@ -572,11 +757,11 @@ mod tests {
         let dir = scratch_folder("audit", "unreadable");
         std::fs::write(dir.join("calls.jsonl"), "x\n").expect("seed");
         std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o000)).expect("chmod");
-        let readable_anyway = std::fs::read_dir(&dir).is_ok();
+        let is_readable_anyway = std::fs::read_dir(&dir).is_ok();
         let outcome = planned_removals(&dir);
-        let refused = remove(&dir, false);
+        let refused = remove(&dir, false, false, REMOVE);
         std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).expect("chmod");
-        if readable_anyway {
+        if is_readable_anyway {
             return;
         }
         let error = outcome.expect_err("unreadable");
@@ -631,7 +816,7 @@ mod tests {
             dir.join("ledger").join("ownserp-missing.jsonl"),
         ] {
             let outcome = verification(Some(path.clone()), Overrides::default());
-            let text = outcome.text_lines().join("\n");
+            let text = text_of(&outcome);
             assert!(text.contains(&path.display().to_string()), "{text}");
             let value = outcome.to_json();
             assert_eq!(value["verified"], false);
@@ -667,9 +852,9 @@ mod tests {
             matches!(outcome, Verification::Unresolved(_)),
             "{outcome:?}"
         );
-        let text = outcome.text_lines().join("\n");
+        let text = text_of(&outcome);
         assert!(text.contains("could not be resolved"), "{text}");
-        assert!(text.contains("next step: "), "{text}");
+        assert!(text.contains("     fix: "), "{text}");
         let value = outcome.to_json();
         assert_eq!(value["verified"], false);
         assert!(value["path"].is_null(), "{value}");
@@ -689,8 +874,11 @@ mod tests {
         }
         std::fs::write(dir.join("calls.reservations.jsonl"), "{not a record}\n").expect("damage");
         let outcome = verification(Some(path.clone()), Overrides::default());
-        let text = outcome.text_lines().join("\n");
-        assert!(text.contains("ledger verified: 1 rows"), "{text}");
+        let text = text_of(&outcome);
+        assert!(
+            text.contains("  ok       hash chain    1 rows, hash chain intact"),
+            "{text}"
+        );
         assert!(text.contains("reservation file check failed"), "{text}");
         assert!(text.contains("ownserp audit clear-reservations"), "{text}");
         let value = outcome.to_json();
@@ -750,17 +938,17 @@ mod tests {
         .expect("plant claims");
         let claims = Claims::inspect(&path);
         let planned = ownserp_core::reservation_files(&path);
-        let (preview, lines) = clear_report(&path, &[], &planned, &claims);
-        let text = lines.join("\n");
-        assert!(text.contains("would remove"), "{text}");
+        let preview = clear_json(&[], &planned, &claims);
+        let text = drawn(None, |page| draw_clear(page, &path, &[], &planned, &claims));
+        assert!(text.starts_with("Would remove 1 file.\n"), "{text}");
         assert!(
-            text.contains("1 live claims (4 credits) and 1 expired claims (6 credits)"),
+            text.contains("1 live claim (4 credits) and 1 expired claim (6 credits)"),
             "{text}"
         );
         assert_eq!(preview["claims"]["expiredCredits"], 6);
         assert_eq!(preview["claims"]["liveCredits"], 4);
         assert!(preview["note"].is_null());
-        let (done, _) = clear_report(&path, &planned, &[], &claims);
+        let done = clear_json(&planned, &[], &claims);
         let keys = |value: &Value| {
             value
                 .as_object()
@@ -773,17 +961,67 @@ mod tests {
         let flag = ledger_flag(&path);
         assert!(flag.is_some(), "a scratch ledger is not the default one");
         let refused = clear(&path, flag.as_deref(), true, false).expect_err("needs --yes");
-        let message = refused
-            .downcast_ref::<CommandExit>()
-            .and_then(|exit| exit.message.clone())
-            .unwrap_or_default();
-        assert!(
-            message.contains(&format!(
-                "`ownserp audit clear-reservations --yes --ledger-file {}`",
-                shell_word(&path)
-            )),
-            "{message}"
+        assert_eq!(
+            crate::output::problem_of(&refused).commands,
+            [format!(
+                "ownserp audit clear-reservations --yes --ledger-file {}",
+                path_word(&path)
+            )]
         );
+    }
+
+    #[test]
+    fn a_rotation_preview_changes_nothing_and_names_the_budget() {
+        let dir = scratch_folder("audit", "rotate-preview");
+        let path = dir.join("calls.jsonl");
+        assert_eq!(
+            exit_code_of(&Rotation::planned(path.clone(), false).expect_err("no ledger")),
+            Some(exit::FAILURE)
+        );
+        {
+            let ledger = Ledger::open(&path).expect("ledger");
+            ledger.append(record()).expect("append");
+        }
+        let planned = Rotation::planned(path.clone(), false).expect("a plan");
+        assert!(path.exists());
+        assert_eq!(planned.to_json()["dryRun"], true);
+        assert_eq!(planned.to_json()["rows"], 1);
+        assert!(planned.to_json()["archive"].is_null());
+        std::fs::write(&path, "{not a ledger row}\n").expect("damage");
+        let refused = Rotation::planned(path.clone(), false).expect_err("damaged");
+        assert!(
+            refused.to_string().contains("cannot be rotated"),
+            "{refused}"
+        );
+    }
+
+    #[test]
+    fn the_change_commands_have_their_pages() {
+        let ledger = PathBuf::from("/data/ledger/calls.jsonl");
+        let rotation = |archive: Option<&str>| Rotation {
+            ledger: ledger.clone(),
+            rows: 12,
+            archive: archive.map(PathBuf::from),
+            archive_damaged: false,
+        };
+        let board = [PathBuf::from("/data/ledger/calls.reservations.jsonl")];
+        let claims = Claims {
+            state: ReservationState::Healthy {
+                live_claims: 1,
+                live_credits: 4,
+                expired_claims: 1,
+                soonest_expiry_secs: Some(300),
+            },
+            expired_credits: Some(6),
+        };
+        let shown = [
+            at_both_widths(|page| rotation(None).draw(page)),
+            at_both_widths(|page| rotation(Some("/data/ledger/calls-1.jsonl")).draw(page)),
+            at_both_widths(|page| draw_clear(page, &ledger, &[], &board, &claims)),
+            at_both_widths(|page| draw_clear(page, &ledger, &board, &[], &claims)),
+            at_both_widths(|page| draw_clear(page, &ledger, &[], &[], &claims)),
+        ];
+        insta::assert_snapshot!("audit-changes", shown.join("\n"));
     }
 
     #[test]
@@ -800,15 +1038,15 @@ mod tests {
             "Run `ownserp audit verify`."
         );
         assert_eq!(
-            shell_word(Path::new("/a b/it's.jsonl")),
+            path_word(Path::new("/a b/it's.jsonl")),
             r"'/a b/it'\''s.jsonl'"
         );
         let dir = scratch_folder("audit", "scoped-next-step");
         let path = dir.join("calls.jsonl");
         std::fs::write(&path, "{not a ledger row}\n").expect("write");
         let outcome = verification(Some(path.clone()), Overrides::default());
-        let expected = format!("--ledger-file {}", shell_word(&path));
-        let text = outcome.text_lines().join("\n");
+        let expected = format!("--ledger-file {}", path_word(&path));
+        let text = text_of(&outcome);
         assert!(
             text.contains(&format!("--archive-damaged {expected}`")),
             "{text}"
@@ -858,15 +1096,15 @@ mod tests {
                 let doctor = crate::doctor::ledger_findings(&path, &check, None);
                 let audit = Verification::Checked {
                     path: path.clone(),
-                    given: false,
+                    is_given: false,
                     flag: None,
                     check,
                 };
                 let case = format!("{state} {}", board.as_str());
                 assert_eq!(audit.healthy(), doctor.problems.is_empty(), "{case}");
-                let text = audit.text_lines().join("\n");
+                let text = text_of(&audit);
                 if !audit.healthy() {
-                    assert!(text.contains("next step: "), "{case}: {text}");
+                    assert!(text.contains("     fix: "), "{case}: {text}");
                     assert!(!audit.error_json()["nextStep"].is_null(), "{case}");
                 }
             }
@@ -882,7 +1120,7 @@ mod tests {
             ledger.append(record()).expect("append");
         }
         let clean = verification(Some(path.clone()), Overrides::default());
-        assert!(!clean.text_lines().join("\n").contains("abandoned rows"));
+        assert!(!text_of(&clean).contains("abandoned rows"));
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .expect("clock")
@@ -907,8 +1145,11 @@ mod tests {
             );
         }
         let outcome = verification(Some(path), Overrides::default());
-        let text = outcome.text_lines().join("\n");
-        assert!(text.contains("ledger verified: 2 rows"), "{text}");
+        let text = text_of(&outcome);
+        assert!(
+            text.contains("  ok       hash chain    2 rows, hash chain intact"),
+            "{text}"
+        );
         assert!(text.contains("1 abandoned rows hold 6 credits"), "{text}");
         assert!(
             text.contains("`ownserp audit rotate --ledger-file "),
@@ -923,7 +1164,7 @@ mod tests {
         let key = dir.join("args.key");
         std::fs::write(&key, [7_u8; 32]).expect("seed key");
         std::fs::create_dir_all(dir.join("calls-1.jsonl").join("inner")).expect("blocking folder");
-        let error = remove(&dir, true).expect_err("partial");
+        let error = remove(&dir, true, false, REMOVE).expect_err("partial");
         let message = format!("{error:#}");
         assert!(message.contains("stopped after 1 of them"), "{message}");
         assert!(message.contains("calls-1.jsonl"), "{message}");

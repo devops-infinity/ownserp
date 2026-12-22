@@ -3,7 +3,7 @@ use std::time::SystemTime;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct FileStamp {
-    modified: Option<SystemTime>,
+    modified_at: Option<SystemTime>,
     length: u64,
     #[cfg(unix)]
     identity: (u64, u64, i64, i64),
@@ -36,7 +36,7 @@ pub(crate) fn stamp_of(path: &Path) -> std::io::Result<Option<FileStamp>> {
 fn stamp_from(metadata: &std::fs::Metadata) -> FileStamp {
     use std::os::unix::fs::MetadataExt;
     FileStamp {
-        modified: metadata.modified().ok(),
+        modified_at: metadata.modified().ok(),
         length: metadata.len(),
         identity: (
             metadata.dev(),
@@ -51,7 +51,7 @@ fn stamp_from(metadata: &std::fs::Metadata) -> FileStamp {
 #[cfg(not(unix))]
 fn stamp_from(metadata: &std::fs::Metadata) -> FileStamp {
     FileStamp {
-        modified: metadata.modified().ok(),
+        modified_at: metadata.modified().ok(),
         length: metadata.len(),
     }
 }

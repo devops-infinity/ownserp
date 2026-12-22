@@ -1,16 +1,26 @@
 use std::ffi::OsString;
+use std::io::IsTerminal;
 use std::path::PathBuf;
 
 use clap::builder::{PossibleValuesParser, TypedValueParser};
 use clap::error::ErrorKind;
-use clap::{ArgMatches, Args, CommandFactory, FromArgMatches, Parser, Subcommand};
+use clap::{
+    ArgAction, ArgMatches, Args, CommandFactory, FromArgMatches, Parser, Subcommand, ValueHint,
+};
 use ownserp_core::{EvalThresholds, Overrides, PackTier};
 
-use crate::help_text::{JSON_HELP, LEDGER_DIR_HELP, PROFILE_HELP};
+use crate::guide::{HELP_PAGES, VARIABLES};
+use crate::help_text::{
+    BEARER_FILE_HELP, FILES, JSON_HELP, LEDGER_DIR_HELP, OUTPUT, PROFILE_HELP, TOKEN_STORE_HELP,
+    TOKEN_STORE_LONG_HELP,
+};
+use crate::ui::{self, ColorWhen, GLOBAL_OPTIONS, Problem, Stream};
 
-const LEDGER_FILE_HELP: &str = "Ledger file, defaulting to calls.jsonl in the ledger directory";
-const YES_HELP: &str = "Confirm the removal; without this flag nothing is removed";
-const TOKEN_STORE_HELP: &str = "Token store file, defaulting to tokens.json in the config directory; OWNSERP_TOKEN_STORE and the token_store profile key set the same";
+const LEDGER_FILE_HELP: &str = "Ledger file to work on";
+const LEDGER_FILE_LONG_HELP: &str =
+    "Ledger file to work on. Without it, calls.jsonl in the ledger folder counts.";
+const YES_HELP: &str = "Do it; without this nothing is removed";
+const USAGE_CODE: &str = "ownserp.bad_request";
 
 #[derive(Debug, Parser)]
 #[command(
@@ -18,11 +28,13 @@ const TOKEN_STORE_HELP: &str = "Token store file, defaulting to tokens.json in t
     display_name = "OwnSERP",
     version,
     propagate_version = true,
-    about = "OwnSERP, an MCP server and REST API for the Serper.dev search API",
-    long_about = "OwnSERP exposes the Serper.dev search endpoints as MCP tools over stdio or Streamable HTTP, and as a REST API on the same HTTP server, with per-call credit accounting. Every MCP tool also runs as a command, listed first below, for example ownserp search \"rust async\"; run ownserp <tool> --help for its flags."
+    disable_help_flag = true,
+    disable_version_flag = true,
+    about = "Google results and page text through Serper.dev, for AI clients and the shell",
+    long_about = "OwnSERP serves the Serper.dev search API as MCP tools over stdio or Streamable HTTP, and as a REST API on the same HTTP server, with per-call credit accounting.\n\nEvery MCP tool also runs as a command, for example ownserp search \"rust async\". On a terminal it prints a page to read, and in a pipe or with --json it prints the JSON result."
 )]
 pub(crate) struct Cli {
-    #[command(flatten, next_help_heading = "Global options")]
+    #[command(flatten)]
     pub(crate) global_args: GlobalArgs,
     #[command(subcommand)]
     pub(crate) command: Command,
@@ -44,29 +56,40 @@ impl Invocation {
             Self::Tool { global_args, .. } => global_args,
         }
     }
+
+    pub(crate) const fn is_server(&self) -> bool {
+        matches!(
+            self,
+            Self::Builtin(Cli {
+                command: Command::Serve(_),
+                ..
+            })
+        )
+    }
 }
 
-pub(crate) fn command() -> anyhow::Result<clap::Command> {
-    let mut command = Cli::command();
-    let builtin_names: Vec<String> = command
-        .get_subcommands()
-        .map(|subcommand| subcommand.get_name().to_owned())
-        .collect();
-    for (position, name) in builtin_names.iter().enumerate() {
-        command =
-            command.mut_subcommand(name, |subcommand| subcommand.display_order(100 + position));
-    }
-    for (position, entry) in crate::tool::catalog()?.iter().enumerate() {
-        command = command.subcommand(crate::tool::tool_command(entry).display_order(position));
-    }
-    Ok(command)
+fn plain_command() -> anyhow::Result<clap::Command> {
+    crate::tool::catalog()?
+        .iter()
+        .map(crate::tool::tool_command)
+        .try_fold(Cli::command(), |command, tool| Ok(command.subcommand(tool)))
+}
+
+pub(crate) fn command(width: Option<usize>) -> anyhow::Result<clap::Command> {
+    Ok(ui::lay_out_help(
+        plain_command()?.version(crate::build_info::version_line()),
+        HELP_PAGES,
+        VARIABLES,
+        &crate::man::exit_code_help(),
+        width,
+    ))
 }
 
 fn subcommand_word(words: &[OsString]) -> Option<&str> {
     let mut rest = words.iter().skip(1);
     while let Some(word) = rest.next() {
         let word = word.to_str()?;
-        if word == "--log-level" {
+        if matches!(word, "--log-level" | "--color") {
             let _ = rest.next();
         } else if !word.starts_with('-') {
             return Some(word);
@@ -92,45 +115,81 @@ fn is_tool_refusal(error: &clap::Error, words: &[OsString]) -> bool {
         && subcommand_word(words).is_some_and(crate::tool::is_tool)
 }
 
+fn asks_for_json(words: &[OsString]) -> bool {
+    words
+        .iter()
+        .take_while(|word| *word != "--")
+        .any(|word| word == "--json")
+}
+
+fn usage_problem(error: &clap::Error) -> Problem {
+    ui::usage_problem(error, USAGE_CODE)
+}
+
+fn stop(error: &clap::Error) -> ! {
+    let is_help = matches!(
+        error.kind(),
+        ErrorKind::DisplayHelp
+            | ErrorKind::DisplayVersion
+            | ErrorKind::DisplayHelpOnMissingArgumentOrSubcommand
+    );
+    if is_help {
+        let _ = ui::show_help(error);
+    } else {
+        crate::output::tell(|page| page.error(&usage_problem(error)));
+    }
+    std::process::exit(error.exit_code())
+}
+
 pub(crate) fn parse() -> anyhow::Result<Invocation> {
     let words: Vec<OsString> = std::env::args_os().collect();
-    let matches = match command()?.try_get_matches_from(&words) {
+    let requested = ui::requested_color(&words);
+    ui::choose_color(requested, |name| std::env::var(name).ok()).write_global();
+    let matches = match command(ui::width(Stream::Stdout))?.try_get_matches_from(&words) {
         Ok(matches) => matches,
         Err(error) if is_tool_refusal(&error, &words) => {
-            return Err(crate::tool::refusal(&clap_message(&error)));
+            let wants_json = asks_for_json(&words) || !std::io::stderr().is_terminal();
+            return Err(if wants_json {
+                crate::tool::refusal(&clap_message(&error))
+            } else {
+                crate::tool::shown_refusal(&usage_problem(&error))
+            });
         }
-        Err(error) => error.exit(),
+        Err(error) => stop(&error),
     };
     if let Some((name, subcommand)) = matches.subcommand()
         && crate::tool::is_tool(name)
     {
         return Ok(Invocation::Tool {
             global_args: GlobalArgs::from_arg_matches(&matches)
-                .unwrap_or_else(|error| error.exit()),
+                .unwrap_or_else(|error| stop(&error)),
             name: name.to_owned(),
             matches: subcommand.clone(),
         });
     }
     Ok(Invocation::Builtin(
-        Cli::from_arg_matches(&matches).unwrap_or_else(|error| error.exit()),
+        Cli::from_arg_matches(&matches).unwrap_or_else(|error| stop(&error)),
     ))
 }
 
 #[derive(Debug, Clone, Args)]
+#[command(next_help_heading = GLOBAL_OPTIONS)]
 pub(crate) struct GlobalArgs {
     #[arg(
         short = 'v',
         long = "verbose",
         global = true,
         conflicts_with = "quiet",
-        help = "Log at debug level on standard error; RUST_LOG still wins"
+        help = "More log detail on stderr",
+        long_help = "Log at debug level on stderr. RUST_LOG still wins."
     )]
     pub(crate) verbose: bool,
     #[arg(
         short = 'q',
         long = "quiet",
         global = true,
-        help = "Log only errors on standard error; RUST_LOG still wins"
+        help = "Log errors only",
+        long_help = "Log only errors on stderr. RUST_LOG still wins."
     )]
     pub(crate) quiet: bool,
     #[arg(
@@ -139,9 +198,37 @@ pub(crate) struct GlobalArgs {
         value_enum,
         value_name = "LEVEL",
         conflicts_with_all = ["verbose", "quiet"],
-        help = "Log at this level and above on standard error; RUST_LOG still wins"
+        help = "error, warn, info, debug, or trace",
+        long_help = "Log at this level and above on stderr. Without it, serve logs at info and every other command at warn. RUST_LOG still wins."
     )]
     pub(crate) log_level: Option<LogLevel>,
+    #[arg(
+        long,
+        global = true,
+        value_enum,
+        value_name = "WHEN",
+        default_value_t = ColorWhen::Auto,
+        help = "auto, always, or never (default: auto)",
+        long_help = "When to color the output, also this help. auto follows NO_COLOR, then CLICOLOR_FORCE, then the terminal."
+    )]
+    pub(crate) color: ColorWhen,
+    #[arg(
+        short = 'h',
+        long,
+        global = true,
+        action = ArgAction::Help,
+        help = "Print this summary, or the full text with --help",
+        long_help = "Print the full text, or a summary with -h."
+    )]
+    pub(crate) help: Option<bool>,
+    #[arg(
+        short = 'V',
+        long,
+        global = true,
+        action = ArgAction::Version,
+        help = "Print the version line"
+    )]
+    pub(crate) version: Option<bool>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
@@ -166,87 +253,97 @@ impl LogLevel {
 }
 
 impl GlobalArgs {
-    pub(crate) const fn default_filter(&self) -> &'static str {
+    pub(crate) const fn default_filter(&self, is_server: bool) -> &'static str {
         match (self.log_level, self.verbose, self.quiet) {
             (Some(level), _, _) => level.directive(),
             (None, true, _) => "debug",
             (None, false, true) => "error",
-            (None, false, false) => "info",
+            (None, false, false) if is_server => "info",
+            (None, false, false) => "warn",
         }
     }
 }
 
 #[derive(Debug, Subcommand)]
 pub(crate) enum Command {
-    #[command(about = "Serve the MCP tools over stdio, or over Streamable HTTP with --http")]
+    #[command(
+        about = "Serve the tools to AI clients over stdio or HTTP",
+        long_about = "Serve the MCP tools over stdio, or over Streamable HTTP with --http, which also serves the REST API."
+    )]
     Serve(ServeArgs),
     #[command(
-        about = "List every enabled tool with its flags, value types, REST route, price, and input schema"
+        about = "List the tools with their prices",
+        long_about = "List every enabled tool with its price and purpose. --json adds the arguments, the REST route, and the input schema of each one."
     )]
     Tools(crate::tool::ToolsArgs),
     #[command(
-        about = "Score search quality against a golden file of queries and expected results",
-        long_about = "Score search quality against a golden file of queries and expected results. Every case is a paid call that is reserved against the budget and written to the ledger like a tool command. The command refuses to start when the credits the cases plan pass --max-credits, and exits 1 when a threshold is missed."
+        about = "Score search quality against a golden file",
+        long_about = "Score search quality against a golden file of queries and expected results. Every case is a paid call that is reserved against the budget and written to the ledger like a tool command. The command refuses to start when the credits the cases plan pass --max-credits. It exits 1 when a threshold is missed, and with the code of the first failed case when a case failed."
     )]
     Eval(EvalArgs),
     #[command(
-        about = "Print every resolved setting with its source, list every problem, and probe the Serper API"
+        about = "Check the settings, the key, the ledger, and the skill",
+        long_about = "Check the settings, the API key and its balance, the ledger, the tokens, the agent skill, and the passage model, and name the fix for each problem. ownserp config show prints the value of every setting."
     )]
     Doctor(DoctorArgs),
-    #[command(about = "Store, show, or remove the Serper API key")]
+    #[command(about = "Show the settings, or store the API key")]
     Config(ConfigArgs),
-    #[command(about = "Verify, rotate, or remove the call ledger, or clear its reservation file")]
+    #[command(about = "Verify, rotate, or remove the call ledger")]
     Audit(AuditArgs),
     #[command(
-        about = "Create, list, revoke, or remove the bearer tokens that serve --http accepts",
+        about = "Manage the bearer tokens of serve --http",
         long_about = "Create, list, revoke, or remove the bearer tokens that serve --http accepts. The store keeps only a SHA-256 hash of each token, so create prints the token once and never again. A running server reads the store again within about one second, so a new or revoked token takes effect without a restart."
     )]
     Token(TokenArgs),
-    #[command(about = "Check the latest release and print the command that upgrades this install")]
+    #[command(
+        about = "Check for a newer release",
+        long_about = "Check for a newer release and print the command that upgrades this install. It never upgrades itself."
+    )]
     Update {
-        #[arg(long, help = JSON_HELP)]
+        #[arg(long, help_heading = OUTPUT, help = JSON_HELP)]
         json: bool,
     },
-    #[command(
-        about = "Print shell completions for a supported shell",
-        after_help = "Where each shell reads the output:
-  bash        ownserp completions bash > ~/.local/share/bash-completion/completions/ownserp
-  zsh         ownserp completions zsh > ~/.zfunc/_ownserp (the folder must be on fpath before compinit runs)
-  fish        ownserp completions fish > ~/.config/fish/completions/ownserp.fish
-  powershell  ownserp completions powershell >> $PROFILE
-  elvish      ownserp completions elvish >> ~/.config/elvish/rc.elv"
-    )]
+    #[command(about = "Write a shell completion script to stdout")]
     Completions {
-        #[arg(value_enum, help = "Shell to generate completions for")]
+        #[arg(
+            value_enum,
+            value_name = "SHELL",
+            help = "bash, elvish, fish, powershell, or zsh",
+            long_help = "Shell to write the script for."
+        )]
         shell: clap_complete::Shell,
     },
-    #[command(
-        about = "Print the manual page, or the page of one command, such as ownserp man audit verify"
-    )]
+    #[command(about = "Write the manual page to stdout")]
     Man {
         #[arg(
             value_name = "COMMAND",
-            help = "Command whose page to print; give a nested command as separate words"
+            help = "Command to write the page for",
+            long_help = "Write the page of one command instead of the whole tool. Give a nested command as separate words, as in audit verify."
         )]
         command: Vec<String>,
     },
-    #[command(about = "Print or install the built-in agent skill file")]
+    #[command(about = "Print the agent skill, or install it for AI clients")]
     Skill(crate::skill::SkillArgs),
-    #[command(about = "Write a CycloneDX bill of materials for this workspace from Cargo.lock")]
+    #[command(about = "Write a CycloneDX bill of materials from Cargo.lock")]
     Sbom(crate::sbom::SbomArgs),
-    #[command(about = "Print the MCP server entry for a client, in that client's config format")]
+    #[command(
+        about = "Print or write the server entry of an AI client",
+        long_about = "Print the MCP server entry for a client, in that client's config format, or add it to the config file with --write."
+    )]
     McpConfig(crate::mcp_config::McpConfigArgs),
     #[command(
-        about = "Download or check the local passage model that research uses to pick passages"
+        about = "Download or check the model that research uses",
+        long_about = "Download or check the local passage model that research uses to pick passages."
     )]
     PassageModel(crate::passage_model::PassageModelArgs),
 }
 
 #[derive(Debug, Default, Args)]
+#[command(next_help_heading = FILES)]
 pub(crate) struct PathArgs {
-    #[arg(long, value_name = "PATH", help = PROFILE_HELP)]
+    #[arg(long, value_name = "PATH", value_hint = ValueHint::FilePath, help = PROFILE_HELP)]
     pub(crate) profile: Option<PathBuf>,
-    #[arg(long, value_name = "DIR", help = LEDGER_DIR_HELP)]
+    #[arg(long, value_name = "DIR", value_hint = ValueHint::DirPath, help = LEDGER_DIR_HELP)]
     pub(crate) ledger_dir: Option<PathBuf>,
 }
 
@@ -268,57 +365,74 @@ fn parse_rate(raw: &str) -> Result<f64, String> {
     }
 }
 
+const THRESHOLDS: &str = "Thresholds";
+
 #[derive(Debug, Args)]
 pub(crate) struct EvalArgs {
     #[arg(
         long = "file",
         value_name = "PATH",
-        help = "Golden file: a JSON array of cases, each with a query and expectUrls or expectHosts"
+        value_hint = ValueHint::FilePath,
+        help_heading = "Cases and money",
+        help = "Golden file: a JSON array of cases",
+        long_help = "Golden file: a JSON array of cases, each with a query and expectUrls or expectHosts."
     )]
     pub(crate) file: PathBuf,
     #[arg(
         long = "max-credits",
         value_name = "CREDITS",
-        help = "Refuse to start when the cases plan to spend more than this many credits"
+        help_heading = "Cases and money",
+        help = "Refuse to start above this many credits",
+        long_help = "Refuse to start when the cases plan to spend more than this many credits."
     )]
     pub(crate) max_credits: u64,
     #[arg(
         long = "min-hit-rate",
         value_name = "RATE",
         value_parser = parse_rate,
-        help = "Exit 1 when the hit rate is below this, from 0 to 1"
+        help_heading = THRESHOLDS,
+        help = "Lowest hit rate, from 0 to 1",
+        long_help = "Exit 1 when the hit rate is below this, from 0 to 1."
     )]
     pub(crate) min_hit_rate: Option<f64>,
     #[arg(
         long = "min-recall",
         value_name = "RATE",
         value_parser = parse_rate,
-        help = "Exit 1 when the mean recall is below this, from 0 to 1"
+        help_heading = THRESHOLDS,
+        help = "Lowest mean recall, from 0 to 1",
+        long_help = "Exit 1 when the mean recall is below this, from 0 to 1."
     )]
     pub(crate) min_recall: Option<f64>,
     #[arg(
         long = "min-reciprocal-rank",
         value_name = "RATE",
         value_parser = parse_rate,
-        help = "Exit 1 when the mean reciprocal rank is below this, from 0 to 1"
+        help_heading = THRESHOLDS,
+        help = "Lowest mean reciprocal rank",
+        long_help = "Exit 1 when the mean reciprocal rank is below this, from 0 to 1."
     )]
     pub(crate) min_reciprocal_rank: Option<f64>,
     #[arg(
         long = "min-freshness",
         value_name = "RATE",
         value_parser = parse_rate,
-        help = "Exit 1 when the mean share of dated results within maxAgeDays is below this, from 0 to 1"
+        help_heading = THRESHOLDS,
+        help = "Lowest share of fresh results",
+        long_help = "Exit 1 when the mean share of dated results within maxAgeDays is below this, from 0 to 1."
     )]
     pub(crate) min_freshness: Option<f64>,
     #[arg(
         long = "max-p95-ms",
         value_name = "MS",
-        help = "Exit 1 when the 95th percentile call latency passes this many milliseconds"
+        help_heading = THRESHOLDS,
+        help = "Highest 95th percentile latency",
+        long_help = "Exit 1 when the 95th percentile call latency passes this many milliseconds."
     )]
     pub(crate) max_p95_ms: Option<u64>,
     #[command(flatten)]
     pub(crate) paths: PathArgs,
-    #[arg(long, help = JSON_HELP)]
+    #[arg(long, help_heading = OUTPUT, help = JSON_HELP)]
     pub(crate) json: bool,
 }
 
@@ -334,69 +448,101 @@ impl EvalArgs {
     }
 }
 
+const TRANSPORT: &str = "Transport";
+const ACCESS: &str = "Access";
+const TOOLS_AND_MONEY: &str = "Tools and money";
+
 #[derive(Debug, Args)]
 #[cfg_attr(test, derive(Default))]
 pub(crate) struct ServeArgs {
     #[arg(
         long,
+        help_heading = TRANSPORT,
         help = "Serve Streamable HTTP instead of stdio",
+        long_help = "Serve Streamable HTTP and the REST API instead of stdio.",
         conflicts_with = "no_http"
     )]
     pub(crate) http: bool,
     #[arg(
         long = "no-http",
-        help = "Serve over stdio even when the profile sets http = true"
+        help_heading = TRANSPORT,
+        help = "Serve over stdio",
+        long_help = "Serve over stdio even when the profile sets http = true."
     )]
     pub(crate) no_http: bool,
-    #[arg(long, help = "Bind address for HTTP mode, for example 127.0.0.1:8777")]
+    #[arg(
+        long,
+        value_name = "ADDR",
+        help_heading = TRANSPORT,
+        help = "Address to bind, such as 127.0.0.1:8777",
+        long_help = "Address to bind with --http, such as 127.0.0.1:8777, which is the default."
+    )]
     pub(crate) bind: Option<String>,
     #[command(flatten)]
     pub(crate) paths: PathArgs,
     #[arg(
         long,
         ignore_case = true,
+        value_name = "PACK",
         value_parser = PossibleValuesParser::new(PACK_NAMES).try_map(|name: String| parse_pack(&name)),
-        help = "Credit pack tier for dollar figures"
+        help_heading = TOOLS_AND_MONEY,
+        help = "Credit pack for the dollar figures"
     )]
     pub(crate) pack: Option<PackTier>,
     #[arg(
         long = "cache-ttl",
         value_name = "SECONDS",
-        help = "Enable the response cache for this many seconds"
+        help_heading = TOOLS_AND_MONEY,
+        help = "Keep answers in memory this long"
     )]
     pub(crate) cache_ttl_secs: Option<u64>,
     #[arg(
         long,
-        help = "Enable the batch search tool",
+        help_heading = TOOLS_AND_MONEY,
+        help = "Turn the batch tool on",
         conflicts_with = "no_batch"
     )]
     pub(crate) enable_batch: bool,
     #[arg(
         long = "no-batch",
-        help = "Disable the batch search tool even when the profile enables it"
+        help_heading = TOOLS_AND_MONEY,
+        help = "Turn the batch tool off",
+        long_help = "Turn the batch tool off, even when the profile turns it on."
     )]
     pub(crate) no_batch: bool,
     #[arg(
         long = "bearer-token-file",
         value_name = "PATH",
-        help = "Owner-only file of name:token bearer tokens, one per line or comma separated; it ranks above OWNSERP_BEARER_TOKENS"
+        value_hint = ValueHint::FilePath,
+        help_heading = ACCESS,
+        help = BEARER_FILE_HELP,
+        long_help = "Owner-only file of name:token bearer tokens, one per line or comma separated. It ranks above OWNSERP_BEARER_TOKENS."
     )]
     pub(crate) bearer_token_file: Option<PathBuf>,
-    #[arg(long = "token-store", value_name = "PATH", help = TOKEN_STORE_HELP)]
+    #[arg(
+        long = "token-store",
+        value_name = "PATH",
+        value_hint = ValueHint::FilePath,
+        help_heading = ACCESS,
+        help = TOKEN_STORE_HELP,
+        long_help = TOKEN_STORE_LONG_HELP
+    )]
     pub(crate) token_store: Option<PathBuf>,
     #[arg(
         long = "allowed-tools",
         value_name = "TOOLS",
         value_delimiter = ',',
-        help = "Serve only these tools, as a comma-separated list such as search,usage; the allowed_tools profile key sets the same"
+        help_heading = TOOLS_AND_MONEY,
+        help = "Serve only these, such as search,usage",
+        long_help = "Serve only these tools, as a comma-separated list such as search,usage. The allowed_tools profile key sets the same."
     )]
     pub(crate) allowed_tools: Vec<String>,
 }
 
-const fn flag_pair_choice(enabled: bool, disabled: bool) -> Option<bool> {
-    if enabled {
+const fn flag_pair_choice(is_enabled: bool, is_disabled: bool) -> Option<bool> {
+    if is_enabled {
         Some(true)
-    } else if disabled {
+    } else if is_disabled {
         Some(false)
     } else {
         None
@@ -418,27 +564,47 @@ impl ServeArgs {
     }
 }
 
+const SERVER_CHECK: &str = "Server to check";
+
 #[derive(Debug, Args)]
 #[cfg_attr(test, derive(Default))]
 pub(crate) struct DoctorArgs {
     #[command(flatten)]
     pub(crate) paths: PathArgs,
-    #[arg(long, help = JSON_HELP)]
+    #[arg(long, help_heading = OUTPUT, help = JSON_HELP)]
     pub(crate) json: bool,
     #[arg(
         long,
-        help = "Check the settings as serve --http would, and list the refusals it would raise"
+        help_heading = SERVER_CHECK,
+        help = "Check the settings as serve --http would",
+        long_help = "Check the settings as serve --http would, and list what would stop it."
     )]
     pub(crate) http: bool,
-    #[arg(long, help = "Bind address to check, as serve --bind; implies --http")]
+    #[arg(
+        long,
+        value_name = "ADDR",
+        help_heading = SERVER_CHECK,
+        help = "Address to check; implies --http",
+        long_help = "Address to check, as serve --bind. It implies --http."
+    )]
     pub(crate) bind: Option<String>,
     #[arg(
         long = "bearer-token-file",
         value_name = "PATH",
-        help = "Bearer token file to check, as serve --bearer-token-file"
+        value_hint = ValueHint::FilePath,
+        help_heading = SERVER_CHECK,
+        help = BEARER_FILE_HELP,
+        long_help = "Bearer token file to check, as serve --bearer-token-file."
     )]
     pub(crate) bearer_token_file: Option<PathBuf>,
-    #[arg(long = "token-store", value_name = "PATH", help = TOKEN_STORE_HELP)]
+    #[arg(
+        long = "token-store",
+        value_name = "PATH",
+        value_hint = ValueHint::FilePath,
+        help_heading = SERVER_CHECK,
+        help = TOKEN_STORE_HELP,
+        long_help = TOKEN_STORE_LONG_HELP
+    )]
     pub(crate) token_store: Option<PathBuf>,
 }
 
@@ -461,21 +627,31 @@ pub(crate) struct ConfigArgs {
 
 #[derive(Debug, Subcommand)]
 pub(crate) enum ConfigAction {
-    #[command(about = "Read the API key from stdin and store it in the OS keychain")]
-    SetApiKey,
     #[command(
-        about = "Print every resolved setting with its source, the key masked; doctor also lists problems and probes the API"
+        about = "Store the API key in the OS keychain",
+        long_about = "Store the API key in the OS keychain. On a terminal it asks for the key and does not show it. Otherwise it reads the key from stdin."
+    )]
+    SetApiKey {
+        #[arg(long, help_heading = OUTPUT, help = JSON_HELP)]
+        json: bool,
+    },
+    #[command(
+        about = "Show every setting and where it comes from",
+        long_about = "Show every resolved setting and where it comes from, with the API key masked. ownserp doctor also checks them and probes the API."
     )]
     Show(ConfigShowArgs),
-    #[command(about = "Delete the stored API key from the OS keychain")]
-    DeleteApiKey,
+    #[command(about = "Delete the API key from the OS keychain")]
+    DeleteApiKey {
+        #[arg(long, help_heading = OUTPUT, help = JSON_HELP)]
+        json: bool,
+    },
 }
 
 #[derive(Debug, Args)]
 pub(crate) struct ConfigShowArgs {
     #[command(flatten)]
     pub(crate) paths: PathArgs,
-    #[arg(long, help = JSON_HELP)]
+    #[arg(long, help_heading = OUTPUT, help = JSON_HELP)]
     pub(crate) json: bool,
 }
 
@@ -494,52 +670,84 @@ pub(crate) struct AuditArgs {
 #[derive(Debug, Subcommand)]
 pub(crate) enum AuditAction {
     #[command(
-        about = "Recompute the ledger hash chain, check the reservation file, and report any break"
+        about = "Check the hash chain and the reservations",
+        long_about = "Recompute the ledger hash chain, check the reservation file, and name the fix for any break."
     )]
     Verify {
-        #[arg(long, value_name = "PATH", help = LEDGER_FILE_HELP)]
+        #[arg(
+            long,
+            value_name = "PATH",
+            help_heading = FILES,
+            help = LEDGER_FILE_HELP,
+            long_help = LEDGER_FILE_LONG_HELP
+        )]
         ledger_file: Option<PathBuf>,
         #[command(flatten)]
         paths: PathArgs,
-        #[arg(long, help = JSON_HELP)]
+        #[arg(long, help_heading = OUTPUT, help = JSON_HELP)]
         json: bool,
     },
     #[command(
-        about = "Verify the chain, archive the ledger, and start a fresh chain on the next write",
+        about = "Archive the ledger and start a fresh one",
         long_about = "Verify the chain, archive the ledger, and start a fresh chain on the next write. A running server on Linux or macOS picks up the fresh chain on its next write; on Windows, restart it. The session budget counts per ledger chain, so a fresh chain starts the budget again at zero."
     )]
     Rotate {
-        #[arg(long, value_name = "PATH", help = LEDGER_FILE_HELP)]
+        #[arg(
+            long,
+            value_name = "PATH",
+            help_heading = FILES,
+            help = LEDGER_FILE_HELP,
+            long_help = LEDGER_FILE_LONG_HELP
+        )]
         ledger_file: Option<PathBuf>,
         #[command(flatten)]
         paths: PathArgs,
         #[arg(
             long = "archive-damaged",
-            help = "Archive a ledger whose chain is broken, up to the last good row, so a fresh chain can start"
+            help_heading = "Safety",
+            help = "Archive a ledger with a broken chain",
+            long_help = "Archive a ledger whose chain is broken, counting the rows up to the last good one, so a fresh chain can start."
         )]
         archive_damaged: bool,
+        #[arg(
+            long = "dry-run",
+            help_heading = "Safety",
+            help = "Show what would happen, change nothing"
+        )]
+        dry_run: bool,
+        #[arg(long, help_heading = OUTPUT, help = JSON_HELP)]
+        json: bool,
     },
     #[command(
-        about = "Remove the local ledger, its archives, and the arguments key; without --yes it lists what it would remove"
+        about = "Remove the ledger and its archives",
+        long_about = "Remove the local ledger, its archives, and the arguments key. Without --yes it lists what it would remove and exits 2."
     )]
     Remove {
         #[command(flatten)]
         paths: PathArgs,
-        #[arg(long, help = YES_HELP)]
+        #[arg(long, help_heading = "Safety", help = YES_HELP)]
         yes: bool,
+        #[arg(long, help_heading = OUTPUT, help = JSON_HELP)]
+        json: bool,
     },
     #[command(
-        about = "Delete the reservation file under the ledger lock; without --yes it lists what it would remove",
-        long_about = "Delete calls.reservations.jsonl and its .tmp file under the ledger lock, so paid calls that a damaged reservation file refuses can run again. Without --yes it lists what it would remove. Each running ownserp process that holds credits writes its claim again at its next heartbeat, within 60 seconds."
+        about = "Delete the file of held credits",
+        long_about = "Delete calls.reservations.jsonl and its .tmp file under the ledger lock, so paid calls that a damaged reservation file refuses can run again. Without --yes it lists what it would remove and exits 2. Each running ownserp process that holds credits writes its claim again at its next heartbeat, within 60 seconds."
     )]
     ClearReservations {
-        #[arg(long, value_name = "PATH", help = LEDGER_FILE_HELP)]
+        #[arg(
+            long,
+            value_name = "PATH",
+            help_heading = FILES,
+            help = LEDGER_FILE_HELP,
+            long_help = LEDGER_FILE_LONG_HELP
+        )]
         ledger_file: Option<PathBuf>,
         #[command(flatten)]
         paths: PathArgs,
-        #[arg(long, help = JSON_HELP)]
+        #[arg(long, help_heading = OUTPUT, help = JSON_HELP)]
         json: bool,
-        #[arg(long, help = YES_HELP)]
+        #[arg(long, help_heading = "Safety", help = YES_HELP)]
         yes: bool,
     },
 }
@@ -551,10 +759,17 @@ pub(crate) struct TokenArgs {
 }
 
 #[derive(Debug, Default, Args)]
+#[command(next_help_heading = FILES)]
 pub(crate) struct StoreArgs {
-    #[arg(long, value_name = "PATH", help = PROFILE_HELP)]
+    #[arg(long, value_name = "PATH", value_hint = ValueHint::FilePath, help = PROFILE_HELP)]
     pub(crate) profile: Option<PathBuf>,
-    #[arg(long = "token-store", value_name = "PATH", help = TOKEN_STORE_HELP)]
+    #[arg(
+        long = "token-store",
+        value_name = "PATH",
+        value_hint = ValueHint::FilePath,
+        help = TOKEN_STORE_HELP,
+        long_help = TOKEN_STORE_LONG_HELP
+    )]
     pub(crate) token_store: Option<PathBuf>,
 }
 
@@ -567,70 +782,79 @@ impl StoreArgs {
     }
 }
 
+const TOKEN_ARGUMENT_HELP: &str = "Token id or name, such as 1a2b3c4d";
+
 #[derive(Debug, Subcommand)]
 pub(crate) enum TokenAction {
     #[command(
-        about = "Create a token, print it once on standard output, and store only its hash",
-        long_about = "Create a token of the form ownserp_<id>_<secret>, print it once on standard output, and store only its SHA-256 hash. The name must be 1 to 32 characters of a-z, 0-9, _ and -, and no other store token, OWNSERP_BEARER_TOKENS entry, or bearer token file entry may use it."
+        about = "Create a token and print it once",
+        long_about = "Create a token of the form ownserp_<id>_<secret>, print it once on stdout, and store only its SHA-256 hash. The name must be 1 to 32 characters of a-z, 0-9, _ and -, and no other store token, OWNSERP_BEARER_TOKENS entry, or bearer token file entry may use it."
     )]
     Create {
         #[arg(
             value_name = "NAME",
-            help = "Name the server reports for this caller in /metrics and the logs"
+            help = "Name of the caller, such as ci",
+            long_help = "Name the server reports for this caller in /metrics and the logs."
         )]
         name: String,
         #[arg(
             long = "expires-in-days",
             value_name = "DAYS",
             value_parser = clap::value_parser!(u32).range(1..=i64::from(ownserp_core::MAX_EXPIRY_DAYS)),
-            help = "Let the token expire after this many days, from 1 to 3650; without it the token never expires"
+            help_heading = "Token",
+            help = "Let it expire after 1 to 3650 days",
+            long_help = "Let the token expire after this many days, from 1 to 3650. Without it the token never expires."
         )]
         expires_in_days: Option<u32>,
         #[arg(
             long = "bearer-token-file",
             value_name = "PATH",
-            help = "Bearer token file of the server, as serve --bearer-token-file, so the new name cannot repeat one in it"
+            value_hint = ValueHint::FilePath,
+            help_heading = FILES,
+            help = BEARER_FILE_HELP,
+            long_help = "Bearer token file of the server, as serve --bearer-token-file, so the new name cannot repeat one in it."
         )]
         bearer_token_file: Option<PathBuf>,
         #[command(flatten)]
         store: StoreArgs,
-        #[arg(long, help = JSON_HELP)]
+        #[arg(long, help_heading = OUTPUT, help = JSON_HELP)]
         json: bool,
     },
     #[command(
-        about = "List the stored tokens with their status; the token and its hash are never shown"
+        about = "List the tokens and their status",
+        long_about = "List the stored tokens with their status. The token and its hash are never shown."
     )]
     List {
         #[command(flatten)]
         store: StoreArgs,
-        #[arg(long, help = JSON_HELP)]
+        #[arg(long, help_heading = OUTPUT, help = JSON_HELP)]
         json: bool,
     },
     #[command(
-        about = "Revoke a token by id or name; a running server refuses it within about one second"
+        about = "Refuse a token from now on",
+        long_about = "Revoke a token by id or name. A running server refuses it within about one second."
     )]
     Revoke {
-        #[arg(
-            value_name = "ID_OR_NAME",
-            help = "Token id, such as 1a2b3c4d, or token name"
-        )]
+        #[arg(value_name = "ID_OR_NAME", help = TOKEN_ARGUMENT_HELP)]
         token: String,
         #[command(flatten)]
         store: StoreArgs,
-        #[arg(long, help = JSON_HELP)]
+        #[arg(long, help_heading = OUTPUT, help = JSON_HELP)]
         json: bool,
     },
-    #[command(about = "Delete a token from the store; without --yes it shows what it would remove")]
+    #[command(
+        about = "Delete a token from the store",
+        long_about = "Delete a token from the store. Without --yes it shows what it would remove and exits 2."
+    )]
     Remove {
-        #[arg(
-            value_name = "ID_OR_NAME",
-            help = "Token id, such as 1a2b3c4d, or token name"
-        )]
+        #[arg(value_name = "ID_OR_NAME", help = TOKEN_ARGUMENT_HELP)]
         token: String,
         #[command(flatten)]
         store: StoreArgs,
-        #[arg(long, help = YES_HELP)]
+        #[arg(long, help_heading = "Safety", help = YES_HELP)]
         yes: bool,
+        #[arg(long, help_heading = OUTPUT, help = JSON_HELP)]
+        json: bool,
     },
 }
 
@@ -682,8 +906,8 @@ mod tests {
 
     #[test]
     fn the_pack_flag_lists_its_choices_and_folds_case() {
-        let mut command = Cli::command();
-        let help = command
+        let mut root = command(Some(80)).expect("command");
+        let help = root
             .find_subcommand_mut("serve")
             .expect("serve")
             .render_long_help()
@@ -714,9 +938,7 @@ mod tests {
 
     #[test]
     fn the_root_help_names_every_transport() {
-        let mut command = Cli::command();
-        let short = command.render_help().to_string();
-        assert!(short.contains("REST API"), "{short}");
+        let mut command = command(None).expect("command");
         let long = command.render_long_help().to_string();
         for transport in ["stdio", "Streamable HTTP", "REST API"] {
             assert!(long.contains(transport), "{transport}: {long}");
@@ -820,27 +1042,22 @@ mod tests {
 
     #[test]
     fn the_log_flags_choose_the_default_filter() {
-        assert_eq!(global(&["ownserp", "doctor"]).default_filter(), "info");
-        assert_eq!(
-            global(&["ownserp", "-v", "doctor"]).default_filter(),
-            "debug"
-        );
-        assert_eq!(
-            global(&["ownserp", "doctor", "--verbose"]).default_filter(),
-            "debug"
-        );
-        assert_eq!(
-            global(&["ownserp", "doctor", "-q"]).default_filter(),
-            "error"
-        );
-        assert_eq!(
-            global(&["ownserp", "--log-level", "trace", "doctor"]).default_filter(),
-            "trace"
-        );
-        assert_eq!(
-            global(&["ownserp", "serve", "--log-level", "warn"]).default_filter(),
-            "warn"
-        );
+        for (words, expected) in [
+            (&["ownserp", "doctor"][..], "warn"),
+            (&["ownserp", "-v", "doctor"], "debug"),
+            (&["ownserp", "doctor", "--verbose"], "debug"),
+            (&["ownserp", "doctor", "-q"], "error"),
+            (&["ownserp", "--log-level", "trace", "doctor"], "trace"),
+        ] {
+            assert_eq!(global(words).default_filter(false), expected, "{words:?}");
+        }
+        assert_eq!(global(&["ownserp", "serve"]).default_filter(true), "info");
+        let chosen = global(&["ownserp", "serve", "--log-level", "warn"]);
+        assert_eq!(chosen.default_filter(true), "warn");
+        let serve = Cli::try_parse_from(["ownserp", "serve"]).expect("parses");
+        assert!(Invocation::Builtin(serve).is_server());
+        let doctor = Cli::try_parse_from(["ownserp", "doctor"]).expect("parses");
+        assert!(!Invocation::Builtin(doctor).is_server());
     }
 
     #[test]
@@ -856,18 +1073,15 @@ mod tests {
     }
 
     #[test]
-    fn the_rotate_help_names_the_next_write() {
+    fn the_rotate_help_names_the_next_write_and_the_budget() {
         let command = Cli::command();
-        let audit = command
-            .get_subcommands()
-            .find(|command| command.get_name() == "audit")
-            .expect("audit");
-        let rotate = audit
-            .get_subcommands()
-            .find(|command| command.get_name() == "rotate")
+        let rotate = command
+            .find_subcommand("audit")
+            .and_then(|audit| audit.find_subcommand("rotate"))
             .expect("rotate");
-        let about = rotate.get_about().expect("about").to_string();
-        assert!(about.contains("next write"));
+        let about = rotate.get_long_about().expect("about").to_string();
+        assert!(about.contains("next write"), "{about}");
+        assert!(about.contains("budget again at zero"), "{about}");
     }
 
     #[test]
@@ -877,7 +1091,7 @@ mod tests {
 
     #[test]
     fn the_tree_with_tool_commands_is_internally_consistent() {
-        command().expect("command").debug_assert();
+        command(None).expect("command").debug_assert();
     }
 
     #[test]
@@ -894,7 +1108,7 @@ mod tests {
             }
         }
         let mut seen = Vec::new();
-        walk(&command().expect("command"), &mut seen);
+        walk(&command(None).expect("command"), &mut seen);
         for (flag, expected) in [
             ("profile", "PATH"),
             ("ledger-dir", "DIR"),
@@ -913,15 +1127,6 @@ mod tests {
                 "--{flag}: {found:?}"
             );
         }
-    }
-
-    #[test]
-    fn tool_commands_come_before_the_setup_commands() {
-        let mut command = command().expect("command");
-        let help = command.render_long_help().to_string();
-        let search = help.find("  search").expect("search");
-        let serve = help.find("  serve").expect("serve");
-        assert!(search < serve);
     }
 
     #[test]
@@ -1004,7 +1209,7 @@ mod tests {
             }
             pending.extend(current.get_subcommands());
         }
-        assert_eq!(found, 11);
+        assert_eq!(found, 22);
     }
 
     #[test]
@@ -1055,8 +1260,8 @@ mod tests {
         }
     }
 
-    fn os_words(list: &[&str]) -> Vec<OsString> {
-        list.iter().map(OsString::from).collect()
+    fn os_words(words: &[&str]) -> Vec<OsString> {
+        words.iter().map(OsString::from).collect()
     }
 
     #[test]
@@ -1066,13 +1271,15 @@ mod tests {
         let found = os_words(&["ownserp", "--log-level=warn", "usage", "--num", "1"]);
         assert_eq!(subcommand_word(&found), Some("usage"));
         assert_eq!(subcommand_word(&os_words(&["ownserp", "-q"])), None);
+        let found = os_words(&["ownserp", "--color", "never", "search", "--bad"]);
+        assert_eq!(subcommand_word(&found), Some("search"));
     }
 
     #[test]
     fn only_a_tool_command_error_becomes_a_json_refusal() {
-        let refused = |list: &[&str]| {
-            let words = os_words(list);
-            let error = command()
+        let refused = |arguments: &[&str]| {
+            let words = os_words(arguments);
+            let error = command(None)
                 .expect("command")
                 .try_get_matches_from(&words)
                 .expect_err("refused");
@@ -1084,10 +1291,118 @@ mod tests {
         assert!(!message.contains('\n'), "{message}");
         let (is_tool, missing) = refused(&["ownserp", "search"]);
         assert!(is_tool);
-        assert!(missing.contains("<Q>"), "{missing}");
+        assert!(missing.contains("<QUERY>"), "{missing}");
         assert!(refused(&["ownserp", "search", "--bogus", "x"]).0);
         assert!(!refused(&["ownserp", "serve", "--bogus"]).0);
         assert!(!refused(&["ownserp", "search", "--help"]).0);
+    }
+
+    #[test]
+    fn a_json_flag_counts_only_before_the_end_of_the_options() {
+        assert!(asks_for_json(&os_words(&["ownserp", "search", "--json"])));
+        assert!(!asks_for_json(&os_words(&["ownserp", "search", "x"])));
+        let words = os_words(&["ownserp", "search", "--", "--json"]);
+        assert!(!asks_for_json(&words));
+    }
+
+    #[test]
+    fn a_command_line_mistake_becomes_the_shared_error_shape() {
+        let problem = |words: &[&str]| {
+            let error = command(None)
+                .expect("command")
+                .try_get_matches_from(std::iter::once("ownserp").chain(words.iter().copied()))
+                .expect_err("the words are refused");
+            usage_problem(&error)
+        };
+        let unknown = problem(&["serve", "--htpp"]);
+        assert_eq!(unknown.what, "unexpected argument '--htpp' found");
+        assert!(unknown.fix.contains("--http"), "{}", unknown.fix);
+        assert_eq!(unknown.commands, ["ownserp serve --help"]);
+        assert_eq!(unknown.code, "ownserp.bad_request");
+        let value = problem(&["search", "rust", "--fields", "huge"]);
+        assert!(
+            value.fix.contains("minimal, standard, full"),
+            "{}",
+            value.fix
+        );
+    }
+
+    fn pages(width: usize, is_long: bool) -> Vec<(String, String)> {
+        fn collect(
+            command: &mut clap::Command,
+            prefix: &str,
+            is_long: bool,
+            pages: &mut Vec<(String, String)>,
+        ) {
+            if command.get_name() == "help" {
+                return;
+            }
+            let name = format!("{prefix} {}", command.get_name()).trim().to_owned();
+            let help = if is_long {
+                command.render_long_help()
+            } else {
+                command.render_help()
+            };
+            pages.push((name.clone(), help.to_string()));
+            for subcommand in command.get_subcommands_mut() {
+                collect(subcommand, &name, is_long, pages);
+            }
+        }
+        let mut root = command(Some(width)).expect("command").version("0.0.0");
+        root.build();
+        let mut pages = Vec::new();
+        collect(&mut root, "", is_long, &mut pages);
+        pages
+    }
+
+    #[test]
+    fn the_short_help_holds_one_line_per_option_at_80_columns() {
+        for (name, help) in pages(80, false) {
+            for line in help.lines() {
+                let is_example = line.starts_with("  ownserp ");
+                assert!(is_example || line.chars().count() <= 80, "{name}: {line}");
+            }
+            assert!(!help.contains("\n          "), "{name} wraps an option");
+            assert!(!help.contains("Exit codes:"), "{name}");
+            let global = help.find("Global options:").expect("the global options");
+            assert!(help.find("Examples:") < Some(global), "{name}");
+            assert!(help.contains("Examples:"), "{name}");
+        }
+    }
+
+    #[test]
+    fn the_long_help_names_every_exit_code_on_its_own_line() {
+        for (name, help) in pages(80, true) {
+            for (code, _) in crate::guide::EXIT_STATUS {
+                assert!(
+                    help.lines()
+                        .any(|line| line.trim_start().starts_with(&format!("{code} "))),
+                    "{name} lacks exit code {code}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn the_help_pages_are_pinned() {
+        for (label, is_long) in [("short", false), ("long", true)] {
+            let shown: Vec<String> = pages(80, is_long)
+                .iter()
+                .filter(|(name, _)| {
+                    is_long
+                        || [
+                            "ownserp",
+                            "ownserp serve",
+                            "ownserp search",
+                            "ownserp research",
+                        ]
+                        .contains(&name.as_str())
+                })
+                .filter(|(name, _)| !is_long || name == "ownserp search")
+                .map(|(name, help)| format!("===== {name} =====\n{help}"))
+                .collect();
+            insta::assert_snapshot!(format!("help-{label}"), shown.join("\n"));
+        }
     }
 
     #[test]

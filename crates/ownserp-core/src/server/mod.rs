@@ -48,7 +48,7 @@ use tokio_util::task::TaskTracker;
 use crate::audit::{self, AuditEntry, CallIdentity};
 use crate::caller_policy::{self, CallerPolicy};
 use crate::config::Settings;
-use crate::error::{Error, Result};
+use crate::error::{Error, RUNNING_TOOL_CALL, Result};
 use crate::sync::lock;
 use crate::tools::progress::{Progress, ProgressSink};
 use crate::tools::{self, ToolContext};
@@ -63,6 +63,8 @@ const CANCELLED_CALL_GRACE: Duration = Duration::from_secs(2);
 const PROGRESS_FLUSH_GRACE: Duration = Duration::from_secs(2);
 const PROGRESS_BACKLOG: usize = 128;
 const CALL_DRAIN_WAIT: Duration = Duration::from_secs(3);
+const KEYED_DRAIN_CAP: Duration = Duration::from_secs(300);
+const DISPATCH_SETTLE: Duration = Duration::from_millis(100);
 const TASK_TTL_MARGIN: Duration = Duration::from_secs(60);
 const MAX_ECHOED_METHOD_CHARS: usize = 64;
 const MAX_KEYED_CALLS: usize = http::MAX_CONCURRENT_REQUESTS;
@@ -95,7 +97,7 @@ const SERVED_METHODS: [&str; 17] = [
 pub struct Metrics {
     calls: AtomicU64,
     errors: AtomicU64,
-    inflight: AtomicI64,
+    running_calls: AtomicI64,
     progress_dropped: AtomicU64,
     per_tool: Mutex<BTreeMap<String, u64>>,
 }
@@ -107,14 +109,14 @@ pub(crate) struct CallGuard {
 
 impl Drop for CallGuard {
     fn drop(&mut self) {
-        self.metrics.inflight.fetch_sub(1, Ordering::Relaxed);
+        self.metrics.running_calls.fetch_sub(1, Ordering::Relaxed);
     }
 }
 
 impl Metrics {
     pub(crate) fn begin_call(self: &Arc<Self>) -> CallGuard {
         self.calls.fetch_add(1, Ordering::Relaxed);
-        self.inflight.fetch_add(1, Ordering::Relaxed);
+        self.running_calls.fetch_add(1, Ordering::Relaxed);
         CallGuard {
             metrics: Arc::clone(self),
         }
@@ -135,7 +137,7 @@ impl Metrics {
         (
             self.calls.load(Ordering::Relaxed),
             self.errors.load(Ordering::Relaxed),
-            self.inflight.load(Ordering::Relaxed),
+            self.running_calls.load(Ordering::Relaxed),
         )
     }
 
@@ -159,10 +161,12 @@ pub struct OwnserpHandler {
     tools: Arc<Vec<Tool>>,
     metrics: Arc<Metrics>,
     shutdown: CancellationToken,
+    client_gone: CancellationToken,
     call_deadline: Option<Duration>,
     tasks: Arc<tasks::TaskHub>,
     callers: Arc<CallerPolicy>,
     calls: TaskTracker,
+    keyed_running: TaskTracker,
     run_once: Arc<run_once::RunOnceStore>,
     keyed_calls: Arc<Semaphore>,
     #[cfg(test)]
@@ -203,6 +207,30 @@ impl OwnserpHandler {
             Err(error) => {
                 tracing::warn!(%error, "the ledger flush task failed at shutdown");
             }
+        }
+    }
+
+    /// Stops the calls without a run-once key, and waits for the keyed ones up to their own deadlines.
+    pub(crate) async fn finish_keyed_calls(&self) {
+        // A request read just before the end of the input starts its call on the next turns of the runtime.
+        tokio::time::sleep(DISPATCH_SETTLE).await;
+        self.client_gone.cancel();
+        self.keyed_running.close();
+        if self.keyed_running.is_empty() {
+            return;
+        }
+        tracing::info!(
+            running = self.keyed_running.len(),
+            "the client is gone; waiting for the calls with a runOnceKey, so their answers are stored"
+        );
+        if tokio::time::timeout(KEYED_DRAIN_CAP, self.keyed_running.wait())
+            .await
+            .is_err()
+        {
+            tracing::warn!(
+                cap_secs = KEYED_DRAIN_CAP.as_secs(),
+                "calls with a runOnceKey still ran at the end of the wait and are cancelled"
+            );
         }
     }
 
@@ -248,15 +276,18 @@ impl OwnserpHandler {
         call_deadline: Option<Duration>,
     ) -> Result<Self> {
         let run_once = run_once::RunOnceStore::in_ledger_dir(context.settings.ledger_dir());
+        let shutdown = CancellationToken::new();
         Ok(Self {
             context: Arc::new(context),
             tools: Arc::new(tools),
             metrics: Arc::new(Metrics::default()),
-            shutdown: CancellationToken::new(),
+            client_gone: shutdown.child_token(),
+            shutdown,
             call_deadline,
             tasks: Arc::default(),
             callers: Arc::default(),
             calls: TaskTracker::new(),
+            keyed_running: TaskTracker::new(),
             run_once: Arc::new(run_once),
             keyed_calls: Arc::new(Semaphore::new(MAX_KEYED_CALLS)),
             #[cfg(test)]
@@ -390,6 +421,7 @@ impl std::fmt::Debug for OwnserpHandler {
             .field("tools", &self.tools.len())
             .field("metrics", &self.metrics)
             .field("shutdown", &self.shutdown)
+            .field("client_gone", &self.client_gone)
             .field("call_deadline", &self.call_deadline)
             .field("tasks", &self.tasks)
             .field("callers", &self.callers)
@@ -572,7 +604,10 @@ impl ServerHandler for OwnserpHandler {
         }
         let name = name.into_owned();
         let (name, arguments) = if tasks::is_task_tool(&name) && client_declared_tasks(&context) {
-            match self.start_task(identity.clone(), name, arguments, span_id.clone()) {
+            let started = self
+                .start_task(identity.clone(), name, arguments, span_id.clone())
+                .await;
+            match started {
                 TaskStart::Answered(response) => return Ok(*response),
                 TaskStart::RunNow { name, arguments } => (name, arguments),
             }
@@ -698,6 +733,27 @@ impl OwnserpHandler {
         .await
     }
 
+    /// Runs a tool call as `invoke_with` does, and reports each finished part of it to `sink`.
+    pub async fn invoke_reporting(
+        &self,
+        identity: &CallIdentity,
+        name: &str,
+        arguments: Option<&Map<String, Value>>,
+        cancellation: &CancellationToken,
+        sink: ProgressSink,
+    ) -> CallToolResult {
+        let span_id = identity.trace().map(|_| crate::trace::new_span_id());
+        self.invoke_recorded(
+            identity,
+            name,
+            arguments,
+            cancellation,
+            Progress::reporting_to(sink),
+            span_id.as_deref(),
+        )
+        .await
+    }
+
     async fn invoke_recorded(
         &self,
         identity: &CallIdentity,
@@ -707,7 +763,7 @@ impl OwnserpHandler {
         progress: Progress,
         span_id: Option<&str>,
     ) -> CallToolResult {
-        match self.screen(identity, name, arguments, span_id) {
+        match self.screen(identity, name, arguments, span_id).await {
             Screened::Run(ticket) => {
                 self.run_screened(
                     identity,
@@ -724,7 +780,7 @@ impl OwnserpHandler {
         }
     }
 
-    fn screen(
+    async fn screen(
         &self,
         identity: &CallIdentity,
         name: &str,
@@ -738,7 +794,10 @@ impl OwnserpHandler {
             let refused = self.refused_result(identity.caller(), name, arguments, &error);
             return Screened::Answered(refused);
         }
-        match self.claim_run_once(identity.caller(), name, arguments) {
+        let claimed = self
+            .claim_run_once(identity.caller(), name, arguments)
+            .await;
+        match claimed {
             Ok(RunOnce::Run(ticket)) => Screened::Run(ticket),
             Ok(RunOnce::Replay(call_result)) => {
                 record_call(identity, name, arguments, "replayed", started, span_id);
@@ -760,7 +819,7 @@ impl OwnserpHandler {
         cancellation: &CancellationToken,
         progress: Progress,
         span_id: Option<&str>,
-        ticket: Option<run_once::Ticket>,
+        mut ticket: Option<run_once::Ticket>,
     ) -> CallToolResult {
         let started = Instant::now();
         let worst = self
@@ -769,14 +828,16 @@ impl OwnserpHandler {
         let call_result = match self.admit_caller(identity, name, worst, started) {
             Err(error) => self.refused_result(identity.caller(), name, arguments, &error),
             Ok(()) => {
-                let call_result = self
-                    .run_tool(identity.caller(), name, arguments, cancellation, progress)
-                    .await;
+                if let Some(ticket) = ticket.as_mut() {
+                    ticket.start();
+                }
+                let run = self.run_tool(identity.caller(), name, arguments, cancellation, progress);
+                let call_result = audit::on_surface(identity.surface(), run).await;
                 self.callable_next_calls(identity.caller(), name, call_result)
             }
         };
         if let Some(ticket) = ticket {
-            self.run_once.settle(ticket, &call_result);
+            self.settle_run_once(ticket, call_result.clone()).await;
         }
         record_call(
             identity,
@@ -789,7 +850,15 @@ impl OwnserpHandler {
         call_result
     }
 
-    fn claim_run_once(
+    async fn settle_run_once(&self, ticket: run_once::Ticket, call_result: CallToolResult) {
+        let store = Arc::clone(&self.run_once);
+        let settled = tokio::task::spawn_blocking(move || store.settle(ticket, &call_result)).await;
+        if let Err(error) = settled {
+            tracing::warn!(%error, "the task that stores a run-once answer failed");
+        }
+    }
+
+    async fn claim_run_once(
         &self,
         caller: Option<&str>,
         name: &str,
@@ -799,9 +868,28 @@ impl OwnserpHandler {
             return Ok(RunOnce::Run(None));
         };
         let running_for = self.running_for(name);
-        let claimed =
-            self.run_once
-                .claim(caller, name, key, arguments, SystemTime::now(), running_for)?;
+        let store = Arc::clone(&self.run_once);
+        let (caller, name, key, arguments) = (
+            caller.map(str::to_owned),
+            name.to_owned(),
+            key.to_owned(),
+            arguments.cloned(),
+        );
+        let claimed = tokio::task::spawn_blocking(move || {
+            store.claim(
+                caller.as_deref(),
+                &name,
+                &key,
+                arguments.as_ref(),
+                SystemTime::now(),
+                running_for,
+            )
+        })
+        .await
+        .map_err(|error| Error::Io {
+            context: "claiming a run-once key",
+            source: std::io::Error::other(error),
+        })??;
         Ok(match claimed {
             run_once::Claim::Run(ticket) => RunOnce::Run(Some(ticket)),
             run_once::Claim::Replay(call_result) => {
@@ -893,8 +981,7 @@ impl OwnserpHandler {
         name: &str,
         arguments: Option<&Map<String, Value>>,
     ) -> Result<Option<OwnedSemaphorePermit>> {
-        if !is_paid(name) || !arguments.is_some_and(|given| given.contains_key(tools::RUN_ONCE_KEY))
-        {
+        if !is_keyed(name, arguments) {
             return Ok(None);
         }
         Arc::clone(&self.keyed_calls)
@@ -941,6 +1028,7 @@ impl OwnserpHandler {
         let call_token = cancellation.child_token();
         let _cancel_when_dropped = call_token.clone().drop_guard();
         let handler = self.clone();
+        let running = is_keyed(&name, arguments.as_ref()).then(|| self.keyed_running.token());
         let started = Instant::now();
         let audit = (
             identity.clone(),
@@ -949,6 +1037,7 @@ impl OwnserpHandler {
             span_id.clone(),
         );
         let task = self.calls.spawn(async move {
+            let _running = running;
             let Some(hold) = hold else {
                 return handler
                     .invoke_recorded(
@@ -983,7 +1072,7 @@ impl OwnserpHandler {
             Ok(call_result) => return call_result,
             Err(error) if error.is_cancelled() => Error::Cancelled,
             Err(error) => Error::Io {
-                context: "running a tool call",
+                context: RUNNING_TOOL_CALL,
                 source: std::io::Error::other(error.to_string()),
             },
         };
@@ -1082,13 +1171,18 @@ impl OwnserpHandler {
             caller_policy::acting_for(
                 &self.callers,
                 caller,
-                tools::call(&self.context, name, arguments, cancellation),
+                Box::pin(tools::call(&self.context, name, arguments, cancellation)),
             ),
         );
+        let stop = if is_keyed(name, arguments) {
+            &self.shutdown
+        } else {
+            &self.client_gone
+        };
         let call_result = with_next_calls(
             name,
             arguments,
-            run_call(call, cancellation, &self.shutdown, self.deadline_for(name)).await,
+            run_call(call, cancellation, stop, self.deadline_for(name)).await,
         );
         if call_result.is_error.unwrap_or(false) {
             self.metrics.count_error();
@@ -1097,7 +1191,7 @@ impl OwnserpHandler {
         call_result
     }
 
-    fn start_task(
+    async fn start_task(
         &self,
         identity: CallIdentity,
         name: String,
@@ -1118,7 +1212,10 @@ impl OwnserpHandler {
             let answered = echo_trace(&identity, span_id.as_deref(), refused);
             return TaskStart::Answered(Box::new(answered.into()));
         }
-        let ticket = match self.screen(&identity, &name, arguments.as_ref(), span_id.as_deref()) {
+        let screened = self
+            .screen(&identity, &name, arguments.as_ref(), span_id.as_deref())
+            .await;
+        let ticket = match screened {
             Screened::Run(ticket) => ticket,
             Screened::Answered(call_result) => {
                 let answered = echo_trace(&identity, span_id.as_deref(), call_result);
@@ -1220,7 +1317,7 @@ impl OwnserpHandler {
                 }
             }
         };
-        if is_cancelled(&call_result) && self.shutdown.is_cancelled() {
+        if is_cancelled(&call_result) && self.client_gone.is_cancelled() {
             return Err(cancelled_task(&task_context));
         }
         Ok(echo_trace(&identity, span_id.as_deref(), call_result))
@@ -1270,6 +1367,10 @@ const CANCELLED_TASK_STATUS: &str =
 
 fn is_paid(name: &str) -> bool {
     tools::specs::find(name).is_some_and(|spec| !tools::specs::free(spec))
+}
+
+fn is_keyed(name: &str, arguments: Option<&Map<String, Value>>) -> bool {
+    is_paid(name) && arguments.is_some_and(|given| given.contains_key(tools::RUN_ONCE_KEY))
 }
 
 fn cancelled_task(task_context: &TaskContext) -> TaskExit {
@@ -1916,6 +2017,37 @@ mod tests {
         }
     }
 
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_held_run_once_lock_does_not_stall_the_other_calls_of_a_stdio_server() {
+        let (handler, scratch) = handler_at("run-once-lock", "http://127.0.0.1:9");
+        drop(claim_key(&handler, "reader", "lock-0001"));
+        let lock_file = scratch.join(crate::ledger::RUN_ONCE_LOCK_FILE);
+        let releaser = crate::ledger::testing::Releaser::start(
+            crate::ledger::testing::exclusive_holder(&lock_file),
+            Duration::from_millis(300),
+        );
+        let ticks = Arc::new(AtomicU64::new(0));
+        let counter = Arc::clone(&ticks);
+        let ticker = tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+                counter.fetch_add(1, Ordering::Relaxed);
+            }
+        });
+        let arguments = keyed_scrape("lock-0002");
+        let claimed = handler
+            .claim_run_once(Some("reader"), "scrape", arguments.as_ref())
+            .await;
+        let observed = ticks.load(Ordering::Relaxed);
+        ticker.abort();
+        releaser.finish();
+        assert!(matches!(claimed, Ok(RunOnce::Run(Some(_)))));
+        assert!(
+            observed >= 5,
+            "the one thread of the server stalled while the lock was held: {observed} ticks"
+        );
+    }
+
     #[tokio::test]
     async fn allowed_tools_lists_and_runs_only_the_named_tools() {
         let scratch = ScratchDir::new("allowed-tools");
@@ -2098,12 +2230,16 @@ mod tests {
             .await;
         let (handler, scratch) = handler_at("task-ledger", &server.uri());
         let identity = CallIdentity::rest().with_caller(Some("reader"));
-        let task = task_of(handler.start_task(
-            identity,
-            "search".to_owned(),
-            serde_json::json!({"q": "task"}).as_object().cloned(),
-            None,
-        ));
+        let task = task_of(
+            handler
+                .start_task(
+                    identity,
+                    "search".to_owned(),
+                    serde_json::json!({"q": "task"}).as_object().cloned(),
+                    None,
+                )
+                .await,
+        );
         assert_eq!(task.poll_interval_ms, Some(2_000));
         let rows = wait_for_rows(&handler, &scratch).await;
         assert_eq!(rows.len(), 1, "{rows:?}");
@@ -2120,12 +2256,16 @@ mod tests {
         let server =
             crate::test_upstream::delayed_search_upstream(Duration::from_secs(30), 200).await;
         let (handler, scratch) = handler_at("task-cancel", &server.uri());
-        let task = task_of(handler.start_task(
-            CallIdentity::rest(),
-            "search".to_owned(),
-            serde_json::json!({"q": "slow"}).as_object().cloned(),
-            None,
-        ));
+        let task = task_of(
+            handler
+                .start_task(
+                    CallIdentity::rest(),
+                    "search".to_owned(),
+                    serde_json::json!({"q": "slow"}).as_object().cloned(),
+                    None,
+                )
+                .await,
+        );
         let sent_since = Instant::now();
         while server
             .received_requests()
@@ -2151,12 +2291,16 @@ mod tests {
         let server =
             crate::test_upstream::delayed_search_upstream(Duration::from_secs(30), 200).await;
         let (handler, _scratch) = handler_at("task-shutdown", &server.uri());
-        let task = task_of(handler.start_task(
-            CallIdentity::rest(),
-            "search".to_owned(),
-            serde_json::json!({"q": "slow"}).as_object().cloned(),
-            None,
-        ));
+        let task = task_of(
+            handler
+                .start_task(
+                    CallIdentity::rest(),
+                    "search".to_owned(),
+                    serde_json::json!({"q": "slow"}).as_object().cloned(),
+                    None,
+                )
+                .await,
+        );
         upstream_received(&server, 1).await;
         handler.shutdown.cancel();
         assert_eq!(
@@ -2206,12 +2350,16 @@ mod tests {
         let (handler, _scratch) = handler_at("task-key-in-flight", "http://127.0.0.1:9");
         let _first = claim_key(&handler, "reader", "flight-0001");
         let identity = CallIdentity::rest().with_caller(Some("reader"));
-        let in_flight = answered(handler.start_task(
-            identity,
-            "scrape".to_owned(),
-            keyed_scrape("flight-0001"),
-            None,
-        ));
+        let in_flight = answered(
+            handler
+                .start_task(
+                    identity,
+                    "scrape".to_owned(),
+                    keyed_scrape("flight-0001"),
+                    None,
+                )
+                .await,
+        );
         assert_eq!(code_of(&in_flight), Some("ownserp.run_once_in_flight"));
         assert_eq!(handler.task_counts(), (0, 0));
     }
@@ -2235,8 +2383,11 @@ mod tests {
             let Value::Object(arguments) = arguments else {
                 panic!("arguments are an object");
             };
-            let refused =
-                answered(handler.start_task(identity, tool.to_owned(), Some(arguments), None));
+            let refused = answered(
+                handler
+                    .start_task(identity, tool.to_owned(), Some(arguments), None)
+                    .await,
+            );
             assert_eq!(code_of(&refused), Some("ownserp.bad_request"), "{tool}");
         }
         assert_eq!(handler.task_counts(), (0, 0));
@@ -2258,22 +2409,30 @@ mod tests {
             .check_admit(Some("alpha"), "scrape", 0, now)
             .expect_err("the minute window is full");
         assert_eq!(limited.code(), "ownserp.caller_rate_limited");
-        let replay = answered(handler.start_task(
-            CallIdentity::rest().with_caller(Some("alpha")),
-            "scrape".to_owned(),
-            keyed_scrape("stored-0001"),
-            None,
-        ));
+        let replay = answered(
+            handler
+                .start_task(
+                    CallIdentity::rest().with_caller(Some("alpha")),
+                    "scrape".to_owned(),
+                    keyed_scrape("stored-0001"),
+                    None,
+                )
+                .await,
+        );
         assert_ne!(replay.is_error, Some(true), "{replay:?}");
         let body = replay.structured_content.expect("body");
         assert_eq!(body["answer"], "stored");
         assert_eq!(body["notes"][0]["code"], "replayed");
-        let fresh = answered(handler.start_task(
-            CallIdentity::rest().with_caller(Some("alpha")),
-            "scrape".to_owned(),
-            keyed_scrape("fresh-0001"),
-            None,
-        ));
+        let fresh = answered(
+            handler
+                .start_task(
+                    CallIdentity::rest().with_caller(Some("alpha")),
+                    "scrape".to_owned(),
+                    keyed_scrape("fresh-0001"),
+                    None,
+                )
+                .await,
+        );
         assert_eq!(code_of(&fresh), Some("ownserp.caller_rate_limited"));
         assert_eq!(handler.task_counts(), (0, 0));
         drop(claim_key(&handler, "alpha", "fresh-0001"));
@@ -2369,18 +2528,120 @@ mod tests {
         assert_eq!(body["notes"][0]["code"], "replayed");
     }
 
+    async fn search_then_hang_up(label: &str, delay: Duration, arguments: &Value) -> McpClient {
+        let server = crate::test_upstream::delayed_search_upstream(delay, 200).await;
+        let mut client =
+            McpClient::open_with(label, &server.uri(), false, serde_json::json!({})).await;
+        client
+            .send(serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": {"name": "search", "arguments": arguments}
+            }))
+            .await;
+        upstream_received(&server, 1).await;
+        client.close_input().await;
+        let ended =
+            tokio::time::timeout(Duration::from_secs(10), client.handler.shutdown.cancelled());
+        ended.await.expect("the session ends");
+        client
+    }
+
+    #[tokio::test]
+    async fn a_keyed_call_over_stdio_stores_its_answer_after_the_client_closes() {
+        let arguments = serde_json::json!({"q": "apple", "runOnceKey": "hang-up-0001"});
+        let client =
+            search_then_hang_up("stdio-hang-up", Duration::from_millis(700), &arguments).await;
+        let replay = client
+            .handler
+            .invoke("search", arguments.as_object(), &CancellationToken::new())
+            .await;
+        assert_ne!(replay.is_error, Some(true), "{replay:?}");
+        let body = replay.structured_content.expect("body");
+        assert_eq!(body["results"][0]["title"], "first", "{body}");
+        assert_eq!(body["cost"]["credits"], 0, "{body}");
+        let rows = wait_for_rows(&client.handler, &client.scratch).await;
+        assert_eq!(rows.len(), 1, "{rows:?}");
+        assert_eq!(rows[0]["status"], "ok", "{rows:?}");
+    }
+
+    #[tokio::test]
+    async fn an_unkeyed_call_over_stdio_is_cancelled_and_booked_when_the_client_closes() {
+        let arguments = serde_json::json!({"q": "apple"});
+        let client =
+            search_then_hang_up("stdio-one-shot", Duration::from_secs(30), &arguments).await;
+        let rows = wait_for_rows(&client.handler, &client.scratch).await;
+        assert_eq!(rows.len(), 1, "{rows:?}");
+        assert_eq!(rows[0]["status"], "error:ownserp.cancelled", "{rows:?}");
+    }
+
+    #[test]
+    fn a_failed_call_is_a_warning_for_a_server_and_silent_on_the_command_line() {
+        let (handler, _scratch) = handler_at("failure-level", "http://127.0.0.1:9");
+        let arguments = serde_json::json!({"q": "apple", "notAnArgument": 1});
+        let warnings_for = |identity: CallIdentity| {
+            crate::audit::capture::warnings_during(|| {
+                let runtime = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .expect("runtime");
+                let cancellation = CancellationToken::new();
+                let call =
+                    handler.invoke_with(&identity, "search", arguments.as_object(), &cancellation);
+                let refused = runtime.block_on(call);
+                assert_eq!(code_of(&refused), Some("ownserp.bad_request"));
+            })
+            .len()
+        };
+        assert_eq!(warnings_for(CallIdentity::rest()), 1);
+        assert_eq!(warnings_for(CallIdentity::cli()), 0);
+    }
+
+    #[tokio::test]
+    async fn a_cancel_after_the_request_left_holds_the_run_once_key() {
+        let server =
+            crate::test_upstream::delayed_search_upstream(Duration::from_secs(30), 200).await;
+        let (handler, _scratch) = handler_at("run-once-cancel", &server.uri());
+        let arguments = serde_json::json!({"q": "apple", "runOnceKey": "cancel-0001"});
+        let cancellation = CancellationToken::new();
+        let running = {
+            let (handler, cancellation, arguments) =
+                (handler.clone(), cancellation.clone(), arguments.clone());
+            tokio::spawn(async move {
+                handler
+                    .invoke("search", arguments.as_object(), &cancellation)
+                    .await
+            })
+        };
+        upstream_received(&server, 1).await;
+        cancellation.cancel();
+        let stopped = running.await.expect("the call ends");
+        assert_eq!(code_of(&stopped), Some("ownserp.cancelled"));
+        let repeat = handler
+            .invoke("search", arguments.as_object(), &CancellationToken::new())
+            .await;
+        assert_eq!(code_of(&repeat), Some("ownserp.run_once_unknown"));
+        let sent = server.received_requests().await.unwrap_or_default();
+        assert_eq!(sent.len(), 1, "the repeat sent nothing");
+    }
+
     #[tokio::test]
     async fn the_task_snapshot_and_cancel_answer_the_owner_and_hide_the_task_from_others() {
         let server =
             crate::test_upstream::delayed_search_upstream(Duration::from_secs(30), 200).await;
         let (handler, _scratch) = handler_at("task-snapshot", &server.uri());
         let reader = CallIdentity::rest().with_caller(Some("reader"));
-        let working = task_of(handler.start_task(
-            reader.clone(),
-            "search".to_owned(),
-            serde_json::json!({"q": "slow"}).as_object().cloned(),
-            None,
-        ));
+        let working = task_of(
+            handler
+                .start_task(
+                    reader.clone(),
+                    "search".to_owned(),
+                    serde_json::json!({"q": "slow"}).as_object().cloned(),
+                    None,
+                )
+                .await,
+        );
         let snapshot = handler
             .task_snapshot(Some("reader"), &working.task_id)
             .await
@@ -2423,7 +2684,11 @@ mod tests {
             ended.status_message.unwrap_or_default(),
             CANCELLED_TASK_STATUS
         );
-        let finished = task_of(handler.start_task(reader, "usage".to_owned(), None, None));
+        let finished = task_of(
+            handler
+                .start_task(reader, "usage".to_owned(), None, None)
+                .await,
+        );
         assert_eq!(
             settled_status(&handler, Some("reader"), &finished.task_id).await,
             rmcp::model::TaskStatus::Completed

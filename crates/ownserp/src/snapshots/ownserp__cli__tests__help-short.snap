@@ -1,0 +1,234 @@
+---
+source: crates/ownserp/src/cli.rs
+expression: "shown.join(\"\\n\")"
+---
+===== ownserp =====
+Google results and page text through Serper.dev, for AI clients and the shell
+
+Usage: ownserp [OPTIONS] <COMMAND>
+
+Examples:
+  ownserp search "rust async"
+  ownserp research "what changed in HTTP/3" --effort quick
+  ownserp serve
+  ownserp doctor
+
+Search:
+  search         Google web results (1 credit)
+  news           Google news results (1 credit)
+  images         Google image results (1 credit, 2 above 10 results)
+  videos         Google video results (1 credit)
+  shopping       Google shopping listings with prices (2 credits)
+  scholar        Papers from Google Scholar (1 credit)
+  patents        Patents from Google Patents (1 credit)
+  places         Businesses in a named area (1 credit)
+  maps           Places near a point on the map (3 credits)
+  reviews        Reviews of one place (1 credit)
+  lens           Pages that show an image (3 credits)
+  autocomplete   What Google suggests for a query (1 credit)
+  batch          Up to 100 queries at once (each at its price)
+
+Read and research:
+  scrape         The text of one page (2, 6, or 10 credits)
+  research       Search, read, and cite in one run (about 14 credits)
+  resolve        Targets of Google redirect links (free)
+  locations      Location names for --location (free)
+
+Credits and service:
+  usage          Calls, credits, and the budget left (free)
+  status         Whether the Serper API is up (free)
+  audit          Verify, rotate, or remove the call ledger
+
+Serve:
+  serve          Serve the tools to AI clients over stdio or HTTP
+  token          Manage the bearer tokens of serve --http
+  tools          List the tools with their prices
+
+Set up:
+  doctor         Check the settings, the key, the ledger, and the skill
+  config         Show the settings, or store the API key
+  mcp-config     Print or write the server entry of an AI client
+  skill          Print the agent skill, or install it for AI clients
+  passage-model  Download or check the model that research uses
+
+About this program:
+  update         Check for a newer release
+  man            Write the manual page to stdout
+  completions    Write a shell completion script to stdout
+  sbom           Write a CycloneDX bill of materials from Cargo.lock
+  eval           Score search quality against a golden file
+
+Global options:
+  -v, --verbose            More log detail on stderr
+  -q, --quiet              Log errors only
+      --log-level <LEVEL>  error, warn, info, debug, or trace
+      --color <WHEN>       auto, always, or never (default: auto)
+  -h, --help               Print this summary, or the full text with --help
+  -V, --version            Print the version line
+
+Help for one command: ownserp search -h
+Documentation: https://github.com/devops-infinity/ownserp#readme
+Report a bug: https://github.com/devops-infinity/ownserp/issues/new
+Use --help for the full text, the defaults, and the variables.
+
+===== ownserp serve =====
+Serve the tools to AI clients over stdio or HTTP
+
+Usage: ownserp serve [OPTIONS]
+
+Examples:
+  ownserp serve
+  ownserp serve --http
+  ownserp serve --http --bind 127.0.0.1:9000 --enable-batch
+  ownserp serve --allowed-tools search,scrape,usage
+
+Transport:
+      --http         Serve Streamable HTTP instead of stdio
+      --no-http      Serve over stdio
+      --bind <ADDR>  Address to bind, such as 127.0.0.1:8777
+
+Files:
+      --profile <PATH>    TOML profile file to read
+      --ledger-dir <DIR>  Folder that holds the call ledger
+
+Tools and money:
+      --pack <PACK>            Credit pack for the dollar figures
+      --cache-ttl <SECONDS>    Keep answers in memory this long
+      --enable-batch           Turn the batch tool on
+      --no-batch               Turn the batch tool off
+      --allowed-tools <TOOLS>  Serve only these, such as search,usage
+
+Access:
+      --bearer-token-file <PATH>  File of name:token bearer tokens
+      --token-store <PATH>        Token store file to use
+
+Global options:
+  -v, --verbose            More log detail on stderr
+  -q, --quiet              Log errors only
+      --log-level <LEVEL>  error, warn, info, debug, or trace
+      --color <WHEN>       auto, always, or never (default: auto)
+  -h, --help               Print this summary, or the full text with --help
+  -V, --version            Print the version line
+
+Use --help for the full text, the defaults, and the variables.
+
+===== ownserp search =====
+Google web results (1 credit)
+
+Usage: ownserp search [OPTIONS] [QUERY]
+
+Examples:
+  ownserp search "tokio select" --sites docs.rs
+  ownserp search "interest rates" --tbs qdr:w --num 20
+
+Arguments:
+  [QUERY]  Words to search for
+
+Query:
+      --autocorrect[=<BOOL>]    =false keeps your spelling
+      --exact-phrases <PHRASE>  Exact phrase; repeat it
+      --any-words <WORD>        One of these words; repeat it
+      --exclude-words <WORD>    Word to leave out; repeat it
+      --sites <HOST>            Search only this host; repeat it
+      --exclude-sites <HOST>    Host to leave out; repeat it
+      --filetypes <TYPE>        File type, such as pdf
+      --title-terms <WORD>      Word in the title; repeat it
+      --url-terms <WORD>        Word in the address; repeat it
+
+Dates and region:
+      --gl <COUNTRY>             Country code, such as us
+      --hl <LANGUAGE>            Language code, such as en
+      --tbs <WINDOW>             Time window, such as qdr:w or all
+      --location <NAME>          Name from ownserp locations
+      --ll <VIEW>                Map view, as @lat,lng,zoomz
+      --published-after <DATE>   Earliest date, YYYY-MM-DD
+      --published-before <DATE>  Latest date, YYYY-MM-DD
+
+Results:
+      --num <N>       Results to ask for, 1 to 100
+      --page <N>      Result page, from 1
+      --sort <ORDER>  relevance or date
+
+Output:
+      --resolve-links[=<BOOL>]  =false keeps Google links
+      --fields <SET>            minimal, standard, or full
+      --result-text <MODE>      summary or full
+      --run-once-key <KEY>      A repeat of this key is free
+
+Common options:
+      --args <JSON>       All arguments as one JSON object
+      --profile <PATH>    TOML profile file to read
+      --ledger-dir <DIR>  Folder that holds the call ledger
+      --summary           Print one line instead of the result
+      --json              Print JSON, also on a terminal
+
+Global options:
+  -v, --verbose            More log detail on stderr
+  -q, --quiet              Log errors only
+      --log-level <LEVEL>  error, warn, info, debug, or trace
+      --color <WHEN>       auto, always, or never (default: auto)
+  -h, --help               Print this summary, or the full text with --help
+  -V, --version            Print the version line
+
+REST: POST /v1/search
+MCP tool: search
+Use --help for the full text, the defaults, and the variables.
+
+===== ownserp research =====
+Search, read, and cite in one run (about 14 credits)
+
+Usage: ownserp research [OPTIONS] [QUESTION]
+
+Examples:
+  ownserp research "what changed in HTTP/3" --is-plan-only
+  ownserp research "what changed in HTTP/3" --effort quick
+
+Arguments:
+  [QUESTION]  Question to research
+
+Research plan:
+      --effort <LEVEL>         quick, standard, or deep
+      --angles <FAMILY>        Search family to use; repeat it
+      --max-pages <N>          Pages to read, 0 to 10
+      --max-sources <N>        Sources to return, 1 to 30
+      --is-plan-only[=<BOOL>]  Show the plan and its price, free
+
+Query:
+      --exact-phrases <PHRASE>  Exact phrase; repeat it
+      --any-words <WORD>        One of these words; repeat it
+      --exclude-words <WORD>    Word to leave out; repeat it
+      --sites <HOST>            Search only this host; repeat it
+      --exclude-sites <HOST>    Host to leave out; repeat it
+      --filetypes <TYPE>        File type, such as pdf
+      --title-terms <WORD>      Word in the title; repeat it
+      --url-terms <WORD>        Word in the address; repeat it
+
+Dates and region:
+      --gl <COUNTRY>             Country code, such as us
+      --hl <LANGUAGE>            Language code, such as en
+      --published-after <DATE>   Earliest date, YYYY-MM-DD
+      --published-before <DATE>  Latest date, YYYY-MM-DD
+
+Output:
+      --fields <SET>        minimal, standard, or full
+      --result-text <MODE>  summary or full
+      --run-once-key <KEY>  A repeat of this key is free
+
+Common options:
+      --args <JSON>       All arguments as one JSON object
+      --profile <PATH>    TOML profile file to read
+      --ledger-dir <DIR>  Folder that holds the call ledger
+      --summary           Print one line instead of the result
+      --json              Print JSON, also on a terminal
+
+Global options:
+  -v, --verbose            More log detail on stderr
+  -q, --quiet              Log errors only
+      --log-level <LEVEL>  error, warn, info, debug, or trace
+      --color <WHEN>       auto, always, or never (default: auto)
+  -h, --help               Print this summary, or the full text with --help
+  -V, --version            Print the version line
+
+REST: POST /v1/research
+MCP tool: research
+Use --help for the full text, the defaults, and the variables.

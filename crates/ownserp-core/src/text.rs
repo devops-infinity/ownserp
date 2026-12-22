@@ -142,17 +142,17 @@ fn is_space_like(character: char) -> bool {
 }
 
 pub(crate) fn hidden_char_count(text: &str) -> usize {
-    let mut count = 0_usize;
+    let mut hidden_count = 0_usize;
     let mut previous = None;
     let mut characters = text.chars().peekable();
     while let Some(character) = characters.next() {
         if is_hidden(previous, character, characters.peek().copied()) {
-            count = count.saturating_add(1);
+            hidden_count = hidden_count.saturating_add(1);
         } else {
             previous = Some(character);
         }
     }
-    count
+    hidden_count
 }
 
 fn is_break(character: char) -> bool {
@@ -174,7 +174,7 @@ fn trimmed(out: String) -> String {
 /// Drops control characters and invisible ones that no script or emoji needs, turns line breaks and tabs into spaces, collapses repeated spaces, and trims the ends.
 pub fn sanitize(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
-    let mut last_space = false;
+    let mut ends_with_space = false;
     let mut characters = text.chars().peekable();
     while let Some(character) = characters.next() {
         if is_hidden(
@@ -196,12 +196,12 @@ pub fn sanitize(text: &str) -> String {
             character
         };
         if character == ' ' {
-            if last_space {
+            if ends_with_space {
                 continue;
             }
-            last_space = true;
+            ends_with_space = true;
         } else {
-            last_space = false;
+            ends_with_space = false;
         }
         out.push(character);
     }

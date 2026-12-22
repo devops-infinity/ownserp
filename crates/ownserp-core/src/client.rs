@@ -82,7 +82,7 @@ pub struct SerperClient {
     api_key: Option<SecretString>,
     api_key_header: Option<HeaderValue>,
     base_override: Option<Arc<str>>,
-    attach_key: bool,
+    should_send_key: bool,
     request_timeout_secs: u64,
 }
 
@@ -99,7 +99,7 @@ impl std::fmt::Debug for SerperClient {
                 },
             )
             .field("base_override", &self.base_override)
-            .field("attach_key", &self.attach_key)
+            .field("should_send_key", &self.should_send_key)
             .field("request_timeout_secs", &self.request_timeout_secs)
             .finish_non_exhaustive()
     }
@@ -121,7 +121,7 @@ impl SerperClient {
             api_key,
             api_key_header,
             base_override: None,
-            attach_key: true,
+            should_send_key: true,
             request_timeout_secs: settings.request_timeout_secs(),
         })
     }
@@ -138,7 +138,7 @@ impl SerperClient {
             ));
         }
         let mut client = Self::new(settings)?;
-        client.attach_key = key_allowed_for(&parsed);
+        client.should_send_key = key_allowed_for(&parsed);
         client.base_override = Some(Arc::from(base_url.trim_end_matches('/')));
         Ok(client)
     }
@@ -217,7 +217,9 @@ impl SerperClient {
     }
 
     fn attached_key(&self) -> Option<&HeaderValue> {
-        self.api_key_header.as_ref().filter(|_| self.attach_key)
+        self.api_key_header
+            .as_ref()
+            .filter(|_| self.should_send_key)
     }
 
     fn with_key(&self, request: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
@@ -305,7 +307,7 @@ impl SerperClient {
     async fn send_with_retry<F>(
         &self,
         cancellation: &CancellationToken,
-        retry_server_errors: bool,
+        should_retry_server_errors: bool,
         build_request: F,
     ) -> Result<Value>
     where
@@ -320,7 +322,7 @@ impl SerperClient {
             };
             match sent {
                 Ok(response) => {
-                    if retry_server_errors
+                    if should_retry_server_errors
                         && retryable_status(response.status().as_u16())
                         && attempt < MAX_ATTEMPTS
                     {
@@ -442,14 +444,14 @@ fn retryable_error(error: &reqwest::Error) -> bool {
 }
 
 const fn backoff_budget_ms() -> u64 {
-    let mut total = 0u64;
+    let mut total_bytes = 0u64;
     let mut attempt = 1u32;
     while attempt < MAX_ATTEMPTS {
         let step = BASE_BACKOFF_MS << (attempt - 1);
-        total += step + MAX_JITTER_MS;
+        total_bytes += step + MAX_JITTER_MS;
         attempt += 1;
     }
-    total
+    total_bytes
 }
 
 pub(crate) fn call_deadline(request_timeout_secs: u64) -> Duration {
@@ -499,8 +501,8 @@ async fn read_response(response: Response, scrub: impl Fn(&str) -> String) -> Re
         .unwrap_or_else(|| status_text(code));
     let cleaned = scrub(&text::sanitize(&scrub(raw)));
     let (message, _) = text::cap(&cleaned, MESSAGE_CHARS);
-    let exhausted = code == 400 && mentions_exhausted_credits(&message);
-    if exhausted {
+    let is_exhausted = code == 400 && mentions_exhausted_credits(&message);
+    if is_exhausted {
         return Err(Error::CreditsExhausted { message });
     }
     if code == 429 {
@@ -700,16 +702,23 @@ mod tests {
         let settings = settings();
         let local = SerperClient::with_base_url(&settings, "http://127.0.0.1:9").expect("client");
         assert!(
-            local.attach_key,
+            local.should_send_key,
             "a local mock is inside the trust boundary"
         );
         let foreign =
             SerperClient::with_base_url(&settings, "https://example.org").expect("client");
-        assert!(!foreign.attach_key, "a foreign host must not get the key");
+        assert!(
+            !foreign.should_send_key,
+            "a foreign host must not get the key"
+        );
         let serper =
             SerperClient::with_base_url(&settings, "https://google.serper.dev").expect("client");
-        assert!(serper.attach_key);
-        assert!(SerperClient::new(&settings).expect("client").attach_key);
+        assert!(serper.should_send_key);
+        assert!(
+            SerperClient::new(&settings)
+                .expect("client")
+                .should_send_key
+        );
     }
 
     #[test]

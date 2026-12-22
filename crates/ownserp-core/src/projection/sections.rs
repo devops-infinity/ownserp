@@ -205,9 +205,9 @@ struct PageTexts {
 }
 
 fn page_texts(raw: &Value, request: ScrapeRequest<'_>, structured: &[Value]) -> PageTexts {
-    let keep_images = request.asked.images || request.preset == Preset::Full;
+    let should_keep_images = request.asked.images || request.preset == Preset::Full;
     let mut markdown = multiline_text_field(raw, "markdown")
-        .map(|markdown| page::tidy(&markdown, request.page, keep_images))
+        .map(|markdown| page::tidy(&markdown, request.page, should_keep_images))
         .filter(|markdown| !markdown.is_empty());
     let mut text = if request.preset == Preset::Minimal && markdown.is_some() {
         None
@@ -291,16 +291,16 @@ pub(crate) fn scrape_window(raw: &Value, request: ScrapeRequest<'_>) -> ScrapeCo
         .map(crate::text::hidden_char_count)
         .max()
         .unwrap_or(0);
-    let shown = preset != Preset::Minimal;
+    let is_beyond_minimal = preset != Preset::Minimal;
     ScrapeContent {
         markdown,
         text,
         title,
         credits: integer_field(raw, "credits"),
-        images: (asked.images || shown)
+        images: (asked.images || is_beyond_minimal)
             .then(|| web_links(raw, "images", page))
             .flatten(),
-        links: (asked.links || shown)
+        links: (asked.links || is_beyond_minimal)
             .then(|| web_links(raw, "links", page))
             .flatten(),
         videos: (asked.videos || preset == Preset::Full)
@@ -308,10 +308,10 @@ pub(crate) fn scrape_window(raw: &Value, request: ScrapeRequest<'_>) -> ScrapeCo
             .flatten(),
         next_offset,
         outline,
-        metadata: shown
+        metadata: is_beyond_minimal
             .then(|| page::metadata(raw, page, preset == Preset::Full))
             .flatten(),
-        structured_data: (shown && !structured.is_empty()).then_some(structured),
+        structured_data: (is_beyond_minimal && !structured.is_empty()).then_some(structured),
         page_data_added: texts.page_data_added,
         truncated,
         hidden_chars,

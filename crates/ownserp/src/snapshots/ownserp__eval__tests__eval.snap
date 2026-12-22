@@ -1,0 +1,63 @@
+---
+source: crates/ownserp/src/eval.rs
+expression: at_both_widths(|page| page.report(&report))
+---
+===== 80 columns =====
+ownserp 0.0.0 eval: 1 ok, 2 failed
+
+Cases:
+  ok       1. search  rust "async": recall 1.00, reciprocal rank 0.50, freshness
+                      n/a, 10 results, 120 ms, 1 credit
+  failed   2. search  rust "async": recall 0.00, reciprocal rank 0.00, freshness
+                      n/a, 10 results, 120 ms, 1 credit
+  failed   3. search  rust "async": recall 0.00, reciprocal rank 0.00, freshness
+                      n/a, 10 results, 120 ms, 1 credit
+
+Scores:
+  Hit rate 0.3333, mean recall 0.3333, mean reciprocal rank 0.1667, freshness
+  n/a, latency p50 120 ms and p95 120 ms, 3 of 3 planned credits spent.
+
+Problems:
+  1. failed: case 2, rust "async": the call failed
+     cause: missing a.example
+     code: ownserp.upstream_failed
+
+  2. failed: case 3, rust "async": no expected result came back
+     cause: missing a.example
+
+Result: failed. 1 ok, 2 failed.
+
+===== 40 columns =====
+ownserp 0.0.0 eval: 1 ok, 2 failed
+
+Cases:
+  ok       1. search
+    rust "async": recall 1.00,
+    reciprocal rank 0.50, freshness n/a,
+    10 results, 120 ms, 1 credit
+  failed   2. search
+    rust "async": recall 0.00,
+    reciprocal rank 0.00, freshness n/a,
+    10 results, 120 ms, 1 credit
+  failed   3. search
+    rust "async": recall 0.00,
+    reciprocal rank 0.00, freshness n/a,
+    10 results, 120 ms, 1 credit
+
+Scores:
+  Hit rate 0.3333, mean recall 0.3333,
+  mean reciprocal rank 0.1667, freshness
+  n/a, latency p50 120 ms and p95 120
+  ms, 3 of 3 planned credits spent.
+
+Problems:
+  1. failed: case 2, rust "async": the
+     call failed
+     cause: missing a.example
+     code: ownserp.upstream_failed
+
+  2. failed: case 3, rust "async": no
+     expected result came back
+     cause: missing a.example
+
+Result: failed. 1 ok, 2 failed.

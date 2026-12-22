@@ -1,0 +1,15 @@
+---
+source: crates/ownserp/src/results.rs
+expression: shown
+---
+===== 80 columns =====
+search: no results, 1 credit
+
+Search again over all time:
+  ownserp search 'no such thing' --tbs all
+
+===== 40 columns =====
+search: no results, 1 credit
+
+Search again over all time:
+  ownserp search 'no such thing' --tbs all

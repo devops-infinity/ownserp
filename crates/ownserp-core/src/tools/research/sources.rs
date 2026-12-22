@@ -8,7 +8,7 @@ use crate::tools::args::ResearchAngle;
 
 const FUSION_RANK_OFFSET: f64 = 60.0;
 pub(crate) const PAGES_PER_HOST: usize = 2;
-const MAX_BACKFILL_PAGES: usize = 3;
+const MAX_REPLACEMENT_PAGES: usize = 3;
 const GOOGLE_REDIRECT_PATH: &str = "/goto";
 
 #[derive(Debug, Clone)]
@@ -159,7 +159,7 @@ pub(crate) fn pick_pages(candidates: &[Candidate], budget: usize, per_host: usiz
 }
 
 // Replacement reads after failed ones: never a host that failed, never a page already picked.
-pub(crate) fn backfill(
+pub(crate) fn replacement_picks(
     candidates: &[Candidate],
     picked: &[usize],
     failed: &[usize],
@@ -171,7 +171,7 @@ pub(crate) fn backfill(
         .filter_map(|index| candidates.get(*index))
         .map(|candidate| host_of(&candidate.hit.url))
         .collect();
-    let wanted = wanted.min(failed.len()).min(MAX_BACKFILL_PAGES);
+    let wanted = wanted.min(failed.len()).min(MAX_REPLACEMENT_PAGES);
     picks_after(candidates, picked, &failed_hosts, wanted, per_host)
 }
 
@@ -334,7 +334,7 @@ mod tests {
     }
 
     #[test]
-    fn a_backfill_skips_failed_hosts_picked_pages_and_full_hosts() {
+    fn replacement_picks_skip_failed_hosts_picked_pages_and_full_hosts() {
         let candidates = merge(&[(
             ResearchAngle::Search,
             vec![
@@ -351,17 +351,20 @@ mod tests {
         )])
         .candidates;
         let picked = [0, 1];
-        assert_eq!(backfill(&candidates, &picked, &[0], 3, PAGES_PER_HOST), [3]);
         assert_eq!(
-            backfill(&candidates, &picked, &[0, 1], 3, PAGES_PER_HOST),
+            replacement_picks(&candidates, &picked, &[0], 3, PAGES_PER_HOST),
+            [3]
+        );
+        assert_eq!(
+            replacement_picks(&candidates, &picked, &[0, 1], 3, PAGES_PER_HOST),
             [5, 6]
         );
         assert_eq!(
-            backfill(&candidates, &[0, 1, 2], &[0, 1, 2], 9, PAGES_PER_HOST),
+            replacement_picks(&candidates, &[0, 1, 2], &[0, 1, 2], 9, PAGES_PER_HOST),
             [5, 6, 7],
             "at most three replacement pages"
         );
-        assert!(backfill(&candidates, &picked, &[0], 0, PAGES_PER_HOST).is_empty());
-        assert!(backfill(&candidates, &picked, &[], 3, PAGES_PER_HOST).is_empty());
+        assert!(replacement_picks(&candidates, &picked, &[0], 0, PAGES_PER_HOST).is_empty());
+        assert!(replacement_picks(&candidates, &picked, &[], 3, PAGES_PER_HOST).is_empty());
     }
 }

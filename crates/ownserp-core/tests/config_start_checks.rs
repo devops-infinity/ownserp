@@ -382,10 +382,10 @@ fn every_token_set_meets_every_bind() {
                 .iter()
                 .map(ToString::to_string)
                 .collect();
-            let expect_refusal = !has_tokens;
+            let should_refuse = !has_tokens;
             assert_eq!(
                 refusals.len(),
-                usize::from(expect_refusal),
+                usize::from(should_refuse),
                 "{label}: {refusals:?}"
             );
             for refusal in &refusals {

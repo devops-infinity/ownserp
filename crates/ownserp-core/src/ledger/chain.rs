@@ -121,30 +121,35 @@ pub(super) enum Line {
 }
 
 impl ChainState {
-    pub(super) fn sync_with(&mut self, file: &File, path: &Path, repair: bool) -> Result<()> {
+    pub(super) fn sync_with(
+        &mut self,
+        file: &File,
+        path: &Path,
+        should_repair: bool,
+    ) -> Result<()> {
         let identity = file_identity(file)?;
         if identity != self.identity {
-            return self.reload(file, path, repair, identity);
+            return self.reload(file, path, should_repair, identity);
         }
-        self.catch_up(file, path, repair)
+        self.catch_up(file, path, should_repair)
     }
 
     fn reload(
         &mut self,
         file: &File,
         path: &Path,
-        repair: bool,
+        should_repair: bool,
         identity: Option<FileId>,
     ) -> Result<()> {
         let mut cursor = load_chain(file, path)?;
-        settle_tail(file, path, &mut cursor, repair)?;
+        settle_tail(file, path, &mut cursor, should_repair)?;
         lock_down_file(path, file)?;
         self.cursor = cursor;
         self.identity = identity;
         Ok(())
     }
 
-    fn catch_up(&mut self, file: &File, path: &Path, repair: bool) -> Result<()> {
+    fn catch_up(&mut self, file: &File, path: &Path, should_repair: bool) -> Result<()> {
         let file_len = file_len(file)?;
         if file_len < self.cursor.offset {
             tracing::warn!(
@@ -154,14 +159,14 @@ impl ChainState {
                 "the ledger is shorter than the part this process already read; reading its chain again from the start"
             );
             let identity = self.identity;
-            return self.reload(file, path, repair, identity);
+            return self.reload(file, path, should_repair, identity);
         }
         if file_len == self.cursor.offset {
             return Ok(());
         }
         let mut next = self.cursor.clone();
         let extended = extend_chain(file, path, &mut next)
-            .and_then(|()| settle_tail(file, path, &mut next, repair));
+            .and_then(|()| settle_tail(file, path, &mut next, should_repair));
         if let Err(error) = extended {
             tracing::warn!(
                 path = %path.display(),
@@ -169,7 +174,7 @@ impl ChainState {
                 "the ledger does not continue the part this process already read; reading its chain again from the start"
             );
             let identity = self.identity;
-            return self.reload(file, path, repair, identity);
+            return self.reload(file, path, should_repair, identity);
         }
         self.cursor = next;
         Ok(())
@@ -359,17 +364,17 @@ fn undo_failed_write(
 }
 
 pub(super) fn parse_line(raw: &[u8]) -> (Line, bool) {
-    let terminated = raw.last() == Some(&b'\n');
+    let is_terminated = raw.last() == Some(&b'\n');
     let body = raw.strip_suffix(b"\n").unwrap_or(raw);
     let text = String::from_utf8_lossy(body);
     if text.trim().is_empty() {
-        return (Line::Blank, terminated);
+        return (Line::Blank, is_terminated);
     }
     let line = match serde_json::from_str::<LedgerRow>(&text) {
         Ok(row) => Line::Row(Box::new(row)),
         Err(error) => Line::Garbage(error),
     };
-    (line, terminated)
+    (line, is_terminated)
 }
 
 pub(super) fn links(prev: &str, seq: u64, row: &LedgerRow) -> bool {
@@ -379,13 +384,13 @@ pub(super) fn links(prev: &str, seq: u64, row: &LedgerRow) -> bool {
 pub(super) fn read_line_capped<R: BufRead>(reader: &mut R) -> std::io::Result<Option<Vec<u8>>> {
     let mut line = Vec::new();
     loop {
-        let (used, found) = {
+        let (used, newline) = {
             let available = reader.fill_buf()?;
             if available.is_empty() {
                 return Ok(if line.is_empty() { None } else { Some(line) });
             }
-            let found = available.iter().position(|byte| *byte == b'\n');
-            let used = found.map_or(available.len(), |index| index.saturating_add(1));
+            let newline = available.iter().position(|byte| *byte == b'\n');
+            let used = newline.map_or(available.len(), |index| index.saturating_add(1));
             if line.len().saturating_add(used) > MAX_LINE_BYTES {
                 return Err(std::io::Error::new(
                     std::io::ErrorKind::InvalidData,
@@ -397,10 +402,10 @@ pub(super) fn read_line_capped<R: BufRead>(reader: &mut R) -> std::io::Result<Op
                 None => available,
             };
             line.extend_from_slice(chunk);
-            (used, found.is_some())
+            (used, newline.is_some())
         };
         reader.consume(used);
-        if found {
+        if newline {
             return Ok(Some(line));
         }
     }
@@ -429,14 +434,14 @@ pub(super) fn read_rows<F>(
     file: &File,
     path: &Path,
     start: u64,
-    strict: bool,
+    is_strict: bool,
     visit: F,
 ) -> Result<(u64, u64)>
 where
     F: FnMut(&LedgerRow) -> Result<()>,
 {
     let mut reader = reader_from(file, start)?;
-    let (rows, valid_len) = walk_reader(&mut reader, path, strict, visit)?;
+    let (rows, valid_len) = walk_reader(&mut reader, path, is_strict, visit)?;
     Ok((rows, start.saturating_add(valid_len)))
 }
 
@@ -465,7 +470,12 @@ fn extend_chain(file: &File, path: &Path, cursor: &mut Cursor) -> Result<()> {
     Ok(())
 }
 
-fn walk_reader<R, F>(reader: &mut R, path: &Path, strict: bool, mut visit: F) -> Result<(u64, u64)>
+fn walk_reader<R, F>(
+    reader: &mut R,
+    path: &Path,
+    is_strict: bool,
+    mut visit: F,
+) -> Result<(u64, u64)>
 where
     R: BufRead,
     F: FnMut(&LedgerRow) -> Result<()>,
@@ -486,14 +496,14 @@ where
             }
             (Line::Row(row), false) => {
                 check_version(&row, path)?;
-                unterminated_tail(strict, path, None)?;
+                unterminated_tail(is_strict, path, None)?;
                 break;
             }
             (Line::Garbage(error), true) => {
                 return Err(Error::Ledger(format!("unreadable ledger line: {error}")));
             }
             (Line::Garbage(error), false) => {
-                unterminated_tail(strict, path, Some(&error))?;
+                unterminated_tail(is_strict, path, Some(&error))?;
                 break;
             }
         }
@@ -502,11 +512,11 @@ where
 }
 
 fn unterminated_tail(
-    strict: bool,
+    is_strict: bool,
     path: &Path,
     parse_error: Option<&serde_json::Error>,
 ) -> Result<()> {
-    match (strict, parse_error) {
+    match (is_strict, parse_error) {
         (true, None) => Err(Error::Ledger(format!(
             "{} ends with an unterminated line",
             file_label(path)
@@ -548,14 +558,14 @@ pub(super) fn settle_tail(
     file: &File,
     path: &Path,
     cursor: &mut Cursor,
-    repair: bool,
+    should_repair: bool,
 ) -> Result<()> {
     let file_len = file_len(file)?;
     if file_len <= cursor.offset {
         return Ok(());
     }
     let tail = linked_tail(file, path, cursor)?;
-    if !repair {
+    if !should_repair {
         if cursor.seq == 0 && tail.is_none() {
             return Err(not_a_ledger(path));
         }

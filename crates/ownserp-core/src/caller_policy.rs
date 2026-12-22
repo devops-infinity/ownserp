@@ -91,7 +91,7 @@ pub(crate) struct CallerCaps {
 }
 
 impl CallerCaps {
-    fn of(caller: &str, rule: Option<&CallerRule>) -> Self {
+    fn from_rule(caller: &str, rule: Option<&CallerRule>) -> Self {
         Self {
             name: caller.to_owned(),
             calls_per_day: rule.and_then(|rule| rule.calls_per_day),
@@ -315,12 +315,12 @@ pub(crate) struct CallerPolicy {
     source: Option<PolicySource>,
     state: Mutex<PolicyState>,
     refusals: RefusalCounts,
-    scrape_off: bool,
+    is_scrape_off: bool,
 }
 
 impl CallerPolicy {
     pub(crate) fn load(settings: &Settings) -> Result<Self> {
-        let scrape_off = specs::SPECS
+        let is_scrape_off = specs::SPECS
             .iter()
             .filter(|spec| spec.kind == ToolKind::Scrape)
             .all(|spec| {
@@ -330,7 +330,7 @@ impl CallerPolicy {
             });
         let Some(source) = PolicySource::from_settings(settings) else {
             return Ok(Self {
-                scrape_off,
+                is_scrape_off,
                 ..Self::default()
             });
         };
@@ -346,7 +346,7 @@ impl CallerPolicy {
             }),
             source: Some(source),
             refusals: RefusalCounts::default(),
-            scrape_off,
+            is_scrape_off,
         })
     }
 
@@ -382,7 +382,7 @@ impl CallerPolicy {
     }
 
     fn caps_of(&self, caller: &str) -> CallerCaps {
-        CallerCaps::of(caller, self.rules().get(caller))
+        CallerCaps::from_rule(caller, self.rules().get(caller))
     }
 
     pub(crate) fn credits_to_hold(
@@ -394,12 +394,12 @@ impl CallerPolicy {
         let Some(caller) = caller else {
             return 0;
         };
-        let reads_allowed = !self.scrape_off
+        let can_read_pages = !self.is_scrape_off
             && self
                 .rules()
                 .get(caller)
                 .is_none_or(|rule| scrape_tool().is_some_and(|scrape| rule.allows(scrape)));
-        worst_hold(name, arguments, reads_allowed)
+        worst_hold(name, arguments, can_read_pages)
     }
 
     pub(crate) fn note_refusal(&self, error: &Error) {
@@ -496,13 +496,13 @@ impl CallerPolicy {
         match reloaded {
             None => state.confirmed_at = Some(now),
             Some(Ok((rules, stamp, store))) => {
-                let changed = state.rules.as_ref() != &rules || failing;
+                let has_changed = state.rules.as_ref() != &rules || failing;
                 state.rules = Arc::new(rules);
                 state.stamp = stamp;
                 state.store_stamp = store;
                 state.confirmed_at = Some(now);
                 state.failing_since = None;
-                if changed {
+                if has_changed {
                     tracing::info!(callers = state.rules.len(), "reloaded the caller policy");
                 }
             }

@@ -2,7 +2,8 @@ use std::future::Future;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
 
-pub(crate) type ProgressSink = Arc<dyn Fn(f64, Option<f64>, &str) + Send + Sync>;
+/// Called with the step number, the number of steps when it is known, and one line of text, for each finished part of a call.
+pub type ProgressSink = Arc<dyn Fn(f64, Option<f64>, &str) + Send + Sync>;
 
 #[derive(Clone, Default)]
 pub(crate) struct Progress {

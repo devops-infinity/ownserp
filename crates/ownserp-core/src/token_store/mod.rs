@@ -25,7 +25,7 @@ const SECRET_BYTES: usize = 32;
 const DIGEST_BYTES: usize = 32;
 const BASE64URL: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
 
-type Digest32 = [u8; DIGEST_BYTES];
+type TokenDigest = [u8; DIGEST_BYTES];
 
 /// Whether a managed token can still be used.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -56,7 +56,7 @@ impl TokenStatus {
 pub struct StoredToken {
     id: String,
     name: Arc<str>,
-    hash: Digest32,
+    hash: TokenDigest,
     created_at: u64,
     expires_at: Option<u64>,
     revoked_at: Option<u64>,
@@ -336,8 +336,8 @@ pub fn remove_token(path: &Path, id_or_name: &str) -> Result<Option<StoredToken>
     }
     file::update(path, file::REMOVING, |tokens| {
         let removed = position_of(tokens, id_or_name).map(|index| tokens.remove(index));
-        let changed = removed.is_some();
-        Ok((removed, changed))
+        let is_changed = removed.is_some();
+        Ok((removed, is_changed))
     })
 }
 
@@ -400,12 +400,12 @@ fn token_text(id: &str, secret: &[u8]) -> SecretString {
 fn token_id(presented: &str) -> Option<&str> {
     let rest = presented.strip_prefix(TOKEN_PREFIX)?;
     let (id, secret) = rest.split_once('_')?;
-    let id_ok = id.len() == ID_BYTES * 2 && valid_id(id);
-    let secret_ok = secret.len() == base64url_len(SECRET_BYTES)
+    let is_id_valid = id.len() == ID_BYTES * 2 && valid_id(id);
+    let is_secret_valid = secret.len() == base64url_len(SECRET_BYTES)
         && secret
             .bytes()
             .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'));
-    (id_ok && secret_ok).then_some(id)
+    (is_id_valid && is_secret_valid).then_some(id)
 }
 
 pub(crate) fn valid_token_name(name: &str) -> bool {
@@ -424,7 +424,7 @@ fn valid_id(id: &str) -> bool {
             .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
 }
 
-fn digest_of(text: &str) -> Digest32 {
+fn digest_of(text: &str) -> TokenDigest {
     Sha256::digest(text.as_bytes()).into()
 }
 

@@ -173,6 +173,19 @@ impl Default for ShutdownTiming {
     }
 }
 
+impl ShutdownTiming {
+    const fn for_load(self, is_idle_on_loopback: bool) -> Self {
+        if is_idle_on_loopback {
+            Self {
+                drain: Duration::ZERO,
+                ..self
+            }
+        } else {
+            self
+        }
+    }
+}
+
 #[derive(Debug, Default)]
 struct LogWindow {
     last: Option<Instant>,
@@ -420,6 +433,7 @@ pub async fn serve_http(settings: Settings) -> Result<()> {
         &settings,
         ShutdownTiming::default(),
         shutdown_signal(),
+        shutdown_signal(),
     )
     .await
 }
@@ -432,6 +446,7 @@ pub async fn serve_http_on(listener: TcpListener, settings: Settings) -> Result<
         handler,
         &settings,
         ShutdownTiming::default(),
+        shutdown_signal(),
         shutdown_signal(),
     )
     .await
@@ -470,8 +485,8 @@ fn joined_refusal(refusals: Vec<Error>) -> Option<Error> {
     Some(Error::Config(messages.join("; ")))
 }
 
-fn resolved_refusal(settings: &Settings, listener_loopback: bool) -> Option<Error> {
-    let reason = if listener_loopback {
+fn resolved_refusal(settings: &Settings, is_listener_loopback: bool) -> Option<Error> {
+    let reason = if is_listener_loopback {
         settings.reach_beyond_this_machine()?
     } else {
         format!("{} resolved to a non-loopback address", settings.bind())
@@ -500,8 +515,10 @@ async fn serve_listener(
     settings: &Settings,
     timing: ShutdownTiming,
     shutdown: impl Future<Output = ()>,
+    second_shutdown: impl Future<Output = ()>,
 ) -> Result<()> {
-    if let Some(refusal) = resolved_refusal(settings, listener_is_loopback(&listener)) {
+    let is_loopback = listener_is_loopback(&listener);
+    if let Some(refusal) = resolved_refusal(settings, is_loopback) {
         return Err(refusal);
     }
     warn_about_open_spending(settings);
@@ -530,11 +547,31 @@ async fn serve_listener(
     let outcome = tokio::select! {
         result = &mut handle => http_result(result),
         () = shutdown => {
-            drain_and_stop(&mut handle, &shared, &in_flight, timing, &cancel, &stop_tx).await
+            let timing = timing.for_load(is_loopback && in_flight.idle());
+            let stopped = tokio::select! {
+                stopped = drain_and_stop(&mut handle, &shared, &in_flight, timing, &cancel, &stop_tx) => {
+                    Some(stopped)
+                }
+                () = second_shutdown => None,
+            };
+            match stopped {
+                Some(stopped) => stopped,
+                None => {
+                    stop_now(&mut handle, &cancel).await;
+                    Ok(())
+                }
+            }
         }
     };
     flusher.flush_ledger().await;
     outcome
+}
+
+async fn stop_now(handle: &mut JoinHandle<std::io::Result<()>>, cancel: &CancellationToken) {
+    tracing::warn!("a second stop signal: running calls are cancelled and the ledger is written");
+    cancel.cancel();
+    handle.abort();
+    let _ = handle.await;
 }
 
 async fn drain_and_stop(
@@ -924,10 +961,20 @@ mod tests {
         shutdown: impl Future<Output = ()> + Send + 'static,
         timing: ShutdownTiming,
     ) -> (SocketAddr, JoinHandle<Result<()>>) {
+        start_with_two_signals(handler, settings, shutdown, std::future::pending(), timing).await
+    }
+
+    async fn start_with_two_signals(
+        handler: OwnserpHandler,
+        settings: Settings,
+        first: impl Future<Output = ()> + Send + 'static,
+        second: impl Future<Output = ()> + Send + 'static,
+        timing: ShutdownTiming,
+    ) -> (SocketAddr, JoinHandle<Result<()>>) {
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
         let address = listener.local_addr().expect("address");
         let server = tokio::spawn(async move {
-            serve_listener(listener, handler, &settings, timing, shutdown).await
+            serve_listener(listener, handler, &settings, timing, first, second).await
         });
         (address, server)
     }
@@ -941,12 +988,16 @@ mod tests {
         )
     }
 
-    fn expected_readiness(draining: bool, key: bool, healthy: bool) -> Option<&'static str> {
-        if draining {
+    fn expected_readiness(
+        is_draining: bool,
+        has_key: bool,
+        is_healthy: bool,
+    ) -> Option<&'static str> {
+        if is_draining {
             Some(code::SHUTTING_DOWN)
-        } else if !key {
+        } else if !has_key {
             Some(code::AUTH_MISSING)
-        } else if !healthy {
+        } else if !is_healthy {
             Some(code::LEDGER_FAULT)
         } else {
             None
@@ -1391,6 +1442,70 @@ mod tests {
         assert_eq!(rows[0]["status"], "error:ownserp.cancelled");
         assert!(rows[0]["credits_actual"].is_null(), "{rows:?}");
         server.abort();
+    }
+
+    #[tokio::test]
+    async fn an_idle_server_on_loopback_stops_without_the_drain() {
+        let scratch = ScratchDir::new("idle-stop");
+        let (handler, settings) =
+            handler_against(&scratch, &[KEY_ENV, SPEND_CAP_TOKENS], "http://127.0.0.1:9");
+        let slow = ShutdownTiming {
+            drain: Duration::from_secs(60),
+            ..QUICK_STOP
+        };
+        assert_eq!(slow.for_load(false).drain, Duration::from_secs(60));
+        let first = tokio::time::sleep(Duration::from_millis(50));
+        let (_address, server) = start(handler, settings, first, slow).await;
+        let stopped = tokio::time::timeout(Duration::from_secs(10), server)
+            .await
+            .expect("nothing to drain")
+            .expect("server task");
+        assert!(stopped.is_ok(), "{stopped:?}");
+    }
+
+    #[tokio::test]
+    async fn a_second_signal_cancels_the_running_call_and_still_books_it() {
+        let scratch = ScratchDir::new("second-signal");
+        let upstream = delayed_search_upstream(Duration::from_secs(60), 200).await;
+        let (handler, settings) =
+            handler_against(&scratch, &[KEY_ENV, SPEND_CAP_TOKENS], &upstream.uri());
+        let ledger = ledger_file(&settings);
+        let slow = ShutdownTiming {
+            drain: Duration::from_secs(60),
+            grace: Duration::from_secs(60),
+            close: Duration::from_secs(60),
+        };
+        let first = Arc::new(tokio::sync::Notify::new());
+        let second = Arc::new(tokio::sync::Notify::new());
+        let (first_seen, second_seen) = (Arc::clone(&first), Arc::clone(&second));
+        let (address, server) = start_with_two_signals(
+            handler,
+            settings,
+            async move { first_seen.notified().await },
+            async move { second_seen.notified().await },
+            slow,
+        )
+        .await;
+        let mut stream = TcpStream::connect(address).await.expect("connect");
+        stream
+            .write_all(search_request().as_bytes())
+            .await
+            .expect("write");
+        let sent_since = Instant::now();
+        while upstream_count(&upstream).await == 0 {
+            assert!(sent_since.elapsed() < Duration::from_secs(5), "never sent");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        first.notify_one();
+        second.notify_one();
+        let stopped = tokio::time::timeout(Duration::from_secs(10), server)
+            .await
+            .expect("the second signal ends the wait")
+            .expect("server task");
+        assert!(stopped.is_ok(), "{stopped:?}");
+        let rows = ledger_rows(&ledger);
+        assert_eq!(rows.len(), 1, "{rows:?}");
+        assert_eq!(rows[0]["status"], "error:ownserp.cancelled", "{rows:?}");
     }
 
     #[tokio::test]
@@ -1899,15 +2014,15 @@ mod tests {
         drop(stream);
 
         let closed = Instant::now();
-        let mut inflight = Value::Null;
+        let mut running = Value::Null;
         while closed.elapsed() < Duration::from_secs(5) {
-            inflight = exchange(address, "GET", "/metrics", "").await.json()["inflight"].clone();
-            if inflight == 0 {
+            running = exchange(address, "GET", "/metrics", "").await.json()["inflight"].clone();
+            if running == 0 {
                 break;
             }
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
-        assert_eq!(inflight, 0, "the call slot was not released");
+        assert_eq!(running, 0, "the call slot was not released");
         tokio::time::sleep(Duration::from_millis(700)).await;
         assert_eq!(
             upstream_count(&upstream).await,

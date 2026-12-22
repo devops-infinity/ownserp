@@ -1,0 +1,59 @@
+---
+source: crates/ownserp/src/results.rs
+expression: shown
+---
+===== 80 columns =====
+search: 2 results, 1 credit ($0.0010)
+
+Answer:
+  select!
+  A macro of the tokio crate.
+  https://docs.rs/tokio
+
+1.  Tokio select
+    https://docs.rs/tokio/latest/tokio/macro.select.html
+    2026-11-02
+    Waits on multiple concurrent branches, returning when the first branch
+    completes and cancelling the remaining branches.
+
+2.  Select in Rust
+    https://example.org/select
+
+People also ask:
+  Is select fair?
+
+Related searches:
+  tokio join
+
+Notes:
+  More results follow.
+    next:  Pass page 2.
+
+===== 40 columns =====
+search: 2 results, 1 credit ($0.0010)
+
+Answer:
+  select!
+  A macro of the tokio crate.
+  https://docs.rs/tokio
+
+1.  Tokio select
+    https://docs.rs/tokio/latest/tokio/macro.select.html
+    2026-11-02
+    Waits on multiple concurrent
+    branches, returning when the first
+    branch completes and cancelling the
+    remaining branches.
+
+2.  Select in Rust
+    https://example.org/select
+
+People also ask:
+  Is select fair?
+
+Related searches:
+  tokio join
+
+Notes:
+  More results follow.
+    next:  Pass page 2.

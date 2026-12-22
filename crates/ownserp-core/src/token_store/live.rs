@@ -21,7 +21,7 @@ struct LiveState {
     checked_at: Option<Instant>,
     confirmed_at: Option<Instant>,
     failing_since: Option<Instant>,
-    fail_closed: bool,
+    is_failing_closed: bool,
     warned_at: Option<Instant>,
     empty_warned_at: Option<Instant>,
     usable_store_tokens: usize,
@@ -31,7 +31,7 @@ impl LiveState {
     fn view(&self, now: Instant) -> StoreView {
         StoreView {
             store: Arc::clone(&self.store),
-            refuse_store_tokens: self.fail_closed,
+            refuse_store_tokens: self.is_failing_closed,
             usable_store_tokens: self.usable_store_tokens,
             reload_failing: self.failing_since.is_some(),
             last_good_age: self
@@ -145,24 +145,24 @@ impl LiveTokens {
         stamp: Option<FileStamp>,
         now: Instant,
     ) {
-        if state.fail_closed {
+        if state.is_failing_closed {
             tracing::info!(
                 path = %self.path.display(),
                 "the token store reads again; store tokens are accepted again"
             );
         }
-        let emptied = !state.store.is_empty() && store.is_empty();
+        let is_emptied = !state.store.is_empty() && store.is_empty();
         state.store = Arc::new(store);
         state.stamp = stamp;
         state.confirmed_at = Some(now);
         state.failing_since = None;
-        state.fail_closed = false;
+        state.is_failing_closed = false;
         tracing::info!(
             path = %self.path.display(),
             tokens = state.store.tokens().len(),
             "reloaded the token store"
         );
-        if emptied && admit(&mut state.empty_warned_at, now) {
+        if is_emptied && admit(&mut state.empty_warned_at, now) {
             self.warn_emptied();
         }
     }
@@ -189,8 +189,8 @@ impl LiveTokens {
                 "the token store could not be reloaded; the last good copy stays in use for up to 60 seconds, then store tokens are refused until the store reads again; this warning repeats at most once a minute"
             );
         }
-        if !state.fail_closed && now.saturating_duration_since(since) > FAIL_CLOSED_AFTER {
-            state.fail_closed = true;
+        if !state.is_failing_closed && now.saturating_duration_since(since) > FAIL_CLOSED_AFTER {
+            state.is_failing_closed = true;
             tracing::warn!(
                 path = %self.path.display(),
                 "the token store has not read for over 60 seconds; store tokens are refused until it reads again, and static tokens still work"
@@ -200,7 +200,7 @@ impl LiveTokens {
 }
 
 fn usable_in(state: &LiveState) -> usize {
-    if state.fail_closed {
+    if state.is_failing_closed {
         0
     } else {
         state.store.usable(unix_now())
@@ -208,7 +208,7 @@ fn usable_in(state: &LiveState) -> usize {
 }
 
 fn admit(last: &mut Option<Instant>, now: Instant) -> bool {
-    let open = last.is_none_or(|at| now.saturating_duration_since(at) >= WARN_EVERY);
+    let open = last.is_none_or(|last_at| now.saturating_duration_since(last_at) >= WARN_EVERY);
     if open {
         *last = Some(now);
     }

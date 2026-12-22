@@ -11,7 +11,7 @@ use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 
 use super::run_once_files::{Fault, Files, STORE_FILE, answer_label, is_claim_id};
-use crate::error::{Error, code};
+use crate::error::{Error, MAY_BE_BILLED, code};
 use crate::response::{Note, note};
 use crate::sync::lock;
 use crate::utc::millis;
@@ -24,15 +24,19 @@ const MAX_ENTRIES: usize = 1024;
 const MAX_STORED_BYTES: usize = 64 * 1024 * 1024;
 const MAX_CALLER_ENTRIES: usize = MAX_ENTRIES / 4;
 const MAX_CALLER_BYTES: usize = MAX_STORED_BYTES / 4;
-const STORE_FORMAT: u64 = 1;
+const STORE_FORMAT: u64 = 2;
 const CLAIM_ID_BYTES: usize = 16;
 const FULL_RETRY_SECS: u64 = 2;
-const CALLER_FULL_MESSAGE: &str =
-    "this caller holds the most run-once keys kept for one caller, and each one still runs";
-const STORE_FULL_MESSAGE: &str = "the run-once store is full of calls that are still running";
-const FULL_REMEDY: &str = "Every run-once slot is held by a call that is still running, so nothing was sent or billed. Wait the seconds in retryAfterSecs and send the same call with the same runOnceKey.";
+const CALLER_FULL_MESSAGE: &str = "this caller holds the most run-once keys kept for one caller, and each one still runs or has an unknown outcome";
+const STORE_FULL_MESSAGE: &str =
+    "the run-once store is full of calls that still run or whose outcome is unknown";
+const FULL_REMEDY: &str = "Every run-once slot is held by a call that still runs or whose outcome is unknown, so nothing was sent or billed. Wait the seconds in retryAfterSecs and send the same call with the same runOnceKey.";
+const UNKNOWN_REMEDY: &str = "The first call with this runOnceKey may have been billed, so nothing was sent again. Call usage to see whether it was billed. Send a new runOnceKey only when you accept to pay for the call again. This key is held for 24 hours after its first call.";
 const IN_FLIGHT_REMEDY: &str = "The first call with this runOnceKey is still running. Wait the seconds in retryAfterSecs and send the same call with the same key: it returns that call's answer without paying again.";
 const REUSED_REMEDY: &str = "This runOnceKey already belongs to a call with other arguments. Send a new key for new work, or the original arguments to get the stored answer.";
+
+const UNKNOWN_MESSAGE: &str =
+    "the first call with this runOnceKey ended with no stored answer and may have been billed";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Limits {
@@ -63,6 +67,7 @@ enum Settled {
         pid: u32,
         deadline_unix_ms: u64,
     },
+    Unknown,
     Answered {
         answered_unix_ms: u64,
         bytes: usize,
@@ -92,15 +97,21 @@ impl Entry {
         matches!(self.settled, Settled::Running { .. })
     }
 
+    const fn is_answered(&self) -> bool {
+        matches!(self.settled, Settled::Answered { .. })
+    }
+
     fn is_live(&self, now_ms: u64) -> bool {
-        let is_fresh = now_ms.saturating_sub(self.claimed_unix_ms) < millis(KEY_TTL);
-        is_fresh
-            && match self.settled {
-                Settled::Running {
-                    deadline_unix_ms, ..
-                } => now_ms < deadline_unix_ms,
-                Settled::Answered { .. } => true,
-            }
+        now_ms.saturating_sub(self.claimed_unix_ms) < millis(KEY_TTL)
+    }
+
+    const fn passed_its_deadline(&self, now_ms: u64) -> bool {
+        match self.settled {
+            Settled::Running {
+                deadline_unix_ms, ..
+            } => now_ms >= deadline_unix_ms,
+            Settled::Unknown | Settled::Answered { .. } => false,
+        }
     }
 }
 
@@ -127,6 +138,7 @@ pub(crate) struct Ticket {
     shared: Arc<Shared>,
     scope: Scope,
     claim_id: String,
+    has_started: bool,
     is_settled: bool,
 }
 
@@ -135,14 +147,20 @@ impl std::fmt::Debug for Ticket {
         formatter
             .debug_struct("Ticket")
             .field("scope", &self.scope)
+            .field("has_started", &self.has_started)
             .field("is_settled", &self.is_settled)
             .finish_non_exhaustive()
     }
 }
 
 impl Ticket {
+    /// From here on the call may be billed, so a ticket dropped without an answer holds its key.
+    pub(crate) const fn start(&mut self) {
+        self.has_started = true;
+    }
+
     fn owns(&self, entry: &Entry) -> bool {
-        entry.claim_id == self.claim_id && entry.is_for(&self.scope) && entry.is_running()
+        entry.claim_id == self.claim_id && entry.is_for(&self.scope) && !entry.is_answered()
     }
 }
 
@@ -151,10 +169,17 @@ impl Drop for Ticket {
         if self.is_settled {
             return;
         }
-        if let Err(fault) = off_the_workers(|| self.shared.release(self)) {
+        let outcome = off_the_workers(|| {
+            if self.has_started {
+                self.shared.hold(self)
+            } else {
+                self.shared.release(self)
+            }
+        });
+        if let Err(fault) = outcome {
             tracing::warn!(
                 error = %fault.into_error(),
-                "a run-once key could not be freed; it runs again once its claim passes its deadline"
+                "a run-once key could not be settled; it is held for 24 hours after its first call"
             );
         }
     }
@@ -344,36 +369,35 @@ impl RunOnceStore {
         let fingerprint = fingerprint_of(arguments);
         let now_ms = unix_millis(now);
         let shared = &self.shared;
-        off_the_workers(|| {
-            let _turn = lock(&shared.turn);
-            let _held = shared.files.lock().map_err(Fault::into_error)?;
-            let mut entries = shared.load(now_ms).map_err(Fault::into_error)?;
-            if let Some(entry) = entries.iter().find(|entry| entry.is_for(&scope)) {
-                return shared.answer_held(entry, &fingerprint);
-            }
-            shared.make_slot(&mut entries, &scope.caller)?;
-            let claim_id = new_claim_id();
-            entries.push(Entry {
-                v: STORE_FORMAT,
-                caller: scope.caller.clone(),
-                tool: scope.tool.clone(),
-                key: scope.key.clone(),
-                fingerprint,
-                claim_id: claim_id.clone(),
-                claimed_unix_ms: now_ms,
-                settled: Settled::Running {
-                    pid: std::process::id(),
-                    deadline_unix_ms: now_ms.saturating_add(millis(running_for)),
-                },
-            });
-            shared.commit(&entries).map_err(Fault::into_error)?;
-            Ok(Claim::Run(Ticket {
-                shared: Arc::clone(shared),
-                scope,
-                claim_id,
-                is_settled: false,
-            }))
-        })
+        let _turn = lock(&shared.turn);
+        let _held = shared.files.lock().map_err(Fault::into_error)?;
+        let mut entries = shared.load(now_ms).map_err(Fault::into_error)?;
+        if let Some(entry) = entries.iter().find(|entry| entry.is_for(&scope)) {
+            return shared.answer_held(entry, &fingerprint);
+        }
+        shared.make_slot(&mut entries, &scope.caller, now_ms)?;
+        let claim_id = new_claim_id();
+        entries.push(Entry {
+            v: STORE_FORMAT,
+            caller: scope.caller.clone(),
+            tool: scope.tool.clone(),
+            key: scope.key.clone(),
+            fingerprint,
+            claim_id: claim_id.clone(),
+            claimed_unix_ms: now_ms,
+            settled: Settled::Running {
+                pid: std::process::id(),
+                deadline_unix_ms: now_ms.saturating_add(millis(running_for)),
+            },
+        });
+        shared.commit(&entries).map_err(Fault::into_error)?;
+        Ok(Claim::Run(Ticket {
+            shared: Arc::clone(shared),
+            scope,
+            claim_id,
+            has_started: false,
+            is_settled: false,
+        }))
     }
 
     pub(crate) fn forget_caller(&self, caller: &str) -> Result<usize, Error> {
@@ -395,13 +419,23 @@ impl RunOnceStore {
 
     pub(crate) fn settle(&self, mut ticket: Ticket, result: &CallToolResult) {
         ticket.is_settled = true;
-        if let Err(fault) = off_the_workers(|| self.shared.store(&ticket, result)) {
+        if let Err(fault) = self.shared.store(&ticket, result) {
             tracing::warn!(
                 error = %fault.into_error(),
-                "a run-once answer could not be stored; its key runs again once its claim passes its deadline"
+                "a run-once answer could not be stored; its key is held for 24 hours after its first call"
             );
         }
     }
+}
+
+fn is_known_unbilled(result: &CallToolResult) -> bool {
+    result.is_error == Some(true)
+        && result
+            .structured_content
+            .as_ref()
+            .and_then(|body| body.get(MAY_BE_BILLED))
+            .and_then(Value::as_bool)
+            == Some(false)
 }
 
 impl Shared {
@@ -411,6 +445,11 @@ impl Shared {
             None => Vec::new(),
         };
         entries.retain(|entry| entry.is_live(now_ms));
+        for entry in &mut entries {
+            if entry.passed_its_deadline(now_ms) {
+                entry.settled = Settled::Unknown;
+            }
+        }
         Ok(entries)
     }
 
@@ -428,7 +467,7 @@ impl Shared {
         self.files.write_store(&text)?;
         let kept: HashSet<&str> = entries
             .iter()
-            .filter(|entry| !entry.is_running())
+            .filter(|entry| entry.is_answered())
             .map(|entry| entry.claim_id.as_str())
             .collect();
         self.files.sweep_answers(&kept);
@@ -448,6 +487,11 @@ impl Shared {
                 code: code::RUN_ONCE_IN_FLIGHT,
                 message: "the first call with this runOnceKey is still running".to_owned(),
                 remedy: IN_FLIGHT_REMEDY,
+            }),
+            Settled::Unknown => Err(Error::Refused {
+                code: code::RUN_ONCE_UNKNOWN,
+                message: UNKNOWN_MESSAGE.to_owned(),
+                remedy: UNKNOWN_REMEDY,
             }),
             Settled::Answered { bytes, sha256, .. } => self
                 .read_answer(&entry.claim_id, *bytes, sha256)
@@ -474,17 +518,19 @@ impl Shared {
             .map_err(|_| Fault::damaged(answer_label(claim_id), "it is not a stored answer"))
     }
 
-    fn make_slot(&self, entries: &mut Vec<Entry>, caller: &str) -> Result<(), Error> {
+    fn make_slot(&self, entries: &mut Vec<Entry>, caller: &str, now_ms: u64) -> Result<(), Error> {
         let held_by_caller = entries
             .iter()
             .filter(|entry| entry.caller == caller)
             .count();
         if held_by_caller >= self.limits.caller_entries && !evict(entries, Some(caller), count_one)
         {
-            return Err(store_full(CALLER_FULL_MESSAGE));
+            let wait = slot_wait(entries, Some(caller), now_ms);
+            return Err(store_full(CALLER_FULL_MESSAGE, wait));
         }
         if entries.len() >= self.limits.entries && !evict(entries, None, count_one) {
-            return Err(store_full(STORE_FULL_MESSAGE));
+            let wait = slot_wait(entries, None, now_ms);
+            return Err(store_full(STORE_FULL_MESSAGE, wait));
         }
         Ok(())
     }
@@ -497,25 +543,30 @@ impl Shared {
         if !entries.iter().any(|entry| ticket.owns(entry)) {
             return Ok(());
         }
+        if is_known_unbilled(result) {
+            entries.retain(|entry| !ticket.owns(entry));
+            return self.commit(&entries);
+        }
         let encoded = if result.is_error == Some(true) {
             None
         } else {
             serde_json::to_vec(result).ok()
         };
         let Some(answer) = encoded.filter(|answer| answer.len() <= self.limits.caller_bytes) else {
-            entries.retain(|entry| !ticket.owns(entry));
-            return self.commit(&entries);
+            return self.commit_unknown(&mut entries, ticket);
         };
         let bytes = answer.len();
         let caller = ticket.scope.caller.as_str();
         let fits = make_room(&mut entries, Some(caller), bytes, self.limits.caller_bytes)
             && make_room(&mut entries, None, bytes, self.limits.stored_bytes);
         if !fits {
-            entries.retain(|entry| !ticket.owns(entry));
-            return self.commit(&entries);
+            return self.commit_unknown(&mut entries, ticket);
         }
         let sha256 = hex::encode(Sha256::digest(&answer));
-        self.files.write_answer(&ticket.claim_id, &answer)?;
+        if let Err(fault) = self.files.write_answer(&ticket.claim_id, &answer) {
+            self.commit_unknown(&mut entries, ticket)?;
+            return Err(fault);
+        }
         if let Some(entry) = entries.iter_mut().find(|entry| ticket.owns(entry)) {
             entry.settled = Settled::Answered {
                 answered_unix_ms: now_ms,
@@ -524,6 +575,21 @@ impl Shared {
             };
         }
         self.commit(&entries)
+    }
+
+    fn commit_unknown(&self, entries: &mut [Entry], ticket: &Ticket) -> Result<(), Fault> {
+        for entry in entries.iter_mut().filter(|entry| ticket.owns(entry)) {
+            entry.settled = Settled::Unknown;
+        }
+        self.commit(entries)
+    }
+
+    fn hold(&self, ticket: &Ticket) -> Result<(), Fault> {
+        let now_ms = unix_millis(SystemTime::now());
+        let _turn = lock(&self.turn);
+        let _held = self.files.lock()?;
+        let mut entries = self.load(now_ms)?;
+        self.commit_unknown(&mut entries, ticket)
     }
 
     fn release(&self, ticket: &Ticket) -> Result<(), Fault> {
@@ -566,9 +632,10 @@ fn parse(text: &str) -> Result<Vec<Entry>, Fault> {
                 version,
             });
         }
-        let entry: Entry = serde_json::from_str(line).map_err(|_| {
+        let mut entry: Entry = serde_json::from_str(line).map_err(|_| {
             Fault::damaged(STORE_FILE, format!("line {number} is not a run-once entry"))
         })?;
+        entry.v = STORE_FORMAT;
         let is_new = is_claim_id(&entry.claim_id)
             && claim_ids.insert(entry.claim_id.clone())
             && scopes.insert((entry.caller.clone(), entry.tool.clone(), entry.key.clone()));
@@ -583,12 +650,29 @@ fn parse(text: &str) -> Result<Vec<Entry>, Fault> {
     Ok(entries)
 }
 
-fn store_full(message: &str) -> Error {
+fn store_full(message: &str, retry_after_secs: u64) -> Error {
     Error::Busy {
         message: message.to_owned(),
         remedy: FULL_REMEDY,
-        retry_after_secs: FULL_RETRY_SECS,
+        retry_after_secs,
     }
+}
+
+fn slot_wait(entries: &[Entry], caller: Option<&str>, now_ms: u64) -> u64 {
+    let held = || {
+        entries
+            .iter()
+            .filter(move |entry| caller.is_none_or(|only| entry.caller == only))
+    };
+    if held().any(Entry::is_running) {
+        return FULL_RETRY_SECS;
+    }
+    held()
+        .map(|entry| entry.claimed_unix_ms.saturating_add(millis(KEY_TTL)))
+        .min()
+        .map_or(FULL_RETRY_SECS, |expiry| {
+            (expiry.saturating_sub(now_ms) / 1_000).saturating_add(1)
+        })
 }
 
 const fn count_one(_: &Entry) -> usize {
@@ -598,7 +682,7 @@ const fn count_one(_: &Entry) -> usize {
 const fn answered_bytes(entry: &Entry) -> usize {
     match &entry.settled {
         Settled::Answered { bytes, .. } => *bytes,
-        Settled::Running { .. } => 0,
+        Settled::Running { .. } | Settled::Unknown => 0,
     }
 }
 
@@ -630,7 +714,7 @@ fn evict(entries: &mut Vec<Entry>, caller: Option<&str>, weight: fn(&Entry) -> u
     entries.len() < before
 }
 
-// A Running entry is never a victim: dropping it would let a repeat pay again.
+// Only an answered entry is a victim: dropping a running or unknown one would let a repeat pay again.
 fn victim(entries: &[Entry], caller: Option<&str>, weight: fn(&Entry) -> usize) -> Option<String> {
     let mut held: HashMap<&str, usize> = HashMap::new();
     for entry in entries {
@@ -639,7 +723,7 @@ fn victim(entries: &[Entry], caller: Option<&str>, weight: fn(&Entry) -> usize) 
     }
     entries
         .iter()
-        .filter(|entry| !entry.is_running() && caller.is_none_or(|only| entry.caller == only))
+        .filter(|entry| entry.is_answered() && caller.is_none_or(|only| entry.caller == only))
         .max_by_key(|entry| {
             let owner_holds = held.get(entry.caller.as_str()).copied().unwrap_or(0);
             (owner_holds, Reverse(entry.claimed_unix_ms))
@@ -693,6 +777,16 @@ mod tests {
             Ok(Claim::Run(ticket)) => ticket,
             other => panic!("the call must run: {other:?}"),
         }
+    }
+
+    fn started(claimed: Result<Claim, Error>) -> Ticket {
+        let mut ticket = run(claimed);
+        ticket.start();
+        ticket
+    }
+
+    fn failure(error: &Error) -> CallToolResult {
+        CallToolResult::structured_error(error.to_json())
     }
 
     fn replay(claimed: Result<Claim, Error>) -> Value {
@@ -815,15 +909,20 @@ mod tests {
     }
 
     #[test]
-    fn a_failed_call_frees_its_key_and_an_old_key_expires() {
+    fn an_unbilled_failure_frees_its_key_and_an_old_key_expires() {
         let scratch = ScratchDir::new("run-once-expiry");
         let store = store_in(&scratch);
         let now = SystemTime::now();
-        let ticket = run(store.claim(None, "scrape", "key-0002", None, now, RUNNING_FOR));
-        store.settle(
-            ticket,
-            &CallToolResult::structured_error(json!({"code": "x"})),
-        );
+        for unbilled in [
+            Error::connect_failed(std::io::Error::other("refused")),
+            Error::RateLimited {
+                message: String::new(),
+            },
+            Error::budget(crate::error::BudgetCause::Spent, "2 credits"),
+        ] {
+            let ticket = started(store.claim(None, "scrape", "key-0002", None, now, RUNNING_FOR));
+            store.settle(ticket, &failure(&unbilled));
+        }
         let again = run(store.claim(None, "scrape", "key-0002", None, now, RUNNING_FOR));
         store.settle(again, &answer("kept a day"));
         let later = now + KEY_TTL + Duration::from_secs(1);
@@ -835,6 +934,126 @@ mod tests {
             later,
             RUNNING_FOR,
         )));
+    }
+
+    fn refused_as_unknown(store: &RunOnceStore, key: &str, now: SystemTime) {
+        let held = store
+            .claim(None, "scrape", key, None, now, RUNNING_FOR)
+            .expect_err("a key whose call may have been billed is held");
+        assert_eq!(held.code(), "ownserp.run_once_unknown", "{key}");
+        assert!(!held.is_retryable(), "{key}");
+        assert_eq!(held.remedy(), UNKNOWN_REMEDY, "{key}");
+    }
+
+    #[test]
+    fn a_failure_that_may_be_billed_holds_its_key_for_the_rest_of_the_day() {
+        let scratch = ScratchDir::new("run-once-unknown");
+        let store = store_in(&scratch);
+        let now = SystemTime::now();
+        let bad_gateway = Error::Upstream {
+            status: 502,
+            message: String::new(),
+        };
+        let bad_body = Error::Upstream {
+            status: 200,
+            message: "not JSON".to_owned(),
+        };
+        let uncertain = [
+            (
+                "lost-0001",
+                Error::network(crate::error::CALLING_SERPER, std::io::Error::other("reset")),
+            ),
+            ("late-0001", Error::DeadlineExceeded),
+            ("stop-0001", Error::Cancelled),
+            ("gate-0001", bad_gateway),
+            ("body-0001", bad_body),
+            ("form-0001", Error::Projection("shape".to_owned())),
+        ];
+        for (key, error) in &uncertain {
+            let ticket = started(store.claim(None, "scrape", key, None, now, RUNNING_FOR));
+            store.settle(ticket, &failure(error));
+            refused_as_unknown(&store, key, now);
+            refused_as_unknown(&store, key, now + Duration::from_secs(23 * 60 * 60));
+        }
+        let unnamed = started(store.claim(None, "scrape", "bare-0001", None, now, RUNNING_FOR));
+        store.settle(
+            unnamed,
+            &CallToolResult::structured_error(json!({"code": "x"})),
+        );
+        refused_as_unknown(&store, "bare-0001", now);
+        let next_day = now + KEY_TTL + Duration::from_secs(1);
+        drop(run(store.claim(
+            None,
+            "scrape",
+            "lost-0001",
+            None,
+            next_day,
+            RUNNING_FOR,
+        )));
+    }
+
+    #[test]
+    fn an_answer_that_cannot_be_written_holds_its_key() {
+        let scratch = ScratchDir::new("run-once-unwritable");
+        let store = store_in(&scratch);
+        let now = SystemTime::now();
+        std::fs::write(scratch.join(ANSWERS_DIR), "a file in the folder's place").expect("block");
+        let ticket = started(store.claim(None, "scrape", "disk-0001", None, now, RUNNING_FOR));
+        store.settle(ticket, &answer("lost on the way to the disk"));
+        refused_as_unknown(&store, "disk-0001", now);
+        let entries = stored_entries(&scratch);
+        assert!(
+            matches!(entries[0].settled, Settled::Unknown),
+            "{entries:?}"
+        );
+    }
+
+    #[test]
+    fn a_store_of_the_first_format_is_rewritten_in_the_present_one() {
+        let scratch = ScratchDir::new("run-once-format-one");
+        let store = store_in(&scratch);
+        let now = SystemTime::now();
+        let ticket = run(store.claim(None, "scrape", "old-0001", None, now, RUNNING_FOR));
+        store.settle(ticket, &answer("kept"));
+        let path = scratch.join(STORE_FILE);
+        let written = std::fs::read_to_string(&path).expect("store");
+        assert!(written.contains("\"v\":2"), "{written}");
+        std::fs::write(&path, written.replace("\"v\":2", "\"v\":1")).expect("format 1");
+        let body = replay(store.claim(None, "scrape", "old-0001", None, now, RUNNING_FOR));
+        assert_eq!(body["answer"], "kept");
+        drop(run(store.claim(
+            None,
+            "scrape",
+            "new-0001",
+            None,
+            now,
+            RUNNING_FOR,
+        )));
+        let migrated = std::fs::read_to_string(&path).expect("store");
+        assert!(!migrated.contains("\"v\":1"), "{migrated}");
+    }
+
+    #[test]
+    fn a_caller_full_of_unknown_keys_waits_for_the_oldest_to_expire() {
+        let scratch = ScratchDir::new("run-once-full-unknown");
+        let store = small_store_in(&scratch);
+        let now = SystemTime::now();
+        for index in 0..SMALL.caller_entries {
+            let key = format!("held-{index:05}");
+            drop(started(store.claim(
+                Some("solo"),
+                "search",
+                &key,
+                None,
+                now,
+                RUNNING_FOR,
+            )));
+        }
+        let refused = store
+            .claim(Some("solo"), "search", "held-over", None, now, RUNNING_FOR)
+            .expect_err("an unknown key is never evicted");
+        assert_eq!(refused.code(), "ownserp.busy");
+        assert_eq!(refused.retry_after_secs(), Some(KEY_TTL.as_secs() + 1));
     }
 
     #[test]
@@ -864,11 +1083,11 @@ mod tests {
         let body = replay(store.claim(Some("a"), "search", "key-answered", None, now, RUNNING_FOR));
         assert_eq!(body["answer"], "kept");
         let entries = stored_entries(&scratch);
-        let held_by_b = entries.iter().filter(|entry| entry.caller == "b").count();
-        assert!(held_by_b <= SMALL.caller_entries, "{held_by_b}");
+        let held_by_b_count = entries.iter().filter(|entry| entry.caller == "b").count();
+        assert!(held_by_b_count <= SMALL.caller_entries, "{held_by_b_count}");
         assert!(held_bytes(&entries, Some("b")) <= SMALL.caller_bytes);
-        let answered = entries.iter().filter(|entry| !entry.is_running()).count();
-        assert_eq!(answer_files(&scratch).len(), answered);
+        let answered_count = entries.iter().filter(|entry| !entry.is_running()).count();
+        assert_eq!(answer_files(&scratch).len(), answered_count);
     }
 
     #[test]
@@ -924,7 +1143,7 @@ mod tests {
     }
 
     #[test]
-    fn a_ticket_dropped_without_settling_frees_its_key() {
+    fn a_ticket_dropped_before_its_call_starts_frees_its_key_and_after_it_holds_it() {
         let scratch = ScratchDir::new("run-once-drop");
         let store = store_in(&scratch);
         let now = SystemTime::now();
@@ -967,6 +1186,15 @@ mod tests {
             now,
             RUNNING_FOR,
         ));
+        drop(started(store.claim(
+            None,
+            "scrape",
+            "drop-0002",
+            None,
+            now,
+            RUNNING_FOR,
+        )));
+        refused_as_unknown(&store, "drop-0002", now);
     }
 
     #[test]
@@ -1060,7 +1288,7 @@ mod tests {
     }
 
     #[test]
-    fn a_running_entry_past_its_deadline_is_abandoned_and_the_key_runs_again() {
+    fn a_running_entry_past_its_deadline_holds_its_key_until_a_late_answer_arrives() {
         let scratch = ScratchDir::new("run-once-abandoned");
         let first = store_in(&scratch);
         let second = store_in(&scratch);
@@ -1095,16 +1323,18 @@ mod tests {
             )
             .expect_err("still inside its deadline");
         assert_eq!(in_flight.code(), "ownserp.run_once_in_flight");
-        let fresh = run(second.claim(
-            Some("reader"),
-            "search",
-            "orphan-0001",
-            None,
-            now + Duration::from_secs(31),
-            running_for,
-        ));
+        let abandoned = second
+            .claim(
+                Some("reader"),
+                "search",
+                "orphan-0001",
+                None,
+                now + Duration::from_secs(31),
+                running_for,
+            )
+            .expect_err("nobody knows whether the first call was billed");
+        assert_eq!(abandoned.code(), "ownserp.run_once_unknown");
         first.settle(stale, &answer("late"));
-        second.settle(fresh, &answer("fresh"));
         let body = replay(first.claim(
             Some("reader"),
             "search",
@@ -1113,7 +1343,7 @@ mod tests {
             now + Duration::from_secs(32),
             running_for,
         ));
-        assert_eq!(body["answer"], "fresh");
+        assert_eq!(body["answer"], "late");
     }
 
     #[test]
@@ -1420,9 +1650,9 @@ mod tests {
     #[derive(Debug, Clone, Copy)]
     struct Class {
         held: Held,
-        same_fingerprint: bool,
-        same_caller: bool,
-        fresh: bool,
+        has_same_fingerprint: bool,
+        has_same_caller: bool,
+        is_fresh: bool,
         room: Room,
     }
 
@@ -1436,23 +1666,24 @@ mod tests {
     impl Class {
         fn impossible(self) -> Option<&'static str> {
             match self.held {
-                Held::Absent if !self.same_fingerprint => Some(NO_FIRST_FINGERPRINT),
-                Held::Absent if !self.same_caller => Some(NO_FIRST_CALLER),
-                Held::Absent if !self.fresh => Some(NO_CLAIM_TO_AGE),
-                Held::RunningLive if !self.fresh => Some(LIVE_PAST_TTL),
+                Held::Absent if !self.has_same_fingerprint => Some(NO_FIRST_FINGERPRINT),
+                Held::Absent if !self.has_same_caller => Some(NO_FIRST_CALLER),
+                Held::Absent if !self.is_fresh => Some(NO_CLAIM_TO_AGE),
+                Held::RunningLive if !self.is_fresh => Some(LIVE_PAST_TTL),
                 _ => None,
             }
         }
 
         fn survives_load(self) -> bool {
-            self.fresh && matches!(self.held, Held::RunningLive | Held::Answered)
+            self.is_fresh && self.held != Held::Absent
         }
 
         fn expected(self) -> Outcome {
-            if self.survives_load() && self.same_caller {
-                return match (self.same_fingerprint, self.held) {
+            if self.survives_load() && self.has_same_caller {
+                return match (self.has_same_fingerprint, self.held) {
                     (false, _) => Outcome::Refused(code::RUN_ONCE_KEY_REUSED),
                     (true, Held::Answered) => Outcome::Replay,
+                    (true, Held::RunningPastDeadline) => Outcome::Refused(code::RUN_ONCE_UNKNOWN),
                     (true, _) => Outcome::Refused(code::RUN_ONCE_IN_FLIGHT),
                 };
             }
@@ -1473,15 +1704,15 @@ mod tests {
             Held::RunningPastDeadline,
             Held::Answered,
         ] {
-            for same_fingerprint in [true, false] {
-                for same_caller in [true, false] {
-                    for fresh in [true, false] {
+            for has_same_fingerprint in [true, false] {
+                for has_same_caller in [true, false] {
+                    for is_fresh in [true, false] {
                         for room in [Room::Free, Room::CallerFull, Room::StoreFull] {
                             classes.push(Class {
                                 held,
-                                same_fingerprint,
-                                same_caller,
-                                fresh,
+                                has_same_fingerprint,
+                                has_same_caller,
+                                is_fresh,
                                 room,
                             });
                         }
@@ -1523,7 +1754,7 @@ mod tests {
         asked: &Map<String, Value>,
         now_ms: u64,
     ) -> Option<(Entry, Vec<u8>)> {
-        let claimed_ms = if class.fresh {
+        let claimed_ms = if class.is_fresh {
             now_ms.saturating_sub(1_000)
         } else {
             now_ms.saturating_sub(millis(KEY_TTL).saturating_add(1_000))
@@ -1539,12 +1770,12 @@ mod tests {
                 sha256: hex::encode(Sha256::digest(&stored)),
             },
         };
-        let owner = if class.same_caller {
+        let owner = if class.has_same_caller {
             CLASS_CALLER
         } else {
             "owner"
         };
-        let fingerprint = if class.same_fingerprint {
+        let fingerprint = if class.has_same_fingerprint {
             fingerprint_of(Some(asked))
         } else {
             fingerprint_of(Some(&arguments(json!({"q": "other"}))))
@@ -1575,7 +1806,7 @@ mod tests {
         let fillers = match class.room {
             Room::Free => 0,
             Room::CallerFull => {
-                SMALL.caller_entries - usize::from(class.survives_load() && class.same_caller)
+                SMALL.caller_entries - usize::from(class.survives_load() && class.has_same_caller)
             }
             Room::StoreFull => SMALL.entries - usize::from(class.survives_load()),
         };

@@ -10,12 +10,17 @@ use ownserp_core::{
 };
 
 use crate::exit::CommandExit;
-use crate::output::emit_lines;
+use crate::help_text::{JSON_HELP, OUTPUT};
+use crate::output::{commands_in, print, tell};
 use crate::runtime;
+use crate::ui::{Check, Page, Row, Section, Status};
 
+pub(crate) const HEADING: &str = "Passage model";
 const MODEL_NAME: &str = "cross-encoder/ettin-reranker-32m-v1 (Apache-2.0)";
 const WORD_MATCH_FALLBACK: &str = "research picks passages by word match";
 const INTERRUPTED: &str = "the passage model sync was interrupted, and the file it was downloading was removed; run ownserp passage-model sync again, and it keeps every file already verified";
+const USED_NEXT: &str = "a running server uses the model from its next research call.";
+const BYTES_PER_MB: u64 = 1_000_000;
 
 #[derive(Debug, Args)]
 pub(crate) struct PassageModelArgs {
@@ -26,41 +31,80 @@ pub(crate) struct PassageModelArgs {
 #[derive(Debug, Subcommand)]
 pub(crate) enum PassageModelCommand {
     #[command(
-        about = "Download the passage model that research uses to pick passages",
+        about = "Download the model",
         long_about = "Download the passage model that research uses to pick passages: cross-encoder/ettin-reranker-32m-v1 (Apache-2.0), about 132 MB from huggingface.co at a pinned revision, into passage-model/ in the data folder. Each file is checked against its pinned size and SHA-256 before it replaces anything, and a file that does not match is refused and not saved. A file already saved and verified is kept. The server never downloads the model; without it, research picks passages by word match."
     )]
     Sync {
         #[arg(
             long = "dry-run",
-            help = "List each file and whether it would be downloaded, and download nothing"
+            help_heading = "Safety",
+            help = "Show what would happen, change nothing",
+            long_help = "List each file and whether it would be downloaded, and download nothing."
         )]
         dry_run: bool,
+        #[arg(long, help_heading = OUTPUT, help = JSON_HELP)]
+        json: bool,
     },
-    #[command(about = "Show whether the passage model is installed, and its folder")]
-    Status,
+    #[command(
+        about = "Show whether the model is installed",
+        long_about = "Show whether the passage model is installed, and its folder."
+    )]
+    Status {
+        #[arg(long, help_heading = OUTPUT, help = JSON_HELP)]
+        json: bool,
+    },
 }
 
 pub(crate) fn run(args: PassageModelArgs) -> anyhow::Result<()> {
     let directory = passage_model_directory().context("finding the passage model folder")?;
-    let lines = match args.command {
-        PassageModelCommand::Status => status_lines(&passage_model_state(&directory), &directory),
-        PassageModelCommand::Sync { dry_run: true } => {
-            file_lines(&passage_model_plan(&directory), &directory, true)
+    let (reports, dry_run, json) = match args.command {
+        PassageModelCommand::Status { json } => {
+            let state = passage_model_state(&directory);
+            return print(json, &doctor_json(&state, &directory), |page| {
+                draw_status(page, &state, &directory);
+            });
         }
-        PassageModelCommand::Sync { dry_run: false } => {
+        PassageModelCommand::Sync {
+            dry_run: true,
+            json,
+        } => (passage_model_plan(&directory), true, json),
+        PassageModelCommand::Sync {
+            dry_run: false,
+            json,
+        } => {
             let synced = async {
-                sync_passage_model(&directory)
-                    .await
-                    .context("downloading the passage model")
+                sync_passage_model(&directory, |file| {
+                    tell(|page| page.sentence(&download_line(file)));
+                })
+                .await
+                .context("downloading the passage model")
             };
             let reports = runtime::block_on_and_stop(
                 runtime::current_thread()?,
                 until_stopped(synced, ownserp_core::stop_signal()),
             )?;
-            file_lines(&reports, &directory, false)
+            (reports, false, json)
         }
     };
-    Ok(emit_lines(&lines)?)
+    print(json, &files_json(&reports, &directory, dry_run), |page| {
+        draw_files(page, &reports, &directory, dry_run);
+    })
+}
+
+fn size_text(byte_count: u64) -> String {
+    if byte_count < BYTES_PER_MB {
+        format!("{byte_count} bytes")
+    } else {
+        format!("{} MB", byte_count.div_ceil(BYTES_PER_MB))
+    }
+}
+
+fn download_line(file: &PassageModelFileReport) -> String {
+    format!(
+        "passage-model: downloading {} ({})",
+        file.name,
+        size_text(file.byte_count)
+    )
 }
 
 // Dropping the sync on a stop signal removes the temporary file it was writing.
@@ -83,11 +127,25 @@ fn state_words(state: &PassageModelState) -> (&'static str, String) {
     (state.name(), words)
 }
 
-pub(crate) fn doctor_lines(state: &PassageModelState, directory: &Path) -> Vec<String> {
-    vec![
-        "passage model:".to_owned(),
-        format!("  {}, at {}", state_words(state).1, directory.display()),
-    ]
+pub(crate) fn doctor_section(state: &PassageModelState, directory: &Path) -> Section {
+    let status = if matches!(state, PassageModelState::Absent | PassageModelState::Ready) {
+        Status::Ok
+    } else {
+        Status::Warning
+    };
+    Section {
+        heading: HEADING,
+        checks: vec![Check {
+            status,
+            name: "model".to_owned(),
+            value: format!("{}, at {}", state.detail(), directory.display()),
+        }],
+        note: if *state == PassageModelState::Ready {
+            String::new()
+        } else {
+            format!("Without it, {WORD_MATCH_FALLBACK}.")
+        },
+    }
 }
 
 pub(crate) fn doctor_json(state: &PassageModelState, directory: &Path) -> Value {
@@ -109,39 +167,83 @@ pub(crate) fn doctor_warning(state: &PassageModelState, directory: &Path) -> Opt
     ))
 }
 
-fn status_lines(state: &PassageModelState, directory: &Path) -> Vec<String> {
-    vec![
-        format!("passage model: {MODEL_NAME}"),
-        format!("state: {}", state_words(state).1),
-        format!("folder: {}", directory.display()),
-    ]
+fn draw_status(page: &mut Page, state: &PassageModelState, directory: &Path) {
+    let mut rows = vec![
+        Row::new("Model", MODEL_NAME),
+        Row::new("State", &state.detail()),
+        Row::path("Folder", directory),
+    ];
+    if *state != PassageModelState::Ready {
+        rows.push(Row::new("Without it", &format!("{WORD_MATCH_FALLBACK}.")));
+    }
+    page.record(&[("", rows)]);
+    if let Some(step) = state.next_step() {
+        page.blank();
+        page.sentence(&crate::output::as_sentence(&step));
+        for command in commands_in(&step) {
+            page.command(2, &command);
+        }
+    }
 }
 
-fn file_lines(reports: &[PassageModelFileReport], directory: &Path, dry_run: bool) -> Vec<String> {
-    let mut lines: Vec<String> = reports
+const fn outcome_words(needs_download: bool, dry_run: bool) -> &'static str {
+    match (needs_download, dry_run) {
+        (true, true) => "would be downloaded and verified",
+        (true, false) => "downloaded and verified",
+        (false, _) => "already saved and verified",
+    }
+}
+
+fn draw_files(
+    page: &mut Page,
+    reports: &[PassageModelFileReport],
+    directory: &Path,
+    dry_run: bool,
+) {
+    let rows: Vec<Vec<String>> = reports
         .iter()
         .map(|file| {
-            let outcome = match (file.needs_download, dry_run) {
-                (true, true) => "would be downloaded and verified",
-                (true, false) => "downloaded and verified",
-                (false, _) => "already saved and verified",
-            };
-            format!("{}: {outcome} ({} bytes)", file.name, file.byte_count)
+            vec![
+                file.name.to_owned(),
+                size_text(file.byte_count),
+                outcome_words(file.needs_download, dry_run).to_owned(),
+            ]
         })
         .collect();
-    lines.push(format!("folder: {}", directory.display()));
-    let closing = if dry_run {
-        "dry run: nothing was downloaded"
+    page.table(0, &["File", "Size", "Outcome"], &rows);
+    let mut details = vec![Row::path("Folder", directory)];
+    let words = if dry_run {
+        "Nothing was downloaded, because this is a dry run."
     } else {
-        "a running server uses the model from its next research call"
+        details.push(Row::new("Next", USED_NEXT));
+        "The passage model is installed."
     };
-    lines.push(closing.to_owned());
-    lines
+    page.blank();
+    page.change(words, details);
+}
+
+fn files_json(reports: &[PassageModelFileReport], directory: &Path, dry_run: bool) -> Value {
+    let files: Vec<Value> = reports
+        .iter()
+        .map(|file| {
+            json!({
+                "name": file.name,
+                "byteCount": file.byte_count,
+                "needsDownload": file.needs_download,
+            })
+        })
+        .collect();
+    json!({
+        "dryRun": dry_run,
+        "folder": directory.display().to_string(),
+        "files": files,
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::output::fixtures::{at_both_widths, drawn};
 
     fn report(name: &'static str, needs_download: bool) -> PassageModelFileReport {
         let mut report = PassageModelFileReport::default();
@@ -153,26 +255,24 @@ mod tests {
 
     #[test]
     fn a_sync_names_each_file_its_outcome_and_the_folder() {
-        let reports = [report("model.onnx", true), report("tokenizer.json", false)];
+        let mut large = report("model.onnx", true);
+        large.byte_count = 127_737_036;
+        assert_eq!(
+            download_line(&large),
+            "passage-model: downloading model.onnx (128 MB)"
+        );
+        let reports = [large, report("tokenizer.json", false)];
         let folder = Path::new("/data/passage-model");
-        assert_eq!(
-            file_lines(&reports, folder, false),
-            [
-                "model.onnx: downloaded and verified (7 bytes)",
-                "tokenizer.json: already saved and verified (7 bytes)",
-                "folder: /data/passage-model",
-                "a running server uses the model from its next research call",
-            ]
-        );
-        let planned = file_lines(&reports, folder, true);
-        assert_eq!(
-            planned.first().map(String::as_str),
-            Some("model.onnx: would be downloaded and verified (7 bytes)")
-        );
-        assert_eq!(
-            planned.last().map(String::as_str),
-            Some("dry run: nothing was downloaded")
-        );
+        let shown = [
+            at_both_widths(|page| draw_files(page, &reports, folder, false)),
+            at_both_widths(|page| draw_files(page, &reports, folder, true)),
+            at_both_widths(|page| draw_status(page, &PassageModelState::Absent, folder)),
+        ];
+        insta::assert_snapshot!("passage-model", shown.join("\n"));
+        let document = files_json(&reports, folder, true);
+        assert_eq!(document["dryRun"], true);
+        assert_eq!(document["files"][0]["byteCount"], 127_737_036);
+        assert_eq!(document["files"][1]["needsDownload"], false);
     }
 
     #[tokio::test]
@@ -253,25 +353,26 @@ mod tests {
             let document = doctor_json(&state, folder);
             assert_eq!(document["state"], name);
             assert_eq!(document["folder"], "/data/passage-model");
-            let lines = doctor_lines(&state, folder);
-            assert_eq!(lines.first().map(String::as_str), Some("passage model:"));
+            let section = doctor_section(&state, folder);
             assert!(
-                lines
-                    .get(1)
-                    .is_some_and(|line| line.ends_with(", at /data/passage-model")),
-                "{lines:?}"
+                section.checks[0]
+                    .value
+                    .ends_with(", at /data/passage-model"),
+                "{section:?}"
+            );
+            assert_eq!(
+                section.note.contains("word match"),
+                state != PassageModelState::Ready,
+                "{section:?}"
             );
         }
-        let status = status_lines(&PassageModelState::Absent, folder);
+        let status = drawn(None, |page| {
+            draw_status(page, &PassageModelState::Absent, folder);
+        });
+        assert!(status.contains("ettin-reranker-32m-v1"), "{status}");
         assert!(
-            status
-                .iter()
-                .any(|line| line.contains("ettin-reranker-32m-v1"))
-        );
-        assert!(
-            status
-                .iter()
-                .any(|line| line == "folder: /data/passage-model")
+            status.contains("  ownserp passage-model sync\n"),
+            "{status}"
         );
     }
 }

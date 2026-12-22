@@ -154,10 +154,10 @@ fn token_from_raw(raw: RawToken) -> std::result::Result<StoredToken, String> {
         );
     }
     let mut hash = [0_u8; DIGEST_BYTES];
-    let hash_ok = raw.hash.len() == DIGEST_BYTES * 2
+    let is_hash_valid = raw.hash.len() == DIGEST_BYTES * 2
         && raw.hash.bytes().all(|byte| !byte.is_ascii_uppercase())
         && hex::decode_to_slice(&raw.hash, &mut hash).is_ok();
-    if !hash_ok {
+    if !is_hash_valid {
         return Err("has a hash that is not 64 lowercase hex characters".to_owned());
     }
     let stamp = |field: &str, value: &str| {

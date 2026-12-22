@@ -38,28 +38,28 @@ pub(super) fn reject_oversized_queries(arguments: Option<&Map<String, Value>>) -
 }
 
 pub(super) async fn batch(
-    ctx: &ToolContext,
+    context: &ToolContext,
     args: BatchArgs,
     cancellation: &CancellationToken,
 ) -> Result<CallToolResult> {
     let endpoint = args.kind.endpoint();
-    if let Some(refusal) = super::sub_call_refusal(ctx, endpoint.tool_name()) {
+    if let Some(refusal) = super::sub_call_refusal(context, endpoint.tool_name()) {
         return Err(refusal);
     }
-    let bodies = args.bodies(ctx.settings.default_freshness())?;
+    let bodies = args.bodies(context.settings.default_freshness())?;
     let (estimates, total) = batch_estimates(&args, endpoint);
-    let mut reservation = reserve_budget(ctx, total).await?;
+    let mut reservation = reserve_budget(context, total).await?;
     let body = Value::Array(bodies);
-    let hashed = args_hash(ctx, &body)?;
+    let hashed = args_hash(context, &body)?;
     let attempt = Attempt::new(BATCH_TOOL, endpoint.path(), &hashed, total);
-    let outcome = ctx.client.post(endpoint, &body, cancellation).await;
-    let raw = recorded(ctx, &attempt, outcome).await?;
+    let outcome = context.client.post(endpoint, &body, cancellation).await;
+    let raw = recorded(context, &attempt, outcome).await?;
     let Some(responses) = raw.as_array() else {
         let error = Error::Upstream {
             status: 200,
             message: "the batch response was not an array".to_owned(),
         };
-        append_failure(ctx, &attempt, &error).await;
+        append_failure(context, &attempt, &error).await;
         return Err(error);
     };
     let sent: Vec<String> = args
@@ -73,7 +73,7 @@ pub(super) async fn batch(
         entry.error = entry
             .error
             .take()
-            .map(|message| ctx.client.scrub_key(&message));
+            .map(|message| context.client.scrub_key(&message));
     }
     report_finished_queries(&entries);
     let total_queries = entries.len();
@@ -86,9 +86,9 @@ pub(super) async fn batch(
     };
     let paid = attempt.success(reported.then_some(charged), 0);
     let shaping = shaped(&output).and_then(Payload::fitted);
-    let payload = kept_or_recorded(ctx, paid.clone(), &mut reservation, shaping).await?;
+    let payload = kept_or_recorded(context, paid.clone(), &mut reservation, shaping).await?;
     append_call_or_log(
-        ctx,
+        context,
         CallRecord {
             tokens: (payload.bytes / 4) as u64,
             response_bytes: payload.bytes as u64,
@@ -97,7 +97,7 @@ pub(super) async fn batch(
         reservation.take(),
     )
     .await;
-    let cost = cost_info(ctx, charged, None);
+    let cost = cost_info(context, charged, None);
     deliver(
         payload,
         &cost,
@@ -266,7 +266,7 @@ fn is_empty_entry(entry: &Value) -> bool {
             .is_none_or(Vec::is_empty)
 }
 
-fn batch_notes(tally: Tally, clipped: bool) -> Vec<Note> {
+fn batch_notes(tally: Tally, is_clipped: bool) -> Vec<Note> {
     let Tally {
         delivered,
         total,
@@ -297,7 +297,7 @@ fn batch_notes(tally: Tally, clipped: bool) -> Vec<Note> {
             ),
             "re-run them in a smaller batch",
         ));
-    } else if clipped {
+    } else if is_clipped {
         notes.push(Note::new(
             note::ANSWER_CLIPPED,
             "clipped to fit the response budget",
@@ -323,7 +323,7 @@ fn batch_summary(
     delivered: usize,
     total: usize,
     failed: usize,
-    clipped: bool,
+    is_clipped: bool,
     cost: &CostInfo,
 ) -> String {
     batch_line(
@@ -336,13 +336,13 @@ fn batch_summary(
                 failed,
                 empty: 0,
             },
-            clipped,
+            is_clipped,
         ),
     )
 }
 
 fn settle_batch_credits(responses: &[Value], estimates: &[u32], sent: &[String]) -> (u32, bool) {
-    let mut reported = false;
+    let mut was_reported = false;
     let charged = answered_by(responses, sent)
         .into_iter()
         .zip(estimates)
@@ -352,14 +352,14 @@ fn settle_batch_credits(responses: &[Value], estimates: &[u32], sent: &[String])
                 .and_then(reported_credits);
             match figure {
                 Some(credits) => {
-                    reported = true;
+                    was_reported = true;
                     credits
                 }
                 None => *estimate,
             }
         })
         .fold(0u32, u32::saturating_add);
-    (charged, reported)
+    (charged, was_reported)
 }
 
 fn upstream_code_text(code: &Value) -> String {
@@ -389,12 +389,12 @@ mod tests {
             &[("SERPER_API_KEY", "test-key")],
             |overrides| overrides,
         );
-        let ctx = ToolContext::with_base_url(settings, &server.uri()).expect("context");
+        let context = ToolContext::with_base_url(settings, &server.uri()).expect("context");
         let cancellation = CancellationToken::new();
         let shopping = serde_json::json!({"kind": "shopping", "queries": [{"q": "shoes"}]})
             .as_object()
             .cloned();
-        let refused = super::super::call(&ctx, "batch", shopping.as_ref(), &cancellation).await;
+        let refused = super::super::call(&context, "batch", shopping.as_ref(), &cancellation).await;
         let value = serde_json::to_value(&refused).expect("json");
         assert_eq!(value["isError"], true, "{value}");
         let body = &value["structuredContent"];

@@ -23,7 +23,7 @@ An MCP server and REST API for the Serper.dev search API, over stdio and HTTP.
 
 ## What it is
 
-OwnSERP runs Google searches through the Serper.dev API and keeps count of what each call costs. It works three ways: as an MCP server for agent clients such as Claude Code, Codex, Cursor, and VS Code, as a REST API under `/v1`, and as a command line tool. All three share one tool list and one local ledger.
+OwnSERP runs Google searches through the Serper.dev API and keeps count of what each call costs. It works three ways: as an MCP server for agent clients such as Claude Code, Codex, Cursor, and VS Code, as a REST API under `/v1`, and as a command line tool. All three share one tool list and one local ledger, the file that records every paid call and its credits.
 
 It is for anyone who hands an agent a paid search key and wants to see and cap the spend. Each tool description states its price. Each result carries a `cost` object. A hash-chained ledger on disk records every paid call, and it stores a keyed hash of the arguments, never the query text. A per-call ceiling and a session budget can refuse a call before it spends anything. Both are off until you set them.
 
@@ -80,7 +80,7 @@ cargo install --locked ownserp
 ### Release archive
 
 ```sh
-VERSION=4.0.0
+VERSION=5.0.0
 BASE="https://github.com/devops-infinity/ownserp/releases/download/v$VERSION"
 TARGET=x86_64-unknown-linux-gnu
 curl -LO "$BASE/ownserp-$TARGET.tar.gz"
@@ -124,10 +124,10 @@ This path installs any branch or commit on macOS or Linux, with no release. It n
 ```sh
 git clone https://github.com/devops-infinity/ownserp.git
 cd ownserp
-tools/install-local.sh
+scripts/install.sh
 ```
 
-The script builds the binary, installs it into `~/.local/bin`, installs the agent skill, downloads the passage model, writes the shell completions and the manual page, and adds an `ownserp` entry to Claude Code, Codex, and Command Code where one is missing. It runs `ownserp doctor` last. `tools/install-local.sh --help` lists its options.
+The script builds the binary, installs it into `~/.local/bin`, installs the agent skill, downloads the passage model, writes the shell completions and the manual page, and adds an `ownserp` entry to Claude Code, Codex, and Command Code where one is missing. It runs `ownserp doctor` last. `scripts/install.sh -- --help` lists its options, which stand after `--`. It needs `python3` 3.11 or later.
 
 ## Quick start
 
@@ -137,15 +137,15 @@ The script builds the binary, installs it into `~/.local/bin`, installs the agen
    export SERPER_API_KEY="your key"
    ```
 
-   To keep the key in the OS keychain instead, pipe it to `ownserp config set-api-key`. The command refuses a key typed at a terminal, where it would be echoed.
+   To keep the key in the OS keychain instead, run `ownserp config set-api-key`. It asks for the key and shows none of it. It also reads the key from a pipe, and on Windows it reads it only from there.
 
-2. Check the setup. `doctor` prints every setting with its source, the key masked, and any problem it finds.
+2. Check the setup. `doctor` checks the settings, the key and its balance, the ledger, and the agent skill, and names the fix for each problem.
 
    ```sh
    ownserp doctor
    ```
 
-3. Run one search. The command prints the result as JSON, with a `cost` object for the call. Add `--summary` for one line instead.
+3. Run one search. On a terminal the command prints a page to read, with the credits it cost. In a pipe, or with `--json`, it prints the JSON result with its `cost` object. Add `--summary` for one line instead.
 
    ```sh
    ownserp search "rust async"
@@ -161,7 +161,7 @@ The script builds the binary, installs it into `~/.local/bin`, installs the agen
 
 ## Settings
 
-Each setting comes from the first of these that sets it: a command line flag, an environment variable, the profile file, then the built-in default. `ownserp doctor` and `ownserp config show` print each value and where it came from.
+Each setting comes from the first of these that sets it: a command line flag, an environment variable, the profile file, then the built-in default. `ownserp config show` prints each value and where it came from.
 
 Only the values the process needs to start have an environment variable:
 
@@ -201,9 +201,9 @@ Most paid tools cost 1 credit. `shopping` costs 2, `maps` and `lens` cost 3, `sc
 Each tool also runs as a command, such as `ownserp search "rust async"`. The other commands:
 
 - `serve`: serve the tools over stdio, or over HTTP with `--http`.
-- `tools`: list every enabled tool with its flags, REST route, price, and input schema.
-- `doctor`: print every setting with its source, list every problem, and probe the Serper API.
-- `config`: store, show, or remove the Serper API key.
+- `tools`: list every enabled tool with its price. `--json` adds the arguments, the REST route, and the input schema.
+- `doctor`: check the setup, name the fix for each problem, and probe the Serper API.
+- `config`: show every setting with its source, or store or remove the Serper API key.
 - `token`: create, list, revoke, or remove the bearer tokens the HTTP server accepts.
 - `audit`: verify, rotate, or remove the call ledger, or clear its reservation file.
 - `eval`: score search quality against a file of queries and expected results. Each case is a paid call.
@@ -214,7 +214,7 @@ Each tool also runs as a command, such as `ownserp search "rust async"`. The oth
 - `completions` and `man`: print shell completions or the manual page.
 - `sbom`: write a CycloneDX bill of materials from `Cargo.lock`.
 
-`ownserp <command> --help` and `ownserp man <command>` give every flag.
+`ownserp <command> -h` prints a summary with examples. `ownserp <command> --help` and `ownserp man <command>` give every flag in full, with the exit codes. Commands that report or change something take `--json`, and `--color auto|always|never` sets the color of every command.
 
 ## HTTP server and REST API
 
@@ -252,7 +252,7 @@ For a setup problem, run `ownserp doctor` first, then look up the error code in 
 
 ## Contributing
 
-Contributions are welcome. [CONTRIBUTING.md](CONTRIBUTING.md) explains the setup and the pull request flow. A change lands once `tools/verify.sh`, the local gate, passes. [RELEASING.md](RELEASING.md) holds the release steps.
+Contributions are welcome. [CONTRIBUTING.md](CONTRIBUTING.md) explains the setup and the pull request flow. A change lands once `scripts/verify.sh`, the local gate, passes. [RELEASING.md](RELEASING.md) holds the release steps.
 
 ## License
 

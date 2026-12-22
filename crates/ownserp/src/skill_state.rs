@@ -7,6 +7,8 @@ use ownserp_core::{
     skill_markdown,
 };
 
+use crate::ui::{Check, Section, Status};
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Placement {
     Named { force: bool },
@@ -21,6 +23,7 @@ pub(crate) enum Verdict {
     Replace,
     Unchanged,
     KeepNewer(String),
+    KeepEdited,
     Leave(String),
     Refuse(Option<String>),
     Unreadable(String),
@@ -46,14 +49,21 @@ pub(crate) fn decide(switch: SkillAutoInstall, copy: &CopyState, placement: Plac
         (
             Ok(SkillCopy::Differs {
                 newer_build: Some(build),
+                ..
             }),
             Placement::Automatic,
         ) => Verdict::KeepNewer(build.clone()),
         (
+            Ok(SkillCopy::Differs {
+                is_edited: true, ..
+            }),
+            Placement::Automatic,
+        ) => Verdict::KeepEdited,
+        (
             Ok(SkillCopy::Differs { .. }),
             Placement::Automatic | Placement::Named { force: true },
         ) => Verdict::Replace,
-        (Ok(SkillCopy::Differs { newer_build }), Placement::Named { force: false }) => {
+        (Ok(SkillCopy::Differs { newer_build, .. }), Placement::Named { force: false }) => {
             Verdict::Refuse(newer_build.clone())
         }
         (Ok(other), _) => Verdict::Leave(other.describe()),
@@ -127,6 +137,11 @@ impl CopyRow {
                 format!("serve replaces it while auto install is on, or run {command} --force")
             }
             Verdict::KeepNewer(_) => "serve keeps it".to_owned(),
+            Verdict::KeepEdited => {
+                format!(
+                    "serve keeps it; run {command} --force to replace it with this build's copy"
+                )
+            }
             Verdict::Leave(_) => format!("remove it, then run {command} to replace it"),
             Verdict::Refuse(Some(_)) => format!("use that build, or run {command} --force"),
             Verdict::Refuse(None) => format!("run {command} --force"),
@@ -149,6 +164,31 @@ impl CopyRow {
                 self.file.display(),
                 self.install_command()
             )
+        })
+    }
+
+    fn warning(&self, switch: SkillAutoInstall) -> Option<String> {
+        (self.decision(switch).verdict == Verdict::KeepEdited).then(|| {
+            format!(
+                "the {} skill copy at {} was changed by hand, so ownserp keeps it and it gets no update; run {} --force to replace it with this build's copy",
+                self.label(),
+                self.file.display(),
+                self.install_command()
+            )
+        })
+    }
+
+    fn check(&self, switch: SkillAutoInstall) -> Option<Check> {
+        let status = match self.decision(switch).verdict {
+            Verdict::Install => return None,
+            Verdict::Unchanged | Verdict::KeepNewer(_) | Verdict::Leave(_) => Status::Ok,
+            Verdict::Replace | Verdict::KeepEdited | Verdict::Refuse(_) => Status::Warning,
+            Verdict::Unreadable(_) => Status::Failed,
+        };
+        Some(Check {
+            status,
+            name: self.label(),
+            value: self.text(&self.decision(switch)),
         })
     }
 
@@ -240,26 +280,41 @@ impl SkillState {
         problems
     }
 
-    pub(crate) fn text_lines(&self) -> Vec<String> {
-        let mut lines = vec![
-            "skill:".to_owned(),
-            format!("  auto_install: {}", self.switch.describe()),
-        ];
-        if let Some(problem) = &self.switch.problem {
-            lines.push(format!("  auto_install problem: {problem}"));
+    pub(crate) fn warnings(&self) -> Vec<String> {
+        self.rows()
+            .filter_map(|row| row.warning(self.switch.switch))
+            .collect()
+    }
+
+    pub(crate) fn section(&self) -> Section {
+        let switch = self.switch.switch;
+        let mut checks = vec![Check {
+            status: if self.switch.problem.is_some() {
+                Status::Failed
+            } else {
+                Status::Ok
+            },
+            name: "auto install".to_owned(),
+            value: self.switch.describe(),
+        }];
+        checks.extend(self.rows().filter_map(|row| row.check(switch)));
+        let missing: Vec<String> = self
+            .rows()
+            .filter(|row| row.state == Ok(SkillCopy::Missing))
+            .map(CopyRow::label)
+            .collect();
+        let note = if self.copies.is_none() {
+            "No copy was checked, because HOME is not an absolute path.".to_owned()
+        } else if missing.is_empty() {
+            String::new()
+        } else {
+            format!("No copy here for: {}.", missing.join(", "))
+        };
+        Section {
+            heading: "Agent skill",
+            checks,
+            note,
         }
-        if self.copies.is_none() {
-            lines.push("  copies: not checked; HOME is not an absolute path".to_owned());
-        }
-        lines.extend(self.rows().map(|row| {
-            format!(
-                "  {}: {}, at {}",
-                row.label(),
-                row.text(&row.decision(self.switch.switch)),
-                row.file.display()
-            )
-        }));
-        lines
     }
 
     pub(crate) fn to_json(&self) -> Value {
@@ -292,6 +347,19 @@ pub(crate) mod fixtures {
 
     use ownserp_core::{SKILL_BUILD_RECORD, SKILL_FILE_NAME, SKILL_NAME, skill_build_record};
 
+    pub(crate) fn section_text(state: &super::SkillState) -> String {
+        crate::output::fixtures::drawn(None, |page| {
+            page.report(&crate::ui::Report {
+                title: "skill".to_owned(),
+                sections: vec![state.section()],
+                not_run: Vec::new(),
+                not_run_reason: String::new(),
+                problems: Vec::new(),
+                result: crate::ui::Status::Ok,
+            });
+        })
+    }
+
     pub(crate) fn newer_copy(skills: &Path) -> PathBuf {
         let file = skills.join(SKILL_NAME).join(SKILL_FILE_NAME);
         std::fs::create_dir_all(file.parent().expect("parent")).expect("folder");
@@ -306,7 +374,7 @@ pub(crate) mod fixtures {
 
 #[cfg(test)]
 mod tests {
-    use super::fixtures::newer_copy;
+    use super::fixtures::{newer_copy, section_text};
     use super::*;
     use crate::scratch::scratch_folder;
 
@@ -329,15 +397,18 @@ mod tests {
         std::fs::create_dir_all(&command_code).expect("command code");
         std::fs::write(command_code.join(SKILL_FILE_NAME), "# edited\n").expect("edited");
         let state = skill_state(Some(&switch_file), Some(&home));
-        let text = state.text_lines().join("\n");
-        assert!(text.starts_with("skill:\n  auto_install: off ["), "{text}");
-        assert!(text.contains("  claude-code: current, at "), "{text}");
+        let text = section_text(&state);
+        assert!(text.contains("  ok       auto install  off ["), "{text}");
         assert!(
-            text.contains("  codex: written by the newer build 9999.0.0"),
+            text.contains("  ok       claude-code   current\n"),
             "{text}"
         );
         assert!(
-            text.contains("  command-code: differs from this build; serve replaces it"),
+            text.contains("  ok       codex         written by the newer build 9999.0.0"),
+            "{text}"
+        );
+        assert!(
+            text.contains("  warning  command-code  differs from this build; serve replaces it"),
             "{text}"
         );
         assert!(text.contains("--tool command-code --force"), "{text}");
@@ -367,14 +438,34 @@ mod tests {
             broken[1].contains("skill install --tool claude-code"),
             "{broken:?}"
         );
-        let missing = skill_state(None, Some(&base.join("empty-home")));
+        let missing = section_text(&skill_state(None, Some(&base.join("empty-home"))));
         assert!(
-            missing
-                .text_lines()
-                .join("\n")
-                .contains("codex: not installed")
+            missing.contains("  No copy here for: claude-code, codex, command-code.\n"),
+            "{missing}"
         );
-        let no_home = skill_state(None, None).text_lines().join("\n");
-        assert!(no_home.contains("copies: not checked"), "{no_home}");
+        let no_home = section_text(&skill_state(None, None));
+        assert!(no_home.contains("No copy was checked"), "{no_home}");
+    }
+
+    #[test]
+    fn a_copy_changed_by_hand_is_kept_and_doctor_names_the_force_flag() {
+        let home = scratch_folder("skill", "doctor-edited");
+        let skills = home.join(".claude").join("skills");
+        let file = newer_copy(&skills);
+        std::fs::write(&file, "# my own words\n").expect("edit");
+        let state = skill_state(None, Some(&home));
+        let warnings = state.warnings();
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(warnings[0].contains("was changed by hand"), "{warnings:?}");
+        assert_eq!(
+            crate::output::commands_in(&warnings[0]),
+            ["ownserp skill install --tool claude-code --force"]
+        );
+        assert!(
+            section_text(&state).contains("  warning  claude-code   changed by hand"),
+            "{}",
+            section_text(&state)
+        );
+        assert_eq!(state.to_json()["copies"][0]["state"], "edited");
     }
 }

@@ -1774,22 +1774,27 @@ dependencies = [
 
 [[package]]
 name = "ownserp"
-version = "4.0.0"
+version = "5.0.0"
 dependencies = [
+ "anstream",
  "anyhow",
  "clap",
  "clap_complete",
  "clap_mangen",
+ "insta",
  "ownserp-core",
+ "rustix",
+ "terminal_size",
  "tokio",
  "toml",
  "tracing",
  "tracing-subscriber",
+ "unicode-width",
 ]
 
 [[package]]
 name = "ownserp-core"
-version = "4.0.0"
+version = "5.0.0"
 dependencies = [
  "axum",
  "getrandom 0.4.4",
@@ -3150,6 +3155,12 @@ checksum = "75cd3fb03d5288b3ba9a1ee103ac7e9cbb59f0b03d64f8ddfcc04dd42758a85d"
 dependencies = [
  "tinyvec",
 ]
+
+[[package]]
+name = "unicode-width"
+version = "0.2.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ca718471876992059f251e33aafc334346ada08042b7661dd1fe313a9bced557"
 
 [[package]]
 name = "unicode_categories"

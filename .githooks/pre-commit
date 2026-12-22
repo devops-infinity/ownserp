@@ -2,7 +2,7 @@
 set -Eeuo pipefail
 
 REPO="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
-source "$REPO/tools/lib.sh"
+source "$REPO/scripts/tasks/lib.sh"
 
 if ! command -v gitleaks >/dev/null 2>&1; then
 	log_line FAILED "gitleaks is required for the commit secret scan; $(install_hint gitleaks)"

@@ -8,19 +8,22 @@ use ownserp_core::serde_json::{self, Map, Value};
 
 use crate::atomic_file::refuse_link_out_of_project;
 use crate::exit::CommandExit;
+use crate::help_text::{JSON_HELP, OUTPUT};
 use crate::mcp_client::{
     Client, Profile, Transport, codex_table, refuse_desktop_http, server_entry, shell_quote,
     validate_name,
 };
-use crate::mcp_write::{
-    WriteChange, WriteMode, claude_code_user_refusal, config_file, write_entry, write_note,
-};
-use crate::output::{emit, report, write_output};
+use crate::mcp_write::{WriteMode, claude_code_user_refusal, config_file, write_entry, write_note};
+use crate::output::{as_sentence, print, show_raw, tell};
 use crate::skill::{ScopeChoice, environment_value};
+use crate::ui::{Page, Row};
 
 const DEFAULT_NAME: &str = "ownserp";
 const DEFAULT_COMMAND: &str = "ownserp";
 const COMMAND_CODE_PREFIX: &str = "commandcode mcp add-json --scope project";
+
+const ENTRY: &str = "Entry";
+const CONFIG_FILE: &str = "Config file";
 
 #[derive(Debug, Args)]
 pub(crate) struct McpConfigArgs {
@@ -28,32 +31,42 @@ pub(crate) struct McpConfigArgs {
         long,
         value_enum,
         value_name = "CLIENT",
-        help = "Client to print the entry for"
+        help_heading = ENTRY,
+        help = "Client, such as claude-code or codex",
+        long_help = "Client to print the entry for."
     )]
     pub(crate) client: Client,
     #[arg(
         long,
         value_name = "PATH",
         conflicts_with = "url",
-        help = "Command the client starts [default: ownserp, or the absolute path of this binary for claude-desktop]"
+        help_heading = ENTRY,
+        help = "Command the client starts",
+        long_help = "Command the client starts: ownserp when not given, or the absolute path of this binary for claude-desktop."
     )]
     pub(crate) command: Option<String>,
     #[arg(
         long,
         value_name = "NAME",
         default_value = DEFAULT_NAME,
-        help = "Server name in the client config"
+        help_heading = ENTRY,
+        help = "Name of the server (default: ownserp)",
+        long_help = "Server name in the client config."
     )]
     pub(crate) name: String,
     #[arg(
         long,
         value_name = "URL",
-        help = "Print a Streamable HTTP entry for a running ownserp serve --http at this URL; the bearer token stays a reference or a placeholder"
+        help_heading = ENTRY,
+        help = "Entry for a running serve --http",
+        long_help = "Print a Streamable HTTP entry for a running ownserp serve --http at this URL. The bearer token stays a reference or a placeholder."
     )]
     pub(crate) url: Option<String>,
     #[arg(
         long,
-        help = "Merge the entry into the client's config file in place instead of printing it; for codex, command-code, claude-desktop, and cursor"
+        help_heading = CONFIG_FILE,
+        help = "Write the entry into the config file",
+        long_help = "Merge the entry into the client's config file in place instead of printing it, for codex, command-code, claude-desktop, and cursor."
     )]
     pub(crate) write: bool,
     #[arg(
@@ -61,21 +74,29 @@ pub(crate) struct McpConfigArgs {
         value_enum,
         value_name = "SCOPE",
         requires = "write",
-        help = "Config file to write: the user's (user) or the current folder's (project) [default: user]"
+        help_heading = CONFIG_FILE,
+        help = "user or project",
+        long_help = "Config file to write: the user's (user, when not given) or the current folder's (project)."
     )]
     pub(crate) scope: Option<ScopeChoice>,
     #[arg(
         long,
         requires = "write",
-        help = "Leave an existing entry with this name as it is and write only a missing one"
+        help_heading = CONFIG_FILE,
+        help = "Keep an entry that is already there",
+        long_help = "Leave an existing entry with this name as it is and write only a missing one."
     )]
     pub(crate) only_if_missing: bool,
     #[arg(
         long,
         requires = "write",
-        help = "Print what --write would change in the config file and write nothing"
+        help_heading = CONFIG_FILE,
+        help = "Show what would happen, change nothing",
+        long_help = "Print what --write would change in the config file and write nothing."
     )]
     pub(crate) dry_run: bool,
+    #[arg(long, requires = "write", help_heading = OUTPUT, help = JSON_HELP)]
+    pub(crate) json: bool,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -108,16 +129,23 @@ pub(crate) fn run(args: McpConfigArgs) -> anyhow::Result<()> {
             mode,
             args.dry_run,
         )?;
-        emit(&outcome.line())?;
-        if outcome.change != WriteChange::Kept {
-            report(&write_note(args.client, &transport));
-        }
-        return Ok(());
+        let secret_note = write_note(args.client, &transport);
+        return print(args.json, &outcome.to_json(args.client), |page| {
+            outcome.draw(page, &secret_note);
+        });
     }
     let entry = render(args.client, &args.name, &transport)?;
-    write_output(io::stdout().lock(), entry.body.as_bytes())?;
-    report(&entry.note);
+    show_raw(entry.body.as_bytes())?;
+    tell(|page| draw_note(page, &entry.note));
     Ok(())
+}
+
+fn draw_note(page: &mut Page, note: &str) {
+    let (place, secret) = note.split_once("; ").unwrap_or((note, ""));
+    page.change(
+        &as_sentence(place),
+        vec![Row::new("Secret", &as_sentence(secret))],
+    );
 }
 
 fn transport_of(
@@ -539,13 +567,16 @@ mod tests {
                     continue;
                 };
                 let body = entry.body;
-                let keyed =
+                let names_a_key =
                     body.contains("SERPER_API_KEY") || body.contains("OWNSERP_BEARER_TOKEN");
-                let placeholder =
+                let has_placeholder =
                     body.contains(KEY_PLACEHOLDER) || body.contains(TOKEN_PLACEHOLDER);
-                let inherited = client.profile().secrets == Secrets::Inherited
+                let is_inherited = client.profile().secrets == Secrets::Inherited
                     && matches!(transport, Transport::Stdio { .. });
-                assert!(keyed || placeholder || inherited, "{client:?}: {body}");
+                assert!(
+                    names_a_key || has_placeholder || is_inherited,
+                    "{client:?}: {body}"
+                );
             }
         }
     }
@@ -768,6 +799,21 @@ mod tests {
                 assert!(text.starts_with(profile.destination), "{client:?}: {text}");
             }
         }
+    }
+
+    #[test]
+    fn the_note_is_one_line_for_the_place_and_one_for_the_secret() {
+        let entry = render(Client::Cursor, "ownserp", &stdio("ownserp")).expect("entry");
+        let text = crate::output::fixtures::drawn(None, |page| draw_note(page, &entry.note));
+        assert!(
+            text.starts_with("Merge it into ~/.cursor/mcp.json"),
+            "{text}"
+        );
+        assert!(
+            text.contains(".\n  Secret: The entry reads SERPER_API_KEY"),
+            "{text}"
+        );
+        assert_eq!(text.lines().count(), 2, "{text}");
     }
 
     #[test]

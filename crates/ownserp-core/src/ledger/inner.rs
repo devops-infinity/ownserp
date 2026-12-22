@@ -225,7 +225,7 @@ impl Inner {
     }
 
     fn recorded(&self, totals: &Totals) -> Recorded {
-        Recorded::of(self.committed_from(totals.credits), totals)
+        Recorded::from_totals(self.committed_from(totals.credits), totals)
     }
 
     fn caller_refusal(
@@ -413,15 +413,15 @@ impl Inner {
 
     pub(super) fn with_chain<T>(
         &self,
-        exclusive: bool,
+        is_exclusive: bool,
         deadline: Instant,
         work: impl FnOnce(&mut ChainState, &File) -> Result<T>,
     ) -> Result<T> {
-        let gate = Gate::open(&self.path, exclusive, deadline)
+        let gate = Gate::open(&self.path, is_exclusive, deadline)
             .map_err(|error| self.chain_unreadable(error))?;
         let mut chain = lock(&self.chain);
         chain
-            .sync_with(&gate.file, &self.path, exclusive)
+            .sync_with(&gate.file, &self.path, is_exclusive)
             .map_err(|error| self.chain_unreadable(error))?;
         self.chain_damaged.store(false, Ordering::Release);
         self.publish(&chain.cursor.totals);
@@ -626,7 +626,7 @@ impl Inner {
         self.store_board(&board, true)
     }
 
-    fn store_board(&self, board: &Board, refresh: bool) -> Result<()> {
+    fn store_board(&self, board: &Board, should_refresh: bool) -> Result<()> {
         self.board_dirty.store(false, Ordering::Release);
         let share = self.own_share();
         // A publish with nothing to change writes nothing, so it cannot show that a failed write cleared.
@@ -636,7 +636,7 @@ impl Inner {
             Ok(())
         };
         let published = probed.and_then(|()| {
-            if refresh {
+            if should_refresh {
                 board.refresh(&self.board_path, &self.owner, &share)
             } else {
                 board.publish(&self.board_path, &self.owner, &share)
@@ -800,7 +800,7 @@ impl Inner {
         lock(&self.queue).drain(..).collect()
     }
 
-    pub(super) fn settle(&self, credits: u32, caller: Option<&str>, wake: bool) {
+    pub(super) fn settle(&self, credits: u32, caller: Option<&str>, should_wake: bool) {
         let delta = u64::from(credits);
         if let Some(caller) = caller {
             let mut holds = lock(&self.caller_holds);
@@ -830,7 +830,7 @@ impl Inner {
             }
         }
         self.board_dirty.store(true, Ordering::Release);
-        if wake {
+        if should_wake {
             self.wake_flusher(Duration::ZERO);
         }
     }
@@ -993,7 +993,8 @@ fn warn_if_stuck(inner: &Inner, error: &Error, warned: &mut Option<Instant>) {
 
 fn stuck_warning_due(age_secs: u64, warned: Option<Instant>, now: Instant) -> bool {
     age_secs >= STUCK_QUEUE_WARNING.as_secs()
-        && warned.is_none_or(|at| now.saturating_duration_since(at) >= STUCK_QUEUE_WARNING)
+        && warned
+            .is_none_or(|warned_at| now.saturating_duration_since(warned_at) >= STUCK_QUEUE_WARNING)
 }
 
 fn ledger_fault(error: Error) -> Error {

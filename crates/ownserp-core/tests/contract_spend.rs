@@ -14,20 +14,20 @@ mod tool_calls;
 use ownserp_core::ToolContext;
 use serde_json::{Value, json};
 use tool_calls::{
-    assert_settled, call, context, context_with_profile, error_code, error_message, remedy_text,
-    retryable, serve,
+    assert_settled, call, context_with_profile, error_code, error_message, remedy_text, retryable,
+    serve, tool_context,
 };
 use wiremock::matchers::{method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
-async fn assert_booked_free_and_counted(ctx: &ToolContext, failure: &str) {
-    let ledger = std::fs::read_to_string(ctx.ledger().path()).expect("ledger");
+async fn assert_booked_free_and_counted(context: &ToolContext, failure: &str) {
+    let ledger = std::fs::read_to_string(context.ledger().path()).expect("ledger");
     assert!(
         ledger.contains("\"credits_actual\":0"),
         "{failure} must be booked at zero: {ledger}"
     );
 
-    let body = call(ctx, "usage", json!({})).await;
+    let body = call(context, "usage", json!({})).await;
     assert_eq!(
         body.pointer("/structuredContent/credits")
             .and_then(Value::as_u64),
@@ -53,8 +53,13 @@ async fn scrape_reports_the_credits_the_response_names() {
         })),
     )
     .await;
-    let ctx = context("scrape", &server.uri(), 0);
-    let value = call(&ctx, "scrape", json!({"url": "https://example.org/page"})).await;
+    let context = tool_context("scrape", &server.uri(), 0);
+    let value = call(
+        &context,
+        "scrape",
+        json!({"url": "https://example.org/page"}),
+    )
+    .await;
     let body = value.get("structuredContent").expect("structured content");
     assert_eq!(body.get("credits").and_then(Value::as_u64), Some(6));
     assert_eq!(
@@ -76,8 +81,13 @@ async fn scraping_above_the_ceiling_is_refused_before_spending() {
         .expect(0)
         .mount(&server)
         .await;
-    let ctx = context_with_profile("ceiling", &server.uri(), "per_call_credit_ceiling = 5\n");
-    let value = call(&ctx, "scrape", json!({"url": "https://example.org/hard"})).await;
+    let context = context_with_profile("ceiling", &server.uri(), "per_call_credit_ceiling = 5\n");
+    let value = call(
+        &context,
+        "scrape",
+        json!({"url": "https://example.org/hard"}),
+    )
+    .await;
     assert_eq!(error_code(&value), Some("ownserp.budget_refused"));
     assert_eq!(
         value
@@ -99,8 +109,9 @@ async fn a_one_credit_call_fits_a_one_credit_budget() {
         })),
     )
     .await;
-    let ctx = context_with_profile("budget-once", &server.uri(), "session_budget_credits = 1\n");
-    let value = call(&ctx, "reviews", json!({"cid": "123"})).await;
+    let context =
+        context_with_profile("budget-once", &server.uri(), "session_budget_credits = 1\n");
+    let value = call(&context, "reviews", json!({"cid": "123"})).await;
     assert_eq!(
         error_code(&value),
         None,
@@ -146,30 +157,30 @@ async fn a_spent_session_budget_refuses_the_next_call_before_any_request() {
         .expect(1)
         .mount(&server)
         .await;
-    let ctx = context_with_profile(
+    let context = context_with_profile(
         "budget-spent",
         &server.uri(),
         "session_budget_credits = 1\n",
     );
-    let first = call(&ctx, "reviews", json!({"cid": "123"})).await;
+    let first = call(&context, "reviews", json!({"cid": "123"})).await;
     assert_eq!(error_code(&first), None, "{first}");
-    assert_settled(&ctx, 1);
+    assert_settled(&context, 1);
 
-    let second = call(&ctx, "reviews", json!({"cid": "456"})).await;
+    let second = call(&context, "reviews", json!({"cid": "456"})).await;
     assert_budget_refused(&second);
-    assert_settled(&ctx, 1);
+    assert_settled(&context, 1);
 }
 
 #[tokio::test]
 async fn a_batch_above_the_session_budget_is_refused_before_any_request() {
     let server = expect_no_post().await;
-    let ctx = context_with_profile(
+    let context = context_with_profile(
         "budget-batch",
         &server.uri(),
         "enable_batch = true\nsession_budget_credits = 1\n",
     );
     let value = call(
-        &ctx,
+        &context,
         "batch",
         json!({"kind": "search", "queries": [{"q": "a"}, {"q": "b"}]}),
     )
@@ -181,25 +192,25 @@ async fn a_batch_above_the_session_budget_is_refused_before_any_request() {
     );
     let requests = server.received_requests().await.expect("recording");
     assert!(requests.is_empty(), "no query may reach the upstream");
-    assert_settled(&ctx, 0);
+    assert_settled(&context, 0);
 }
 
 #[tokio::test]
 async fn usage_shows_the_budget_other_processes_hold_and_reserve_agrees() {
     let server = expect_no_post().await;
-    let ctx = context_with_profile(
+    let context = context_with_profile(
         "budget-elsewhere",
         &server.uri(),
         "session_budget_credits = 10\n",
     );
-    let other = ownserp_core::Ledger::open(ctx.ledger().path()).expect("another process");
+    let other = ownserp_core::Ledger::open(context.ledger().path()).expect("another process");
     let held = other
         .reserve(
             ownserp_core::Credits::new(6),
             ownserp_core::Credits::new(10),
         )
         .expect("held elsewhere");
-    let usage = call(&ctx, "usage", json!({})).await;
+    let usage = call(&context, "usage", json!({})).await;
     assert_eq!(
         usage
             .pointer("/structuredContent/budgetRemaining")
@@ -207,7 +218,12 @@ async fn usage_shows_the_budget_other_processes_hold_and_reserve_agrees() {
         Some(4),
         "{usage}"
     );
-    let value = call(&ctx, "scrape", json!({"url": "https://example.org/page"})).await;
+    let value = call(
+        &context,
+        "scrape",
+        json!({"url": "https://example.org/page"}),
+    )
+    .await;
     assert_eq!(
         error_code(&value),
         Some("ownserp.budget_refused"),
@@ -240,23 +256,28 @@ async fn usage_shows_the_budget_other_processes_hold_and_reserve_agrees() {
 #[tokio::test]
 async fn a_lower_budget_in_another_process_caps_this_one_while_its_claim_lives() {
     let server = expect_no_post().await;
-    let ctx = context_with_profile(
+    let context = context_with_profile(
         "budget-lowest",
         &server.uri(),
         "session_budget_credits = 100\n",
     );
-    let other = ownserp_core::Ledger::open(ctx.ledger().path()).expect("another process");
+    let other = ownserp_core::Ledger::open(context.ledger().path()).expect("another process");
     let held = other
         .reserve(
             ownserp_core::Credits::new(2),
             ownserp_core::Credits::new(10),
         )
         .expect("held under a budget of 10");
-    let usage = call(&ctx, "usage", json!({})).await;
+    let usage = call(&context, "usage", json!({})).await;
     let report = usage.get("structuredContent").expect("body");
     assert_eq!(report["budgetCredits"], 10, "{usage}");
     assert_eq!(report["budgetRemaining"], 8, "{usage}");
-    let value = call(&ctx, "scrape", json!({"url": "https://example.org/page"})).await;
+    let value = call(
+        &context,
+        "scrape",
+        json!({"url": "https://example.org/page"}),
+    )
+    .await;
     assert_eq!(
         error_code(&value),
         Some("ownserp.budget_refused"),
@@ -277,12 +298,17 @@ async fn a_lower_budget_in_another_process_caps_this_one_while_its_claim_lives()
 #[tokio::test]
 async fn a_scrape_holds_its_maximum_price_against_the_session_budget() {
     let server = expect_no_post().await;
-    let ctx = context_with_profile(
+    let context = context_with_profile(
         "budget-scrape",
         &server.uri(),
         "session_budget_credits = 5\n",
     );
-    let value = call(&ctx, "scrape", json!({"url": "https://example.org/page"})).await;
+    let value = call(
+        &context,
+        "scrape",
+        json!({"url": "https://example.org/page"}),
+    )
+    .await;
     assert_budget_refused(&value);
     assert!(
         error_message(&value).contains("10 more"),
@@ -293,7 +319,7 @@ async fn a_scrape_holds_its_maximum_price_against_the_session_budget() {
         requests.is_empty(),
         "the scrape must not reach the upstream"
     );
-    assert_settled(&ctx, 0);
+    assert_settled(&context, 0);
 }
 
 #[tokio::test]
@@ -304,8 +330,8 @@ async fn a_server_error_charges_nothing() {
         ResponseTemplate::new(500).set_body_json(json!({"message": "boom"})),
     )
     .await;
-    let ctx = context("server-error-charge", &server.uri(), 0);
-    let failed = call(&ctx, "search", json!({"q": "x"})).await;
+    let context = tool_context("server-error-charge", &server.uri(), 0);
+    let failed = call(&context, "search", json!({"q": "x"})).await;
     assert_eq!(error_code(&failed), Some("ownserp.upstream_failed"));
     assert_eq!(
         failed
@@ -320,7 +346,7 @@ async fn a_server_error_charges_nothing() {
         Some("status")
     );
 
-    assert_booked_free_and_counted(&ctx, "a 5xx").await;
+    assert_booked_free_and_counted(&context, "a 5xx").await;
 }
 
 #[tokio::test]
@@ -331,10 +357,15 @@ async fn a_scrape_without_a_reported_price_books_the_maximum_estimate() {
         ResponseTemplate::new(200).set_body_json(json!({"markdown": "# Title\n\nBody."})),
     )
     .await;
-    let ctx = context("scrape-estimate", &server.uri(), 0);
-    let result = call(&ctx, "scrape", json!({"url": "https://example.org/page"})).await;
+    let context = tool_context("scrape-estimate", &server.uri(), 0);
+    let result = call(
+        &context,
+        "scrape",
+        json!({"url": "https://example.org/page"}),
+    )
+    .await;
     assert_eq!(error_code(&result), None);
-    let ledger = std::fs::read_to_string(ctx.ledger().path()).expect("ledger");
+    let ledger = std::fs::read_to_string(context.ledger().path()).expect("ledger");
     assert!(
         ledger.contains("\"credits_estimated\":10"),
         "an unknown scrape price must keep the maximum estimate: {ledger}"
@@ -353,8 +384,8 @@ async fn an_exhausted_balance_reports_its_own_code_and_top_up_remedy() {
         ResponseTemplate::new(400).set_body_json(json!({"message": "Not enough credits"})),
     )
     .await;
-    let ctx = context("exhausted", &server.uri(), 0);
-    let body = call(&ctx, "search", json!({"q": "x"})).await;
+    let context = tool_context("exhausted", &server.uri(), 0);
+    let body = call(&context, "search", json!({"q": "x"})).await;
     assert_eq!(
         error_code(&body),
         Some("ownserp.credits_exhausted"),
@@ -374,11 +405,11 @@ async fn a_rejected_call_charges_nothing() {
         ResponseTemplate::new(403).set_body_json(json!({"message": "bad key"})),
     )
     .await;
-    let ctx = context("rejected-charge", &server.uri(), 0);
-    let failed = call(&ctx, "search", json!({"q": "x"})).await;
+    let context = tool_context("rejected-charge", &server.uri(), 0);
+    let failed = call(&context, "search", json!({"q": "x"})).await;
     assert_eq!(error_code(&failed), Some("ownserp.auth_failed"));
 
-    assert_booked_free_and_counted(&ctx, "a rejected call").await;
+    assert_booked_free_and_counted(&context, "a rejected call").await;
 }
 
 #[tokio::test]
@@ -393,10 +424,10 @@ async fn a_recorded_call_survives_a_ledger_lock() {
         })),
     )
     .await;
-    let ctx = context("locked-ledger", &server.uri(), 0);
-    let lock = hold_ledger(&ctx);
+    let context = tool_context("locked-ledger", &server.uri(), 0);
+    let lock = hold_ledger(&context);
 
-    let value = call(&ctx, "search", json!({"q": "x"})).await;
+    let value = call(&context, "search", json!({"q": "x"})).await;
     assert_eq!(
         error_code(&value),
         None,
@@ -408,11 +439,11 @@ async fn a_recorded_call_survives_a_ledger_lock() {
             .and_then(Value::as_u64),
         Some(1)
     );
-    assert_eq!(ctx.ledger().queued(), 1, "the row waits in the queue");
-    assert_eq!(ctx.ledger().queued_credits().get(), 1);
+    assert_eq!(context.ledger().queued(), 1, "the row waits in the queue");
+    assert_eq!(context.ledger().queued_credits().get(), 1);
     lock.release();
-    assert_written_after_release(&ctx, 1).await;
-    assert_eq!(ctx.ledger().totals().expect("totals").credits, 1);
+    assert_written_after_release(&context, 1).await;
+    assert_eq!(context.ledger().totals().expect("totals").credits, 1);
 }
 
 struct HeldLock {
@@ -427,8 +458,8 @@ impl HeldLock {
     }
 }
 
-fn hold_ledger(ctx: &ToolContext) -> HeldLock {
-    let path = ctx.ledger().path().to_owned();
+fn hold_ledger(context: &ToolContext) -> HeldLock {
+    let path = context.ledger().path().to_owned();
     let (locked, is_locked) = std::sync::mpsc::channel();
     let (release, released) = std::sync::mpsc::channel::<()>();
     let holder = std::thread::spawn(move || {
@@ -446,30 +477,30 @@ fn hold_ledger(ctx: &ToolContext) -> HeldLock {
     HeldLock { release, holder }
 }
 
-async fn assert_written_after_release(ctx: &ToolContext, rows: u64) {
-    let path = ctx.ledger().path().to_owned();
+async fn assert_written_after_release(context: &ToolContext, rows: u64) {
+    let path = context.ledger().path().to_owned();
     let step = std::time::Duration::from_millis(250);
     for _ in 0..40 {
-        if ctx.ledger().queued() == 0 && ownserp_core::verify(&path).ok() == Some(rows) {
+        if context.ledger().queued() == 0 && ownserp_core::verify(&path).ok() == Some(rows) {
             break;
         }
         tokio::time::sleep(step).await;
     }
     assert_eq!(ownserp_core::verify(&path).expect("chain verifies"), rows);
     assert_eq!(
-        ctx.ledger().queued(),
+        context.ledger().queued(),
         0,
         "the queue drains once the lock is free"
     );
-    assert_eq!(ctx.ledger().lost(), 0, "no row may be lost");
+    assert_eq!(context.ledger().lost(), 0, "no row may be lost");
 }
 
 #[tokio::test]
 async fn a_held_ledger_lock_reports_the_last_known_usage_snapshot() {
     let server = MockServer::start().await;
-    let ctx = context("usage-locked", &server.uri(), 0);
-    let lock = hold_ledger(&ctx);
-    let value = call(&ctx, "usage", json!({})).await;
+    let context = tool_context("usage-locked", &server.uri(), 0);
+    let lock = hold_ledger(&context);
+    let value = call(&context, "usage", json!({})).await;
     assert_eq!(value.get("isError"), Some(&Value::Bool(false)), "{value}");
     assert_eq!(
         value
@@ -484,8 +515,8 @@ async fn a_held_ledger_lock_reports_the_last_known_usage_snapshot() {
         .expect("summary text");
     assert!(text.contains("last known snapshot"), "{text}");
     lock.release();
-    assert_written_after_release(&ctx, 0).await;
-    let fresh = call(&ctx, "usage", json!({})).await;
+    assert_written_after_release(&context, 0).await;
+    let fresh = call(&context, "usage", json!({})).await;
     assert_eq!(
         fresh
             .pointer("/structuredContent/ledger/creditsStale")
@@ -506,15 +537,15 @@ async fn reported_credits_replace_the_estimate() {
         })),
     )
     .await;
-    let ctx = context("reported", &server.uri(), 0);
-    let value = call(&ctx, "search", json!({"q": "apple inc"})).await;
+    let context = tool_context("reported", &server.uri(), 0);
+    let value = call(&context, "search", json!({"q": "apple inc"})).await;
     let body = value.get("structuredContent").expect("structured content");
     assert_eq!(
         body.pointer("/cost/credits").and_then(Value::as_u64),
         Some(3),
         "the cost object carries the reported figure"
     );
-    let ledger = std::fs::read_to_string(ctx.ledger().path()).expect("ledger");
+    let ledger = std::fs::read_to_string(context.ledger().path()).expect("ledger");
     assert!(
         ledger.contains("\"credits_actual\":3"),
         "ledger was: {ledger}"
@@ -529,12 +560,12 @@ async fn a_gateway_timeout_on_a_paid_search_books_the_estimate_against_the_budge
         ResponseTemplate::new(504).set_body_json(json!({"message": "gateway timeout"})),
     )
     .await;
-    let ctx = context_with_profile(
+    let context = context_with_profile(
         "gateway-timeout",
         &server.uri(),
         "session_budget_credits = 1\n",
     );
-    let failed = call(&ctx, "search", json!({"q": "x"})).await;
+    let failed = call(&context, "search", json!({"q": "x"})).await;
     assert_eq!(
         error_code(&failed),
         Some("ownserp.upstream_failed"),
@@ -545,14 +576,14 @@ async fn a_gateway_timeout_on_a_paid_search_books_the_estimate_against_the_budge
         remedy_text(&failed).contains("may already have been billed"),
         "{failed}"
     );
-    let ledger = std::fs::read_to_string(ctx.ledger().path()).expect("ledger");
+    let ledger = std::fs::read_to_string(context.ledger().path()).expect("ledger");
     assert!(
         ledger.contains("\"credits_estimated\":1") && ledger.contains("\"credits_actual\":null"),
         "a 504 must be booked at the estimate: {ledger}"
     );
-    assert_settled(&ctx, 1);
+    assert_settled(&context, 1);
 
-    let refused = call(&ctx, "search", json!({"q": "y"})).await;
+    let refused = call(&context, "search", json!({"q": "y"})).await;
     assert_budget_refused(&refused);
     let requests = server.received_requests().await.expect("recording");
     assert_eq!(
@@ -570,12 +601,12 @@ async fn a_service_unavailable_answer_on_a_paid_search_books_nothing() {
         ResponseTemplate::new(503).set_body_json(json!({"message": "unavailable"})),
     )
     .await;
-    let ctx = context_with_profile(
+    let context = context_with_profile(
         "service-unavailable",
         &server.uri(),
         "session_budget_credits = 1\n",
     );
-    let failed = call(&ctx, "search", json!({"q": "x"})).await;
+    let failed = call(&context, "search", json!({"q": "x"})).await;
     assert_eq!(
         error_code(&failed),
         Some("ownserp.upstream_failed"),
@@ -586,10 +617,10 @@ async fn a_service_unavailable_answer_on_a_paid_search_books_nothing() {
         !remedy_text(&failed).contains("may already have been billed"),
         "{failed}"
     );
-    assert_settled(&ctx, 0);
-    assert_booked_free_and_counted(&ctx, "a 503").await;
+    assert_settled(&context, 0);
+    assert_booked_free_and_counted(&context, "a 503").await;
 
-    let again = call(&ctx, "search", json!({"q": "y"})).await;
+    let again = call(&context, "search", json!({"q": "y"})).await;
     assert_eq!(
         error_code(&again),
         Some("ownserp.upstream_failed"),

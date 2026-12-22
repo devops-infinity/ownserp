@@ -15,8 +15,9 @@ use ownserp_core::{AccountProbe, HealthProbe, ToolContext, call_tool};
 use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
 use tool_calls::{
-    arguments, assert_settled, call, context, context_with, error_code, error_message, fixture,
+    arguments, assert_settled, call, context_with, error_code, error_message, fixture,
     keyless_context, mount, note_text, note_with_code, remedy_text, result_json, retryable, serve,
+    tool_context,
 };
 use wiremock::matchers::{method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
@@ -29,9 +30,9 @@ async fn a_disabled_batch_tool_is_refused() {
         .expect(0)
         .mount(&server)
         .await;
-    let ctx = context("batchoff", &server.uri(), 0);
+    let context = tool_context("batchoff", &server.uri(), 0);
     let value = call(
-        &ctx,
+        &context,
         "batch",
         json!({"kind": "search", "queries": [{"q": "a"}]}),
     )
@@ -54,9 +55,9 @@ async fn the_batch_tool_reports_each_query() {
         ])),
     )
     .await;
-    let ctx = context_with("batchtool", &server.uri(), 0, true);
+    let context = context_with("batchtool", &server.uri(), 0, true);
     let args = json!({"kind": "search", "queries": [{"q": "a"}, {"q": "b"}]});
-    let value = call(&ctx, "batch", args).await;
+    let value = call(&context, "batch", args).await;
     assert_eq!(value.get("isError"), Some(&Value::Bool(false)), "{value}");
     let body = value.get("structuredContent").expect("structured content");
     let entries = body
@@ -88,9 +89,9 @@ async fn a_batch_query_with_no_upstream_entry_is_named_and_still_charged() {
         ])),
     )
     .await;
-    let ctx = context_with("batch-short", &server.uri(), 0, true);
+    let context = context_with("batch-short", &server.uri(), 0, true);
     let args = json!({"kind": "search", "queries": [{"q": "a"}, {"q": " b "}]});
-    let value = call(&ctx, "batch", args).await;
+    let value = call(&context, "batch", args).await;
     assert_eq!(value.get("isError"), Some(&Value::Bool(false)), "{value}");
     let body = value.get("structuredContent").expect("structured content");
     assert_eq!(
@@ -110,7 +111,7 @@ async fn a_batch_query_with_no_upstream_entry_is_named_and_still_charged() {
         Some(2),
         "the unanswered query keeps its estimate"
     );
-    assert_settled(&ctx, 2);
+    assert_settled(&context, 2);
 }
 
 #[tokio::test]
@@ -128,9 +129,9 @@ async fn scrape_returns_video_objects_as_well_as_video_strings() {
         })),
     )
     .await;
-    let ctx = context("scrape-videos", &server.uri(), 0);
+    let context = tool_context("scrape-videos", &server.uri(), 0);
     let value = call(
-        &ctx,
+        &context,
         "scrape",
         json!({"url": "https://example.org/page", "includeVideos": true}),
     )
@@ -153,9 +154,9 @@ async fn the_usage_tool_reads_the_local_ledger() {
         ResponseTemplate::new(200).set_body_json(fixture()),
     )
     .await;
-    let ctx = context("usagetool", &server.uri(), 0);
-    call(&ctx, "search", json!({"q": "apple inc"})).await;
-    let value = call(&ctx, "usage", json!({})).await;
+    let context = tool_context("usagetool", &server.uri(), 0);
+    call(&context, "search", json!({"q": "apple inc"})).await;
+    let value = call(&context, "usage", json!({})).await;
     let body = value.get("structuredContent").expect("structured content");
     assert_eq!(body.get("calls").and_then(Value::as_u64), Some(1));
     assert_eq!(body.get("credits").and_then(Value::as_u64), Some(1));
@@ -170,11 +171,16 @@ async fn a_batch_above_the_query_limit_is_refused_before_any_request() {
         .expect(0)
         .mount(&server)
         .await;
-    let ctx = context_with("batch-limit", &server.uri(), 0, true);
+    let context = context_with("batch-limit", &server.uri(), 0, true);
     let queries: Vec<Value> = (0..101)
         .map(|index| json!({"q": format!("q{index}")}))
         .collect();
-    let value = call(&ctx, "batch", json!({"kind": "search", "queries": queries})).await;
+    let value = call(
+        &context,
+        "batch",
+        json!({"kind": "search", "queries": queries}),
+    )
+    .await;
     assert_eq!(error_code(&value), Some("ownserp.bad_request"), "{value}");
     let message = error_message(&value);
     assert!(message.contains("queries holds 101 items"), "{message}");
@@ -182,8 +188,8 @@ async fn a_batch_above_the_query_limit_is_refused_before_any_request() {
     assert!(requests.is_empty(), "no query may reach the upstream");
 }
 
-async fn live_usage(ctx: &ToolContext) -> Value {
-    let value = call(ctx, "usage", json!({"live": true})).await;
+async fn live_usage(context: &ToolContext) -> Value {
+    let value = call(context, "usage", json!({"live": true})).await;
     assert_eq!(value.get("isError"), Some(&Value::Bool(false)), "{value}");
     value
         .get("structuredContent")
@@ -199,7 +205,7 @@ async fn a_live_usage_call_reads_the_account_balance() {
         ResponseTemplate::new(200).set_body_json(json!({"credits": 1234})),
     )
     .await;
-    let body = live_usage(&context("live-balance", &server.uri(), 0)).await;
+    let body = live_usage(&tool_context("live-balance", &server.uri(), 0)).await;
     assert_eq!(body.get("liveBalance").and_then(Value::as_u64), Some(1234));
     assert!(body.get("liveBalanceError").is_none(), "{body}");
 }
@@ -214,9 +220,12 @@ async fn a_live_usage_call_names_why_the_balance_was_not_read() {
     )
     .await;
     let cases = [
-        (context("live-refused", &refused.uri(), 0), "answered 401"),
         (
-            context("live-empty", &empty.uri(), 0),
+            tool_context("live-refused", &refused.uri(), 0),
+            "answered 401",
+        ),
+        (
+            tool_context("live-empty", &empty.uri(), 0),
             "carried no credit balance",
         ),
         (
@@ -224,8 +233,8 @@ async fn a_live_usage_call_names_why_the_balance_was_not_read() {
             "no API key",
         ),
     ];
-    for (ctx, reason) in cases {
-        let body = live_usage(&ctx).await;
+    for (context, reason) in cases {
+        let body = live_usage(&context).await;
         assert!(body.get("liveBalance").is_none(), "{body}");
         let error = body
             .get("liveBalanceError")
@@ -240,8 +249,8 @@ async fn a_live_usage_call_to_an_unreachable_upstream_says_the_probe_failed() {
     let closed = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
     let port = closed.local_addr().expect("address").port();
     drop(closed);
-    let ctx = context("live-unreachable", &format!("http://127.0.0.1:{port}"), 0);
-    let body = live_usage(&ctx).await;
+    let context = tool_context("live-unreachable", &format!("http://127.0.0.1:{port}"), 0);
+    let body = live_usage(&context).await;
     assert!(body.get("liveBalance").is_none(), "{body}");
     let error = body
         .get("liveBalanceError")
@@ -261,8 +270,8 @@ async fn a_non_json_success_body_is_an_upstream_error() {
         ResponseTemplate::new(200).set_body_string("<html>not json</html>"),
     )
     .await;
-    let ctx = context("nonjson", &server.uri(), 0);
-    let value = call(&ctx, "search", json!({"q": "apple inc"})).await;
+    let context = tool_context("nonjson", &server.uri(), 0);
+    let value = call(&context, "search", json!({"q": "apple inc"})).await;
     assert_eq!(value.get("isError"), Some(&Value::Bool(true)));
     assert_eq!(error_code(&value), Some("ownserp.upstream_failed"));
     let message = error_message(&value);
@@ -277,8 +286,8 @@ async fn an_oversized_announced_body_is_refused_before_reading() {
         ResponseTemplate::new(200).set_body_string(" ".repeat(4 * 1024 * 1024 + 10)),
     )
     .await;
-    let ctx = context("oversize", &server.uri(), 0);
-    let value = call(&ctx, "search", json!({"q": "apple inc"})).await;
+    let context = tool_context("oversize", &server.uri(), 0);
+    let value = call(&context, "search", json!({"q": "apple inc"})).await;
     assert_eq!(value.get("isError"), Some(&Value::Bool(true)));
     let message = error_message(&value);
     assert!(message.contains("announced"), "message was: {message}");
@@ -296,8 +305,13 @@ async fn a_scrape_larger_than_the_budget_is_trimmed_and_marked() {
             .set_body_json(json!({"markdown": oversized_markdown, "credits": 2})),
     )
     .await;
-    let ctx = context("scrapebudget", &server.uri(), 0);
-    let value = call(&ctx, "scrape", json!({"url": "https://example.org/long"})).await;
+    let context = tool_context("scrapebudget", &server.uri(), 0);
+    let value = call(
+        &context,
+        "scrape",
+        json!({"url": "https://example.org/long"}),
+    )
+    .await;
     assert_eq!(value.get("isError"), Some(&Value::Bool(false)));
     let body = value.get("structuredContent").expect("structured content");
     assert_eq!(body.get("truncated"), Some(&Value::Bool(true)));
@@ -321,8 +335,8 @@ async fn a_server_error_on_a_paid_call_is_not_sent_again() {
         ResponseTemplate::new(200).set_body_json(fixture()),
     )
     .await;
-    let ctx = context("noretry", &server.uri(), 0);
-    let value = call(&ctx, "search", json!({"q": "apple inc"})).await;
+    let context = tool_context("noretry", &server.uri(), 0);
+    let value = call(&context, "search", json!({"q": "apple inc"})).await;
     assert_eq!(
         error_code(&value),
         Some("ownserp.upstream_failed"),
@@ -352,8 +366,8 @@ async fn a_rate_limit_is_not_retried() {
         .expect(1)
         .mount(&server)
         .await;
-    let ctx = context("retry429", &server.uri(), 0);
-    let value = call(&ctx, "search", json!({"q": "apple inc"})).await;
+    let context = tool_context("retry429", &server.uri(), 0);
+    let value = call(&context, "search", json!({"q": "apple inc"})).await;
     assert_eq!(error_code(&value), Some("ownserp.rate_limited"));
 }
 
@@ -367,7 +381,7 @@ async fn a_cancelled_call_reports_cancellation() {
             .set_body_json(json!({"organic": []})),
     )
     .await;
-    let ctx = context("cancel", &server.uri(), 0);
+    let context = tool_context("cancel", &server.uri(), 0);
     let args = arguments(json!({"q": "apple inc"}));
     let token = CancellationToken::new();
     let signal = token.clone();
@@ -375,7 +389,7 @@ async fn a_cancelled_call_reports_cancellation() {
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
         signal.cancel();
     });
-    let result = call_tool(&ctx, "search", Some(&args), &token).await;
+    let result = call_tool(&context, "search", Some(&args), &token).await;
     let value = result_json(&result);
     assert_eq!(error_code(&value), Some("ownserp.cancelled"));
 }
@@ -391,8 +405,8 @@ async fn an_upstream_error_message_is_sanitized_and_capped() {
         ResponseTemplate::new(500).set_body_json(json!({"message": noisy})),
     )
     .await;
-    let ctx = context("noisyerror", &server.uri(), 0);
-    let value = call(&ctx, "search", json!({"q": "apple inc"})).await;
+    let context = tool_context("noisyerror", &server.uri(), 0);
+    let value = call(&context, "search", json!({"q": "apple inc"})).await;
     let message = value
         .pointer("/structuredContent/message")
         .and_then(Value::as_str)
@@ -421,14 +435,14 @@ async fn the_health_and_balance_probes_read_their_own_paths() {
         ResponseTemplate::new(200).set_body_json(json!({"credits": 1234})),
     )
     .await;
-    let ctx = context("probes", &server.uri(), 0);
+    let context = tool_context("probes", &server.uri(), 0);
     let cancellation = CancellationToken::new();
     assert_eq!(
-        ctx.client().health(&cancellation).await,
+        context.client().health(&cancellation).await,
         HealthProbe::Answered(json!({"status": "ok"}))
     );
     assert_eq!(
-        ctx.client().account_probe(&cancellation).await,
+        context.client().account_probe(&cancellation).await,
         AccountProbe::Answered {
             status: 200,
             credits: Some(1234)
@@ -440,20 +454,20 @@ async fn the_health_and_balance_probes_read_their_own_paths() {
 async fn a_refused_probe_reports_its_real_status() {
     let server = serve("GET", "/health", ResponseTemplate::new(503)).await;
     mount(&server, "GET", "/account", ResponseTemplate::new(401)).await;
-    let ctx = context("probesfail", &server.uri(), 0);
+    let context = tool_context("probesfail", &server.uri(), 0);
     let cancellation = CancellationToken::new();
     assert_eq!(
-        ctx.client().health(&cancellation).await,
+        context.client().health(&cancellation).await,
         HealthProbe::Rejected { status: 503 }
     );
     assert_eq!(
-        ctx.client().account_probe(&cancellation).await,
+        context.client().account_probe(&cancellation).await,
         AccountProbe::Answered {
             status: 401,
             credits: None
         }
     );
-    let status = call(&ctx, "status", json!({})).await;
+    let status = call(&context, "status", json!({})).await;
     assert_eq!(
         error_code(&status),
         Some("ownserp.upstream_failed"),
@@ -465,7 +479,7 @@ async fn a_refused_probe_reports_its_real_status() {
         remedy_text(&status).contains("nothing was billed"),
         "{status}"
     );
-    let ledger = std::fs::read_to_string(ctx.ledger().path()).expect("ledger");
+    let ledger = std::fs::read_to_string(context.ledger().path()).expect("ledger");
     assert!(ledger.contains("\"credits_actual\":0"), "{ledger}");
 }
 
@@ -480,8 +494,8 @@ async fn the_status_tool_reports_the_service_state() {
         })),
     )
     .await;
-    let ctx = context("status", &server.uri(), 0);
-    let value = call(&ctx, "status", json!({})).await;
+    let context = tool_context("status", &server.uri(), 0);
+    let value = call(&context, "status", json!({})).await;
     assert_eq!(value.get("isError"), Some(&Value::Bool(false)), "{value}");
     let body = value.get("structuredContent").expect("structured content");
     assert_eq!(body.get("status").and_then(Value::as_str), Some("ok"));
@@ -493,8 +507,8 @@ async fn the_status_tool_reports_the_service_state() {
 
 #[tokio::test]
 async fn a_paid_call_without_a_key_is_refused_locally_with_the_local_remedy() {
-    let ctx = keyless_context("paid", None);
-    let body = call(&ctx, "search", json!({"q": "x"})).await;
+    let context = keyless_context("paid", None);
+    let body = call(&context, "search", json!({"q": "x"})).await;
     assert_eq!(
         error_code(&body),
         Some("ownserp.auth_missing"),
@@ -508,8 +522,8 @@ async fn a_paid_call_without_a_key_is_refused_locally_with_the_local_remedy() {
 
 #[tokio::test]
 async fn a_free_tool_still_answers_when_no_key_is_set() {
-    let ctx = keyless_context("free", None);
-    let answered = call_tool(&ctx, "usage", None, &CancellationToken::new()).await;
+    let context = keyless_context("free", None);
+    let answered = call_tool(&context, "usage", None, &CancellationToken::new()).await;
     assert_eq!(
         result_json(&answered)
             .get("isError")
@@ -522,8 +536,8 @@ async fn a_free_tool_still_answers_when_no_key_is_set() {
 #[tokio::test]
 async fn a_disabled_batch_tool_names_the_switch_that_enables_it() {
     let server = MockServer::start().await;
-    let ctx = context_with("batch-hidden", &server.uri(), 0, false);
-    let body = call(&ctx, "batch", json!({"queries": [{"q": "x"}]})).await;
+    let context = context_with("batch-hidden", &server.uri(), 0, false);
+    let body = call(&context, "batch", json!({"queries": [{"q": "x"}]})).await;
     assert_eq!(error_code(&body), Some("ownserp.tool_disabled"));
     assert!(
         body.to_string().contains("enable_batch"),
@@ -618,9 +632,9 @@ async fn a_scrape_read_on_from_its_offset_is_served_from_memory_for_free() {
         .expect(1)
         .mount(&server)
         .await;
-    let ctx = context("scrape-offset", &server.uri(), 0);
+    let context = tool_context("scrape-offset", &server.uri(), 0);
     let first = call(
-        &ctx,
+        &context,
         "scrape",
         json!({"url": "https://example.org/long", "maxChars": 8}),
     )
@@ -637,7 +651,7 @@ async fn a_scrape_read_on_from_its_offset_is_served_from_memory_for_free() {
     assert!(note_text(note, "nextStep").contains("offset 8"), "{note}");
 
     let second = call(
-        &ctx,
+        &context,
         "scrape",
         json!({"url": "https://example.org/long", "maxChars": 8, "offset": 8}),
     )
@@ -655,7 +669,7 @@ async fn a_scrape_read_on_from_its_offset_is_served_from_memory_for_free() {
     );
 
     let last = call(
-        &ctx,
+        &context,
         "scrape",
         json!({"url": "https://example.org/long", "maxChars": 8, "offset": 16}),
     )
@@ -665,7 +679,7 @@ async fn a_scrape_read_on_from_its_offset_is_served_from_memory_for_free() {
     assert!(body.get("nextOffset").is_none(), "{body}");
     assert!(note_with_code(&last, "page_text_cut").is_none(), "{last}");
 
-    let usage = call(&ctx, "usage", json!({})).await;
+    let usage = call(&context, "usage", json!({})).await;
     assert_eq!(usage.pointer("/structuredContent/credits"), Some(&json!(2)));
     assert_eq!(
         usage.pointer("/structuredContent/cacheHits"),
@@ -681,8 +695,8 @@ async fn an_unbilled_service_outage_offers_a_timed_retry_and_a_gateway_failure_d
         ResponseTemplate::new(503).set_body_json(json!({"message": "unavailable"})),
     )
     .await;
-    let ctx = context("retry-503", &unavailable.uri(), 0);
-    let failed = call(&ctx, "search", json!({"q": "x"})).await;
+    let context = tool_context("retry-503", &unavailable.uri(), 0);
+    let failed = call(&context, "search", json!({"q": "x"})).await;
     let calls = failed
         .pointer("/structuredContent/nextCalls")
         .and_then(Value::as_array)
@@ -704,8 +718,8 @@ async fn an_unbilled_service_outage_offers_a_timed_retry_and_a_gateway_failure_d
         ResponseTemplate::new(502).set_body_json(json!({"message": "bad gateway"})),
     )
     .await;
-    let ctx = context("retry-502", &gateway.uri(), 0);
-    let failed = call(&ctx, "search", json!({"q": "x"})).await;
+    let context = tool_context("retry-502", &gateway.uri(), 0);
+    let failed = call(&context, "search", json!({"q": "x"})).await;
     let calls = failed
         .pointer("/structuredContent/nextCalls")
         .and_then(Value::as_array)
@@ -730,10 +744,10 @@ async fn usage_reports_the_server_version_and_the_failed_calls() {
         ResponseTemplate::new(400).set_body_json(json!({"message": "bad"})),
     )
     .await;
-    let ctx = context("usage-errors", &server.uri(), 0);
-    let failed = call(&ctx, "search", json!({"q": "x"})).await;
+    let context = tool_context("usage-errors", &server.uri(), 0);
+    let failed = call(&context, "search", json!({"q": "x"})).await;
     assert_eq!(error_code(&failed), Some("ownserp.bad_request"));
-    let usage = call(&ctx, "usage", json!({})).await;
+    let usage = call(&context, "usage", json!({})).await;
     assert_eq!(
         usage.pointer("/structuredContent/version"),
         Some(&json!(ownserp_core::VERSION))

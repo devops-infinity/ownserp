@@ -1,0 +1,184 @@
+[project]
+name = "ownserp"
+stack = ["rust", "docker"]
+
+[[tool]]
+name = "cargo"
+hint = "install the Rust toolchain with rustup"
+
+[[tool]]
+name = "jq"
+hint = "brew install jq"
+
+[[tool]]
+name = "python3"
+hint = "brew install python3"
+
+[[tool]]
+name = "shellcheck"
+hint = "brew install shellcheck"
+
+[[tool]]
+name = "shfmt"
+hint = "brew install shfmt"
+
+[[tool]]
+name = "gitleaks"
+hint = "brew install gitleaks"
+
+[[tool]]
+name = "cargo-audit"
+hint = "cargo install --locked cargo-audit"
+
+[[tool]]
+name = "cargo-deny"
+hint = "cargo install --locked cargo-deny"
+
+[[tool]]
+name = "cargo-machete"
+hint = "cargo install --locked cargo-machete"
+
+[[tool]]
+name = "bats"
+optional = true
+hint = "brew install bats-core"
+
+[[tool]]
+name = "ruff"
+optional = true
+hint = "brew install ruff"
+
+[[tool]]
+name = "cargo-nextest"
+optional = true
+hint = "cargo install --locked cargo-nextest"
+
+[[tool]]
+name = "cargo-llvm-cov"
+optional = true
+hint = "cargo install --locked cargo-llvm-cov"
+
+[[tool]]
+name = "cargo-semver-checks"
+optional = true
+hint = "cargo install --locked cargo-semver-checks"
+
+[[tool]]
+name = "cargo-auditable"
+optional = true
+hint = "cargo install --locked cargo-auditable; scripts/install.sh and the release need it"
+
+[[tool]]
+name = "dist"
+optional = true
+hint = "cargo install --locked cargo-dist --version 0.34.0; the release needs it"
+
+[[tool]]
+name = "minisign"
+optional = true
+hint = "brew install minisign; the release needs it"
+
+[[setup]]
+name = "hooks"
+run = ["bash", "scripts/tasks/install-hooks.sh"]
+pass_args = true
+hint = "scripts/setup.sh hooks -- --remove turns the hooks off again"
+
+[[setup]]
+name = "machine"
+run = ["bash", "scripts/tasks/set-up-machine.sh"]
+manual = true
+pass_args = true
+hint = "install ownserp first with scripts/install.sh, or name the binary: scripts/setup.sh machine -- --binary PATH"
+
+[[setup]]
+name = "registries"
+run = ["bash", "scripts/tasks/registry-auth.sh"]
+manual = true
+hint = "set the tokens that the log names, then run this again"
+
+[[verify]]
+name = "gate"
+run = ["bash", "scripts/tasks/verify.sh"]
+pass_args = true
+timeout_secs = 14400
+exclusive = true
+count = '^(?:\s*Summary \[.*\] +\d+(?:/\d+)? tests? run:|test result: ok\.) (\d+) passed'
+hint = "the failing check and what clears it are in the log, and target/verify-failed.log holds its whole output"
+
+[[install]]
+name = "local"
+run = ["bash", "scripts/tasks/install-local.sh"]
+pass_args = true
+timeout_secs = 14400
+hint = "scripts/install.sh -- --check prints the plan and changes nothing"
+
+[[install]]
+name = "reinstall"
+run = ["bash", "scripts/tasks/reinstall.sh"]
+manual = true
+pass_args = true
+timeout_secs = 14400
+hint = "scripts/install.sh reinstall -- --skip-gate --debug is the fast loop while working"
+
+[[install]]
+name = "archive"
+run = ["bash", "scripts/tasks/install-archive.sh"]
+manual = true
+pass_args = true
+hint = "run scripts/rehearse.sh first, which fills dist/"
+
+[[smoke]]
+name = "server"
+run = ["bash", "scripts/tasks/smoke.sh"]
+pass_args = true
+hint = "start the server first, set OWNSERP_BEARER_TOKEN, and pass its base URL after the separator when it is not http://127.0.0.1:8777"
+
+[[rehearse]]
+name = "artifacts"
+run = ["bash", "scripts/tasks/build-artifacts.sh"]
+timeout_secs = 28800
+hint = "it needs a clean tree and a strict pass from scripts/verify.sh --strict"
+
+[[rehearse]]
+name = "artifact-tests"
+run = ["bash", "scripts/tasks/test-artifacts.sh"]
+needs = ["artifacts"]
+hint = "the log names the file in dist/ that failed"
+
+[[release]]
+name = "prepare"
+run = ["bash", "scripts/tasks/release-prepare.sh"]
+effect = "local"
+manual = true
+pass_args = true
+clean_tree = true
+hint = "name the version after the separator: scripts/release.sh prepare -- --patch"
+
+[[release]]
+name = "tag"
+run = ["bash", "scripts/tasks/release-tag.sh"]
+effect = "local"
+manual = true
+pass_args = true
+clean_tree = true
+needs_verify = true
+hint = "run scripts/verify.sh --strict and scripts/rehearse.sh on this commit first; the tag stays on this machine"
+
+[[publish]]
+name = "npm-preview"
+run = ["bash", "scripts/tasks/npm-preview.sh"]
+effect = "local"
+manual = true
+clean_tree = true
+hint = "run scripts/rehearse.sh first, which fills dist/"
+
+[[publish]]
+name = "npm"
+run = ["bash", "scripts/tasks/publish-npm.sh"]
+effect = "remote"
+manual = true
+clean_tree = true
+needs_verify = true
+artifacts = ["dist/ownserp-npm-package.tar.gz", "dist/sha256.sum", "dist/sha256.sum.minisig"]
+hint = "a published version can never be replaced; look the version up on npm before anything else"

@@ -41,14 +41,14 @@ static SCORING_PERMITS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_n
 
 /// The passage-model folder inside the data directory, where `passage-model sync` saves the model.
 pub fn passage_model_directory() -> Result<PathBuf> {
-    let data = crate::config::default_data_dir();
-    if !data.is_absolute() {
+    let data_folder = crate::config::default_data_dir();
+    if !data_folder.is_absolute() {
         return Err(Error::Config(
             "no absolute data folder holds the passage model; set HOME or XDG_DATA_HOME (LOCALAPPDATA on Windows)"
                 .to_owned(),
         ));
     }
-    Ok(data.join(PASSAGE_MODEL_DIRECTORY))
+    Ok(data_folder.join(PASSAGE_MODEL_DIRECTORY))
 }
 
 /// Loads the saved passage model the way research does and reports whether research can use it.

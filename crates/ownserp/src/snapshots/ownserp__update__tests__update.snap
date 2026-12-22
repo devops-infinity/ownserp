@@ -1,0 +1,74 @@
+---
+source: crates/ownserp/src/update.rs
+expression: "shown.join(\"\\n\")"
+---
+===== 80 columns =====
+Installed:  2.0.0
+Latest:     2.0.1
+Update:     a newer release is available
+
+Next:
+  brew upgrade ownserp
+
+===== 40 columns =====
+Installed:  2.0.0
+Latest:     2.0.1
+Update:     a newer release is available
+
+Next:
+  brew upgrade ownserp
+
+===== 80 columns =====
+Installed:  2.0.0
+Latest:     2.0.1
+Update:     a newer release is available
+
+Next: download it from
+  https://github.com/devops-infinity/ownserp/releases
+
+===== 40 columns =====
+Installed:  2.0.0
+Latest:     2.0.1
+Update:     a newer release is available
+
+Next: download it from
+  https://github.com/devops-infinity/ownserp/releases
+
+===== 80 columns =====
+Installed:  2.0.0
+Latest:     2.0.0
+Update:     none, this is the latest release
+
+===== 40 columns =====
+Installed:  2.0.0
+Latest:     2.0.0
+Update:     none, this is the latest
+            release
+
+===== 80 columns =====
+Installed:  2.0.0
+Latest:     1.9.0
+Update:     none, this build is newer than the latest release
+
+===== 40 columns =====
+Installed:  2.0.0
+Latest:     1.9.0
+Update:     none, this build is newer
+            than the latest release
+
+===== 80 columns =====
+Installed:  2.0.0
+Latest:     not known
+Update:     the latest release could not be read
+
+Next: read the latest release at
+  https://github.com/devops-infinity/ownserp/releases
+
+===== 40 columns =====
+Installed:  2.0.0
+Latest:     not known
+Update:     the latest release could not
+            be read
+
+Next: read the latest release at
+  https://github.com/devops-infinity/ownserp/releases

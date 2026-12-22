@@ -105,14 +105,14 @@ async fn metrics_report_routes_status_classes_and_the_ledger() {
 }
 
 #[tokio::test]
-async fn a_locked_address_cannot_test_a_static_token_until_the_lock_ends() {
+async fn a_correct_static_token_passes_a_lock_that_refuses_every_wrong_one() {
     let server = start("lockout-valid-token", false, env_lookup(&[named_tokens()])).await;
     let port = server.port;
     let wrong = [("Authorization", "Bearer wrong")];
     for _ in 0..5 {
         assert_eq!(get(port, "/v1/usage", &wrong).await.status, 401);
     }
-    let ci = format!("Bearer {TOKEN}");
+    let ci_header = format!("Bearer {TOKEN}");
     for _ in 0..3 {
         let refused = get(port, "/v1/usage", &wrong).await;
         assert_eq!(refused.status, 429, "{}", refused.text());
@@ -124,9 +124,8 @@ async fn a_locked_address_cannot_test_a_static_token_until_the_lock_ends() {
                 .and_then(|value| value.parse().ok()),
             "the body and the header name one wait"
         );
-        let valid = get(port, "/v1/usage", &[("Authorization", &ci)]).await;
-        assert_eq!(valid.status, 429, "{}", valid.text());
-        assert_eq!(valid.json()["code"], "ownserp.auth_rate_limited");
+        let valid = get(port, "/v1/usage", &[("Authorization", &ci_header)]).await;
+        assert_eq!(valid.status, 200, "{}", valid.text());
     }
     assert_eq!(get(port, "/v1/usage", &[]).await.status, 429);
 }
@@ -160,13 +159,13 @@ async fn a_caller_past_its_rate_limit_gets_429_with_retry_after() {
     )
     .await;
     let port = server.port;
-    let ci = format!("Bearer {TOKEN}");
+    let ci_header = format!("Bearer {TOKEN}");
     let ops = format!("Bearer {OTHER_TOKEN}");
     for _ in 0..10 {
-        let reply = get(port, "/v1/usage", &[("Authorization", &ci)]).await;
+        let reply = get(port, "/v1/usage", &[("Authorization", &ci_header)]).await;
         assert_eq!(reply.status, 200, "{}", reply.text());
     }
-    let refused = get(port, "/v1/usage", &[("Authorization", &ci)]).await;
+    let refused = get(port, "/v1/usage", &[("Authorization", &ci_header)]).await;
     assert_eq!(refused.status, 429, "{}", refused.text());
     let retry_after: u64 = refused
         .header("retry-after")

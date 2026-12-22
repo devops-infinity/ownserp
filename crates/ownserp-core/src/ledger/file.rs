@@ -16,12 +16,12 @@ pub(super) struct Gate {
 }
 
 impl Gate {
-    pub(super) fn open(path: &Path, exclusive: bool, deadline: Instant) -> Result<Self> {
+    pub(super) fn open(path: &Path, is_exclusive: bool, deadline: Instant) -> Result<Self> {
         for _ in 0..=MAX_RELOADS {
             ensure_regular_file(path)?;
             let file = open_ledger_file(path)?;
             ensure_same_file(path, &file)?;
-            wait_for_lock(&file, path, deadline, exclusive)?;
+            wait_for_lock(&file, path, deadline, is_exclusive)?;
             let gate = Self { file };
             if file_matches(path, &gate.file)? {
                 return Ok(gate);
@@ -138,10 +138,10 @@ pub(super) fn wait_for_lock(
     file: &File,
     path: &Path,
     deadline: Instant,
-    exclusive: bool,
+    is_exclusive: bool,
 ) -> Result<()> {
     loop {
-        let outcome = if exclusive {
+        let outcome = if is_exclusive {
             file.try_lock()
         } else {
             file.try_lock_shared()

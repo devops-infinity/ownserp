@@ -27,8 +27,8 @@ const REMOVED_PROFILE_KEYS: &[(&str, &str)] = &[
 #[derive(Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Profile {
-    #[serde(default = "profile_version", rename = "version")]
-    _version: u32,
+    #[serde(default, rename = "version")]
+    _version: Option<serde::de::IgnoredAny>,
     pub(super) pack: Option<PackTier>,
     pub(super) usd_per_1k: Option<f64>,
     pub(super) cache_ttl_secs: Option<u64>,
@@ -47,10 +47,6 @@ pub(super) struct Profile {
     #[serde(default, deserialize_with = "freshness_from_toml")]
     pub(super) default_freshness: Option<TimeFilter>,
     pub(super) auto_resolve_links: Option<bool>,
-}
-
-const fn profile_version() -> u32 {
-    1
 }
 
 fn freshness_from_toml<'de, D>(deserializer: D) -> std::result::Result<Option<TimeFilter>, D::Error>
@@ -75,18 +71,18 @@ pub(super) fn resolve_profile(
 ) -> Result<(Option<PathBuf>, Profile)> {
     let profile_env = setting_env(env, "profile").map(|(_, path)| PathBuf::from(path));
     let requested = resolver.choose("profile", flag, profile_env, None);
-    let requested_given = requested.is_some();
+    let is_path_given = requested.is_some();
     let path = match requested {
         Some(path) => Some(path),
         None => config_dir_from(env).map(|dir| dir.join("profile.toml")),
     };
     let profile = resolver
-        .tolerate("profile", load_profile(path.as_deref(), requested_given))?
+        .tolerate("profile", load_profile(path.as_deref(), is_path_given))?
         .unwrap_or_default();
     Ok((path, profile))
 }
 
-fn load_profile(path: Option<&Path>, requested: bool) -> Result<Profile> {
+fn load_profile(path: Option<&Path>, is_path_given: bool) -> Result<Profile> {
     let Some(path) = path else {
         return Ok(Profile::default());
     };
@@ -102,7 +98,7 @@ fn load_profile(path: Option<&Path>, requested: bool) -> Result<Profile> {
     };
     if present || std::fs::symlink_metadata(path).is_ok() {
         read_profile(path)
-    } else if requested {
+    } else if is_path_given {
         Err(Error::Config(format!(
             "profile {} does not exist; fix --profile or OWNSERP_PROFILE",
             path.display()
@@ -154,13 +150,20 @@ fn read_profile(path: &Path) -> Result<Profile> {
     };
     let table: toml::Table =
         toml::from_str(&raw).map_err(|error| parse_problem(path, &raw, &error))?;
-    if let Some(toml::Value::Integer(version)) = table.get("version")
-        && *version > 1
-    {
-        return Err(Error::Config(format!(
-            "{} is version {version}, newer than this binary supports (1); upgrade ownserp or set version = 1",
-            path.display()
-        )));
+    match table.get("version") {
+        None | Some(toml::Value::Integer(1)) => {}
+        Some(toml::Value::Integer(version)) if *version > 1 => {
+            return Err(Error::Config(format!(
+                "{} is version {version}, newer than this binary supports (1); upgrade ownserp or set version = 1",
+                path.display()
+            )));
+        }
+        Some(_) => {
+            return Err(Error::Config(format!(
+                "profile {} has a version other than 1, the only one there is; set version = 1 or delete the line",
+                path.display()
+            )));
+        }
     }
     if let Some((key, reason)) = REMOVED_PROFILE_KEYS
         .iter()
@@ -201,7 +204,10 @@ fn parse_problem(path: &Path, raw: &str, error: &toml::de::Error) -> Error {
 
 // Only a registered key name is repeated, so pasted text on the line stays hidden.
 fn known_key_at(raw: &str, start: usize) -> Option<&'static str> {
-    let line_start = raw.get(..start)?.rfind('\n').map_or(0, |at| at + 1);
+    let line_start = raw
+        .get(..start)?
+        .rfind('\n')
+        .map_or(0, |newline| newline + 1);
     let (written, _) = raw.get(line_start..)?.split_once('=')?;
     KNOBS
         .iter()
@@ -351,6 +357,24 @@ mod tests {
             text.contains("ownserp serve without --http), which needs no token"),
             "{text}"
         );
+    }
+
+    #[test]
+    fn a_profile_version_other_than_one_is_refused() {
+        let read = |body: &str| {
+            load(
+                "profile-version",
+                body,
+                &[("SERPER_API_KEY", "test-key")],
+                base_overrides(),
+            )
+        };
+        for version in ["0", "-1", "\"1\"", "1.0"] {
+            let error = read(&format!("version = {version}\n")).expect_err("refused");
+            assert_eq!(error.code(), "ownserp.config_error", "{version}");
+            assert!(error.to_string().contains("set version = 1"), "{error}");
+        }
+        assert!(read("version = 1\n").is_ok());
     }
 
     #[test]

@@ -469,7 +469,7 @@ mod tests {
         assert_eq!(
             rank_passages(&WordOverlap, QUESTION, PAGE),
             ranked,
-            "the ranking is deterministic"
+            "the same page gives the same ranking"
         );
     }
 

@@ -1,0 +1,186 @@
+---
+source: crates/ownserp/src/skill.rs
+expression: "shown.join(\"\\n\")"
+---
+===== 80 columns =====
+No client folder (.claude, .agents, .codex, or .commandcode) under /home/sam, so
+nothing was written.
+Name the client to install it anyway:
+  ownserp skill install --tool claude-code
+
+===== 40 columns =====
+No client folder (.claude, .agents,
+.codex, or .commandcode) under
+/home/sam, so nothing was written.
+Name the client to install it anyway:
+  ownserp skill install --tool claude-code
+
+===== 80 columns =====
+Installed the claude-code copy of the ownserp skill.
+  File: /home/sam/.claude/skills/ownserp/SKILL.md
+  Next: restart the client so that it reads the new copy.
+
+===== 40 columns =====
+Installed the claude-code copy of the
+ownserp skill.
+  File: /home/sam/.claude/skills/ownserp/SKILL.md
+  Next: restart the client so that it
+      reads the new copy.
+
+===== 80 columns =====
+Would install the claude-code copy of the ownserp skill.
+  File: /home/sam/.claude/skills/ownserp/SKILL.md
+
+===== 40 columns =====
+Would install the claude-code copy of
+the ownserp skill.
+  File: /home/sam/.claude/skills/ownserp/SKILL.md
+
+===== 80 columns =====
+Replaced the claude-code copy of the ownserp skill.
+  File: /home/sam/.claude/skills/ownserp/SKILL.md
+  Next: restart the client so that it reads the new copy.
+
+===== 40 columns =====
+Replaced the claude-code copy of the
+ownserp skill.
+  File: /home/sam/.claude/skills/ownserp/SKILL.md
+  Next: restart the client so that it
+      reads the new copy.
+
+===== 80 columns =====
+Would replace the claude-code copy of the ownserp skill.
+  File: /home/sam/.claude/skills/ownserp/SKILL.md
+
+===== 40 columns =====
+Would replace the claude-code copy of
+the ownserp skill.
+  File: /home/sam/.claude/skills/ownserp/SKILL.md
+
+===== 80 columns =====
+Left the claude-code copy of the ownserp skill as it is, because it is already
+current.
+  File: /home/sam/.claude/skills/ownserp/SKILL.md
+
+===== 40 columns =====
+Left the claude-code copy of the ownserp
+skill as it is, because it is already
+current.
+  File: /home/sam/.claude/skills/ownserp/SKILL.md
+
+===== 80 columns =====
+Left the claude-code copy of the ownserp skill as it is, because it is already
+current.
+  File: /home/sam/.claude/skills/ownserp/SKILL.md
+
+===== 40 columns =====
+Left the claude-code copy of the ownserp
+skill as it is, because it is already
+current.
+  File: /home/sam/.claude/skills/ownserp/SKILL.md
+
+===== 80 columns =====
+Kept the claude-code copy of the ownserp skill, because the newer ownserp build
+9.0.0 wrote it.
+  File: /home/sam/.claude/skills/ownserp/SKILL.md
+  Next: use that build, or name one client with --tool and pass --force.
+
+===== 40 columns =====
+Kept the claude-code copy of the ownserp
+skill, because the newer ownserp build
+9.0.0 wrote it.
+  File: /home/sam/.claude/skills/ownserp/SKILL.md
+  Next: use that build, or name one
+      client with --tool and pass
+      --force.
+
+===== 80 columns =====
+Kept the claude-code copy of the ownserp skill, because the newer ownserp build
+9.0.0 wrote it.
+  File: /home/sam/.claude/skills/ownserp/SKILL.md
+  Next: use that build, or name one client with --tool and pass --force.
+
+===== 40 columns =====
+Kept the claude-code copy of the ownserp
+skill, because the newer ownserp build
+9.0.0 wrote it.
+  File: /home/sam/.claude/skills/ownserp/SKILL.md
+  Next: use that build, or name one
+      client with --tool and pass
+      --force.
+
+===== 80 columns =====
+Kept the claude-code copy of the ownserp skill, because it was changed by hand.
+  File: /home/sam/.claude/skills/ownserp/SKILL.md
+  Next: name one client with --tool and pass --force to replace it.
+
+===== 40 columns =====
+Kept the claude-code copy of the ownserp
+skill, because it was changed by hand.
+  File: /home/sam/.claude/skills/ownserp/SKILL.md
+  Next: name one client with --tool and
+      pass --force to replace it.
+
+===== 80 columns =====
+Kept the claude-code copy of the ownserp skill, because it was changed by hand.
+  File: /home/sam/.claude/skills/ownserp/SKILL.md
+  Next: name one client with --tool and pass --force to replace it.
+
+===== 40 columns =====
+Kept the claude-code copy of the ownserp
+skill, because it was changed by hand.
+  File: /home/sam/.claude/skills/ownserp/SKILL.md
+  Next: name one client with --tool and
+      pass --force to replace it.
+
+===== 80 columns =====
+Left the claude-code copy of the ownserp skill as it is, because it is a
+symbolic link, which ownserp leaves alone.
+  File: /home/sam/.claude/skills/ownserp/SKILL.md
+  Next: remove the link to let ownserp keep a current copy there.
+
+===== 40 columns =====
+Left the claude-code copy of the ownserp
+skill as it is, because it is a symbolic
+link, which ownserp leaves alone.
+  File: /home/sam/.claude/skills/ownserp/SKILL.md
+  Next: remove the link to let ownserp
+      keep a current copy there.
+
+===== 80 columns =====
+Left the claude-code copy of the ownserp skill as it is, because it is a
+symbolic link, which ownserp leaves alone.
+  File: /home/sam/.claude/skills/ownserp/SKILL.md
+  Next: remove the link to let ownserp keep a current copy there.
+
+===== 40 columns =====
+Left the claude-code copy of the ownserp
+skill as it is, because it is a symbolic
+link, which ownserp leaves alone.
+  File: /home/sam/.claude/skills/ownserp/SKILL.md
+  Next: remove the link to let ownserp
+      keep a current copy there.
+
+===== 80 columns =====
+Skill auto install is off, so --if-enabled wrote nothing.
+  File: /home/sam/.claude/skills/ownserp/SKILL.md
+  Next: ownserp skill auto-install on turns it on again.
+
+===== 40 columns =====
+Skill auto install is off, so
+--if-enabled wrote nothing.
+  File: /home/sam/.claude/skills/ownserp/SKILL.md
+  Next: ownserp skill auto-install on
+      turns it on again.
+
+===== 80 columns =====
+Skill auto install is off, so --if-enabled wrote nothing.
+  File: /home/sam/.claude/skills/ownserp/SKILL.md
+  Next: ownserp skill auto-install on turns it on again.
+
+===== 40 columns =====
+Skill auto install is off, so
+--if-enabled wrote nothing.
+  File: /home/sam/.claude/skills/ownserp/SKILL.md
+  Next: ownserp skill auto-install on
+      turns it on again.

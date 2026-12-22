@@ -46,12 +46,15 @@ pub(crate) fn with_page_data(text: &str, structured: &[Value]) -> Option<String>
     if text.chars().count() >= THIN_PAGE_CHARS {
         return None;
     }
-    let data = linked_data::fallback_markdown(structured, text)?;
+    let page_facts = linked_data::fallback_markdown(structured, text)?;
     let trimmed = text.trim_end();
     Some(if trimmed.is_empty() {
-        format!("{PAGE_DATA_HEADING}\n\n{}", data.trim_end())
+        format!("{PAGE_DATA_HEADING}\n\n{}", page_facts.trim_end())
     } else {
-        format!("{trimmed}\n\n{PAGE_DATA_HEADING}\n\n{}", data.trim_end())
+        format!(
+            "{trimmed}\n\n{PAGE_DATA_HEADING}\n\n{}",
+            page_facts.trim_end()
+        )
     })
 }
 

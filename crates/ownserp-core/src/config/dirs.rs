@@ -325,7 +325,7 @@ mod tests {
         std::fs::write(&good, "cache_ttl_secs = 60\n").expect("good profile");
         let bad = scratch.join("bad.toml");
         std::fs::write(&bad, "cache_ttl_secs = \"abc\"\n").expect("bad profile");
-        let map = environment(&[
+        let variables = environment(&[
             ("SERPER_API_KEY", "test-key"),
             ("HOME", "/home/someone"),
             ("OWNSERP_CACHE_TTL_SECS", "abc"),
@@ -341,7 +341,7 @@ mod tests {
                     cache_ttl_secs: flag,
                     ..Overrides::default()
                 },
-                |name| map.get(name).cloned(),
+                |name| variables.get(name).cloned(),
                 || Ok(None),
             )
             .expect("tolerant");
@@ -366,7 +366,7 @@ mod tests {
 
     #[test]
     fn a_relative_ledger_directory_falls_back_in_a_tolerant_load() {
-        let map = environment(&[("SERPER_API_KEY", "test-key"), ("HOME", "/home/someone")]);
+        let variables = environment(&[("SERPER_API_KEY", "test-key"), ("HOME", "/home/someone")]);
         let scratch = ScratchDir::new("tolerant-ledger");
         let profile = scratch.join("profile.toml");
         std::fs::write(&profile, "").expect("profile");
@@ -376,7 +376,7 @@ mod tests {
                 ledger_dir: Some(PathBuf::from("relative-ledger")),
                 ..Overrides::default()
             },
-            |name| map.get(name).cloned(),
+            |name| variables.get(name).cloned(),
             || Ok(None),
         )
         .expect("tolerant");

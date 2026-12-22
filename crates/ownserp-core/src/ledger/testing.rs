@@ -223,9 +223,9 @@ pub(super) fn finishes_under_a_held_lock<T: Send>(
             let _ = done.send(());
             value
         });
-        let early = finished.recv_timeout(HELD_LOCK_BOUND).is_ok();
+        let is_early = finished.recv_timeout(HELD_LOCK_BOUND).is_ok();
         let _ = holder.unlock();
-        (measuring.join().expect("measured"), early)
+        (measuring.join().expect("measured"), is_early)
     })
 }
 

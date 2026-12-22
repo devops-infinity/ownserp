@@ -443,7 +443,7 @@ struct Recorded {
 }
 
 impl Recorded {
-    fn of(credits: u64, totals: &Totals) -> Self {
+    fn from_totals(credits: u64, totals: &Totals) -> Self {
         let tool_credits = |tool: &str| totals.per_tool.get(tool).map_or(0, |entry| entry.credits);
         Self {
             credits,
@@ -890,7 +890,7 @@ impl Ledger {
     pub(crate) fn last_known_budget_view(&self, budget: Option<u64>) -> BudgetView {
         let snapshot = self.snapshot();
         BudgetView::new(
-            Recorded::of(self.inner.committed_from(snapshot.credits), &snapshot),
+            Recorded::from_totals(self.inner.committed_from(snapshot.credits), &snapshot),
             self.pending(),
             &ClaimSummary::default(),
             budget,
@@ -1792,15 +1792,15 @@ mod tests {
     }
 
     #[test]
-    fn a_snapshot_never_waits_for_the_state_mutex() {
-        let scratch = ScratchDir::new("ledger-snapshot-mutex");
+    fn a_snapshot_never_waits_for_the_state_lock() {
+        let scratch = ScratchDir::new("ledger-snapshot-lock");
         let path = scratch.join("calls.jsonl");
         let ledger = Ledger::open(&path).expect("ledger");
         ledger.append(record()).expect("append");
         let (totals, early) = run_behind_blocked_writer(&ledger, &path, || ledger.snapshot());
         assert!(
             early,
-            "the snapshot waited behind a thread that holds the state mutex"
+            "the snapshot waited behind a thread that holds the state lock"
         );
         assert_eq!(totals.calls, 1);
         drop(ledger);
@@ -2181,10 +2181,10 @@ mod tests {
         std::fs::remove_file(&path).expect("remove the ledger");
         std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o500)).expect("chmod");
         let probe = dir.join("probe");
-        let writable_anyway = std::fs::File::create(&probe).is_ok();
+        let is_writable_anyway = std::fs::File::create(&probe).is_ok();
         let outcome = ledger.totals();
         std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).expect("chmod");
-        if writable_anyway {
+        if is_writable_anyway {
             let _ = std::fs::remove_file(&probe);
             return;
         }

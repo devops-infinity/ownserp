@@ -474,7 +474,7 @@ fn classify_counting(file: &File, abandoned: &mut Abandoned) -> Result<Verdict> 
     ))
 }
 
-fn judge_row(row: &LedgerRow, terminated: bool, previous: &str, rows: u64) -> Option<Verdict> {
+fn judge_row(row: &LedgerRow, is_terminated: bool, previous: &str, rows: u64) -> Option<Verdict> {
     if row.v > LEDGER_VERSION {
         return Some((
             LedgerState::NewerFormat,
@@ -485,11 +485,11 @@ fn judge_row(row: &LedgerRow, terminated: bool, previous: &str, rows: u64) -> Op
             ),
         ));
     }
-    let linked = links(previous, rows.saturating_add(1), row);
-    if !terminated {
-        return Some(partial_tail(rows, linked));
+    let is_linked = links(previous, rows.saturating_add(1), row);
+    if !is_terminated {
+        return Some(partial_tail(rows, is_linked));
     }
-    if !linked {
+    if !is_linked {
         return Some(broken_line(
             rows,
             true,
@@ -499,8 +499,8 @@ fn judge_row(row: &LedgerRow, terminated: bool, previous: &str, rows: u64) -> Op
     None
 }
 
-fn partial_tail(rows: u64, linked: bool) -> Verdict {
-    if linked {
+fn partial_tail(rows: u64, is_linked: bool) -> Verdict {
+    if is_linked {
         return (
             LedgerState::RepairableTail,
             rows,
@@ -523,8 +523,8 @@ fn partial_tail(rows: u64, linked: bool) -> Verdict {
     )
 }
 
-fn broken_line(rows: u64, parsed: bool, detail: String) -> Verdict {
-    if rows == 0 && !parsed {
+fn broken_line(rows: u64, is_parsed: bool, detail: String) -> Verdict {
+    if rows == 0 && !is_parsed {
         return (LedgerState::Foreign, 0, detail);
     }
     (
@@ -727,10 +727,10 @@ mod tests {
         use std::os::unix::fs::symlink;
         let scratch = ScratchDir::new("ledger-board-temp-fault");
         let path = scratch.join("calls.jsonl");
-        let temp = temp_path(&board_path(&path));
+        let temporary = temp_path(&board_path(&path));
         let target = scratch.join("target");
         std::fs::write(&target, b"").expect("target");
-        symlink(&target, &temp).expect("link");
+        symlink(&target, &temporary).expect("link");
         let linked = inspect_reservations(&path, Timing::STANDARD);
         assert!(!linked.is_usable(), "{linked:?}");
         assert!(
@@ -745,14 +745,14 @@ mod tests {
         );
         assert_eq!(
             clear_reservations(&path).expect("clear"),
-            vec![temp.clone()]
+            vec![temporary.clone()]
         );
         assert!(target.exists(), "only the link goes");
-        std::fs::create_dir(&temp).expect("a folder in the way");
+        std::fs::create_dir(&temporary).expect("a folder in the way");
         assert!(!inspect_reservations(&path, Timing::STANDARD).is_usable());
         assert_eq!(
             clear_reservations(&path).expect("clear"),
-            vec![temp.clone()]
+            vec![temporary.clone()]
         );
         assert_eq!(
             inspect_reservations(&path, Timing::STANDARD),
@@ -1017,13 +1017,13 @@ mod tests {
         assert_eq!(check.chain.state, state, "{case}");
         assert!(!check.chain.next_step.is_empty(), "{case}");
         assert!(!check.reservations.next_step().is_empty(), "{case}");
-        let board_usable = !matches!(board, Board::Damaged);
+        let is_board_usable = !matches!(board, Board::Damaged);
         assert_eq!(
             check.is_usable(),
-            state.is_usable() && board_usable,
+            state.is_usable() && is_board_usable,
             "{case}"
         );
-        if !board_usable {
+        if !is_board_usable {
             assert!(
                 check
                     .reservations

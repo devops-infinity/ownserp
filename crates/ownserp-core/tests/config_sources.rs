@@ -335,10 +335,10 @@ fn a_tolerant_load_survives_a_broken_profile_and_a_bad_key() {
 
 #[test]
 fn a_tolerant_load_without_a_home_still_describes_the_ledger() {
-    let map = environment(&[("SERPER_API_KEY", "test-key")]);
+    let variables = environment(&[("SERPER_API_KEY", "test-key")]);
     let (settings, problems) = Settings::load_tolerant_with_keychain(
         Overrides::default(),
-        |name| map.get(name).cloned(),
+        |name| variables.get(name).cloned(),
         no_keychain,
     )
     .expect("tolerant load");
@@ -443,7 +443,7 @@ fn the_ledger_directory_resolves_without_tokens_or_a_key() {
     let resolve = |flag: Option<&str>, extra: &[(&str, &str)]| {
         let mut pairs = noisy.to_vec();
         pairs.extend_from_slice(extra);
-        let map = environment(&pairs);
+        let variables = environment(&pairs);
         Settings::ledger_dir_only_with(
             {
                 let mut overrides = Overrides::default();
@@ -451,7 +451,7 @@ fn the_ledger_directory_resolves_without_tokens_or_a_key() {
                 overrides.ledger_dir = flag.map(PathBuf::from);
                 overrides
             },
-            |name| map.get(name).cloned(),
+            |name| variables.get(name).cloned(),
         )
     };
     assert_eq!(
@@ -605,10 +605,10 @@ fn every_key_state_resolves_to_one_source_and_one_message() {
         KeyState::Failed,
     ] {
         let dir = ScratchDir::new(&format!("key-state-{state:?}"));
-        let map = environment(key_environment(state));
+        let variables = environment(key_environment(state));
         let (settings, problems) = Settings::load_tolerant_with_keychain(
             overrides(&dir, ""),
-            |name| map.get(name).cloned(),
+            |name| variables.get(name).cloned(),
             key_keychain(state),
         )
         .expect("tolerant load");

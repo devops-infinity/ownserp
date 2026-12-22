@@ -49,7 +49,7 @@ fn a_damaged_ledger_is_found_archived_and_replaced_by_a_fresh_chain() {
     let rotate = run_in(&dir, &profile, &["audit", "rotate", "--archive-damaged"]);
     assert_eq!(rotate.status.code(), Some(0), "{}", text_of(&rotate));
     assert!(
-        text_of(&rotate).contains("archived to"),
+        text_of(&rotate).starts_with("Archived the ledger.\n  File: "),
         "{}",
         text_of(&rotate)
     );
@@ -82,7 +82,10 @@ fn a_damaged_reservation_file_is_found_and_cleared() {
     let dry = run_in(&dir, &profile, &["audit", "clear-reservations"]);
     assert_eq!(dry.status.code(), Some(2), "{}", text_of(&dry));
     assert!(
-        String::from_utf8_lossy(&dry.stdout).contains(&format!("would remove {}", board.display())),
+        String::from_utf8_lossy(&dry.stdout).starts_with(&format!(
+            "Would remove 1 file.\n  File: {}\n",
+            board.display()
+        )),
         "{}",
         text_of(&dry)
     );
@@ -92,7 +95,7 @@ fn a_damaged_reservation_file_is_found_and_cleared() {
     assert_eq!(cleared.status.code(), Some(0), "{}", text_of(&cleared));
     let text = text_of(&cleared);
     assert!(
-        text.contains(&format!("removed {}", board.display())),
+        text.starts_with(&format!("Removed 1 file.\n  File: {}\n", board.display())),
         "{text}"
     );
     assert!(text.contains("next heartbeat"), "{text}");
@@ -111,15 +114,28 @@ fn audit_remove_lists_first_and_deletes_only_with_yes() {
     assert_eq!(dry.status.code(), Some(2), "{}", text_of(&dry));
     let listing = String::from_utf8_lossy(&dry.stdout).to_string();
     assert!(
-        listing.contains(&format!("would remove {}", path.display())),
+        listing.contains(&format!("  File: {}\n", path.display())),
         "{listing}"
+    );
+    assert!(listing.starts_with("Would remove "), "{listing}");
+    let advice = String::from_utf8_lossy(&dry.stderr).to_string();
+    assert!(
+        advice.starts_with("error: nothing was removed\n"),
+        "{advice}"
+    );
+    assert!(
+        advice.lines().any(|line| line
+            .trim_start()
+            .starts_with("ownserp audit remove --profile ")
+            && line.ends_with(" --yes")),
+        "{advice}"
     );
     assert!(path.exists(), "a dry run removed the ledger");
 
     let first = run_in(&dir, &profile, &["audit", "remove", "--yes"]);
     assert_eq!(first.status.code(), Some(0), "{}", text_of(&first));
     assert!(
-        String::from_utf8_lossy(&first.stdout).contains(&format!("removed {}", path.display())),
+        String::from_utf8_lossy(&first.stdout).contains(&format!("  File: {}\n", path.display())),
         "{}",
         text_of(&first)
     );
@@ -165,12 +181,35 @@ fn rotating_twice_reports_that_nothing_is_left_to_rotate() {
     assert!(text.contains("Windows"), "{text}");
     assert!(
         text.contains(
-            "The session budget counts per ledger chain, so the fresh chain starts the budget at zero"
+            "  Budget: The session budget counts per ledger chain, so the fresh chain starts the budget at zero.\n"
         ),
         "{text}"
     );
     let second = run_in(&dir, &profile, &["audit", "rotate"]);
     assert_eq!(second.status.code(), Some(1), "{}", text_of(&second));
+}
+
+#[test]
+fn a_rotation_preview_and_every_change_answer_in_json() {
+    let (dir, profile) = scratch_with_profile("audit-json-changes");
+    let path = seed_ledger(&dir.join("ledger"), 2);
+    let planned = run_in(&dir, &profile, &["audit", "rotate", "--dry-run", "--json"]);
+    assert_eq!(planned.status.code(), Some(0), "{}", text_of(&planned));
+    let value = parse_json(&planned.stdout);
+    assert_eq!(value["dryRun"], true, "{value}");
+    assert_eq!(value["rows"], 2, "{value}");
+    assert!(value["archive"].is_null(), "{value}");
+    assert!(path.exists(), "a preview archives nothing");
+    let done = run_in(&dir, &profile, &["audit", "rotate", "--json"]);
+    let value = parse_json(&done.stdout);
+    assert_eq!(value["dryRun"], false, "{value}");
+    assert!(value["archive"].is_string(), "{value}");
+    assert!(!path.exists());
+    let listed = run_in(&dir, &profile, &["audit", "remove", "--json"]);
+    assert_eq!(listed.status.code(), Some(2), "{}", text_of(&listed));
+    let value = parse_json(&listed.stdout);
+    assert_eq!(value["removed"].as_array().map(Vec::len), Some(0));
+    assert_ne!(value["wouldRemove"].as_array().map(Vec::len), Some(0));
 }
 
 #[test]

@@ -1,0 +1,109 @@
+---
+source: crates/ownserp/src/doctor.rs
+expression: shown
+---
+===== 80 columns =====
+ownserp 0.0.0 doctor: 2 ok, 1 failed, 2 not run
+
+Setup:
+  ok       settings  every setting is valid
+
+API key and account:
+  failed   API key   not set
+
+Budget and ledger:
+  ok       ledger    readable and writable in /data/ledger
+  reservation file: 1 live claim.
+
+Not run, because no API key is configured: Serper API, account balance.
+
+Problems:
+  1. failed: no API key
+     fix: Set SERPER_API_KEY or run ownserp config set-api-key.
+       ownserp config set-api-key
+     code: ownserp.auth_missing
+
+Result: failed. 2 ok, 1 failed, 2 not run.
+
+===== 40 columns =====
+ownserp 0.0.0 doctor: 2 ok, 1 failed, 2
+not run
+
+Setup:
+  ok       settings
+    every setting is valid
+
+API key and account:
+  failed   API key
+    not set
+
+Budget and ledger:
+  ok       ledger
+    readable and writable in
+    /data/ledger
+  reservation file: 1 live claim.
+
+Not run, because no API key is
+configured: Serper API, account balance.
+
+Problems:
+  1. failed: no API key
+     fix: Set SERPER_API_KEY or run
+          ownserp config set-api-key.
+       ownserp config set-api-key
+     code: ownserp.auth_missing
+
+Result: failed. 2 ok, 1 failed, 2 not
+run.
+
+===== 80 columns =====
+ownserp 0.0.0 doctor: 4 ok, 1 warning
+
+Setup:
+  ok       settings         every setting is valid
+
+API key and account:
+  ok       API key          ****-key from the environment
+  ok       Serper API       api.serper.dev/health answered ok
+  warning  account balance  0 credits
+
+Budget and ledger:
+  ok       ledger           readable and writable in /data/ledger
+  reservation file: 1 live claim.
+
+Problems:
+  1. warning: the Serper account holds 0 credits, so every paid call fails with
+     ownserp.credits_exhausted
+     fix: Top up the account at https://serper.dev/dashboard.
+
+Result: warning. 4 ok, 1 warning.
+
+===== 40 columns =====
+ownserp 0.0.0 doctor: 4 ok, 1 warning
+
+Setup:
+  ok       settings
+    every setting is valid
+
+API key and account:
+  ok       API key
+    ****-key from the environment
+  ok       Serper API
+    api.serper.dev/health answered ok
+  warning  account balance
+    0 credits
+
+Budget and ledger:
+  ok       ledger
+    readable and writable in
+    /data/ledger
+  reservation file: 1 live claim.
+
+Problems:
+  1. warning: the Serper account holds 0
+     credits, so every paid call fails
+     with ownserp.credits_exhausted
+     fix: Top up the account at
+          https://serper.dev/dashboard.
+
+Result: warning. 4 ok, 1 warning.

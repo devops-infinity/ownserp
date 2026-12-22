@@ -354,10 +354,10 @@ fn mean(values: impl Iterator<Item = f64>) -> Option<f64> {
 
 fn month_number(word: &str) -> Option<i64> {
     let prefix = word.get(..3)?;
-    let index = MONTHS.iter().position(|month| *month == prefix)?;
-    i64::try_from(index)
+    let month_index = MONTHS.iter().position(|month| *month == prefix)?;
+    i64::try_from(month_index)
         .ok()
-        .map(|index| index.saturating_add(1))
+        .map(|month_index| month_index.saturating_add(1))
 }
 
 fn relative_age_days(words: &[&str]) -> Option<i64> {
@@ -501,7 +501,7 @@ pub async fn run_case(
 ) -> CaseScore {
     let arguments = case.arguments();
     let started = Instant::now();
-    let result = handler
+    let answer = handler
         .invoke_with(
             &CallIdentity::cli(),
             &case.tool,
@@ -510,20 +510,20 @@ pub async fn run_case(
         )
         .await;
     let elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
-    let structured = result.structured_content.unwrap_or(Value::Null);
+    let structured = answer.structured_content.unwrap_or(Value::Null);
     let credits = structured
         .pointer("/cost/credits")
         .and_then(Value::as_u64)
         .unwrap_or(0);
-    let failed = result.is_error == Some(true);
-    let results = if failed {
+    let is_failed = answer.is_error == Some(true);
+    let results = if is_failed {
         Vec::new()
     } else {
         returned_results(&structured)
     };
     let mut score = score_case(case, position, &results, elapsed_ms, unix_now());
     score.credits = credits;
-    if failed {
+    if is_failed {
         let code = structured
             .get("code")
             .and_then(Value::as_str)
@@ -744,14 +744,14 @@ mod tests {
         assert_eq!(score_case(&unwindowed, 1, &results, 1, NOW).freshness, None);
     }
 
-    fn scored(case: usize, hit: bool, recall: f64, elapsed_ms: u64) -> CaseScore {
+    fn scored(case: usize, is_hit: bool, recall: f64, elapsed_ms: u64) -> CaseScore {
         CaseScore {
             case,
             query: format!("q{case}"),
             tool: "search".to_owned(),
-            is_hit: hit,
+            is_hit,
             recall,
-            reciprocal_rank: if hit { 1.0 } else { 0.0 },
+            reciprocal_rank: if is_hit { 1.0 } else { 0.0 },
             freshness: None,
             result_count: 10,
             elapsed_ms,

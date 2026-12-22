@@ -409,7 +409,7 @@ mod tests {
         let scratch = crate::scratch_dir::ScratchDir::new("specs-closed-by-limits");
         let settings_with = |profile: &str| {
             std::fs::write(scratch.profile(), profile).expect("profile");
-            crate::config::test_support::settings_in(&scratch, &[], |o| o)
+            crate::config::test_support::settings_in(&scratch, &[], |overrides| overrides)
         };
         let names = |profile: &str| -> Vec<&'static str> {
             tools_closed_by_limits(&settings_with(profile))

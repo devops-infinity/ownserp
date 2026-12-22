@@ -27,7 +27,7 @@ fn installing_the_skill_twice_leaves_one_current_file() {
     };
     let first = install();
     assert_eq!(first.status.code(), Some(0), "{}", text_of(&first));
-    assert!(text_of(&first).contains("installed"), "{}", text_of(&first));
+    assert!(text_of(&first).contains("Installed"), "{}", text_of(&first));
     let second = install();
     assert_eq!(second.status.code(), Some(0), "{}", text_of(&second));
     assert!(
@@ -68,11 +68,11 @@ fn skill_install_if_enabled_writes_nothing_while_the_switch_is_off() {
         text_of(&skipped)
     );
     assert!(!skills.exists());
-    let on = isolated(&dir)
+    let turned_on = isolated(&dir)
         .args(["skill", "auto-install", "on"])
         .output()
         .expect("run");
-    assert_eq!(on.status.code(), Some(0), "{}", text_of(&on));
+    assert_eq!(turned_on.status.code(), Some(0), "{}", text_of(&turned_on));
     let written = install();
     assert_eq!(written.status.code(), Some(0), "{}", text_of(&written));
     assert!(skills.join("ownserp").join("SKILL.md").is_file());
@@ -110,7 +110,7 @@ fn mcp_config_only_if_missing_keeps_an_entry_the_user_wrote() {
         .expect("run");
     assert_eq!(kept.status.code(), Some(0), "{}", text_of(&kept));
     assert!(
-        text_of(&kept).contains("kept the existing ownserp entry"),
+        text_of(&kept).starts_with("Kept the existing ownserp entry."),
         "{}",
         text_of(&kept)
     );
@@ -136,7 +136,7 @@ fn every_command_that_reads_settings_warns_about_a_removed_variable_once() {
         let warnings = stderr
             .lines()
             .filter(|line| {
-                line.contains("OWNSERP_CACHE_TTL_SECS is now the cache_ttl_secs profile key")
+                line.contains("OWNSERP_CACHE_TTL_SECS: is now the cache_ttl_secs profile key")
             })
             .count();
         assert_eq!(warnings, 1, "{words:?}: {stderr}");
@@ -153,7 +153,7 @@ fn every_command_that_reads_settings_warns_about_a_removed_variable_once() {
 }
 
 #[test]
-fn removed_variables_draw_one_warning_line_and_change_nothing() {
+fn removed_variables_draw_one_warning_block_and_change_nothing() {
     let (dir, profile) =
         scratch_with_profile_text("journey-renamed", "per_call_credit_ceiling = 0\n");
     let tool = isolated(&dir)
@@ -171,31 +171,21 @@ fn removed_variables_draw_one_warning_line_and_change_nothing() {
         stderr.contains("1 credits is above the per-call ceiling of 0"),
         "{stderr}"
     );
-    let warnings: Vec<&str> = stderr
-        .lines()
-        .filter(|line| line.contains("ignored removed variables"))
-        .collect();
-    assert_eq!(warnings.len(), 1, "{stderr}");
-    assert!(
-        warnings[0].contains("OWNSERP_CACHE_TTL_SECS is now the cache_ttl_secs profile key"),
+    assert_eq!(
+        stderr.matches("ignored removed variables").count(),
+        1,
         "{stderr}"
     );
-    assert!(
-        warnings[0].contains("OWNSERP_DEFAULT_FRESHNESS is now the default_freshness profile key"),
-        "{stderr}"
-    );
-    assert!(
-        warnings[0].contains("OWNSERP_TRUSTED_PROXIES is removed with no replacement"),
-        "{stderr}"
-    );
-    assert!(
-        warnings[0].contains(
-            "OWNSERP_PER_CALL_CREDIT_CEILING is now the per_call_credit_ceiling profile key"
-        ),
-        "{stderr}"
-    );
-    assert!(!warnings[0].contains("10.0.0.0/8"), "{stderr}");
-    assert!(!warnings[0].contains("/elsewhere"), "{stderr}");
+    for expected in [
+        "  OWNSERP_CACHE_TTL_SECS: is now the cache_ttl_secs profile key\n",
+        "  OWNSERP_DEFAULT_FRESHNESS: is now the default_freshness profile key\n",
+        "  OWNSERP_TRUSTED_PROXIES: is removed with no replacement\n",
+        "  OWNSERP_PER_CALL_CREDIT_CEILING: is now the per_call_credit_ceiling profile key\n",
+    ] {
+        assert!(stderr.contains(expected), "{expected}: {stderr}");
+    }
+    assert!(!stderr.contains("10.0.0.0/8"), "{stderr}");
+    assert!(!stderr.contains("/elsewhere"), "{stderr}");
 
     let serve = isolated(&dir)
         .env("OWNSERP_REQUIRE_TOKEN", "false")
@@ -206,7 +196,7 @@ fn removed_variables_draw_one_warning_line_and_change_nothing() {
     assert_eq!(serve.status.code(), Some(1), "{}", text_of(&serve));
     assert!(
         String::from_utf8_lossy(&serve.stderr)
-            .contains("OWNSERP_REQUIRE_TOKEN is removed with no replacement"),
+            .contains("OWNSERP_REQUIRE_TOKEN: is removed with no replacement"),
         "{}",
         text_of(&serve)
     );
@@ -335,6 +325,27 @@ fn a_caller_fixable_invocation_exits_with_the_usage_code() {
 }
 
 #[test]
+fn each_change_command_answers_with_one_json_document() {
+    let dir = scratch_folder("cli", "json-changes");
+    let json_of = |words: &[&str]| {
+        let output = isolated(&dir).args(words).output().expect("run");
+        assert_eq!(output.status.code(), Some(0), "{}", text_of(&output));
+        parse_json(&output.stdout)
+    };
+    let skills = dir.join("skills").display().to_string();
+    let installed = json_of(&["skill", "install", "--to", &skills, "--json"]);
+    assert_eq!(installed["copies"][0]["outcome"], "installed");
+    let off = json_of(&["skill", "auto-install", "off", "--json"]);
+    assert_eq!(off["switch"], "off");
+    let turned_on = json_of(&["skill", "auto-install", "on", "--json"]);
+    assert_eq!(turned_on["switch"], "on");
+    let plan = json_of(&["passage-model", "sync", "--dry-run", "--json"]);
+    assert_eq!(plan["files"][0]["needsDownload"], true, "{plan}");
+    let written = json_of(&["mcp-config", "--client", "cursor", "--write", "--json"]);
+    assert_eq!(written["change"], "created", "{written}");
+}
+
+#[test]
 fn skill_show_prints_the_built_in_skill_file() {
     let dir = scratch_folder("cli", "skill-show");
     let output = isolated(&dir)
@@ -415,7 +426,7 @@ fn mcp_config_for_cursor_prints_json_and_a_note() {
     assert_eq!(value["mcpServers"]["ownserp"]["args"][0], "serve");
     let note = String::from_utf8_lossy(&output.stderr).to_string();
     assert!(
-        note.starts_with("ownserp: merge it into ~/.cursor/mcp.json"),
+        note.starts_with("Merge it into ~/.cursor/mcp.json"),
         "{note}"
     );
 }
@@ -486,12 +497,13 @@ fn passage_model_status_a_dry_run_sync_and_doctor_name_the_folder_and_download_n
         .expect("run");
     assert_eq!(status.status.code(), Some(0), "{}", text_of(&status));
     let text = text_of(&status);
+    assert!(text.contains("State:       not installed\n"), "{text}");
     assert!(
-        text.contains("state: not installed; research picks passages by word match"),
+        text.contains("Without it:  research picks passages by word match.\n"),
         "{text}"
     );
     assert!(
-        text.contains(&format!("folder: {}", folder.display())),
+        text.contains(&format!("Folder:      {}\n", folder.display())),
         "{text}"
     );
 
@@ -502,10 +514,12 @@ fn passage_model_status_a_dry_run_sync_and_doctor_name_the_folder_and_download_n
     assert_eq!(planned.status.code(), Some(0), "{}", text_of(&planned));
     let text = text_of(&planned);
     assert!(
-        text.contains("model.onnx: would be downloaded and verified (127737036 bytes)"),
+        text.lines().any(|line| line.starts_with("model.onnx ")
+            && line.contains("128 MB")
+            && line.ends_with("would be downloaded and verified")),
         "{text}"
     );
-    assert!(text.contains("dry run: nothing was downloaded"), "{text}");
+    assert!(text.contains("Nothing was downloaded"), "{text}");
     assert!(!folder.exists(), "a dry run creates nothing");
 
     std::fs::write(&profile, "enable_batch = \"maybe\"\n").expect("profile");

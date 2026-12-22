@@ -74,7 +74,7 @@ Each entry starts with the profile key. A flag or a variable is listed only when
 - `cache_max_bytes`: the most memory the response cache uses.
   - Default: `16777216` (16 MiB).
   - Bounds: at most `1073741824` (1 GiB).
-- `ledger_dir`: the folder that holds the call ledger and the arguments key.
+- `ledger_dir`: the folder that holds the ledger, which is the record of every call and its credits, and the arguments key.
   - Flag: `--ledger-dir`. Variable: `OWNSERP_LEDGER_DIR`.
   - Default: `ledger` in the data folder. That folder is `$XDG_DATA_HOME/ownserp`, else `$HOME/.local/share/ownserp`, and on Windows with no `HOME`, `%LOCALAPPDATA%\ownserp`.
   - Bounds: an absolute path.
@@ -124,7 +124,7 @@ Each entry starts with the profile key. A flag or a variable is listed only when
 
 ## The agent skill switch
 
-While the switch is on, `ownserp serve` installs the built-in agent skill into the skills folder of each client it finds under the home folder. The switch is the file `skill-auto-install` in the config folder. It holds `on` or `off`, and a missing or unreadable file means on.
+While the switch is on, `ownserp serve` installs the built-in agent skill into the skills folder of each client it finds under the home folder. The switch is the file `skill-auto-install` in the config folder. It holds `on` or `off`, and a missing or unreadable file means on. A copy that you changed is kept, and so is one behind a symbolic link.
 
 ```sh
 ownserp skill auto-install status
@@ -134,10 +134,11 @@ ownserp skill auto-install on
 
 ## Logging
 
-- Logs go to standard error, at level `info` by default.
+- Logs go to standard error. `ownserp serve` logs at level `info` by default, and every other command at `warn`, so a tool command prints its result or its error and no log line.
 - `-v` or `--verbose` logs at `debug`. `-q` or `--quiet` logs only errors. `--log-level <LEVEL>` takes `error`, `warn`, `info`, `debug`, or `trace`. `RUST_LOG` wins over all three.
 - `OWNSERP_LOG_FORMAT` takes `text`, the default, or `json`. Any other value falls back to text with a warning.
-- Text logs use color only on a terminal. A non-empty `NO_COLOR` turns color off. `CLICOLOR_FORCE` turns it on unless it is empty or `0`.
+- `--color auto|always|never` sets the color of the output, the help, the errors, and the text logs. With `auto`, the default, a `NO_COLOR` that is not empty turns color off, then a `CLICOLOR_FORCE` that is neither empty nor `0` turns it on, then a terminal gets color unless `TERM` is `dumb`. JSON, the manual page, the completions, and the skill never carry color.
+- Text wraps to the width of the terminal, at 100 columns for sentences. `COLUMNS` counts only on a terminal that reports no size. In a pipe nothing is wrapped.
 
 ## Other variables
 
@@ -146,7 +147,7 @@ ownserp skill auto-install on
 - `SOURCE_DATE_EPOCH`, in whole seconds, sets the timestamp `ownserp sbom` writes.
 - `RTEN_NUM_THREADS` sets how many threads the passage model uses.
 - Outbound connections never use a proxy. `HTTPS_PROXY`, `HTTP_PROXY`, `ALL_PROXY`, `NO_PROXY`, their lowercase forms, and the system proxy settings are ignored.
-- The scripts under `tools/` read two variables of their own: `OWNSERP_PROTOCOL_VERSION` (`tools/smoke.sh`) and `OWNSERP_ALLOW_PARTIAL` (`tools/release.sh`). Their other options are flags: `--dir` on `tools/install-local.sh`, `tools/reinstall.sh`, and `tools/release.sh --package`, `--stale-days` on the first two, and `--strict` on `tools/verify.sh`.
+- The scripts under `scripts/` read two variables of their own: `OWNSERP_PROTOCOL_VERSION` (`scripts/smoke.sh`) and `OWNSERP_ALLOW_PARTIAL` (`scripts/rehearse.sh`). Their other options are flags: `--strict` on `scripts/verify.sh`, and after a `--`, `--dir` on `scripts/install.sh`, `scripts/install.sh reinstall`, and `scripts/install.sh archive`, and `--stale-days` on the first two.
 
 ## Removed variables
 

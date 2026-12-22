@@ -306,12 +306,12 @@ pub(super) fn temp_path(board: &Path) -> PathBuf {
 }
 
 pub(super) fn temp_fault(board: &Path) -> Option<(PathBuf, String)> {
-    let temp = temp_path(board);
-    let found = std::fs::symlink_metadata(&temp).ok()?;
-    let regular = found.is_file() && !found.file_type().is_symlink();
-    (!regular).then(|| {
+    let temporary = temp_path(board);
+    let found = std::fs::symlink_metadata(&temporary).ok()?;
+    let is_regular_file = found.is_file() && !found.file_type().is_symlink();
+    (!is_regular_file).then(|| {
         (
-            temp,
+            temporary,
             "it is not a regular file, so the reservation file cannot be replaced".to_owned(),
         )
     })
@@ -401,7 +401,7 @@ fn parse(text: &str) -> std::result::Result<Vec<Claim>, BoardFault> {
     }
     let mut claims: Vec<Claim> = Vec::new();
     for (index, line) in text.lines().enumerate() {
-        let number = index.saturating_add(1);
+        let line_number = index.saturating_add(1);
         if line.trim().is_empty() {
             continue;
         }
@@ -410,12 +410,12 @@ fn parse(text: &str) -> std::result::Result<Vec<Claim>, BoardFault> {
         }
         let claim: Claim = serde_json::from_str(line).map_err(|error| {
             BoardFault::Damaged(format!(
-                "line {number} is not a reservation record: {error}"
+                "line {line_number} is not a reservation record: {error}"
             ))
         })?;
         if claim.owner.is_empty() || claims.iter().any(|held| held.owner == claim.owner) {
             return Err(BoardFault::Damaged(format!(
-                "line {number} lacks its owner or repeats one"
+                "line {line_number} lacks its owner or repeats one"
             )));
         }
         claims.push(claim);
@@ -435,24 +435,24 @@ fn write(path: &Path, claims: &[Claim]) -> Result<()> {
         text.push_str(&serde_json::to_string(claim).map_err(json("encoding a reservation"))?);
         text.push('\n');
     }
-    let temp = write_temp(path, &text)?;
-    std::fs::rename(&temp, path).map_err(io("replacing the reservation file"))?;
+    let temporary = write_temp(path, &text)?;
+    std::fs::rename(&temporary, path).map_err(io("replacing the reservation file"))?;
     sync_parent_dir(path);
     Ok(())
 }
 
 fn write_temp(board: &Path, text: &str) -> Result<PathBuf> {
-    let temp = temp_path(board);
-    let mut file = create_private(&temp)?;
+    let temporary = temp_path(board);
+    let mut file = create_private(&temporary)?;
     file.write_all(text.as_bytes())
         .and_then(|()| file.sync_data())
         .map_err(io("writing the reservation file"))?;
-    Ok(temp)
+    Ok(temporary)
 }
 
 pub(super) fn probe_write(board: &Path) -> Result<()> {
-    let temp = write_temp(board, "\n")?;
-    remove_if_present(&temp, "removing the reservation file's temporary copy").map(|_| ())
+    let temporary = write_temp(board, "\n")?;
+    remove_if_present(&temporary, "removing the reservation file's temporary copy").map(|_| ())
 }
 
 fn damaged(path: &Path, detail: &str) -> Error {

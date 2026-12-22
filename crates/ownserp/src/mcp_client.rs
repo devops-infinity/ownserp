@@ -38,7 +38,7 @@ pub(crate) enum Secrets {
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct JsonShape {
     pub(crate) servers_key: &'static str,
-    stdio_type: bool,
+    has_stdio_type: bool,
     http_marker: Option<&'static str>,
 }
 
@@ -52,12 +52,12 @@ pub(crate) struct Profile {
 
 const fn shape(
     servers_key: &'static str,
-    stdio_type: bool,
+    has_stdio_type: bool,
     http_marker: Option<&'static str>,
 ) -> JsonShape {
     JsonShape {
         servers_key,
-        stdio_type,
+        has_stdio_type,
         http_marker,
     }
 }
@@ -203,7 +203,7 @@ pub(crate) fn server_entry(client: Client, transport: &Transport) -> Value {
     let mut entry = Map::new();
     match transport {
         Transport::Stdio { command } => {
-            if shape.stdio_type {
+            if shape.has_stdio_type {
                 entry.insert("type".to_owned(), json!("stdio"));
             }
             entry.insert("command".to_owned(), json!(command));

@@ -28,7 +28,7 @@ struct LedgerRead {
     totals: Totals,
     view: Option<BudgetView>,
     reservations: Option<ReservationState>,
-    totals_stale: bool,
+    are_totals_stale: bool,
 }
 
 #[derive(Debug, Default)]
@@ -43,7 +43,7 @@ impl LedgerReuse {
     }
 
     fn keep(&self, read_at: Instant, read: &LedgerRead) {
-        if !read.totals_stale && read.view.is_some() {
+        if !read.are_totals_stale && read.view.is_some() {
             *lock(&self.0) = Some((read_at, read.clone()));
         }
     }
@@ -347,11 +347,11 @@ pub(super) async fn metrics_handler(State(state): State<HttpState>, request: Req
         state.handler.callers.note_refusal(&refused);
         return refusal(refused, request_id_of(&request).as_deref(), None);
     }
-    let (calls, errors, inflight) = state.metrics.snapshot();
+    let (calls, errors, running) = state.metrics.snapshot();
     let mut body = Map::new();
     body.insert("calls".to_owned(), json!(calls));
     body.insert("errors".to_owned(), json!(errors));
-    body.insert("inflight".to_owned(), json!(inflight));
+    body.insert("inflight".to_owned(), json!(running));
     body.insert("byTool".to_owned(), json!(state.metrics.per_tool()));
     let (running_tasks, kept_tasks) = state.handler.task_counts();
     body.insert(
@@ -416,7 +416,7 @@ async fn read_ledger(state: &HttpState, budget: Option<u64>) -> LedgerRead {
         (totals, view, reservations)
     })
     .await;
-    let (totals, view, reservations, totals_stale) = match read {
+    let (totals, view, reservations, are_totals_stale) = match read {
         Ok((Ok(totals), view, reservations)) => (
             totals,
             view_or_logged(view, state),
@@ -447,7 +447,7 @@ async fn read_ledger(state: &HttpState, budget: Option<u64>) -> LedgerRead {
         totals,
         view,
         reservations,
-        totals_stale,
+        are_totals_stale,
     }
 }
 
@@ -471,13 +471,13 @@ async fn ledger_metrics(state: &HttpState) -> Value {
         totals,
         view,
         reservations,
-        totals_stale,
+        are_totals_stale,
     } = read;
-    let stale = totals_stale || view.is_none();
+    let is_stale = are_totals_stale || view.is_none();
     let view = view.unwrap_or_else(|| context.ledger.last_known_budget_view(budget));
     let mut body = Map::new();
     body.insert("healthy".to_owned(), json!(context.ledger.healthy()));
-    body.insert("stale".to_owned(), json!(stale));
+    body.insert("stale".to_owned(), json!(is_stale));
     body.insert("calls".to_owned(), json!(totals.calls));
     body.insert("creditsSpent".to_owned(), json!(totals.credits));
     body.insert("tokensServed".to_owned(), json!(totals.tokens));
