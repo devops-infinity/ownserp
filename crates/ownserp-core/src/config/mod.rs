@@ -23,6 +23,7 @@ pub(crate) use dirs::{config_dir_from, local_app_data_dir_from};
 pub use keychain::{
     KeychainDeletion, KeychainLookup, keychain_delete, keychain_lookup, keychain_set,
 };
+pub use network::is_local_host;
 pub(crate) use network::{HostIdentity, bind_host, bind_is_loopback, parse_host};
 pub use resolve::{api_key_problem, removed_variables_set};
 
@@ -368,7 +369,7 @@ fn show_token_store(settings: &Settings) -> String {
 
 fn show_allowed_hosts(settings: &Settings) -> String {
     settings.access.allowed_hosts.as_deref().map_or_else(
-        || "<from the bind address>".to_owned(),
+        || "<local addresses, local names, and the bind address>".to_owned(),
         |hosts| hosts.join(", "),
     )
 }
@@ -466,6 +467,7 @@ pub struct Settings {
     costs: Costs,
     tools: ToolDefaults,
     profile_path: Option<PathBuf>,
+    profile_warning: Option<String>,
     removed_variables: Vec<(String, Option<String>)>,
     sources: Vec<(&'static str, SettingSource)>,
     failed: Vec<&'static str>,
@@ -507,6 +509,11 @@ impl Settings {
     /// Removed environment variables that are still set, each with the name that replaced it when there is one.
     pub fn removed_variables(&self) -> Vec<(String, Option<String>)> {
         self.removed_variables.clone()
+    }
+
+    /// The profile keys this build does not know, in one warning, when the profile is of another version.
+    pub fn profile_warning(&self) -> Option<&str> {
+        self.profile_warning.as_deref()
     }
 
     /// Serper API key, when one was found.
@@ -919,6 +926,7 @@ impl std::fmt::Debug for Settings {
             .field("default_freshness", &self.tools.default_freshness)
             .field("auto_resolve_links", &self.tools.auto_resolve_links)
             .field("profile_path", &self.profile_path)
+            .field("profile_warning", &self.profile_warning)
             .field("removed_variables", &self.removed_variables)
             .finish()
     }

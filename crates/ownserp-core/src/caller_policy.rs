@@ -859,7 +859,10 @@ mod tests {
             ("OWNSERP_BEARER_TOKENS", tokens.as_str()),
             ("OWNSERP_TOKEN_STORE", store),
         ];
-        settings_in(scratch, &pairs, |overrides| overrides)
+        settings_in(scratch, &pairs, |overrides| crate::config::Overrides {
+            enable_batch: Some(false),
+            ..overrides
+        })
     }
 
     fn loaded(label: &str, body: &str) -> (Result<CallerPolicy>, ScratchDir) {

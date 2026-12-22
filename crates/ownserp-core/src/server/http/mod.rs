@@ -114,7 +114,7 @@ pub(super) struct HttpState {
     readiness_failure: Option<Arc<Value>>,
     readiness_log: Arc<LogLimiter>,
     draining: Arc<AtomicBool>,
-    allowed_hosts: Arc<Vec<String>>,
+    accepted_hosts: Arc<hosts::AcceptedHosts>,
     request_deadline: Duration,
     body_deadline: Duration,
     pub(super) handler: OwnserpHandler,
@@ -362,7 +362,7 @@ fn build_state(settings: &Settings, handler: OwnserpHandler, shared: Shared) -> 
         readiness_failure,
         readiness_log: Arc::new(LogLimiter::new(Duration::from_secs(READINESS_LOG_SECS))),
         draining: shared.draining,
-        allowed_hosts: Arc::new(hosts::allowed_hosts(
+        accepted_hosts: Arc::new(hosts::AcceptedHosts::new(
             settings.bind(),
             settings.allowed_hosts(),
         )),
@@ -376,9 +376,9 @@ fn mcp_service(state: &HttpState) -> McpService {
     let mut config = StreamableHttpServerConfig::default();
     config.json_response = true;
     config.legacy_session_mode = false;
-    config = config.enforce_origin_validation();
     config.max_request_body_bytes = MAX_BODY_BYTES;
-    config.allowed_hosts = state.allowed_hosts.as_ref().clone();
+    // require_host and reject_origin already checked every request that reaches this service.
+    config.allowed_hosts = Vec::new();
     let handler = state.handler.clone();
     StreamableHttpService::new(
         move || Ok(handler.clone()),
@@ -1650,6 +1650,67 @@ mod tests {
             .expect("response");
         assert_eq!(allowed.status(), StatusCode::OK);
         assert_eq!(upstream_count(&upstream).await, 1);
+    }
+
+    #[tokio::test]
+    async fn a_client_on_the_local_network_reaches_every_surface_with_nothing_set() {
+        let scratch = ScratchDir::new("router-local-host");
+        let upstream = delayed_search_upstream(Duration::ZERO, 200).await;
+        let (handler, settings) =
+            handler_against(&scratch, &[KEY_ENV, SPEND_CAP_TOKENS], &upstream.uri());
+        let router = build_app(handler, &settings, Shared::new(MAX_CONCURRENT_REQUESTS));
+        let tools = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"}).to_string();
+        let search = format!("{}/search", rest::REST_PREFIX);
+        let surfaces = [
+            ("POST", "/mcp", tools.as_str()),
+            ("POST", search.as_str(), r#"{"q": "apple"}"#),
+            ("GET", "/metrics", ""),
+        ];
+        for (method, path, body) in surfaces {
+            for (host, origin, token, expected) in [
+                ("192.168.1.5:8777", None, Some(ALPHA), StatusCode::OK),
+                ("[fd00::1]:8777", None, Some(ALPHA), StatusCode::OK),
+                ("nas.lan:8777", None, Some(ALPHA), StatusCode::OK),
+                (
+                    "192.168.1.5:8777",
+                    Some("http://192.168.1.9:3000"),
+                    Some(ALPHA),
+                    StatusCode::OK,
+                ),
+                ("192.168.1.5:8777", None, None, StatusCode::UNAUTHORIZED),
+                ("evil.example", None, Some(ALPHA), StatusCode::FORBIDDEN),
+                (
+                    "192.168.1.5:8777",
+                    Some("https://evil.example"),
+                    Some(ALPHA),
+                    StatusCode::FORBIDDEN,
+                ),
+            ] {
+                let mut builder = HttpRequest::builder()
+                    .method(method)
+                    .uri(path)
+                    .header(axum::http::header::HOST, host)
+                    .header(
+                        axum::http::header::ACCEPT,
+                        "application/json, text/event-stream",
+                    )
+                    .header(axum::http::header::CONTENT_TYPE, "application/json");
+                if let Some(origin) = origin {
+                    builder = builder.header(axum::http::header::ORIGIN, origin);
+                }
+                if let Some(token) = token {
+                    builder = builder
+                        .header(axum::http::header::AUTHORIZATION, format!("Bearer {token}"));
+                }
+                let request = builder.body(Body::from(body.to_owned())).expect("request");
+                let response = router.clone().oneshot(request).await.expect("response");
+                assert_eq!(
+                    response.status(),
+                    expected,
+                    "{path} {host} {origin:?} {token:?}"
+                );
+            }
+        }
     }
 
     #[tokio::test]

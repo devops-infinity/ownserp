@@ -27,6 +27,7 @@ use crate::tools::research::{
     WordOverlap, rank_passages,
 };
 use crate::types::{Preset, TextMode};
+use crate::urls::{LocalRead, local_read};
 
 const PAGE_READ_CHARS: u32 = 40_000;
 const PAGES_AT_ONCE: usize = 2;
@@ -137,6 +138,7 @@ pub(super) struct Run {
     pub(super) passages_fallback: Option<Fallback>,
     pub(super) unanswered: usize,
     pub(super) replacement_reads: Option<(usize, usize)>,
+    pub(super) unread_local: Option<LocalRead>,
     pub(super) withheld: Withheld,
 }
 
@@ -461,6 +463,8 @@ impl PageRun<'_> {
                         Absorbed::Fatal(error) => return Err(error),
                         Absorbed::Stopped => {}
                         Absorbed::Failed(_) => {
+                            let url = self.kept.get(index).map(|kept| kept.hit.url.as_str());
+                            run.unread_local = run.unread_local.take().or(url.and_then(local_read));
                             reads.insert(index, None);
                         }
                     },
@@ -486,8 +490,9 @@ impl PageRun<'_> {
         let pages = Arc::new(texts);
         let shared = Arc::clone(&pages);
         let question: Arc<str> = Arc::from(self.request.question.as_str());
+        let directory = crate::passage_model::research_directory();
         let judged = crate::passage_model::judged(
-            crate::passage_model::research_directory(),
+            directory.clone(),
             budget,
             self.cancellation,
             move |judge| {
@@ -505,7 +510,11 @@ impl PageRun<'_> {
                 judged.value
             }
             Err(fallback) => {
-                run.passages_fallback = Some(fallback);
+                // A test server stands in for Serper only in tests, which never download the model.
+                let directory = directory
+                    .ok()
+                    .filter(|_| self.context.client.calls_serper());
+                run.passages_fallback = Some(crate::passage_model::repaired(fallback, directory));
                 pages
                     .iter()
                     .map(|(index, text)| {
@@ -1239,6 +1248,49 @@ mod tests {
         let spent = body["cost"]["credits"].as_u64().expect("credits");
         let held = body["plan"]["reservedCredits"].as_u64().expect("held");
         assert!(spent <= held, "{spent} {held}");
+    }
+
+    #[tokio::test]
+    async fn a_failed_read_of_a_local_source_names_the_tool_that_can_read_it() {
+        let internet_only = |request: &Request| {
+            let body: Value = serde_json::from_slice(&request.body).unwrap_or_default();
+            if body["url"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("wiki.lan")
+            {
+                return ResponseTemplate::new(400).set_body_json(json!({"message": "no host"}));
+            }
+            scraped(request)
+        };
+        let results = organic_on(&[
+            "http://wiki.lan/attention",
+            "https://beta.example/attention",
+        ]);
+        let server = upstream_with(200, results, internet_only).await;
+        let (context, _scratch) = tool_context("research-local", &server.uri(), "");
+        let value = run_research(&context, json!({"question": QUESTION, "effort": "quick"})).await;
+        assert_eq!(value["isError"], Value::Bool(false), "{value}");
+        let body = &value["structuredContent"];
+        assert_eq!(page_reads(&server).await, 2, "the local source was tried");
+        let note = body["notes"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .find(|note| note["code"] == "read_failed")
+            .expect("a failed read carries a note");
+        assert!(
+            note["message"]
+                .as_str()
+                .is_some_and(|message| message.contains("the local address wiki.lan")),
+            "{note}"
+        );
+        assert!(
+            note["nextStep"]
+                .as_str()
+                .is_some_and(|step| step.contains("`ownsearch fetch http://wiki.lan/attention`")),
+            "{note}"
+        );
     }
 
     #[tokio::test]

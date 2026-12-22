@@ -1,4 +1,6 @@
-use url::Url;
+use url::{Host, Url};
+
+use crate::config::is_local_host;
 
 const TRACKING_NAMES: [&str; 24] = [
     "_ga", "_gl", "_hsenc", "_hsmi", "dclid", "fbclid", "gbraid", "gclid", "gclsrc", "igshid",
@@ -80,6 +82,53 @@ pub(crate) fn dedupe_key(raw: &str) -> String {
         key.push_str(value);
     }
     key
+}
+
+/// What to say when Serper could not read a URL on this machine or a private network.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct LocalRead {
+    pub(crate) reason: String,
+    pub(crate) next_step: String,
+}
+
+impl LocalRead {
+    pub(crate) fn remedy(&self) -> String {
+        format!("{}; {}.", self.reason, self.next_step)
+    }
+}
+
+pub(crate) fn local_read(raw: &str) -> Option<LocalRead> {
+    let parsed = Url::parse(raw.trim()).ok()?;
+    let host = match parsed.host()? {
+        Host::Domain(name) => is_local_host(name).then(|| name.to_owned()),
+        Host::Ipv4(address) => {
+            let shown = address.to_string();
+            (is_local_host(&shown) || address.octets().starts_with(&[0])).then_some(shown)
+        }
+        Host::Ipv6(address) => {
+            let shown = address.to_string();
+            (is_local_host(&shown) || address.is_unspecified()).then_some(shown)
+        }
+    }?;
+    Some(LocalRead {
+        reason: format!(
+            "Serper reads from the internet, so it cannot reach the local address {host}"
+        ),
+        next_step: format!(
+            "read it from your own machine with `ownsearch fetch {}`",
+            command_word(parsed.as_str())
+        ),
+    })
+}
+
+fn command_word(url: &str) -> String {
+    let is_plain =
+        |character: char| character.is_ascii_alphanumeric() || "/._-+:@%=,".contains(character);
+    if url.chars().all(is_plain) {
+        url.to_owned()
+    } else {
+        format!("'{}'", url.replace('\'', "%27").replace('`', "%60"))
+    }
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -178,6 +227,43 @@ mod tests {
             "example.com/a?a=1&b=2"
         );
         assert_eq!(dedupe_key("not a url"), "not a url");
+    }
+
+    #[test]
+    fn a_local_url_names_its_host_and_a_command_that_can_read_it() {
+        for (url, host, command) in [
+            (
+                "http://localhost:3000",
+                "localhost",
+                "`ownsearch fetch http://localhost:3000/`",
+            ),
+            (
+                "http://192.168.1.5:8080/a?b=1&c='`",
+                "192.168.1.5",
+                "`ownsearch fetch 'http://192.168.1.5:8080/a?b=1&c=%27%60'`",
+            ),
+            ("http://[::1]/", "::1", "`ownsearch fetch 'http://[::1]/'`"),
+            (
+                "http://nas.lan/",
+                "nas.lan",
+                "`ownsearch fetch http://nas.lan/`",
+            ),
+            (
+                "http://0.0.0.0/",
+                "0.0.0.0",
+                "`ownsearch fetch http://0.0.0.0/`",
+            ),
+        ] {
+            let found = local_read(url).expect(url);
+            assert!(
+                found.reason.ends_with(&format!("the local address {host}")),
+                "{found:?}"
+            );
+            assert!(found.next_step.ends_with(command), "{found:?}");
+        }
+        for url in ["https://example.org/x", "http://8.8.8.8/", "not a url"] {
+            assert_eq!(local_read(url), None, "{url}");
+        }
     }
 
     #[test]

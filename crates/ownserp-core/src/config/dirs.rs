@@ -332,7 +332,7 @@ mod tests {
         ]);
         for (profile, flag, expected_problems, expected_source, expected_ttl) in [
             (good, None, 0, SettingSource::Profile, 60),
-            (bad.clone(), None, 1, SettingSource::Fallback, 0),
+            (bad.clone(), None, 1, SettingSource::Fallback, 21_600),
             (bad, Some(5), 1, SettingSource::Flag, 5),
         ] {
             let (settings, problems) = Settings::load_tolerant_with_keychain(

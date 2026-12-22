@@ -346,6 +346,21 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn the_release_lookup_does_not_name_this_tool() {
+        let (server, url) = release_answering(
+            ResponseTemplate::new(200).set_body_json(serde_json::json!({"tag_name": "v1.0.0"})),
+        )
+        .await;
+        check_within(&update_client().expect("client"), &url, false)
+            .await
+            .expect("the lookup is answered");
+        assert_eq!(
+            crate::test_upstream::assert_requests_name_no_tool(&server).await,
+            1
+        );
+    }
+
+    #[tokio::test]
     async fn a_refused_or_throttled_lookup_is_a_rate_limit() {
         for status in [403, 429] {
             let error = check(ResponseTemplate::new(status), false)

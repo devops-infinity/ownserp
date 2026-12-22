@@ -1,9 +1,7 @@
-use std::net::IpAddr;
-
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
-use url::{Host, Url};
+use url::Url;
 
 use crate::cost::Endpoint;
 use crate::error::{Error, Result};
@@ -630,13 +628,8 @@ fn valid_url(raw: &str) -> Result<String> {
             "url must start with http:// or https://".into(),
         ));
     }
-    let Some(host) = parsed.host() else {
+    if parsed.host().is_none() {
         return Err(Error::InvalidArgs("url has no host".into()));
-    };
-    if is_internal_host(&host) {
-        return Err(Error::InvalidArgs(format!(
-            "url host {host} is a loopback, private, or local address that the upstream service cannot fetch; pass a public url"
-        )));
     }
     if !parsed.username().is_empty() || parsed.password().is_some() {
         return Err(Error::InvalidArgs(
@@ -650,52 +643,6 @@ fn valid_url(raw: &str) -> Result<String> {
         )));
     }
     Ok(normalized)
-}
-
-const LOCAL_NAMES: [&str; 8] = [
-    "localhost",
-    "localdomain",
-    "local",
-    "lan",
-    "home",
-    "corp",
-    "internal",
-    "home.arpa",
-];
-
-fn is_internal_host(host: &Host<&str>) -> bool {
-    match host {
-        Host::Ipv4(address) => is_internal_address(IpAddr::V4(*address)),
-        Host::Ipv6(address) => is_internal_address(IpAddr::V6(*address)),
-        Host::Domain(name) => {
-            let name = name.trim_end_matches('.').to_ascii_lowercase();
-            let is_local = |local: &&str| {
-                name.strip_suffix(*local)
-                    .is_some_and(|rest| rest.is_empty() || rest.ends_with('.'))
-            };
-            !name.contains('.') || LOCAL_NAMES.iter().any(is_local)
-        }
-    }
-}
-
-fn is_internal_address(address: IpAddr) -> bool {
-    match address.to_canonical() {
-        IpAddr::V4(address) => {
-            let [first, second, ..] = address.octets();
-            let is_carrier_shared = first == 100 && (64..128).contains(&second);
-            address.is_loopback()
-                || address.is_private()
-                || address.is_link_local()
-                || first == 0
-                || is_carrier_shared
-        }
-        IpAddr::V6(address) => {
-            address.is_loopback()
-                || address.is_unspecified()
-                || address.is_unique_local()
-                || address.is_unicast_link_local()
-        }
-    }
 }
 
 #[derive(Debug, Clone, Deserialize, JsonSchema)]
@@ -1244,6 +1191,26 @@ mod tests {
                 .as_str()
                 .is_some_and(|q| q.contains("site:example.com"))
         );
+    }
+
+    #[test]
+    fn batch_and_research_take_a_local_name_as_a_site() {
+        let batch: BatchArgs = serde_json::from_value(json!({
+            "kind": "search",
+            "queries": [{"q": "rust", "sites": ["wiki.lan", "intranet", "192.168.1.5"]}]
+        }))
+        .expect("parses");
+        let bodies = batch.bodies(None).expect("local names are taken");
+        assert!(
+            bodies[0]["q"]
+                .as_str()
+                .is_some_and(|q| q.contains("(site:wiki.lan OR site:intranet OR site:192.168.1.5)")),
+            "{bodies:?}"
+        );
+        let research: ResearchArgs =
+            serde_json::from_value(json!({"question": "tides", "sites": ["wiki.lan"]}))
+                .expect("parses");
+        assert!(crate::tools::research::ResearchRequest::new(&research).is_ok());
     }
 
     fn parse_search_args(raw: serde_json::Value) -> SearchArgs {
@@ -1951,64 +1918,29 @@ mod tests {
     }
 
     #[test]
-    fn urls_on_private_loopback_or_local_hosts_are_refused() {
+    fn urls_on_private_loopback_or_local_hosts_are_sent_like_any_other() {
         for url in [
             "http://127.0.0.1/",
-            "http://127.1/admin",
-            "http://10.0.0.5/",
-            "http://172.16.4.2/",
             "http://192.168.1.1:8080/",
             "http://169.254.169.254/latest/meta-data/",
-            "http://0.0.0.0/",
+            "http://0.0.0.0:3000/",
             "http://[::1]/",
-            "http://[::]/",
             "http://[fd00::1]/",
-            "http://[fe80::1]/",
-            "http://[::ffff:127.0.0.1]/",
-            "http://[::ffff:10.1.2.3]/",
-            "http://localhost/",
-            "http://LOCALHOST./",
+            "http://localhost:3000/",
             "http://app.localhost/",
             "http://printer.local/",
-            "http://db.Internal/",
-            "http://router.home.arpa./",
+            "http://router.home.arpa/",
             "http://100.64.0.1/",
-            "http://100.127.255.254/",
-            "http://0.1.2.3/",
             "http://intranet/",
             "http://nas.lan/",
             "http://git.corp/",
-            "http://media.home/",
-            "http://box.localdomain/",
-        ] {
-            let args: ScrapeArgs =
-                serde_json::from_value(serde_json::json!({"url": url})).expect("parse");
-            let error = args.body().expect_err(url);
-            assert_eq!(error.code(), "ownserp.bad_request", "{url}");
-            assert!(error.to_string().contains("public url"), "{url}: {error}");
-        }
-        for url in [
             "https://example.org/x",
-            "http://8.8.8.8/",
-            "http://172.32.0.1/",
-            "http://[2606:4700::1111]/",
-            "http://[::ffff:8.8.8.8]/",
-            "https://localhost.example.org/",
-            "https://local.example.com/",
-            "https://internalnews.com/",
-            "http://100.128.0.1/",
-            "http://100.63.0.1/",
-            "https://landing.example/",
-            "https://example.org./",
         ] {
-            let args: ScrapeArgs =
-                serde_json::from_value(serde_json::json!({"url": url})).expect("parse");
-            assert!(args.body().is_ok(), "refused {url}");
+            let scrape: ScrapeArgs = serde_json::from_value(json!({"url": url})).expect("parse");
+            assert_eq!(scrape.body().expect(url)["url"], url);
+            let lens: LensArgs = serde_json::from_value(json!({"url": url})).expect("parse");
+            assert_eq!(lens.body().expect(url)["url"], url);
         }
-        let lens: LensArgs =
-            serde_json::from_value(serde_json::json!({"url": "http://192.168.0.9/a.png"}))
-                .expect("parse");
-        assert!(lens.body().is_err());
     }
 
     #[test]

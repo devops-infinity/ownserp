@@ -1,6 +1,7 @@
 mod fallback;
 mod files;
 mod head;
+mod install;
 mod tokens;
 
 use std::cell::{Cell, OnceCell};
@@ -19,7 +20,12 @@ use tokio_util::sync::CancellationToken;
 pub(crate) use fallback::Fallback;
 pub use files::{
     PassageModelFileReport, PassageModelState, passage_model_plan,
-    remove_stale_passage_model_downloads, sync_passage_model,
+    remove_stale_passage_model_downloads,
+};
+pub(crate) use install::repaired;
+pub use install::{
+    PassageModelDownload, passage_model_download, passage_model_download_is_unfinished,
+    sync_passage_model,
 };
 
 use crate::error::{Error, Result, code};

@@ -23,6 +23,7 @@ use crate::tools::args::{
     DEFAULT_RESULT_COUNT, LensArgs, MAX_PAGE_TOKEN_CHARS, PresentedArgs, ReviewsArgs, SearchArgs,
 };
 use crate::types::{Preset, TextMode};
+use crate::urls::local_read;
 
 // The server's deadline starts before the call's, and the paid answer still has to be recorded.
 const RESOLVE_DEADLINE_MARGIN: Duration = Duration::from_secs(5);
@@ -141,6 +142,18 @@ fn long_query_note(query: Option<&str>) -> Option<Note> {
             "shorten q to its distinctive words, or move a long phrase into exactPhrases",
         )
     })
+}
+
+fn no_local_image_note(body: &Value, result_count: usize) -> Option<Note> {
+    if result_count > 0 {
+        return None;
+    }
+    let local = local_read(body.get("url")?.as_str()?)?;
+    Some(Note::new(
+        note::NO_RESULTS,
+        format!("no results came back: {}", local.reason),
+        local.next_step,
+    ))
 }
 
 fn thin_result_note(
@@ -416,13 +429,17 @@ async fn search_and_record(
             next_page_note(plan.endpoint.tool_name(), paging, inputs.result_count)
         }),
     );
-    extra.extend(thin_result_note(
-        plan.endpoint.tool_name(),
-        inputs.result_count,
-        plan.paging,
-        plan.default_window.as_deref(),
-        plan.paging.map_or(plan.credits, |paging| paging.credits),
-    ));
+    extra.extend(
+        no_local_image_note(&plan.body, inputs.result_count).or_else(|| {
+            thin_result_note(
+                plan.endpoint.tool_name(),
+                inputs.result_count,
+                plan.paging,
+                plan.default_window.as_deref(),
+                plan.paging.map_or(plan.credits, |paging| paging.credits),
+            )
+        }),
+    );
     deliver(
         fitted,
         &cost,
@@ -699,6 +716,17 @@ mod tests {
             size: 10,
             credits: 1,
         };
+        let local = serde_json::json!({"url": "http://nas.lan/a.png"});
+        let unseen = no_local_image_note(&local, 0).expect("an unread local image");
+        assert_eq!(unseen.code, "no_results");
+        assert!(
+            unseen
+                .next_step
+                .contains("`ownsearch fetch http://nas.lan/a.png`"),
+            "{unseen:?}"
+        );
+        assert!(no_local_image_note(&local, 3).is_none());
+        assert!(no_local_image_note(&serde_json::json!({"q": "nas.lan"}), 0).is_none());
         let empty = thin_result_note("search", 0, Some(page), Some("qdr:y"), 1).expect("empty");
         assert_eq!(empty.code, "no_results");
         assert!(empty.next_step.contains("tbs all"), "{empty:?}");

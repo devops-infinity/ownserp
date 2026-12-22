@@ -24,7 +24,7 @@ fn catalog_tools_have_unique_plain_names_and_complete_schemas() {
     let scratch = ScratchDir::new("catalog");
     let handler = OwnserpHandler::new(common::settings(&scratch)).expect("handler");
     let tools = handler.tools();
-    assert_eq!(tools.len(), 18, "batch stays disabled by default");
+    assert_eq!(tools.len(), 19, "every tool is on by default");
     let mut names = BTreeSet::new();
     let mut descriptions = BTreeSet::new();
     for tool in tools {
@@ -137,46 +137,37 @@ fn catalog_fits_the_measured_budget() {
     let handler = OwnserpHandler::new(common::settings(&scratch)).expect("handler");
     let bytes = serde_json::to_vec(handler.tools()).expect("serialize catalog");
     assert!(
-        bytes.len() < 82_000,
-        "default tools list is {} bytes, above the 82 KB budget",
+        bytes.len() < 87_000,
+        "default tools list is {} bytes, above the 87 KB budget",
         bytes.len()
     );
 }
 
 #[test]
-fn the_batch_tool_appears_only_when_enabled() {
-    let base = ScratchDir::new("gate");
-    let handler = OwnserpHandler::new(common::settings(&base)).expect("handler");
-    assert!(!handler.tools().iter().any(|tool| tool.name == "batch"));
-
-    let scratch = ScratchDir::new("batch-enabled");
-    let enabled = settings_in(&scratch, no_env, |overrides| {
+fn the_batch_tool_is_on_by_default_and_can_be_turned_off() {
+    let scratch = ScratchDir::new("batch-off");
+    let disabled = settings_in(&scratch, no_env, |overrides| {
         let mut built = overrides;
-        built.enable_batch = Some(true);
+        built.enable_batch = Some(false);
         built
     })
     .expect("settings");
-    let handler = OwnserpHandler::new(enabled).expect("handler");
+    let handler = OwnserpHandler::new(disabled).expect("handler");
+    assert!(!handler.tools().iter().any(|tool| tool.name == "batch"));
+
+    let base = ScratchDir::new("gate");
+    let handler = OwnserpHandler::new(common::settings(&base)).expect("handler");
     let batch = handler
         .tools()
         .iter()
         .find(|tool| tool.name == "batch")
-        .expect("batch is listed once enabled");
+        .expect("batch is listed with nothing set");
     let description = batch.description.as_deref().expect("description");
-    for switch in [
-        "enable_batch = true is set in the profile",
-        "`ownserp serve --enable-batch`",
-    ] {
-        assert!(description.contains(switch), "{switch}: {description}");
-    }
     assert!(
-        !description.contains("OWNSERP_ENABLE_BATCH"),
+        description.contains("50 search queries cost 50 credits"),
         "{description}"
     );
-    assert!(
-        !description.contains("or the --enable-batch flag"),
-        "{description}"
-    );
+    assert!(!description.contains("enable"), "{description}");
     let annotations = batch.annotations.as_ref().expect("annotations");
     assert_eq!(
         annotations.read_only_hint,

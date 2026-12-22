@@ -18,6 +18,7 @@ use crate::error::{Error, Result};
 use crate::types::{ApiKeySource, TimeFilter};
 
 const DEFAULT_BIND: &str = "127.0.0.1:8777";
+const DEFAULT_CACHE_TTL_SECS: u64 = 21_600;
 const DEFAULT_CACHE_MAX_BYTES: usize = 16 * 1024 * 1024;
 const DEFAULT_REQUEST_TIMEOUT_SECS: u64 = 30;
 const MAX_CACHE_BYTES: usize = 1024 * 1024 * 1024;
@@ -113,6 +114,10 @@ impl<'a> Resolver<'a> {
             Ok(value) => Ok(Some(value)),
             Err(error) => self.refuse(name, error).map(|()| None),
         }
+    }
+
+    pub(super) const fn is_strict(&self) -> bool {
+        self.tolerated.is_none()
     }
 
     pub(super) fn record(&mut self, name: &'static str, source: SettingSource) {
@@ -330,6 +335,7 @@ impl Settings {
             costs,
             tools,
             profile_path,
+            profile_warning: profile.unknown_keys_warning.take(),
             removed_variables,
             sources: resolver.sources,
             failed: resolver.failed,
@@ -460,7 +466,7 @@ fn resolve_costs(
     Ok(Costs {
         pack: pack.unwrap_or_default(),
         usd_per_1k,
-        cache_ttl_secs: cache_ttl_secs.unwrap_or(0),
+        cache_ttl_secs: cache_ttl_secs.unwrap_or(DEFAULT_CACHE_TTL_SECS),
         cache_max_bytes,
         ledger_dir,
         per_call_credit_ceiling: resolver.pick(
@@ -497,7 +503,7 @@ fn resolve_tool_defaults(
     let default_freshness = resolve_freshness(resolver, profile.default_freshness);
     let auto_resolve_links = resolver.pick("auto_resolve_links", None, profile.auto_resolve_links);
     Ok(ToolDefaults {
-        enable_batch: enable_batch.unwrap_or(false),
+        enable_batch: enable_batch.unwrap_or(true),
         allowed_tools,
         request_timeout_secs,
         default_freshness,
@@ -1396,7 +1402,7 @@ mod tests {
     fn a_tool_left_out_of_allowed_tools_names_that_setting_as_its_switch() {
         let settings = load(
             "allowed-switch",
-            "allowed_tools = [\"search\", \"batch\"]\n",
+            "allowed_tools = [\"search\", \"batch\"]\nenable_batch = false\n",
             &[],
             base_overrides(),
         )

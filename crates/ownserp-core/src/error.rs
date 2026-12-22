@@ -299,7 +299,7 @@ pub enum Error {
         name: String,
     },
     /// The tool exists but the setting that turns it on is off.
-    #[error("tool {name} is disabled until {switch} is set")]
+    #[error("tool {name} is turned off by {switch}")]
     ToolDisabled {
         /// Disabled tool.
         name: String,
@@ -596,7 +596,7 @@ impl Error {
                 "List the tools this server offers with tools/list over MCP or GET /v1/tools over REST, and use only the names it returns."
             }
             Self::ToolDisabled { .. } => {
-                "The server operator turns this tool on by setting the named profile key, or the matching serve flag, and restarting the server; from the command line, set the profile key and run the command again."
+                "The server operator turns this tool on by changing the named profile key, or the matching serve flag, and restarting the server; from the command line, change the profile key and run the command again."
             }
             Self::CallerRefused(_) => {
                 "Call only the tools that tools/list or GET /v1/tools shows for this bearer token. The operator sets each caller's tools in callers.json, in the folder of tokens.json, and the server reads a changed file within a second."

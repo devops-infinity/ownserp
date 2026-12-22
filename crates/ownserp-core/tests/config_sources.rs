@@ -218,7 +218,7 @@ fn the_flag_ranks_above_the_profile() {
     let defaulted = strict(overrides(&dir, ""), &env).expect("settings");
     assert_eq!(defaulted.request_timeout_secs(), 30);
     assert_eq!(defaulted.pack(), PackTier::Starter);
-    assert!(!defaulted.enable_batch());
+    assert!(defaulted.enable_batch());
     assert_eq!(defaulted.source("pack"), SettingSource::Default);
 }
 
@@ -396,7 +396,7 @@ fn removed_tuning_variables_are_named_and_never_read() {
         ],
     )
     .expect("settings");
-    assert_eq!(defaulted.cache_ttl_secs(), 0);
+    assert_eq!(defaulted.cache_ttl_secs(), 21_600);
     assert_eq!(defaulted.source("cache_ttl_secs"), SettingSource::Default);
 }
 

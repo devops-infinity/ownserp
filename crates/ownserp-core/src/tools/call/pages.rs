@@ -21,6 +21,7 @@ use crate::projection::{self, PageWindow, ScrapeLists, ScrapeRequest};
 use crate::response::{CostInfo, Envelope, Note, ResolveOutput, ScrapeOutput, note, note_clauses};
 use crate::tools::args::{LocationsArgs, PresentedArgs, ResolveArgs, ScrapeArgs};
 use crate::types::Preset;
+use crate::urls::local_read;
 
 struct ScrapeBooking {
     record: CallRecord,
@@ -165,7 +166,7 @@ async fn answer_scrape(
         payload,
         &cost,
         args.text_mode(),
-        |delivered| scrape_notes(delivered, hidden_chars, has_page_data),
+        |delivered| scrape_notes(delivered, hidden_chars, has_page_data, &args.url),
         |delivered, notes| {
             let extra: Vec<Note> = notes
                 .iter()
@@ -188,7 +189,12 @@ fn has_page_text(delivered: &Value) -> bool {
     })
 }
 
-fn scrape_notes(delivered: &Value, hidden_chars: usize, has_page_data: bool) -> Vec<Note> {
+fn scrape_notes(
+    delivered: &Value,
+    hidden_chars: usize,
+    has_page_data: bool,
+    url: &str,
+) -> Vec<Note> {
     let mut notes = Vec::new();
     if has_page_data {
         notes.push(Note::new(
@@ -198,11 +204,18 @@ fn scrape_notes(delivered: &Value, hidden_chars: usize, has_page_data: bool) -> 
         ));
     }
     if !has_page_text(delivered) && delivered.get("nextOffset").is_none() {
-        notes.push(Note::new(
-            note::PAGE_EMPTY,
-            "the page gave no readable text",
-            "the page may build its text with a script or sit behind a login; read another source for the same fact rather than scraping it again",
-        ));
+        notes.push(match local_read(url) {
+            Some(local) => Note::new(
+                note::PAGE_EMPTY,
+                format!("the page gave no readable text: {}", local.reason),
+                local.next_step,
+            ),
+            None => Note::new(
+                note::PAGE_EMPTY,
+                "the page gave no readable text",
+                "the page may build its text with a script or sit behind a login; read another source for the same fact rather than scraping it again",
+            ),
+        });
     }
     if hidden_chars > 0 {
         notes.push(Note::new(
@@ -312,6 +325,8 @@ pub(super) async fn resolve(
 mod tests {
     use super::*;
 
+    const PAGE: &str = "https://example.org/a";
+
     #[tokio::test]
     async fn two_equal_scrapes_at_once_send_and_pay_for_one_read() {
         let server = wiremock::MockServer::start().await;
@@ -355,18 +370,18 @@ mod tests {
     #[test]
     fn a_cut_page_names_the_offset_to_read_on_from() {
         let delivered = serde_json::json!({"markdown": "0123456789", "nextOffset": 10});
-        let notes = scrape_notes(&delivered, 0, false);
+        let notes = scrape_notes(&delivered, 0, false, PAGE);
         let cut = notes.first().expect("a cut page carries a note");
         assert_eq!(cut.code, "page_text_cut");
         assert!(cut.message.contains("character 10"), "{cut:?}");
         assert!(cut.next_step.contains("offset 10"), "{cut:?}");
-        assert!(scrape_notes(&serde_json::json!({"markdown": "whole"}), 0, false).is_empty());
+        assert!(scrape_notes(&serde_json::json!({"markdown": "whole"}), 0, false, PAGE).is_empty());
     }
 
     #[test]
     fn an_empty_page_and_hidden_characters_each_carry_a_note() {
         let codes = |delivered: serde_json::Value, hidden: usize| -> Vec<String> {
-            scrape_notes(&delivered, hidden, false)
+            scrape_notes(&delivered, hidden, false, PAGE)
                 .into_iter()
                 .map(|note| note.code)
                 .collect()
@@ -387,9 +402,27 @@ mod tests {
     }
 
     #[test]
+    fn an_empty_page_at_a_local_address_names_the_tool_that_can_read_it() {
+        let empty = serde_json::json!({"markdown": ""});
+        let notes = scrape_notes(&empty, 0, false, "http://192.168.1.5:3000/");
+        let note = notes.first().expect("an empty page carries a note");
+        assert_eq!(note.code, "page_empty");
+        assert!(
+            note.message
+                .contains("cannot reach the local address 192.168.1.5"),
+            "{note:?}"
+        );
+        assert!(
+            note.next_step
+                .contains("`ownsearch fetch http://192.168.1.5:3000/`"),
+            "{note:?}"
+        );
+    }
+
+    #[test]
     fn added_page_data_carries_a_note() {
         let delivered = serde_json::json!({"markdown": "# Lamp\n\n## From the page's data"});
-        let notes = scrape_notes(&delivered, 0, true);
+        let notes = scrape_notes(&delivered, 0, true, PAGE);
         assert_eq!(
             notes
                 .iter()

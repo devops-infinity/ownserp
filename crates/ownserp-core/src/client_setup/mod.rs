@@ -8,7 +8,8 @@ pub use client::{ClientScope, ClientTool, client_home};
 pub use json_merge::{json_server_entry, merge_json_server};
 pub use skill_copy::{
     SKILL_BUILD_RECORD, SKILL_FILE_NAME, SkillCopy, auto_install_folders, inspect_skill_copy,
-    is_newer_build, recorded_skill_build, skill_build_record,
+    is_newer_build, linked_skill_file, recorded_skill_build, skill_build_record,
+    skill_record_folders,
 };
 pub use switch::{
     SkillAutoInstall, SkillAutoInstallReading, read_skill_auto_install, skill_auto_install_file,

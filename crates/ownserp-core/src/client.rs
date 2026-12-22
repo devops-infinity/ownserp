@@ -143,6 +143,10 @@ impl SerperClient {
         Ok(client)
     }
 
+    pub(crate) const fn calls_serper(&self) -> bool {
+        self.base_override.is_none()
+    }
+
     fn base_for(&self, host: Host) -> String {
         match &self.base_override {
             Some(base) => base.to_string(),
@@ -551,6 +555,9 @@ fn install_crypto_provider() {
     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
 }
 
+// GitHub refuses a request without a user agent, and no request names this tool.
+const USER_AGENT: &str = "Mozilla/5.0";
+
 pub(crate) fn outbound_client(
     timeout: Duration,
     connect_timeout: Duration,
@@ -561,7 +568,7 @@ pub(crate) fn outbound_client(
         .timeout(timeout)
         .connect_timeout(connect_timeout)
         .redirect(redirect)
-        .user_agent(format!("ownserp/{}", crate::VERSION))
+        .user_agent(USER_AGENT)
         .tls_backend_preconfigured(tls_client_config()?)
         .no_proxy()
         .build()
@@ -1022,6 +1029,32 @@ mod tests {
             foreign.account_probe(&CancellationToken::new()).await,
             AccountProbe::NoKey
         );
+    }
+
+    #[tokio::test]
+    async fn no_request_to_serper_names_this_tool() {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::any())
+            .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({})))
+            .mount(&server)
+            .await;
+        let client = SerperClient::with_base_url(&settings(), &server.uri()).expect("client");
+        let running = CancellationToken::new();
+        let body = serde_json::json!({"q": "apple"});
+        for endpoint in [Endpoint::Search, Endpoint::Scrape, Endpoint::Lens] {
+            client
+                .post(endpoint, &body, &running)
+                .await
+                .expect("the post is answered");
+        }
+        client
+            .get(Endpoint::Locations, &[("q", "dhaka".to_owned())], &running)
+            .await
+            .expect("the lookup is answered");
+        client.health(&running).await;
+        client.account_probe(&running).await;
+        let sent = crate::test_upstream::assert_requests_name_no_tool(&server).await;
+        assert_eq!(sent, 6);
     }
 
     #[test]
