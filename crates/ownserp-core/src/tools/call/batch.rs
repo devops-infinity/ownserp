@@ -381,7 +381,7 @@ mod tests {
         let scratch = crate::scratch_dir::ScratchDir::new("batch-allowed");
         std::fs::write(
             scratch.profile(),
-            "enable_batch = true\nallowed_tools = [\"batch\", \"search\"]\n",
+            "allowed_tools = [\"batch\", \"search\"]\n",
         )
         .expect("profile");
         let settings = crate::config::test_support::settings_in(
@@ -400,7 +400,8 @@ mod tests {
         let body = &value["structuredContent"];
         assert_eq!(body["code"], "ownserp.tool_disabled", "{body}");
         assert!(
-            body.to_string().contains("tool shopping is disabled"),
+            body.to_string()
+                .contains("tool shopping is turned off by allowed_tools"),
             "{body}"
         );
         assert_eq!(

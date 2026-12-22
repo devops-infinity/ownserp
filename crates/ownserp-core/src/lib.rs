@@ -55,14 +55,14 @@ pub use client::{AccountProbe, HealthProbe, SerperClient};
 pub use client_setup::{
     ClientScope, ClientTool, ConfigEditRefusal, SKILL_BUILD_RECORD, SKILL_FILE_NAME,
     SkillAutoInstall, SkillAutoInstallReading, SkillCopy, auto_install_folders, client_home,
-    inspect_skill_copy, is_newer_build, json_server_entry, merge_json_server, merge_toml_table,
-    read_skill_auto_install, recorded_skill_build, skill_auto_install_file, skill_build_record,
-    switch_file_obstacle, without_table,
+    inspect_skill_copy, is_newer_build, json_server_entry, linked_skill_file, merge_json_server,
+    merge_toml_table, read_skill_auto_install, recorded_skill_build, skill_auto_install_file,
+    skill_build_record, skill_record_folders, switch_file_obstacle, without_table,
 };
 pub use config::{
     API_KEY_ENV, KeychainDeletion, KeychainLookup, Overrides, SettingRow, SettingSource, Settings,
-    TokenSources, api_key_problem, keychain_delete, keychain_lookup, keychain_set, parse_pack_name,
-    removed_variables_set,
+    TokenSources, api_key_problem, is_local_host, keychain_delete, keychain_lookup, keychain_set,
+    parse_pack_name, removed_variables_set,
 };
 pub use credits::Credits;
 pub use error::{BudgetCause, ERROR_CODES, Error, Result};
@@ -77,7 +77,8 @@ pub use ledger::{
     ledger_file_path, removable_files, remove, reservation_files, rotate, rotate_damaged, verify,
 };
 pub use passage_model::{
-    PassageModelFileReport, PassageModelState, passage_model_directory, passage_model_plan,
+    PassageModelDownload, PassageModelFileReport, PassageModelState, passage_model_directory,
+    passage_model_download, passage_model_download_is_unfinished, passage_model_plan,
     passage_model_state, remove_stale_passage_model_downloads, sync_passage_model,
 };
 pub use projection::MAX_RESULT_BYTES;

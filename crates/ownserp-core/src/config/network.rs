@@ -79,9 +79,119 @@ pub(crate) fn bind_is_loopback(bind: &str) -> bool {
     }
 }
 
+const LOCAL_NAMES: [&str; 8] = [
+    "localhost",
+    "localdomain",
+    "local",
+    "lan",
+    "home",
+    "corp",
+    "internal",
+    "home.arpa",
+];
+
+/// Whether a host, without its port or brackets, is an address or a name of this machine or a private network.
+pub fn is_local_host(host: &str) -> bool {
+    if let Ok(address) = host.parse::<IpAddr>() {
+        return is_local_address(address);
+    }
+    let name = host.strip_suffix('.').unwrap_or(host).to_ascii_lowercase();
+    let is_under = |local: &&str| {
+        name.strip_suffix(*local)
+            .is_some_and(|rest| rest.is_empty() || rest.ends_with('.'))
+    };
+    is_plain_name(&name) && (!name.contains('.') || LOCAL_NAMES.iter().any(is_under))
+}
+
+/// A bare number such as `0x08080808` is a public IPv4 address to many clients, so it is no name.
+fn is_plain_name(name: &str) -> bool {
+    let is_number = name.bytes().all(|byte| byte.is_ascii_digit())
+        || name
+            .strip_prefix("0x")
+            .is_some_and(|digits| digits.bytes().all(|byte| byte.is_ascii_hexdigit()));
+    !is_number
+        && name
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_'))
+}
+
+fn is_local_address(address: IpAddr) -> bool {
+    match address.to_canonical() {
+        IpAddr::V4(address) => {
+            let [first, second, ..] = address.octets();
+            let is_carrier_shared = first == 100 && (64..128).contains(&second);
+            address.is_loopback()
+                || address.is_private()
+                || address.is_link_local()
+                || is_carrier_shared
+        }
+        IpAddr::V6(address) => {
+            address.is_loopback() || address.is_unique_local() || address.is_unicast_link_local()
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn one_rule_tells_a_local_host_from_a_public_one() {
+        for host in [
+            "127.0.0.1",
+            "127.8.9.1",
+            "::1",
+            "10.0.0.5",
+            "172.16.4.2",
+            "192.168.1.5",
+            "169.254.169.254",
+            "100.64.0.1",
+            "100.127.255.254",
+            "fd00::1",
+            "fe80::1",
+            "::ffff:10.1.2.3",
+            "localhost",
+            "LOCALHOST.",
+            "app.localhost",
+            "intranet",
+            "printer.local",
+            "nas.lan",
+            "media.home",
+            "router.home.arpa",
+            "db.Internal",
+            "git.corp",
+            "box.localdomain",
+        ] {
+            assert!(is_local_host(host), "{host}");
+        }
+        for host in [
+            "",
+            ".",
+            "example.com",
+            "8.8.8.8",
+            "0.0.0.0",
+            "::",
+            "172.32.0.1",
+            "100.63.0.1",
+            "100.128.0.1",
+            "2606:4700::1111",
+            "::ffff:8.8.8.8",
+            "localhost.example.org",
+            "local.example.com",
+            "internalnews.com",
+            "192.168.1.5.example.com",
+            "not.alocal",
+            "134744072",
+            "0x08080808",
+            "0X08080808.",
+            "010.0.0.1",
+            "example\u{3002}com",
+            "nas%2eexample",
+            "fe80::1%en0",
+        ] {
+            assert!(!is_local_host(host), "{host}");
+        }
+    }
 
     #[test]
     fn one_loopback_rule_reads_every_bind_spelling() {

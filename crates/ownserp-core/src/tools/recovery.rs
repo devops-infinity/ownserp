@@ -3,6 +3,7 @@ use serde_json::{Map, Value, json};
 use crate::cost::SCRAPE_RESERVATION_CREDITS;
 use crate::error::{Error, code};
 use crate::tools::specs::{STATUS_TOOL, ToolKind, ToolSpec, USAGE_TOOL};
+use crate::urls::{LocalRead, local_read};
 
 const MAX_NEXT_CALLS: usize = 3;
 const SMALLER_RESULT_COUNT: u8 = 10;
@@ -120,6 +121,40 @@ pub(crate) fn next_calls(
     }
     calls.truncate(MAX_NEXT_CALLS);
     calls
+}
+
+/// The advice for a `scrape` or `lens` call on a local address that Serper took and could not answer.
+pub(crate) fn failed_local_read(
+    spec: &ToolSpec,
+    arguments: Option<&Map<String, Value>>,
+    error: &Error,
+) -> Option<LocalRead> {
+    let is_page_read = matches!(spec.kind, ToolKind::Scrape | ToolKind::Lens);
+    let was_read_tried = match error {
+        Error::Upstream { status, .. } => *status != 429,
+        Error::Network { .. } | Error::ConnectFailed { .. } | Error::DeadlineExceeded => true,
+        _ => false,
+    };
+    if !is_page_read || !was_read_tried {
+        return None;
+    }
+    local_read(arguments?.get("url")?.as_str()?)
+}
+
+/// Puts the advice in the body, and drops the calls that would only send the same read again.
+pub(crate) fn advise_local_read(body: &mut Value, advice: &LocalRead, error: &Error) {
+    let Some(object) = body.as_object_mut() else {
+        return;
+    };
+    // A 401 or 403 can also be a bad API key, so its own fix stays.
+    let remedy = if error.code() == code::AUTH_FAILED {
+        format!("{} {}", advice.remedy(), error.remedy())
+    } else {
+        advice.remedy()
+    };
+    object.insert("remedy".to_owned(), json!(remedy));
+    object.insert("isRetryable".to_owned(), json!(false));
+    drop_refused_calls(body, "", |tool| tool == USAGE_TOOL);
 }
 
 fn usage_check(spec: &ToolSpec, reason: &str) -> Option<NextCall> {

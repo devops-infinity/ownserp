@@ -31,7 +31,7 @@ Over MCP, the body is the `structuredContent` of a result with `isError: true`. 
 - `ownserp.tool_not_found`: no enabled tool or REST route has that name.
   - REST status: `404`.
   - Fix: use a name that `tools/list` over MCP or `GET /v1/tools` over REST returns.
-- `ownserp.tool_disabled`: the tool exists, but the `allowed_tools` profile key leaves it out, or it is `batch` and the `enable_batch` profile key is off.
+- `ownserp.tool_disabled`: the tool exists, but the `allowed_tools` profile key leaves it out, or it is `batch` and the `enable_batch` profile key turns it off.
   - REST status: `403`.
   - Fix: the operator sets the profile key the message names and restarts the server.
 - `ownserp.run_once_key_reused`: this `runOnceKey` was first sent with other arguments.
@@ -58,10 +58,10 @@ Over MCP, the body is the `structuredContent` of a result with `isError: true`. 
 - `ownserp.caller_rate_limited`: the caller used up its `callsPerMinute`, `callsPerDay`, or `creditsPerDay` window in `callers.json`. The day windows count across every process on the ledger.
   - REST status: `429`.
   - Fix: wait `retryAfterSecs`. The operator can raise the limit in `callers.json`, and the server reads a changed file within a second.
-- `ownserp.origin_refused`: the request carries an `Origin` header, or a `Sec-Fetch-Site` header other than `same-origin` or `none`, as a browser does.
+- `ownserp.origin_refused`: the request comes from a public web page: its `Origin` header names no local address or local name, or it has no `Origin` header and a `Sec-Fetch-Site` header other than `same-origin` or `none`.
   - REST status: `403`.
-  - Fix: connect over stdio, or call from a client that is not a browser.
-- `ownserp.host_refused`: the `Host` header is missing, repeated, or not on the allowed list.
+  - Fix: call from a page on a local address or name, from a client that is not a browser, or over stdio.
+- `ownserp.host_refused`: the `Host` header is missing, repeated, a public name that is not on the allowed list, or, when the operator set a list, any name that is not on it.
   - REST status: `403`.
   - Fix: the operator adds the host to `OWNSERP_ALLOWED_HOSTS` or the `allowed_hosts` profile key and restarts the server.
 - `ownserp.token_store_unreadable`: the token store has not loaded for over 60 seconds, so every store token is refused. Static tokens still work.
@@ -129,7 +129,7 @@ Over MCP, the body is the `structuredContent` of a result with `isError: true`. 
 - `ownserp.keychain_error`: the OS keychain failed.
   - REST status: `500`.
   - Fix: set `SERPER_API_KEY` instead, or start a session bus with a keyring service.
-- `ownserp.config_error`: a setting is invalid or missing, or `serve --http` refuses to start. Any HTTP server needs a usable bearer token on every bind, loopback included, and a bind beyond loopback also needs the `session_budget_credits` profile key. A profile that sets the removed key `require_token` or `trusted_proxies` is refused with this code. When a running server has no usable token left, `/readyz` answers `503` with this code.
+- `ownserp.config_error`: a setting is invalid or missing, or `serve --http` refuses to start. Any HTTP server needs a usable bearer token on every bind, loopback included, and a bind beyond loopback also needs the `session_budget_credits` profile key. A profile of version 1 that sets the removed key `require_token` or `trusted_proxies` is refused with this code. When a running server has no usable token left, `/readyz` answers `503` with this code.
   - REST status: `500`.
   - Fix: correct the setting the message names. For a missing token, run `ownserp token create <name>` (with `--token-store <path>` when the store path is set), or connect the client over stdio, which needs no token. For a removed key, delete it from the profile. `ownserp doctor` shows each resolved value and where it came from, and `ownserp doctor --http` lists what would stop `serve --http`.
 

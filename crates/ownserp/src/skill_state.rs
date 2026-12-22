@@ -3,16 +3,17 @@ use std::path::{Path, PathBuf};
 use ownserp_core::serde_json::{Value, json};
 use ownserp_core::{
     ClientScope, ClientTool, SKILL_FILE_NAME, SKILL_NAME, SkillAutoInstall,
-    SkillAutoInstallReading, SkillCopy, inspect_skill_copy, read_skill_auto_install,
-    skill_markdown,
+    SkillAutoInstallReading, SkillCopy, inspect_skill_copy, linked_skill_file,
+    read_skill_auto_install, skill_markdown,
 };
 
 use crate::ui::{Check, Section, Status};
 
+/// Whether a person asked for the install or `serve` runs it at startup.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Placement {
-    Named { force: bool },
-    Automatic,
+    Command,
+    Startup,
 }
 
 pub(crate) type CopyState = Result<SkillCopy, String>;
@@ -23,9 +24,6 @@ pub(crate) enum Verdict {
     Replace,
     Unchanged,
     KeepNewer(String),
-    KeepEdited,
-    Leave(String),
-    Refuse(Option<String>),
     Unreadable(String),
 }
 
@@ -51,22 +49,10 @@ pub(crate) fn decide(switch: SkillAutoInstall, copy: &CopyState, placement: Plac
                 newer_build: Some(build),
                 ..
             }),
-            Placement::Automatic,
+            Placement::Startup,
         ) => Verdict::KeepNewer(build.clone()),
-        (
-            Ok(SkillCopy::Differs {
-                is_edited: true, ..
-            }),
-            Placement::Automatic,
-        ) => Verdict::KeepEdited,
-        (
-            Ok(SkillCopy::Differs { .. }),
-            Placement::Automatic | Placement::Named { force: true },
-        ) => Verdict::Replace,
-        (Ok(SkillCopy::Differs { newer_build, .. }), Placement::Named { force: false }) => {
-            Verdict::Refuse(newer_build.clone())
-        }
-        (Ok(other), _) => Verdict::Leave(other.describe()),
+        (Ok(SkillCopy::Differs { .. }), _) => Verdict::Replace,
+        (Ok(other), _) => Verdict::Unreadable(other.describe()),
     };
     Decision {
         verdict,
@@ -85,6 +71,7 @@ pub(crate) struct CopyRow {
     pub(crate) tool: ClientTool,
     pub(crate) scope: CopyScope,
     pub(crate) file: PathBuf,
+    pub(crate) real_file: Option<PathBuf>,
     pub(crate) state: CopyState,
 }
 
@@ -95,6 +82,7 @@ impl CopyRow {
             tool,
             scope,
             file: folder.join(SKILL_FILE_NAME),
+            real_file: linked_skill_file(&folder).ok().flatten(),
             state: inspect_skill_copy(&folder, Some(skills), skill_markdown())
                 .map_err(|error| error.to_string()),
         }
@@ -102,8 +90,8 @@ impl CopyRow {
 
     const fn placement(&self) -> Placement {
         match self.scope {
-            CopyScope::User => Placement::Automatic,
-            CopyScope::Project => Placement::Named { force: false },
+            CopyScope::User => Placement::Startup,
+            CopyScope::Project => Placement::Command,
         }
     }
 
@@ -126,25 +114,26 @@ impl CopyRow {
     }
 
     pub(crate) fn text(&self, decision: &Decision) -> String {
-        let head = match &self.state {
+        let state = match &self.state {
             Ok(copy) => copy.describe(),
             Err(error) => format!("cannot be read ({error})"),
         };
+        let head = match &self.real_file {
+            Some(real) => format!("{state}, through a link to {}", real.display()),
+            None => state,
+        };
         let command = self.install_command();
-        let step = match &decision.verdict {
-            Verdict::Install | Verdict::Unchanged | Verdict::Unreadable(_) => return head,
-            Verdict::Replace => {
-                format!("serve replaces it while auto install is on, or run {command} --force")
+        let step = match (&decision.verdict, self.scope) {
+            (Verdict::Install | Verdict::Unchanged | Verdict::Unreadable(_), _) => return head,
+            (Verdict::Replace, CopyScope::User) => {
+                format!("serve replaces it while auto install is on, or run {command}")
             }
-            Verdict::KeepNewer(_) => "serve keeps it".to_owned(),
-            Verdict::KeepEdited => {
-                format!(
-                    "serve keeps it; run {command} --force to replace it with this build's copy"
-                )
+            (Verdict::Replace, CopyScope::Project) => {
+                format!("run {command} to write this build's copy")
             }
-            Verdict::Leave(_) => format!("remove it, then run {command} to replace it"),
-            Verdict::Refuse(Some(_)) => format!("use that build, or run {command} --force"),
-            Verdict::Refuse(None) => format!("run {command} --force"),
+            (Verdict::KeepNewer(_), _) => {
+                format!("serve keeps it; run {command} to write this build's copy")
+            }
         };
         format!("{head}; {step}")
     }
@@ -167,22 +156,11 @@ impl CopyRow {
         })
     }
 
-    fn warning(&self, switch: SkillAutoInstall) -> Option<String> {
-        (self.decision(switch).verdict == Verdict::KeepEdited).then(|| {
-            format!(
-                "the {} skill copy at {} was changed by hand, so ownserp keeps it and it gets no update; run {} --force to replace it with this build's copy",
-                self.label(),
-                self.file.display(),
-                self.install_command()
-            )
-        })
-    }
-
     fn check(&self, switch: SkillAutoInstall) -> Option<Check> {
         let status = match self.decision(switch).verdict {
             Verdict::Install => return None,
-            Verdict::Unchanged | Verdict::KeepNewer(_) | Verdict::Leave(_) => Status::Ok,
-            Verdict::Replace | Verdict::KeepEdited | Verdict::Refuse(_) => Status::Warning,
+            Verdict::Unchanged | Verdict::KeepNewer(_) => Status::Ok,
+            Verdict::Replace => Status::Warning,
             Verdict::Unreadable(_) => Status::Failed,
         };
         Some(Check {
@@ -196,6 +174,7 @@ impl CopyRow {
         json!({
             "client": self.tool.name(),
             "file": self.file.display().to_string(),
+            "realFile": self.real_file.as_ref().map(|file| file.display().to_string()),
             "state": self.state_word(),
             "detail": self.text(&self.decision(switch)),
         })
@@ -278,12 +257,6 @@ impl SkillState {
             .collect();
         problems.extend(self.rows().filter_map(CopyRow::problem));
         problems
-    }
-
-    pub(crate) fn warnings(&self) -> Vec<String> {
-        self.rows()
-            .filter_map(|row| row.warning(self.switch.switch))
-            .collect()
     }
 
     pub(crate) fn section(&self) -> Section {
@@ -408,10 +381,10 @@ mod tests {
             "{text}"
         );
         assert!(
-            text.contains("  warning  command-code  differs from this build; serve replaces it"),
+            text.contains("  warning  command-code  holds text that ownserp has no record of"),
             "{text}"
         );
-        assert!(text.contains("--tool command-code --force"), "{text}");
+        assert!(!text.contains("--force"), "{text}");
         let document = state.to_json();
         assert_eq!(document["autoInstall"], "off");
         assert_eq!(document["switchFilePresent"], true);
@@ -421,7 +394,7 @@ mod tests {
             .iter()
             .filter_map(|row| row["state"].as_str())
             .collect();
-        assert_eq!(states, ["current", "newer", "differs"]);
+        assert_eq!(states, ["current", "newer", "edited"]);
         assert!(state.problems().is_empty(), "{:?}", state.problems());
         std::fs::write(&switch_file, "maybe\n").expect("broken switch");
         let unreadable = home
@@ -448,24 +421,25 @@ mod tests {
     }
 
     #[test]
-    fn a_copy_changed_by_hand_is_kept_and_doctor_names_the_force_flag() {
+    fn doctor_says_that_serve_replaces_a_copy_changed_by_hand() {
         let home = scratch_folder("skill", "doctor-edited");
-        let skills = home.join(".claude").join("skills");
-        let file = newer_copy(&skills);
-        std::fs::write(&file, "# my own words\n").expect("edit");
+        let skills = home.join(".claude").join("skills").join(SKILL_NAME);
+        std::fs::create_dir_all(&skills).expect("folder");
+        std::fs::write(skills.join(SKILL_FILE_NAME), "# my own words\n").expect("edit");
         let state = skill_state(None, Some(&home));
-        let warnings = state.warnings();
-        assert_eq!(warnings.len(), 1, "{warnings:?}");
-        assert!(warnings[0].contains("was changed by hand"), "{warnings:?}");
-        assert_eq!(
-            crate::output::commands_in(&warnings[0]),
-            ["ownserp skill install --tool claude-code --force"]
-        );
+        let document = state.to_json();
+        let copy = &document["copies"][0];
+        assert_eq!(copy["state"], "edited");
+        assert_eq!(copy["realFile"], Value::Null);
+        let detail = copy["detail"].as_str().expect("detail");
         assert!(
-            section_text(&state).contains("  warning  claude-code   changed by hand"),
-            "{}",
-            section_text(&state)
+            detail.contains("serve replaces it while auto install is on"),
+            "{detail}"
         );
-        assert_eq!(state.to_json()["copies"][0]["state"], "edited");
+        assert_eq!(
+            crate::output::commands_in(detail),
+            ["ownserp skill install --tool claude-code"]
+        );
+        assert!(state.problems().is_empty(), "{:?}", state.problems());
     }
 }

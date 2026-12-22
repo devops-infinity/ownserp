@@ -161,7 +161,11 @@ fn notes_with(settings: &Settings, lookup: impl FnOnce() -> KeychainLookup) -> V
 }
 
 fn notes(settings: &Settings, shadow: Option<&KeychainLookup>) -> Vec<String> {
-    let mut notes = Vec::new();
+    let mut notes: Vec<String> = settings
+        .profile_warning()
+        .map(str::to_owned)
+        .into_iter()
+        .collect();
     if let Some(error) = settings.api_key_error() {
         notes.push(format!(
             "the OS keychain gave no key: {error}; set SERPER_API_KEY in the environment instead"

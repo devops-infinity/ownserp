@@ -19,10 +19,10 @@ Google results and page text through Serper.dev. The goal is a correct, cited an
 - `images` (1, or 2 above 10 results). `shopping` (2): listings with prices.
 - `places` (1): businesses in a named area. `maps` (3): places near `ll`, written `@lat,lng,zoomz`.
 - `reviews` (1): one place, by exactly one of `cid`, `fid`, `placeId`.
-- `scrape` (2, 6, or 10): one page as Markdown.
+- `scrape` (2, 6, or 10): one page as Markdown. Serper reads from the internet: for a local address, run `ownsearch fetch URL`.
 - `research`: plans, searches, reads, and cites in one run, about 14 credits at `standard`.
 - `lens` (3): search by image URL. `autocomplete` (1): query ideas.
-- `batch`: up to 100 queries at their single price, when the operator turned it on.
+- `batch`: up to 100 queries at their single price, unless the operator turned it off.
 - Free: `locations` (names for `location`), `resolve` (Google redirect links), `status`, `usage` (spend and budget left).
 
 ## Call it

@@ -1,6 +1,9 @@
 use std::path::{Path, PathBuf};
+use std::sync::Once;
 
 use serde::Deserialize;
+use serde::de::value::MapAccessDeserializer;
+use serde::de::{DeserializeSeed, IgnoredAny, IntoDeserializer, MapAccess, Visitor};
 
 use super::KNOBS;
 use super::dirs::config_dir_from;
@@ -9,10 +12,13 @@ use crate::error::{Error, Result};
 #[cfg(unix)]
 use crate::file_safety::effective_uid;
 use crate::fs_read::read_capped_text;
-use crate::text::hide_long_words;
+use crate::text::{hide_long_words, sanitize};
 use crate::types::{PackTier, TimeFilter};
 
 const MAX_PROFILE_BYTES: u64 = 64 * 1024;
+const VERSION_KEY: &str = "version";
+static UNKNOWN_KEYS_LOG: Once = Once::new();
+
 const REMOVED_PROFILE_KEYS: &[(&str, &str)] = &[
     (
         "trusted_proxies",
@@ -28,7 +34,7 @@ const REMOVED_PROFILE_KEYS: &[(&str, &str)] = &[
 #[serde(deny_unknown_fields)]
 pub(super) struct Profile {
     #[serde(default, rename = "version")]
-    _version: Option<serde::de::IgnoredAny>,
+    _version: Option<IgnoredAny>,
     pub(super) pack: Option<PackTier>,
     pub(super) usd_per_1k: Option<f64>,
     pub(super) cache_ttl_secs: Option<u64>,
@@ -47,6 +53,80 @@ pub(super) struct Profile {
     #[serde(default, deserialize_with = "freshness_from_toml")]
     pub(super) default_freshness: Option<TimeFilter>,
     pub(super) auto_resolve_links: Option<bool>,
+    #[serde(skip)]
+    pub(super) unknown_keys_warning: Option<String>,
+}
+
+/// A profile of another version, read by its known keys, with the names of the others.
+struct OtherVersion {
+    profile: Profile,
+    unknown: Vec<String>,
+}
+
+impl<'de> Deserialize<'de> for OtherVersion {
+    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        deserializer.deserialize_map(KnownKeys)
+    }
+}
+
+struct KnownKeys;
+
+impl<'de> Visitor<'de> for KnownKeys {
+    type Value = OtherVersion;
+
+    fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("a table of profile keys")
+    }
+
+    fn visit_map<A: MapAccess<'de>>(
+        self,
+        entries: A,
+    ) -> std::result::Result<Self::Value, A::Error> {
+        let mut unknown = Vec::new();
+        let known = KnownEntries {
+            entries,
+            unknown: &mut unknown,
+        };
+        let profile = Profile::deserialize(MapAccessDeserializer::new(known))?;
+        Ok(OtherVersion { profile, unknown })
+    }
+}
+
+struct KnownEntries<'a, A> {
+    entries: A,
+    unknown: &'a mut Vec<String>,
+}
+
+impl<'de, A: MapAccess<'de>> MapAccess<'de> for KnownEntries<'_, A> {
+    type Error = A::Error;
+
+    fn next_key_seed<K: DeserializeSeed<'de>>(
+        &mut self,
+        seed: K,
+    ) -> std::result::Result<Option<K::Value>, Self::Error> {
+        while let Some(key) = self.entries.next_key::<String>()? {
+            if key == VERSION_KEY
+                || KNOBS
+                    .iter()
+                    .any(|knob| knob.profile_key == Some(key.as_str()))
+            {
+                return seed.deserialize(key.into_deserializer()).map(Some);
+            }
+            self.entries.next_value::<IgnoredAny>()?;
+            self.unknown.push(key);
+        }
+        Ok(None)
+    }
+
+    fn next_value_seed<V: DeserializeSeed<'de>>(
+        &mut self,
+        seed: V,
+    ) -> std::result::Result<V::Value, Self::Error> {
+        self.entries.next_value_seed(seed)
+    }
 }
 
 fn freshness_from_toml<'de, D>(deserializer: D) -> std::result::Result<Option<TimeFilter>, D::Error>
@@ -79,6 +159,12 @@ pub(super) fn resolve_profile(
     let profile = resolver
         .tolerate("profile", load_profile(path.as_deref(), is_path_given))?
         .unwrap_or_default();
+    if let Some(warning) = &profile.unknown_keys_warning
+        && resolver.is_strict()
+    {
+        // One command can read the profile several times, and one warning is enough.
+        UNKNOWN_KEYS_LOG.call_once(|| tracing::warn!("{warning}"));
+    }
     Ok((path, profile))
 }
 
@@ -150,20 +236,13 @@ fn read_profile(path: &Path) -> Result<Profile> {
     };
     let table: toml::Table =
         toml::from_str(&raw).map_err(|error| parse_problem(path, &raw, &error))?;
-    match table.get("version") {
-        None | Some(toml::Value::Integer(1)) => {}
-        Some(toml::Value::Integer(version)) if *version > 1 => {
-            return Err(Error::Config(format!(
-                "{} is version {version}, newer than this binary supports (1); upgrade ownserp or set version = 1",
-                path.display()
-            )));
-        }
-        Some(_) => {
-            return Err(Error::Config(format!(
-                "profile {} has a version other than 1, the only one there is; set version = 1 or delete the line",
-                path.display()
-            )));
-        }
+    if !matches!(table.get(VERSION_KEY), None | Some(toml::Value::Integer(1))) {
+        let OtherVersion {
+            mut profile,
+            unknown,
+        } = toml::from_str(&raw).map_err(|error| parse_problem(path, &raw, &error))?;
+        profile.unknown_keys_warning = unknown_keys_warning(path, &unknown);
+        return Ok(profile);
     }
     if let Some((key, reason)) = REMOVED_PROFILE_KEYS
         .iter()
@@ -175,6 +254,20 @@ fn read_profile(path: &Path) -> Result<Profile> {
         )));
     }
     toml::from_str::<Profile>(&raw).map_err(|error| parse_problem(path, &raw, &error))
+}
+
+fn unknown_keys_warning(path: &Path, unknown: &[String]) -> Option<String> {
+    let names: Vec<String> = unknown
+        .iter()
+        .map(|key| hide_long_words(&sanitize(key)))
+        .collect();
+    (!names.is_empty()).then(|| {
+        format!(
+            "profile {} has a version other than 1, so ownserp uses the keys it knows and ignores {}; run ownserp update to see if a newer release knows more",
+            path.display(),
+            names.join(", ")
+        )
+    })
 }
 
 // The error's Display quotes the source line, which may hold a pasted key.
@@ -279,18 +372,6 @@ mod tests {
     }
 
     #[test]
-    fn a_newer_profile_version_is_refused() {
-        let error = load(
-            "newer-profile",
-            "version = 2\n",
-            &[("SERPER_API_KEY", "test-key")],
-            base_overrides(),
-        )
-        .expect_err("must fail");
-        assert!(error.to_string().contains("version 2"));
-    }
-
-    #[test]
     fn a_profile_with_an_unknown_key_is_rejected() {
         let error = load(
             "unknown",
@@ -359,35 +440,70 @@ mod tests {
         );
     }
 
-    #[test]
-    fn a_profile_version_other_than_one_is_refused() {
-        let read = |body: &str| {
-            load(
-                "profile-version",
-                body,
-                &[("SERPER_API_KEY", "test-key")],
-                base_overrides(),
-            )
-        };
-        for version in ["0", "-1", "\"1\"", "1.0"] {
-            let error = read(&format!("version = {version}\n")).expect_err("refused");
-            assert_eq!(error.code(), "ownserp.config_error", "{version}");
-            assert!(error.to_string().contains("set version = 1"), "{error}");
-        }
-        assert!(read("version = 1\n").is_ok());
-    }
-
-    #[test]
-    fn a_newer_profile_version_is_refused_before_an_unknown_key() {
-        let error = load(
-            "newer-profile-unknown",
-            "version = 2\nnew_key = true\n",
+    fn load_text(body: &str) -> Result<crate::config::Settings> {
+        load(
+            "profile-version",
+            body,
             &[("SERPER_API_KEY", "test-key")],
             base_overrides(),
         )
-        .expect_err("must fail");
-        assert!(error.to_string().contains("version 2"));
-        assert!(!error.to_string().contains("unknown field"));
+    }
+
+    #[test]
+    fn a_profile_of_any_version_loads_with_the_keys_it_shares() {
+        for version in ["0", "-1", "1", "2", "99", "\"1\"", "1.0"] {
+            let settings = load_text(&format!(
+                "version = {version}\nsession_budget_credits = 50\nbind = \"127.0.0.1:9000\"\n"
+            ))
+            .expect(version);
+            assert_eq!(
+                settings.session_budget_credits().map(crate::Credits::get),
+                Some(50),
+                "{version}"
+            );
+            assert_eq!(settings.bind(), "127.0.0.1:9000", "{version}");
+            assert_eq!(settings.profile_warning(), None, "{version}");
+        }
+    }
+
+    #[test]
+    fn every_unknown_key_of_another_version_is_named_in_one_warning() {
+        let pasted = "0123456789abcdef".repeat(3);
+        let settings = load_text(&format!(
+            "new_key = true\nversion = 2\nenable_batch = true\nrequire_token = false\n{pasted} = 1\n[search]\nengine = \"next\"\n"
+        ))
+        .expect("loads");
+        assert!(settings.enable_batch());
+        let warning = settings.profile_warning().expect("a warning");
+        assert!(
+            warning.contains(
+                "has a version other than 1, so ownserp uses the keys it knows and ignores <hidden>, new_key, require_token, search; run ownserp update"
+            ),
+            "{warning}"
+        );
+    }
+
+    #[test]
+    fn a_bad_value_of_a_known_key_is_refused_in_every_version_with_its_place() {
+        for version in [1, 2] {
+            let error = load_text(&format!("version = {version}\nenable_batch = 7\n"))
+                .expect_err("refused")
+                .to_string();
+            assert!(
+                error.contains("at line 2, column 16 in enable_batch: "),
+                "{error}"
+            );
+        }
+    }
+
+    #[test]
+    fn every_profile_key_of_the_settings_table_is_known_in_another_version() {
+        for key in KNOBS.iter().filter_map(|knob| knob.profile_key) {
+            let error = load_text(&format!("version = 2\n{key} = {{}}\n"))
+                .expect_err(key)
+                .to_string();
+            assert!(!error.contains("unknown field"), "{error}");
+        }
     }
 
     #[test]

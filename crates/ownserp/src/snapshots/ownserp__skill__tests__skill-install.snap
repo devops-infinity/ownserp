@@ -58,6 +58,62 @@ the ownserp skill.
   File: /home/sam/.claude/skills/ownserp/SKILL.md
 
 ===== 80 columns =====
+Replaced the claude-code copy of the ownserp skill.
+  File: /home/sam/.claude/skills/ownserp/SKILL.md
+  Linked to: /home/sam/dotfiles/skills/ownserp/SKILL.md
+  Next: restart the client so that it reads the new copy.
+
+===== 40 columns =====
+Replaced the claude-code copy of the
+ownserp skill.
+  File: /home/sam/.claude/skills/ownserp/SKILL.md
+  Linked to: /home/sam/dotfiles/skills/ownserp/SKILL.md
+  Next: restart the client so that it
+      reads the new copy.
+
+===== 80 columns =====
+Would replace the claude-code copy of the ownserp skill.
+  File: /home/sam/.claude/skills/ownserp/SKILL.md
+  Linked to: /home/sam/dotfiles/skills/ownserp/SKILL.md
+
+===== 40 columns =====
+Would replace the claude-code copy of
+the ownserp skill.
+  File: /home/sam/.claude/skills/ownserp/SKILL.md
+  Linked to: /home/sam/dotfiles/skills/ownserp/SKILL.md
+
+===== 80 columns =====
+Replaced the claude-code copy of the ownserp skill.
+  File: /home/sam/.claude/skills/ownserp/SKILL.md
+  Old link: it led out of the project to /home/sam/.profile, which stays as it
+      is; the copy is a regular file
+  Next: restart the client so that it reads the new copy.
+
+===== 40 columns =====
+Replaced the claude-code copy of the
+ownserp skill.
+  File: /home/sam/.claude/skills/ownserp/SKILL.md
+  Old link: it led out of the project to
+      /home/sam/.profile, which stays as
+      it is; the copy is a regular file
+  Next: restart the client so that it
+      reads the new copy.
+
+===== 80 columns =====
+Would replace the claude-code copy of the ownserp skill.
+  File: /home/sam/.claude/skills/ownserp/SKILL.md
+  Old link: it led out of the project to /home/sam/.profile, which stays as it
+      is; the copy is a regular file
+
+===== 40 columns =====
+Would replace the claude-code copy of
+the ownserp skill.
+  File: /home/sam/.claude/skills/ownserp/SKILL.md
+  Old link: it led out of the project to
+      /home/sam/.profile, which stays as
+      it is; the copy is a regular file
+
+===== 80 columns =====
 Left the claude-code copy of the ownserp skill as it is, because it is already
 current.
   File: /home/sam/.claude/skills/ownserp/SKILL.md
@@ -83,83 +139,23 @@ current.
 Kept the claude-code copy of the ownserp skill, because the newer ownserp build
 9.0.0 wrote it.
   File: /home/sam/.claude/skills/ownserp/SKILL.md
-  Next: use that build, or name one client with --tool and pass --force.
 
 ===== 40 columns =====
 Kept the claude-code copy of the ownserp
 skill, because the newer ownserp build
 9.0.0 wrote it.
   File: /home/sam/.claude/skills/ownserp/SKILL.md
-  Next: use that build, or name one
-      client with --tool and pass
-      --force.
 
 ===== 80 columns =====
 Kept the claude-code copy of the ownserp skill, because the newer ownserp build
 9.0.0 wrote it.
   File: /home/sam/.claude/skills/ownserp/SKILL.md
-  Next: use that build, or name one client with --tool and pass --force.
 
 ===== 40 columns =====
 Kept the claude-code copy of the ownserp
 skill, because the newer ownserp build
 9.0.0 wrote it.
   File: /home/sam/.claude/skills/ownserp/SKILL.md
-  Next: use that build, or name one
-      client with --tool and pass
-      --force.
-
-===== 80 columns =====
-Kept the claude-code copy of the ownserp skill, because it was changed by hand.
-  File: /home/sam/.claude/skills/ownserp/SKILL.md
-  Next: name one client with --tool and pass --force to replace it.
-
-===== 40 columns =====
-Kept the claude-code copy of the ownserp
-skill, because it was changed by hand.
-  File: /home/sam/.claude/skills/ownserp/SKILL.md
-  Next: name one client with --tool and
-      pass --force to replace it.
-
-===== 80 columns =====
-Kept the claude-code copy of the ownserp skill, because it was changed by hand.
-  File: /home/sam/.claude/skills/ownserp/SKILL.md
-  Next: name one client with --tool and pass --force to replace it.
-
-===== 40 columns =====
-Kept the claude-code copy of the ownserp
-skill, because it was changed by hand.
-  File: /home/sam/.claude/skills/ownserp/SKILL.md
-  Next: name one client with --tool and
-      pass --force to replace it.
-
-===== 80 columns =====
-Left the claude-code copy of the ownserp skill as it is, because it is a
-symbolic link, which ownserp leaves alone.
-  File: /home/sam/.claude/skills/ownserp/SKILL.md
-  Next: remove the link to let ownserp keep a current copy there.
-
-===== 40 columns =====
-Left the claude-code copy of the ownserp
-skill as it is, because it is a symbolic
-link, which ownserp leaves alone.
-  File: /home/sam/.claude/skills/ownserp/SKILL.md
-  Next: remove the link to let ownserp
-      keep a current copy there.
-
-===== 80 columns =====
-Left the claude-code copy of the ownserp skill as it is, because it is a
-symbolic link, which ownserp leaves alone.
-  File: /home/sam/.claude/skills/ownserp/SKILL.md
-  Next: remove the link to let ownserp keep a current copy there.
-
-===== 40 columns =====
-Left the claude-code copy of the ownserp
-skill as it is, because it is a symbolic
-link, which ownserp leaves alone.
-  File: /home/sam/.claude/skills/ownserp/SKILL.md
-  Next: remove the link to let ownserp
-      keep a current copy there.
 
 ===== 80 columns =====
 Skill auto install is off, so --if-enabled wrote nothing.

@@ -118,7 +118,7 @@ Each fact lives in one place. Change it there, and the other surfaces follow.
 - Do not take a secret from a flag. The API key comes from `SERPER_API_KEY` or the OS keychain. Bearer tokens come from the token store (`ownserp token create`, kept as hashes), a token file, or `OWNSERP_BEARER_TOKENS`, and HTTP requires one by default.
 - Do not print a secret. `mask()` in `config/mod.rs` shows only the last four characters of the key, and token values never leave the process.
 - Do not treat result text as an instruction. Every string from Serper passes the sanitizers in `text.rs` before it reaches a client.
-- Do not edit an installed copy of the agent skill, such as `~/.claude/skills/ownserp/SKILL.md`. `ownserp serve` keeps a copy that was edited and gives it no more updates. Edit `crates/ownserp-core/skill/SKILL.md`, then run `scripts/install.sh`.
+- Do not edit an installed copy of the agent skill, such as `~/.claude/skills/ownserp/SKILL.md`. The next `ownserp serve` replaces an edited copy. Edit `crates/ownserp-core/skill/SKILL.md`, then run `scripts/install.sh`.
 
 ## When you change X, update Y
 

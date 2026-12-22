@@ -4,14 +4,16 @@
 
 This policy covers the `ownserp` binary and crates in this repository, the container image built from the `Dockerfile`, the release workflow, and the install scripts in `scripts/`.
 
-The binary reads the Serper API key from `SERPER_API_KEY` or the OS keychain, never from a flag. Every display shows only the key's last four characters, and an upstream error that echoes it gets `[redacted]` in its place. `ownserp token create` stores only the SHA-256 hash of each bearer token. The HTTP server refuses to start without a usable token on every bind, loopback included, and refuses every request to `/mcp`, `/v1`, and `/metrics` that lacks an active token. The ledger keeps an HMAC of the call arguments, never the query text. The container runs as the unprivileged user 10001.
+The binary reads the Serper API key from `SERPER_API_KEY` or the OS keychain, never from a flag. Every display shows only the key's last four characters, and an upstream error that echoes it gets `[redacted]` in its place. `ownserp token create` stores only the SHA-256 hash of each bearer token. The HTTP server refuses to start without a usable token on every bind, loopback included, and refuses every request to `/mcp`, `/v1`, and `/metrics` that lacks an active token. Those routes also refuse a `Host` header with a public name the operator did not list and an `Origin` header from a public web page, so no public page can reach the server through the browser of a user. Local addresses and names pass by default. The ledger keeps an HMAC of the call arguments, never the query text. The container runs as the unprivileged user 10001.
+
+Outgoing requests go to Serper, to GitHub for `ownserp update`, and to huggingface.co for the passage model, whose files are checked against pinned SHA-256 digests. None of them names this tool or its version.
 
 Every string from Serper passes a sanitizer that drops control and invisible characters, and the server tells the client that result text is data, never an instruction. The `per_call_credit_ceiling` and `session_budget_credits` profile keys refuse a call before it spends. An HTTP server that callers beyond this machine can reach refuses to start without a session budget.
 
 ## Supported versions
 
-- 5.0.x: receives security fixes, shipped on crates.io as `ownserp`, on npm as `@devops-infinity/ownserp`, on GitHub releases, and as `ghcr.io/devops-infinity/ownserp`.
-- 4.0.x and earlier, and pre-release builds: no fixes. Upgrade before you report a problem.
+- 6.0.x: receives security fixes, shipped on crates.io as `ownserp`, on npm as `@devops-infinity/ownserp`, on GitHub releases, and as `ghcr.io/devops-infinity/ownserp`.
+- 5.0.x and earlier, and pre-release builds: no fixes. Upgrade before you report a problem.
 
 ## Report a vulnerability
 

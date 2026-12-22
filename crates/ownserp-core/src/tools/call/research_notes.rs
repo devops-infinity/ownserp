@@ -54,11 +54,19 @@ pub(super) fn run_notes(
     }
     if coverage.pages_failed > 0 {
         let tried = coverage.pages_failed.saturating_add(coverage.pages_read);
-        notes.push(Note::new(
-            note::READ_FAILED,
-            format!("{} of {tried} page reads failed", coverage.pages_failed),
-            "call scrape on a source whose page is failed to see its error, or read another source",
-        ));
+        let failed = format!("{} of {tried} page reads failed", coverage.pages_failed);
+        notes.push(match &run.unread_local {
+            Some(local) => Note::new(
+                note::READ_FAILED,
+                format!("{failed}: {}", local.reason),
+                local.next_step.clone(),
+            ),
+            None => Note::new(
+                note::READ_FAILED,
+                failed,
+                "call scrape on a source whose page is failed to see its error, or read another source",
+            ),
+        });
     }
     if let Some((tried, read)) = run.replacement_reads {
         notes.push(Note::new(

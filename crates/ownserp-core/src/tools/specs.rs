@@ -284,7 +284,7 @@ pub const SPECS: &[ToolSpec] = &[
         title: "Batch search",
         kind: ToolKind::Batch,
         endpoint: None,
-        description: "Run up to 100 queries against one search family in a single call. When the request carries a progressToken, the server sends one progress notification per finished query. Disabled until enable_batch = true is set in the profile, which the server and the command line both read; `ownserp serve --enable-batch` also turns it on for that server.",
+        description: "Run up to 100 queries against one search family in a single call. When the request carries a progressToken, the server sends one progress notification per finished query. Each query costs its single price, so 50 search queries cost 50 credits: count them before a run.",
         output_schema: output_schema::<BatchOutput>,
         example: r#"{"kind":"search","queries":[{"q":"apple inc"},{"q":"microsoft"}]}"#,
         runs_as_task: true,

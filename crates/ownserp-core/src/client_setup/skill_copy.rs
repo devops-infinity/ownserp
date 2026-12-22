@@ -1,18 +1,17 @@
-use std::fs::{File, OpenOptions};
+use std::fs::File;
 use std::io::{ErrorKind, Seek};
 use std::path::{Path, PathBuf};
 
 use sha2::{Digest, Sha256};
 
 use super::client::{ClientScope, ClientTool};
-use crate::file_safety::no_follow;
 use crate::fs_read::read_capped;
 
 const MAX_BUILD_RECORD_BYTES: u64 = 256;
 const MAX_SKILL_COPY_BYTES: u64 = 1024 * 1024;
 const RECORD_DIGEST_PREFIX: &str = "sha256:";
-// The skill folder itself, the skills folder, and the client folder, such as .claude.
-const CLIENT_FOLDER_DEPTH: usize = 3;
+// The skill file, its folder, the skills folder, and the client folder, such as .claude.
+const CLIENT_PATH_DEPTH: usize = 4;
 
 /// File in a skills folder that names the ownserp build that wrote the skill there.
 pub const SKILL_BUILD_RECORD: &str = ".ownserp-skill-build";
@@ -29,15 +28,10 @@ pub enum SkillCopy {
     Current,
     /// The copy differs from the built-in skill.
     Differs {
-        /// The release that wrote the copy, when that release is newer than this build.
+        /// The release that last wrote the copy, when that release is newer than this build.
         newer_build: Option<String>,
-        /// Whether the text changed after an ownserp build wrote it.
+        /// Whether no build record vouches for the text, so somebody may have written it.
         is_edited: bool,
-    },
-    /// The skill file or a folder that holds it is a symbolic link, which ownserp never writes through.
-    Link {
-        /// The link itself.
-        path: PathBuf,
     },
 }
 
@@ -56,7 +50,6 @@ impl SkillCopy {
                 is_edited: true, ..
             } => "edited",
             Self::Differs { .. } => "differs",
-            Self::Link { .. } => "link",
         }
     }
 
@@ -72,17 +65,8 @@ impl SkillCopy {
             } => format!("written by the newer build {build}"),
             Self::Differs {
                 is_edited: true, ..
-            } => "changed by hand after ownserp wrote it".to_owned(),
+            } => "holds text that ownserp has no record of writing".to_owned(),
             Self::Differs { .. } => "differs from this build".to_owned(),
-            Self::Link { path }
-                if path.file_name() == Some(std::ffi::OsStr::new(SKILL_FILE_NAME)) =>
-            {
-                "a symbolic link, which ownserp leaves alone".to_owned()
-            }
-            Self::Link { path } => format!(
-                "behind the symbolic link {}, which ownserp leaves alone",
-                path.display()
-            ),
         }
     }
 }
@@ -101,33 +85,48 @@ fn digest_of(content: &[u8]) -> String {
     hex::encode(Sha256::digest(content))
 }
 
-fn differs_from_record(record_folder: Option<&Path>, content: Option<&[u8]>) -> bool {
-    let Some(folder) = record_folder else {
-        return false;
-    };
-    let record = match open_no_follow(&folder.join(SKILL_BUILD_RECORD)) {
-        Ok(file) => read_capped(file, MAX_BUILD_RECORD_BYTES),
-        Err(error) if error.kind() == ErrorKind::NotFound => return false,
-        Err(error) => Err(error),
-    };
-    let recorded = record
-        .ok()
-        .flatten()
-        .and_then(|bytes| String::from_utf8(bytes).ok())
-        .and_then(|text| {
-            text.lines()
-                .find_map(|line| line.strip_prefix(RECORD_DIGEST_PREFIX))
-                .map(str::to_owned)
-        });
-    recorded.is_none() || recorded != content.map(digest_of)
+#[derive(Debug, PartialEq, Eq)]
+struct BuildRecord {
+    build: String,
+    digest: Option<String>,
 }
 
-fn first_link(skill_folder: &Path, depth: usize) -> std::io::Result<Option<PathBuf>> {
-    for folder in skill_folder.ancestors().take(depth) {
-        match std::fs::symlink_metadata(folder) {
-            Ok(metadata) if metadata.file_type().is_symlink() => {
-                return Ok(Some(folder.to_path_buf()));
-            }
+fn read_record(skills_folder: &Path) -> Option<BuildRecord> {
+    let file = open_regular(&skills_folder.join(SKILL_BUILD_RECORD)).ok()?;
+    let bytes = read_capped(file, MAX_BUILD_RECORD_BYTES).ok()??;
+    let text = String::from_utf8(bytes).ok()?;
+    let mut lines = text.lines();
+    let build = lines.next()?.to_owned();
+    let digest = lines
+        .next()
+        .and_then(|line| line.strip_prefix(RECORD_DIGEST_PREFIX))
+        .map(str::to_owned);
+    Some(BuildRecord { build, digest })
+}
+
+fn real_path(path: &Path) -> std::io::Result<PathBuf> {
+    match std::fs::canonicalize(path) {
+        Err(error) if error.kind() == ErrorKind::NotFound => {}
+        found => return found,
+    }
+    let parent = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty());
+    if let Ok(target) = std::fs::read_link(path) {
+        return real_path(&parent.unwrap_or(Path::new(".")).join(target));
+    }
+    match (parent, path.file_name()) {
+        (Some(parent), Some(name)) => Ok(real_path(parent)?.join(name)),
+        _ => Ok(path.to_path_buf()),
+    }
+}
+
+/// The file that a skill in `skill_folder` really lives in, when the file or a folder of its client is a symbolic link.
+pub fn linked_skill_file(skill_folder: &Path) -> std::io::Result<Option<PathBuf>> {
+    let file = skill_folder.join(SKILL_FILE_NAME);
+    for part in file.ancestors().take(CLIENT_PATH_DEPTH) {
+        match std::fs::symlink_metadata(part) {
+            Ok(metadata) if metadata.file_type().is_symlink() => return real_path(&file).map(Some),
             Ok(_) => {}
             Err(error) if error.kind() == ErrorKind::NotFound => {}
             Err(error) => return Err(error),
@@ -136,24 +135,35 @@ fn first_link(skill_folder: &Path, depth: usize) -> std::io::Result<Option<PathB
     Ok(None)
 }
 
+/// The folders whose build record speaks for the skill in `skills_folder`, the real one first when the skill is linked.
+#[must_use]
+pub fn skill_record_folders(skills_folder: &Path, linked_file: Option<&Path>) -> Vec<PathBuf> {
+    let real = linked_file
+        .and_then(Path::parent)
+        .and_then(Path::parent)
+        .filter(|folder| folder.join(SKILL_BUILD_RECORD).is_file());
+    real.into_iter()
+        .chain([skills_folder])
+        .map(Path::to_path_buf)
+        .collect()
+}
+
 /// The build named in the skills folder's record, when that record describes `content`.
 #[must_use]
 pub fn recorded_skill_build(skills_folder: &Path, content: &[u8]) -> Option<String> {
-    let file = open_no_follow(&skills_folder.join(SKILL_BUILD_RECORD)).ok()?;
-    let record = read_capped(file, MAX_BUILD_RECORD_BYTES).ok()??;
-    let record = String::from_utf8(record).ok()?;
-    record
-        .lines()
-        .next()
-        .filter(|build| record == record_text(build, content))
-        .map(str::to_owned)
+    read_record(skills_folder)
+        .filter(|record| record.digest == Some(digest_of(content)))
+        .map(|record| record.build)
 }
 
-fn open_no_follow(path: &Path) -> std::io::Result<File> {
-    let mut options = OpenOptions::new();
-    options.read(true);
-    no_follow(&mut options);
-    options.open(path)
+fn open_regular(path: &Path) -> std::io::Result<File> {
+    if !std::fs::metadata(path)?.is_file() {
+        return Err(std::io::Error::new(
+            ErrorKind::InvalidInput,
+            "it is not a regular file",
+        ));
+    }
+    File::open(path)
 }
 
 fn release_numbers(build: &str) -> Option<Vec<u64>> {
@@ -174,32 +184,21 @@ pub fn is_newer_build(build: &str) -> bool {
     )
 }
 
-/// Compares the skill file in `skill_folder` with `document`, taking the build that wrote it from the record in `record_folder`.
+/// Compares the skill file in `skill_folder`, behind any symbolic link, with `document`, taking the build that wrote it from the record in `record_folder`.
 pub fn inspect_skill_copy(
     skill_folder: &Path,
     record_folder: Option<&Path>,
     document: &str,
 ) -> std::io::Result<SkillCopy> {
-    let depth = record_folder.map_or(1, |_| CLIENT_FOLDER_DEPTH);
-    if let Some(path) = first_link(skill_folder, depth)? {
-        return Ok(SkillCopy::Link { path });
-    }
-    let file = skill_folder.join(SKILL_FILE_NAME);
-    match std::fs::symlink_metadata(&file) {
-        Ok(metadata) if metadata.file_type().is_symlink() => {
-            return Ok(SkillCopy::Link { path: file });
-        }
-        Ok(metadata) if !metadata.is_file() => {
-            return Err(std::io::Error::new(
-                ErrorKind::InvalidInput,
-                "it is not a regular file",
-            ));
-        }
-        Ok(_) => {}
+    let linked = linked_skill_file(skill_folder)?;
+    let file = linked
+        .clone()
+        .unwrap_or_else(|| skill_folder.join(SKILL_FILE_NAME));
+    let mut handle = match open_regular(&file) {
+        Ok(handle) => handle,
         Err(error) if error.kind() == ErrorKind::NotFound => return Ok(SkillCopy::Missing),
         Err(error) => return Err(error),
-    }
-    let mut handle = open_no_follow(&file)?;
+    };
     let cap = u64::try_from(document.len())
         .unwrap_or(u64::MAX)
         .saturating_add(1);
@@ -212,16 +211,23 @@ pub fn inspect_skill_copy(
             read_capped(&mut handle, MAX_SKILL_COPY_BYTES)?
         }
     };
+    let records: Vec<BuildRecord> = record_folder
+        .map(|folder| skill_record_folders(folder, linked.as_deref()))
+        .unwrap_or_default()
+        .iter()
+        .filter_map(|folder| read_record(folder))
+        .collect();
+    let digest = present.as_deref().map(digest_of);
+    let vouching = records
+        .iter()
+        .find(|record| digest.is_some() && record.digest == digest);
     Ok(SkillCopy::Differs {
-        is_edited: differs_from_record(record_folder, present.as_deref()),
-        newer_build: present.and_then(|present| newer_build_of(record_folder, &present)),
+        newer_build: vouching
+            .or(records.first())
+            .map(|record| record.build.clone())
+            .filter(|build| is_newer_build(build)),
+        is_edited: vouching.is_none(),
     })
-}
-
-fn newer_build_of(record_folder: Option<&Path>, content: &[u8]) -> Option<String> {
-    record_folder
-        .and_then(|folder| recorded_skill_build(folder, content))
-        .filter(|build| is_newer_build(build))
 }
 
 /// The user skills folder of every client whose folder is under `home`.
@@ -276,7 +282,6 @@ mod tests {
                 newer_build: Some(_),
                 ..
             } => 4,
-            SkillCopy::Link { .. } => 5,
         }
     }
 
@@ -295,9 +300,6 @@ mod tests {
             SkillCopy::Differs {
                 newer_build: Some("9999.0.0".to_owned()),
                 is_edited: false,
-            },
-            SkillCopy::Link {
-                path: PathBuf::from("skills"),
             },
         ];
         let positions: Vec<usize> = states.iter().map(position).collect();
@@ -322,18 +324,10 @@ mod tests {
             .describe()
             .contains("9999.0.0")
         );
-        for path in ["skills", SKILL_FILE_NAME] {
-            let path = PathBuf::from(path);
-            assert!(
-                SkillCopy::Link { path }
-                    .describe()
-                    .contains("symbolic link")
-            );
-        }
     }
 
     #[test]
-    fn a_copy_that_differs_from_its_record_was_edited_and_one_that_matches_was_not() {
+    fn only_a_record_that_matches_the_text_vouches_for_it() {
         let edited = |label: &str, text: &str, record: Option<String>| {
             let skills = ScratchDir::new(label);
             seed(&skills, text, record);
@@ -343,7 +337,7 @@ mod tests {
         for (label, text, record, is_edited) in [
             ("skill-copy-old", "# written\n", written(), false),
             ("skill-copy-edited", "# mine\n", written(), true),
-            ("skill-copy-unrecorded", "# mine\n", None, false),
+            ("skill-copy-unrecorded", "# mine\n", None, true),
             (
                 "skill-copy-bad-record",
                 "# mine\n",
@@ -364,44 +358,81 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn a_link_at_any_folder_of_the_client_is_reported_and_one_above_it_is_not() {
-        let base = ScratchDir::new("skill-copy-folder-links");
-        let real = base.join("real");
-        seed(&real.join("skills"), "# theirs\n", None);
-        let inspect_in = |client: &Path| inspect(&client.join("skills")).expect("inspected");
-        let linked_client = base.join("home").join(".claude");
-        std::fs::create_dir_all(base.join("home")).expect("home");
-        std::os::unix::fs::symlink(&real, &linked_client).expect("client link");
-        assert_eq!(
-            inspect_in(&linked_client),
-            SkillCopy::Link {
-                path: linked_client.clone()
-            }
+    fn a_link_at_any_part_of_the_client_path_is_followed_and_one_above_it_is_not_named() {
+        let base = ScratchDir::new("skill-copy-links");
+        let real = std::fs::canonicalize(&*base)
+            .expect("real base")
+            .join("real");
+        seed(
+            &real.join("skills"),
+            "# theirs\n",
+            Some(record_text("0.0.1", b"# theirs\n")),
         );
-        let client = base.join("home").join(".agents");
-        std::fs::create_dir_all(&client).expect("client");
-        std::os::unix::fs::symlink(real.join("skills"), client.join("skills"))
-            .expect("skills link");
-        assert_eq!(
-            inspect_in(&client),
-            SkillCopy::Link {
-                path: client.join("skills")
-            }
-        );
-        let client = base.join("home").join(".commandcode");
-        std::fs::create_dir_all(client.join("skills")).expect("skills");
-        let folder = client.join("skills").join(SKILL_NAME);
-        std::os::unix::fs::symlink(real.join("skills").join(SKILL_NAME), &folder)
-            .expect("skill link");
-        assert_eq!(inspect_in(&client), SkillCopy::Link { path: folder });
+        let real_folder = real.join("skills").join(SKILL_NAME);
+        let real_file = real_folder.join(SKILL_FILE_NAME);
+        let linked = |label: &str, link: &str, target: &Path| {
+            let client = base.join(label).join(".claude");
+            let link = if link.is_empty() {
+                client.clone()
+            } else {
+                client.join(link)
+            };
+            std::fs::create_dir_all(link.parent().expect("parent")).expect("parents");
+            std::os::unix::fs::symlink(target, &link).expect("link");
+            client.join("skills")
+        };
+        for skills in [
+            linked("client", "", &real),
+            linked("skills", "skills", &real.join("skills")),
+            linked("skill", "skills/ownserp", &real_folder),
+            linked("file", "skills/ownserp/SKILL.md", &real_file),
+        ] {
+            let case = skills.display();
+            assert_eq!(
+                linked_skill_file(&skills.join(SKILL_NAME)).expect("linked"),
+                Some(real_file.clone()),
+                "{case}"
+            );
+            assert_eq!(
+                inspect(&skills).expect("inspected"),
+                SkillCopy::Differs {
+                    newer_build: None,
+                    is_edited: false,
+                },
+                "{case}"
+            );
+        }
         let linked_home = base.join("linked-home");
         std::os::unix::fs::symlink(base.join("plain"), &linked_home).expect("home link");
+        let skills = linked_home.join(".claude").join("skills");
         std::fs::create_dir_all(base.join("plain").join(".claude")).expect("plain home");
         assert_eq!(
-            inspect_in(&linked_home.join(".claude")),
-            SkillCopy::Missing,
-            "a linked home folder is the user's own arrangement"
+            linked_skill_file(&skills.join(SKILL_NAME)).expect("home"),
+            None
         );
+        assert_eq!(inspect(&skills).expect("inspected"), SkillCopy::Missing);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_dangling_link_names_the_file_it_leads_to_and_a_loop_is_an_error() {
+        let base = ScratchDir::new("skill-copy-dangling");
+        let real_base = std::fs::canonicalize(&*base).expect("real base");
+        std::os::unix::fs::symlink("dotfiles/skills", base.join("skills")).expect("link");
+        let skills = base.join("skills");
+        assert_eq!(
+            linked_skill_file(&skills.join(SKILL_NAME)).expect("linked"),
+            Some(
+                real_base
+                    .join("dotfiles")
+                    .join("skills")
+                    .join(SKILL_NAME)
+                    .join(SKILL_FILE_NAME)
+            )
+        );
+        assert_eq!(inspect(&skills).expect("inspected"), SkillCopy::Missing);
+        std::os::unix::fs::symlink("round", base.join("round")).expect("loop");
+        assert!(inspect(&base.join("round")).is_err());
     }
 
     #[test]
@@ -426,34 +457,12 @@ mod tests {
                 .expect("no record"),
             SkillCopy::Differs {
                 newer_build: None,
-                is_edited: false,
+                is_edited: true,
             }
         );
         assert_eq!(
             inspect_skill_copy(&skills.join(SKILL_NAME), None, "# newer\n").expect("same text"),
             SkillCopy::Current
-        );
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn a_linked_skill_file_is_a_link_with_any_target() {
-        let skills = ScratchDir::new("skill-copy-link");
-        let folder = skills.join(SKILL_NAME);
-        std::fs::create_dir_all(&folder).expect("folder");
-        let current = skills.join("current.md");
-        std::fs::write(&current, skill_markdown()).expect("current");
-        let file = folder.join(SKILL_FILE_NAME);
-        std::os::unix::fs::symlink(&current, &file).expect("link");
-        assert_eq!(
-            inspect(&skills).expect("current link"),
-            SkillCopy::Link { path: file.clone() }
-        );
-        std::fs::remove_file(&file).expect("unlink");
-        std::os::unix::fs::symlink(skills.join("absent.md"), &file).expect("dangling");
-        assert_eq!(
-            inspect(&skills).expect("dangling link"),
-            SkillCopy::Link { path: file.clone() }
         );
     }
 
@@ -490,7 +499,7 @@ mod tests {
             inspect(&skills).expect("differs"),
             SkillCopy::Differs {
                 newer_build: None,
-                is_edited: false,
+                is_edited: true,
             }
         );
         seed(
@@ -525,7 +534,7 @@ mod tests {
         assert_eq!(
             inspect(&skills).expect("edited after"),
             SkillCopy::Differs {
-                newer_build: None,
+                newer_build: Some("9999.0.0".to_owned()),
                 is_edited: true,
             }
         );
@@ -550,7 +559,7 @@ mod tests {
     }
 
     #[test]
-    fn a_skill_copy_over_the_read_cap_is_kept_as_an_edited_one() {
+    fn a_skill_copy_over_the_read_cap_counts_as_an_edited_one() {
         let skills = ScratchDir::new("skill-copy-over-cap");
         let huge = "x".repeat(usize::try_from(MAX_SKILL_COPY_BYTES).expect("cap") + 1);
         seed(
@@ -561,7 +570,7 @@ mod tests {
         assert_eq!(
             inspect(&skills).expect("over the cap"),
             SkillCopy::Differs {
-                newer_build: None,
+                newer_build: Some("9999.0.0".to_owned()),
                 is_edited: true,
             }
         );
@@ -590,12 +599,15 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn a_linked_build_record_is_no_record() {
+    fn a_linked_build_record_is_followed() {
         let skills = ScratchDir::new("skill-record-link");
         let target = skills.join("elsewhere");
         std::fs::write(&target, record_text("9999.0.0", b"text")).expect("target");
         std::os::unix::fs::symlink(&target, skills.join(SKILL_BUILD_RECORD)).expect("link");
-        assert_eq!(recorded_skill_build(&skills, b"text"), None);
+        assert_eq!(
+            recorded_skill_build(&skills, b"text"),
+            Some("9999.0.0".to_owned())
+        );
     }
 
     #[test]

@@ -1774,7 +1774,7 @@ dependencies = [
 
 [[package]]
 name = "ownserp"
-version = "5.0.0"
+version = "6.0.0"
 dependencies = [
  "anstream",
  "anyhow",
@@ -1794,7 +1794,7 @@ dependencies = [
 
 [[package]]
 name = "ownserp-core"
-version = "5.0.0"
+version = "6.0.0"
 dependencies = [
  "axum",
  "getrandom 0.4.4",

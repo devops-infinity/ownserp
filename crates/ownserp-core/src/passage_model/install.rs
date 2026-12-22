@@ -1,0 +1,237 @@
+use std::fs::File;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
+
+use super::files::{
+    MODEL_FILES, MODEL_REPOSITORY_URL, MODEL_REVISION, ModelFile, PassageModelFileReport,
+    download_client, sync_files,
+};
+use super::{Fallback, PassageModelState};
+use crate::error::{Error, Result, io};
+use crate::file_safety::{create_private_dir, create_private_file, open_private_read_write};
+use crate::fs_read::read_capped_text;
+use crate::text::{self, MESSAGE_CHARS};
+use crate::utc::{parse_rfc3339, rfc3339, unix_now};
+
+const LOCK_FILE: &str = "download.lock";
+const FAILURE_FILE: &str = "last-failure";
+const MAX_FAILURE_BYTES: u64 = 4 * 1024;
+const RETRY_AFTER_SECS: u64 = 600;
+const LOCK_POLL: Duration = Duration::from_millis(500);
+
+static RUNS_HERE: AtomicBool = AtomicBool::new(false);
+
+/// What the download of the passage model is doing, in this process or another one.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum PassageModelDownload {
+    /// No download runs, and the last one did not fail.
+    Idle,
+    /// A download runs now.
+    Running,
+    /// The last download failed.
+    Failed {
+        /// When it failed, as an RFC 3339 time.
+        failed_at: String,
+        /// What went wrong.
+        reason: String,
+    },
+}
+
+/// Reads what the download of the passage model in `directory` is doing.
+#[must_use]
+pub fn passage_model_download(directory: &Path) -> PassageModelDownload {
+    let is_locked = File::open(directory.join(LOCK_FILE)).is_ok_and(|file| {
+        matches!(
+            file.try_lock_shared(),
+            Err(std::fs::TryLockError::WouldBlock)
+        )
+    });
+    if is_locked {
+        return PassageModelDownload::Running;
+    }
+    last_failure(directory).unwrap_or(PassageModelDownload::Idle)
+}
+
+/// Whether this process started a download in the background and it has not ended, as after the runtime that ran it stopped.
+#[must_use]
+pub fn passage_model_download_is_unfinished() -> bool {
+    RUNS_HERE.load(Ordering::Acquire)
+}
+
+fn last_failure(directory: &Path) -> Option<PassageModelDownload> {
+    let file = File::open(directory.join(FAILURE_FILE)).ok()?;
+    let text = read_capped_text(file, MAX_FAILURE_BYTES).ok()??;
+    let (failed_at, reason) = text.split_once('\n')?;
+    parse_rfc3339(failed_at)?;
+    Some(PassageModelDownload::Failed {
+        failed_at: failed_at.to_owned(),
+        reason: text::clean(reason, MESSAGE_CHARS),
+    })
+}
+
+fn failed_lately(directory: &Path) -> Option<String> {
+    let PassageModelDownload::Failed { failed_at, reason } = last_failure(directory)? else {
+        return None;
+    };
+    let retry_at = parse_rfc3339(&failed_at)?.saturating_add(RETRY_AFTER_SECS);
+    (unix_now() < retry_at).then_some(reason)
+}
+
+fn failure_text(error: &Error) -> String {
+    let mut reason = error.to_string();
+    for cause in error.causes() {
+        reason.push_str(": ");
+        reason.push_str(&cause);
+    }
+    text::clean(&reason, MESSAGE_CHARS)
+}
+
+fn record_outcome<T>(directory: &Path, outcome: &Result<T>) {
+    let file = directory.join(FAILURE_FILE);
+    let recorded = match outcome {
+        Ok(_) => match std::fs::remove_file(&file) {
+            Err(error) if error.kind() != std::io::ErrorKind::NotFound => Err(error),
+            _ => Ok(()),
+        },
+        Err(error) => {
+            let line = format!("{}\n{}", rfc3339(unix_now()), failure_text(error));
+            create_private_file(&file)
+                .and_then(|mut file| std::io::Write::write_all(&mut file, line.as_bytes()))
+        }
+    };
+    if let Err(error) = recorded {
+        tracing::warn!(%error, "the outcome of the passage model download was not recorded");
+    }
+}
+
+/// Held while one process downloads, so several servers on a machine download the model once.
+#[derive(Debug)]
+struct DownloadLock(#[allow(dead_code, reason = "the open file holds the lock")] File);
+
+impl DownloadLock {
+    fn try_acquire(directory: &Path) -> std::io::Result<Option<Self>> {
+        create_private_dir(directory)?;
+        let file = open_private_read_write(&directory.join(LOCK_FILE))?;
+        match file.try_lock() {
+            Ok(()) => Ok(Some(Self(file))),
+            Err(std::fs::TryLockError::WouldBlock) => Ok(None),
+            Err(std::fs::TryLockError::Error(error)) => Err(error),
+        }
+    }
+
+    async fn acquire(directory: &Path) -> std::io::Result<Self> {
+        let mut has_waited = false;
+        loop {
+            if let Some(lock) = Self::try_acquire(directory)? {
+                return Ok(lock);
+            }
+            if !has_waited {
+                tracing::warn!(
+                    "another ownserp process downloads the passage model; waiting for it"
+                );
+                has_waited = true;
+            }
+            tokio::time::sleep(LOCK_POLL).await;
+        }
+    }
+}
+
+/// Where the pinned files come from.
+#[derive(Debug, Clone)]
+pub(super) struct Source {
+    pub(super) client: reqwest::Client,
+    pub(super) base_url: String,
+    pub(super) files: Vec<ModelFile>,
+    pub(super) revision: &'static str,
+}
+
+impl Source {
+    fn pinned() -> Result<Self> {
+        Ok(Self {
+            client: download_client()?,
+            base_url: format!("{MODEL_REPOSITORY_URL}/{MODEL_REVISION}"),
+            files: MODEL_FILES.to_vec(),
+            revision: MODEL_REVISION,
+        })
+    }
+
+    async fn sync(
+        &self,
+        directory: &Path,
+        starting: impl Fn(&PassageModelFileReport),
+    ) -> Result<Vec<PassageModelFileReport>> {
+        let outcome = sync_files(
+            &self.client,
+            &self.base_url,
+            directory,
+            &self.files,
+            self.revision,
+            starting,
+        )
+        .await;
+        record_outcome(directory, &outcome);
+        outcome
+    }
+}
+
+/// Downloads each pinned file that has no verified copy, tells `starting` first, and saves it only after its size and SHA-256 match.
+pub async fn sync_passage_model(
+    directory: &Path,
+    starting: impl Fn(&PassageModelFileReport),
+) -> Result<Vec<PassageModelFileReport>> {
+    let _lock = DownloadLock::acquire(directory)
+        .await
+        .map_err(io("locking the passage model folder"))?;
+    Source::pinned()?.sync(directory, starting).await
+}
+
+/// Starts the download that `fallback` calls for in the background, and returns what the caller of research is told.
+pub(crate) fn repaired(fallback: Fallback, directory: Option<PathBuf>) -> Fallback {
+    match directory {
+        Some(directory) if needs_download(&fallback) => match Source::pinned() {
+            Ok(source) => start(source, directory),
+            Err(error) => Fallback::DownloadFailed(failure_text(&error)),
+        },
+        _ => fallback,
+    }
+}
+
+const fn needs_download(fallback: &Fallback) -> bool {
+    matches!(
+        fallback,
+        Fallback::Model(
+            PassageModelState::Absent
+                | PassageModelState::Partial
+                | PassageModelState::Damaged { .. }
+                | PassageModelState::Outdated
+        )
+    )
+}
+
+pub(super) fn start(source: Source, directory: PathBuf) -> Fallback {
+    if let Some(reason) = failed_lately(&directory) {
+        return Fallback::DownloadFailed(reason);
+    }
+    let lock = match DownloadLock::try_acquire(&directory) {
+        Ok(Some(lock)) => lock,
+        Ok(None) => return Fallback::Downloading,
+        Err(error) => return Fallback::DownloadFailed(error.to_string()),
+    };
+    RUNS_HERE.store(true, Ordering::Release);
+    tokio::spawn(async move {
+        let _lock = lock;
+        match source.sync(&directory, |_| {}).await {
+            Ok(_) => {
+                tracing::info!("the passage model is installed, and research uses it from now on")
+            }
+            Err(error) => tracing::warn!(
+                reason = %failure_text(&error),
+                "the passage model could not be downloaded, so research picks passages by word match and tries again later"
+            ),
+        }
+        RUNS_HERE.store(false, Ordering::Release);
+    });
+    Fallback::Downloading
+}

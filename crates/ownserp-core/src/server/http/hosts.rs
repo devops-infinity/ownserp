@@ -1,18 +1,68 @@
 use axum::extract::{Request, State};
+use axum::http::HeaderValue;
 use axum::middleware::Next;
 use axum::response::Response;
 
 use super::{HttpState, refusal, request_id_of};
-use crate::config::{HostIdentity, bind_host, bind_is_loopback, parse_host};
+use crate::config::{HostIdentity, bind_host, is_local_host, parse_host};
 use crate::error::{Error, code};
 
-pub(super) const HOST_REMEDY: &str = "The operator must add this Host to OWNSERP_ALLOWED_HOSTS or the profile's allowed_hosts and restart the server.";
-pub(super) const ORIGIN_REMEDY: &str = "Connect over stdio, or call the server from a non-browser client that sends no Origin header and no cross-site Sec-Fetch-Site header.";
+pub(super) const HOST_REMEDY: &str = "The operator must add this Host to OWNSERP_ALLOWED_HOSTS or the profile's allowed_hosts and restart the server. With neither set, every local address and local name is accepted.";
+pub(super) const ORIGIN_REMEDY: &str = "Call the server from a page on a local address or name, from a client that sends no Origin header and no cross-site Sec-Fetch-Site header, or over stdio.";
 const SEC_FETCH_SITE: &str = "sec-fetch-site";
 
+/// The Host headers the server takes: the operator's list, or each local host and the bind address.
+#[derive(Debug, Clone)]
+pub(super) struct AcceptedHosts {
+    entries: Vec<HostIdentity>,
+    takes_local_hosts: bool,
+}
+
+impl AcceptedHosts {
+    pub(super) fn new(bind: &str, configured: Option<&[String]>) -> Self {
+        let listed = |hosts: &[String]| hosts.iter().filter_map(|host| parse_host(host)).collect();
+        match configured.filter(|hosts| !hosts.is_empty()) {
+            Some(hosts) => Self {
+                entries: listed(hosts),
+                takes_local_hosts: false,
+            },
+            None => Self {
+                entries: listed(&bind_hosts(bind)),
+                takes_local_hosts: true,
+            },
+        }
+    }
+
+    fn accept(&self, host: &HostIdentity) -> bool {
+        self.takes_local_hosts && is_local_host(&host.host)
+            || self.entries.iter().any(|entry| host_matches(host, entry))
+    }
+}
+
+/// An `http` or `https` origin on this machine or a private network, which no public web page can send.
+fn is_local_origin(value: &HeaderValue) -> bool {
+    value
+        .to_str()
+        .ok()
+        .and_then(|origin| {
+            origin
+                .strip_prefix("http://")
+                .or_else(|| origin.strip_prefix("https://"))
+        })
+        .and_then(parse_host)
+        .is_some_and(|origin| is_local_host(&origin.host))
+}
+
 pub(super) async fn reject_origin(request: Request, next: Next) -> Response {
-    let message = if request.headers().contains_key(axum::http::header::ORIGIN) {
-        Some("this server refuses requests that carry an Origin header")
+    let mut origins = request
+        .headers()
+        .get_all(axum::http::header::ORIGIN)
+        .iter()
+        .peekable();
+    let message = if origins.peek().is_some() {
+        (!origins.all(is_local_origin)).then_some(
+            "this server refuses an Origin header that names no local address or local name",
+        )
     } else if is_cross_site(&request) {
         Some(
             "this server refuses a browser request whose Sec-Fetch-Site is not same-origin or none",
@@ -79,12 +129,7 @@ pub(super) async fn require_host(
     let Some(host) = host else {
         return host_refusal("the Host header is missing or malformed", &request);
     };
-    let accepted = state
-        .allowed_hosts
-        .iter()
-        .filter_map(|allowed| parse_host(allowed))
-        .any(|allowed| host_matches(&host, &allowed));
-    if accepted {
+    if state.accepted_hosts.accept(&host) {
         next.run(request).await
     } else {
         host_refusal(
@@ -102,17 +147,12 @@ fn host_matches(request: &HostIdentity, allowed: &HostIdentity) -> bool {
         }
 }
 
-pub(super) fn allowed_hosts(bind: &str, configured: Option<&[String]>) -> Vec<String> {
-    if let Some(hosts) = configured
-        && !hosts.is_empty()
-    {
-        return hosts.to_vec();
-    }
+fn bind_hosts(bind: &str) -> [String; 3] {
     let host = bind_host(bind);
     if unspecified_bind(bind) {
-        tracing::warn!(
+        tracing::info!(
             bind = %bind,
-            "the bind address is unspecified and no allowed hosts are configured; requests will be rejected as host not allowed until OWNSERP_ALLOWED_HOSTS names the Host a client sends"
+            "clients reach this server by any local address or local name; a public host name needs OWNSERP_ALLOWED_HOSTS"
         );
     }
     let authority_host = if host.contains(':') {
@@ -120,19 +160,11 @@ pub(super) fn allowed_hosts(bind: &str, configured: Option<&[String]>) -> Vec<St
     } else {
         host.to_owned()
     };
-    let mut hosts = vec![
+    [
         authority_host.clone(),
         bind.to_owned(),
         format!("{authority_host}:443"),
-    ];
-    if bind_is_loopback(bind) {
-        for alias in ["localhost", "127.0.0.1", "[::1]"] {
-            if !hosts.iter().any(|entry| entry == alias) {
-                hosts.push(alias.to_owned());
-            }
-        }
-    }
-    hosts
+    ]
 }
 
 fn unspecified_bind(bind: &str) -> bool {
@@ -166,7 +198,7 @@ mod tests {
     async fn host_status(allowed: &str, uri: &str, host_header: Option<&str>) -> StatusCode {
         let scratch = ScratchDir::new("host-status");
         let mut state = state(&scratch, &[]);
-        state.allowed_hosts = Arc::new(vec![allowed.to_owned()]);
+        state.accepted_hosts = Arc::new(AcceptedHosts::new("", Some(&[allowed.to_owned()])));
         let mut builder = HttpRequest::builder().uri(uri);
         if let Some(host) = host_header {
             builder = builder.header(axum::http::header::HOST, host);
@@ -199,6 +231,40 @@ mod tests {
             .expect("request");
         let response = router.oneshot(request).await.expect("response");
         assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    }
+
+    #[tokio::test]
+    async fn a_local_origin_passes_and_any_other_is_refused() {
+        let router = Router::new()
+            .route("/probe", get(|| async { "ok" }))
+            .layer(middleware::from_fn(reject_origin));
+        for (origins, expected) in [
+            (&["http://localhost:3000"][..], StatusCode::OK),
+            (&["https://192.168.1.5"], StatusCode::OK),
+            (&["http://[::1]:3000"], StatusCode::OK),
+            (&["http://nas.lan:8080"], StatusCode::OK),
+            (&["https://evil.example"], StatusCode::FORBIDDEN),
+            (&["https://localhost.evil.example"], StatusCode::FORBIDDEN),
+            (&["null"], StatusCode::FORBIDDEN),
+            (
+                &["chrome-extension://abcdefghijklmnop"],
+                StatusCode::FORBIDDEN,
+            ),
+            (
+                &["http://localhost:3000", "https://evil.example"],
+                StatusCode::FORBIDDEN,
+            ),
+        ] {
+            let mut request = HttpRequest::builder()
+                .uri("/probe")
+                .header(SEC_FETCH_SITE, "cross-site");
+            for origin in origins {
+                request = request.header(axum::http::header::ORIGIN, *origin);
+            }
+            let request = request.body(Body::empty()).expect("request");
+            let response = router.clone().oneshot(request).await.expect("response");
+            assert_eq!(response.status(), expected, "{origins:?}");
+        }
     }
 
     #[tokio::test]
@@ -311,19 +377,58 @@ mod tests {
         );
     }
 
-    #[test]
-    fn a_loopback_bind_accepts_every_loopback_spelling() {
-        let hosts = allowed_hosts("127.0.0.1:8777", None);
-        assert!(hosts.iter().any(|host| host == "localhost"));
-        assert!(hosts.iter().any(|host| host == "127.0.0.1"));
-        assert!(hosts.iter().any(|host| host == "[::1]"));
+    fn accepts(bind: &str, configured: Option<&[String]>, host: &str) -> bool {
+        AcceptedHosts::new(bind, configured).accept(&parse_host(host).expect(host))
     }
 
     #[test]
-    fn an_ipv6_bind_formats_its_entries_with_brackets() {
-        let hosts = allowed_hosts("[::1]:8777", None);
-        assert!(hosts.iter().any(|host| host == "[::1]:443"));
-        assert!(!hosts.iter().any(|host| host == "::1:443"));
+    fn a_local_host_is_accepted_on_every_bind_with_nothing_set() {
+        for bind in ["127.0.0.1:8777", "0.0.0.0:8777", "[::]:8777"] {
+            for host in [
+                "localhost:8777",
+                "127.0.0.1:8777",
+                "[::1]:8777",
+                "192.168.1.5:8777",
+                "10.0.0.5",
+                "172.16.4.2:9000",
+                "169.254.1.1",
+                "100.64.0.1:8777",
+                "[fd00::1]:8777",
+                "[fe80::1]:8777",
+                "app.localhost",
+                "workstation:8777",
+                "nas.lan:8777",
+                "nas.local",
+                "nas.home.arpa",
+                "search.internal",
+            ] {
+                assert!(accepts(bind, None, host), "{bind} {host}");
+            }
+            for host in [
+                "evil.example",
+                "evil.example:8777",
+                "8.8.8.8:8777",
+                "192.168.1.5.evil.example",
+                "localhost.evil.example",
+            ] {
+                assert!(!accepts(bind, None, host), "{bind} {host}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_public_bind_address_accepts_its_own_name_and_a_set_list_is_exact() {
+        assert!(accepts(
+            "search.example.com:8777",
+            None,
+            "search.example.com:8777"
+        ));
+        assert!(accepts("203.0.113.7:8777", None, "203.0.113.7:443"));
+        assert!(accepts("[2001:db8::1]:8777", None, "[2001:db8::1]:443"));
+        let listed = ["search.example.com".to_owned()];
+        assert!(accepts("0.0.0.0:8777", Some(&listed), "search.example.com"));
+        assert!(!accepts("0.0.0.0:8777", Some(&listed), "192.168.1.5:8777"));
+        assert!(accepts("0.0.0.0:8777", Some(&[]), "192.168.1.5:8777"));
     }
 
     #[test]

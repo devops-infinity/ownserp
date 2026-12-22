@@ -377,8 +377,8 @@ mod tests {
                 &["ownserp passage-model sync"],
             ),
             (
-                "use that build, or run ownserp skill install --tool codex --force",
-                &["ownserp skill install --tool codex --force"],
+                "use that build, or run ownserp skill install --tool codex",
+                &["ownserp skill install --tool codex"],
             ),
             (
                 "create a replacement with ownserp token create, then run ownserp token revoke 1a2b3c4d",

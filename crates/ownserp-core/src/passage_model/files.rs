@@ -8,7 +8,7 @@ use crate::error::{Error, Result, code, io};
 use crate::file_safety::{create_private_dir, no_follow, open_regular_no_follow, sync_dir};
 use crate::stale_files::{is_temporary_of, remove_stale_files, temporary_name};
 
-const MODEL_REPOSITORY_URL: &str =
+pub(super) const MODEL_REPOSITORY_URL: &str =
     "https://huggingface.co/cross-encoder/ettin-reranker-32m-v1/resolve";
 pub(super) const MODEL_REVISION: &str = "b33e5ceb5110773ea9cf5e00c9bedc83a8c2afdd";
 pub(super) const REVISION_FILE: &str = "revision";
@@ -118,23 +118,6 @@ pub(super) fn remove_stale_temporaries(directory: &Path, files: &[ModelFile], no
         is_temporary_of(name, REVISION_FILE)
             || files.iter().any(|file| is_temporary_of(name, file.name))
     });
-}
-
-/// Downloads each pinned file that has no verified copy, tells `starting` first, and saves it only after its size and SHA-256 match.
-pub async fn sync_passage_model(
-    directory: &Path,
-    starting: impl Fn(&PassageModelFileReport),
-) -> Result<Vec<PassageModelFileReport>> {
-    let base_url = format!("{MODEL_REPOSITORY_URL}/{MODEL_REVISION}");
-    sync_files(
-        &download_client()?,
-        &base_url,
-        directory,
-        &MODEL_FILES,
-        MODEL_REVISION,
-        starting,
-    )
-    .await
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -281,7 +264,7 @@ const fn report(file: &ModelFile, needs_download: bool) -> PassageModelFileRepor
     }
 }
 
-fn download_client() -> Result<reqwest::Client> {
+pub(super) fn download_client() -> Result<reqwest::Client> {
     crate::client::outbound_client(
         Duration::from_secs(DOWNLOAD_TIMEOUT_SECS),
         Duration::from_secs(CONNECT_TIMEOUT_SECS),
@@ -302,7 +285,7 @@ pub(super) async fn sync_files(
     remove_stale_temporaries(directory, files, SystemTime::now());
     let mut reports = Vec::with_capacity(files.len());
     for file in files {
-        let needs_download = !holds_verified_copy(directory, file);
+        let needs_download = lacks_verified_copy(directory, file).await?;
         if needs_download {
             starting(&report(file, needs_download));
             let url = format!("{base_url}/{}", file.remote_path);
@@ -312,6 +295,14 @@ pub(super) async fn sync_files(
     }
     record_revision(directory, revision)?;
     Ok(reports)
+}
+
+// Hashing the largest file takes a while, so it never runs on a thread that serves requests.
+async fn lacks_verified_copy(directory: &Path, file: &ModelFile) -> Result<bool> {
+    let (directory, file) = (directory.to_path_buf(), *file);
+    tokio::task::spawn_blocking(move || !holds_verified_copy(&directory, &file))
+        .await
+        .map_err(|error| io("checking a passage model file")(std::io::Error::other(error)))
 }
 
 async fn download(

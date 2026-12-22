@@ -6,6 +6,30 @@ The minimum supported Rust version is 1.94. Raising it is recorded in this file 
 
 ## [Unreleased]
 
+## [6.0.0] - 2026-12-22
+
+`UPGRADING.md` holds the steps for each breaking change.
+
+### Added
+
+- `ownserp skill install --json` carries `realFile`, and each skill copy in `ownserp doctor --json` carries `realFile`.
+
+### Changed
+
+- **Breaking:** `ownserp skill install` always writes, and its `--force` flag is gone. A copy that you edited is replaced too, and its text is not kept. `--to auto` writes the same way for every client it finds. The `--json` outcomes `keptEdited` and `left` and the copy state `link` are gone.
+- **Breaking:** the skill install at the start of `ownserp serve` replaces a copy that was changed by hand too, and its text is not kept. An older build still leaves the copy of a newer build alone at startup, also when that copy was edited.
+- **Breaking:** the skill install follows a symbolic link at the file, the skill folder, the skills folder, or the client folder. The link stays, the write goes to the place it points to, and the output names the real path. With `--scope project`, a `SKILL.md` or a build record that is a link to a file outside the project becomes a regular file, and the file outside stays as it is.
+- **Breaking:** `scrape` and `lens` take a URL on a local address or name in place of refusing it, and the page reads of `research` try one. Serper reads from the internet, so when the read fails, or comes back empty, the answer says so and names `ownsearch fetch URL` as the next call. A failed call is booked like any other: at 0 credits when Serper refused it, and at its estimate when Serper may have billed it.
+- The HTTP server accepts every local address and local name as `Host` on `/mcp`, `/v1`, and `/metrics` with nothing to set, on every bind. A public host name still needs `OWNSERP_ALLOWED_HOSTS` or `allowed_hosts`, and a list that is set stays exact.
+- The HTTP server accepts an `Origin` header that names a local address or a local name. Any other origin is refused as before.
+- `ownserp mcp-config --url` and `scripts/smoke.sh` take plain `http://` for every local address and local name, such as `http://nas.lan:8777` or `http://nas:8777`, by the same rule as `Host`. A public host still needs `https://`.
+- A profile with a `version` other than 1 loads. Its known keys are used, and the unknown ones are named in one warning.
+- `batch` is on by default. `enable_batch = false` or `--no-batch` turns it off. Its description names the price of a run.
+- The memory cache is on by default and keeps an answer for 6 hours (`cache_ttl_secs = 21600`). A repeated search within that time costs 0 credits, and its `cost` says so. A call with `tbs` is always live, and `cache_ttl_secs = 0` turns the cache off.
+- The first `research` call that reads pages downloads the passage model in the background, and picks passages by word match until it is there. A failed download fails no call. `ownserp passage-model status` and `ownserp doctor` name a running and a failed download, and their JSON carries `download`.
+- No outgoing request names ownserp or its version. The user agent is `Mozilla/5.0`.
+- **Breaking:** in `ownserp-core`, `SkillCopy::Link` is gone, `inspect_skill_copy` follows links, and `is_edited` is true for every text that no build record vouches for. `is_local_host`, `linked_skill_file`, `skill_record_folders`, `Settings::profile_warning`, `PassageModelDownload`, `passage_model_download`, and `passage_model_download_is_unfinished` are new.
+
 ## [5.0.0] - 2026-12-22
 
 `UPGRADING.md` holds the steps for each breaking change.
@@ -825,7 +849,8 @@ The minimum supported Rust version is 1.94. Raising it is recorded in this file 
 - The workspace README in both packages, so crates.io renders it.
 - A registry manifest, a bundle manifest, and a Dockerfile.
 
-[Unreleased]: https://github.com/devops-infinity/ownserp/compare/v5.0.0...HEAD
+[Unreleased]: https://github.com/devops-infinity/ownserp/compare/v6.0.0...HEAD
+[6.0.0]: https://github.com/devops-infinity/ownserp/compare/v5.0.0...v6.0.0
 [5.0.0]: https://github.com/devops-infinity/ownserp/compare/v4.0.0...v5.0.0
 [4.0.0]: https://github.com/devops-infinity/ownserp/compare/v3.0.0...v4.0.0
 [3.0.0]: https://github.com/devops-infinity/ownserp/compare/v2.4.0...v3.0.0

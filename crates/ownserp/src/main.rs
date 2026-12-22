@@ -45,7 +45,9 @@ fn main() -> ExitCode {
         .global_args()
         .default_filter(invocation.is_server());
     logging::init_tracing(fallback);
-    exit_code(run(invocation))
+    let result = run(invocation);
+    passage_model::finish_download_alone();
+    exit_code(result)
 }
 
 fn exit_code(result: anyhow::Result<()>) -> ExitCode {

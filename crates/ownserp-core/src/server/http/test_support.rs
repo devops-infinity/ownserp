@@ -18,6 +18,7 @@ use tokio::sync::Semaphore;
 
 use super::auth::{Credentials, FailedAuth, NamedToken, require_bearer};
 use super::gate::assign_request_id;
+use super::hosts::AcceptedHosts;
 use super::metrics::HttpMetrics;
 use super::{
     Clock, HttpState, LogLimiter, MAX_CONCURRENT_REQUESTS, READINESS_LOG_SECS, Shared, build_app,
@@ -143,7 +144,7 @@ pub(super) fn state_with(scratch: &ScratchDir, credentials: Credentials) -> Http
         readiness_failure: None,
         readiness_log: Arc::new(LogLimiter::new(Duration::from_secs(READINESS_LOG_SECS))),
         draining: Arc::new(AtomicBool::new(false)),
-        allowed_hosts: Arc::new(vec!["localhost".to_owned()]),
+        accepted_hosts: Arc::new(AcceptedHosts::new("127.0.0.1:8777", None)),
         request_deadline: Duration::from_secs(30),
         body_deadline: Duration::from_secs(30),
         handler: OwnserpHandler::new(test_settings(scratch, &[], false)).expect("handler"),

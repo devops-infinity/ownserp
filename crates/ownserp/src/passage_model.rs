@@ -1,11 +1,13 @@
 use std::future::Future;
 use std::path::Path;
+use std::process::{Command, Stdio};
 
 use anyhow::Context;
 use clap::{Args, Subcommand};
 use ownserp_core::serde_json::{Value, json};
 use ownserp_core::{
-    PassageModelFileReport, PassageModelState, passage_model_directory, passage_model_plan,
+    PassageModelDownload, PassageModelFileReport, PassageModelState, passage_model_directory,
+    passage_model_download, passage_model_download_is_unfinished, passage_model_plan,
     passage_model_state, sync_passage_model,
 };
 
@@ -32,7 +34,7 @@ pub(crate) struct PassageModelArgs {
 pub(crate) enum PassageModelCommand {
     #[command(
         about = "Download the model",
-        long_about = "Download the passage model that research uses to pick passages: cross-encoder/ettin-reranker-32m-v1 (Apache-2.0), about 132 MB from huggingface.co at a pinned revision, into passage-model/ in the data folder. Each file is checked against its pinned size and SHA-256 before it replaces anything, and a file that does not match is refused and not saved. A file already saved and verified is kept. The server never downloads the model; without it, research picks passages by word match."
+        long_about = "Download the passage model that research uses to pick passages: cross-encoder/ettin-reranker-32m-v1 (Apache-2.0), about 132 MB from huggingface.co at a pinned revision, into passage-model/ in the data folder. Each file is checked against its pinned size and SHA-256 before it replaces anything, and a file that does not match is refused and not saved. A file already saved and verified is kept. The first research call that reads pages starts the same download in the background, and research picks passages by word match until it ends."
     )]
     Sync {
         #[arg(
@@ -60,8 +62,9 @@ pub(crate) fn run(args: PassageModelArgs) -> anyhow::Result<()> {
     let (reports, dry_run, json) = match args.command {
         PassageModelCommand::Status { json } => {
             let state = passage_model_state(&directory);
-            return print(json, &doctor_json(&state, &directory), |page| {
-                draw_status(page, &state, &directory);
+            let download = passage_model_download(&directory);
+            return print(json, &doctor_json(&state, &download, &directory), |page| {
+                draw_status(page, &state, &download, &directory);
             });
         }
         PassageModelCommand::Sync {
@@ -91,6 +94,27 @@ pub(crate) fn run(args: PassageModelArgs) -> anyhow::Result<()> {
     })
 }
 
+/// Hands a download that this process started and cannot finish to a process of its own, so a short command still installs the model.
+pub(crate) fn finish_download_alone() {
+    if !passage_model_download_is_unfinished() {
+        return;
+    }
+    let started = std::env::current_exe().and_then(|binary| {
+        let mut command = Command::new(binary);
+        command
+            .args(["passage-model", "sync", "--json"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        #[cfg(unix)]
+        std::os::unix::process::CommandExt::process_group(&mut command, 0);
+        command.spawn()
+    });
+    if let Err(error) = started {
+        tracing::warn!(%error, "the passage model download was cut off; the next research call starts it again");
+    }
+}
+
 fn size_text(byte_count: u64) -> String {
     if byte_count < BYTES_PER_MB {
         format!("{byte_count} bytes")
@@ -118,17 +142,48 @@ async fn until_stopped<T>(
     }
 }
 
-fn state_words(state: &PassageModelState) -> (&'static str, String) {
+fn state_detail(state: &PassageModelState, download: &PassageModelDownload) -> String {
     let detail = state.detail();
-    let words = match state.next_step() {
+    match download {
+        _ if *state == PassageModelState::Ready => detail,
+        PassageModelDownload::Running => format!("{detail}, and being downloaded now"),
+        PassageModelDownload::Failed { failed_at, reason } => {
+            format!("{detail}; the last download failed at {failed_at}: {reason}")
+        }
+        _ => detail,
+    }
+}
+
+const fn download_word(download: &PassageModelDownload) -> &'static str {
+    match download {
+        PassageModelDownload::Running => "running",
+        PassageModelDownload::Failed { .. } => "failed",
+        _ => "idle",
+    }
+}
+
+fn state_words(
+    state: &PassageModelState,
+    download: &PassageModelDownload,
+) -> (&'static str, String) {
+    let detail = state_detail(state, download);
+    let step = state
+        .next_step()
+        .filter(|_| *download != PassageModelDownload::Running);
+    let words = match step {
+        None if *state != PassageModelState::Ready => format!("{detail}; {WORD_MATCH_FALLBACK}"),
         None => detail,
         Some(step) => format!("{detail}; {WORD_MATCH_FALLBACK}; {step}"),
     };
     (state.name(), words)
 }
 
-pub(crate) fn doctor_section(state: &PassageModelState, directory: &Path) -> Section {
-    let status = if matches!(state, PassageModelState::Absent | PassageModelState::Ready) {
+pub(crate) fn doctor_section(
+    state: &PassageModelState,
+    download: &PassageModelDownload,
+    directory: &Path,
+) -> Section {
+    let status = if doctor_warning(state, download, directory).is_none() {
         Status::Ok
     } else {
         Status::Warning
@@ -138,7 +193,11 @@ pub(crate) fn doctor_section(state: &PassageModelState, directory: &Path) -> Sec
         checks: vec![Check {
             status,
             name: "model".to_owned(),
-            value: format!("{}, at {}", state.detail(), directory.display()),
+            value: format!(
+                "{}, at {}",
+                state_detail(state, download),
+                directory.display()
+            ),
         }],
         note: if *state == PassageModelState::Ready {
             String::new()
@@ -148,36 +207,59 @@ pub(crate) fn doctor_section(state: &PassageModelState, directory: &Path) -> Sec
     }
 }
 
-pub(crate) fn doctor_json(state: &PassageModelState, directory: &Path) -> Value {
-    let (state_name, detail) = state_words(state);
+pub(crate) fn doctor_json(
+    state: &PassageModelState,
+    download: &PassageModelDownload,
+    directory: &Path,
+) -> Value {
+    let (state_name, detail) = state_words(state, download);
     json!({
         "state": state_name,
+        "download": download_word(download),
         "detail": detail,
         "folder": directory.display().to_string(),
     })
 }
 
-pub(crate) fn doctor_warning(state: &PassageModelState, directory: &Path) -> Option<String> {
-    let is_fault = !matches!(state, PassageModelState::Absent | PassageModelState::Ready);
+pub(crate) fn doctor_warning(
+    state: &PassageModelState,
+    download: &PassageModelDownload,
+    directory: &Path,
+) -> Option<String> {
+    let is_fault = match (state, download) {
+        (PassageModelState::Ready, _) | (_, PassageModelDownload::Running) => false,
+        (PassageModelState::Absent, download) => {
+            matches!(download, PassageModelDownload::Failed { .. })
+        }
+        _ => true,
+    };
     let step = state.next_step().filter(|_| is_fault)?;
     Some(format!(
         "the passage model at {} is {}, so {WORD_MATCH_FALLBACK}; {step}",
         directory.display(),
-        state.detail()
+        state_detail(state, download)
     ))
 }
 
-fn draw_status(page: &mut Page, state: &PassageModelState, directory: &Path) {
+fn draw_status(
+    page: &mut Page,
+    state: &PassageModelState,
+    download: &PassageModelDownload,
+    directory: &Path,
+) {
     let mut rows = vec![
         Row::new("Model", MODEL_NAME),
-        Row::new("State", &state.detail()),
+        Row::new("State", &state_detail(state, download)),
         Row::path("Folder", directory),
     ];
     if *state != PassageModelState::Ready {
         rows.push(Row::new("Without it", &format!("{WORD_MATCH_FALLBACK}.")));
     }
     page.record(&[("", rows)]);
-    if let Some(step) = state.next_step() {
+    let step = state
+        .next_step()
+        .filter(|_| *download != PassageModelDownload::Running);
+    if let Some(step) = step {
         page.blank();
         page.sentence(&crate::output::as_sentence(&step));
         for command in commands_in(&step) {
@@ -245,6 +327,8 @@ mod tests {
     use super::*;
     use crate::output::fixtures::{at_both_widths, drawn};
 
+    const IDLE: PassageModelDownload = PassageModelDownload::Idle;
+
     fn report(name: &'static str, needs_download: bool) -> PassageModelFileReport {
         let mut report = PassageModelFileReport::default();
         report.name = name;
@@ -266,7 +350,7 @@ mod tests {
         let shown = [
             at_both_widths(|page| draw_files(page, &reports, folder, false)),
             at_both_widths(|page| draw_files(page, &reports, folder, true)),
-            at_both_widths(|page| draw_status(page, &PassageModelState::Absent, folder)),
+            at_both_widths(|page| draw_status(page, &PassageModelState::Absent, &IDLE, folder)),
         ];
         insta::assert_snapshot!("passage-model", shown.join("\n"));
         let document = files_json(&reports, folder, true);
@@ -295,7 +379,8 @@ mod tests {
     #[test]
     fn a_model_that_cannot_load_or_is_outdated_warns_with_its_own_step() {
         let folder = Path::new("/data/passage-model");
-        let outdated = doctor_warning(&PassageModelState::Outdated, folder).expect("outdated");
+        let outdated =
+            doctor_warning(&PassageModelState::Outdated, &IDLE, folder).expect("outdated");
         assert!(outdated.contains("older pinned revision"), "{outdated}");
         assert!(
             outdated.contains("ownserp passage-model sync"),
@@ -304,14 +389,14 @@ mod tests {
         let unloadable = PassageModelState::Unloadable {
             reason: "the network cannot be loaded".to_owned(),
         };
-        let warning = doctor_warning(&unloadable, folder).expect("unloadable");
+        let warning = doctor_warning(&unloadable, &IDLE, folder).expect("unloadable");
         assert!(warning.contains("verified but cannot load"), "{warning}");
         assert!(
             warning.contains("https://github.com/devops-infinity/ownserp/issues"),
             "{warning}"
         );
         assert!(!warning.contains("passage-model sync"), "{warning}");
-        let (name, detail) = state_words(&unloadable);
+        let (name, detail) = state_words(&unloadable, &IDLE);
         assert_eq!(name, "cannotLoad");
         assert!(detail.contains(ownserp_core::VERSION), "{detail}");
     }
@@ -319,15 +404,21 @@ mod tests {
     #[test]
     fn doctor_warns_only_about_an_incomplete_or_damaged_model() {
         let folder = Path::new("/data/passage-model");
-        assert_eq!(doctor_warning(&PassageModelState::Ready, folder), None);
-        assert_eq!(doctor_warning(&PassageModelState::Absent, folder), None);
-        let partial = doctor_warning(&PassageModelState::Partial, folder).expect("partial");
+        assert_eq!(
+            doctor_warning(&PassageModelState::Ready, &IDLE, folder),
+            None
+        );
+        assert_eq!(
+            doctor_warning(&PassageModelState::Absent, &IDLE, folder),
+            None
+        );
+        let partial = doctor_warning(&PassageModelState::Partial, &IDLE, folder).expect("partial");
         assert!(partial.contains("incomplete"), "{partial}");
         assert!(partial.contains("ownserp passage-model sync"), "{partial}");
         let damaged = PassageModelState::Damaged {
             reason: "model.onnx does not match its pinned SHA-256".to_owned(),
         };
-        let damaged = doctor_warning(&damaged, folder).expect("damaged");
+        let damaged = doctor_warning(&damaged, &IDLE, folder).expect("damaged");
         assert!(damaged.contains("pinned SHA-256"), "{damaged}");
     }
 
@@ -343,17 +434,17 @@ mod tests {
             (PassageModelState::Partial, "incomplete"),
             (damaged, "damaged"),
         ] {
-            let (state_name, detail) = state_words(&state);
+            let (state_name, detail) = state_words(&state, &IDLE);
             assert_eq!(state_name, name);
             assert_eq!(
                 detail.contains("word match"),
                 state != PassageModelState::Ready,
                 "{detail}"
             );
-            let document = doctor_json(&state, folder);
+            let document = doctor_json(&state, &IDLE, folder);
             assert_eq!(document["state"], name);
             assert_eq!(document["folder"], "/data/passage-model");
-            let section = doctor_section(&state, folder);
+            let section = doctor_section(&state, &IDLE, folder);
             assert!(
                 section.checks[0]
                     .value
@@ -367,7 +458,7 @@ mod tests {
             );
         }
         let status = drawn(None, |page| {
-            draw_status(page, &PassageModelState::Absent, folder);
+            draw_status(page, &PassageModelState::Absent, &IDLE, folder);
         });
         assert!(status.contains("ettin-reranker-32m-v1"), "{status}");
         assert!(

@@ -412,6 +412,118 @@ async fn a_sync_saves_verified_files_once_and_refuses_a_file_whose_sha256_does_n
     assert_eq!(recorded, "pinned");
 }
 
+fn install_source(server: &MockServer) -> install::Source {
+    install::Source {
+        client: files::download_client().expect("client"),
+        base_url: server.uri(),
+        files: vec![pinned_file("good", b"weights")],
+        revision: "pinned",
+    }
+}
+
+async fn slow_model_server(status: u16) -> MockServer {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .respond_with(
+            ResponseTemplate::new(status)
+                .set_body_string("weights")
+                .set_delay(Duration::from_millis(200)),
+        )
+        .mount(&server)
+        .await;
+    server
+}
+
+async fn until_download_ends(directory: &Path) -> PassageModelDownload {
+    for _ in 0..200 {
+        let state = passage_model_download(directory);
+        if state != PassageModelDownload::Running {
+            return state;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    panic!("the download did not end");
+}
+
+#[tokio::test]
+async fn a_missing_model_is_downloaded_once_in_the_background() {
+    let server = slow_model_server(200).await;
+    let scratch = ScratchDir::new("passage-background");
+    let directory = scratch.join(PASSAGE_MODEL_DIRECTORY);
+    assert_eq!(
+        passage_model_download(&directory),
+        PassageModelDownload::Idle
+    );
+    for _ in 0..3 {
+        let told = install::start(install_source(&server), directory.clone());
+        assert_eq!(told, Fallback::Downloading, "the call goes on at once");
+        assert_eq!(
+            passage_model_download(&directory),
+            PassageModelDownload::Running
+        );
+    }
+    assert_eq!(
+        until_download_ends(&directory).await,
+        PassageModelDownload::Idle
+    );
+    assert_eq!(
+        std::fs::read(directory.join("good")).expect("saved"),
+        b"weights"
+    );
+    let sent = server.received_requests().await.expect("recording");
+    assert_eq!(sent.len(), 1, "three calls share one download");
+    crate::test_upstream::assert_requests_name_no_tool(&server).await;
+}
+
+#[tokio::test]
+async fn a_failed_download_is_told_and_not_tried_again_at_once() {
+    let server = slow_model_server(503).await;
+    let scratch = ScratchDir::new("passage-background-failure");
+    let directory = scratch.join(PASSAGE_MODEL_DIRECTORY);
+    install::start(install_source(&server), directory.clone());
+    let state = until_download_ends(&directory).await;
+    assert!(
+        matches!(&state, PassageModelDownload::Failed { reason, .. } if reason.contains("HTTP 503")),
+        "{state:?}"
+    );
+    let told = install::start(install_source(&server), directory.clone());
+    assert!(
+        matches!(&told, Fallback::DownloadFailed(reason) if reason.contains("HTTP 503")),
+        "{told:?}"
+    );
+    assert_eq!(server.received_requests().await.expect("sent").len(), 1);
+    std::fs::write(
+        directory.join("last-failure"),
+        "2026-01-01T00:00:00Z\nan old failure",
+    )
+    .expect("an old failure");
+    let retried = install::start(install_source(&server), directory.clone());
+    assert_eq!(retried, Fallback::Downloading);
+    until_download_ends(&directory).await;
+    assert_eq!(server.received_requests().await.expect("sent").len(), 2);
+}
+
+#[tokio::test]
+async fn only_a_missing_or_broken_model_starts_a_download() {
+    for fallback in [
+        Fallback::Cancelled,
+        Fallback::BudgetSpent(Duration::from_secs(1)),
+        Fallback::Model(PassageModelState::Unloadable {
+            reason: "x".to_owned(),
+        }),
+    ] {
+        let scratch = ScratchDir::new("passage-no-download");
+        let directory = scratch.join(PASSAGE_MODEL_DIRECTORY);
+        assert_eq!(
+            repaired(fallback.clone(), Some(directory.clone())),
+            fallback
+        );
+        assert!(!directory.exists());
+    }
+    let absent = Fallback::Model(PassageModelState::Absent);
+    assert_eq!(repaired(absent.clone(), None), absent);
+}
+
 #[tokio::test]
 async fn an_absent_or_broken_model_does_not_run_and_names_the_reason() {
     let budget = Duration::from_secs(30);

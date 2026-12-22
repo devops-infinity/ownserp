@@ -10,9 +10,9 @@ How to run the server, what each HTTP route does, the limits it holds, the comma
 ownserp serve
 ```
 
-An MCP client starts this command and talks over standard input and output. `ownserp mcp-config --client <client>` prints the entry for the client's config file. Stdio needs no token and has no rate limit.
+An MCP client starts this command and talks over standard input and output. `ownserp mcp-config --client <client>` prints the entry for the client's config file, and `--url <URL>` prints the entry for a running HTTP server: plain `http://` works with every local address and local name, and a public host needs `https://`. Stdio needs no token and has no rate limit.
 
-Before it serves, over stdio or HTTP, `ownserp serve` writes the built-in agent skill into the skills folder of each client it finds under the home folder. It keeps a copy that you changed, with a warning, and it writes nothing through a symbolic link, whether the link is the file, the skill folder, the skills folder, or the client folder. `ownserp doctor` names the command that replaces a kept copy. `ownserp skill auto-install off` turns the install off.
+Before it serves, over stdio or HTTP, `ownserp serve` writes the built-in agent skill into the skills folder of each client it finds under the home folder. A copy that differs is replaced, also one that you edited, and the old text is not kept. A symbolic link stays, and the skill lands in the file or folder it points to. An older build never replaces the copy of a newer one at startup, while `ownserp skill install` always writes the copy of the build that runs it. `ownserp skill auto-install off` turns the install off.
 
 When the client closes the input, calls without a `runOnceKey` are cancelled, and the process waits for calls with one up to their own deadlines, 5 minutes at most, so their answers are stored. A stop signal ends that wait and cancels them.
 
@@ -55,7 +55,7 @@ The probes need no token:
 - `GET /startupz`: answers the same.
 - `GET /readyz`: answers `200 ready`, or `503` with the code that blocks readiness. See Probes.
 
-Every other route needs a bearer token and a `Host` header on the allowed list, and refuses a request that carries an `Origin` header, as a browser sends:
+Every other route needs a bearer token and a `Host` header the server accepts. With no `allowed_hosts` list, that is the bind address and every local address and name: loopback, private, link-local, and 100.64.0.0/10 addresses, names without a dot, and names under `.localhost`, `.local`, `.lan`, `.home`, `.home.arpa`, `.internal`, `.corp`, and `.localdomain`. So a client on the same network reaches `http://192.168.1.5:8777/mcp` with nothing to set. A request with an `Origin` header, as a browser sends, passes when that origin is local too, and is refused from any public web page:
 
 - `POST /mcp`: the MCP endpoint. Every path outside the probes, `/metrics`, and `/v1` reaches it too.
 - `GET /metrics`: the counters listed under Metrics.
@@ -186,7 +186,7 @@ The image is `ghcr.io/devops-infinity/ownserp`. It runs `ownserp serve --http` a
 
 `/var/lib/ownserp` is a volume that holds the ledger, its key, and the token store. Mount a named volume there, or they are lost with the container. A health check reads `/readyz` every 30 seconds.
 
-Every HTTP server needs a bearer token. This bind reaches beyond the container, so it also needs an allowed host list and the `session_budget_credits` profile key. Keep the profile on the data volume and name it with `OWNSERP_PROFILE`:
+Every HTTP server needs a bearer token. This bind reaches beyond the container, so it also needs the `session_budget_credits` profile key. Keep the profile on the data volume and name it with `OWNSERP_PROFILE`:
 
 ```sh
 docker volume create ownserp-data
@@ -199,7 +199,6 @@ docker run -d --name ownserp --stop-timeout 30 \
   -p 127.0.0.1:8777:8777 \
   -v ownserp-data:/var/lib/ownserp \
   -e SERPER_API_KEY \
-  -e OWNSERP_ALLOWED_HOSTS=localhost,127.0.0.1 \
   -e OWNSERP_PROFILE=/var/lib/ownserp/profile.toml \
   ghcr.io/devops-infinity/ownserp:latest
 ```
@@ -208,7 +207,7 @@ docker run -d --name ownserp --stop-timeout 30 \
 - Set `SERPER_API_KEY` in your shell first, so the key stays out of your shell history.
 - Manage tokens while the server runs with `docker exec ownserp ownserp token list`, and the same for `create`, `revoke`, and `remove`.
 - The profile must belong to uid 10001 or root and must not be writable by its group or by other users, or the server refuses to start.
-- Publish the port on loopback, as above, or on a private address, such as `-p 10.0.0.5:8777:8777` with `OWNSERP_ALLOWED_HOSTS=10.0.0.5:8777`.
+- Publish the port on loopback, as above, or on a private address, such as `-p 10.0.0.5:8777:8777`. Clients that call it by a public host name need that name in `OWNSERP_ALLOWED_HOSTS`.
 
 ## Check a deployment
 
@@ -217,7 +216,7 @@ OWNSERP_BEARER_TOKEN="$(ownserp token create smoke --expires-in-days 1)" scripts
 ownserp token remove smoke --yes
 ```
 
-`scripts/smoke.sh` probes a running server and starts none. It checks the probes, `/metrics`, the MCP handshake and `tools/list`, `/v1/tools`, `/v1/usage`, `/v1/openapi.json`, `/v1/capabilities`, `/v1/skill`, a call to `/v1/status`, and that `/v1/tasks/<random id>` answers `404` with `ownserp.bad_request`. It sends a token over plain HTTP only to a loopback host or a private IP address. It exits `0` when every check passes and `1` when one fails, when the base URL is not valid, or when no token is set.
+`scripts/smoke.sh` probes a running server and starts none. It checks the probes, `/metrics`, the MCP handshake and `tools/list`, `/v1/tools`, `/v1/usage`, `/v1/openapi.json`, `/v1/capabilities`, `/v1/skill`, a call to `/v1/status`, and that `/v1/tasks/<random id>` answers `404` with `ownserp.bad_request`. It sends a token over plain HTTP to every local address and local name, as listed above for `Host`, and to a public host only over `https://`. It exits `0` when every check passes and `1` when one fails, when the base URL is not valid, or when no token is set.
 
 ## Score search quality
 
@@ -251,11 +250,11 @@ When the call of any case fails, the command exits with the code of the first on
 
 ## The passage model
 
-`research` ranks the passages of each page it reads with a local model that runs on the CPU. The server never downloads it:
+`research` ranks the passages of each page it reads with a local model that runs on the CPU. The first `research` call that reads pages downloads it in the background, about 132 MB from huggingface.co, and answers by word match until the model is there. A failed download fails no call, and a later `research` tries again after 10 minutes. One download serves every ownserp process on the machine, and a process that ends early hands it to one of its own that goes on. To download it ahead of time, or to see what happened:
 
 ```sh
 ownserp passage-model sync
 ownserp passage-model status
 ```
 
-`sync` downloads the model files and checks each one against its pinned size and SHA-256 before it saves it. It names each file on standard error before it downloads it. `--dry-run` lists the files and downloads nothing, and `--json` prints the list as JSON. Without the model, `research` picks passages by word match and adds a `passages_by_words` note.
+`status` and `ownserp doctor` name a download that runs now and the last one that failed. `sync` downloads the model files and checks each one against its pinned size and SHA-256 before it saves it. It names each file on standard error before it downloads it. `--dry-run` lists the files and downloads nothing, and `--json` prints the list as JSON. Without the model, `research` picks passages by word match and adds a `passages_by_words` note.

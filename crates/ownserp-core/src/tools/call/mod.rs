@@ -176,6 +176,11 @@ pub(crate) fn error_body(
             ),
         );
     }
+    let local =
+        specs::find(tool_name).and_then(|spec| recovery::failed_local_read(spec, given, error));
+    if let Some(advice) = local {
+        recovery::advise_local_read(&mut body, &advice, error);
+    }
     body
 }
 
@@ -470,6 +475,79 @@ mod tests {
         (context, scratch)
     }
 
+    async fn refusing_upstream(status: u16) -> wiremock::MockServer {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("POST"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(status)
+                    .set_body_json(serde_json::json!({"message": "could not read the url"})),
+            )
+            .mount(&server)
+            .await;
+        server
+    }
+
+    #[tokio::test]
+    async fn a_failed_read_of_a_local_address_names_the_tool_that_can_read_it() {
+        for (status, is_billed) in [(400, false), (403, false), (500, false), (502, true)] {
+            let server = refusing_upstream(status).await;
+            let (context, _scratch) =
+                keyed_context(&format!("local-read-{status}"), &server.uri(), 0);
+            for tool in ["scrape", "lens"] {
+                let arguments = serde_json::json!({"url": "http://192.168.1.5:3000/a"});
+                let cancellation = CancellationToken::new();
+                let result = call(&context, tool, arguments.as_object(), &cancellation).await;
+                let body = result.structured_content.expect("an error body");
+                let case = format!("{tool} {status}: {body}");
+                assert_eq!(result.is_error, Some(true), "{case}");
+                assert_eq!(body["upstreamStatus"], status, "{case}");
+                let remedy = body["remedy"].as_str().expect("remedy");
+                assert!(
+                    remedy.starts_with(
+                        "Serper reads from the internet, so it cannot reach the local address 192.168.1.5; read it from your own machine with `ownsearch fetch http://192.168.1.5:3000/a`."
+                    ),
+                    "{case}"
+                );
+                assert_eq!(remedy.contains("API key"), status == 403, "{case}");
+                assert_eq!(body["isRetryable"], false, "{case}");
+                assert_eq!(body["mayBeBilled"], is_billed, "{case}");
+                let next: Vec<&str> = body["nextCalls"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|call| call["tool"].as_str())
+                    .collect();
+                assert_eq!(
+                    next,
+                    if is_billed { vec!["usage"] } else { vec![] },
+                    "{case}"
+                );
+            }
+            let sent = server.received_requests().await.expect("recording");
+            assert_eq!(sent.len(), 2, "both local reads were sent to Serper");
+            let totals = context.ledger.totals().expect("totals");
+            assert_eq!(totals.credits, if is_billed { 13 } else { 0 }, "{status}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_failed_public_read_and_a_rate_limit_keep_their_own_remedy() {
+        for (status, url) in [
+            (500, "https://example.org/a"),
+            (429, "http://192.168.1.5:3000/a"),
+        ] {
+            let server = refusing_upstream(status).await;
+            let (context, _scratch) =
+                keyed_context(&format!("own-remedy-{status}"), &server.uri(), 0);
+            let arguments = serde_json::json!({"url": url});
+            let cancellation = CancellationToken::new();
+            let result = call(&context, "scrape", arguments.as_object(), &cancellation).await;
+            let body = result.structured_content.expect("an error body");
+            assert!(!body.to_string().contains("ownsearch"), "{body}");
+            assert_eq!(body["isRetryable"], true, "{body}");
+        }
+    }
+
     async fn slow_upstream(status: u16) -> wiremock::MockServer {
         delayed_search_upstream(std::time::Duration::from_millis(300), status).await
     }
@@ -534,6 +612,35 @@ mod tests {
                     "a disabled cache must stay empty"
                 );
             }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_repeated_search_is_free_with_nothing_set_and_tbs_asks_for_a_live_answer() {
+        let server = delayed_search_upstream(std::time::Duration::ZERO, 200).await;
+        let scratch = ScratchDir::new("cache-default");
+        let settings = settings_in(&scratch, &[("SERPER_API_KEY", "test-key")], |overrides| {
+            crate::config::Overrides {
+                cache_ttl_secs: None,
+                ..overrides
+            }
+        });
+        assert_eq!(settings.cache_ttl_secs(), 21_600);
+        let context = ToolContext::with_base_url(settings, &server.uri()).expect("context");
+        let cancellation = CancellationToken::new();
+        let live = serde_json::json!({"q": "same words", "tbs": "all"});
+        let live = live.as_object().expect("object");
+        for (arguments, is_cached) in [
+            (&same_words(), false),
+            (&same_words(), true),
+            (live, false),
+            (live, false),
+        ] {
+            let result = call(&context, "search", Some(arguments), &cancellation).await;
+            assert_eq!(served_from_cache(&result), is_cached, "{arguments:?}");
+            let body = result.structured_content.expect("body");
+            let credits = u64::from(!is_cached);
+            assert_eq!(body["cost"]["credits"], credits, "{body}");
         }
     }
 

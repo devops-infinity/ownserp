@@ -51,8 +51,8 @@ State:       not installed
 Folder:      /data/passage-model
 Without it:  research picks passages by word match.
 
-Run ownserp passage-model sync on the server to install the passage model, then
-call research again.
+Run ownserp passage-model sync to download it now; the next research call that
+reads pages also downloads it by itself.
   ownserp passage-model sync
 
 ===== 40 columns =====
@@ -63,7 +63,8 @@ Folder:      /data/passage-model
 Without it:  research picks passages by
              word match.
 
-Run ownserp passage-model sync on the
-server to install the passage model,
-then call research again.
+Run ownserp passage-model sync to
+download it now; the next research call
+that reads pages also downloads it by
+itself.
   ownserp passage-model sync

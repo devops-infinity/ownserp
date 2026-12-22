@@ -79,7 +79,7 @@ Usage: ownserp serve [OPTIONS]
 Examples:
   ownserp serve
   ownserp serve --http
-  ownserp serve --http --bind 127.0.0.1:9000 --enable-batch
+  ownserp serve --http --bind 127.0.0.1:9000 --no-batch
   ownserp serve --allowed-tools search,scrape,usage
 
 Transport:
