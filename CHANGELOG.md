@@ -6,6 +6,10 @@ The minimum supported Rust version is 1.94. Raising it is recorded in this file 
 
 ## [Unreleased]
 
+## [5.0.0] - 2026-12-22
+
+`UPGRADING.md` holds the steps for each breaking change.
+
 ### Added
 
 - Every tool command prints a page to read on a terminal: numbered search results with each address on its own line, lists for places, shopping, reviews, locations, and suggestions, the text of a scraped page, and the verdict, sources, coverage, and next command of a research run. A pipe gets the same JSON as before, and `--json` gives it on a terminal.
@@ -51,7 +55,7 @@ The minimum supported Rust version is 1.94. Raising it is recorded in this file 
 - The warning about older ownserp processes names `scripts/install.sh` only for an install that came from it, and cleans the process arguments it prints.
 - `scrape` and `lens` refuse 100.64.0.0/10, all of 0.0.0.0/8, host names without a dot, and names under `.lan`, `.corp`, `.home`, and `.localdomain` before any credit is spent.
 - A keyed call no longer holds up the other calls of a stdio server while it waits for the run-once lock.
-- `SECURITY.md` names 4.0.x as the supported release line.
+- `SECURITY.md` names 5.0.x as the supported release line.
 - `scripts/release.sh tag` refuses a version whose tag is on origin and missing from the local clone, and stops when origin cannot be asked.
 
 ## [4.0.0] - 2026-12-12
@@ -821,7 +825,8 @@ The minimum supported Rust version is 1.94. Raising it is recorded in this file 
 - The workspace README in both packages, so crates.io renders it.
 - A registry manifest, a bundle manifest, and a Dockerfile.
 
-[Unreleased]: https://github.com/devops-infinity/ownserp/compare/v4.0.0...HEAD
+[Unreleased]: https://github.com/devops-infinity/ownserp/compare/v5.0.0...HEAD
+[5.0.0]: https://github.com/devops-infinity/ownserp/compare/v4.0.0...v5.0.0
 [4.0.0]: https://github.com/devops-infinity/ownserp/compare/v3.0.0...v4.0.0
 [3.0.0]: https://github.com/devops-infinity/ownserp/compare/v2.4.0...v3.0.0
 [2.4.0]: https://github.com/devops-infinity/ownserp/compare/v2.3.0...v2.4.0

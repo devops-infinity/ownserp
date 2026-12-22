@@ -1,6 +1,6 @@
 # Upgrading OwnSERP
 
-This page holds the steps to move from 4.0.0 to the next release. `CHANGELOG.md` lists every change, including the ones that need no step.
+This page holds the steps to move from 4.0.0 to 5.0.0. `CHANGELOG.md` lists every change, including the ones that need no step.
 
 On 3.x? Follow the [UPGRADING.md of the v4.0.0 release](https://github.com/devops-infinity/ownserp/blob/v4.0.0/UPGRADING.md) first, then come back here.
 
