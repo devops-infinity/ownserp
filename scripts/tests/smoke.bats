@@ -120,7 +120,7 @@ PYSERVER
 	[[ "$output" == *"first 400 bytes"* ]]
 	[[ "$output" == *"POST to /v1/status"* ]]
 	[[ "$output" == *"ownserp.upstream_failed"* ]]
-	[[ "$output" == *"only to a loopback host or a private IP"* ]]
+	[[ "$output" == *"over plain http to every local address and local name"* ]]
 	[[ "$output" == *"/v1/tasks/<random id>"* ]]
 	[[ "$output" == *"exits 2 before it probes anything"* ]]
 	[[ "$output" == *"Exit codes:"* ]]
@@ -162,7 +162,7 @@ CURL
 	chmod +x "$BATS_TEST_TMPDIR/fake/curl"
 }
 
-@test "smoke sends a token over plain http to a loopback host or a private IP literal" {
+@test "smoke sends a token over plain http to every local address and local name" {
 	fake_unreachable_curl
 	local url
 	for url in http://127.0.0.1:8777 http://localhost:8777 "http://[::1]:8777" \
@@ -170,7 +170,10 @@ CURL
 		http://172.16.0.1 http://172.31.255.254:8777 http://169.254.1.1 \
 		"http://[fd00::1]:8777" "http://[FD00::1]" "http://[fc00::1]" "http://[fe80::1]:8777" \
 		"http://[febf::1]" "http://[fdff:ffff:ffff:ffff:ffff:ffff:ffff:ffff]" "http://[fd00:0:0:0:0:0:0:1]" \
-		"http://[fd00:1:2:3:4:5:6::]" https://search.example.test; do
+		"http://[fd00:1:2:3:4:5:6::]" "http://[::ffff:10.0.0.1]" "http://[fd00::10.0.0.1]" \
+		http://127.0.0.2:8777 http://100.64.0.1:8777 http://192.168.1.5:8777 http://nas.lan:8777 http://NAS.LAN \
+		http://nas:8777 http://app.localhost:3000 http://localhost.localdomain:8777 http://ownserp.local:8777 \
+		http://ownserp.internal:8777 http://ownserp.home.arpa https://search.example.test; do
 		PATH="$BATS_TEST_TMPDIR/fake:$PATH" OWNSERP_BEARER_TOKENS=smoke:secret run "$REPO/scripts/tasks/smoke.sh" "$url"
 		[ "$status" -eq 1 ]
 		[[ "$output" != *"refusing to send a bearer token"* ]]
@@ -178,21 +181,21 @@ CURL
 	done
 }
 
-@test "smoke refuses a token over plain http to a public, hostname, or malformed literal" {
+@test "smoke refuses a token over plain http to a public host or a malformed one" {
 	fake_unreachable_curl
 	local url
 	for url in http://172.32.0.1 http://172.15.255.255 http://192.169.1.2 http://11.0.0.1 http://8.8.8.8 \
-		http://0.0.0.0:8777 http://example.com http://10.0.0.1.evil.com http://0x0a000001 http://010.0.0.1 \
+		http://0.0.0.0:8777 http://example.com http://10.0.0.1.evil.com http://0x08080808 http://134744072 http://010.0.0.1 \
 		http://10.0.0.01 http://10.1 http://10.0.0.256 http://10.0.0.5:8777:1 http://10.0.0.5: \
-		http://10.0.0.5:123456 http://10.0.0.5:80a http://localhost.localdomain:8777 http://ownserp.local:8777 \
-		http://ownserp.internal:8777 "http://[2001:db8::1]" "http://[::ffff:10.0.0.1]" "http://[fd00::10.0.0.1]" \
+		http://10.0.0.5:123456 http://10.0.0.5:80a http://nas.lan:80a http://nas.lan.example.com \
+		'http://nas\.example.com' http://example。com "http://[nas.lan]" "http://[2001:db8::1]" "http://[::ffff:8.8.8.8]" \
 		"http://[fe80::1%25en0]:8777" "http://[fe80::1%en0]" "http://[0fd00::1]" "http://[fd00::1" \
 		"http://[fd00::1]evil.com" "http://[::1]evil.com" "http://[fec0::1]" "http://[fd00:::1]" \
 		"http://[fd00::1::2]" "http://[:fd00::1]" "http://[fd00::1:]" "http://[fd00:1:2:3:4:5:6:7:8]" \
 		"http://[fd00:1:2:3:4:5:6:7::]" "http://[::]"; do
 		PATH="$BATS_TEST_TMPDIR/fake:$PATH" OWNSERP_BEARER_TOKENS=smoke:secret run "$REPO/scripts/tasks/smoke.sh" "$url"
 		[ "$status" -eq 1 ]
-		[[ "$output" == *"refusing to send a bearer token over plain http to $url; use https://, a loopback address, or a private IP literal"* ]]
+		[[ "$output" == *"refusing to send a bearer token over plain http to $url; use https://, or a local address or a local name"* ]]
 	done
 }
 

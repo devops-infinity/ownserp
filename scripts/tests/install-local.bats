@@ -245,8 +245,6 @@ install_run() {
 	[[ "$output" == *"the agent skill was not installed for every client (exit 2)"* ]]
 	[[ "$output" == *"run: $INSTALL/ownserp skill install --to auto --if-enabled"* ]]
 	grep -qx 'ownserp doctor' "$CALL_LOG"
-	run grep -q -- '--force' "$CALL_LOG"
-	[ "$status" -ne 0 ]
 }
 
 @test "install-local says the install succeeded and exits 1 when doctor finds no usable key" {

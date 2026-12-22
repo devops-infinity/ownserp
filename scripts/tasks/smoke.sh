@@ -25,10 +25,10 @@ The server requires a bearer token on every route but the health routes, so
 the script exits 2 before it probes anything when none of the token settings
 below is set.
 
-A bearer token goes over plain http only to a loopback host or a private IP
-literal (10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 169.254.0.0/16, fc00::/7,
-fe80::/10); every other host needs https. A hostname other than localhost
-needs https too, because a name can resolve anywhere. Proxy settings and
+A bearer token goes over plain http to every local address and local name:
+loopback, private, link-local, and 100.64.0.0/10 addresses, names without a
+dot, and names under .localhost, .local, .lan, .home, .home.arpa, .internal,
+.corp, and .localdomain. A public host needs https. Proxy settings and
 ~/.curlrc are ignored, redirects are not followed, and the token is handed to
 curl through a file descriptor, never on its command line.
 
@@ -80,64 +80,47 @@ PROTOCOL_VERSION="${OWNSERP_PROTOCOL_VERSION:-2025-11-25}"
 require_tool curl "install curl to run the smoke test"
 require_tool python3 "install python3 to run the smoke test"
 
-is_private_ipv4() {
-	local octet='(0|[1-9][0-9]{0,2})'
-	[[ "$1" =~ ^$octet\.$octet\.$octet\.$octet$ ]] || return 1
-	local first="${BASH_REMATCH[1]}" second="${BASH_REMATCH[2]}" third="${BASH_REMATCH[3]}" fourth="${BASH_REMATCH[4]}"
-	((first <= 255 && second <= 255 && third <= 255 && fourth <= 255)) || return 1
-	((first == 10 || (first == 172 && second >= 16 && second <= 31) || (first == 192 && second == 168) || (first == 169 && second == 254)))
-}
-
-is_ipv6_groups() {
-	[[ -z "$1" || "$1" =~ ^[0-9A-Fa-f]{1,4}(:[0-9A-Fa-f]{1,4})*$ ]]
-}
-
-ipv6_group_count() {
-	local colons="${1//[^:]/}"
-	if [[ -z "$1" ]]; then
-		printf '0'
-	else
-		printf '%d' "$((${#colons} + 1))"
-	fi
-}
-
-is_private_ipv6() {
-	local address="$1" head tail count first
-	[[ "$address" =~ ^[0-9A-Fa-f:]+$ ]] || return 1
-	if [[ "$address" == *::* ]]; then
-		head="${address%%::*}"
-		tail="${address#*::}"
-		[[ "$tail" != *::* ]] || return 1
-		is_ipv6_groups "$head" || return 1
-		is_ipv6_groups "$tail" || return 1
-		count=$(($(ipv6_group_count "$head") + $(ipv6_group_count "$tail")))
-		((count <= 7)) || return 1
-	else
-		is_ipv6_groups "$address" || return 1
-		(($(ipv6_group_count "$address") == 8)) || return 1
-	fi
-	[[ "$address" != ::* ]] || return 1
-	first=$((16#${address%%:*}))
-	(((first & 0xfe00) == 0xfc00 || (first & 0xffc0) == 0xfe80))
-}
-
 is_plain_http_origin() {
-	local authority="${1#http://}" host port
-	if [[ "$authority" == \[* ]]; then
-		[[ "$authority" == *\]* ]] || return 1
-		host="${authority%%\]*}"
-		host="${host#\[}"
-		port="${authority#*\]}"
-	else
-		host="${authority%%:*}"
-		port="${authority#"$host"}"
-	fi
-	[[ "$port" =~ ^(:[0-9]{1,5})?$ ]] || return 1
-	if [[ "$authority" == \[* ]]; then
-		[[ "$host" == "::1" ]] || is_private_ipv6 "$host"
-	else
-		[[ "${host,,}" == "localhost" || "$host" == "127.0.0.1" ]] || is_private_ipv4 "$host"
-	fi
+	env -u OWNSERP_BEARER_TOKEN -u OWNSERP_BEARER_TOKENS -u OWNSERP_BEARER_TOKEN_FILE python3 -I - "$1" <<'PYHOST'
+import ipaddress
+import re
+import sys
+
+NETWORKS = [
+    ipaddress.ip_network(network)
+    for network in (
+        "127.0.0.0/8",
+        "10.0.0.0/8",
+        "172.16.0.0/12",
+        "192.168.0.0/16",
+        "169.254.0.0/16",
+        "100.64.0.0/10",
+        "::1/128",
+        "fc00::/7",
+        "fe80::/10",
+    )
+]
+LOCAL_NAME = re.compile(r"(.*\.)?(localhost|localdomain|local|lan|home|corp|internal|home\.arpa)")
+
+
+def is_local(host, is_bracketed):
+    try:
+        address = ipaddress.IPv6Address(host) if is_bracketed else ipaddress.IPv4Address(host)
+    except ValueError:
+        name = host.lower().removesuffix(".")
+        # curl reads a bare number such as 0x08080808 as a public IPv4 address.
+        is_number = re.fullmatch(r"[0-9]+|0x[0-9a-f]*", name)
+        is_name = re.fullmatch(r"[a-z0-9._-]+", name) and not is_number
+        return bool(not is_bracketed and is_name and ("." not in name or LOCAL_NAME.fullmatch(name)))
+    if "%" in host:
+        return False
+    address = getattr(address, "ipv4_mapped", None) or address
+    return any(address in network for network in NETWORKS)
+
+
+origin = re.fullmatch(r"http://(?:\[([^\]]*)\]|([^:\[\]]*))(?::[0-9]{1,5})?", sys.argv[1])
+sys.exit(not (origin and is_local(origin[1] or origin[2] or "", origin[1] is not None)))
+PYHOST
 }
 
 PLAIN_HTTP_ALLOWED=0
@@ -175,7 +158,7 @@ BEARER="${BEARER#*:}"
 [[ -n "$BEARER" ]] || die "$TOKEN_SOURCE holds an empty token"
 [[ "$BEARER" != *[[:cntrl:]]* ]] || die "$TOKEN_SOURCE holds a control character"
 if [[ "$BASE" == http://* && $PLAIN_HTTP_ALLOWED -eq 0 ]]; then
-	die "refusing to send a bearer token over plain http to $BASE; use https://, a loopback address, or a private IP literal such as 10.0.0.5 or [fd00::1]"
+	die "refusing to send a bearer token over plain http to $BASE; use https://, or a local address or a local name such as 192.168.1.5, [fd00::1], or nas.lan"
 fi
 BEARER="${BEARER//\\/\\\\}"
 BEARER="${BEARER//\"/\\\"}"
