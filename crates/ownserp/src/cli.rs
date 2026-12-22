@@ -493,13 +493,15 @@ pub(crate) struct ServeArgs {
         long = "cache-ttl",
         value_name = "SECONDS",
         help_heading = TOOLS_AND_MONEY,
-        help = "Keep answers in memory this long"
+        help = "Keep answers in memory this long",
+        long_help = "Seconds to keep an answer in memory, 21600 (6 hours) when not given. A repeat within that time costs 0 credits. 0 turns the cache off."
     )]
     pub(crate) cache_ttl_secs: Option<u64>,
     #[arg(
         long,
         help_heading = TOOLS_AND_MONEY,
         help = "Turn the batch tool on",
+        long_help = "Turn the batch tool on, which is the default, even when the profile turns it off.",
         conflicts_with = "no_batch"
     )]
     pub(crate) enable_batch: bool,
@@ -507,7 +509,7 @@ pub(crate) struct ServeArgs {
         long = "no-batch",
         help_heading = TOOLS_AND_MONEY,
         help = "Turn the batch tool off",
-        long_help = "Turn the batch tool off, even when the profile turns it on."
+        long_help = "Turn the batch tool off, which is on by default."
     )]
     pub(crate) no_batch: bool,
     #[arg(

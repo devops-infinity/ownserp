@@ -10,8 +10,8 @@
 mod support;
 
 use support::{
-    ScratchFolder, isolated, ownserp, parse_json, profile_flags, run_with_stdin, scratch_folder,
-    scratch_with_profile, scratch_with_profile_text, text_of,
+    ScratchFolder, isolated, ownserp, parse_json, profile_flags, run_in, run_with_stdin,
+    scratch_folder, scratch_with_profile, scratch_with_profile_text, text_of,
 };
 
 #[test]
@@ -149,6 +149,44 @@ fn every_command_that_reads_settings_warns_about_a_removed_variable_once() {
     assert!(
         !String::from_utf8_lossy(&quiet.stderr).contains("ignored removed variables"),
         "a command that reads no setting stays quiet"
+    );
+}
+
+#[test]
+fn a_profile_of_another_version_works_and_names_its_unknown_keys_once() {
+    let (dir, profile) = scratch_with_profile_text(
+        "profile-version",
+        "version = 2\nper_call_credit_ceiling = 0\nnew_key = 1\nother_key = 2\n",
+    );
+    let warning = "uses the keys it knows and ignores new_key, other_key";
+    for (words, code) in [
+        (&["search", "rust"][..], 4),
+        (&["token", "create", "ci"], 0),
+        (&["token", "remove", "ci", "--yes"], 0),
+        (&["config", "show"], 0),
+    ] {
+        let output = isolated(&dir)
+            .env_remove("RUST_LOG")
+            .args(words)
+            .arg("--profile")
+            .arg(&profile)
+            .output()
+            .expect("run");
+        let text = text_of(&output).replace("\n", " ");
+        let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
+        assert_eq!(output.status.code(), Some(code), "{words:?}: {text}");
+        assert_eq!(text.matches(warning).count(), 1, "{words:?}: {text}");
+    }
+    let doctor = run_in(&dir, &profile, &["doctor", "--json"]);
+    let report = parse_json(&doctor.stdout);
+    let warnings = report["warnings"].as_array().expect("warnings");
+    assert_eq!(
+        warnings
+            .iter()
+            .filter(|line| line.as_str().is_some_and(|line| line.contains(warning)))
+            .count(),
+        1,
+        "{report}"
     );
 }
 
@@ -314,13 +352,13 @@ fn a_caller_fixable_invocation_exits_with_the_usage_code() {
     let folder = skills.join("ownserp");
     std::fs::create_dir_all(&folder).expect("folder");
     std::fs::write(folder.join("SKILL.md"), "# edited by hand\n").expect("seed");
-    let differs = isolated(&dir)
-        .args(["skill", "install", "--to"])
+    let forced = isolated(&dir)
+        .args(["skill", "install", "--force", "--to"])
         .arg(&skills)
         .output()
         .expect("run");
     let kept = std::fs::read_to_string(folder.join("SKILL.md")).expect("read");
-    assert_eq!(differs.status.code(), Some(2), "{}", text_of(&differs));
+    assert_eq!(forced.status.code(), Some(2), "{}", text_of(&forced));
     assert_eq!(kept, "# edited by hand\n");
 }
 
@@ -432,7 +470,7 @@ fn mcp_config_for_cursor_prints_json_and_a_note() {
 }
 
 #[test]
-fn mcp_config_accepts_plain_http_only_for_loopback_and_private_ip_literals() {
+fn mcp_config_accepts_plain_http_for_every_local_address_and_name_only() {
     let dir = scratch_folder("cli", "mcp-config-private-http");
     let run = |url: &str| {
         isolated(&dir)
@@ -452,6 +490,13 @@ fn mcp_config_accepts_plain_http_only_for_loopback_and_private_ip_literals() {
         "http://[fd00::1]:8777",
         "http://[fc00::1]/mcp",
         "http://[fe80::1]:8777/mcp",
+        "http://[fd00::10.0.0.1]:8777/mcp",
+        "http://192.168.1.5:8777",
+        "http://100.64.0.1:8777",
+        "http://nas.lan:8777",
+        "http://nas:8777",
+        "http://localhost.localdomain:8777/mcp",
+        "http://ownserp.local:8777/mcp",
         "https://search.example.com/mcp",
     ] {
         let output = run(url);
@@ -466,21 +511,23 @@ fn mcp_config_accepts_plain_http_only_for_loopback_and_private_ip_literals() {
         "http://[2001:db8::1]",
         "http://example.com",
         "http://10.0.0.1.evil.com",
-        "http://0x0a000001",
+        "http://0x08080808",
+        "http://134744072",
+        "http://nas.lan.example.com",
         "http://010.0.0.1",
         "http://10.1",
         "http://8.8.8.8:8777/mcp",
-        "http://localhost.localdomain:8777/mcp",
-        "http://ownserp.local:8777/mcp",
         "http://[fe80::1%25en0]:8777/mcp",
-        "http://[fd00::10.0.0.1]:8777/mcp",
         "http://user@10.0.0.5:8777/mcp",
     ] {
         let output = run(url);
         assert_eq!(output.status.code(), Some(2), "{url}: {}", text_of(&output));
         assert!(output.stdout.is_empty(), "{url}");
         let text = String::from_utf8_lossy(&output.stderr).to_string();
-        assert!(text.contains("private IP literal"), "{url}: {text}");
+        assert!(
+            text.contains("a local address or a local name"),
+            "{url}: {text}"
+        );
     }
 }
 

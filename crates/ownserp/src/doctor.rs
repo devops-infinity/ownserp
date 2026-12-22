@@ -253,7 +253,6 @@ pub(crate) fn run(args: DoctorArgs) -> anyhow::Result<()> {
     }
     let skill = crate::skill::current_skill_state();
     report.problems.extend(skill.problems());
-    report.warnings.extend(skill.warnings());
     let (model_section, model_json, model_warning) = passage_model_parts();
     report.warnings.extend(model_warning);
     let binary = binary_findings();
@@ -297,10 +296,11 @@ fn passage_model_parts() -> (Section, Value, Option<String>) {
     match ownserp_core::passage_model_directory() {
         Ok(directory) => {
             let state = ownserp_core::passage_model_state(&directory);
+            let download = ownserp_core::passage_model_download(&directory);
             (
-                crate::passage_model::doctor_section(&state, &directory),
-                crate::passage_model::doctor_json(&state, &directory),
-                crate::passage_model::doctor_warning(&state, &directory),
+                crate::passage_model::doctor_section(&state, &download, &directory),
+                crate::passage_model::doctor_json(&state, &download, &directory),
+                crate::passage_model::doctor_warning(&state, &download, &directory),
             )
         }
         Err(error) => (
@@ -445,6 +445,7 @@ fn setting_findings(settings: &Settings, mut problems: Vec<String>) -> Findings 
         problems,
         warnings: removed_variables_warning(&settings.removed_variables())
             .into_iter()
+            .chain(settings.profile_warning().map(str::to_owned))
             .collect(),
         notes: Vec::new(),
     }

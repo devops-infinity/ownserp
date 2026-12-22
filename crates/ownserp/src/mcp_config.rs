@@ -1,10 +1,10 @@
 use std::io;
-use std::net::{Ipv4Addr, Ipv6Addr};
+use std::net::Ipv6Addr;
 use std::path::{Path, PathBuf};
 
 use clap::Args;
-use ownserp_core::ClientScope;
 use ownserp_core::serde_json::{self, Map, Value};
+use ownserp_core::{ClientScope, is_local_host};
 
 use crate::atomic_file::refuse_link_out_of_project;
 use crate::exit::CommandExit;
@@ -59,7 +59,7 @@ pub(crate) struct McpConfigArgs {
         value_name = "URL",
         help_heading = ENTRY,
         help = "Entry for a running serve --http",
-        long_help = "Print a Streamable HTTP entry for a running ownserp serve --http at this URL. The bearer token stays a reference or a placeholder."
+        long_help = "Print a Streamable HTTP entry for a running ownserp serve --http at this URL. Plain http:// works with every local address and local name, and a public host needs https://. The bearer token stays a reference or a placeholder."
     )]
     pub(crate) url: Option<String>,
     #[arg(
@@ -217,7 +217,7 @@ fn validate_url(url: &str) -> anyhow::Result<()> {
         && !is_plain_http_authority(rest)
     {
         return Err(CommandExit::usage(format!(
-            "--url sends the bearer token in plain text to {url}; use https://, or http:// only with a loopback address (127.0.0.1, localhost, [::1]) or a private IP literal such as 10.0.0.5, 192.168.1.2, or [fd00::1]"
+            "--url sends the bearer token in plain text to {url}; use https://, or http:// only with a local address or a local name, such as 127.0.0.1, 192.168.1.2, [fd00::1], nas.lan, or a name without a dot"
         )));
     }
     Ok(())
@@ -230,16 +230,12 @@ fn is_plain_http_authority(rest: &str) -> bool {
     }
     let (host, port) = match authority.strip_prefix('[') {
         Some(inner) => match inner.split_once(']') {
-            Some((host, port)) => (HostLiteral::Ipv6(host), port),
-            None => return false,
+            Some((host, port)) if host.parse::<Ipv6Addr>().is_ok() => (host, port),
+            _ => return false,
         },
-        None => {
-            let host = authority.split(':').next().unwrap_or(authority);
-            let port = authority.strip_prefix(host).unwrap_or(authority);
-            (HostLiteral::Name(host), port)
-        }
+        None => authority.split_at(authority.find(':').unwrap_or(authority.len())),
     };
-    is_port_suffix(port) && host.is_loopback_or_private()
+    is_port_suffix(port) && is_local_host(host)
 }
 
 fn is_port_suffix(port: &str) -> bool {
@@ -247,34 +243,6 @@ fn is_port_suffix(port: &str) -> bool {
         || port.strip_prefix(':').is_some_and(|digits| {
             (1..=5).contains(&digits.len()) && digits.bytes().all(|byte| byte.is_ascii_digit())
         })
-}
-
-#[derive(Debug, Clone, Copy)]
-enum HostLiteral<'a> {
-    Name(&'a str),
-    Ipv6(&'a str),
-}
-
-impl HostLiteral<'_> {
-    fn is_loopback_or_private(self) -> bool {
-        match self {
-            Self::Name(host) => {
-                host.eq_ignore_ascii_case("localhost")
-                    || host == "127.0.0.1"
-                    || host
-                        .parse::<Ipv4Addr>()
-                        .is_ok_and(|address| address.is_private() || address.is_link_local())
-            }
-            Self::Ipv6(host) => {
-                host == "::1"
-                    || (!host.contains(['.', '%'])
-                        && host.parse::<Ipv6Addr>().is_ok_and(|address| {
-                            let [first, ..] = address.segments();
-                            first & 0xfe00 == 0xfc00 || first & 0xffc0 == 0xfe80
-                        }))
-            }
-        }
-    }
 }
 
 fn render(client: Client, name: &str, transport: &Transport) -> anyhow::Result<Entry> {
@@ -603,7 +571,14 @@ mod tests {
             "http://8.8.8.8/mcp",
             "http://0.0.0.0:8777/mcp",
             "http://10.0.0.1.evil.com/mcp",
-            "http://0x0a000001/mcp",
+            "http://0x08080808/mcp",
+            "http://134744072/mcp",
+            "http://example\u{3002}com/mcp",
+            "http://nas\\.example.com/mcp",
+            "http://[nas.lan]/mcp",
+            "http://nas.lan.example.com/mcp",
+            "http://user@nas.lan:8777/mcp",
+            "http://nas.lan:80a/mcp",
             "http://010.0.0.1/mcp",
             "http://10.0.0.01/mcp",
             "http://10.1/mcp",
@@ -613,8 +588,7 @@ mod tests {
             "http://10.0.0.5:123456/mcp",
             "http://10.0.0.5:80a/mcp",
             "http://[2001:db8::1]/mcp",
-            "http://[::ffff:10.0.0.1]/mcp",
-            "http://[fd00::10.0.0.1]/mcp",
+            "http://[::ffff:8.8.8.8]/mcp",
             "http://[fe80::1%25en0]:8777/mcp",
             "http://[fe80::1%en0]/mcp",
             "http://[0fd00::1]/mcp",
@@ -623,9 +597,6 @@ mod tests {
             "http://[::1]evil.com/mcp",
             "http://[fec0::1]/mcp",
             "http://example.com",
-            "http://localhost.localdomain/mcp",
-            "http://ownserp.local/mcp",
-            "http://ownserp.internal:8777/mcp",
             "http://user@10.0.0.5:8777/mcp",
         ] {
             let error = transport_of(Client::Cursor, None, Some(url.to_owned()), || {
@@ -655,6 +626,19 @@ mod tests {
             "http://[fdff:ffff:ffff:ffff:ffff:ffff:ffff:ffff]/mcp",
             "http://[fe80::1]:8777/mcp",
             "http://[febf::1]/mcp",
+            "http://[::ffff:10.0.0.1]/mcp",
+            "http://[fd00::10.0.0.1]/mcp",
+            "http://127.0.0.2:8777/mcp",
+            "http://100.64.0.1:8777/mcp",
+            "http://192.168.1.5:8777",
+            "http://nas.lan:8777",
+            "http://NAS.LAN:8777/mcp",
+            "http://nas:8777",
+            "http://app.localhost:3000/mcp",
+            "http://localhost.localdomain/mcp",
+            "http://ownserp.local/mcp",
+            "http://ownserp.internal:8777/mcp",
+            "http://ownserp.home.arpa/mcp",
         ] {
             assert!(
                 transport_of(Client::Cursor, None, Some(url.to_owned()), || Ok(
@@ -679,7 +663,7 @@ mod tests {
     fn the_plain_http_refusal_names_every_accepted_form() {
         let error = validate_url("http://example.com/mcp").expect_err("refused");
         let message = format!("{error:#}");
-        for part in ["https://", "loopback address", "private IP literal"] {
+        for part in ["https://", "local address", "local name", "nas.lan"] {
             assert!(message.contains(part), "{message}");
         }
     }

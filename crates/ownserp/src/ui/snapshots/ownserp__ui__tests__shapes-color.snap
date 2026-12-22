@@ -20,7 +20,7 @@ ESC[1mProblems:ESC[0m
   1. ESC[33mwarningESC[0m: the claude copy of the skill is not this build's copy
      file: /home/sam/.claude/skills/sample/SKILL.md
      fix: Replace it:
-       sample skill install --to claude --force
+       sample skill install --to claude
 
   2. ESC[1mESC[31mfailedESC[0m: the server could not be reached
      cause: error connecting to server

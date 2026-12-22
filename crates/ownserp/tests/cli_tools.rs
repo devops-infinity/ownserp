@@ -16,7 +16,7 @@ use support::{
 
 #[test]
 fn a_disabled_batch_tool_exits_with_the_tool_disabled_code() {
-    let (dir, profile) = scratch_with_profile("batch");
+    let (dir, profile) = scratch_with_profile_text("batch", "enable_batch = false\n");
     let output = isolated(&dir)
         .args(["batch", "x"])
         .args(profile_flags(&dir, &profile))
@@ -169,7 +169,7 @@ fn tools_prints_a_table_with_the_price_and_purpose_of_each_enabled_tool() {
     let header = lines.next().expect("a header");
     assert!(header.starts_with("Tool          Price"), "{text}");
     let rows: Vec<&str> = lines.take_while(|line| !line.is_empty()).collect();
-    assert_eq!(rows.len(), ownserp_core::SPECS.len() - 1, "{text}");
+    assert_eq!(rows.len(), ownserp_core::SPECS.len(), "{text}");
     assert!(
         rows.iter()
             .any(|row| row.starts_with("search        1 credit")
@@ -201,7 +201,7 @@ fn a_tool_command_writes_only_its_error_to_stderr_and_v_brings_the_log_back() {
 
 #[test]
 fn a_bad_setting_is_the_same_json_error_as_every_other_failure() {
-    let (dir, profile) = scratch_with_profile_text("tool-config-json", "version = 0\n");
+    let (dir, profile) = scratch_with_profile_text("tool-config-json", "pack = 1\n");
     let output = run_in(&dir, &profile, &["search", "rust"]);
     assert_eq!(output.status.code(), Some(1), "{}", text_of(&output));
     let body = parse_json(&output.stderr);

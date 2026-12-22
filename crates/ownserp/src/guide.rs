@@ -99,7 +99,7 @@ pub(crate) const HELP_PAGES: &[HelpPage] = &[
         &[
             "ownserp serve",
             "ownserp serve --http",
-            "ownserp serve --http --bind 127.0.0.1:9000 --enable-batch",
+            "ownserp serve --http --bind 127.0.0.1:9000 --no-batch",
             "ownserp serve --allowed-tools search,scrape,usage",
         ],
     ),
@@ -220,7 +220,7 @@ pub(crate) const HELP_PAGES: &[HelpPage] = &[
         &[
             "ownserp skill install",
             "ownserp skill install --to auto --dry-run",
-            "ownserp skill install --tool codex --force",
+            "ownserp skill install --tool codex",
         ],
     ),
     HelpPage {
@@ -381,7 +381,7 @@ pub(crate) const HELP_PAGES: &[HelpPage] = &[
             "ownserp batch --kind search \"apple inc\" microsoft",
             "ownserp batch --kind news \"interest rates\" inflation",
         ],
-        "It runs only when enable_batch = true stands in the profile.\n\
+        "Each query costs its single price.\n\
          REST: POST /v1/batch\n\
          MCP tool: batch",
     ),

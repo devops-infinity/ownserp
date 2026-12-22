@@ -84,7 +84,7 @@ fn sample_report() -> Report {
                     what: "the claude copy of the skill is not this build's copy".to_owned(),
                     file: "/home/sam/.claude/skills/sample/SKILL.md".to_owned(),
                     fix: "Replace it:".to_owned(),
-                    commands: vec!["sample skill install --to claude --force".to_owned()],
+                    commands: vec!["sample skill install --to claude".to_owned()],
                     ..Problem::default()
                 },
             ),

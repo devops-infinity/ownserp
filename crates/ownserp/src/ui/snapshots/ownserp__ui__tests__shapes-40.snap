@@ -27,7 +27,7 @@ Problems:
      skill is not this build's copy
      file: /home/sam/.claude/skills/sample/SKILL.md
      fix: Replace it:
-       sample skill install --to claude --force
+       sample skill install --to claude
 
   2. failed: the server could not be
      reached
