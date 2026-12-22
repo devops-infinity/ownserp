@@ -15,8 +15,9 @@ OwnSERP reads each setting from a command line flag, an environment variable, th
 
 - The profile is `profile.toml` in the config folder. That folder is `$XDG_CONFIG_HOME/ownserp`, else `$HOME/.config/ownserp`, and on Windows with no `HOME`, `%APPDATA%\ownserp`. A relative value is ignored.
 - `--profile` or `OWNSERP_PROFILE` names another file. A missing default profile is fine. A missing profile that you named is refused.
-- Every key is optional. An unknown key is refused. `version = 1` is optional, and a higher version is refused. The file may be at most 64 KiB.
-- Two removed keys are refused with `ownserp.config_error`, and the message says to delete the key:
+- Every key is optional. An unknown key is refused, so a typing mistake shows. `version = 1` is optional. The file may be at most 64 KiB.
+- A profile with any other `version` loads too. Its known keys are used, and the unknown ones are named in one warning, in the log of `serve` and the tool commands, in `ownserp doctor`, and in the notes of `ownserp config show`.
+- In a profile of version 1, two removed keys are refused with `ownserp.config_error`, and the message says to delete the key:
   - `trusted_proxies`: the server reads each client address from its own TCP connection.
   - `require_token`: `serve --http` requires a bearer token on every bind. Delete the key, run `ownserp token create <name>`, and give the token to each HTTP client, or connect the client over stdio, which needs no token. `OWNSERP_REQUIRE_TOKEN` is removed with no replacement too, and a set value is named in the removed-variables warning.
 - On Linux and macOS the profile is refused when the group or other users can write it, or when its owner is neither the user that runs ownserp nor root. Mode `644` and `600` both pass. A symbolic link is followed, and the file it points at is checked. Windows skips these checks.
@@ -52,8 +53,8 @@ Each entry starts with the profile key. A flag or a variable is listed only when
   - Bounds: an absolute path.
 - `allowed_hosts`: the `Host` header values the HTTP server accepts, as a list of strings.
   - Variable: `OWNSERP_ALLOWED_HOSTS`, a comma list.
-  - Default: the bind host, the bind address, and the bind host with port 443. A loopback bind adds `localhost`, `127.0.0.1`, and `[::1]`.
-  - Bounds: each entry is a host name, an IPv4 address, or an IPv6 address in brackets, with an optional port. A scheme, a path, or a wildcard is refused. The list replaces the default.
+  - Default: every local address and local name, plus the bind host, the bind address, and the bind host with port 443. Local means loopback, private, link-local, and 100.64.0.0/10 addresses, names without a dot, and names under `.localhost`, `.local`, `.lan`, `.home`, `.home.arpa`, `.internal`, `.corp`, and `.localdomain`. Set the list for a public host name, or to accept fewer hosts.
+  - Bounds: each entry is a host name, an IPv4 address, or an IPv6 address in brackets, with an optional port. A scheme, a path, or a wildcard is refused. The list replaces the default, so name the local hosts you want to keep.
   - An entry that is not a loopback name makes `serve --http` need `session_budget_credits`, even on a loopback bind.
 - `rate_limit_per_minute`: the requests one HTTP caller may send a minute.
   - Default: `600`.
@@ -70,7 +71,8 @@ Each entry starts with the profile key. A flag or a variable is listed only when
   - Bounds: a finite number of 0 or more.
 - `cache_ttl_secs`: how many seconds the response cache keeps an answer.
   - Flag: `--cache-ttl`.
-  - Default: `0`, which turns the cache off.
+  - Default: `21600`, which is 6 hours. `0` turns the cache off.
+  - A repeat of the same search within that time costs 0 credits, and its `cost` says `cacheHit` and `cachedAgeSecs`. A call that sends `tbs` is always answered live. `scrape` without `offset`, `lens`, `reviews`, `batch`, `status`, and `usage` are never answered from this cache.
 - `cache_max_bytes`: the most memory the response cache uses.
   - Default: `16777216` (16 MiB).
   - Bounds: at most `1073741824` (1 GiB).
@@ -86,9 +88,9 @@ Each entry starts with the profile key. A flag or a variable is listed only when
 
 ### Tools
 
-- `enable_batch`: turn on the `batch` tool.
-  - Flag: `--enable-batch`, or `--no-batch` to turn it off when the profile turns it on.
-  - Default: `false`.
+- `enable_batch`: serve the `batch` tool.
+  - Flag: `--enable-batch`, or `--no-batch` to turn it off.
+  - Default: `true`.
 - `allowed_tools`: the only tools the server lists and runs, as a list of names.
   - Flag: `--allowed-tools` on `serve`, a comma list such as `search,usage`.
   - Default: unset, so every tool the other settings turn on is served.
@@ -124,7 +126,7 @@ Each entry starts with the profile key. A flag or a variable is listed only when
 
 ## The agent skill switch
 
-While the switch is on, `ownserp serve` installs the built-in agent skill into the skills folder of each client it finds under the home folder. The switch is the file `skill-auto-install` in the config folder. It holds `on` or `off`, and a missing or unreadable file means on. A copy that you changed is kept, and so is one behind a symbolic link.
+While the switch is on, `ownserp serve` installs the built-in agent skill into the skills folder of each client it finds under the home folder. The switch is the file `skill-auto-install` in the config folder. It holds `on` or `off`, and a missing or unreadable file means on. A copy that differs is replaced, also one that you edited, and a symbolic link is followed and stays a link.
 
 ```sh
 ownserp skill auto-install status

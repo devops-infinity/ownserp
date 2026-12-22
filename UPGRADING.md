@@ -1,10 +1,48 @@
 # Upgrading OwnSERP
 
-This page holds the steps to move from 4.0.0 to 5.0.0. `CHANGELOG.md` lists every change, including the ones that need no step.
+This page holds the steps to move from 4.0.0 to 5.0.0, and from 5.0.0 to the next release. `CHANGELOG.md` lists every change, including the ones that need no step.
 
 On 3.x? Follow the [UPGRADING.md of the v4.0.0 release](https://github.com/devops-infinity/ownserp/blob/v4.0.0/UPGRADING.md) first, then come back here.
 
-## Who is affected
+## From 5.0.0 to the next release
+
+Two changes need a look, and nothing here needs a new setting.
+
+### The agent skill install always writes
+
+This change is breaking for a script that passes `--force`, and for anyone who edits the installed skill.
+
+Before: `ownserp skill install` refused a copy that differed unless `--force` was given, `ownserp serve` kept a copy that you had changed, and a symbolic link stopped every write.
+
+After: both replace the copy, and the old text is not kept. A symbolic link stays, and the skill lands in the place it points to. An older build still leaves the copy of a newer build alone at startup.
+
+Fix: drop `--force` from every script, and copy your own text out of the skill folder before you upgrade. To keep your own text in the skill folder, run `ownserp skill auto-install off`, or put your text in a skill of its own under another name.
+
+### Local addresses are sent to Serper
+
+This change is breaking for a client that counts on `ownserp.bad_request` for a local URL.
+
+Before: `scrape` and `lens` refused a URL on a local address or name before anything was sent.
+
+After: the URL is sent. Serper cannot reach such an address, so the read normally fails there, and the `remedy` names `ownsearch fetch URL`, which reads it from your own machine. The call can cost credits when Serper bills it.
+
+Fix: read a local page with `ownsearch fetch URL`.
+
+### Changes that need no step
+
+- A client on the same network reaches the HTTP server by its local address or local name with no `OWNSERP_ALLOWED_HOSTS`. A list that you set stays exact: remove it when it held only local hosts.
+- A profile with a `version` other than 1 loads again.
+- `batch` is served by default. An operator who does not want it sets `enable_batch = false`.
+- A repeated search within 6 hours comes from memory at 0 credits. A client that needs a live answer each time sends `tbs`, or the operator sets `cache_ttl_secs = 0`.
+- The passage model, about 132 MB, is downloaded by the first `research` call that reads pages.
+- Requests to Serper and GitHub no longer carry `ownserp/VERSION` as the user agent.
+
+### Rust API of ownserp-core
+
+- `SkillCopy::Link` is gone. `linked_skill_file` returns the real file of a linked copy.
+- `is_edited` of `SkillCopy::Differs` is true when no build record vouches for the text, also when there is no record.
+
+## Who is affected by 5.0.0
 
 - High impact: a client that sends `runOnceKey` and repeats a failed call with the same key.
 - High impact: anyone who runs several ownserp processes on one ledger folder.

@@ -39,7 +39,7 @@ Stable, with one maintainer. Releases follow semantic versioning for the command
 - An MCP client that starts a stdio server, or any HTTP client for the REST API.
 - For a prebuilt binary, nothing else. Builds cover macOS (ARM64 and x86_64), Linux (x86_64 and ARM64, with glibc or static musl), and Windows (x86_64).
 - For a source build, Rust 1.94 or later.
-- Optional: about 132 MB of disk for the passage model that `research` uses to rank passages.
+- About 132 MB of disk for the passage model that `research` uses to rank passages. The first `research` that reads pages downloads it in the background.
 
 ## Install
 
@@ -157,7 +157,7 @@ The script builds the binary, installs it into `~/.local/bin`, installs the agen
    ownserp mcp-config --client claude-code
    ```
 
-   The other clients are `claude-desktop`, `codex`, `cursor`, `vscode`, `windsurf`, `zed`, and `command-code`. `--write` merges the entry into the client's config file for `codex`, `command-code`, `claude-desktop`, `cursor`, and `claude-code` with `--scope project`. With `--scope project`, it refuses a config path that passes through a symbolic link, so the write stays inside the project, and it keeps only the `OWNSERP_*` and `SERPER_API_KEY` variables of an existing entry, dropping its other `env` values, an `envFile`, and a Codex `env` table. `skill install --scope project` refuses a skills path that passes through a symbolic link the same way. The client then starts `ownserp serve` over stdio.
+   The other clients are `claude-desktop`, `codex`, `cursor`, `vscode`, `windsurf`, `zed`, and `command-code`. `--write` merges the entry into the client's config file for `codex`, `command-code`, `claude-desktop`, `cursor`, and `claude-code` with `--scope project`. With `--scope project`, it refuses a config path that passes through a symbolic link, so the write stays inside the project, and it keeps only the `OWNSERP_*` and `SERPER_API_KEY` variables of an existing entry, dropping its other `env` values, an `envFile`, and a Codex `env` table. `skill install` follows a linked folder instead: the link stays, and the skill lands in the folder it points to. The client then starts `ownserp serve` over stdio.
 
 ## Settings
 
@@ -171,7 +171,7 @@ Only the values the process needs to start have an environment variable:
 - `OWNSERP_LEDGER_DIR`: the ledger folder.
 - `OWNSERP_TOKEN_STORE`: the bearer token store file.
 - `OWNSERP_BEARER_TOKENS` and `OWNSERP_BEARER_TOKEN_FILE`: static bearer tokens, as a list or as a file.
-- `OWNSERP_ALLOWED_HOSTS`: the Host names the HTTP server accepts.
+- `OWNSERP_ALLOWED_HOSTS`: the Host names the HTTP server accepts. Without it, every local address and local name works, and a public name has to be listed.
 
 Every other setting comes from a flag or a key in the profile, a TOML file at `~/.config/ownserp/profile.toml` on Linux and macOS. That covers the spending caps, the cache, the credit pack, the rate limit, and the tool list. For example, to cap spend:
 
@@ -191,7 +191,7 @@ OwnSERP has 19 tools:
 - Reverse image search: `lens`.
 - Page reading: `scrape`.
 - Research: `research`, which answers one question in a bounded run with numbered sources.
-- Bulk: `batch`, up to 100 queries in one call. It is off until the `enable_batch` profile key is set.
+- Bulk: `batch`, up to 100 queries in one call. Each query costs its single price. `enable_batch = false` in the profile turns it off.
 - Free helpers: `locations`, `resolve`, `status`, and `usage`.
 
 Most paid tools cost 1 credit. `shopping` costs 2, `maps` and `lens` cost 3, `scrape` costs 2, 6, or 10 by page difficulty, and `images` costs 2 above 10 results. A `research` run costs the sum of its searches and page reads. [docs/tools.md](docs/tools.md) gives each tool's arguments, price, and result shape.
