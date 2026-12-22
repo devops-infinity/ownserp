@@ -21,7 +21,7 @@ use crate::projection::{self, PageWindow, ScrapeLists, ScrapeRequest};
 use crate::response::{CostInfo, Envelope, Note, ResolveOutput, ScrapeOutput, note, note_clauses};
 use crate::tools::args::{LocationsArgs, PresentedArgs, ResolveArgs, ScrapeArgs};
 use crate::types::Preset;
-use crate::urls::local_read;
+use crate::urls::local_address_advice;
 
 struct ScrapeBooking {
     record: CallRecord,
@@ -211,11 +211,11 @@ fn scrape_notes(
         ));
     }
     if !has_page_text(delivered) && delivered.get("nextOffset").is_none() {
-        notes.push(match local_read(url) {
-            Some(local) => Note::new(
+        notes.push(match local_address_advice(url) {
+            Some(advice) => Note::new(
                 note::PAGE_EMPTY,
-                format!("the page gave no readable text: {}", local.reason),
-                local.next_step,
+                format!("the page gave no readable text: {}", advice.reason),
+                advice.next_step,
             ),
             None => Note::new(
                 note::PAGE_EMPTY,

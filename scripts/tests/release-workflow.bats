@@ -578,6 +578,27 @@ installer_fixture() {
 	grep -A 1 -F -- '- name: Build the SBOM' "$REPO/$WORKFLOW_FILE" | grep -qF "if: matrix.target == 'x86_64-unknown-linux-gnu'"
 }
 
+@test "the build checks the signature of the Apple Silicon binary only, and stops when it is not good" {
+	grep -A 1 -F -- '- name: Check the signature of the Apple Silicon binary' "$REPO/$WORKFLOW_FILE" | grep -qxF "        if: matrix.target == 'aarch64-apple-darwin'"
+	[ "$(grep -c 'codesign' "$REPO/$WORKFLOW_FILE")" -eq 1 ]
+	[ "$(workflow_step_line "Build the target")" -lt "$(workflow_step_line "Check the signature of the Apple Silicon binary")" ]
+	[ "$(workflow_step_line "Check the signature of the Apple Silicon binary")" -lt "$(workflow_step_line "Upload the target artifacts")" ]
+	local work="$BATS_TEST_TMPDIR/signature-work" script="$BATS_TEST_TMPDIR/signature-step.sh" stage="$BATS_TEST_TMPDIR/archive"
+	workflow_step_script "Check the signature of the Apple Silicon binary" >"$script"
+	[ -s "$script" ]
+	mkdir -p "$work/target/distrib" "$stage/ownserp-aarch64-apple-darwin" "$BATS_TEST_TMPDIR/runner"
+	printf 'binary\n' >"$stage/ownserp-aarch64-apple-darwin/ownserp"
+	tar -czf "$work/target/distrib/ownserp-aarch64-apple-darwin.tar.gz" -C "$stage" ownserp-aarch64-apple-darwin
+	fake_tool codesign 'echo "codesign $*" >>"$CALL_LOG"
+[ -f "$4" ] && [ -z "${FAKE_SIGNATURE_IS_BAD:-}" ]'
+	RUNNER_TEMP="$BATS_TEST_TMPDIR/runner" PATH="$FAKE_BIN:$PATH" run bash -c 'cd "$1" && bash -eo pipefail "$2"' _ "$work" "$script"
+	[ "$status" -eq 0 ]
+	grep -q '^codesign --verify --strict ' "$CALL_LOG"
+	FAKE_SIGNATURE_IS_BAD=1 RUNNER_TEMP="$BATS_TEST_TMPDIR/runner" PATH="$FAKE_BIN:$PATH" run bash -c 'cd "$1" && bash -eo pipefail "$2"' _ "$work" "$script"
+	[ "$status" -eq 1 ]
+	[[ "$output" == *"::error::the Apple Silicon binary has no good code signature"* ]]
+}
+
 @test "the release workflow stops a doomed matrix early, bounds its jobs, and drops build artifacts after a week" {
 	grep -qx '      fail-fast: true' "$REPO/$WORKFLOW_FILE"
 	grep -qx '          retention-days: 7' "$REPO/$WORKFLOW_FILE"

@@ -23,7 +23,7 @@ const MAX_FAILURE_BYTES: u64 = 4 * 1024;
 const RETRY_AFTER_SECS: u64 = 600;
 const LOCK_POLL: Duration = Duration::from_millis(500);
 
-static RUNNING_HERE: AtomicUsize = AtomicUsize::new(0);
+static RUNNING_DOWNLOAD_COUNT: AtomicUsize = AtomicUsize::new(0);
 // A full disk also refuses the failure file, so the failure is kept here until the file takes it.
 static UNRECORDED_FAILURES: Mutex<BTreeMap<PathBuf, (Instant, String)>> =
     Mutex::new(BTreeMap::new());
@@ -63,7 +63,7 @@ pub fn passage_model_download(directory: &Path) -> PassageModelDownload {
 /// Whether this process started a download in the background and it has not ended, as after the runtime that ran it stopped.
 #[must_use]
 pub fn passage_model_download_is_unfinished() -> bool {
-    RUNNING_HERE.load(Ordering::Acquire) > 0
+    RUNNING_DOWNLOAD_COUNT.load(Ordering::Acquire) > 0
 }
 
 fn last_failure(directory: &Path) -> Option<PassageModelDownload> {
@@ -77,7 +77,7 @@ fn last_failure(directory: &Path) -> Option<PassageModelDownload> {
     })
 }
 
-fn failed_lately(directory: &Path) -> Option<String> {
+fn recent_failure_reason(directory: &Path) -> Option<String> {
     let unrecorded = lock(&UNRECORDED_FAILURES).get(directory).cloned();
     if let Some((failed_at, reason)) = unrecorded {
         return (failed_at.elapsed().as_secs() < RETRY_AFTER_SECS).then_some(reason);
@@ -208,9 +208,9 @@ pub async fn sync_passage_model(
 }
 
 /// Starts the download that `fallback` calls for in the background, and returns what the caller of research is told.
-pub(crate) fn repaired(fallback: Fallback, directory: Option<PathBuf>) -> Fallback {
+pub(crate) fn download_if_needed(fallback: Fallback, directory: Option<PathBuf>) -> Fallback {
     match directory {
-        Some(directory) if needs_download(&fallback) => start(Source::pinned, directory),
+        Some(directory) if needs_download(&fallback) => start_download(Source::pinned, directory),
         _ => fallback,
     }
 }
@@ -227,11 +227,11 @@ const fn needs_download(fallback: &Fallback) -> bool {
     )
 }
 
-pub(super) fn start(
+pub(super) fn start_download(
     source: impl FnOnce() -> Result<Source> + Send + 'static,
     directory: PathBuf,
 ) -> Fallback {
-    if let Some(reason) = failed_lately(&directory) {
+    if let Some(reason) = recent_failure_reason(&directory) {
         return Fallback::DownloadFailed(reason);
     }
     let lock = match DownloadLock::try_acquire(&directory) {
@@ -239,7 +239,7 @@ pub(super) fn start(
         Ok(None) => return Fallback::Downloading,
         Err(error) => return Fallback::DownloadFailed(error.to_string()),
     };
-    RUNNING_HERE.fetch_add(1, Ordering::AcqRel);
+    RUNNING_DOWNLOAD_COUNT.fetch_add(1, Ordering::AcqRel);
     tokio::spawn(async move {
         let _lock = lock;
         let outcome = match source() {
@@ -259,7 +259,7 @@ pub(super) fn start(
                 "the passage model could not be downloaded, so research picks passages by word match and tries again later"
             ),
         }
-        RUNNING_HERE.fetch_sub(1, Ordering::AcqRel);
+        RUNNING_DOWNLOAD_COUNT.fetch_sub(1, Ordering::AcqRel);
     });
     Fallback::Downloading
 }

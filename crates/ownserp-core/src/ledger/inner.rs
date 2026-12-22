@@ -94,7 +94,7 @@ pub(super) struct Inner {
     pub(super) flusher: Arc<AtomicBool>,
     pub(super) heartbeat: Arc<AtomicBool>,
     heartbeat_signal: Arc<Signal>,
-    stale_since: Mutex<BTreeMap<String, Instant>>,
+    expired_since_by_claim_id: Mutex<BTreeMap<String, Instant>>,
     #[cfg(test)]
     pub(super) faults: Mutex<VecDeque<WriteFault>>,
     #[cfg(test)]
@@ -164,7 +164,7 @@ impl Inner {
             flusher: Arc::new(AtomicBool::new(false)),
             heartbeat: Arc::new(AtomicBool::new(false)),
             heartbeat_signal: Arc::new(Signal::default()),
-            stale_since: Mutex::new(BTreeMap::new()),
+            expired_since_by_claim_id: Mutex::new(BTreeMap::new()),
             rotate_after: AtomicU64::new(ROTATE_AFTER_BYTES),
             #[cfg(test)]
             faults: Mutex::new(VecDeque::new()),
@@ -248,7 +248,7 @@ impl Inner {
 
     fn caller_use_in(&self, chain: &ChainState, board: &Board, caller: &str) -> CallerUse {
         let now_unix = unix_now();
-        let elsewhere = board.caller_held(&self.owner, &chain.cursor.recorded_claims, caller);
+        let elsewhere = board.caller_held(&self.owner, &chain.cursor.recorded_claim_ids, caller);
         CallerUse {
             now_unix,
             recent: chain.cursor.callers.recent(caller, now_unix),
@@ -625,15 +625,15 @@ impl Inner {
     }
 
     fn record_abandoned(&self, chain: &mut ChainState, file: &File, board: &Board) -> Result<()> {
-        let expired =
-            self.seen_stale_long_enough(unrecorded_expired(board, &self.owner, &chain.cursor));
-        if expired.is_empty() {
+        let expired_claims =
+            self.long_expired_claims(unrecorded_expired(board, &self.owner, &chain.cursor));
+        if expired_claims.is_empty() {
             return Ok(());
         }
-        book_abandoned(chain, file, &self.path, &expired, self.next_fault())?;
+        book_abandoned(chain, file, &self.path, &expired_claims, self.next_fault())?;
         tracing::warn!(
-            claims = expired.len(),
-            credits = expired
+            claims = expired_claims.len(),
+            credits = expired_claims
                 .iter()
                 .map(|claim| claim.credits)
                 .fold(0u64, u64::saturating_add),
@@ -643,23 +643,23 @@ impl Inner {
     }
 
     // A sleep or a clock jump makes a live claim look expired until its owner's next heartbeat.
-    fn seen_stale_long_enough(&self, expired: Vec<Claim>) -> Vec<Claim> {
+    fn long_expired_claims(&self, expired_claims: Vec<Claim>) -> Vec<Claim> {
         let now = Instant::now();
-        let mut stale_since = lock(&self.stale_since);
-        let known = std::mem::take(&mut *stale_since);
-        expired
+        let mut expired_since_by_claim_id = lock(&self.expired_since_by_claim_id);
+        let earlier_by_claim_id = std::mem::take(&mut *expired_since_by_claim_id);
+        expired_claims
             .into_iter()
             .filter(|claim| {
                 let id = claim.ledger_id();
-                let since = known.get(&id).copied().unwrap_or(now);
-                stale_since.insert(id, since);
+                let since = earlier_by_claim_id.get(&id).copied().unwrap_or(now);
+                expired_since_by_claim_id.insert(id, since);
                 now.saturating_duration_since(since) >= self.timing.book_after
             })
             .collect()
     }
 
     pub(super) fn publish_board(&self, board: &Board, chain: &ChainState) -> Result<()> {
-        self.store_board(board, Some(&chain.cursor.recorded_claims))
+        self.store_board(board, Some(&chain.cursor.recorded_claim_ids))
     }
 
     fn refresh_board(&self) -> Result<()> {
@@ -669,7 +669,7 @@ impl Inner {
         self.store_board(&board, None)
     }
 
-    fn store_board(&self, board: &Board, recorded: Option<&[String]>) -> Result<()> {
+    fn store_board(&self, board: &Board, recorded_claim_ids: Option<&[String]>) -> Result<()> {
         self.board_dirty.store(false, Ordering::Release);
         let share = self.own_share();
         // A publish with nothing to change writes nothing, so it cannot show that a failed write cleared.
@@ -679,9 +679,11 @@ impl Inner {
             Ok(())
         };
         let published = probed.and_then(|()| {
-            recorded.map_or_else(
+            recorded_claim_ids.map_or_else(
                 || board.refresh(&self.board_path, &self.owner, &share),
-                |recorded| board.publish(&self.board_path, &self.owner, &share, recorded),
+                |recorded_claim_ids| {
+                    board.publish(&self.board_path, &self.owner, &share, recorded_claim_ids)
+                },
             )
         });
         match &published {
@@ -1079,12 +1081,12 @@ pub(super) fn unrecorded_expired(board: &Board, owner: &str, cursor: &Cursor) ->
     board
         .expired(owner)
         .into_iter()
-        .filter(|claim| !claim.is_recorded_in(&cursor.recorded_claims))
+        .filter(|claim| !claim.is_recorded_in(&cursor.recorded_claim_ids))
         .collect()
 }
 
 fn unrecorded_others(owner: &str, board: &Board, cursor: &Cursor) -> ClaimSummary {
-    board.others(owner, &cursor.recorded_claims)
+    board.others(owner, &cursor.recorded_claim_ids)
 }
 
 fn abandoned_rows(claim: &Claim) -> Vec<Queued> {

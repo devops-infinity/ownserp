@@ -158,8 +158,8 @@ impl ResponseCache {
         self.get_within(key, self.ttl)
     }
 
-    /// The stored answer when it is no older than `limit`; an older one stays for a caller that takes it.
-    pub(crate) fn get_within(&self, key: &str, limit: Duration) -> Option<(CachedBody, u64)> {
+    /// The stored answer when it is no older than `max_age`; an older one stays for a caller that takes it.
+    pub(crate) fn get_within(&self, key: &str, max_age: Duration) -> Option<(CachedBody, u64)> {
         if !self.enabled() {
             return None;
         }
@@ -173,7 +173,7 @@ impl ResponseCache {
             }
             return None;
         }
-        (age <= limit).then(|| (entry.body.clone(), age.as_secs()))
+        (age <= max_age).then(|| (entry.body.clone(), age.as_secs()))
     }
 
     #[cfg(test)]

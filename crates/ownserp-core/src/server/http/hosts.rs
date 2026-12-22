@@ -14,28 +14,29 @@ const SEC_FETCH_SITE: &str = "sec-fetch-site";
 /// The Host headers the server takes: the operator's list, or each local host and the bind address.
 #[derive(Debug, Clone)]
 pub(super) struct AcceptedHosts {
-    entries: Vec<HostIdentity>,
-    takes_local_hosts: bool,
+    hosts: Vec<HostIdentity>,
+    should_accept_local_hosts: bool,
 }
 
 impl AcceptedHosts {
-    pub(super) fn new(bind: &str, configured: Option<&[String]>) -> Self {
-        let listed = |hosts: &[String]| hosts.iter().filter_map(|host| parse_host(host)).collect();
-        match configured.filter(|hosts| !hosts.is_empty()) {
+    pub(super) fn new(bind: &str, configured_hosts: Option<&[String]>) -> Self {
+        let parse_hosts =
+            |hosts: &[String]| hosts.iter().filter_map(|host| parse_host(host)).collect();
+        match configured_hosts.filter(|hosts| !hosts.is_empty()) {
             Some(hosts) => Self {
-                entries: listed(hosts),
-                takes_local_hosts: false,
+                hosts: parse_hosts(hosts),
+                should_accept_local_hosts: false,
             },
             None => Self {
-                entries: listed(&bind_hosts(bind)),
-                takes_local_hosts: true,
+                hosts: parse_hosts(&bind_hosts(bind)),
+                should_accept_local_hosts: true,
             },
         }
     }
 
     fn accept(&self, host: &HostIdentity) -> bool {
-        self.takes_local_hosts && is_local_host(&host.host)
-            || self.entries.iter().any(|entry| host_matches(host, entry))
+        self.should_accept_local_hosts && is_local_host(&host.host)
+            || self.hosts.iter().any(|allowed| host_matches(host, allowed))
     }
 }
 
@@ -377,8 +378,8 @@ mod tests {
         );
     }
 
-    fn accepts(bind: &str, configured: Option<&[String]>, host: &str) -> bool {
-        AcceptedHosts::new(bind, configured).accept(&parse_host(host).expect(host))
+    fn accepts(bind: &str, configured_hosts: Option<&[String]>, host: &str) -> bool {
+        AcceptedHosts::new(bind, configured_hosts).accept(&parse_host(host).expect(host))
     }
 
     #[test]
@@ -425,9 +426,17 @@ mod tests {
         ));
         assert!(accepts("203.0.113.7:8777", None, "203.0.113.7:443"));
         assert!(accepts("[2001:db8::1]:8777", None, "[2001:db8::1]:443"));
-        let listed = ["search.example.com".to_owned()];
-        assert!(accepts("0.0.0.0:8777", Some(&listed), "search.example.com"));
-        assert!(!accepts("0.0.0.0:8777", Some(&listed), "192.168.1.5:8777"));
+        let configured_hosts = ["search.example.com".to_owned()];
+        assert!(accepts(
+            "0.0.0.0:8777",
+            Some(&configured_hosts),
+            "search.example.com"
+        ));
+        assert!(!accepts(
+            "0.0.0.0:8777",
+            Some(&configured_hosts),
+            "192.168.1.5:8777"
+        ));
         assert!(accepts("0.0.0.0:8777", Some(&[]), "192.168.1.5:8777"));
     }
 

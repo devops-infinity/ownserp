@@ -51,11 +51,11 @@ fn load_key_linking(
 ) -> Result<[u8; KEY_BYTES]> {
     create_private_dir(ledger_dir).map_err(io("creating the ledger directory"))?;
     lock_down_key_dir(ledger_dir)?;
-    checked_ledger_dir(ledger_dir, close_folder_to_others)?;
+    check_ledger_directory(ledger_dir, close_folder_to_others)?;
     sweep_stale_temporaries(ledger_dir);
     let path = args_key_path(ledger_dir);
-    close_to_others(&path);
-    set_damaged_key_aside(ledger_dir, &path)?;
+    close_key_to_others(&path);
+    move_damaged_key_aside(ledger_dir, &path)?;
     if let Some(key) = existing_key(&path)? {
         // A crash can leave the lock behind, and it guards nothing once the key exists.
         let _ = std::fs::remove_file(ledger_dir.join(ARGS_KEY_LOCK_FILE));
@@ -187,7 +187,7 @@ fn inspect_key(ledger_dir: &Path, data_dir: &Path) -> Result<()> {
     }
     // Serve makes a folder under the default data directory owner-only before it checks it.
     if !ledger_dir.starts_with(data_dir) {
-        checked_ledger_dir(ledger_dir, |_, metadata| {
+        check_ledger_directory(ledger_dir, |_, metadata| {
             foreign_owner(metadata).is_none() || !writable_by_others(metadata)
         })?;
     }
@@ -248,7 +248,7 @@ pub fn args_key_damage(ledger_dir: &Path) -> Option<String> {
     key_damage(&args_key_path(ledger_dir)).ok().flatten()
 }
 
-fn set_damaged_key_aside(ledger_dir: &Path, path: &Path) -> Result<()> {
+fn move_damaged_key_aside(ledger_dir: &Path, path: &Path) -> Result<()> {
     if key_damage(path)?.is_none() {
         return Ok(());
     }
@@ -288,7 +288,7 @@ pub(crate) fn is_damaged_key(name: &str) -> bool {
     })
 }
 
-fn close_to_others(path: &Path) {
+fn close_key_to_others(path: &Path) {
     let is_open = std::fs::symlink_metadata(path).is_ok_and(|found| {
         found.is_file() && foreign_owner(&found).is_none() && file_shared_with_others(&found)
     });
@@ -317,7 +317,7 @@ fn foreign_owner(_metadata: &Metadata) -> Option<u32> {
     None
 }
 
-fn checked_ledger_dir(
+fn check_ledger_directory(
     ledger_dir: &Path,
     is_closed: impl FnOnce(&Path, &Metadata) -> bool,
 ) -> Result<()> {
@@ -602,13 +602,13 @@ mod tests {
             .collect();
         let on_disk = std::fs::read(&path).expect("the new key");
         assert!(keys.iter().all(|key| key.as_slice() == on_disk));
-        let aside: Vec<String> = names_in(&ledger_dir)
+        let moved_names: Vec<String> = names_in(&ledger_dir)
             .into_iter()
             .filter(|name| is_damaged_key(name))
             .collect();
-        assert_eq!(aside.len(), 1, "{aside:?}");
+        assert_eq!(moved_names.len(), 1, "{moved_names:?}");
         assert_eq!(
-            std::fs::read(ledger_dir.join(&aside[0])).expect("kept"),
+            std::fs::read(ledger_dir.join(&moved_names[0])).expect("kept"),
             b"short"
         );
         assert_eq!(args_key_damage(&ledger_dir), None);

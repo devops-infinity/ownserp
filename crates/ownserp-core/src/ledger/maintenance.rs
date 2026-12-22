@@ -100,8 +100,8 @@ fn book_expired_claims(
         identity: None,
     };
     book_abandoned(&mut chain, file, path, &expired, WriteFault::None)?;
-    let recorded = &chain.cursor.recorded_claims;
-    let board = match board.publish(&board_file, "", &Share::default(), recorded) {
+    let recorded_claim_ids = &chain.cursor.recorded_claim_ids;
+    let board = match board.publish(&board_file, "", &Share::default(), recorded_claim_ids) {
         Ok(()) => Board::read(&board_file, clock_millis(), Timing::STANDARD).ok(),
         Err(error) => {
             tracing::warn!(%error, "the expired claims were recorded in the archived chain and stay in the reservation file, so the fresh chain records them again");
@@ -162,16 +162,16 @@ pub fn remove(ledger_dir: &Path) -> (Vec<PathBuf>, Option<Error>) {
         Ok(candidates) => candidates,
         Err(error) => return (Vec::new(), Some(error)),
     };
-    let held = match hold_for_removal(&ledger_dir.join(LEDGER_FILE), REMOVE_BUSY)
-        .and_then(|ledger| Ok((ledger, hold_run_once(ledger_dir)?)))
+    let held_locks = match hold_for_removal(&ledger_dir.join(LEDGER_FILE), REMOVE_BUSY)
+        .and_then(|ledger_lock| Ok((ledger_lock, hold_run_once_lock(ledger_dir)?)))
     {
-        Ok((ledger, run_once)) => ledger.into_iter().chain(run_once).collect(),
+        Ok((ledger_lock, run_once_lock)) => ledger_lock.into_iter().chain(run_once_lock).collect(),
         Err(error) => return (Vec::new(), Some(error)),
     };
-    remove_all(candidates, remove_ledger_file, Some(ledger_dir), held)
+    remove_all(candidates, remove_ledger_file, Some(ledger_dir), held_locks)
 }
 
-fn hold_run_once(ledger_dir: &Path) -> Result<Option<File>> {
+fn hold_run_once_lock(ledger_dir: &Path) -> Result<Option<File>> {
     let path = ledger_dir.join(RUN_ONCE_LOCK_FILE);
     // A link or a folder there is no lock any server can hold.
     if !std::fs::symlink_metadata(&path).is_ok_and(|found| found.is_file()) {
@@ -191,13 +191,13 @@ pub fn reservation_files(ledger: &Path) -> Vec<PathBuf> {
 
 /// Deletes the reservation files under the ledger lock and returns the deleted paths.
 pub fn clear_reservations(ledger: &Path) -> Result<Vec<PathBuf>> {
-    let held = Vec::from_iter(hold_for_removal(ledger, CLEAR_BUSY)?);
+    let held_locks = Vec::from_iter(hold_for_removal(ledger, CLEAR_BUSY)?);
     let board = board_path(ledger);
     let (removed, failure) = remove_all(
         vec![temp_path(&board), board],
         remove_reservation_entry,
         ledger.parent(),
-        held,
+        held_locks,
     );
     failure.map_or(Ok(removed), Err)
 }
@@ -206,7 +206,7 @@ fn remove_all(
     paths: Vec<PathBuf>,
     remover: fn(&Path) -> Result<bool>,
     dir: Option<&Path>,
-    held: Vec<File>,
+    held_locks: Vec<File>,
 ) -> (Vec<PathBuf>, Option<Error>) {
     let mut removed = Vec::new();
     let mut failure = None;
@@ -222,8 +222,8 @@ fn remove_all(
     if let (false, Some(dir)) = (removed.is_empty(), dir) {
         sync_dir(dir);
     }
-    for file in held {
-        let _ = file.unlock();
+    for lock in held_locks {
+        let _ = lock.unlock();
     }
     (removed, failure)
 }
@@ -328,7 +328,7 @@ pub fn removable_files(ledger_dir: &Path) -> Result<Vec<PathBuf>> {
     Ok(found)
 }
 
-fn is_damaged_run_once(name: &str) -> bool {
+fn is_damaged_run_once_store(name: &str) -> bool {
     name.strip_prefix("run-once-")
         .and_then(|rest| rest.strip_suffix("-damaged.jsonl"))
         .is_some_and(|stamp| {
@@ -351,7 +351,7 @@ fn is_ledger_owned(name: &str) -> bool {
         || name == ARGS_KEY_LOCK_FILE
         || name == RUN_ONCE_DIR
         || RUN_ONCE_FILES.contains(&name)
-        || is_damaged_run_once(name)
+        || is_damaged_run_once_store(name)
         || crate::hash_key::is_key_temporary(name)
         || crate::hash_key::is_damaged_key(name)
         || (name.starts_with(&archive_prefix)
@@ -467,7 +467,7 @@ fn classify_counting(file: &File, abandoned: &mut Abandoned) -> Result<Verdict> 
         return Ok((state, rows, detail));
     }
     let found = salvage(file)?;
-    if let Some(version) = found.newer {
+    if let Some(version) = found.newer_version {
         return Ok(newer_verdict(rows, "a row", version));
     }
     if state == LedgerState::Foreign && found.is_ledger() {

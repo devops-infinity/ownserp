@@ -69,9 +69,9 @@ impl Claim {
         hex::encode(hasher.finalize())
     }
 
-    pub(super) fn is_recorded_in(&self, recorded: &[String]) -> bool {
+    pub(super) fn is_recorded_in(&self, recorded_claim_ids: &[String]) -> bool {
         let id = self.ledger_id();
-        recorded.contains(&id)
+        recorded_claim_ids.contains(&id)
     }
 }
 
@@ -118,13 +118,13 @@ pub(super) enum BoardFault {
 }
 
 #[derive(Debug, Default)]
-struct Parsed {
+struct ParsedClaims {
     claims: Vec<Claim>,
     damage: Option<String>,
 }
 
-impl Parsed {
-    fn unreadable(damage: impl Into<String>) -> Self {
+impl ParsedClaims {
+    fn damaged(damage: impl Into<String>) -> Self {
         Self {
             claims: Vec::new(),
             damage: Some(damage.into()),
@@ -180,7 +180,7 @@ impl Board {
         now_ms: Option<u64>,
         timing: Timing,
     ) -> std::result::Result<Self, BoardFault> {
-        let Parsed { claims, damage } = read_claims(path)?;
+        let ParsedClaims { claims, damage } = read_claims(path)?;
         Ok(Self {
             claims,
             now_ms,
@@ -193,19 +193,19 @@ impl Board {
         self.damage.as_deref()
     }
 
-    pub(super) fn recorded(&self, recorded: &[String]) -> Vec<Claim> {
+    pub(super) fn recorded_claims(&self, recorded_claim_ids: &[String]) -> Vec<Claim> {
         self.claims
             .iter()
-            .filter(|claim| claim.is_recorded_in(recorded))
+            .filter(|claim| claim.is_recorded_in(recorded_claim_ids))
             .cloned()
             .collect()
     }
 
-    pub(super) fn others(&self, owner: &str, recorded: &[String]) -> ClaimSummary {
+    pub(super) fn others(&self, owner: &str, recorded_claim_ids: &[String]) -> ClaimSummary {
         self.summarize(
             self.claims
                 .iter()
-                .filter(|claim| claim.owner != owner && !claim.is_recorded_in(recorded)),
+                .filter(|claim| claim.owner != owner && !claim.is_recorded_in(recorded_claim_ids)),
         )
     }
 
@@ -241,10 +241,15 @@ impl Board {
         summary
     }
 
-    pub(super) fn caller_held(&self, owner: &str, recorded: &[String], caller: &str) -> Held {
+    pub(super) fn caller_held(
+        &self,
+        owner: &str,
+        recorded_claim_ids: &[String],
+        caller: &str,
+    ) -> Held {
         self.claims
             .iter()
-            .filter(|claim| claim.owner != owner && !claim.is_recorded_in(recorded))
+            .filter(|claim| claim.owner != owner && !claim.is_recorded_in(recorded_claim_ids))
             .filter_map(|claim| claim.callers.get(caller))
             .fold(Held::default(), |sum, held| sum.plus(*held))
     }
@@ -271,15 +276,15 @@ impl Board {
         path: &Path,
         owner: &str,
         share: &Share,
-        recorded: &[String],
+        recorded_claim_ids: &[String],
     ) -> Result<()> {
-        if !self.needs_write(owner, share, recorded) {
+        if !self.needs_write(owner, share, recorded_claim_ids) {
             return Ok(());
         }
         let others = self
             .claims
             .iter()
-            .filter(|claim| claim.owner != owner && self.is_kept(claim, recorded));
+            .filter(|claim| claim.owner != owner && self.is_kept(claim, recorded_claim_ids));
         self.write_with(path, owner, share, others)
     }
 
@@ -308,15 +313,15 @@ impl Board {
         write(path, &next)
     }
 
-    fn is_kept(&self, claim: &Claim, recorded: &[String]) -> bool {
-        !claim.is_recorded_in(recorded) && (claim.credits > 0 || self.is_live(claim))
+    fn is_kept(&self, claim: &Claim, recorded_claim_ids: &[String]) -> bool {
+        !claim.is_recorded_in(recorded_claim_ids) && (claim.credits > 0 || self.is_live(claim))
     }
 
-    fn needs_write(&self, owner: &str, share: &Share, recorded: &[String]) -> bool {
+    fn needs_write(&self, owner: &str, share: &Share, recorded_claim_ids: &[String]) -> bool {
         let has_leaver = self
             .claims
             .iter()
-            .any(|claim| claim.owner != owner && !self.is_kept(claim, recorded));
+            .any(|claim| claim.owner != owner && !self.is_kept(claim, recorded_claim_ids));
         if has_leaver || self.damage.is_some() {
             return true;
         }
@@ -399,14 +404,14 @@ pub(super) fn unix_millis() -> u64 {
     millis_since_epoch(SystemTime::now()).unwrap_or_default()
 }
 
-fn read_claims(path: &Path) -> std::result::Result<Parsed, BoardFault> {
+fn read_claims(path: &Path) -> std::result::Result<ParsedClaims, BoardFault> {
     match std::fs::symlink_metadata(path) {
         Ok(found) if found.file_type().is_symlink() || !found.is_file() => {
-            return Ok(Parsed::unreadable("it is not a regular file"));
+            return Ok(ParsedClaims::damaged("it is not a regular file"));
         }
         Ok(_) => {}
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            return Ok(Parsed::default());
+            return Ok(ParsedClaims::default());
         }
         Err(source) => {
             return Err(BoardFault::Unreadable(Error::Io {
@@ -418,7 +423,7 @@ fn read_claims(path: &Path) -> std::result::Result<Parsed, BoardFault> {
     let file = match open_read_no_follow(path) {
         Ok(file) => file,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            return Ok(Parsed::default());
+            return Ok(ParsedClaims::default());
         }
         Err(source) => {
             return Err(BoardFault::Unreadable(Error::Io {
@@ -431,7 +436,7 @@ fn read_claims(path: &Path) -> std::result::Result<Parsed, BoardFault> {
         .map_err(|source| BoardFault::Unreadable(io("reading the reservation file")(source)))?;
     bytes.map_or_else(
         || {
-            Ok(Parsed::unreadable(format!(
+            Ok(ParsedClaims::damaged(format!(
                 "it passes the {MAX_FILE_BYTES} byte cap"
             )))
         },
@@ -439,7 +444,7 @@ fn read_claims(path: &Path) -> std::result::Result<Parsed, BoardFault> {
     )
 }
 
-fn newer_format(line: &str) -> Option<u64> {
+fn newer_version(line: &str) -> Option<u64> {
     serde_json::from_str::<serde_json::Value>(line)
         .ok()?
         .get("v")
@@ -447,14 +452,14 @@ fn newer_format(line: &str) -> Option<u64> {
         .filter(|version| *version > CLAIM_FORMAT)
 }
 
-fn parse(text: &str) -> std::result::Result<Parsed, BoardFault> {
-    let mut found = Parsed::default();
+fn parse(text: &str) -> std::result::Result<ParsedClaims, BoardFault> {
+    let mut found = ParsedClaims::default();
     for (index, line) in text.lines().enumerate() {
         let line_number = index.saturating_add(1);
         if line.trim().is_empty() {
             continue;
         }
-        if let Some(version) = newer_format(line) {
+        if let Some(version) = newer_version(line) {
             return Err(BoardFault::Newer(version));
         }
         let damage = match serde_json::from_str::<Claim>(line) {
@@ -918,9 +923,12 @@ mod tests {
                 .expect("paid calls go on"),
         );
         assert!(ledger.healthy());
-        let aside = moved_aside(&scratch);
-        assert_eq!(aside.len(), 1, "{aside:?}");
-        assert_eq!(std::fs::read_to_string(&aside[0]).expect("kept"), damaged);
+        let moved_files = moved_aside(&scratch);
+        assert_eq!(moved_files.len(), 1, "{moved_files:?}");
+        assert_eq!(
+            std::fs::read_to_string(&moved_files[0]).expect("kept"),
+            damaged
+        );
         let claims = claims_on_disk(&path);
         assert!(claims.iter().any(|claim| claim.credits == 6), "{claims:?}");
         drop(ledger);

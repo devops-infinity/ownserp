@@ -189,10 +189,10 @@ impl PolicySource {
         for (caller, rule) in &file.callers {
             self.check_rule(&label, caller, rule)?;
         }
-        let unnamed = self.unnamed_callers(&file.callers);
-        if !unnamed.is_empty() {
+        let callers_without_token = self.callers_without_token(&file.callers);
+        if !callers_without_token.is_empty() {
             tracing::warn!(
-                callers = %unnamed.join(", "),
+                callers = %callers_without_token.join(", "),
                 "{label} has entries for callers no bearer token names, so those entries change nothing until a token with that name exists"
             );
         }
@@ -200,7 +200,7 @@ impl PolicySource {
     }
 
     // The entries stay loaded, so a token made later never answers one call without its limits.
-    fn unnamed_callers(&self, rules: &BTreeMap<String, CallerRule>) -> Vec<String> {
+    fn callers_without_token(&self, rules: &BTreeMap<String, CallerRule>) -> Vec<String> {
         let Ok(names) = self.caller_names() else {
             return Vec::new();
         };
@@ -309,7 +309,7 @@ struct RefusalCounts {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct PolicyHealth {
-    pub(crate) reload_failing: bool,
+    pub(crate) is_reload_failing: bool,
     pub(crate) last_good_age: Option<Duration>,
     pub(crate) refused_calls: u64,
     pub(crate) rate_limited_calls: u64,
@@ -533,7 +533,7 @@ impl CallerPolicy {
         self.source.as_ref()?;
         let state = lock(&self.state);
         Some(PolicyHealth {
-            reload_failing: state.failing_since.is_some(),
+            is_reload_failing: state.failing_since.is_some(),
             last_good_age: state
                 .confirmed_at
                 .map(|confirmed| now.saturating_duration_since(confirmed)),
@@ -684,17 +684,17 @@ pub fn caller_policy_note(settings: &Settings) -> Result<String> {
     }
     let rules = source.read()?;
     let callers: Vec<&str> = rules.keys().map(String::as_str).collect();
-    let unnamed = source.unnamed_callers(&rules);
-    let skipped = if unnamed.is_empty() {
+    let callers_without_token = source.callers_without_token(&rules);
+    let unused_entries_clause = if callers_without_token.is_empty() {
         String::new()
     } else {
         format!(
             "; no bearer token is named {}, so that entry changes nothing until one is",
-            unnamed.join(" or ")
+            callers_without_token.join(" or ")
         )
     };
     Ok(format!(
-        "{}: rules for {} ({}){skipped}; callsPerDay and creditsPerDay count the caller's rows and calls in flight in the shared ledger over the last 24 hours, across every process and restart, and each server process counts callsPerMinute in memory",
+        "{}: rules for {} ({}){unused_entries_clause}; callsPerDay and creditsPerDay count the caller's rows and calls in flight in the shared ledger over the last 24 hours, across every process and restart, and each server process counts callsPerMinute in memory",
         source.label(),
         callers.len(),
         callers.join(", ")
@@ -1105,11 +1105,11 @@ mod tests {
             assert!(policy.admit(Some("alpha"), "news", 1, now).is_err());
             assert!(policy.admit(Some("alpha"), "search", 1, now).is_ok());
         });
-        let named: Vec<_> = warnings
+        let named_callers: Vec<_> = warnings
             .iter()
             .filter_map(|warning| warning.get("callers"))
             .collect();
-        assert_eq!(named, ["gamma"], "{warnings:?}");
+        assert_eq!(named_callers, ["gamma"], "{warnings:?}");
     }
 
     #[test]
@@ -1185,7 +1185,7 @@ mod tests {
             .admit(Some("alpha"), "news", 0, later)
             .expect("news is allowed now");
         let healthy = policy.health(later).expect("a policy source");
-        assert!(!healthy.reload_failing);
+        assert!(!healthy.is_reload_failing);
         assert_eq!(healthy.last_good_age, Some(Duration::ZERO));
         write_policy(&scratch, r#"{"callers": {"alpha": {"tools": ["crawl"]}}}"#);
         let broken = later + RECHECK_EVERY;
@@ -1200,13 +1200,13 @@ mod tests {
         let failing = policy
             .health(broken + Duration::from_secs(30))
             .expect("a policy source");
-        assert!(failing.reload_failing);
+        assert!(failing.is_reload_failing);
         assert_eq!(failing.last_good_age, Some(Duration::from_secs(31)));
         write_policy(&scratch, body);
         let healed = broken + RECHECK_EVERY;
         policy.refresh(healed);
         let health = policy.health(healed).expect("a policy source");
-        assert!(!health.reload_failing);
+        assert!(!health.is_reload_failing);
         assert!(policy.admit(Some("alpha"), "news", 0, healed).is_err());
     }
 
@@ -1232,7 +1232,7 @@ mod tests {
         let now = Instant::now() + RECHECK_EVERY;
         policy.refresh(now);
         let health = policy.health(now).expect("a policy source");
-        assert!(!health.reload_failing);
+        assert!(!health.is_reload_failing);
         let restarted = CallerPolicy::load(&settings).expect("a restart works");
         let note = caller_policy_note(&settings).expect("note");
         assert!(note.contains("no bearer token is named gamma"), "{note}");

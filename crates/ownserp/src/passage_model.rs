@@ -23,7 +23,7 @@ const WORD_MATCH_FALLBACK: &str = "research picks passages by word match";
 const INTERRUPTED: &str = "the passage model sync was interrupted, and the file it was downloading was removed; run ownserp passage-model sync again, and it keeps every file already verified";
 const USED_NEXT: &str = "a running server uses the model from its next research call.";
 const BYTES_PER_MB: u64 = 1_000_000;
-const SYNC_ALONE: [&str; 3] = ["passage-model", "sync", "--json"];
+const DETACHED_SYNC_ARGUMENTS: [&str; 3] = ["passage-model", "sync", "--json"];
 
 #[derive(Debug, Args)]
 pub(crate) struct PassageModelArgs {
@@ -96,20 +96,20 @@ pub(crate) fn run(args: PassageModelArgs) -> anyhow::Result<()> {
 }
 
 /// Hands a download that this process started and cannot finish to a process of its own, so a short command still installs the model.
-pub(crate) fn finish_download_alone() {
+pub(crate) fn finish_download_detached() {
     if !passage_model_download_is_unfinished() {
         return;
     }
-    if let Err(error) = std::env::current_exe().and_then(start_sync_alone) {
+    if let Err(error) = std::env::current_exe().and_then(start_detached_sync) {
         tracing::warn!(%error, "the passage model download was cut off; the next research call starts it again");
     }
 }
 
 // Its own process group keeps a Ctrl-C at the terminal away from it.
-fn start_sync_alone(binary: PathBuf) -> std::io::Result<Child> {
+fn start_detached_sync(binary: PathBuf) -> std::io::Result<Child> {
     let mut command = Command::new(binary);
     command
-        .args(SYNC_ALONE)
+        .args(DETACHED_SYNC_ARGUMENTS)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
@@ -374,16 +374,16 @@ mod tests {
         )
         .expect("a stand-in for the binary");
         std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o700)).expect("chmod");
-        let mut child = start_sync_alone(binary.clone()).expect("started");
+        let mut child = start_detached_sync(binary.clone()).expect("started");
         assert!(child.wait().expect("ended").success());
         let written = |suffix: &str| {
             std::fs::read_to_string(binary.with_extension(suffix)).expect("the stand-in ran")
         };
-        assert_eq!(written("words").trim(), SYNC_ALONE.join(" "));
+        assert_eq!(written("words").trim(), DETACHED_SYNC_ARGUMENTS.join(" "));
         assert_eq!(written("group").trim(), child.id().to_string());
         crate::cli::command(None)
             .expect("commands")
-            .try_get_matches_from(std::iter::once("ownserp").chain(SYNC_ALONE))
+            .try_get_matches_from(std::iter::once("ownserp").chain(DETACHED_SYNC_ARGUMENTS))
             .expect("the binary takes these words");
     }
 

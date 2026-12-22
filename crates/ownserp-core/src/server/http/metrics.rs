@@ -386,7 +386,7 @@ fn caller_policy_metrics(state: &HttpState) -> Value {
         return Value::Null;
     };
     json!({
-        "reloadFailing": health.reload_failing,
+        "reloadFailing": health.is_reload_failing,
         "lastGoodAgeSecs": health.last_good_age.map(|age| age.as_secs()),
         "refusedCalls": health.refused_calls,
         "rateLimitedCalls": health.rate_limited_calls,
@@ -399,8 +399,8 @@ fn token_store_metrics(view: Option<&StoreView>) -> Value {
     };
     json!({
         "tokens": view.store.tokens().len(),
-        "reloadFailing": view.reload_failing,
-        "storeTokensRefused": view.refuse_store_tokens,
+        "reloadFailing": view.is_reload_failing,
+        "storeTokensRefused": view.should_refuse_store_tokens,
         "usableTokens": view.usable_store_tokens,
         "lastGoodAgeSecs": view.last_good_age.map(|age| age.as_secs()),
     })

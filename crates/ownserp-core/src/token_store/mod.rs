@@ -133,7 +133,7 @@ impl std::fmt::Debug for StoredToken {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct TokenStore {
     tokens: Vec<StoredToken>,
-    skipped: Vec<SkippedToken>,
+    skipped_tokens: Vec<SkippedToken>,
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -179,7 +179,9 @@ impl TokenStore {
 
     /// Why each entry that could not be used was skipped; the entries stay in the file and let nobody in.
     pub fn skipped(&self) -> impl Iterator<Item = &str> {
-        self.skipped.iter().map(|entry| entry.reason.as_str())
+        self.skipped_tokens
+            .iter()
+            .map(|entry| entry.reason.as_str())
     }
 
     pub(crate) fn skip_static_names(&mut self, path: &Path, static_names: &[String]) {
@@ -188,7 +190,7 @@ impl TokenStore {
             .partition::<Vec<_>, _>(|token| static_names.iter().any(|name| **name == *token.name));
         self.tokens = kept;
         for token in clashing {
-            self.skipped.push(SkippedToken {
+            self.skipped_tokens.push(SkippedToken {
                 reason: name_clash_message(path, &token.name),
                 raw: file::encoded(&token).unwrap_or_default(),
             });
@@ -235,7 +237,7 @@ impl TokenStore {
 
     // A skipped entry with the same id or name would let its holder in once the first one is gone.
     fn drop_skipped(&mut self, gone: &StoredToken) {
-        self.skipped
+        self.skipped_tokens
             .retain(|entry| !entry.is_called(&gone.id) && !entry.is_called(&gone.name));
     }
 

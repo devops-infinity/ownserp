@@ -58,24 +58,24 @@ pub(super) struct Profile {
 }
 
 /// A profile of another version, read by its known keys, with the names of the others.
-struct OtherVersion {
+struct OtherVersionProfile {
     profile: Profile,
-    unknown: Vec<String>,
+    unknown_keys: Vec<String>,
 }
 
-impl<'de> Deserialize<'de> for OtherVersion {
+impl<'de> Deserialize<'de> for OtherVersionProfile {
     fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
     where
         D: serde::Deserializer<'de>,
     {
-        deserializer.deserialize_map(KnownKeys)
+        deserializer.deserialize_map(KnownKeysVisitor)
     }
 }
 
-struct KnownKeys;
+struct KnownKeysVisitor;
 
-impl<'de> Visitor<'de> for KnownKeys {
-    type Value = OtherVersion;
+impl<'de> Visitor<'de> for KnownKeysVisitor {
+    type Value = OtherVersionProfile;
 
     fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter.write_str("a table of profile keys")
@@ -85,19 +85,22 @@ impl<'de> Visitor<'de> for KnownKeys {
         self,
         entries: A,
     ) -> std::result::Result<Self::Value, A::Error> {
-        let mut unknown = Vec::new();
-        let known = KnownEntries {
+        let mut unknown_keys = Vec::new();
+        let known_entries = KnownEntries {
             entries,
-            unknown: &mut unknown,
+            unknown_keys: &mut unknown_keys,
         };
-        let profile = Profile::deserialize(MapAccessDeserializer::new(known))?;
-        Ok(OtherVersion { profile, unknown })
+        let profile = Profile::deserialize(MapAccessDeserializer::new(known_entries))?;
+        Ok(OtherVersionProfile {
+            profile,
+            unknown_keys,
+        })
     }
 }
 
 struct KnownEntries<'a, A> {
     entries: A,
-    unknown: &'a mut Vec<String>,
+    unknown_keys: &'a mut Vec<String>,
 }
 
 impl<'de, A: MapAccess<'de>> MapAccess<'de> for KnownEntries<'_, A> {
@@ -116,7 +119,7 @@ impl<'de, A: MapAccess<'de>> MapAccess<'de> for KnownEntries<'_, A> {
                 return seed.deserialize(key.into_deserializer()).map(Some);
             }
             self.entries.next_value::<IgnoredAny>()?;
-            self.unknown.push(key);
+            self.unknown_keys.push(key);
         }
         Ok(None)
     }
@@ -237,11 +240,11 @@ fn read_profile(path: &Path) -> Result<Profile> {
     let table: toml::Table =
         toml::from_str(&raw).map_err(|error| parse_problem(path, &raw, &error))?;
     if !matches!(table.get(VERSION_KEY), None | Some(toml::Value::Integer(1))) {
-        let OtherVersion {
+        let OtherVersionProfile {
             mut profile,
-            unknown,
+            unknown_keys,
         } = toml::from_str(&raw).map_err(|error| parse_problem(path, &raw, &error))?;
-        profile.unknown_keys_warning = unknown_keys_warning(path, &unknown);
+        profile.unknown_keys_warning = unknown_keys_warning(path, &unknown_keys);
         return Ok(profile);
     }
     if let Some((key, reason)) = REMOVED_PROFILE_KEYS
@@ -256,8 +259,8 @@ fn read_profile(path: &Path) -> Result<Profile> {
     toml::from_str::<Profile>(&raw).map_err(|error| parse_problem(path, &raw, &error))
 }
 
-fn unknown_keys_warning(path: &Path, unknown: &[String]) -> Option<String> {
-    let names: Vec<String> = unknown
+fn unknown_keys_warning(path: &Path, unknown_keys: &[String]) -> Option<String> {
+    let names: Vec<String> = unknown_keys
         .iter()
         .map(|key| hide_long_words(&sanitize(key)))
         .collect();

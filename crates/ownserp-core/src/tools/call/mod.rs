@@ -176,10 +176,10 @@ pub(crate) fn error_body(
             ),
         );
     }
-    let local =
-        specs::find(tool_name).and_then(|spec| recovery::failed_local_read(spec, given, error));
-    if let Some(advice) = local {
-        recovery::advise_local_read(&mut body, &advice, error);
+    let local_advice = specs::find(tool_name)
+        .and_then(|spec| recovery::failed_local_read_advice(spec, given, error));
+    if let Some(advice) = local_advice {
+        recovery::add_local_address_advice(&mut body, &advice, error);
     }
     body
 }

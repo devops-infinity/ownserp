@@ -12,7 +12,7 @@ use crate::help_text::FILES;
 use crate::output::{page, show, show_raw};
 use crate::ui::Row;
 
-const SPEC_VERSION: &str = "1.6";
+const SPEC_VERSION: &str = "1.7";
 const LATEST_EPOCH: u64 = 253_402_300_799;
 const COMPONENT_GAPS: [(&str, &str); 3] = [
     ("authors", "ownserp:sbom:producer"),
@@ -796,7 +796,7 @@ source = "git+https://github.com/acme/lib-git?branch=main#abc123"
     fn the_document_names_the_root_and_its_metadata() {
         let document = document();
         assert_eq!(document["bomFormat"], json!("CycloneDX"));
-        assert_eq!(document["specVersion"], json!("1.6"));
+        assert_eq!(document["specVersion"], json!("1.7"));
         let metadata = &document["metadata"];
         assert_eq!(metadata["timestamp"], json!("2023-11-14T22:13:20Z"));
         assert_eq!(
@@ -967,7 +967,7 @@ checksum = "abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789"
             document,
             json!({
                 "bomFormat": "CycloneDX",
-                "specVersion": "1.6",
+                "specVersion": "1.7",
                 "serialNumber": "",
                 "version": 1,
                 "metadata": metadata,

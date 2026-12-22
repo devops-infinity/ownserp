@@ -23,7 +23,7 @@ use crate::tools::args::{
     DEFAULT_RESULT_COUNT, LensArgs, MAX_PAGE_TOKEN_CHARS, PresentedArgs, ReviewsArgs, SearchArgs,
 };
 use crate::types::{Preset, TextMode};
-use crate::urls::local_read;
+use crate::urls::local_address_advice;
 
 // The server's deadline starts before the call's, and the paid answer still has to be recorded.
 const RESOLVE_DEADLINE_MARGIN: Duration = Duration::from_secs(5);
@@ -144,11 +144,11 @@ fn no_local_image_note(body: &Value, result_count: usize) -> Option<Note> {
     if result_count > 0 {
         return None;
     }
-    let local = local_read(body.get("url")?.as_str()?)?;
+    let advice = local_address_advice(body.get("url")?.as_str()?)?;
     Some(Note::new(
         note::NO_RESULTS,
-        format!("no results came back: {}", local.reason),
-        local.next_step,
+        format!("no results came back: {}", advice.reason),
+        advice.next_step,
     ))
 }
 
@@ -450,7 +450,7 @@ async fn search_and_record(
 }
 
 // An answer about the last hour is out of date once it is an hour old, whatever the cache keeps.
-fn usable_age(default_window: Option<&str>) -> Duration {
+fn max_answer_age(default_window: Option<&str>) -> Duration {
     match default_window {
         Some("qdr:h") => Duration::from_secs(60 * 60),
         Some("qdr:d") => Duration::from_secs(24 * 60 * 60),
@@ -470,8 +470,8 @@ async fn fetch_or_join(
 ) -> Result<Fetched> {
     let is_cacheable = plan.cache == CachePolicy::Use;
     let key = cache_key(attempt.tool, attempt.args_hash);
-    let usable_age = usable_age(plan.default_window.as_deref());
-    if is_cacheable && let Some((answer, age)) = context.cache.get_within(&key, usable_age) {
+    let max_answer_age = max_answer_age(plan.default_window.as_deref());
+    if is_cacheable && let Some((answer, age)) = context.cache.get_within(&key, max_answer_age) {
         return Ok(Fetched::shared(
             answer,
             age,
@@ -484,7 +484,7 @@ async fn fetch_or_join(
         }
         Joined::Lead(lead) => lead,
     };
-    if is_cacheable && let Some((answer, age)) = context.cache.get_within(&key, usable_age) {
+    if is_cacheable && let Some((answer, age)) = context.cache.get_within(&key, max_answer_age) {
         lead.finish(&answer);
         return Ok(Fetched::shared(
             answer,
@@ -690,10 +690,10 @@ mod tests {
 
     #[test]
     fn a_default_window_of_an_hour_caps_the_age_of_a_cached_answer() {
-        assert_eq!(usable_age(Some("qdr:h")), Duration::from_secs(3_600));
-        assert_eq!(usable_age(Some("qdr:d")), Duration::from_secs(86_400));
+        assert_eq!(max_answer_age(Some("qdr:h")), Duration::from_secs(3_600));
+        assert_eq!(max_answer_age(Some("qdr:d")), Duration::from_secs(86_400));
         for wide in [Some("qdr:w"), Some("qdr:y"), None] {
-            assert_eq!(usable_age(wide), Duration::MAX);
+            assert_eq!(max_answer_age(wide), Duration::MAX);
         }
     }
 

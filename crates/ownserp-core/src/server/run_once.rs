@@ -455,12 +455,12 @@ fn is_known_unbilled(result: &CallToolResult) -> bool {
 
 impl Shared {
     fn load(&self, now_ms: u64) -> Result<Vec<Entry>, Fault> {
-        let Parsed {
+        let ParsedStore {
             mut entries,
             damage,
         } = match self.files.read_store()? {
             Ok(text) => parse(&text)?,
-            Err(damage) => Parsed {
+            Err(damage) => ParsedStore {
                 entries: Vec::new(),
                 damage: Some(damage),
             },
@@ -638,7 +638,7 @@ impl Shared {
     }
 }
 
-fn newer_format(line: &str) -> Option<u64> {
+fn newer_version(line: &str) -> Option<u64> {
     serde_json::from_str::<Value>(line)
         .ok()?
         .get("v")
@@ -647,30 +647,30 @@ fn newer_format(line: &str) -> Option<u64> {
 }
 
 #[derive(Debug, Default)]
-struct Parsed {
+struct ParsedStore {
     entries: Vec<Entry>,
     damage: Option<String>,
 }
 
-fn parse(text: &str) -> Result<Parsed, Fault> {
-    let mut found = Parsed::default();
+fn parse(text: &str) -> Result<ParsedStore, Fault> {
+    let mut found = ParsedStore::default();
     let mut claim_ids: HashSet<String> = HashSet::new();
     let mut scopes: HashSet<(String, String, String)> = HashSet::new();
     for (index, line) in text.lines().enumerate() {
-        let number = index.saturating_add(1);
+        let line_number = index.saturating_add(1);
         if line.trim().is_empty() {
             continue;
         }
-        if let Some(version) = newer_format(line) {
+        if let Some(version) = newer_version(line) {
             return Err(Fault::Newer {
-                line: number,
+                line: line_number,
                 version,
             });
         }
         let Ok(mut entry) = serde_json::from_str::<Entry>(line) else {
             found
                 .damage
-                .get_or_insert_with(|| format!("line {number} is not a run-once entry"));
+                .get_or_insert_with(|| format!("line {line_number} is not a run-once entry"));
             continue;
         };
         entry.v = STORE_FORMAT;
@@ -681,7 +681,7 @@ fn parse(text: &str) -> Result<Parsed, Fault> {
             found.entries.push(entry);
         } else {
             found.damage.get_or_insert_with(|| {
-                format!("line {number} has a malformed claim id or repeats a key")
+                format!("line {line_number} has a malformed claim id or repeats a key")
             });
         }
     }
@@ -1451,13 +1451,16 @@ mod tests {
         let body = replay(store.claim(None, "search", "kept-0001", None, now, RUNNING_FOR));
         assert_eq!(body["answer"], "kept", "nothing is paid again");
         run(store.claim(None, "search", "fresh-0001", None, now, RUNNING_FOR));
-        let aside: Vec<std::path::PathBuf> = std::fs::read_dir(scratch.path())
+        let moved_files: Vec<std::path::PathBuf> = std::fs::read_dir(scratch.path())
             .expect("folder")
             .map(|entry| entry.expect("entry").path())
             .filter(|path| path.to_string_lossy().ends_with("-damaged.jsonl"))
             .collect();
-        assert_eq!(aside.len(), 1, "{aside:?}");
-        assert_eq!(std::fs::read_to_string(&aside[0]).expect("kept"), damaged);
+        assert_eq!(moved_files.len(), 1, "{moved_files:?}");
+        assert_eq!(
+            std::fs::read_to_string(&moved_files[0]).expect("kept"),
+            damaged
+        );
     }
 
     #[test]

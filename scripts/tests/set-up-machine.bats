@@ -225,37 +225,37 @@ start_fake_ownserp() {
 	mv -f "$program.copy" "$program"
 	printf 'trap "exit 0" TERM\nwhile :; do sleep 0.1; done\n' >"${program%/*}/$command"
 	(cd "${program%/*}" && exec "$program" "$command") >/dev/null 2>&1 3>&- &
-	STARTED_PID=$!
+	STARTED_PROCESS_ID=$!
 }
 
 @test "set-up-machine stops only the ownserp serve processes whose binary this install replaced" {
-	local replaced other_install other_replaced other_command process_id
+	local replaced_id other_install_id other_replaced_id other_command_id process_id
 	cp "$BINARY" "$BATS_TEST_TMPDIR/new-build"
 	start_fake_ownserp "$BINARY" serve
-	replaced=$STARTED_PID
+	replaced_id=$STARTED_PROCESS_ID
 	start_fake_ownserp "$BINARY" research
-	other_command=$STARTED_PID
+	other_command_id=$STARTED_PROCESS_ID
 	start_fake_ownserp "$BATS_TEST_TMPDIR/other/ownserp" serve
-	other_install=$STARTED_PID
+	other_install_id=$STARTED_PROCESS_ID
 	start_fake_ownserp "$BATS_TEST_TMPDIR/third/ownserp" serve
-	other_replaced=$STARTED_PID
+	other_replaced_id=$STARTED_PROCESS_ID
 	sleep 0.5
 	mv -f "$BATS_TEST_TMPDIR/new-build" "$BINARY"
 	cp "$BATS_TEST_TMPDIR/other/ownserp" "$BATS_TEST_TMPDIR/third/ownserp.copy"
 	mv -f "$BATS_TEST_TMPDIR/third/ownserp.copy" "$BATS_TEST_TMPDIR/third/ownserp"
 	touch -t 209901010000 "$BINARY"
 	link_tools "$SYSTEM_BIN" sleep
-	fake_tool pgrep "printf '%s\\n' $replaced $other_command $other_install $other_replaced"
+	fake_tool pgrep "printf '%s\\n' $replaced_id $other_command_id $other_install_id $other_replaced_id"
 	run setup_run --binary "$BINARY"
 	local alive=""
-	for process_id in "$replaced" "$other_command" "$other_install" "$other_replaced"; do
+	for process_id in "$replaced_id" "$other_command_id" "$other_install_id" "$other_replaced_id"; do
 		kill -0 "$process_id" 2>/dev/null && alive+="$process_id "
 		kill -9 "$process_id" 2>/dev/null || true
 	done
 	[ "$status" -eq 0 ]
-	[[ "$output" == *"(process IDs $replaced, $other_command)"* ]]
-	[[ "$output" == *"stopped the old ownserp servers (process ID $replaced)"* ]]
-	[ "$alive" = "$other_command $other_install $other_replaced " ]
+	[[ "$output" == *"(process IDs $replaced_id, $other_command_id)"* ]]
+	[[ "$output" == *"stopped the old ownserp servers (process ID $replaced_id)"* ]]
+	[ "$alive" = "$other_command_id $other_install_id $other_replaced_id " ]
 }
 
 @test "set-up-machine names the step and the rerun command when a termination signal stops it, and removes its staged file" {

@@ -29,7 +29,7 @@ pub(crate) use callers::CallerUse;
 use chain::{Cursor, load_chain, settle_tail};
 use file::{FileId, Gate, file_identity, lock_down_file, prepare_dir, sync_parent_dir};
 pub use heal::damaged_ledgers;
-pub(crate) use heal::damaged_within;
+pub(crate) use heal::newest_damaged_ledger_within;
 use inner::{ABANDONED_TOOL, Inner, Queued, ROWS_LOST_TOOL};
 pub use maintenance::{
     clear_reservations, removable_files, remove, reservation_files, rotate, rotate_damaged, verify,

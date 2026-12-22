@@ -101,7 +101,7 @@ Use the path of your own key. Without a signing key, `tag` stops. A key that `al
 ## What the workflow does
 
 - `verify-tag` fails the run unless the tag is `vX.Y.Z`, annotated, and on a commit in `main`.
-- `build` builds each target in its own job with `cargo auditable`: Linux and Windows on a machine of the same architecture, and both macOS targets on an Intel Mac, which cross-builds the Apple Silicon binary. No step runs a macOS binary, so run the installed one on a Mac after the release. The x86_64 Linux job also writes the CycloneDX SBOM.
+- `build` builds each target in its own job with `cargo auditable`: Linux and Windows on a machine of the same architecture, and both macOS targets on an Intel Mac, which cross-builds the Apple Silicon binary. No step runs a macOS binary, so run the installed one on a Mac after the release. The Apple Silicon job checks the signature of its binary with `codesign`, because such a Mac refuses a binary without a good one. The x86_64 Linux job also writes the CycloneDX SBOM.
 - `release` waits for a reviewer, then builds the installers and the MCPB bundle, lists every file in `sha256.sum`, and signs it with `MINISIGN_KEY`. It fails when the key or the changelog section for the version is missing.
 - The release notes are the `## [X.Y.Z]` section of `CHANGELOG.md`. The job uploads into a draft and publishes it only once every file is attached. It never replaces a published release, so fix a bad one with a higher version.
 

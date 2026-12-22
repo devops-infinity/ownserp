@@ -34,7 +34,10 @@ pub(super) fn bearer_tokens(
         let tokens = match read_token_file(&path, &label) {
             Ok(raw) => usable_tokens(resolver, is_http, &label, &raw),
             Err(error) => {
-                resolver.skip(format!("{}; no token was read from it", config_text(error)));
+                resolver.skip(format!(
+                    "{}; no token was read from it",
+                    config_message(error)
+                ));
                 Vec::new()
             }
         };
@@ -51,7 +54,7 @@ pub(super) fn bearer_tokens(
     )
 }
 
-fn config_text(error: Error) -> String {
+fn config_message(error: Error) -> String {
     match error {
         Error::Config(message) => message,
         other => other.to_string(),
@@ -102,7 +105,7 @@ fn usable_tokens(
         .map(str::trim)
         .filter(|entry| !entry.is_empty());
     for (index, entry) in entries.enumerate() {
-        match read_entry(&tokens, is_http, index + 1, entry) {
+        match parse_entry(&tokens, is_http, index + 1, entry) {
             Ok(token) => tokens.push(token),
             Err(problem) => resolver.skip(format!(
                 "{source} {problem}; that entry is skipped and lets nobody in"
@@ -112,7 +115,7 @@ fn usable_tokens(
     tokens
 }
 
-fn read_entry(
+fn parse_entry(
     tokens: &[(String, SecretString)],
     is_http: bool,
     position: usize,
@@ -292,9 +295,12 @@ mod tests {
                 base_overrides(),
             )
             .expect("settings");
-            let skipped = settings.skipped_entries();
-            assert_eq!(skipped.len(), 1, "{label}: {skipped:?}");
-            assert!(skipped[0].contains(expected), "{label}: {skipped:?}");
+            let skipped_entries = settings.skipped_entries();
+            assert_eq!(skipped_entries.len(), 1, "{label}: {skipped_entries:?}");
+            assert!(
+                skipped_entries[0].contains(expected),
+                "{label}: {skipped_entries:?}"
+            );
             assert_eq!(settings.static_token_names(), kept, "{label}");
         }
     }

@@ -15,7 +15,9 @@ use crate::atomic_file::{OWNER_ONLY, create_private_folder, write_atomically};
 use crate::exit::{self, CommandExit};
 use crate::help_text::{JSON_HELP, OUTPUT};
 use crate::output::{finish_after_print, print, report_failure, show_raw};
-use crate::skill_state::{Placement, SkillState, Verdict, decide, project_rows, skill_state_in};
+use crate::skill_state::{
+    InstallTrigger, SkillState, Verdict, decide, project_rows, skill_state_in,
+};
 use crate::ui::{Page, Row};
 
 const AUTO_TARGET: &str = "auto";
@@ -160,7 +162,7 @@ pub(crate) enum AutoInstallAction {
 
 #[derive(Debug, Clone, Copy)]
 struct Run<'a> {
-    placement: Placement,
+    trigger: InstallTrigger,
     switch: SkillAutoInstall,
     dry_run: bool,
     unwritable_step: &'a str,
@@ -169,7 +171,7 @@ struct Run<'a> {
 impl Run<'_> {
     const fn command(switch: SkillAutoInstall, dry_run: bool) -> Self {
         Self {
-            placement: Placement::Command,
+            trigger: InstallTrigger::Command,
             switch,
             dry_run,
             unwritable_step: COMMAND_UNWRITABLE_STEP,
@@ -180,7 +182,7 @@ impl Run<'_> {
 #[derive(Debug, Clone, Copy)]
 struct Request<'a> {
     run: Run<'a>,
-    keeps_record: bool,
+    should_keep_record: bool,
     project: Option<&'a Path>,
 }
 
@@ -236,7 +238,7 @@ impl InstallOutcome {
         rows.extend(
             self.real_file
                 .as_ref()
-                .map(|real| Row::path("Linked to", real)),
+                .map(|real_file| Row::path("Linked to", real_file)),
         );
         if let Change::Replaced { old_link } = &self.change {
             rows.extend(old_link.as_ref().map(|target| {
@@ -466,7 +468,7 @@ fn install_report(
     };
     let request = Request {
         run,
-        keeps_record: client.is_some(),
+        should_keep_record: client.is_some(),
         project: project.as_deref(),
     };
     let outcome = place_skill(&skills.join(SKILL_NAME), skill_markdown(), request)?;
@@ -480,10 +482,10 @@ fn install_report(
     })
 }
 
-fn unreadable(file: &Path, error: &str, placement: Placement) -> anyhow::Error {
-    let step = match placement {
-        Placement::Command => "move it away, or pass --to with another skills folder",
-        Placement::Startup => "move it away so the next install writes a fresh copy",
+fn unreadable(file: &Path, error: &str, trigger: InstallTrigger) -> anyhow::Error {
+    let step = match trigger {
+        InstallTrigger::Command => "move it away, or pass --to with another skills folder",
+        InstallTrigger::Startup => "move it away so the next install writes a fresh copy",
     };
     CommandExit::usage(format!(
         "{} cannot be read ({error}); {step}",
@@ -492,11 +494,11 @@ fn unreadable(file: &Path, error: &str, placement: Placement) -> anyhow::Error {
 }
 
 // A cloned project can carry a SKILL.md link to any file of the user, such as a shell profile.
-fn link_out_of_project(file: &Path, real: Option<&Path>, project: &Path) -> Option<PathBuf> {
+fn link_out_of_project(file: &Path, real_file: Option<&Path>, project: &Path) -> Option<PathBuf> {
     let is_link = std::fs::symlink_metadata(file).is_ok_and(|found| found.file_type().is_symlink());
-    let real = real.filter(|_| is_link)?;
+    let real_file = real_file.filter(|_| is_link)?;
     let root = std::fs::canonicalize(project).unwrap_or_else(|_| project.to_path_buf());
-    (!real.starts_with(root)).then(|| real.to_path_buf())
+    (!real_file.starts_with(root)).then(|| real_file.to_path_buf())
 }
 
 fn place_skill(
@@ -509,7 +511,7 @@ fn place_skill(
     let skills = folder.parent().unwrap_or(folder);
     let copy =
         inspect_skill_copy(folder, Some(skills), document).map_err(|error| error.to_string());
-    let decision = decide(run.switch, &copy, run.placement);
+    let decision = decide(run.switch, &copy, run.trigger);
     let mut real_file = linked_skill_file(folder).ok().flatten();
     let outcome = |real_file, change| InstallOutcome {
         file: file.clone(),
@@ -519,10 +521,10 @@ fn place_skill(
     if decision.is_switched_off {
         return Ok(outcome(real_file, Change::SwitchedOff));
     }
-    let writes = decision.writes();
+    let should_write = decision.should_write();
     let old_link = request
         .project
-        .filter(|_| writes)
+        .filter(|_| should_write)
         .and_then(|project| link_out_of_project(&file, real_file.as_deref(), project));
     if old_link.is_some() {
         real_file = None;
@@ -533,22 +535,26 @@ fn place_skill(
         Verdict::Install | Verdict::Replace => Change::Replaced { old_link },
         Verdict::Unchanged => Change::Unchanged,
         Verdict::KeepNewer(build) => return Ok(outcome(real_file, Change::KeptNewer(build))),
-        Verdict::Unreadable(error) => return Err(unreadable(&file, &error, run.placement)),
+        Verdict::Unreadable(error) => return Err(unreadable(&file, &error, run.trigger)),
     };
     if run.dry_run {
         return Ok(outcome(real_file, change));
     }
-    if writes {
-        let holder = target.parent().unwrap_or(folder);
-        let written = create_private_folder(holder)
+    if should_write {
+        let target_folder = target.parent().unwrap_or(folder);
+        let written = create_private_folder(target_folder)
             .and_then(|()| write_atomically(&target, document.as_bytes(), OWNER_ONLY));
         if let Err(error) = written {
-            return Err(unwritable_as_usage(error, holder, run.unwritable_step));
+            return Err(unwritable_as_usage(
+                error,
+                target_folder,
+                run.unwritable_step,
+            ));
         }
     }
     for record_folder in skill_record_folders(skills, real_file.as_deref()) {
-        if request.keeps_record || record_folder.join(SKILL_BUILD_RECORD).is_file() {
-            record_build(&record_folder, document, writes, request.project);
+        if request.should_keep_record || record_folder.join(SKILL_BUILD_RECORD).is_file() {
+            record_build(&record_folder, document, should_write, request.project);
         }
     }
     Ok(outcome(real_file, change))
@@ -564,10 +570,10 @@ fn record_build(skills: &Path, document: &str, was_written: bool, project: Optio
     }
     let record = skill_build_record(document.as_bytes());
     let file = skills.join(SKILL_BUILD_RECORD);
-    let real = std::fs::canonicalize(&file).ok().filter(|real| {
-        project.is_none_or(|root| link_out_of_project(&file, Some(real), root).is_none())
+    let real_file = std::fs::canonicalize(&file).ok().filter(|real_file| {
+        project.is_none_or(|root| link_out_of_project(&file, Some(real_file), root).is_none())
     });
-    let file = real.unwrap_or(file);
+    let file = real_file.unwrap_or(file);
     if let Err(error) = write_atomically(&file, record.as_bytes(), OWNER_ONLY) {
         tracing::warn!(
             "the build that wrote the {SKILL_NAME} skill in {} was not recorded, so an older build may replace it: {error:#}",
@@ -602,7 +608,7 @@ fn auto_install(home: &Path, run: Run<'_>) -> Vec<(ClientTool, anyhow::Result<In
         .map(|(tool, skills)| {
             let request = Request {
                 run,
-                keeps_record: true,
+                should_keep_record: true,
                 project: None,
             };
             let outcome = place_skill(&skills.join(SKILL_NAME), skill_markdown(), request);
@@ -643,7 +649,7 @@ fn enabled_auto_install(
 ) -> Vec<(ClientTool, anyhow::Result<InstallOutcome>)> {
     let unwritable_step = serve_unwritable_step(reading);
     let run = Run {
-        placement: Placement::Startup,
+        trigger: InstallTrigger::Startup,
         switch: reading.switch,
         dry_run: false,
         unwritable_step: &unwritable_step,
@@ -843,7 +849,7 @@ mod tests {
             document,
             Request {
                 run: Run::command(SkillAutoInstall::On, false),
-                keeps_record: false,
+                should_keep_record: false,
                 project: None,
             },
         )
@@ -1224,20 +1230,20 @@ mod tests {
             std::fs::write(&theirs, "# theirs\n").expect("seed");
             let link = home.join(".claude").join("skills");
             std::os::unix::fs::symlink(&dotfiles, &link).expect("link");
-            let real = std::fs::canonicalize(&theirs).expect("real path");
+            let real_file = std::fs::canonicalize(&theirs).expect("real path");
             if is_startup {
                 let lines = start_serve(&home, None);
                 assert!(
-                    lines[0].2.contains(&real.display().to_string()),
+                    lines[0].2.contains(&real_file.display().to_string()),
                     "{lines:?}"
                 );
             } else {
                 let installed = install_for(&home, &[]);
                 assert_eq!(
                     installed.to_json()["copies"][0]["realFile"],
-                    real.display().to_string()
+                    real_file.display().to_string()
                 );
-                let shown = format!("  Linked to: {}\n", real.display());
+                let shown = format!("  Linked to: {}\n", real_file.display());
                 assert!(
                     text_of(&installed).contains(&shown),
                     "{}",
@@ -1398,7 +1404,7 @@ mod tests {
     }
 
     #[test]
-    fn one_decision_covers_every_switch_copy_and_placement() {
+    fn one_decision_covers_every_switch_copy_and_trigger() {
         let differs = |newer_build: Option<&str>, is_edited| {
             Ok(SkillCopy::Differs {
                 newer_build: newer_build.map(str::to_owned),
@@ -1422,11 +1428,11 @@ mod tests {
         ];
         for switch in [SkillAutoInstall::On, SkillAutoInstall::Off] {
             for (copy, by_command, at_startup) in &cases {
-                for (placement, verdict) in [
-                    (Placement::Command, by_command),
-                    (Placement::Startup, at_startup),
+                for (trigger, verdict) in [
+                    (InstallTrigger::Command, by_command),
+                    (InstallTrigger::Startup, at_startup),
                 ] {
-                    check_decision(switch, copy, placement, verdict);
+                    check_decision(switch, copy, trigger, verdict);
                 }
             }
         }
@@ -1435,14 +1441,14 @@ mod tests {
     fn check_decision(
         switch: SkillAutoInstall,
         copy: &CopyState,
-        placement: Placement,
+        trigger: InstallTrigger,
         verdict: &Verdict,
     ) {
-        let case = format!("{switch:?} {copy:?} {placement:?}");
-        let decision = decide(switch, copy, placement);
+        let case = format!("{switch:?} {copy:?} {trigger:?}");
+        let decision = decide(switch, copy, trigger);
         assert_eq!(&decision.verdict, verdict, "{case}");
         assert_eq!(
-            decision.writes(),
+            decision.should_write(),
             switch == SkillAutoInstall::On
                 && matches!(verdict, Verdict::Install | Verdict::Replace),
             "{case}"

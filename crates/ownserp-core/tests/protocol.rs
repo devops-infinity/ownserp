@@ -29,7 +29,7 @@ struct Session {
     writer: tokio::io::WriteHalf<tokio::io::DuplexStream>,
     metrics: Arc<Metrics>,
     settings: Settings,
-    skipped: Vec<Value>,
+    skipped_messages: Vec<Value>,
     server: tokio::task::JoinHandle<ownserp_core::Result<()>>,
     _scratch: ScratchDir,
 }
@@ -84,7 +84,7 @@ impl Session {
             writer: client_write,
             metrics,
             settings,
-            skipped: Vec::new(),
+            skipped_messages: Vec::new(),
             server,
             _scratch: scratch,
         }
@@ -107,7 +107,7 @@ impl Session {
             if message.get("id") == Some(&json!(id)) {
                 return message;
             }
-            self.skipped.push(message);
+            self.skipped_messages.push(message);
         }
     }
 
@@ -346,9 +346,12 @@ async fn a_cancelled_in_flight_call_ends_promptly() {
         .await;
     assert_eq!(next["id"], 8, "{next}");
     assert!(
-        !session.skipped.iter().any(|message| message["id"] == 7),
+        !session
+            .skipped_messages
+            .iter()
+            .any(|message| message["id"] == 7),
         "a cancelled request must not be answered: {:?}",
-        session.skipped
+        session.skipped_messages
     );
     assert_ne!(next["result"]["isError"], true, "{next}");
 }

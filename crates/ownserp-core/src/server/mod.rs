@@ -2192,11 +2192,11 @@ mod tests {
             .await;
         assert_ne!(answer["result"]["isError"], true, "{answer}");
         let progress: Vec<&Value> = client
-            .skipped
+            .skipped_messages
             .iter()
             .filter(|message| message["method"] == "notifications/progress")
             .collect();
-        assert_eq!(progress.len(), 3, "{:?}", client.skipped);
+        assert_eq!(progress.len(), 3, "{:?}", client.skipped_messages);
         for (index, notification) in progress.iter().enumerate() {
             let params = &notification["params"];
             assert_eq!(params["progressToken"], "batch-1");
@@ -2215,7 +2215,7 @@ mod tests {
             .await;
         assert!(quiet.get("result").is_some(), "{quiet}");
         let progress_count = client
-            .skipped
+            .skipped_messages
             .iter()
             .filter(|message| message["method"] == "notifications/progress")
             .count();
