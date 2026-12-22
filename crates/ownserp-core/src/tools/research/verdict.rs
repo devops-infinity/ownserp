@@ -170,6 +170,8 @@ fn stopped_early(why: &str) -> String {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum StopKind {
     Budget,
+    /// A day limit or a busy ledger, with the seconds until it frees.
+    Wait(u64),
     Deadline,
 }
 
@@ -203,6 +205,9 @@ pub(crate) fn next_calls(inputs: &NextCallInputs<'_>) -> Vec<ResearchNextCall> {
             "Free: shows the credits spent and the budget left.",
         ));
     }
+    if let Some(StopKind::Wait(after_secs)) = inputs.stop {
+        return after_the_wait(inputs, after_secs);
+    }
     calls.extend(without_reads(inputs));
     if inputs.stop == Some(StopKind::Deadline) {
         calls.extend(lighter(inputs));
@@ -232,6 +237,23 @@ pub(crate) fn next_calls(inputs: &NextCallInputs<'_>) -> Vec<ResearchNextCall> {
     calls
 }
 
+// The refused call was one this run needed, so more reads or a wider run would only be refused too.
+fn after_the_wait(inputs: &NextCallInputs<'_>, after_secs: u64) -> Vec<ResearchNextCall> {
+    if inputs.verdict == Verdict::Sufficient {
+        return Vec::new();
+    }
+    let mut again = call(
+        RESEARCH_TOOL,
+        Value::Object(repeated(inputs.given)),
+        &format!(
+            "Runs the research again after {}, when the refused call can fit.",
+            counted(after_secs, "second", "seconds")
+        ),
+    );
+    again.after_secs = Some(after_secs);
+    vec![again]
+}
+
 pub(crate) fn dead_end_note(verdict: Verdict, calls: &[ResearchNextCall]) -> Option<Note> {
     (verdict != Verdict::Sufficient && calls.is_empty()).then(|| {
         Note::new(
@@ -258,6 +280,7 @@ fn call(tool: &str, arguments: Value, reason: &str) -> ResearchNextCall {
         tool: tool.to_owned(),
         arguments,
         reason: reason.to_owned(),
+        after_secs: None,
     }
 }
 
@@ -702,7 +725,12 @@ mod tests {
     #[test]
     fn every_next_call_respects_the_stop_the_reads_and_the_callers_tools() {
         let verdicts = [Verdict::Empty, Verdict::Thin, Verdict::Sufficient];
-        let stops = [None, Some(StopKind::Budget), Some(StopKind::Deadline)];
+        let stops = [
+            None,
+            Some(StopKind::Budget),
+            Some(StopKind::Wait(9)),
+            Some(StopKind::Deadline),
+        ];
         let efforts = [
             ResearchEffort::Quick,
             ResearchEffort::Standard,
@@ -721,7 +749,7 @@ mod tests {
         let unread = [None, Some("https://a.example/unread")];
         let access = [ReadAccess::Open, ReadAccess::Withheld, ReadAccess::Ceiling];
         let permit_sets: [&dyn Fn(&str) -> bool; 2] = [&every_tool, &no_reads_or_usage];
-        let total = 3 * 3 * 3 * 2 * 3 * 2 * 3 * 2;
+        let total = 3 * 4 * 3 * 2 * 3 * 2 * 3 * 2;
         for case_number in 0..total {
             let mut number = case_number;
             let verdict = pick(&verdicts, &mut number);
@@ -763,6 +791,16 @@ mod tests {
             calls.iter().all(|offered| (case.permits)(&offered.tool)),
             "{label}"
         );
+        if matches!(case.stop, Some(StopKind::Wait(_))) {
+            assert!(
+                calls
+                    .iter()
+                    .all(|offered| offered.tool == "research" && offered.after_secs == Some(9)),
+                "{label}: {calls:?}"
+            );
+            assert_eq!(calls.is_empty(), case.verdict == Verdict::Sufficient);
+            return;
+        }
         let given_rank = effort_rank(case.effort.as_str());
         if case.stop == Some(StopKind::Deadline) {
             for offered in calls.iter().filter(|offered| offered.tool == "research") {

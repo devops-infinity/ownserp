@@ -12,7 +12,8 @@ use sha2::{Digest, Sha256};
 use crate::error::{Error, Result};
 use crate::utc::{LATEST_RFC3339_SECS, SECONDS_PER_DAY, rfc3339};
 
-pub(crate) use live::{LiveTokens, StoreView, name_clash_message};
+use live::name_clash_message;
+pub(crate) use live::{LiveTokens, StoreView};
 
 /// The text every token made by the token store starts with.
 pub const TOKEN_PREFIX: &str = "ownserp_";
@@ -132,6 +133,30 @@ impl std::fmt::Debug for StoredToken {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct TokenStore {
     tokens: Vec<StoredToken>,
+    skipped: Vec<SkippedToken>,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct SkippedToken {
+    reason: String,
+    raw: serde_json::Value,
+}
+
+impl SkippedToken {
+    fn is_called(&self, id_or_name: &str) -> bool {
+        ["id", "name"].iter().any(|member| {
+            self.raw.get(member).and_then(serde_json::Value::as_str) == Some(id_or_name)
+        })
+    }
+}
+
+impl std::fmt::Debug for SkippedToken {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("SkippedToken")
+            .field("reason", &self.reason)
+            .finish_non_exhaustive()
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -150,6 +175,24 @@ impl TokenStore {
     /// Every token in the store, usable or not.
     pub fn tokens(&self) -> &[StoredToken] {
         &self.tokens
+    }
+
+    /// Why each entry that could not be used was skipped; the entries stay in the file and let nobody in.
+    pub fn skipped(&self) -> impl Iterator<Item = &str> {
+        self.skipped.iter().map(|entry| entry.reason.as_str())
+    }
+
+    pub(crate) fn skip_static_names(&mut self, path: &Path, static_names: &[String]) {
+        let (clashing, kept) = std::mem::take(&mut self.tokens)
+            .into_iter()
+            .partition::<Vec<_>, _>(|token| static_names.iter().any(|name| **name == *token.name));
+        self.tokens = kept;
+        for token in clashing {
+            self.skipped.push(SkippedToken {
+                reason: name_clash_message(path, &token.name),
+                raw: file::encoded(&token).unwrap_or_default(),
+            });
+        }
     }
 
     /// Whether the store holds no tokens.
@@ -190,14 +233,10 @@ impl TokenStore {
         crate::server::run_once::RunOnceStore::in_ledger_dir(ledger_dir).forget_caller(name)
     }
 
-    pub(crate) fn name_clash<'a>(
-        &self,
-        names: impl IntoIterator<Item = &'a str>,
-    ) -> Option<String> {
-        names
-            .into_iter()
-            .find(|name| self.tokens.iter().any(|token| &*token.name == *name))
-            .map(str::to_owned)
+    // A skipped entry with the same id or name would let its holder in once the first one is gone.
+    fn drop_skipped(&mut self, gone: &StoredToken) {
+        self.skipped
+            .retain(|entry| !entry.is_called(&gone.id) && !entry.is_called(&gone.name));
     }
 
     pub(crate) fn verify(&self, presented: &str, now: u64) -> StoreVerdict {
@@ -291,7 +330,8 @@ pub fn create_token(
             "the name {name} is already taken by a token in OWNSERP_BEARER_TOKENS or the bearer token file; pick another name"
         )));
     }
-    file::update(path, file::ADDING, |tokens| {
+    file::update(path, file::ADDING, |store| {
+        let tokens = &mut store.tokens;
         if tokens.iter().any(|token| &*token.name == name) {
             return Err(Error::InvalidArgs(format!(
                 "the token store already holds a token named {name}; pick another name, or run ownserp token remove {name} --yes first"
@@ -316,9 +356,9 @@ pub fn revoke_token(path: &Path, id_or_name: &str, now: u64) -> Result<Revocatio
     if !path_holds_file(path)? {
         return Ok(Revocation::NotFound);
     }
-    file::update(path, file::REVOKING, |tokens| {
-        let found = position_of(tokens, id_or_name);
-        let Some(token) = found.and_then(|index| tokens.get_mut(index)) else {
+    file::update(path, file::REVOKING, |store| {
+        let found = position_of(&store.tokens, id_or_name);
+        let Some(token) = found.and_then(|index| store.tokens.get_mut(index)) else {
             return Ok((Revocation::NotFound, false));
         };
         if token.revoked_at.is_some() {
@@ -334,8 +374,12 @@ pub fn remove_token(path: &Path, id_or_name: &str) -> Result<Option<StoredToken>
     if !path_holds_file(path)? {
         return Ok(None);
     }
-    file::update(path, file::REMOVING, |tokens| {
-        let removed = position_of(tokens, id_or_name).map(|index| tokens.remove(index));
+    file::update(path, file::REMOVING, |store| {
+        let removed =
+            position_of(&store.tokens, id_or_name).map(|index| store.tokens.remove(index));
+        if let Some(token) = &removed {
+            store.drop_skipped(token);
+        }
         let is_changed = removed.is_some();
         Ok((removed, is_changed))
     })

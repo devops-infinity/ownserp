@@ -1,17 +1,16 @@
 use std::io::IsTerminal;
-use std::sync::{Arc, OnceLock};
 
 use ownserp_core::serde_json::{Value, json};
 use ownserp_core::{
-    CancellationToken, CaseScore, EvalSummary, GoldenCase, OwnserpHandler, Settings, ToolContext,
-    stop_signal,
+    CancellationToken, CaseScore, EvalSummary, GoldenCase, Ledger, OwnserpHandler, Settings,
+    ShutdownSignals, ToolContext,
 };
 
 use crate::cli::EvalArgs;
 use crate::exit::{self, CommandExit};
 use crate::output::{finish_after_print, plural, print, tell};
 use crate::runtime;
-use crate::tool::flush_before_exit;
+use crate::tool::{flush_before_exit, run_until_stopped};
 use crate::ui::{Check, Page, Problem, Report, Section, Status};
 
 #[derive(Debug)]
@@ -41,7 +40,7 @@ pub(crate) fn run(args: EvalArgs) -> anyhow::Result<()> {
     let ledger = context.ledger().clone();
     let handler = OwnserpHandler::from_context(context, None)?;
     let shows_progress = !args.json && std::io::stderr().is_terminal();
-    let run = run_cases(&handler, &cases, shows_progress)?;
+    let run = run_cases(&handler, &ledger, &cases, shows_progress)?;
     flush_before_exit(&ledger);
     drop(handler);
     drop(ledger);
@@ -61,19 +60,27 @@ pub(crate) fn run(args: EvalArgs) -> anyhow::Result<()> {
 
 fn run_cases(
     handler: &OwnserpHandler,
+    ledger: &Ledger,
     cases: &[GoldenCase],
     shows_progress: bool,
 ) -> anyhow::Result<Run> {
     let runtime = runtime::current_thread()?;
     Ok(runtime::block_on_and_stop(runtime, async {
-        let cancellation = CancellationToken::new();
-        let watcher = cancellation.clone();
-        let stopped_by = Arc::new(OnceLock::new());
-        let first_signal = Arc::clone(&stopped_by);
-        let interrupt = tokio::spawn(async move {
-            let _ = first_signal.set(stop_signal().await);
-            watcher.cancel();
-        });
+        let mut signals = ShutdownSignals::register();
+        let next_stop = async || signals.next().await;
+        run_cases_until_stopped(handler, ledger, cases, shows_progress, next_stop).await
+    }))
+}
+
+async fn run_cases_until_stopped(
+    handler: &OwnserpHandler,
+    ledger: &Ledger,
+    cases: &[GoldenCase],
+    shows_progress: bool,
+    next_stop: impl AsyncFnMut() -> u8,
+) -> Run {
+    let cancellation = CancellationToken::new();
+    let scoring = async {
         let mut scores = Vec::with_capacity(cases.len());
         for (index, case) in cases.iter().enumerate() {
             if cancellation.is_cancelled() {
@@ -85,12 +92,10 @@ fn run_cases(
             }
             scores.push(ownserp_core::run_case(handler, case, position, &cancellation).await);
         }
-        interrupt.abort();
-        Run {
-            scores,
-            stopped_by: stopped_by.get().copied(),
-        }
-    }))
+        scores
+    };
+    let (scores, stopped_by) = run_until_stopped(scoring, next_stop, &cancellation, ledger).await;
+    Run { scores, stopped_by }
 }
 
 fn failure_of(

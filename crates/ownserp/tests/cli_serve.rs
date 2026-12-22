@@ -96,16 +96,15 @@ fn doctor_previews_the_http_refusals() {
         .expect("run");
     assert_eq!(output.status.code(), Some(1));
     let text = String::from_utf8(output.stdout).expect("utf8");
-    assert!(text.contains("reaches beyond this machine"), "{text}");
-    assert!(text.contains("needs a spending cap"), "{text}");
     assert!(
-        text.contains("et the session_budget_credits profile key"),
+        text.contains("needs a bearer token on every bind"),
         "{text}"
     );
+    assert!(text.contains("spending is not capped"), "{text}");
 }
 
 #[test]
-fn spend_cap_serve_refuses_an_open_bind_with_every_problem_in_one_error() {
+fn serve_on_an_open_bind_asks_only_for_a_token() {
     let (dir, profile) = scratch_with_profile("spend-cap-serve");
     let output = isolated(&dir)
         .args(["serve", "--http", "--bind", "0.0.0.0:0"])
@@ -115,21 +114,7 @@ fn spend_cap_serve_refuses_an_open_bind_with_every_problem_in_one_error() {
     assert_eq!(output.status.code(), Some(1), "{}", text_of(&output));
     let text = String::from_utf8_lossy(&output.stderr).to_string();
     assert!(text.contains("needs a bearer token"), "{text}");
-    assert!(text.contains("needs a spending cap"), "{text}");
-    assert!(
-        text.contains("et the session_budget_credits profile key"),
-        "{text}"
-    );
-    assert!(text.starts_with("error: 1 of 2: "), "{text}");
-    assert!(text.contains("\n\nerror: 2 of 2: "), "{text}");
-    assert!(
-        text.contains("the per_call_credit_ceiling profile key to cap one call"),
-        "{text}"
-    );
-    assert!(
-        text.contains("ownserp doctor --http --bind 0.0.0.0:0"),
-        "{text}"
-    );
+    assert!(!text.contains("spending cap"), "{text}");
 }
 
 #[test]
@@ -174,6 +159,38 @@ fn spend_cap_serve_on_loopback_starts_uncapped_and_warns() {
     let _ = child.kill();
     let _ = child.wait();
     assert!(was_warned, "{}", seen.join("\n"));
+}
+
+#[cfg(unix)]
+#[test]
+fn a_stop_signal_ends_a_stdio_server_whose_client_stays() {
+    use std::io::{BufRead, Write};
+    for signal in ["-INT", "-TERM", "-HUP"] {
+        let (dir, profile) = scratch_with_profile("stdio-signal");
+        let mut child = isolated(&dir)
+            .arg("serve")
+            .args(profile_flags(&dir, &profile))
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .expect("spawn");
+        let mut input = child.stdin.take().expect("stdin");
+        input.write_all(b"{not json\n").expect("a line");
+        let mut answer = String::new();
+        std::io::BufReader::new(child.stdout.take().expect("stdout"))
+            .read_line(&mut answer)
+            .expect("an answer");
+        assert!(answer.contains("-32700"), "{answer}");
+        let sent = std::process::Command::new("kill")
+            .args([signal, &child.id().to_string()])
+            .status()
+            .expect("kill");
+        assert!(sent.success(), "{signal}");
+        let ended = child.wait().expect("the server ends");
+        assert_eq!(ended.code(), Some(0), "{signal}");
+        drop(input);
+    }
 }
 
 #[test]
@@ -438,11 +455,15 @@ fn a_created_token_that_cannot_be_printed_fails_and_names_the_cleanup() {
 
 #[cfg(unix)]
 #[test]
-fn serve_refuses_a_token_file_others_can_read() {
+fn serve_names_a_bad_token_entry_and_refuses_only_without_a_good_one() {
     use std::os::unix::fs::PermissionsExt;
     let (dir, profile) = scratch_with_profile("serve-token-file");
     let tokens = dir.join("tokens");
-    std::fs::write(&tokens, "ci:cccccccccccccccccccccccccccccccccccc\n").expect("tokens");
+    std::fs::write(
+        &tokens,
+        "nakedsecret\nci:cccccccccccccccccccccccccccccccccccc\n",
+    )
+    .expect("tokens");
     std::fs::set_permissions(&tokens, std::fs::Permissions::from_mode(0o644)).expect("chmod");
     let output = isolated(&dir)
         .args(["serve", "--http", "--bearer-token-file"])
@@ -452,27 +473,35 @@ fn serve_refuses_a_token_file_others_can_read() {
         .expect("run");
     assert_eq!(output.status.code(), Some(1));
     let text = String::from_utf8(output.stderr).expect("utf8");
-    assert!(text.contains("chmod 600"), "{text}");
+    assert!(text.contains("entry 1 has no name"), "{text}");
+    assert!(text.contains("bearer token ci has fewer than"), "{text}");
+    let mode = std::fs::metadata(&tokens)
+        .expect("stat")
+        .permissions()
+        .mode();
+    assert_eq!(mode & 0o777, 0o600);
     assert!(!text.contains("cccccccc"), "{text}");
+    assert!(!text.contains("nakedsecret"), "{text}");
 }
 
-#[cfg(unix)]
 #[test]
-fn doctor_lists_a_token_file_others_can_read_as_a_problem() {
-    use std::os::unix::fs::PermissionsExt;
+fn doctor_names_a_bad_token_entry_as_a_warning() {
     let (dir, profile) = scratch_with_profile("doctor-token-file");
     let tokens = dir.join("tokens");
-    std::fs::write(&tokens, "ci:dddddddddddddddddddddddddddddddddddd\n").expect("tokens");
-    std::fs::set_permissions(&tokens, std::fs::Permissions::from_mode(0o644)).expect("chmod");
+    std::fs::write(
+        &tokens,
+        "ci:dddddddddddddddddddddddddddddddddddd\nnakedsecret\n",
+    )
+    .expect("tokens");
     let output = isolated(&dir)
-        .args(["doctor", "--bearer-token-file"])
+        .args(["doctor", "--json", "--bearer-token-file"])
         .arg(&tokens)
         .args(profile_flags(&dir, &profile))
         .output()
         .expect("run");
-    assert_eq!(output.status.code(), Some(1), "{}", text_of(&output));
-    let text = String::from_utf8_lossy(&output.stdout).to_string();
-    assert!(text.contains("chmod 600"), "{text}");
-    assert!(text.contains("Problems:\n"), "{text}");
-    assert!(!text_of(&output).contains("dddddddd"), "{text}");
+    let value = parse_json(&output.stdout);
+    let warnings = value["warnings"].to_string();
+    assert!(warnings.contains("entry 2 has no name"), "{value}");
+    assert!(!text_of(&output).contains("dddddddd"), "{value}");
+    assert!(!text_of(&output).contains("nakedsecret"), "{value}");
 }

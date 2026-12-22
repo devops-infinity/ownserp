@@ -26,6 +26,7 @@ mod fs_read;
 mod hash_key;
 mod holds;
 mod ledger;
+mod live_key;
 mod page;
 mod passage_model;
 mod projection;
@@ -70,11 +71,14 @@ pub use eval::{
     CaseScore, EvalSummary, EvalThresholds, GoldenCase, load_golden, planned_credits, run_case,
     summarize,
 };
-pub use hash_key::args_key_refusal;
+#[doc(hidden)]
+pub use file_safety::create_private_dir;
+pub use hash_key::{args_key_damage, args_key_refusal};
 pub use ledger::{
     CallRecord, Ledger, LedgerCheck, LedgerInspection, LedgerRow, LedgerState, PendingRow,
     Reservation, ReservationState, ToolTotals, Totals, args_key_path, clear_reservations,
-    ledger_file_path, removable_files, remove, reservation_files, rotate, rotate_damaged, verify,
+    damaged_ledgers, ledger_file_path, removable_files, remove, reservation_files, rotate,
+    rotate_damaged, verify,
 };
 pub use passage_model::{
     PassageModelDownload, PassageModelFileReport, PassageModelState, passage_model_directory,
@@ -86,7 +90,7 @@ pub use response::{AnswerBox, KnowledgeGraph, OrganicItem, PeopleAlsoAsk};
 pub use secrecy::{ExposeSecret, SecretString};
 pub use serde_json;
 #[doc(hidden)]
-pub use server::signals::stop_signal;
+pub use server::signals::ShutdownSignals;
 pub use server::{Metrics, OwnserpHandler, serve_http, serve_stdio};
 #[doc(hidden)]
 pub use server::{serve_http_on, serve_io};

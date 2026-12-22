@@ -249,10 +249,6 @@ pub(crate) fn codex_table(name: &str, transport: &Transport) -> String {
     table
 }
 
-pub(crate) fn shell_quote(text: &str) -> String {
-    format!("'{}'", text.replace('\'', "'\\''"))
-}
-
 #[cfg(test)]
 pub(crate) mod fixtures {
     use super::Transport;

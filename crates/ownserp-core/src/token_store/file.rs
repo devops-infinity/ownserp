@@ -1,15 +1,18 @@
-use std::collections::HashSet;
-use std::fs::{File, OpenOptions, TryLockError};
+use std::fs::{File, TryLockError};
 use std::io::Write;
 use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 
-use super::{DIGEST_BYTES, StoredToken, TokenStore, valid_id, valid_token_name};
+use super::{DIGEST_BYTES, SkippedToken, StoredToken, TokenStore, valid_id, valid_token_name};
 use crate::error::{Error, Result};
-use crate::file_safety::{create_private_dir, no_follow, read_private_text_retrying, sync_dir};
+use crate::file_safety::{
+    create_new_private_file, create_private_dir, open_private_read_write,
+    read_private_text_retrying, sync_dir,
+};
 use crate::stale_files::{is_temporary_of, remove_stale_files, temporary_name};
 use crate::utc::{parse_rfc3339, rfc3339};
 
@@ -43,7 +46,7 @@ const STALE_TEMPORARY: Duration = Duration::from_secs(60);
 #[serde(deny_unknown_fields)]
 struct RawStore {
     version: u32,
-    tokens: Vec<RawToken>,
+    tokens: Vec<Value>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -120,24 +123,44 @@ fn parse_store(path: &Path, raw: &str) -> Result<TokenStore> {
             ),
         ));
     }
-    let mut tokens: Vec<StoredToken> = Vec::with_capacity(parsed.tokens.len());
-    let mut ids: HashSet<String> = HashSet::with_capacity(parsed.tokens.len());
-    let mut names: HashSet<Arc<str>> = HashSet::with_capacity(parsed.tokens.len());
-    for (index, raw_token) in parsed.tokens.into_iter().enumerate() {
-        let token = token_from_raw(raw_token)
-            .map_err(|reason| refused(path, format!("entry {} {reason}", index + 1)))?;
-        if !ids.insert(token.id.clone()) {
-            return Err(refused(path, format!("holds the id {} twice", token.id)));
+    let mut store = TokenStore::default();
+    for (index, raw) in parsed.tokens.into_iter().enumerate() {
+        let entry = serde_json::from_value::<RawToken>(raw.clone())
+            .map_err(|_| "is not a token entry with the members ownserp writes".to_owned())
+            .and_then(token_from_raw)
+            .and_then(|token| unique_among(&mut store.tokens, token));
+        match entry {
+            Ok(token) => store.tokens.push(token),
+            Err(reason) => store.skipped.push(SkippedToken {
+                reason: format!(
+                    "token store {} entry {} {reason}; that entry is skipped and lets nobody in",
+                    path.display(),
+                    index + 1
+                ),
+                raw,
+            }),
         }
-        if !names.insert(Arc::clone(&token.name)) {
-            return Err(refused(
-                path,
-                format!("holds the name {} twice", token.name),
-            ));
-        }
-        tokens.push(token);
     }
-    Ok(TokenStore { tokens })
+    Ok(store)
+}
+
+fn unique_among(
+    tokens: &mut [StoredToken],
+    token: StoredToken,
+) -> std::result::Result<StoredToken, String> {
+    if let Some(first) = tokens.iter_mut().find(|known| known.id == token.id) {
+        // Two entries of one token: a revocation or an earlier expiry in either one holds.
+        first.revoked_at = first.revoked_at.or(token.revoked_at);
+        first.expires_at = match (first.expires_at, token.expires_at) {
+            (Some(one), Some(other)) => Some(one.min(other)),
+            (one, other) => one.or(other),
+        };
+        return Err(format!("repeats the id {}", token.id));
+    }
+    if tokens.iter().any(|known| known.name == token.name) {
+        return Err(format!("repeats the name {}", token.name));
+    }
+    Ok(token)
 }
 
 fn token_from_raw(raw: RawToken) -> std::result::Result<StoredToken, String> {
@@ -197,6 +220,10 @@ fn raw_from_token(token: &StoredToken) -> RawToken {
     }
 }
 
+pub(super) fn encoded(token: &StoredToken) -> serde_json::Result<Value> {
+    serde_json::to_value(raw_from_token(token))
+}
+
 #[cfg(unix)]
 fn folder_problem(path: &Path) -> Option<String> {
     use std::os::unix::fs::MetadataExt;
@@ -209,7 +236,7 @@ fn folder_problem(path: &Path) -> Option<String> {
             folder.display()
         ));
     }
-    (metadata.mode() & 0o022 != 0).then(|| {
+    (!crate::file_safety::close_folder_to_others(folder, &metadata)).then(|| {
         format!(
             "sits in {}, which the group or other users can write; run chmod 700 on that folder",
             folder.display()
@@ -232,7 +259,7 @@ pub(super) fn parent_of(path: &Path) -> &Path {
 pub(super) fn update<T>(
     path: &Path,
     limits: Limits,
-    change: impl FnOnce(&mut Vec<StoredToken>) -> Result<(T, bool)>,
+    change: impl FnOnce(&mut TokenStore) -> Result<(T, bool)>,
 ) -> Result<T> {
     let folder = parent_of(path);
     prepare_folder(path, folder)?;
@@ -245,7 +272,7 @@ pub(super) fn update<T>(
         is_temporary_of(name, &base)
     });
     let (mut store, old_length) = read_store_capped(path, limits.read)?;
-    let (outcome, changed) = change(&mut store.tokens)?;
+    let (outcome, changed) = change(&mut store)?;
     if changed {
         write_store(path, folder, &store, old_length.max(limits.write))?;
     }
@@ -264,15 +291,7 @@ struct StoreLock {
 impl StoreLock {
     fn acquire(path: &Path) -> Result<Self> {
         let lock_path = path.with_file_name(format!("{}.lock", file_name(path)));
-        let mut options = OpenOptions::new();
-        options.create(true).truncate(false).write(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            options.mode(0o600);
-        }
-        no_follow(&mut options);
-        let file = options.open(&lock_path).map_err(|error| {
+        let file = open_private_read_write(&lock_path).map_err(|error| {
             refused(path, format!("cannot open its lock file: {}", error.kind()))
         })?;
         let deadline = Instant::now() + LOCK_WAIT;
@@ -312,7 +331,13 @@ fn file_name(path: &Path) -> String {
 fn write_store(path: &Path, folder: &Path, store: &TokenStore, allowed: u64) -> Result<()> {
     let raw = RawStore {
         version: STORE_VERSION,
-        tokens: store.tokens.iter().map(raw_from_token).collect(),
+        tokens: store
+            .tokens
+            .iter()
+            .map(encoded)
+            .chain(store.skipped.iter().map(|entry| Ok(entry.raw.clone())))
+            .collect::<serde_json::Result<_>>()
+            .map_err(|error| refused(path, format!("cannot be encoded: {error}")))?,
     };
     let mut bytes = serde_json::to_vec_pretty(&raw)
         .map_err(|error| refused(path, format!("cannot be encoded: {error}")))?;
@@ -330,16 +355,7 @@ fn write_store(path: &Path, folder: &Path, store: &TokenStore, allowed: u64) -> 
         .duration_since(UNIX_EPOCH)
         .map_or(0, |elapsed| elapsed.as_nanos());
     let temporary = folder.join(temporary_name(&file_name(path), stamp));
-    let mut options = OpenOptions::new();
-    options.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
-    }
-    no_follow(&mut options);
-    let written = options
-        .open(&temporary)
+    let written = create_new_private_file(&temporary)
         .and_then(|mut file| {
             file.write_all(&bytes)?;
             file.sync_all()

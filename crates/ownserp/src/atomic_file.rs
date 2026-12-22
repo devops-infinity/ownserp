@@ -4,7 +4,9 @@ use std::path::Path;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::Context;
-use ownserp_core::{ClientScope, is_temporary_of, remove_stale_files, temporary_name};
+use ownserp_core::{
+    ClientScope, create_private_dir, is_temporary_of, remove_stale_files, temporary_name,
+};
 
 use crate::exit::CommandExit;
 
@@ -14,13 +16,7 @@ pub(crate) const WORLD_READABLE: u32 = 0o644;
 const STALE_AFTER: Duration = Duration::from_secs(60);
 
 pub(crate) fn create_private_folder(folder: &Path) -> anyhow::Result<()> {
-    let mut builder = std::fs::DirBuilder::new();
-    builder.recursive(true);
-    #[cfg(unix)]
-    std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
-    builder
-        .create(folder)
-        .with_context(|| format!("creating {}", folder.display()))
+    create_private_dir(folder).with_context(|| format!("creating {}", folder.display()))
 }
 
 pub(crate) fn refuse_link_out_of_project(scope: &ClientScope, file: &Path) -> anyhow::Result<()> {

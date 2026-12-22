@@ -1,14 +1,26 @@
 # Upgrading OwnSERP
 
-This page holds the steps to move from 5.0.0 to 6.0.0, and from 4.0.0 to 5.0.0. `CHANGELOG.md` lists every change, including the ones that need no step.
+This page holds the steps to move from 5.0.0 to [Unreleased], and from 4.0.0 to 5.0.0. `CHANGELOG.md` lists every change, including the ones that need no step.
 
-On 4.0.0? Do the steps of both parts, and skip the two that 6.0.0 changed again: they say so.
+6.0.0 was tagged and never published, and [Unreleased] carries its changes, so there is one step from 5.0.0.
+
+On 4.0.0? Do the steps of both parts, and skip the two that changed again: they say so.
 
 On 3.x? Follow the [UPGRADING.md of the v4.0.0 release](https://github.com/devops-infinity/ownserp/blob/v4.0.0/UPGRADING.md) first, then come back here.
 
-## From 5.0.0 to 6.0.0
+## From 5.0.0 to [Unreleased]
 
-Two changes need a look, and nothing here needs a new setting.
+Three changes need a look, and nothing here needs a new setting.
+
+### A start no longer stops at a bad entry or a missing budget
+
+This change is breaking for an operator who counts on a refused start as a check.
+
+Before: one bad bearer token, host, or tool name stopped every command, an entry in `callers.json` for a name without a token stopped `serve --http`, and a bind beyond loopback needed `session_budget_credits`.
+
+After: a bad entry is skipped and named in the log and in `ownserp doctor`, and lets nobody in. The server starts on every bind with one usable token, and warns when no budget caps the spending.
+
+Fix: read the warnings of `ownserp doctor --http` in place of the exit code of a start, and set `session_budget_credits` when callers beyond this machine must not spend without a cap.
 
 ### The agent skill install always writes
 
@@ -38,11 +50,17 @@ Fix: read a local page with `ownsearch fetch URL`.
 - A repeated search within 6 hours comes from memory at 0 credits. A client that needs a live answer each time sends `tbs`, or the operator sets `cache_ttl_secs = 0`.
 - The passage model, about 132 MB, is downloaded by the first `research` call that reads pages.
 - Requests to Serper and GitHub no longer carry `ownserp/VERSION` as the user agent.
+- A damaged ledger, reservation file, run-once store, or `args.key` is moved aside in the ledger folder and stays there. Delete the `*damaged*` files when nobody needs them, or run `ownserp audit remove`, which deletes all ledger files.
+- A script that reads the `state` of the reservation file meets `repairable` where it met `damaged`, and `ownserp audit verify` exits `0` for it.
+- A key stored with `ownserp config set-api-key` reaches a running server without a restart.
+- Your own profile, token file, and other files with mode 664, and your own folders with mode 775, work as they are. ownserp closes them to other users and names each one in the log.
 
 ### Rust API of ownserp-core
 
+- `stop_signal` is gone. Make a `ShutdownSignals` with `register` before the work starts, and wait with `next` for each signal.
 - `SkillCopy::Link` is gone. `linked_skill_file` returns the real file of a linked copy.
 - `is_edited` of `SkillCopy::Differs` is true when no build record vouches for the text, also when there is no record.
+- `ReservationState` has the new variant `Repairable`, `LedgerState::DamagedChain` is usable, and `rotate_damaged` carries each caller's last 24 hours.
 
 ## Who is affected by 5.0.0
 
@@ -98,7 +116,7 @@ Fix: update a script that reads these exit codes.
 
 ## The agent skill install leaves more copies alone
 
-Skip this step when you go to 6.0.0, which replaces every copy and follows links.
+Skip this step when you go to [Unreleased], which replaces every copy and follows links.
 
 Before: `ownserp serve` replaced any copy that differed, and wrote through a linked folder.
 
@@ -108,7 +126,7 @@ Fix: to get the built-in text back, run the command that `ownserp doctor` names,
 
 ## Stricter checks
 
-Skip this step when you go to 6.0.0, which loads every profile version and sends local addresses.
+Skip this step when you go to [Unreleased], which loads every profile version and sends local addresses.
 
 - A profile with a `version` other than 1 is refused. Set `version = 1` or delete the line.
 - `scrape` and `lens` refuse 100.64.0.0/10, all of 0.0.0.0/8, host names without a dot, and names under `.lan`, `.corp`, `.home`, and `.localdomain`, before any credit is spent. Serper cannot reach such an address, so pass a public URL.
@@ -140,6 +158,6 @@ Fix: in a checkout that has the git hooks on, pull and go on, because git reads 
 
 ## Roll back
 
-From 6.0.0 to 5.0.0, set `version = 1` in a profile that holds another version, then install 5.0.0 through the same channel. No stored file changed its format.
+From [Unreleased] to 5.0.0, set `version = 1` in a profile that holds another version, then install 5.0.0 through the same channel. No stored file changed its format. A server on a bind beyond this machine needs `session_budget_credits` again.
 
 From 5.0.0 to 4.0.0, stop every ownserp process on the ledger folder, delete `run-once.jsonl`, `run-once.lock`, and the `run-once` folder from it, because 4.0.0 cannot read them, then install 4.0.0 through the same channel and start it again. Deleting them forgets the stored answers, so a repeat of a keyed call pays again.

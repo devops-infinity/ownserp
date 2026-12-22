@@ -13,13 +13,14 @@ use secrecy::{ExposeSecret, SecretString};
 use serde::Serialize;
 
 use crate::error::{Error, Result};
-use crate::token_store::{TokenStore, name_clash_message};
+use crate::token_store::TokenStore;
 use crate::types::{ApiKeySource, PackTier, TimeFilter};
 use crate::utc::unix_now;
 
 pub(crate) use dirs::default_data_dir;
 pub(crate) use dirs::process_env;
 pub(crate) use dirs::{config_dir_from, local_app_data_dir_from};
+pub(crate) use keychain::{KeyReader, read_stored_key};
 pub use keychain::{
     KeychainDeletion, KeychainLookup, keychain_delete, keychain_lookup, keychain_set,
 };
@@ -471,6 +472,8 @@ pub struct Settings {
     removed_variables: Vec<(String, Option<String>)>,
     sources: Vec<(&'static str, SettingSource)>,
     failed: Vec<&'static str>,
+    skipped_entries: Vec<String>,
+    key_reader: Option<KeyReader>,
 }
 
 #[derive(Clone)]
@@ -479,6 +482,7 @@ struct Access {
     bind: String,
     bearer_tokens: Vec<(String, SecretString)>,
     bearer_token_file: Option<PathBuf>,
+    skipped_tokens: Vec<String>,
     has_ignored_token_variable: bool,
     token_store: Option<PathBuf>,
     allowed_hosts: Option<Vec<String>>,
@@ -516,6 +520,11 @@ impl Settings {
         self.profile_warning.as_deref()
     }
 
+    /// Each bearer token, allowed host, or tool name that could not be used and was skipped, with its reason.
+    pub fn skipped_entries(&self) -> &[String] {
+        &self.skipped_entries
+    }
+
     /// Serper API key, when one was found.
     pub fn api_key(&self) -> Option<&SecretString> {
         self.api_key.as_ref()
@@ -531,6 +540,19 @@ impl Settings {
     /// Where the API key came from, or that none was found.
     pub const fn api_key_source(&self) -> ApiKeySource {
         self.api_key_source
+    }
+
+    // SERPER_API_KEY wins over the keychain for the life of the process.
+    pub(crate) fn key_reader(&self) -> Option<KeyReader> {
+        self.key_reader
+            .clone()
+            .filter(|_| self.api_key_source != ApiKeySource::Environment)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn reading_keys_with(mut self, reader: KeyReader) -> Self {
+        self.key_reader = Some(reader);
+        self
     }
 
     /// Reason the keychain lookup failed, when it did.
@@ -753,34 +775,24 @@ impl Settings {
     }
 
     pub(crate) fn http_refusals(&self) -> Vec<Error> {
-        let reach = self.reach_beyond_this_machine();
         let census = self.token_census(unix_now());
+        if census.usable > 0 {
+            return Vec::new();
+        }
         let mut refusals: Vec<Error> = census
             .problems
             .into_iter()
             .map(|problem| {
                 Error::Config(format!(
-                    "{problem}; serve --http refuses to start until it is fixed, and ownserp doctor checks the fix"
+                    "{problem}; serve --http starts once one token is usable, and ownserp doctor checks the fix"
                 ))
             })
             .collect();
-        if census.usable == 0 {
-            refusals.push(Error::Config(format!(
-                "serve --http needs a bearer token on every bind and none is usable in {} or the static tokens; {}; the stdio transport (ownserp serve without --http) needs no token",
-                self.token_store_named(),
-                self.missing_token_remedy()
-            )));
-        }
-        if let (None, Some(reason)) = (self.costs.session_budget_credits, &reach) {
-            refusals.push(Error::Config(spend_cap_problem(reason, &self.access.bind)));
-        }
-        refusals.extend(
-            self.access
-                .bearer_tokens
-                .iter()
-                .filter_map(|(name, token)| tokens::token_problem(name, token.expose_secret()))
-                .map(Error::Config),
-        );
+        refusals.push(Error::Config(format!(
+            "serve --http needs a bearer token on every bind and none is usable in {} or the static tokens; {}; the stdio transport (ownserp serve without --http) needs no token",
+            self.token_store_named(),
+            self.missing_token_remedy()
+        )));
         refusals
     }
 
@@ -795,18 +807,16 @@ impl Settings {
     fn token_census(&self, now: u64) -> TokenCensus {
         let mut census = TokenCensus {
             usable: self.access.bearer_tokens.len(),
-            problems: Vec::new(),
+            problems: self.access.skipped_tokens.clone(),
         };
         let Some(path) = &self.access.token_store else {
             return census;
         };
         match TokenStore::load(path) {
-            Ok(store) => {
+            Ok(mut store) => {
+                store.skip_static_names(path, &self.static_token_names());
                 census.usable = census.usable.saturating_add(store.usable(now));
-                let names = self.static_token_names();
-                if let Some(name) = store.name_clash(names.iter().map(String::as_str)) {
-                    census.problems.push(name_clash_message(path, &name));
-                }
+                census.problems.extend(store.skipped().map(str::to_owned));
             }
             Err(Error::Config(message)) => census.problems.push(message),
             Err(other) => census.problems.push(other.to_string()),
@@ -847,12 +857,6 @@ impl Settings {
             ),
         }
     }
-}
-
-pub(crate) fn spend_cap_problem(reason: &str, bind: &str) -> String {
-    format!(
-        "{reason}, so the server needs a spending cap; set the session_budget_credits profile key to the most credits all callers may spend together, and the per_call_credit_ceiling profile key to cap one call, then check the result with ownserp doctor --http --bind {bind}; a loopback bind such as 127.0.0.1:8777 may run uncapped with a warning when no outside allowed host is set"
-    )
 }
 
 /// Parses a credit pack name such as starter or scale, ignoring case and surrounding spaces.
@@ -1019,7 +1023,7 @@ mod tests {
     }
 
     #[test]
-    fn an_outside_host_on_a_loopback_bind_without_a_budget_lists_every_missing_setting_at_once() {
+    fn an_outside_host_or_an_open_bind_needs_a_token_and_no_budget() {
         let settings = load(
             "outside-host-missing",
             "allowed_hosts = [\"search.example.com\"]\n",
@@ -1029,7 +1033,7 @@ mod tests {
         .expect("settings");
         assert!(bind_is_loopback(settings.bind()));
         let refusals = refusal_texts(&settings);
-        assert_eq!(refusals.len(), 2, "{refusals:?}");
+        assert_eq!(refusals.len(), 1, "{refusals:?}");
         assert!(
             refusals[0].contains("serve --http needs a bearer token on every bind"),
             "{refusals:?}"
@@ -1038,15 +1042,18 @@ mod tests {
             refusals[0].contains("create one with ownserp token create <name>"),
             "{refusals:?}"
         );
-        assert!(
-            refusals[1].contains("allowed_hosts names the host search.example.com"),
-            "{refusals:?}"
-        );
-        assert!(
-            refusals[1]
-                .contains("needs a spending cap; set the session_budget_credits profile key"),
-            "{refusals:?}"
-        );
+        let open = load(
+            "outside-host-open",
+            "allowed_hosts = [\"search.example.com\"]\n",
+            &[STRONG_TOKENS],
+            Overrides {
+                bind: Some("0.0.0.0:8777".to_owned()),
+                ..http_overrides()
+            },
+        )
+        .expect("settings");
+        assert!(refusal_texts(&open).is_empty());
+        assert!(!open.spending_is_capped());
         let local = load(
             "outside-host-none",
             "",
@@ -1239,15 +1246,7 @@ mod tests {
                         .any(|text| text.contains("is not valid token store JSON"));
                     assert_eq!(
                         store_refusal,
-                        state == StoreState::Unreadable,
-                        "{case}: {refusals:?}"
-                    );
-                    let spend_refusal = refusals
-                        .iter()
-                        .any(|text| text.contains("needs a spending cap"));
-                    assert_eq!(
-                        spend_refusal,
-                        !bind_is_loopback(bind),
+                        !is_usable && state == StoreState::Unreadable,
                         "{case}: {refusals:?}"
                     );
                     for text in &refusals {

@@ -412,13 +412,123 @@ async fn a_sync_saves_verified_files_once_and_refuses_a_file_whose_sha256_does_n
     assert_eq!(recorded, "pinned");
 }
 
-fn install_source(server: &MockServer) -> install::Source {
-    install::Source {
-        client: files::download_client().expect("client"),
-        base_url: server.uri(),
-        files: vec![pinned_file("good", b"weights")],
-        revision: "pinned",
+fn install_source(server: &MockServer) -> impl FnOnce() -> Result<install::Source> + use<> {
+    let base_url = server.uri();
+    move || {
+        Ok(install::Source {
+            client: files::download_client(files::DOWNLOAD_SILENCE)?,
+            base_url,
+            files: vec![pinned_file("good", b"weights")],
+            revision: "pinned",
+        })
     }
+}
+
+/// Answers one request with these bytes and a pause after each, then holds the connection open when `then_silent` is set.
+fn dripping_server(body: &'static [u8], pause: Duration, then_silent: bool) -> String {
+    use std::io::{Read, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+    let url = format!("http://{}", listener.local_addr().expect("address"));
+    std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().expect("a request");
+        let _ = stream.read(&mut [0_u8; 1024]);
+        let head = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n", body.len());
+        stream.write_all(head.as_bytes()).expect("the head");
+        let sent = if then_silent { 1 } else { body.len() };
+        for byte in body.iter().take(sent) {
+            std::thread::sleep(pause);
+            if stream.write_all(&[*byte]).is_err() {
+                return;
+            }
+        }
+        let _ = stream.read(&mut [0_u8; 1024]);
+    });
+    url
+}
+
+#[tokio::test]
+async fn a_slow_download_finishes_and_a_silent_one_stops_and_leaves_no_partial_file() {
+    const SILENCE: Duration = Duration::from_millis(1_000);
+    let scratch = ScratchDir::new("passage-slow-line");
+    let directory = scratch.join(PASSAGE_MODEL_DIRECTORY);
+    let client = files::download_client(SILENCE).expect("client");
+    let file = pinned_file("good", b"weights");
+    let sync = |url: String| {
+        let (client, directory) = (&client, &directory);
+        async move { sync_files(client, &url, directory, &[file], "pinned", |_| {}).await }
+    };
+    let silent = sync(dripping_server(b"weights", Duration::ZERO, true)).await;
+    assert_eq!(
+        silent.expect_err("a silent line").to_string(),
+        "network failure while reading the passage model"
+    );
+    assert_eq!(std::fs::read_dir(&directory).expect("folder").count(), 0);
+    let slow = dripping_server(b"weights", SILENCE / 4, false);
+    sync(slow).await.expect("a line that keeps moving finishes");
+    assert_eq!(
+        std::fs::read(directory.join("good")).expect("saved"),
+        b"weights"
+    );
+}
+
+#[tokio::test]
+async fn a_stopped_download_removes_its_partial_file() {
+    let scratch = ScratchDir::new("passage-stopped");
+    let directory = scratch.join(PASSAGE_MODEL_DIRECTORY);
+    let client = test_client();
+    let url = dripping_server(b"weights", Duration::ZERO, true);
+    let files = [pinned_file("good", b"weights")];
+    let names = || std::fs::read_dir(&directory).map_or(0, Iterator::count);
+    let wait_for = async |count: usize| {
+        for _ in 0..200 {
+            if names() == count {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        panic!("the folder never held {count} files");
+    };
+    tokio::select! {
+        _ = sync_files(&client, &url, &directory, &files, "pinned", |_| {}) => {
+            panic!("the server never sends the rest");
+        }
+        () = wait_for(1) => {}
+    }
+    wait_for(0).await;
+}
+
+#[tokio::test]
+async fn a_call_during_a_download_or_after_a_failure_builds_no_client() {
+    let unused = || -> Result<install::Source> { panic!("the source was built") };
+    let server = slow_model_server(503).await;
+    let scratch = ScratchDir::new("passage-no-client");
+    let directory = scratch.join(PASSAGE_MODEL_DIRECTORY);
+    install::start(install_source(&server), directory.clone());
+    assert_eq!(
+        install::start(unused, directory.clone()),
+        Fallback::Downloading
+    );
+    until_download_ends(&directory).await;
+    assert!(matches!(
+        install::start(unused, directory),
+        Fallback::DownloadFailed(_)
+    ));
+}
+
+#[tokio::test]
+async fn a_client_that_cannot_be_built_is_a_recorded_failure() {
+    let scratch = ScratchDir::new("passage-client-failure");
+    let directory = scratch.join(PASSAGE_MODEL_DIRECTORY);
+    let broken = || Err(crate::Error::Config("no TLS root certificates".to_owned()));
+    assert_eq!(
+        install::start(broken, directory.clone()),
+        Fallback::Downloading
+    );
+    let state = until_download_ends(&directory).await;
+    assert!(
+        matches!(&state, PassageModelDownload::Failed { reason, .. } if reason.contains("no TLS root")),
+        "{state:?}"
+    );
 }
 
 async fn slow_model_server(status: u16) -> MockServer {
@@ -475,6 +585,34 @@ async fn a_missing_model_is_downloaded_once_in_the_background() {
     crate::test_upstream::assert_requests_name_no_tool(&server).await;
 }
 
+#[test]
+fn a_download_whose_runtime_stopped_is_unfinished_and_leaves_the_lock_free() {
+    let runtime = || {
+        tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .expect("runtime")
+    };
+    let server_runtime = runtime();
+    let server = server_runtime.block_on(slow_model_server(200));
+    let scratch = ScratchDir::new("passage-cut-off");
+    let directory = scratch.join(PASSAGE_MODEL_DIRECTORY);
+    let short_command = runtime();
+    let _entered = short_command.enter();
+    install::start(install_source(&server), directory.clone());
+    drop(_entered);
+    short_command.shutdown_timeout(Duration::from_millis(500));
+    assert!(passage_model_download_is_unfinished());
+    assert_eq!(
+        passage_model_download(&directory),
+        PassageModelDownload::Idle
+    );
+    let finished = server_runtime
+        .block_on(async { install_source(&server)()?.sync(&directory, |_| {}).await });
+    assert_eq!(finished.expect("the next process finishes it").len(), 1);
+}
+
 #[tokio::test]
 async fn a_failed_download_is_told_and_not_tried_again_at_once() {
     let server = slow_model_server(503).await;
@@ -501,6 +639,32 @@ async fn a_failed_download_is_told_and_not_tried_again_at_once() {
     assert_eq!(retried, Fallback::Downloading);
     until_download_ends(&directory).await;
     assert_eq!(server.received_requests().await.expect("sent").len(), 2);
+}
+
+#[tokio::test]
+async fn a_failure_the_disk_refuses_to_keep_is_not_tried_again_at_once_and_a_future_one_is_ignored()
+{
+    let server = slow_model_server(503).await;
+    let scratch = ScratchDir::new("passage-unwritable-failure");
+    let directory = scratch.join(PASSAGE_MODEL_DIRECTORY);
+    let failure = directory.join("last-failure");
+    std::fs::create_dir_all(&failure).expect("nothing can be written there");
+    install::start(install_source(&server), directory.clone());
+    until_download_ends(&directory).await;
+    let told = install::start(install_source(&server), directory.clone());
+    assert!(matches!(&told, Fallback::DownloadFailed(_)), "{told:?}");
+    assert_eq!(server.received_requests().await.expect("sent").len(), 1);
+
+    let ahead = scratch.join("ahead");
+    std::fs::create_dir_all(&ahead).expect("folder");
+    std::fs::write(
+        ahead.join("last-failure"),
+        "2999-01-01T00:00:00Z\nfrom a clock that ran ahead",
+    )
+    .expect("a failure in the future");
+    let retried = install::start(install_source(&server), ahead.clone());
+    assert_eq!(retried, Fallback::Downloading);
+    until_download_ends(&ahead).await;
 }
 
 #[tokio::test]

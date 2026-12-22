@@ -208,11 +208,20 @@ fn plain_command(rest: &str) -> String {
 
 /// A count with its word, such as `1 credit` or `3 credits`.
 pub(crate) fn plural<N: std::fmt::Display + PartialEq + From<u8>>(count: N, one: &str) -> String {
-    if count == N::from(1) {
-        format!("1 {one}")
-    } else {
-        format!("{count} {one}s")
-    }
+    counted(count, one, &format!("{one}s"))
+}
+
+pub(crate) fn counted<N: std::fmt::Display + PartialEq + From<u8>>(
+    count: N,
+    one: &str,
+    many: &str,
+) -> String {
+    let word = if count == N::from(1) { one } else { many };
+    format!("{count} {word}")
+}
+
+pub(crate) fn shell_quote(text: &str) -> String {
+    format!("'{}'", text.replace('\'', r"'\''"))
 }
 
 pub(crate) fn shell_word(text: &str) -> String {
@@ -221,7 +230,7 @@ pub(crate) fn shell_word(text: &str) -> String {
     if !text.is_empty() && text.chars().all(is_plain) {
         text.to_owned()
     } else {
-        format!("'{}'", text.replace('\'', r"'\''"))
+        shell_quote(text)
     }
 }
 
@@ -431,5 +440,6 @@ mod tests {
         assert_eq!(shell_word("/home/sam o'neil/a"), r"'/home/sam o'\''neil/a'");
         assert_eq!(shell_word("$(id)"), "'$(id)'");
         assert_eq!(shell_word(""), "''");
+        assert_eq!(shell_quote("/home/sam/a-b.toml"), "'/home/sam/a-b.toml'");
     }
 }

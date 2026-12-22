@@ -2,6 +2,7 @@ use serde_json::{Map, Value, json};
 
 use crate::cost::SCRAPE_RESERVATION_CREDITS;
 use crate::error::{Error, code};
+use crate::holds::worst_hold;
 use crate::tools::specs::{STATUS_TOOL, ToolKind, ToolSpec, USAGE_TOOL};
 use crate::urls::{LocalRead, local_read};
 
@@ -101,16 +102,18 @@ pub(crate) fn next_calls(
             spec,
             "Free: confirms the search API is up once the account is topped up.",
         )),
-        Error::Cancelled | Error::DeadlineExceeded => calls.extend(usage_check(
-            spec,
-            "Free: shows whether the stopped call was billed before you repeat it.",
-        )),
+        Error::Cancelled => calls.extend(usage_check(spec, &counted_reason(spec, arguments))),
+        Error::DeadlineExceeded => {
+            calls.extend(usage_check(spec, &counted_reason(spec, arguments)));
+            calls.extend(smaller_result_count(spec, arguments));
+            calls.extend(fewer_page_reads(spec, arguments));
+        }
+        _ if crate::server::run_once::is_store_fault(error) => {
+            calls.extend(without_run_once_key(spec, arguments));
+        }
         _ if error.code() == code::UPSTREAM_FAILED => {
             if !error.is_unbilled() {
-                calls.extend(usage_check(
-                    spec,
-                    "Free: shows whether the failed call was billed before you repeat it.",
-                ));
+                calls.extend(usage_check(spec, &counted_reason(spec, arguments)));
             }
             calls.extend(status_check(
                 spec,
@@ -155,6 +158,38 @@ pub(crate) fn advise_local_read(body: &mut Value, advice: &LocalRead, error: &Er
     object.insert("remedy".to_owned(), json!(remedy));
     object.insert("isRetryable".to_owned(), json!(false));
     drop_refused_calls(body, "", |tool| tool == USAGE_TOOL);
+}
+
+// Serper never says whether it billed a call that failed, so the counted price is all a caller can learn.
+fn counted_reason(spec: &ToolSpec, arguments: Option<&Map<String, Value>>) -> String {
+    let price = worst_hold(spec.name, arguments, true);
+    let is_sum = matches!(spec.kind, ToolKind::Batch | ToolKind::Research);
+    let counted = if price == 0 {
+        "at its price".to_owned()
+    } else {
+        format!(
+            "at {}{}",
+            if is_sum { "up to " } else { "" },
+            crate::text::counted(price, "credit", "credits")
+        )
+    };
+    format!(
+        "Free: shows the credits spent so far. The failed call is already counted {counted}, and Serper does not say whether it billed it."
+    )
+}
+
+fn without_run_once_key(
+    spec: &ToolSpec,
+    arguments: Option<&Map<String, Value>>,
+) -> Option<NextCall> {
+    let mut plain = arguments?.clone();
+    plain.remove(crate::tools::RUN_ONCE_KEY);
+    Some(NextCall {
+        tool: spec.name,
+        arguments: Value::Object(plain),
+        reason: "Runs the call without a runOnceKey, which needs no store; sending it a second time pays again.".to_owned(),
+        after_secs: None,
+    })
 }
 
 fn usage_check(spec: &ToolSpec, reason: &str) -> Option<NextCall> {

@@ -165,6 +165,7 @@ fn notes(settings: &Settings, shadow: Option<&KeychainLookup>) -> Vec<String> {
         .profile_warning()
         .map(str::to_owned)
         .into_iter()
+        .chain(settings.skipped_entries().iter().cloned())
         .collect();
     if let Some(error) = settings.api_key_error() {
         notes.push(format!(

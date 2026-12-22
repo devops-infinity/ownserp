@@ -347,7 +347,7 @@ fn remove(store_path: &Path, wanted: &str, yes: bool) -> anyhow::Result<StoredTo
 fn policy_warning(store_path: &Path, name: &str) -> Option<String> {
     match ownserp_core::caller_policy_naming(store_path, name) {
         Ok(Some(policy)) => Some(format!(
-            "{} has an entry for the caller {name}; delete the \"{name}\": {{...}} member from its callers object, or rename it to the name of a token that still exists, because once {name} is gone serve --http refuses to start with that file and a running server keeps its last good copy until the file is fixed",
+            "{} has an entry for the caller {name}; delete the \"{name}\": {{...}} member from its callers object, or rename it to the name of a token that still exists, because it changes nothing once {name} is gone, and a new token with that name would get its limits",
             policy.display()
         )),
         Ok(None) => None,
@@ -491,7 +491,7 @@ mod tests {
         assert!(warning.contains("callers.json"), "{warning}");
         assert!(warning.contains("delete the \"ci\""), "{warning}");
         assert!(
-            warning.contains("serve --http refuses to start"),
+            warning.contains("a new token with that name would get its limits"),
             "{warning}"
         );
         assert!(policy_warning(&path, "deploy").is_none());

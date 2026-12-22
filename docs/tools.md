@@ -14,8 +14,8 @@ OwnSERP has 19 tools. Each one is defined once, in `SPECS` in `crates/ownserp-co
 - Poll `tasks/get` with the `taskId`, no faster than its `pollIntervalMs`, until the status is `completed`, `failed`, or `cancelled`. A completed task can still hold a failed result, so read its `isError`.
 - Only the token that started a task can read or cancel it. A task started over stdio lives only in that process. Any other caller, an unknown id, and a task past its keep window all get the same `ownserp.bad_request`.
 - The server keeps a finished task for 1 hour after it ends. A restart forgets every task. Stored `runOnceKey` answers live in the folder of the ledger, the record of every call and its credits, so they survive a restart for 24 hours.
-- `tasks/cancel` asks a working task to stop. Read `tasks/get` afterwards for its final status. A cancelled paid call may still have been billed, so check `usage`.
-- Send a `runOnceKey` with every task call. When the task is gone, call `usage` to see whether the call was billed, then send the same call with the same key and the same bearer token to any server or command on the same ledger folder within 24 hours (stdio and command-line calls share one scope), to get the stored answer at 0 credits. `ownserp.run_once_unknown` in its place says that the first call left no stored answer and may have been billed.
+- `tasks/cancel` asks a working task to stop. Read `tasks/get` afterwards for its final status. A cancelled paid call may still have been billed, and `usage` counts it at its price.
+- Send a `runOnceKey` with every task call. When the task is gone, send the same call with the same key and the same bearer token to any server or command on the same ledger folder within 24 hours (stdio and command-line calls share one scope), to get the stored answer at 0 credits. `ownserp.run_once_unknown` in its place says that the first call left no stored answer and may have been billed.
 - REST reads the same tasks: `GET /v1/tasks/{taskId}` answers the task, and `POST /v1/tasks/{taskId}/cancel` cancels it. `docs/operations.md` lists their answers.
 - Revoking a token does not stop its running tasks. Each runs out its deadline.
 
@@ -127,9 +127,10 @@ An answer is capped at 256 KiB. Every string from Serper is untrusted data, and 
 - `query_long`: the query with its operators passes 32 words, and Google reads only the first 32.
 - `date_filtered`: results dated outside `publishedAfter` and `publishedBefore` were dropped.
 - `sort_without_dates`: `sort: date` found no dated result, so the page keeps Google's order.
-- `replayed`: the answer is the stored answer of the first call with the same `runOnceKey`, at 0 credits.
+- `replayed`: the answer is the stored answer of the first call with the same `runOnceKey`, at 0 credits. The note names its age.
+- `ledger_moved_aside`: the ledger was damaged in the last 24 hours, so it was moved aside, and a new chain carries the credits of every row that could still be read. Go on as usual.
 - `routed`: `research` picked its lead angle from a word of the question. Pass `angles` to choose.
-- `research_stopped`: `research` stopped early, on a budget refusal or for lack of time, and returns what it gathered.
+- `research_stopped`: `research` stopped early, on a budget refusal, on a caller limit or a busy ledger with the seconds to wait, or for lack of time, and returns what it gathered.
 - `angle_failed`: a `research` search angle failed. The other angles are kept.
 - `read_failed`: some `research` page reads failed.
 - `pages_backfilled`: page reads failed, so `research` read replacement pages from other hosts.

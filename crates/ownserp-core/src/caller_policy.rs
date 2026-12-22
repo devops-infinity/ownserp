@@ -8,7 +8,7 @@ use serde::Deserialize;
 use serde_json::{Map, Value};
 
 use crate::config::Settings;
-use crate::error::{Error, Result, code};
+use crate::error::{Error, HELD_RETRY_SECS, Result, code};
 use crate::file_safety::read_private_text_retrying;
 use crate::file_stamp::{FileStamp, stamp_of};
 use crate::holds::{least_hold, scrape_tool, worst_hold};
@@ -28,7 +28,6 @@ const MAX_POWER_CREDITS: u64 = 1_000_000_000;
 const MINUTE: Duration = Duration::from_secs(60);
 const RECHECK_EVERY: Duration = Duration::from_secs(1);
 const WARN_EVERY: Duration = Duration::from_secs(60);
-const HELD_RETRY_SECS: u64 = 5;
 const NEVER_FITS_REMEDY: &str = "This call reserves more credits than creditsPerDay lets this caller spend in a whole 24-hour window, so waiting does not help and sending it again fails the same way. Send a cheaper call instead, as the message names. Only the operator can raise creditsPerDay for this caller in callers.json, in the folder of tokens.json; the server reads a changed file within a second.";
 const POLICY_SHAPE: &str = r#"{"callers": {"<token name>": {"tools": ["search"], "callsPerMinute": 60, "callsPerDay": 5000, "creditsPerDay": 2000, "powerCredits": 5000}}}"#;
 
@@ -129,9 +128,9 @@ impl CallerCaps {
         {
             return Some(error);
         }
-        let limit = self.credits_per_day?;
+        let limit = self.credits_per_day.filter(|_| hold > 0)?;
         let committed = usage.day_credits().saturating_add(usage.held.credits);
-        (committed.saturating_add(hold.max(1)) > limit)
+        (committed.saturating_add(hold) > limit)
             .then(|| credits_refusal(&self.name, usage, hold, limit))
     }
 }
@@ -187,11 +186,29 @@ impl PolicySource {
         }
         let label = self.label();
         let file = read_policy_file(&self.path, &label)?;
-        let names = self.caller_names()?;
         for (caller, rule) in &file.callers {
-            self.check_rule(&label, caller, rule, &names)?;
+            self.check_rule(&label, caller, rule)?;
+        }
+        let unnamed = self.unnamed_callers(&file.callers);
+        if !unnamed.is_empty() {
+            tracing::warn!(
+                callers = %unnamed.join(", "),
+                "{label} has entries for callers no bearer token names, so those entries change nothing until a token with that name exists"
+            );
         }
         Ok(file.callers)
+    }
+
+    // The entries stay loaded, so a token made later never answers one call without its limits.
+    fn unnamed_callers(&self, rules: &BTreeMap<String, CallerRule>) -> Vec<String> {
+        let Ok(names) = self.caller_names() else {
+            return Vec::new();
+        };
+        rules
+            .keys()
+            .filter(|caller| !names.contains(caller))
+            .map(|caller| tool_label(caller))
+            .collect()
     }
 
     fn caller_names(&self) -> Result<Vec<String>> {
@@ -201,19 +218,7 @@ impl PolicySource {
         Ok(names)
     }
 
-    fn check_rule(
-        &self,
-        label: &str,
-        caller: &str,
-        rule: &CallerRule,
-        names: &[String],
-    ) -> Result<()> {
-        if !names.iter().any(|name| name == caller) {
-            return Err(Error::Config(format!(
-                "{label} names the caller {}, but no bearer token has that name; use a name that ownserp token list shows or that OWNSERP_BEARER_TOKENS or the bearer token file gives, or remove that entry",
-                tool_label(caller)
-            )));
-        }
+    fn check_rule(&self, label: &str, caller: &str, rule: &CallerRule) -> Result<()> {
         if let Some(tools) = &rule.tools {
             self.check_tools(label, caller, tools)?;
         }
@@ -378,7 +383,7 @@ impl CallerPolicy {
         let Some(limit) = rules.get(caller).and_then(|rule| rule.credits_per_day) else {
             return true;
         };
-        least_hold(tool).max(1) <= limit
+        least_hold(tool) <= limit
     }
 
     fn caps_of(&self, caller: &str) -> CallerCaps {
@@ -576,7 +581,7 @@ fn check(
         return Err(refused(caller, tool, tools));
     }
     if let Some(limit) = rule.credits_per_day
-        && hold.max(1) > limit
+        && hold > limit
     {
         return Err(never_fits(caller, tool, hold, limit));
     }
@@ -679,8 +684,17 @@ pub fn caller_policy_note(settings: &Settings) -> Result<String> {
     }
     let rules = source.read()?;
     let callers: Vec<&str> = rules.keys().map(String::as_str).collect();
+    let unnamed = source.unnamed_callers(&rules);
+    let skipped = if unnamed.is_empty() {
+        String::new()
+    } else {
+        format!(
+            "; no bearer token is named {}, so that entry changes nothing until one is",
+            unnamed.join(" or ")
+        )
+    };
     Ok(format!(
-        "{}: rules for {} ({}); callsPerDay and creditsPerDay count the caller's rows and calls in flight in the shared ledger over the last 24 hours, across every process and restart, and each server process counts callsPerMinute in memory",
+        "{}: rules for {} ({}){skipped}; callsPerDay and creditsPerDay count the caller's rows and calls in flight in the shared ledger over the last 24 hours, across every process and restart, and each server process counts callsPerMinute in memory",
         source.label(),
         callers.len(),
         callers.join(", ")
@@ -786,17 +800,12 @@ fn calls_refusal(caller: &str, usage: &CallerUse, limit: u64) -> Option<Error> {
 fn credits_refusal(caller: &str, usage: &CallerUse, hold: u64, limit: u64) -> Error {
     let day_credits = usage.day_credits();
     let spent = counted(day_credits, "credit", "credits");
-    let needed = hold.max(1);
-    if day_credits.saturating_add(needed) > limit {
-        let wait = usage.secs_until_credits_at_most(limit.saturating_sub(needed));
-        let reason = if hold == 0 {
-            format!("has spent {spent} in the last 24 hours, all that creditsPerDay {limit} allows")
-        } else {
-            format!(
-                "has spent {spent} in the last 24 hours, and this call may cost up to {}, more than creditsPerDay {limit} leaves",
-                counted(hold, "credit", "credits")
-            )
-        };
+    if day_credits.saturating_add(hold) > limit {
+        let wait = usage.secs_until_credits_at_most(limit.saturating_sub(hold));
+        let reason = format!(
+            "has spent {spent} in the last 24 hours, and this call may cost up to {}, more than creditsPerDay {limit} leaves",
+            counted(hold, "credit", "credits")
+        );
         return limited(caller, &reason, wait);
     }
     Error::CallerRateLimited {
@@ -1002,7 +1011,7 @@ mod tests {
             vec![spent_at(now - 20, 2), spent_at(now - 10, 1)],
             Held::default(),
         );
-        let error = caps.refusal(&full, 0).expect("the day's credits are spent");
+        let error = caps.refusal(&full, 1).expect("the day's credits are spent");
         assert_eq!(error.code(), "ownserp.caller_rate_limited");
         assert!(error.to_string().contains("creditsPerDay 3"), "{error}");
         assert!(error.retry_after_secs().is_some_and(|secs| secs > 0));
@@ -1085,14 +1094,22 @@ mod tests {
     }
 
     #[test]
-    fn an_unknown_caller_refuses_the_load_and_names_the_fix() {
-        let (policy, _scratch) = loaded(
-            "policy-unknown-caller",
-            r#"{"callers": {"gamma": {"callsPerDay": 5}}}"#,
-        );
-        let message = config_message(policy);
-        assert!(message.contains("gamma"), "{message}");
-        assert!(message.contains("ownserp token list"), "{message}");
+    fn an_entry_for_a_caller_no_token_names_is_warned_once_and_the_others_hold() {
+        let warnings = crate::audit::capture::warnings_during(|| {
+            let (policy, _scratch) = loaded(
+                "policy-unknown-caller",
+                r#"{"callers": {"gamma": {"callsPerDay": 5}, "alpha": {"tools": ["search"]}}}"#,
+            );
+            let policy = policy.expect("the server starts");
+            let now = Instant::now();
+            assert!(policy.admit(Some("alpha"), "news", 1, now).is_err());
+            assert!(policy.admit(Some("alpha"), "search", 1, now).is_ok());
+        });
+        let named: Vec<_> = warnings
+            .iter()
+            .filter_map(|warning| warning.get("callers"))
+            .collect();
+        assert_eq!(named, ["gamma"], "{warnings:?}");
     }
 
     #[test]
@@ -1133,15 +1150,17 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn a_policy_others_can_read_is_refused() {
+    fn a_policy_others_can_read_is_closed_and_its_rules_hold() {
         use std::os::unix::fs::PermissionsExt;
         let scratch = ScratchDir::new("policy-shared");
-        let body = r#"{"callers": {"alpha": {"callsPerDay": 5}}}"#;
+        let body = r#"{"callers": {"alpha": {"tools": ["search"]}}}"#;
         let settings = settings_with_policy(&scratch, Some(body));
-        let shared = std::fs::Permissions::from_mode(0o644);
-        std::fs::set_permissions(scratch.join(POLICY_FILE), shared).expect("chmod");
-        let message = config_message(CallerPolicy::load(&settings));
-        assert!(message.contains("chmod 600"), "{message}");
+        let path = scratch.join(POLICY_FILE);
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).expect("chmod");
+        let policy = CallerPolicy::load(&settings).expect("policy");
+        assert!(policy.has_rule("alpha"));
+        let mode = std::fs::metadata(&path).expect("stat").permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
     }
 
     #[test]
@@ -1168,7 +1187,7 @@ mod tests {
         let healthy = policy.health(later).expect("a policy source");
         assert!(!healthy.reload_failing);
         assert_eq!(healthy.last_good_age, Some(Duration::ZERO));
-        write_policy(&scratch, r#"{"callers": {"gamma": {"tools": ["news"]}}}"#);
+        write_policy(&scratch, r#"{"callers": {"alpha": {"tools": ["crawl"]}}}"#);
         let broken = later + RECHECK_EVERY;
         policy.refresh(broken);
         policy
@@ -1192,7 +1211,8 @@ mod tests {
     }
 
     #[test]
-    fn a_removed_store_token_that_the_policy_names_fails_the_next_reload() {
+    fn a_removed_store_token_that_the_policy_names_stops_no_start_and_keeps_its_limits_for_a_new_one()
+     {
         let scratch = ScratchDir::new("policy-store-change");
         let store = scratch.join("tokens.json");
         crate::token_store::create_token(&store, "gamma", None, 1_800_000_000, &[])
@@ -1212,13 +1232,18 @@ mod tests {
         let now = Instant::now() + RECHECK_EVERY;
         policy.refresh(now);
         let health = policy.health(now).expect("a policy source");
-        assert!(
-            health.reload_failing,
-            "the policy names a token that is gone"
-        );
-        assert!(policy.admit(Some("gamma"), "news", 0, now).is_err());
-        let error = CallerPolicy::load(&settings).expect_err("a restart refuses the policy");
-        assert!(error.to_string().contains("gamma"), "{error}");
+        assert!(!health.reload_failing);
+        let restarted = CallerPolicy::load(&settings).expect("a restart works");
+        let note = caller_policy_note(&settings).expect("note");
+        assert!(note.contains("no bearer token is named gamma"), "{note}");
+        crate::token_store::create_token(&store, "gamma", None, 1_800_000_000, &[])
+            .expect("create again");
+        for policy in [policy, restarted] {
+            assert!(
+                policy.admit(Some("gamma"), "news", 0, now).is_err(),
+                "a token made later never answers a call without its limits"
+            );
+        }
     }
 
     #[test]
@@ -1413,16 +1438,27 @@ mod tests {
                         };
                         assert_wait_then_admit(&policy, spec.name, worst, limit, minute, &label);
                     }
-                    if worst.max(1) <= limit {
+                    if worst <= limit {
                         for usage in day_states(limit, 1_000_000) {
                             assert_day_wait_then_fits(&caps, worst, usage, &label);
                         }
                     }
                 }
-                let least_fits = least_hold(spec.name).max(1) <= limit;
+                let least_fits = least_hold(spec.name) <= limit;
                 assert_eq!(policy.can_ever_fit(Some("alpha"), spec.name), least_fits);
             }
         }
+    }
+
+    #[test]
+    fn a_free_tool_works_when_the_day_credits_are_spent_and_still_counts_as_a_call() {
+        let now = 1_000_000;
+        let spent = |calls: usize| day_use(now, vec![spent_at(now, 5); calls], Held::default());
+        let caps = CallerCaps::limited_to("alpha", Some(3), Some(5), None);
+        assert!(caps.refusal(&spent(1), 0).is_none(), "status costs nothing");
+        assert!(caps.refusal(&spent(1), 1).is_some(), "a paid call waits");
+        let calls = caps.refusal(&spent(3), 0).expect("callsPerDay still holds");
+        assert!(calls.to_string().contains("callsPerDay"), "{calls}");
     }
 
     fn day_states(limit: u64, now: u64) -> Vec<CallerUse> {
@@ -1470,19 +1506,19 @@ mod tests {
         loop {
             match policy.admit(Some("alpha"), tool, worst, now) {
                 Ok(()) => {
-                    assert!(worst.max(1) <= limit, "{label}: admitted past the limit");
+                    assert!(worst <= limit, "{label}: admitted past the limit");
                     return;
                 }
                 Err(error) => match error.retry_after_secs() {
                     None => {
                         assert_eq!(error.code(), "ownserp.caller_refused", "{label}");
                         assert!(!error.is_retryable(), "{label}");
-                        assert!(worst.max(1) > limit, "{label}: {error}");
+                        assert!(worst > limit, "{label}: {error}");
                         return;
                     }
                     Some(wait) => {
                         assert!(error.is_retryable(), "{label}");
-                        assert!(worst.max(1) <= limit, "{label}: {error}");
+                        assert!(worst <= limit, "{label}: {error}");
                         waits += 1;
                         assert!(waits <= 3, "{label}: still refused after {waits} waits");
                         now += Duration::from_secs(wait);

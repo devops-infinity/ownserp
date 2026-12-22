@@ -2814,6 +2814,10 @@ expression: document
             "$ref": "#/components/responses/Unauthorized",
             "description": "Unauthorized (ownserp.unauthorized). The call failed. The body is an RFC 9457 problem document with the ownserp error code, message, and remedy."
           },
+          "403": {
+            "$ref": "#/components/responses/Problem",
+            "description": "Tool disabled (ownserp.tool_disabled); Caller refused (ownserp.caller_refused); Origin refused (ownserp.origin_refused); Host refused (ownserp.host_refused). The call failed. The body is an RFC 9457 problem document with the ownserp error code, message, and remedy."
+          },
           "404": {
             "$ref": "#/components/responses/Problem",
             "description": "Not found (ownserp.bad_request): no task with this id is kept for this token. The id is unknown, another token started the task, its keep window passed, or the server restarted. The call failed. The body is an RFC 9457 problem document with the ownserp error code, message, and remedy."
@@ -2829,6 +2833,10 @@ expression: document
           "503": {
             "$ref": "#/components/responses/RetryableProblem",
             "description": "Server busy (ownserp.busy); Shutting down (ownserp.shutting_down); API key missing (ownserp.auth_missing); Ledger fault (ownserp.ledger_fault); Ledger busy (ownserp.ledger_busy); Token store unreadable (ownserp.token_store_unreadable); Call cancelled (ownserp.cancelled). The call failed. The body is an RFC 9457 problem document with the ownserp error code, message, and remedy."
+          },
+          "504": {
+            "$ref": "#/components/responses/Problem",
+            "description": "Deadline exceeded (ownserp.deadline_exceeded). The call failed. The body is an RFC 9457 problem document with the ownserp error code, message, and remedy."
           }
         }
       }
@@ -2900,9 +2908,17 @@ expression: document
               }
             }
           },
+          "400": {
+            "$ref": "#/components/responses/Problem",
+            "description": "Bad request (ownserp.bad_request). The call failed. The body is an RFC 9457 problem document with the ownserp error code, message, and remedy."
+          },
           "401": {
             "$ref": "#/components/responses/Unauthorized",
             "description": "Unauthorized (ownserp.unauthorized). The call failed. The body is an RFC 9457 problem document with the ownserp error code, message, and remedy."
+          },
+          "403": {
+            "$ref": "#/components/responses/Problem",
+            "description": "Tool disabled (ownserp.tool_disabled); Caller refused (ownserp.caller_refused); Origin refused (ownserp.origin_refused); Host refused (ownserp.host_refused). The call failed. The body is an RFC 9457 problem document with the ownserp error code, message, and remedy."
           },
           "404": {
             "$ref": "#/components/responses/Problem",
@@ -2931,6 +2947,10 @@ expression: document
           "503": {
             "$ref": "#/components/responses/RetryableProblem",
             "description": "Server busy (ownserp.busy); Shutting down (ownserp.shutting_down); API key missing (ownserp.auth_missing); Ledger fault (ownserp.ledger_fault); Ledger busy (ownserp.ledger_busy); Token store unreadable (ownserp.token_store_unreadable); Call cancelled (ownserp.cancelled). The call failed. The body is an RFC 9457 problem document with the ownserp error code, message, and remedy."
+          },
+          "504": {
+            "$ref": "#/components/responses/Problem",
+            "description": "Deadline exceeded (ownserp.deadline_exceeded). The call failed. The body is an RFC 9457 problem document with the ownserp error code, message, and remedy."
           }
         }
       }
@@ -3053,6 +3073,10 @@ expression: document
           "429": {
             "$ref": "#/components/responses/RetryableProblem",
             "description": "Budget refused (ownserp.budget_refused); Rate limited (ownserp.rate_limited); Caller rate limited (ownserp.caller_rate_limited); Too many failed authentication attempts (ownserp.auth_rate_limited); Update check rate limited (ownserp.update_rate_limited). The call failed. The body is an RFC 9457 problem document with the ownserp error code, message, and remedy."
+          },
+          "503": {
+            "$ref": "#/components/responses/RetryableProblem",
+            "description": "Server busy (ownserp.busy); Shutting down (ownserp.shutting_down); API key missing (ownserp.auth_missing); Ledger fault (ownserp.ledger_fault); Ledger busy (ownserp.ledger_busy); Token store unreadable (ownserp.token_store_unreadable); Call cancelled (ownserp.cancelled). The call failed. The body is an RFC 9457 problem document with the ownserp error code, message, and remedy."
           }
         }
       }
@@ -3107,6 +3131,18 @@ expression: document
             "$ref": "#/components/responses/Problem",
             "description": "Not found (ownserp.tool_not_found). The call failed. The body is an RFC 9457 problem document with the ownserp error code, message, and remedy."
           },
+          "405": {
+            "$ref": "#/components/responses/MethodNotAllowed",
+            "description": "Method not allowed (ownserp.bad_request). The call failed. The body is an RFC 9457 problem document with the ownserp error code, message, and remedy."
+          },
+          "406": {
+            "$ref": "#/components/responses/Problem",
+            "description": "Not acceptable (ownserp.bad_request). The call failed. The body is an RFC 9457 problem document with the ownserp error code, message, and remedy."
+          },
+          "408": {
+            "$ref": "#/components/responses/Problem",
+            "description": "Request timeout (ownserp.bad_request). The call failed. The body is an RFC 9457 problem document with the ownserp error code, message, and remedy."
+          },
           "409": {
             "$ref": "#/components/responses/RetryableProblem",
             "description": "Run-once key in flight (ownserp.run_once_in_flight); Run-once outcome unknown (ownserp.run_once_unknown). The call failed. The body is an RFC 9457 problem document with the ownserp error code, message, and remedy."
@@ -3114,6 +3150,10 @@ expression: document
           "413": {
             "$ref": "#/components/responses/Problem",
             "description": "Payload too large (ownserp.bad_request). The call failed. The body is an RFC 9457 problem document with the ownserp error code, message, and remedy."
+          },
+          "415": {
+            "$ref": "#/components/responses/Problem",
+            "description": "Unsupported media type (ownserp.bad_request). The call failed. The body is an RFC 9457 problem document with the ownserp error code, message, and remedy."
           },
           "422": {
             "$ref": "#/components/responses/Problem",
@@ -3138,6 +3178,9 @@ expression: document
           "504": {
             "$ref": "#/components/responses/Problem",
             "description": "Deadline exceeded (ownserp.deadline_exceeded). The call failed. The body is an RFC 9457 problem document with the ownserp error code, message, and remedy."
+          },
+          "202": {
+            "description": "The message was a notification or a response, which gets no answer."
           }
         }
       }
@@ -3202,8 +3245,13 @@ expression: document
             "type": "integer",
             "description": "The HTTP status the upstream search API answered, when the failure came from it."
           },
+          "budgetCause": {
+            "type": "string",
+            "description": "Which cap refused a paid call, one of ceiling, spent, aboveBudget, heldHere, heldElsewhere."
+          },
           "causes": {
             "type": "array",
+            "description": "Up to three underlying errors, for a network, keychain, or file failure.",
             "items": {
               "type": "string"
             }
@@ -9487,6 +9535,12 @@ expression: document
           "arguments": true,
           "reason": {
             "type": "string"
+          },
+          "afterSecs": {
+            "type": [
+              "integer",
+              "null"
+            ]
           }
         },
         "required": [

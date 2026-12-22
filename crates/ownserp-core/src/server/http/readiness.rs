@@ -24,8 +24,8 @@ pub(super) async fn readiness_problem(state: &HttpState) -> Option<Value> {
             .to_json(),
         );
     }
-    if let Some(body) = &state.readiness_failure {
-        return Some(body.as_ref().clone());
+    if let Err(error) = state.handler.context.client.require_key().await {
+        return Some(error.to_json());
     }
     if let Some(problem) = ledger_problem(state).await {
         return Some(problem);

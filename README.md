@@ -111,7 +111,7 @@ minisign -Vm sha256.sum -P RWSPyQWAsXwP5vjgAFI/PAAtbFAd5tA4BlhyFrT+MCPNmE2J+jgT2
 docker pull ghcr.io/devops-infinity/ownserp:latest
 ```
 
-The image is built for `linux/amd64` and runs `ownserp serve --http` on port 8777. It refuses to start without a bearer token and a session budget. [docs/operations.md](docs/operations.md#run-in-a-container) gives the full `docker run` steps.
+The image is built for `linux/amd64` and runs `ownserp serve --http` on port 8777. It refuses to start without a bearer token. [docs/operations.md](docs/operations.md#run-in-a-container) gives the full `docker run` steps.
 
 ### MCPB bundle
 
@@ -231,7 +231,7 @@ ownserp serve --http
 curl -sS -H "Authorization: Bearer $TOKEN" -H 'content-type: application/json' -d '{"q":"rust async"}' http://127.0.0.1:8777/v1/search
 ```
 
-`GET /v1/openapi.json` describes every REST route, and `/healthz` and `/readyz` answer without a token. The server speaks plain HTTP with no TLS, so keep it on loopback or on a private network that only trusted clients reach. A bind beyond loopback also needs `session_budget_credits` in the profile, or the server refuses to start. [docs/operations.md](docs/operations.md) covers the routes, the limits, the ledger, and shutdown.
+`GET /v1/openapi.json` describes every REST route, and `/healthz` and `/readyz` answer without a token. The server speaks plain HTTP with no TLS, so keep it on loopback or on a private network that only trusted clients reach. [docs/operations.md](docs/operations.md) covers the routes, the limits, the ledger, and shutdown.
 
 ## Uninstall
 

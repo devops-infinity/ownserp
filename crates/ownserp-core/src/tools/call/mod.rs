@@ -204,7 +204,9 @@ async fn dispatch(
     check_spec_arguments(spec, arguments)?;
     record::check_caller_day(context, spec.name, arguments).await?;
     let deadline = Instant::now().checked_add(spec.call_deadline(&context.settings));
-    require_key_for(context, spec)?;
+    if spec.requires_api_key() {
+        context.client.require_key().await?;
+    }
     match spec.kind {
         ToolKind::Search => {
             let endpoint = spec.endpoint.ok_or_else(|| {
@@ -324,13 +326,6 @@ pub(super) fn sub_call_refusal(context: &ToolContext, tool: &str) -> Option<Erro
             })
     });
     disabled.or_else(|| crate::caller_policy::scoped_tool_refusal(tool))
-}
-
-fn require_key_for(context: &ToolContext, spec: &specs::ToolSpec) -> Result<()> {
-    if spec.requires_api_key() {
-        context.settings.require_api_key()?;
-    }
-    Ok(())
 }
 
 #[cfg(test)]
@@ -645,6 +640,92 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn an_empty_answer_is_asked_again_and_a_found_one_is_not() {
+        for (results, requests) in [
+            (serde_json::json!([]), 2),
+            (
+                serde_json::json!([{"title": "first", "link": "https://a.example/"}]),
+                1,
+            ),
+        ] {
+            let server = wiremock::MockServer::start().await;
+            wiremock::Mock::given(wiremock::matchers::method("POST"))
+                .respond_with(
+                    wiremock::ResponseTemplate::new(200)
+                        .set_body_json(serde_json::json!({"organic": results})),
+                )
+                .mount(&server)
+                .await;
+            let (context, _scratch) = keyed_context("empty-answer", &server.uri(), 60);
+            for _ in 0..2 {
+                let result = call_once(&context, "search", Value::Object(same_words())).await;
+                assert_ne!(result.is_error, Some(true));
+            }
+            let sent = server.received_requests().await.expect("recording");
+            assert_eq!(sent.len(), requests, "{results}");
+        }
+    }
+
+    #[test]
+    fn a_failure_that_may_be_billed_says_what_is_counted_and_never_that_usage_settles_it() {
+        let failed = |status| Error::Upstream {
+            status,
+            message: String::new(),
+        };
+        for (tool, given, expected) in [
+            ("search", serde_json::json!({"q": "cats"}), "at 1 credit,"),
+            (
+                "scrape",
+                serde_json::json!({"url": "https://a.example/"}),
+                "at 10 credits,",
+            ),
+            (
+                "batch",
+                serde_json::json!({"kind": "search", "queries": [{"q": "a"}, {"q": "b"}]}),
+                "at up to 2 credits,",
+            ),
+        ] {
+            let body = error_body(tool, given.as_object(), &failed(502));
+            let reason = body["nextCalls"][0]["reason"].as_str().expect("reason");
+            assert!(reason.contains(expected), "{tool}: {reason}");
+            for text in [reason, body["remedy"].as_str().expect("remedy")] {
+                assert!(text.contains("does not say whether it billed it"), "{text}");
+            }
+        }
+        let late = error_body(
+            "images",
+            serde_json::json!({"q": "cats", "num": 50}).as_object(),
+            &Error::DeadlineExceeded,
+        );
+        assert_eq!(late["nextCalls"][1]["arguments"]["num"], 10, "{late}");
+    }
+
+    #[test]
+    fn a_run_once_store_fault_offers_the_call_without_its_key() {
+        let given = serde_json::json!({"q": "cats", "runOnceKey": "store-fault-0001"});
+        let scratch = ScratchDir::new("store-fault-call");
+        std::fs::write(scratch.join("run-once.jsonl"), "{\"v\":99}\n").expect("a newer store");
+        let store = crate::server::run_once::RunOnceStore::in_ledger_dir(scratch.path());
+        let fault = store
+            .claim(
+                None,
+                "search",
+                "store-fault-0001",
+                given.as_object(),
+                std::time::SystemTime::now(),
+                std::time::Duration::from_secs(60),
+            )
+            .expect_err("a newer store is left alone");
+        let body = error_body("search", given.as_object(), &fault);
+        assert_eq!(body["nextCalls"][0]["tool"], "search", "{body}");
+        assert_eq!(
+            body["nextCalls"][0]["arguments"],
+            serde_json::json!({"q": "cats"}),
+            "{body}"
+        );
+    }
+
+    #[tokio::test]
     async fn one_caller_never_reads_the_cached_or_shared_answer_of_another() {
         let server = slow_upstream(200).await;
         let (context, _scratch) = keyed_context("per-caller-cache", &server.uri(), 60);
@@ -713,6 +794,8 @@ mod tests {
                 .and_then(Value::as_str),
             Some("ownserp.cancelled")
         );
+        let body = second.structured_content.as_ref().expect("body");
+        assert_eq!(body["mayBeBilled"], false, "it was never sent: {body}");
         assert!(
             waited < std::time::Duration::from_millis(250),
             "the waiter took {waited:?}"

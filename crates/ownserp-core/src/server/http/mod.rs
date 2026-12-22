@@ -32,11 +32,11 @@ use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 use tower_http::timeout::RequestBodyDeadlineLayer;
 
-use super::signals::shutdown_signal;
+use super::signals::StopRequests;
 use super::{Metrics, OwnserpHandler, PROTOCOL_VERSIONS, rest, rest_problem};
 use crate::caller_policy::CallerPolicy;
 use crate::client::call_deadline;
-use crate::config::{Settings, bind_is_loopback, spend_cap_problem};
+use crate::config::{Settings, bind_is_loopback};
 use crate::error::{Error, Result, code};
 use crate::sync::lock;
 use crate::utc::unix_now;
@@ -111,7 +111,6 @@ pub(super) struct HttpState {
     caller_gate: Option<Arc<CallerGate>>,
     rate_limiter: Option<Arc<RateLimiter>>,
     clock: Clock,
-    readiness_failure: Option<Arc<Value>>,
     readiness_log: Arc<LogLimiter>,
     draining: Arc<AtomicBool>,
     accepted_hosts: Arc<hosts::AcceptedHosts>,
@@ -337,14 +336,6 @@ fn build_app(handler: OwnserpHandler, settings: &Settings, shared: Shared) -> Ro
 }
 
 fn build_state(settings: &Settings, handler: OwnserpHandler, shared: Shared) -> HttpState {
-    let readiness_failure = settings.api_key().is_none().then(|| {
-        Arc::new(
-            Error::MissingApiKey {
-                cause: settings.api_key_error().map(str::to_owned),
-            }
-            .to_json(),
-        )
-    });
     let credentials = Credentials::from_settings(settings);
     let caller_gate = credentials
         .may_name_several_callers()
@@ -359,7 +350,6 @@ fn build_state(settings: &Settings, handler: OwnserpHandler, shared: Shared) -> 
         caller_gate,
         rate_limiter: RateLimiter::new(settings.rate_limit_per_minute()).map(Arc::new),
         clock: Clock::system(),
-        readiness_failure,
         readiness_log: Arc::new(LogLimiter::new(Duration::from_secs(READINESS_LOG_SECS))),
         draining: shared.draining,
         accepted_hosts: Arc::new(hosts::AcceptedHosts::new(
@@ -420,34 +410,37 @@ fn protected_router(state: HttpState, service: McpService) -> Router {
 
 /// Serves MCP over Streamable HTTP, plus the REST routes, on the configured address until shutdown.
 pub async fn serve_http(settings: Settings) -> Result<()> {
-    let handler = start_handler(&settings).await?;
-    let listener = TcpListener::bind(settings.bind())
-        .await
-        .map_err(|error| Error::Io {
+    let bind = settings.bind().to_owned();
+    serve_until_stopped(settings, async move {
+        TcpListener::bind(bind).await.map_err(|error| Error::Io {
             context: "binding the HTTP listener",
             source: error,
-        })?;
-    serve_listener(
-        listener,
-        handler,
-        &settings,
-        ShutdownTiming::default(),
-        shutdown_signal(),
-        shutdown_signal(),
-    )
+        })
+    })
     .await
 }
 
 #[doc(hidden)]
 pub async fn serve_http_on(listener: TcpListener, settings: Settings) -> Result<()> {
-    let handler = start_handler(&settings).await?;
+    serve_until_stopped(settings, std::future::ready(Ok(listener))).await
+}
+
+async fn serve_until_stopped(
+    settings: Settings,
+    listener: impl Future<Output = Result<TcpListener>>,
+) -> Result<()> {
+    let stops = StopRequests::listen();
+    let handler = tokio::select! {
+        handler = start_handler(&settings) => handler?,
+        () = stops.first.cancelled() => return Ok(()),
+    };
     serve_listener(
-        listener,
+        listener.await?,
         handler,
         &settings,
         ShutdownTiming::default(),
-        shutdown_signal(),
-        shutdown_signal(),
+        stops.first.cancelled(),
+        stops.second.cancelled(),
     )
     .await
 }
@@ -485,18 +478,6 @@ fn joined_refusal(refusals: Vec<Error>) -> Option<Error> {
     Some(Error::Config(messages.join("; ")))
 }
 
-fn resolved_refusal(settings: &Settings, is_listener_loopback: bool) -> Option<Error> {
-    let reason = if is_listener_loopback {
-        settings.reach_beyond_this_machine()?
-    } else {
-        format!("{} resolved to a non-loopback address", settings.bind())
-    };
-    settings
-        .session_budget_credits()
-        .is_none()
-        .then(|| Error::Config(spend_cap_problem(&reason, settings.bind())))
-}
-
 fn listener_is_loopback(listener: &TcpListener) -> bool {
     listener
         .local_addr()
@@ -518,9 +499,6 @@ async fn serve_listener(
     second_shutdown: impl Future<Output = ()>,
 ) -> Result<()> {
     let is_loopback = listener_is_loopback(&listener);
-    if let Some(refusal) = resolved_refusal(settings, is_loopback) {
-        return Err(refusal);
-    }
     warn_about_open_spending(settings);
     let cancel = handler.cancellation_token();
     let shared = Shared::new(MAX_CONCURRENT_REQUESTS);
@@ -568,7 +546,7 @@ async fn serve_listener(
 }
 
 async fn stop_now(handle: &mut JoinHandle<std::io::Result<()>>, cancel: &CancellationToken) {
-    tracing::warn!("a second stop signal: running calls are cancelled and the ledger is written");
+    tracing::warn!("{}", super::SECOND_STOP_NOTICE);
     cancel.cancel();
     handle.abort();
     let _ = handle.await;
@@ -809,7 +787,7 @@ mod tests {
     use tokio::net::TcpStream;
     use tower::ServiceExt;
 
-    const CORRUPT_ROW: &[u8] = b"{not a row}\n";
+    const NEWER_ROW: &[u8] = b"{\"v\":9,\"lane\":\"x\"}\n";
     const PROBE_ID: &str = "0199c1d2-7c3e-7b4a-9f10-5e2d8a4b6c01";
     const MINIMAL_PROBLEM_KEYS: [&str; 5] = ["code", "detail", "status", "title", "type"];
     const BUDGET_PROFILE: &str = "session_budget_credits = 1000\n";
@@ -839,13 +817,13 @@ mod tests {
         settings.ledger_dir().join("calls.jsonl")
     }
 
-    fn corrupt_tail(path: &std::path::Path) -> u64 {
+    fn add_a_newer_row(path: &std::path::Path) -> u64 {
         let length = std::fs::metadata(path).expect("ledger metadata").len();
         let mut file = std::fs::OpenOptions::new()
             .append(true)
             .open(path)
             .expect("open the ledger");
-        std::io::Write::write_all(&mut file, CORRUPT_ROW).expect("corrupt the ledger");
+        std::io::Write::write_all(&mut file, NEWER_ROW).expect("write a newer row");
         length
     }
 
@@ -1130,6 +1108,104 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn every_refusal_of_a_protected_route_is_a_documented_status() {
+        let scratch = ScratchDir::new("documented-statuses");
+        let (router, _) = full_app(
+            &scratch,
+            &[KEY_ENV, SPEND_CAP_TOKENS],
+            MAX_CONCURRENT_REQUESTS,
+        );
+        let document = crate::server::openapi::document(&[]);
+        let refusals = [
+            (rest::METRICS_PATH, "get", vec![401, 403, 405]),
+            (rest::TASK_PATH, "get", vec![401, 403, 404, 405]),
+            (
+                rest::TASK_CANCEL_PATH,
+                "post",
+                vec![401, 403, 405, 413, 422],
+            ),
+            (
+                rest::MCP_PATH,
+                "post",
+                vec![202, 401, 403, 405, 406, 413, 415],
+            ),
+        ];
+        for (path, method, expected) in refusals {
+            let answers = &document["paths"][path][method]["responses"];
+            let uri = path.replace("{taskId}", PROBE_ID);
+            let method = method.to_ascii_uppercase();
+            let mut seen = std::collections::BTreeSet::new();
+            let oversized = " ".repeat(MAX_BODY_BYTES + 1);
+            for (method, host, token, media, body) in [
+                (
+                    method.as_str(),
+                    "localhost",
+                    Some(ALPHA),
+                    "application/json",
+                    oversized.as_str(),
+                ),
+                (method.as_str(), "localhost", None, "application/json", "{}"),
+                (
+                    method.as_str(),
+                    "evil.example",
+                    Some(ALPHA),
+                    "application/json",
+                    "{}",
+                ),
+                ("PUT", "localhost", Some(ALPHA), "application/json", "{}"),
+                (
+                    method.as_str(),
+                    "localhost",
+                    Some(ALPHA),
+                    "text/plain",
+                    "[1]",
+                ),
+                (
+                    method.as_str(),
+                    "localhost",
+                    Some(ALPHA),
+                    "application/json",
+                    r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#,
+                ),
+            ] {
+                for (accept, length) in [
+                    ("application/json, text/event-stream", None),
+                    ("image/png", None),
+                    ("application/json", Some("99999999")),
+                ] {
+                    let mut request = HttpRequest::builder()
+                        .method(method)
+                        .uri(&uri)
+                        .header(axum::http::header::HOST, host)
+                        .header(axum::http::header::ACCEPT, accept)
+                        .header(axum::http::header::CONTENT_TYPE, media);
+                    if let Some(token) = token {
+                        request = request
+                            .header(axum::http::header::AUTHORIZATION, format!("Bearer {token}"));
+                    }
+                    if let Some(length) = length {
+                        request = request.header(axum::http::header::CONTENT_LENGTH, length);
+                    }
+                    let request = request.body(Body::from(body.to_owned())).expect("request");
+                    let response = router.clone().oneshot(request).await.expect("response");
+                    let status = response.status().as_u16();
+                    assert!(
+                        answers[status.to_string()].is_object(),
+                        "{method} {path} answers {status}, which the document does not name"
+                    );
+                    seen.insert(status);
+                }
+            }
+            for status in expected {
+                assert!(
+                    seen.contains(&status),
+                    "{path} never answered {status}: {seen:?}"
+                );
+            }
+        }
+    }
+
     fn probe_request(method: &str, path: &str, request_id: Option<&str>) -> HttpRequest<Body> {
         let mut builder = HttpRequest::builder()
             .method(method)
@@ -1278,66 +1354,6 @@ mod tests {
         std::fs::write(scratch.profile(), "session_budget_credits = 40\n").expect("profile");
         let budget = test_settings(&scratch, &[], false);
         assert!(budget.spending_is_capped());
-    }
-
-    #[test]
-    fn spend_cap_a_listener_beyond_this_machine_needs_a_budget() {
-        let scratch = ScratchDir::new("spend-cap-open");
-        let open = test_settings(&scratch, &[SPEND_CAP_TOKENS], false);
-        assert!(resolved_refusal(&open, true).is_none());
-        let refusal = resolved_refusal(&open, false)
-            .expect("an uncapped listener beyond this machine is refused")
-            .to_string();
-        assert!(
-            refusal.contains("session_budget_credits profile key"),
-            "{refusal}"
-        );
-        assert!(refusal.contains("ownserp doctor"), "{refusal}");
-        let scratch = ScratchDir::new("spend-cap-budget");
-        std::fs::write(scratch.profile(), BUDGET_PROFILE).expect("profile");
-        let capped = test_settings(&scratch, &[SPEND_CAP_TOKENS], false);
-        assert!(resolved_refusal(&capped, false).is_none());
-        let scratch = ScratchDir::new("spend-cap-token");
-        let uncapped = test_settings(&scratch, &[SPEND_CAP_TOKENS], false);
-        let refusal = resolved_refusal(&uncapped, false)
-            .expect("an uncapped listener is refused")
-            .to_string();
-        assert!(!refusal.contains("OWNSERP_BEARER_TOKENS"), "{refusal}");
-        assert!(refusal.contains("per_call_credit_ceiling"), "{refusal}");
-    }
-
-    #[test]
-    fn a_loopback_listener_with_an_outside_host_needs_a_budget() {
-        let outside = ("OWNSERP_ALLOWED_HOSTS", "search.example.com");
-        let scratch = ScratchDir::new("reach-host");
-        let open = test_settings(&scratch, &[outside, SPEND_CAP_TOKENS], false);
-        let refusal = resolved_refusal(&open, true)
-            .expect("a reachable loopback listener is refused")
-            .to_string();
-        assert!(refusal.contains("OWNSERP_ALLOWED_HOSTS"), "{refusal}");
-        assert!(!refusal.contains("OWNSERP_BEARER_TOKENS"), "{refusal}");
-        assert!(
-            refusal.contains("session_budget_credits profile key"),
-            "{refusal}"
-        );
-        let scratch = ScratchDir::new("reach-host-ready");
-        std::fs::write(scratch.profile(), BUDGET_PROFILE).expect("profile");
-        let ready = test_settings(&scratch, &[outside, SPEND_CAP_TOKENS], false);
-        assert!(resolved_refusal(&ready, true).is_none());
-        let scratch = ScratchDir::new("reach-local-host");
-        let local = test_settings(
-            &scratch,
-            &[("OWNSERP_ALLOWED_HOSTS", "localhost:8777,[::1]")],
-            false,
-        );
-        assert!(resolved_refusal(&local, true).is_none());
-        let scratch = ScratchDir::new("reach-removed-proxies");
-        let removed = test_settings(
-            &scratch,
-            &[("OWNSERP_TRUSTED_PROXIES", "10.0.0.0/8")],
-            false,
-        );
-        assert!(resolved_refusal(&removed, true).is_none());
     }
 
     #[test]
@@ -1558,7 +1574,7 @@ mod tests {
                     let router = build_app(handler.clone(), &settings, shared.clone());
                     let ledger = ledger_file(&settings);
                     if !healthy {
-                        corrupt_tail(&ledger);
+                        add_a_newer_row(&ledger);
                         assert!(
                             handler
                                 .context
@@ -1949,9 +1965,9 @@ mod tests {
             let ledger = ledger_file(&settings);
             if board {
                 let reservations = ledger.with_file_name("calls.reservations.jsonl");
-                std::fs::write(&reservations, b"{not a record}\n").expect("damage");
+                std::fs::write(&reservations, NEWER_ROW).expect("a newer claim");
             } else {
-                corrupt_tail(&ledger);
+                add_a_newer_row(&ledger);
             }
             assert!(
                 handler
@@ -1968,7 +1984,7 @@ mod tests {
             assert!(!remedy.contains("free space and permissions"), "{remedy}");
             if board {
                 assert!(remedy.contains("audit clear-reservations"), "{remedy}");
-                assert_eq!(metrics["ledger"]["reservations"]["state"], "damaged");
+                assert_eq!(metrics["ledger"]["reservations"]["state"], "newer");
             } else {
                 assert!(remedy.contains("audit verify"), "{remedy}");
             }
@@ -1976,7 +1992,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn readiness_drops_on_a_damaged_ledger_and_returns_once_it_is_repaired() {
+    async fn readiness_drops_on_a_newer_ledger_row_and_returns_once_it_is_gone() {
         let scratch = ScratchDir::new("ready-heal");
         std::fs::write(scratch.profile(), BUDGET_PROFILE).expect("profile");
         let upstream = delayed_search_upstream(Duration::ZERO, 200).await;
@@ -2001,7 +2017,7 @@ mod tests {
         assert_eq!(first.status, 200, "{}", first.body);
         assert_eq!(ledger_rows(&ledger).len(), 1);
 
-        let length = corrupt_tail(&ledger);
+        let length = add_a_newer_row(&ledger);
         let refused = exchange(address, "POST", &search_path, search).await;
         assert_eq!(refused.status, 503, "{}", refused.body);
         assert_eq!(refused.json()["code"], code::LEDGER_FAULT);
@@ -2110,9 +2126,10 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_caller_policy_naming_an_unknown_caller_refuses_startup() {
+    async fn a_caller_policy_naming_an_unknown_caller_starts_and_the_other_rules_hold() {
         let scratch = ScratchDir::new("policy-startup");
-        let policy = r#"{"callers": {"gamma": {"callsPerDay": 5}}}"#;
+        let policy =
+            r#"{"callers": {"gamma": {"callsPerDay": 5}, "alpha": {"tools": ["search"]}}}"#;
         crate::caller_policy::write_policy(&scratch, policy);
         let store = scratch.join("tokens.json");
         let tokens = format!("alpha:{ALPHA}");
@@ -2121,23 +2138,8 @@ mod tests {
             ("OWNSERP_TOKEN_STORE", store.to_str().expect("utf-8 path")),
         ];
         let settings = test_settings(&scratch, &env, false);
-        let error = start_handler(&settings)
-            .await
-            .expect_err("an unknown caller refuses startup");
-        assert_eq!(error.code(), "ownserp.config_error");
-        assert!(error.to_string().contains("gamma"), "{error}");
-        crate::caller_policy::write_policy(
-            &scratch,
-            r#"{"callers": {"alpha": {"tools": ["search"]}}}"#,
-        );
-        let handler = start_handler(&settings)
-            .await
-            .expect("a valid policy starts");
-        assert_eq!(
-            handler.tools_for(Some("alpha")).len(),
-            1,
-            "the policy reaches the handler"
-        );
+        let handler = start_handler(&settings).await.expect("the server starts");
+        assert_eq!(handler.tools_for(Some("alpha")).len(), 1);
     }
 
     #[tokio::test]

@@ -1,13 +1,18 @@
 use std::fs::{File, OpenOptions, TryLockError};
+use std::io::{Seek, SeekFrom};
 use std::path::Path;
 use std::time::{Duration, Instant};
 
 pub(super) use crate::error::file_label;
 use crate::error::{Error, Result, io};
-use crate::file_safety::{create_private_dir, lock_down_dir, no_follow, sync_dir};
+use crate::file_safety::{
+    create_private_dir, create_private_file, hard_links_unsupported, lock_down_dir, no_follow,
+    owner_only, sync_dir,
+};
 
 const LOCK_WAIT_STEP: Duration = Duration::from_millis(10);
 const MAX_RELOADS: u8 = 8;
+pub(super) const ASIDE_TEMP_EXTENSION: &str = "tmp";
 
 pub(super) type FileId = (u64, u64);
 
@@ -20,15 +25,17 @@ impl Gate {
         for _ in 0..=MAX_RELOADS {
             ensure_regular_file(path)?;
             let file = open_ledger_file(path)?;
-            ensure_same_file(path, &file)?;
+            if !file_matches(path, &file)? {
+                continue;
+            }
             wait_for_lock(&file, path, deadline, is_exclusive)?;
             let gate = Self { file };
             if file_matches(path, &gate.file)? {
                 return Ok(gate);
             }
         }
-        Err(Error::Ledger(format!(
-            "{} keeps being replaced; stop whatever is rotating it",
+        Err(Error::LedgerBusy(format!(
+            "{} was replaced each time it was opened",
             file_label(path)
         )))
     }
@@ -66,6 +73,38 @@ pub(super) fn remove_if_present(path: &Path, context: &'static str) -> Result<bo
     }
 }
 
+pub(super) fn hard_link(source: &Path, target: &Path) -> std::io::Result<()> {
+    std::fs::hard_link(source, target)
+}
+
+pub(super) fn keep_aside(
+    file: &File,
+    path: &Path,
+    aside: &Path,
+    link: impl Fn(&Path, &Path) -> std::io::Result<()>,
+) -> Result<()> {
+    match link(path, aside) {
+        Ok(()) => Ok(()),
+        Err(error) if hard_links_unsupported(&error) => copy_aside(file, aside),
+        Err(error) => Err(io("archiving the ledger")(error)),
+    }
+}
+
+fn copy_aside(file: &File, aside: &Path) -> Result<()> {
+    let temporary = aside.with_extension(ASIDE_TEMP_EXTENSION);
+    let mut source = file;
+    let copied = source.seek(SeekFrom::Start(0)).and_then(|_| {
+        let mut copy = create_private_file(&temporary)?;
+        std::io::copy(&mut source, &mut copy)?;
+        copy.sync_all()?;
+        std::fs::rename(&temporary, aside)
+    });
+    if copied.is_err() {
+        let _ = std::fs::remove_file(&temporary);
+    }
+    copied.map_err(io("copying the ledger to its archive"))
+}
+
 pub(super) fn file_len(file: &File) -> Result<u64> {
     file.metadata()
         .map(|metadata| metadata.len())
@@ -85,37 +124,13 @@ fn open_ledger_file(path: &Path) -> Result<File> {
     let mut options = OpenOptions::new();
     options.create(true);
     read_and_write(&mut options);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
-    }
-    no_follow(&mut options);
+    owner_only(&mut options);
     options.open(path).map_err(io("opening the ledger"))
 }
 
 pub(super) fn create_private(path: &Path) -> Result<File> {
     ensure_regular_file(path)?;
-    let mut options = OpenOptions::new();
-    options.create(true).write(true).truncate(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
-    }
-    no_follow(&mut options);
-    let file = options
-        .open(path)
-        .map_err(io("opening the reservation file"))?;
-    lock_down_file(path, &file)?;
-    Ok(file)
-}
-
-pub(super) fn open_read_only(path: &Path) -> std::io::Result<File> {
-    let mut options = OpenOptions::new();
-    options.read(true);
-    no_follow(&mut options);
-    options.open(path)
+    create_private_file(path).map_err(io("opening the reservation file"))
 }
 
 pub(super) fn open_for_rotate(path: &Path) -> Result<File> {
@@ -319,6 +334,40 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn a_ledger_that_is_rotated_all_the_time_is_never_read_as_damage() {
+        let scratch = ScratchDir::new("ledger-rotated-often");
+        let path = scratch.join("calls.jsonl");
+        let ledger = Ledger::open(&path).expect("ledger");
+        ledger
+            .append(crate::ledger::testing::record())
+            .expect("row");
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let rotating = {
+            let (path, stop) = (path.clone(), std::sync::Arc::clone(&stop));
+            std::thread::spawn(move || {
+                let fresh = path.with_extension("fresh");
+                while !stop.load(std::sync::atomic::Ordering::Acquire) {
+                    std::fs::copy(&path, &fresh).expect("copy");
+                    std::fs::rename(&fresh, &path).expect("swap");
+                }
+            })
+        };
+        for _ in 0..300 {
+            match ledger.totals() {
+                Ok(totals) => assert_eq!(totals.credits, 1),
+                Err(error) => assert!(
+                    matches!(error, crate::error::Error::LedgerBusy(_)),
+                    "{error}"
+                ),
+            }
+        }
+        stop.store(true, std::sync::atomic::Ordering::Release);
+        rotating.join().expect("join");
+        assert!(ledger.healthy());
+    }
+
     #[test]
     fn a_directory_is_not_a_ledger() {
         let scratch = ScratchDir::new("ledger-dir");
@@ -374,6 +423,6 @@ mod tests {
             super::open_ledger_file(&link).is_err(),
             "the no-follow flag must refuse a link even after the type check"
         );
-        assert!(super::open_read_only(&link).is_err());
+        assert!(crate::file_safety::open_read_no_follow(&link).is_err());
     }
 }

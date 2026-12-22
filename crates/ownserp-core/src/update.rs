@@ -79,7 +79,7 @@ pub async fn check_for_update() -> Result<UpdateStatus> {
 
 fn update_client() -> Result<reqwest::Client> {
     crate::client::outbound_client(
-        Duration::from_secs(TIMEOUT_SECS),
+        crate::client::AnswerLimit::Total(Duration::from_secs(TIMEOUT_SECS)),
         Duration::from_secs(CONNECT_TIMEOUT_SECS),
         reqwest::redirect::Policy::default(),
         "building the update client",

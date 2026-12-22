@@ -72,9 +72,9 @@ fn a_damaged_reservation_file_is_found_and_cleared() {
     std::fs::write(&board, "{\"owner\":").expect("damage");
 
     let verify = run_in(&dir, &profile, &["audit", "verify"]);
-    assert_eq!(verify.status.code(), Some(1), "{}", text_of(&verify));
+    assert_eq!(verify.status.code(), Some(0), "{}", text_of(&verify));
     assert!(
-        text_of(&verify).contains("ownserp audit clear-reservations"),
+        text_of(&verify).contains("Nothing to do by hand"),
         "{}",
         text_of(&verify)
     );

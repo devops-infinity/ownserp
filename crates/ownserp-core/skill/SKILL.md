@@ -56,10 +56,10 @@ The body holds `code`, `message`, `remedy`, `isRetryable`, `mayBeBilled`, and of
 
 1. Run the first `nextCalls` entry that fits, after its `afterSecs`. With none, do what `remedy` says.
 2. Try a call at most twice more, each time changed or after the named wait. Then use another tool or source.
-3. `ownserp.upstream_failed`, `ownserp.deadline_exceeded`, `ownserp.cancelled`: when `mayBeBilled` is true, read `usage` before you send it again.
+3. `ownserp.upstream_failed`, `ownserp.deadline_exceeded`, `ownserp.cancelled`: when `mayBeBilled` is true, it is already counted; repeat only if worth paying twice.
 4. `ownserp.budget_refused`: lower `num`, `maxPages`, or `effort`. Never go around a limit with another tool or token.
 5. `ownserp.auth_missing`, `ownserp.auth_failed`, `ownserp.unauthorized`, `ownserp.credits_exhausted`: stop, and give the user the code and remedy.
 
-Send a new `runOnceKey` with each paid job. After a lost answer, the same call with the same key returns the stored one for 0 credits, for 24 hours. `ownserp.run_once_unknown` says that the first call left no answer and may be billed: read `usage`, and send a new key only to pay again. A call that returns a task is polled with `tasks/get`.
+Send a new `runOnceKey` with each paid job. After a lost answer, the same call with the same key returns the stored one for 0 credits, for 24 hours. `ownserp.run_once_unknown` says that the first call left no answer and may be billed: send a new key only to pay again. A call that returns a task is polled with `tasks/get`.
 
 No MCP server? Use the shell. `ownserp doctor` names what is missing.

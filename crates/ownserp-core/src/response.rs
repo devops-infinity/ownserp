@@ -31,6 +31,7 @@ pub(crate) mod note {
     pub(crate) const NO_NEXT_CALL: &str = "no_next_call";
     pub(crate) const PAGES_BACKFILLED: &str = "pages_backfilled";
     pub(crate) const PAGE_DATA_ADDED: &str = "page_data_added";
+    pub(crate) const LEDGER_MOVED_ASIDE: &str = "ledger_moved_aside";
 }
 
 pub(crate) const NOTE_CODES: &[&str] = &[
@@ -60,6 +61,7 @@ pub(crate) const NOTE_CODES: &[&str] = &[
     note::NO_NEXT_CALL,
     note::PAGES_BACKFILLED,
     note::PAGE_DATA_ADDED,
+    note::LEDGER_MOVED_ASIDE,
 ];
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -820,6 +822,8 @@ pub(crate) struct ResearchNextCall {
     pub(crate) tool: String,
     pub(crate) arguments: Value,
     pub(crate) reason: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) after_secs: Option<u64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]

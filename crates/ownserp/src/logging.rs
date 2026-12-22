@@ -1,9 +1,15 @@
-use std::io::IsTerminal;
+use std::io::{IsTerminal, Write};
+use std::panic::PanicHookInfo;
+use std::sync::OnceLock;
 
 use anstream::ColorChoice;
+use ownserp_core::serde_json::{Value, json};
+use ownserp_core::{rfc3339, unix_now};
 
 use crate::ui::Problem;
 use crate::{build_info, output};
+
+static LOG_FORMAT: OnceLock<LogFormat> = OnceLock::new();
 
 pub(crate) fn init_tracing(fallback: &str) {
     let rust_log = std::env::var("RUST_LOG").ok();
@@ -16,6 +22,7 @@ pub(crate) fn init_tracing(fallback: &str) {
     if let Some(warning) = warning {
         output::warn(&warning);
     }
+    let _ = LOG_FORMAT.set(format);
     if format == LogFormat::Json {
         tracing_subscriber::fmt()
             .with_env_filter(filter)
@@ -36,6 +43,13 @@ pub(crate) fn install_panic_hook() {
     let previous = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |panic_details| {
         let has_backtrace = backtrace_requested();
+        if LOG_FORMAT.get() == Some(&LogFormat::Json) {
+            let backtrace =
+                has_backtrace.then(|| std::backtrace::Backtrace::force_capture().to_string());
+            let line = output::json_line(&panic_entry(panic_details, backtrace.as_deref()), false);
+            let _ = std::io::stderr().lock().write_all(&line);
+            return;
+        }
         output::tell(|page| page.error(&panic_problem(panic_details, has_backtrace)));
         if has_backtrace {
             previous(panic_details);
@@ -43,12 +57,32 @@ pub(crate) fn install_panic_hook() {
     }));
 }
 
-fn panic_problem(panic_details: &std::panic::PanicHookInfo<'_>, has_backtrace: bool) -> Problem {
+fn panic_message() -> String {
+    format!(
+        "ownserp {} stopped unexpectedly; this is a bug",
+        build_info::version_line()
+    )
+}
+
+fn panic_entry(panic_details: &PanicHookInfo<'_>, backtrace: Option<&str>) -> Value {
+    let mut fields = json!({
+        "message": format!("{}; report it at {}", panic_message(), build_info::ISSUES_URL),
+        "panic": panic_details.to_string(),
+    });
+    if let (Some(members), Some(backtrace)) = (fields.as_object_mut(), backtrace) {
+        members.insert("backtrace".to_owned(), json!(backtrace));
+    }
+    json!({
+        "timestamp": rfc3339(unix_now()),
+        "level": "ERROR",
+        "fields": fields,
+        "target": "ownserp",
+    })
+}
+
+fn panic_problem(panic_details: &PanicHookInfo<'_>, has_backtrace: bool) -> Problem {
     Problem {
-        what: format!(
-            "ownserp {} stopped unexpectedly; this is a bug",
-            build_info::version_line()
-        ),
+        what: panic_message(),
         causes: if has_backtrace {
             Vec::new()
         } else {
@@ -204,7 +238,10 @@ mod tests {
         }
     }
 
-    fn report_of(has_backtrace: bool, message: &'static str) -> String {
+    fn shown_for(
+        message: &'static str,
+        show: impl Fn(&PanicHookInfo<'_>) -> String + Send + Sync + 'static,
+    ) -> String {
         let _guard = PANIC_HOOK_LOCK
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -215,9 +252,7 @@ mod tests {
             if panic_details.to_string().contains("deliberate test panic")
                 && let Ok(mut text) = captured_for_hook.lock()
             {
-                text.push_str(&crate::output::fixtures::drawn(None, |page| {
-                    page.error(&panic_problem(panic_details, has_backtrace));
-                }));
+                text.push_str(&show(panic_details));
             }
         }));
         let caught = std::panic::catch_unwind(|| panic!("{message}"));
@@ -225,6 +260,42 @@ mod tests {
         assert!(caught.is_err());
         let text = captured.lock().expect("lock");
         text.clone()
+    }
+
+    fn report_of(has_backtrace: bool, message: &'static str) -> String {
+        shown_for(message, move |panic_details| {
+            crate::output::fixtures::drawn(None, |page| {
+                page.error(&panic_problem(panic_details, has_backtrace));
+            })
+        })
+    }
+
+    #[test]
+    fn a_panic_under_json_logs_is_one_json_line_like_the_others() {
+        for backtrace in [None, Some("0: main\n1: start")] {
+            let line = shown_for("a deliberate test panic\nover two lines", move |details| {
+                String::from_utf8(output::json_line(&panic_entry(details, backtrace), false))
+                    .expect("utf8")
+            });
+            assert_eq!(line.lines().count(), 1, "{line}");
+            let entry: Value = ownserp_core::serde_json::from_str(&line).expect("json");
+            assert_eq!(entry["level"], "ERROR");
+            assert_eq!(entry["target"], "ownserp");
+            let fields = &entry["fields"];
+            assert!(
+                fields["panic"]
+                    .as_str()
+                    .is_some_and(|text| text.contains("deliberate test panic\nover")),
+                "{line}"
+            );
+            assert!(
+                fields["message"]
+                    .as_str()
+                    .is_some_and(|text| text.contains(build_info::ISSUES_URL)),
+                "{line}"
+            );
+            assert_eq!(fields["backtrace"].as_str(), backtrace);
+        }
     }
 
     #[test]

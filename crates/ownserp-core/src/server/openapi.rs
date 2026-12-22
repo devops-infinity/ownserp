@@ -11,7 +11,7 @@ use super::rest::{
 };
 use super::rest_problem::{PROBLEM_CONTENT_TYPE, request_title};
 use super::tasks::TaskStage;
-use crate::error::code;
+use crate::error::{BudgetCause, code};
 use crate::tools::specs;
 use crate::{APP_NAME, VERSION};
 
@@ -29,8 +29,10 @@ const DEFINITION_KEYS: [&str; 2] = ["$defs", "definitions"];
 const TOOL_POST_STATUSES: [u16; 6] = [405, 406, 408, 413, 415, 422];
 const TOOL_GET_STATUSES: [u16; 2] = [405, 406];
 const READ_STATUSES: [u16; 1] = [405];
-const TASK_READ_STATUSES: [u16; 5] = [401, 404, 405, 429, 503];
-const TASK_CANCEL_STATUSES: [u16; 8] = [401, 404, 405, 408, 413, 422, 429, 503];
+const MCP_STATUSES: [u16; 5] = [405, 406, 408, 413, 415];
+const METRICS_STATUSES: [u16; 5] = [401, 403, 405, 429, 503];
+const TASK_READ_STATUSES: [u16; 7] = [401, 403, 404, 405, 429, 503, 504];
+const TASK_CANCEL_STATUSES: [u16; 11] = [400, 401, 403, 404, 405, 408, 413, 422, 429, 503, 504];
 const TASK_WAIT_DESCRIPTION: &str =
     "Seconds to wait before reading the task again, sent while the task is working.";
 
@@ -487,7 +489,7 @@ fn insert_operations_paths(paths: &mut Map<String, Value>) {
             "content": { "application/json": { "schema": { "type": "object" } } },
         }),
     );
-    for status in [401, 403, 405, 429] {
+    for status in METRICS_STATUSES {
         metrics.insert(status.to_string(), status_response(status));
     }
     paths.insert(
@@ -499,6 +501,20 @@ fn insert_operations_paths(paths: &mut Map<String, Value>) {
             "responses": metrics,
         } }),
     );
+    let mut mcp = responses(
+        "The JSON-RPC answer.",
+        json!({
+            "application/json": { "schema": { "type": "object" } },
+            "text/event-stream": { "schema": { "type": "string" } },
+        }),
+        &MCP_STATUSES,
+    );
+    if let Value::Object(answers) = &mut mcp {
+        answers.insert(
+            "202".to_owned(),
+            json!({ "description": "The message was a notification or a response, which gets no answer." }),
+        );
+    }
     paths.insert(
         MCP_PATH.to_owned(),
         json!({ "post": {
@@ -510,14 +526,7 @@ fn insert_operations_paths(paths: &mut Map<String, Value>) {
                 "description": "One JSON-RPC 2.0 message. The Accept header names application/json and text/event-stream.",
                 "content": { "application/json": { "schema": { "type": "object" } } },
             },
-            "responses": responses(
-                "The JSON-RPC answer.",
-                json!({
-                    "application/json": { "schema": { "type": "object" } },
-                    "text/event-stream": { "schema": { "type": "string" } },
-                }),
-                &[413],
-            ),
+            "responses": mcp,
         } }),
     );
 }
@@ -632,7 +641,8 @@ fn problem_schema() -> Value {
             "mayBeBilled": { "type": "boolean", "description": "Whether the failed call may still have been billed; false means nothing was charged." },
             "retryAfterSecs": { "type": "integer", "minimum": 1, "description": "Seconds to wait before a retry, the same value as the Retry-After header." },
             "upstreamStatus": { "type": "integer", "description": "The HTTP status the upstream search API answered, when the failure came from it." },
-            "causes": { "type": "array", "items": { "type": "string" } },
+            "budgetCause": { "type": "string", "description": format!("Which cap refused a paid call, one of {}.", BudgetCause::ALL.map(BudgetCause::as_str).join(", ")) },
+            "causes": { "type": "array", "description": "Up to three underlying errors, for a network, keychain, or file failure.", "items": { "type": "string" } },
             "errors": {
                 "type": "array",
                 "description": "One entry per failing input: a 422 names the body field in pointer, a JSON Pointer in URI fragment form, and a 400 names the query parameter in parameter.",
@@ -882,6 +892,21 @@ mod tests {
         assert_eq!(problem["properties"]["isRetryable"]["type"], "boolean");
         assert_eq!(problem["properties"]["mayBeBilled"]["type"], "boolean");
         assert_eq!(problem["properties"]["retryAfterSecs"]["type"], "integer");
+        for cause in BudgetCause::ALL {
+            let refusal = crate::Error::BudgetRefused {
+                cause,
+                message: String::new(),
+                retry_after_secs: Some(5),
+            };
+            for member in refusal.to_json().as_object().expect("body").keys() {
+                assert!(problem["properties"][member].is_object(), "{member}");
+            }
+            assert!(
+                problem["properties"]["budgetCause"]["description"]
+                    .as_str()
+                    .is_some_and(|text| text.contains(cause.as_str()))
+            );
+        }
         assert_eq!(
             problem["properties"]["nextCalls"]["items"]["required"],
             json!(["tool", "arguments", "reason"])

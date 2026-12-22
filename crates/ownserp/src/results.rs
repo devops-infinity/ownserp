@@ -1,6 +1,6 @@
 use ownserp_core::serde_json::{Map, Value};
 
-use crate::output::{as_sentence, commands_in, plural, shell_word};
+use crate::output::{as_sentence, commands_in, counted, plural, shell_word};
 use crate::ui::{Page, Problem, Row};
 
 const WINDOWED: &[&str] = &[
@@ -80,11 +80,11 @@ fn number_at(body: &Value, pointer: &str) -> u64 {
     body.pointer(pointer).and_then(Value::as_u64).unwrap_or(0)
 }
 
-fn counted(count: usize, one: &str, many: &str) -> String {
-    match count {
-        0 => format!("no {many}"),
-        1 => format!("1 {one}"),
-        _ => format!("{count} {many}"),
+fn counted_or_no(count: usize, one: &str, many: &str) -> String {
+    if count == 0 {
+        format!("no {many}")
+    } else {
+        counted(count, one, many)
     }
 }
 
@@ -157,7 +157,7 @@ fn draw_results(page: &mut Page, tool: &str, arguments: &Map<String, Value>, bod
     let results = entries_at(body, "results");
     page.sentence(&format!(
         "{tool}: {}, {}",
-        counted(results.len(), "result", "results"),
+        counted_or_no(results.len(), "result", "results"),
         cost_text(body)
     ));
     if results.is_empty() {
@@ -338,7 +338,7 @@ fn draw_batch(page: &mut Page, body: &Value) {
     let failed = entries.iter().filter(|entry| is_failed(entry)).count();
     page.sentence(&format!(
         "batch: {}, {} failed, {}",
-        counted(entries.len(), "query", "queries"),
+        counted_or_no(entries.len(), "query", "queries"),
         failed,
         cost_text(body)
     ));
@@ -436,7 +436,7 @@ fn draw_research(page: &mut Page, body: &Value) {
         page.sentence(&format!(
             "research: {} evidence, {}, {}",
             verdict.as_deref().unwrap_or("unrated"),
-            counted(sources.len(), "source", "sources"),
+            counted_or_no(sources.len(), "source", "sources"),
             cost_text(body)
         ));
     }

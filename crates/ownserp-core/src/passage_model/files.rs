@@ -2,10 +2,14 @@ use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use axum::body::Bytes;
 use sha2::{Digest, Sha256};
+use tokio::sync::mpsc;
 
 use crate::error::{Error, Result, code, io};
-use crate::file_safety::{create_private_dir, no_follow, open_regular_no_follow, sync_dir};
+use crate::file_safety::{
+    create_new_private_file, create_private_dir, open_regular_no_follow, sync_dir,
+};
 use crate::stale_files::{is_temporary_of, remove_stale_files, temporary_name};
 
 pub(super) const MODEL_REPOSITORY_URL: &str =
@@ -13,7 +17,8 @@ pub(super) const MODEL_REPOSITORY_URL: &str =
 pub(super) const MODEL_REVISION: &str = "b33e5ceb5110773ea9cf5e00c9bedc83a8c2afdd";
 pub(super) const REVISION_FILE: &str = "revision";
 const MAX_REVISION_BYTES: u64 = 256;
-const DOWNLOAD_TIMEOUT_SECS: u64 = 900;
+pub(super) const DOWNLOAD_SILENCE: Duration = Duration::from_secs(60);
+const QUEUED_CHUNKS: usize = 16;
 const CONNECT_TIMEOUT_SECS: u64 = 10;
 const MAX_REDIRECTS: usize = 5;
 const STALE_TEMPORARY_AGE: Duration = Duration::from_secs(3_600);
@@ -211,17 +216,7 @@ fn recorded_revision(directory: &Path) -> Option<String> {
 
 fn record_revision(directory: &Path, revision: &str) -> Result<()> {
     let temporary = TemporaryFile::new(directory.join(temporary_name(REVISION_FILE, stamp())));
-    let mut options = std::fs::OpenOptions::new();
-    options.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
-    }
-    no_follow(&mut options);
-    let mut output = options
-        .open(temporary.path())
-        .map_err(io(RECORDING_REVISION))?;
+    let mut output = create_new_private_file(temporary.path()).map_err(io(RECORDING_REVISION))?;
     output
         .write_all(revision.as_bytes())
         .and_then(|()| output.sync_all())
@@ -264,9 +259,9 @@ const fn report(file: &ModelFile, needs_download: bool) -> PassageModelFileRepor
     }
 }
 
-pub(super) fn download_client() -> Result<reqwest::Client> {
+pub(super) fn download_client(silence: Duration) -> Result<reqwest::Client> {
     crate::client::outbound_client(
-        Duration::from_secs(DOWNLOAD_TIMEOUT_SECS),
+        crate::client::AnswerLimit::Silence(silence),
         Duration::from_secs(CONNECT_TIMEOUT_SECS),
         reqwest::redirect::Policy::limited(MAX_REDIRECTS),
         "building the passage model client",
@@ -326,11 +321,36 @@ async fn download(
     {
         return Err(larger_than_pinned(file));
     }
-    let temporary = TemporaryFile::new(directory.join(temporary_name(file.name, stamp())));
-    save_verified(&mut response, temporary.path(), file).await?;
-    std::fs::rename(temporary.path(), directory.join(file.name)).map_err(io(WRITING))?;
-    temporary.keep();
-    sync_dir(directory);
+    let (chunks, received) = mpsc::channel(QUEUED_CHUNKS);
+    let (directory, pinned) = (directory.to_path_buf(), *file);
+    let writing = tokio::task::spawn_blocking(move || save_verified(received, &directory, &pinned));
+    let read = send_chunks(&mut response, chunks, file).await;
+    let written = writing
+        .await
+        .map_err(|error| io(WRITING)(std::io::Error::other(error)))?;
+    read.and(written)
+}
+
+async fn send_chunks(
+    response: &mut reqwest::Response,
+    chunks: mpsc::Sender<Bytes>,
+    file: &ModelFile,
+) -> Result<()> {
+    let mut length: u64 = 0;
+    while let Some(chunk) = response
+        .chunk()
+        .await
+        .map_err(|error| Error::network("reading the passage model", error))?
+    {
+        length = length.saturating_add(u64::try_from(chunk.len()).unwrap_or(u64::MAX));
+        if length > file.byte_count {
+            return Err(larger_than_pinned(file));
+        }
+        if chunks.send(chunk).await.is_err() {
+            // The writer stopped, and its own error says why.
+            return Ok(());
+        }
+    }
     Ok(())
 }
 
@@ -366,41 +386,32 @@ impl Drop for TemporaryFile {
     }
 }
 
-async fn save_verified(
-    response: &mut reqwest::Response,
-    temporary: &Path,
+// Writing and hashing the largest file takes a while, so this runs on a thread that serves no request.
+fn save_verified(
+    mut chunks: mpsc::Receiver<Bytes>,
+    directory: &Path,
     file: &ModelFile,
 ) -> Result<()> {
-    let mut options = std::fs::OpenOptions::new();
-    options.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
-    }
-    no_follow(&mut options);
-    let mut output = options.open(temporary).map_err(io(WRITING))?;
+    let temporary = TemporaryFile::new(directory.join(temporary_name(file.name, stamp())));
+    let mut output = create_new_private_file(temporary.path()).map_err(io(WRITING))?;
     let mut hasher = Sha256::new();
     let mut length: u64 = 0;
-    while let Some(chunk) = response
-        .chunk()
-        .await
-        .map_err(|error| Error::network("reading the passage model", error))?
-    {
+    while let Some(chunk) = chunks.blocking_recv() {
         length = length.saturating_add(u64::try_from(chunk.len()).unwrap_or(u64::MAX));
-        if length > file.byte_count {
-            return Err(larger_than_pinned(file));
-        }
         hasher.update(&chunk);
         output.write_all(&chunk).map_err(io(WRITING))?;
     }
-    output.sync_all().map_err(io(WRITING))?;
     if length != file.byte_count || hex::encode(hasher.finalize()) != file.sha256 {
         return Err(refused(format!(
             "{} does not match its pinned size and SHA-256, so it was not saved",
             file.name
         )));
     }
+    output.sync_all().map_err(io(WRITING))?;
+    drop(output);
+    std::fs::rename(temporary.path(), directory.join(file.name)).map_err(io(WRITING))?;
+    temporary.keep();
+    sync_dir(directory);
     Ok(())
 }
 

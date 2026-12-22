@@ -131,6 +131,7 @@ fn texts_shown(
     strict: &Result<Settings, Error>,
 ) -> Vec<String> {
     let mut shown: Vec<String> = problems.to_vec();
+    shown.extend_from_slice(settings.skipped_entries());
     for row in settings.describe() {
         shown.push(row.value);
         shown.extend(row.note);

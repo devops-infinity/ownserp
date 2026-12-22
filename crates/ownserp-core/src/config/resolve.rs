@@ -71,12 +71,15 @@ const REMOVED_VARIABLES: &[(&str, Option<&str>)] = &[
     ("OWNSERP_REQUIRE_TOKEN", None),
 ];
 
+static SKIPPED_LOG: std::sync::Once = std::sync::Once::new();
+
 type ApiKeyResolution = (Option<SecretString>, ApiKeySource, Option<String>);
 
 pub(super) struct Resolver<'a> {
     tolerated: Option<&'a mut Vec<Error>>,
     sources: Vec<(&'static str, SettingSource)>,
     failed: Vec<&'static str>,
+    skipped: Vec<String>,
 }
 
 impl<'a> Resolver<'a> {
@@ -85,20 +88,19 @@ impl<'a> Resolver<'a> {
             tolerated,
             sources: Vec::new(),
             failed: Vec::new(),
+            skipped: Vec::new(),
         }
     }
 
-    pub(super) fn refuse(&mut self, name: &'static str, error: Error) -> Result<()> {
-        self.report(error)?;
-        self.failed.push(name);
-        Ok(())
+    pub(super) fn skip(&mut self, note: String) {
+        self.skipped.push(note);
     }
 
-    // Unlike refuse, the value stays in use, so the startup refusals that read it still show.
-    fn report(&mut self, error: Error) -> Result<()> {
+    pub(super) fn refuse(&mut self, name: &'static str, error: Error) -> Result<()> {
         match self.tolerated.as_deref_mut() {
             Some(problems) => {
                 problems.push(error);
+                self.failed.push(name);
                 Ok(())
             }
             None => Err(error),
@@ -194,7 +196,9 @@ impl Settings {
     /// Resolves the settings from the flags, the process environment, the profile, and the OS keychain.
     pub fn load(overrides: Overrides) -> Result<Self> {
         checked_process_env()?;
-        Self::load_with(overrides, process_env)
+        let mut settings = Self::load_with(overrides, process_env)?;
+        settings.key_reader = Some(std::sync::Arc::new(keychain_get));
+        Ok(settings)
     }
 
     /// Resolves the settings with a custom environment lookup.
@@ -245,22 +249,14 @@ impl Settings {
         F: Fn(&str) -> Option<String>,
     {
         let store = store_path(&mut overrides, &env)?;
-        let mut problems = Vec::new();
         let flag_file = overrides.bearer_token_file.take();
-        let names: Vec<String> = {
-            let mut resolver = Resolver::new(Some(&mut problems));
-            let (_, tokens) = bearer_tokens(&mut resolver, flag_file.clone(), &env)?;
-            tokens.into_iter().map(|(name, _)| name).collect()
-        };
-        let static_names = if problems.is_empty() {
-            names
-        } else {
-            readable_static_names(flag_file.as_deref(), &env)
-        };
+        let static_names = readable_static_names(flag_file.as_deref(), &env);
+        let mut resolver = Resolver::new(None);
+        let _ = bearer_tokens(&mut resolver, false, flag_file, &env);
         Ok(TokenSources {
             store,
             static_names,
-            static_problems: problems.iter().map(ToString::to_string).collect(),
+            static_problems: resolver.skipped,
         })
     }
 
@@ -327,6 +323,10 @@ impl Settings {
         let costs = resolve_costs(&mut resolver, env, &mut overrides, &mut profile)?;
         let tools = resolve_tool_defaults(&mut resolver, &overrides, &profile)?;
         resolver.mark_profile_defaults_as_fallback();
+        if resolver.is_strict() && !resolver.skipped.is_empty() {
+            // One command can read the settings several times, and one warning is enough.
+            SKIPPED_LOG.call_once(|| tracing::warn!("{}", resolver.skipped.join("; ")));
+        }
         Ok(Self {
             api_key,
             api_key_source,
@@ -339,6 +339,8 @@ impl Settings {
             removed_variables,
             sources: resolver.sources,
             failed: resolver.failed,
+            skipped_entries: resolver.skipped,
+            key_reader: None,
         })
     }
 }
@@ -409,8 +411,13 @@ fn resolve_access(
     let http = resolver.choose("http", overrides.http, None, profile.http);
     let bind_env = setting_env(env, "bind").map(|(_, bind)| bind);
     let bind = resolver.choose("bind", overrides.bind.take(), bind_env, profile.bind.take());
-    let (bearer_token_file, bearer_tokens) =
-        bearer_tokens(resolver, overrides.bearer_token_file.take(), env)?;
+    let (bearer_token_file, bearer_tokens) = bearer_tokens(
+        resolver,
+        http.unwrap_or(false),
+        overrides.bearer_token_file.take(),
+        env,
+    );
+    let skipped_tokens = resolver.skipped.clone();
     let token_store = token_store(
         resolver,
         overrides.token_store.take(),
@@ -431,6 +438,7 @@ fn resolve_access(
             && non_empty_env(env, BEARER_TOKENS_ENV).is_some(),
         bearer_tokens,
         bearer_token_file,
+        skipped_tokens,
         token_store,
         allowed_hosts: resolve_allowed_hosts(resolver, env, profile.allowed_hosts.take())?,
         rate_limit_per_minute,
@@ -525,10 +533,16 @@ fn resolve_allowed_tools(
     } else {
         resolver.origin("allowed_tools")
     };
-    resolver.tolerate("allowed_tools", checked_tool_names(origin, &names))
+    let checked = checked_tool_names(resolver, origin, &names);
+    resolver.tolerate("allowed_tools", checked)
 }
 
-fn checked_tool_names(origin: &str, names: &[String]) -> Result<Vec<String>> {
+fn checked_tool_names(
+    resolver: &mut Resolver<'_>,
+    origin: &str,
+    names: &[String],
+) -> Result<Vec<String>> {
+    let mut unknown: Vec<String> = Vec::new();
     let mut checked: Vec<String> = Vec::new();
     for name in names
         .iter()
@@ -537,24 +551,34 @@ fn checked_tool_names(origin: &str, names: &[String]) -> Result<Vec<String>> {
         .filter(|name| !name.is_empty())
     {
         if crate::tools::specs::find(name).is_none() {
-            let known: Vec<&str> = crate::tools::specs::SPECS
-                .iter()
-                .map(|spec| spec.name)
-                .collect();
-            return Err(Error::Config(format!(
-                "{origin} names {}, which is not a tool; use only these names: {}",
-                crate::text::tool_label(name),
-                known.join(", ")
-            )));
+            unknown.push(crate::text::tool_label(name));
+            continue;
         }
         if !checked.iter().any(|known| known == name) {
             checked.push(name.to_owned());
         }
     }
+    let unknown_text = (!unknown.is_empty()).then(|| {
+        let known: Vec<&str> = crate::tools::specs::SPECS
+            .iter()
+            .map(|spec| spec.name)
+            .collect();
+        format!(
+            "{origin} names {}, which is not a tool; use only these names: {}",
+            unknown.join(", "),
+            known.join(", ")
+        )
+    });
     if checked.is_empty() {
+        if let Some(text) = unknown_text {
+            return Err(Error::Config(text));
+        }
         return Err(Error::Config(format!(
             "{origin} names no tool; name at least one tool, or unset it to serve every tool the other settings turn on"
         )));
+    }
+    if let Some(text) = unknown_text {
+        resolver.skip(format!("{text}; the unknown name is skipped"));
     }
     Ok(checked)
 }
@@ -574,13 +598,30 @@ fn resolve_allowed_hosts(
     let hosts = resolver
         .choose("allowed_hosts", None, env_hosts, profile_hosts)
         .map(|hosts| hosts.into_iter().map(without_userinfo).collect::<Vec<_>>());
+    let Some(hosts) = hosts else {
+        return Ok(None);
+    };
     let origin = resolver.origin("allowed_hosts");
-    for entry in hosts.iter().flatten().filter(|entry| !is_host_entry(entry)) {
-        resolver.report(Error::Config(format!(
-            "{origin} holds {entry:?}, which is not a host or host:port; write a name such as api.example.com or api.example.com:443, and an IPv6 address in brackets such as [::1], with no scheme, path, or wildcard"
-        )))?;
+    let (good, bad): (Vec<String>, Vec<String>) =
+        hosts.into_iter().partition(|entry| is_host_entry(entry));
+    let problems: Vec<String> = bad
+        .iter()
+        .map(|entry| {
+            format!(
+                "{origin} holds {entry:?}, which is not a host or host:port; write a name such as api.example.com or api.example.com:443, and an IPv6 address in brackets such as [::1], with no scheme, path, or wildcard"
+            )
+        })
+        .collect();
+    if good.is_empty() {
+        for problem in problems {
+            resolver.refuse("allowed_hosts", Error::Config(problem))?;
+        }
+        return Ok(None);
     }
-    Ok(hosts)
+    for problem in problems {
+        resolver.skip(format!("{problem}; that entry is skipped"));
+    }
+    Ok(Some(good))
 }
 
 fn without_userinfo(entry: String) -> String {
@@ -1018,7 +1059,8 @@ mod tests {
     }
 
     #[test]
-    fn a_host_entry_that_could_never_match_is_refused_by_name() {
+    fn a_host_entry_that_could_never_match_is_skipped_by_name_and_refused_when_it_is_the_only_one()
+    {
         for entry in [
             "https://api.example.com",
             "::1",
@@ -1033,9 +1075,19 @@ mod tests {
                 &[("OWNSERP_ALLOWED_HOSTS", raw.as_str())],
                 base_overrides(),
             )
-            .expect_err("must fail");
-            assert_eq!(from_env.code(), "ownserp.config_error");
-            let text = from_env.to_string();
+            .expect("the good host loads");
+            assert_eq!(
+                from_env.allowed_hosts(),
+                Some(&["localhost".to_owned()][..])
+            );
+            assert!(
+                from_env
+                    .http_refusals()
+                    .iter()
+                    .all(|refusal| !refusal.to_string().contains(entry)),
+                "a host says nothing about tokens"
+            );
+            let text = from_env.skipped_entries().join("\n");
             assert!(
                 text.contains(&format!("OWNSERP_ALLOWED_HOSTS holds {entry:?}")),
                 "{text}"
@@ -1069,33 +1121,19 @@ mod tests {
     }
 
     #[test]
-    fn a_tolerated_bad_host_entry_keeps_the_outside_host_refusals() {
+    fn a_tolerated_host_list_with_no_good_entry_is_a_problem_and_names_no_host() {
         let (settings, problems) = Settings::load_tolerant_with_keychain(
-            Overrides {
-                http: Some(true),
-                ..base_overrides()
-            },
+            base_overrides(),
             |name| (name == "OWNSERP_ALLOWED_HOSTS").then(|| "https://api.example.com".to_owned()),
             || Ok(None),
         )
         .expect("tolerant");
+        assert_eq!(problems.len(), 1, "{problems:?}");
         assert!(
-            problems
-                .iter()
-                .any(|problem| problem.contains("is not a host or host:port")),
+            problems[0].contains("is not a host or host:port"),
             "{problems:?}"
         );
-        let refusals: Vec<String> = settings
-            .serve_refusals()
-            .iter()
-            .map(ToString::to_string)
-            .collect();
-        assert!(
-            refusals
-                .iter()
-                .any(|refusal| refusal.contains("names the host https://api.example.com")),
-            "{refusals:?}"
-        );
+        assert_eq!(settings.allowed_hosts(), None);
     }
 
     #[test]
@@ -1363,10 +1401,20 @@ mod tests {
     }
 
     #[test]
-    fn allowed_tools_refuses_an_unknown_name_and_an_empty_list() {
+    fn allowed_tools_skips_an_unknown_name_and_refuses_a_list_with_no_tool_left() {
+        let mixed = load(
+            "allowed-mixed",
+            "allowed_tools = [\"search\", \"crawl\"]\n",
+            &[],
+            base_overrides(),
+        )
+        .expect("the known tool loads");
+        assert_eq!(mixed.allowed_tools(), Some(&["search".to_owned()][..]));
+        assert_eq!(mixed.skipped_entries().len(), 1);
+        assert!(mixed.skipped_entries()[0].contains("names crawl, which is not a tool"));
         let unknown = load(
             "allowed-unknown",
-            "allowed_tools = [\"search\", \"crawl\"]\n",
+            "allowed_tools = [\"crawl\"]\n",
             &[],
             base_overrides(),
         )

@@ -1,3 +1,5 @@
+use std::convert::Infallible;
+use std::future::Future;
 use std::io::{IsTerminal, Read};
 use std::path::PathBuf;
 use std::sync::{Arc, OnceLock};
@@ -8,7 +10,7 @@ use clap::{Arg, ArgAction, ArgMatches, Args, Command, value_parser};
 use ownserp_core::serde_json::{self, Map, Number, Value, json};
 use ownserp_core::{
     CallIdentity, CancellationToken, Ledger, Overrides, OwnserpHandler, ProgressSink, Settings,
-    ToolContext, ToolSpec, stop_signal,
+    ShutdownSignals, ToolContext, ToolSpec,
 };
 
 use crate::exit::{self, CommandExit};
@@ -505,53 +507,79 @@ pub(crate) fn flush_before_exit(ledger: &Ledger) {
     }
 }
 
+/// Runs the work to its end. The first stop signal cancels it, and the second one ends the process after a short grace.
+pub(crate) async fn run_until_stopped<T>(
+    work: impl Future<Output = T>,
+    mut next_stop: impl AsyncFnMut() -> u8,
+    cancellation: &CancellationToken,
+    ledger: &Ledger,
+) -> (T, Option<u8>) {
+    let mut stopped_by = None;
+    let watch = async {
+        stopped_by = Some(next_stop().await);
+        cancellation.cancel();
+        exit_after_grace(ledger.clone(), next_stop().await);
+        std::future::pending::<Infallible>().await
+    };
+    let outcome = tokio::select! {
+        outcome = work => outcome,
+        never = watch => match never {},
+    };
+    (outcome, stopped_by)
+}
+
 fn execute(
     handler: &OwnserpHandler,
     ledger: &Ledger,
     entry: &ToolEntry,
     arguments: &Map<String, Value>,
-    cancellation: &CancellationToken,
     progress: Option<ProgressSink>,
 ) -> anyhow::Result<Outcome> {
     let runtime = runtime::current_thread()?;
     let outcome = runtime::block_on_and_stop(runtime, async {
-        let watcher = cancellation.clone();
-        let flushed_at_exit = ledger.clone();
-        let stopped_by = Arc::new(OnceLock::new());
-        let first_signal = Arc::clone(&stopped_by);
-        let interrupt = tokio::spawn(async move {
-            let _ = first_signal.set(stop_signal().await);
-            watcher.cancel();
-            let second_signal = stop_signal().await;
-            exit_after_grace(flushed_at_exit, second_signal);
-        });
-        let identity = CallIdentity::cli();
-        let result = match progress {
+        let mut signals = ShutdownSignals::register();
+        let next_stop = async || signals.next().await;
+        call_until_stopped(handler, ledger, entry, arguments, progress, next_stop).await
+    });
+    flush_before_exit(ledger);
+    Ok(outcome)
+}
+
+async fn call_until_stopped(
+    handler: &OwnserpHandler,
+    ledger: &Ledger,
+    entry: &ToolEntry,
+    arguments: &Map<String, Value>,
+    progress: Option<ProgressSink>,
+    next_stop: impl AsyncFnMut() -> u8,
+) -> Outcome {
+    let cancellation = CancellationToken::new();
+    let identity = CallIdentity::cli();
+    let call = async {
+        match progress {
             Some(sink) => {
                 handler
-                    .invoke_reporting(&identity, &entry.name, Some(arguments), cancellation, sink)
+                    .invoke_reporting(&identity, &entry.name, Some(arguments), &cancellation, sink)
                     .await
             }
             None => {
                 handler
-                    .invoke_with(&identity, &entry.name, Some(arguments), cancellation)
+                    .invoke_with(&identity, &entry.name, Some(arguments), &cancellation)
                     .await
             }
-        };
-        interrupt.abort();
-        Outcome {
-            summary: result
-                .content
-                .first()
-                .and_then(|block| block.as_text())
-                .map(|text| text.text.clone()),
-            structured: result.structured_content,
-            is_failed: result.is_error == Some(true),
-            stopped_by: stopped_by.get().copied(),
         }
-    });
-    flush_before_exit(ledger);
-    Ok(outcome)
+    };
+    let (result, stopped_by) = run_until_stopped(call, next_stop, &cancellation, ledger).await;
+    Outcome {
+        summary: result
+            .content
+            .first()
+            .and_then(|block| block.as_text())
+            .map(|text| text.text.clone()),
+        structured: result.structured_content,
+        is_failed: result.is_error == Some(true),
+        stopped_by,
+    }
 }
 
 #[derive(Debug, PartialEq)]
@@ -682,7 +710,6 @@ pub(crate) fn run(name: &str, matches: &ArgMatches) -> anyhow::Result<()> {
         &ledger,
         entry,
         &arguments,
-        &CancellationToken::new(),
         progress_sink(name, view),
     )?;
     drop(handler);
@@ -781,13 +808,10 @@ mod tests {
             record
         };
         drop(ledger.pending_row(record, None));
+        // The ledger itself gives up on a held lock after 5 seconds, so a flush without a bound takes that long.
         let started = std::time::Instant::now();
-        let flushed = flush_within(&ledger, Duration::from_millis(200));
-        assert!(
-            started.elapsed() < Duration::from_secs(1),
-            "the flush must not outlast its bound"
-        );
-        assert!(!flushed);
+        assert!(!flush_within(&ledger, Duration::from_millis(100)));
+        assert!(started.elapsed() < Duration::from_secs(4));
         assert!(UNFLUSHED_RESULT.contains("may be lost"));
         assert!(UNFLUSHED_RESULT.contains("abandoned row"));
         holder.unlock().expect("unlock");
@@ -795,29 +819,21 @@ mod tests {
         assert_eq!(ledger.queued(), 0, "the queued row is written");
     }
 
-    #[cfg(unix)]
-    fn signalling_upstream(
-        signal: &'static str,
-    ) -> (String, std::thread::JoinHandle<std::net::TcpStream>) {
+    fn silent_upstream() -> (String, tokio::sync::oneshot::Receiver<std::net::TcpStream>) {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
         let url = format!("http://{}", listener.local_addr().expect("address"));
-        let upstream = std::thread::spawn(move || {
+        let (sender, asked) = tokio::sync::oneshot::channel();
+        std::thread::spawn(move || {
             let (mut stream, _) = listener.accept().expect("the call connects");
             stream.read_exact(&mut [0_u8; 1]).expect("the request");
-            let sent = std::process::Command::new("kill")
-                .args([signal, &std::process::id().to_string()])
-                .status()
-                .expect("kill");
-            assert!(sent.success());
-            stream
+            let _ = sender.send(stream);
         });
-        (url, upstream)
+        (url, asked)
     }
 
-    #[cfg(unix)]
     #[test]
     fn a_stop_signal_cancels_a_sent_call_and_its_row_is_written() {
-        for (signal, code) in [("-TERM", 143), ("-HUP", 129), ("-INT", exit::CANCELLED)] {
+        for code in [143, 129, exit::CANCELLED] {
             let dir = crate::scratch::scratch_folder("tool", "stop-signal");
             let profile = dir.join("profile.toml");
             std::fs::write(&profile, "").expect("profile");
@@ -832,29 +848,39 @@ mod tests {
                 || Ok(None),
             )
             .expect("settings");
-            let (url, upstream) = signalling_upstream(signal);
+            let (url, asked) = silent_upstream();
             let context = ToolContext::with_base_url(settings, &url).expect("context");
             let ledger = context.ledger().clone();
             let handler = OwnserpHandler::from_context(context, None).expect("handler");
             let mut arguments = Map::new();
             arguments.insert("q".to_owned(), Value::from("x"));
-            let outcome = execute(
+            let mut asked = Some(asked);
+            let mut held = None;
+            let next_stop = async || match asked.take() {
+                Some(asked) => {
+                    held = asked.await.ok();
+                    code
+                }
+                None => std::future::pending().await,
+            };
+            let runtime = runtime::current_thread().expect("runtime");
+            let outcome = runtime.block_on(call_until_stopped(
                 &handler,
                 &ledger,
                 entry("search"),
                 &arguments,
-                &CancellationToken::new(),
                 None,
-            )
-            .expect("the call ends");
-            assert_eq!(outcome.stopped_by, Some(code), "{signal}");
+                next_stop,
+            ));
+            flush_before_exit(&ledger);
+            assert!(held.is_some(), "the call was sent before the signal");
+            assert_eq!(outcome.stopped_by, Some(code), "{code}");
             assert_eq!(
                 ownserp_core::verify(ledger.path()).expect("chain"),
                 1,
-                "{signal}"
+                "{code}"
             );
-            assert_eq!(rendered(outcome, PIPE).code, Some(code), "{signal}");
-            upstream.join().expect("upstream");
+            assert_eq!(rendered(outcome, PIPE).code, Some(code), "{code}");
         }
     }
 

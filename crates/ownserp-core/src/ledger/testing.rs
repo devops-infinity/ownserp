@@ -14,6 +14,12 @@ use crate::sync::lock;
 pub(super) const SHORT: Timing = Timing {
     refresh_after: Duration::from_millis(50),
     stale_after: Duration::from_millis(500),
+    book_after: Duration::ZERO,
+};
+
+pub(super) const BOOKS_AT_ONCE: Timing = Timing {
+    book_after: Duration::ZERO,
+    ..Timing::STANDARD
 };
 
 const HELD_LOCK_BOUND: Duration = Duration::from_secs(1);
@@ -35,6 +41,10 @@ pub(super) fn busy_ledger(path: &Path) -> (Ledger, File) {
 
 pub(super) fn open_timed(path: &Path, timing: Timing) -> Ledger {
     Ledger::open_timed(path, LOCK_WAIT_LIMIT, timing).expect("ledger")
+}
+
+pub(crate) fn open_booking(path: &Path) -> Ledger {
+    open_timed(path, BOOKS_AT_ONCE)
 }
 
 pub(super) fn open_pair(path: &Path) -> (Ledger, Ledger) {

@@ -53,6 +53,13 @@ pub(super) async fn scrape(
         }
         Joined::Lead(lead) => lead,
     };
+    if window.offset.is_some()
+        && let Some((answer, age)) = context.scrape_cache.get(&key)
+    {
+        lead.finish(&answer);
+        let booking = unpaid_booking(context, &hashed, age).await?;
+        return answer_scrape(context, &args, window, &answer.body, booking).await;
+    }
     let reserved = SCRAPE_RESERVATION_CREDITS;
     let usual = endpoint.estimated_cost(None).get();
     let reservation = reserve_budget_at(context, reserved, usual).await?;
@@ -365,6 +372,53 @@ mod tests {
         assert_eq!(paid.len(), 2, "both callers get the page");
         let sent = server.received_requests().await.unwrap_or_default();
         assert_eq!(sent.len(), 1, "one request for both");
+    }
+
+    #[tokio::test]
+    async fn a_page_stored_while_an_offset_read_waited_for_its_turn_is_not_paid_again() {
+        let server = wiremock::MockServer::start().await;
+        let scratch = crate::scratch_dir::ScratchDir::new("scrape-second-check");
+        let settings = crate::config::test_support::settings_in(
+            &scratch,
+            &[("SERPER_API_KEY", "test-key")],
+            |overrides| overrides,
+        );
+        let context = ToolContext::with_base_url(settings, &server.uri()).expect("context");
+        let args: ScrapeArgs =
+            serde_json::from_value(serde_json::json!({"url": PAGE, "offset": 1})).expect("args");
+        let hashed = args_hash(&context, &args.body().expect("body")).expect("hash");
+        let key = cache_key("scrape", &hashed);
+        let crate::cache::Flight::Leader(first) = context.scrape_cache.begin_flight(&key) else {
+            panic!("no other read runs");
+        };
+        let cancellation = CancellationToken::new();
+        let waiting = scrape(&context, args, &cancellation);
+        let stored = async {
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            let page = serde_json::json!({"text": "page", "markdown": "page", "credits": 2});
+            context.scrape_cache.put(
+                key.clone(),
+                CachedBody {
+                    bytes: 60,
+                    body: Arc::new(page),
+                },
+            );
+            // The first read ends without handing its answer over, so the waiting one takes the lead.
+            drop(first);
+        };
+        let (answer, ()) = tokio::join!(waiting, stored);
+        let body = answer
+            .expect("the stored page")
+            .structured_content
+            .expect("body");
+        assert_eq!(body["cost"]["credits"], 0, "{body}");
+        assert!(
+            server
+                .received_requests()
+                .await
+                .unwrap_or_default()
+                .is_empty()
+        );
     }
 
     #[test]

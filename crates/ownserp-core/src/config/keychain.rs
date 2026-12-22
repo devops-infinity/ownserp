@@ -66,6 +66,18 @@ pub fn keychain_delete() -> Result<KeychainDeletion> {
     }
 }
 
+pub(crate) type KeyReader = Arc<dyn Fn() -> Result<Option<SecretString>> + Send + Sync>;
+
+pub(crate) fn read_stored_key(
+    reader: KeyReader,
+) -> std::result::Result<Option<SecretString>, String> {
+    let found = keychain_within(move || reader(), KEYCHAIN_DEADLINE)?;
+    Ok(found
+        .map(|key| key.expose_secret().trim().to_owned())
+        .filter(|key| super::api_key_problem(key).is_none() && !key.is_empty())
+        .map(SecretString::from))
+}
+
 /// Checks whether the OS keychain holds an API key, giving up after five seconds.
 pub fn keychain_lookup() -> KeychainLookup {
     lookup_within(keychain_get, KEYCHAIN_DEADLINE)

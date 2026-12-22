@@ -10,12 +10,12 @@ Every surface returns the same fields:
 - `message`: what went wrong. A file path in it is cut to its last part.
 - `remedy`: the next step.
 - `isRetryable`: `true` when the same call may work after a wait.
-- `mayBeBilled`: `true` when the failed call may still have been billed, so check `usage` before you repeat it. `false` means that nothing was charged.
+- `mayBeBilled`: `true` when the failed call may still have been billed: `usage` already counts it at its price, and Serper does not say whether it billed it, so a repeat may be paid twice. `false` means that nothing was charged.
 - `retryAfterSecs`: the seconds to wait, when the server knows them.
 - `upstreamStatus`: the HTTP status Serper answered, when Serper refused the call.
 - `budgetCause`: the cap that refused a paid call.
-- `pointer`: the refused argument, such as `/num`.
-- `causes`: up to three underlying errors, for a network failure or a keychain that could not be read.
+- `pointer`: the refused argument, such as `/num`. Over REST it stands in `errors`, one entry per failing input: `pointer` as `#/num` for a body field, or `parameter` for a query parameter.
+- `causes`: up to three underlying errors, for a network failure, a keychain that could not be read, or a file or stream that could not be read or written.
 
 A failed tool call can also carry `nextCalls`: typed calls that may help, such as a free `usage` call.
 
@@ -40,9 +40,9 @@ Over MCP, the body is the `structuredContent` of a result with `isError: true`. 
 - `ownserp.run_once_in_flight`: the first call with this `runOnceKey` is still running.
   - REST status: `409`.
   - Fix: wait `retryAfterSecs`, then send the same call with the same key. It returns the first call's answer without paying again.
-- `ownserp.run_once_unknown`: the first call with this `runOnceKey` ended with no stored answer, and it may have been billed: the connection was lost, the deadline passed, the call was cancelled, Serper answered `502` or `504`, the answer could not be stored, or the process died. Nothing was sent for this repeat.
+- `ownserp.run_once_unknown`: the first call with this `runOnceKey` ended with no stored answer, and it may have been billed: the connection was lost, the deadline passed, the call was cancelled, Serper answered `502` or `504`, the answer could not be stored or its file is lost, or the process died. Nothing was sent for this repeat.
   - REST status: `409`.
-  - Fix: check `usage`. Send a new key only when you accept to pay for the call again. The key is held for 24 hours after its first call.
+  - Fix: send a new key only when the answer is worth paying for twice. `usage` already counts the first call at its price, and Serper does not say whether it billed it. The key is held for 24 hours after its first call.
 
 ### Access
 
@@ -63,10 +63,10 @@ Over MCP, the body is the `structuredContent` of a result with `isError: true`. 
   - Fix: call from a page on a local address or name, from a client that is not a browser, or over stdio.
 - `ownserp.host_refused`: the `Host` header is missing, repeated, a public name that is not on the allowed list, or, when the operator set a list, any name that is not on it.
   - REST status: `403`.
-  - Fix: the operator adds the host to `OWNSERP_ALLOWED_HOSTS` or the `allowed_hosts` profile key and restarts the server.
+  - Fix: call the server by a local address or name, or by a host on its list. For another name, the operator adds the host to `OWNSERP_ALLOWED_HOSTS` or the `allowed_hosts` profile key and restarts the server.
 - `ownserp.token_store_unreadable`: the token store has not loaded for over 60 seconds, so every store token is refused. Static tokens still work.
   - REST status: `503`, with a `WWW-Authenticate: Bearer` header.
-  - Fix: the operator runs `ownserp doctor`, which names the cause. The store must be owner-only (`chmod 600`), owned by the user that runs the server, in a folder only that user can write, and hold valid JSON. The server reads it again every second, with no restart.
+  - Fix: the operator runs `ownserp doctor`, which names the cause. The store must be a regular file owned by the user that runs the server, in a folder only that user can write, and hold valid JSON. One bad entry does not cause this: it is skipped and named. The server reads it again every second, with no restart.
 
 ### Spending and limits
 
@@ -97,11 +97,11 @@ Over MCP, the body is the `structuredContent` of a result with `isError: true`. 
   - Fix: wait and retry. If it stays busy, find the holder with `lsof` on the ledger file.
 - `ownserp.ledger_fault`: the ledger or its reservation file cannot be read or written, so paid calls stop.
   - REST status: `503`.
-  - `isRetryable` is true with `retryAfterSecs` of 2 when the fault clears by itself: rows that wait to be written, or a write that failed without damage to the chain or the reservation file. A broken chain or a damaged reservation file is not retryable. A damaged run-once store (`run-once.jsonl` or a file in the `run-once` folder) also refuses keyed calls with this code: delete `run-once.jsonl` and the `run-once` folder. A store written by a newer ownserp build refuses the same way: run the newest build on every process that uses the ledger folder, and keep the store.
-  - Fix: the operator runs `ownserp audit verify`, which names the ledger's state and the next step. For a damaged reservation file, the step is `ownserp audit clear-reservations --yes`. Common causes are folder permissions, a full disk, and a broken hash chain.
+  - `isRetryable` is true with `retryAfterSecs` of 2 when the fault clears by itself: rows that wait to be written, or a write that failed. A damaged ledger, reservation file, or run-once store does not cause this code: it is moved aside and what can be read is kept. A file that a newer ownserp build wrote is not retryable: run the newest build on every process that uses the ledger folder, and keep the file. When the run-once store cannot be used, `nextCalls` offers the same call without its `runOnceKey`.
+  - Fix: the operator runs `ownserp audit verify`, which names the ledger's state and the next step. When a folder or a link stands in the way of the reservation file, the step is `ownserp audit clear-reservations --yes`. Common causes are folder permissions, a full disk, and a file that a newer build wrote.
 - `ownserp.cancelled`: the client cancelled the call, or a stop signal ended it.
   - REST status: `503`.
-  - Fix: the call may have been billed. Check `usage`, then call again only if the work is still needed.
+  - Fix: call again only if the work is still needed. With `mayBeBilled` true, `usage` already counts the call at its price, and Serper does not say whether it billed it. A call that was cancelled while it waited for an identical one was not sent, and `mayBeBilled` is false.
 - `ownserp.internal_error`: ownserp failed while it handled the call. A file or stream could not be read or written, the listen address could not be opened, or a result could not be encoded or shaped.
   - REST status: `500`.
   - Fix: follow the remedy in the body. When the listen address is taken, pick another `--bind` or stop the program on that port. For an HTTP request, quote the id in `instance` when you report it.
@@ -110,26 +110,26 @@ Over MCP, the body is the `structuredContent` of a result with `isError: true`. 
 
 - `ownserp.auth_failed`: Serper refused the API key with `401` or `403`.
   - REST status: `502`.
-  - Fix: check the key at https://serper.dev/api-keys, set a valid one, and restart the server.
+  - Fix: check the key at https://serper.dev/api-keys and store a valid one with `ownserp config set-api-key`. A running server reads it on the next call. A key in `SERPER_API_KEY` wins, and changing it needs a restart.
 - `ownserp.credits_exhausted`: the Serper account has no credits left.
   - REST status: `502`.
   - Fix: top up the account at https://serper.dev/dashboard.
 - `ownserp.upstream_failed`: Serper failed or could not be reached. The release lookup of `ownserp update` uses this code for a GitHub failure too.
   - REST status: `502`.
-  - Fix: when the remedy says Serper refused the request before processing it, nothing was billed, so retry later. Otherwise the call may have been billed: call `usage` before you repeat it. `mayBeBilled` tells the two apart. The rule rests on one sentence of the FAQ on https://serper.dev/, read on December 22, 2026: "Every time you receive successful responses to queries, we will deduct credits from your account balance." A `500` or `503` that arrived is not a successful response, so it counts as not billed and may be retried. An answer that never arrived, after a lost connection, a timeout, a `502`, or a `504`, stays uncertain and counts at its estimate. A successful answer with no results counts as billed. When it keeps failing, check https://serper.betteruptime.com.
+  - Fix: when the remedy says Serper refused the request before processing it, nothing was billed, so retry later. Otherwise the call may have been billed: `usage` already counts it at its price, so repeat it only when the answer is worth paying for twice. `mayBeBilled` tells the two apart. The rule rests on one sentence of the FAQ on https://serper.dev/, read on December 22, 2026: "Every time you receive successful responses to queries, we will deduct credits from your account balance." A `500` or `503` that arrived is not a successful response, so it counts as not billed and may be retried. An answer that never arrived, after a lost connection, a timeout, a `502`, or a `504`, stays uncertain and counts at its estimate. A successful answer with no results counts as billed. When it keeps failing, check https://serper.betteruptime.com.
 - `ownserp.deadline_exceeded`: the call ran past its deadline.
   - REST status: `504`.
-  - Fix: the call may have been billed, so check `usage` first. Then retry with a narrower request, or raise the `request_timeout_secs` profile key.
+  - Fix: send a narrower request. `usage` already counts the stopped call at its price, and Serper does not say whether it billed it. When every call is too slow, raise the `request_timeout_secs` profile key.
 
 ### Setup
 
 - `ownserp.auth_missing`: no Serper API key was found. `/readyz` answers with this code too.
   - REST status: `503`.
-  - Fix: set `SERPER_API_KEY` in the server's environment, or run `ownserp config set-api-key`, then restart the server.
+  - Fix: run `ownserp config set-api-key`, and a running server reads the key on the next call. Or set `SERPER_API_KEY` in the server's environment and restart it.
 - `ownserp.keychain_error`: the OS keychain failed.
   - REST status: `500`.
   - Fix: set `SERPER_API_KEY` instead, or start a session bus with a keyring service.
-- `ownserp.config_error`: a setting is invalid or missing, or `serve --http` refuses to start. Any HTTP server needs a usable bearer token on every bind, loopback included, and a bind beyond loopback also needs the `session_budget_credits` profile key. A profile of version 1 that sets the removed key `require_token` or `trusted_proxies` is refused with this code. When a running server has no usable token left, `/readyz` answers `503` with this code.
+- `ownserp.config_error`: a setting is invalid or missing, or `serve --http` refuses to start. Any HTTP server needs a usable bearer token on every bind, loopback included. A bad token entry is skipped and named in the message. A profile of version 1 that sets the removed key `require_token` or `trusted_proxies` is refused with this code. When a running server has no usable token left, `/readyz` answers `503` with this code.
   - REST status: `500`.
   - Fix: correct the setting the message names. For a missing token, run `ownserp token create <name>` (with `--token-store <path>` when the store path is set), or connect the client over stdio, which needs no token. For a removed key, delete it from the profile. `ownserp doctor` shows each resolved value and where it came from, and `ownserp doctor --http` lists what would stop `serve --http`.
 
@@ -146,4 +146,4 @@ Over MCP, the body is the `structuredContent` of a result with `isError: true`. 
 
 ## A removed variable is ignored
 
-When a removed variable is set, each command prints `warning: ignored removed variables` on standard error with one line per variable, and `ownserp doctor` lists the same warning. The warning names each removed variable and the profile key that replaced it, or says it has no replacement. Move the value to that key in the profile, then unset the variable, because it has no effect. `UPGRADING.md` lists every removed variable.
+When a removed variable is set, each command prints `warning: ignored removed variables` on standard error with one line per variable, and `ownserp doctor` lists the same warning. The warning names each removed variable and the profile key that replaced it, or says it has no replacement. Move the value to that key in the profile, then unset the variable, because it has no effect.

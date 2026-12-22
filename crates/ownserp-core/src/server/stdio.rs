@@ -10,7 +10,7 @@ use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
 use super::OwnserpHandler;
-use super::signals::shutdown_signal;
+use super::signals::StopRequests;
 use crate::config::Settings;
 use crate::error::{Error, Result};
 
@@ -22,10 +22,21 @@ const MAX_PARSE_REASON_CHARS: usize = 200;
 
 /// Serves MCP over stdin and stdout until the client disconnects or a shutdown signal arrives.
 pub async fn serve_stdio(settings: Settings) -> Result<()> {
+    let stops = StopRequests::listen();
     let deadline = crate::client::call_deadline(settings.request_timeout_secs());
-    let handler = OwnserpHandler::start(settings, deadline).await?;
+    let handler = tokio::select! {
+        handler = OwnserpHandler::start(settings, deadline) => handler?,
+        () = stops.first.cancelled() => return Ok(()),
+    };
     let (reader, writer) = stdio();
-    serve_io(handler, reader, writer, shutdown_signal()).await
+    serve_io(
+        handler,
+        reader,
+        writer,
+        stops.first.cancelled(),
+        stops.second.cancelled(),
+    )
+    .await
 }
 
 #[doc(hidden)]
@@ -34,6 +45,7 @@ pub async fn serve_io<R, W>(
     reader: R,
     writer: W,
     shutdown: impl Future<Output = ()>,
+    second_shutdown: impl Future<Output = ()>,
 ) -> Result<()>
 where
     R: AsyncRead + Send + Unpin + 'static,
@@ -50,39 +62,53 @@ where
         line_sender.clone(),
         MAX_LINE_BYTES,
     ));
-    let forwarder = tokio::spawn(forward_output(from_server, line_sender));
-    let line_writer = tokio::spawn(write_lines(writer, line_receiver, output_closed.clone()));
-    let mut shutdown = std::pin::pin!(shutdown);
-    let stop = async {
-        tokio::select! {
-            () = &mut shutdown => Ending::Signal,
-            () = output_closed.cancelled() => Ending::ClientGone,
+    let mut forwarder = tokio::spawn(forward_output(from_server, line_sender));
+    let mut line_writer = tokio::spawn(write_lines(writer, line_receiver, output_closed.clone()));
+    let session = async {
+        let mut shutdown = std::pin::pin!(shutdown);
+        let stop = async {
+            tokio::select! {
+                () = &mut shutdown => Ending::Signal,
+                () = output_closed.cancelled() => Ending::ClientGone,
+            }
+        };
+        let outcome = run_session(handler, server_input, server_output, stop).await;
+        if !matches!(outcome, Ok(Ending::Signal)) {
+            tokio::select! {
+                () = &mut shutdown => {}
+                () = flusher.finish_keyed_calls() => {}
+            }
+        }
+        flusher.flush_ledger().await;
+        screener.abort();
+        let drain = async {
+            let _ = (&mut forwarder).await;
+            let _ = (&mut line_writer).await;
+        };
+        if tokio::time::timeout(super::CANCELLED_CALL_GRACE, drain)
+            .await
+            .is_err()
+        {
+            tracing::warn!("the stdio output did not drain within the cancel grace period");
+        }
+        outcome.map(|_| ())
+    };
+    let ended = tokio::select! {
+        outcome = session => Some(outcome),
+        () = second_shutdown => None,
+    };
+    let outcome = match ended {
+        Some(outcome) => outcome,
+        None => {
+            tracing::warn!("{}", super::SECOND_STOP_NOTICE);
+            flusher.flush_ledger().await;
+            Ok(())
         }
     };
-    let outcome = run_session(handler, server_input, server_output, stop).await;
-    if !matches!(outcome, Ok(Ending::Signal)) {
-        tokio::select! {
-            () = &mut shutdown => {}
-            () = flusher.finish_keyed_calls() => {}
-        }
-    }
-    flusher.flush_ledger().await;
     screener.abort();
-    let mut forwarder = forwarder;
-    let mut line_writer = line_writer;
-    let drain = async {
-        let _ = (&mut forwarder).await;
-        let _ = (&mut line_writer).await;
-    };
-    if tokio::time::timeout(super::CANCELLED_CALL_GRACE, drain)
-        .await
-        .is_err()
-    {
-        tracing::warn!("the stdio output did not drain within the cancel grace period");
-        forwarder.abort();
-        line_writer.abort();
-    }
-    outcome.map(|_| ())
+    forwarder.abort();
+    line_writer.abort();
+    outcome
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -342,9 +368,54 @@ mod tests {
             tokio::io::empty(),
             tokio::io::sink(),
             std::future::pending(),
+            std::future::pending(),
         )
         .await;
         assert!(outcome.is_ok(), "{outcome:?}");
+    }
+
+    async fn stopped_with_an_answer_nobody_reads(
+        label: &str,
+        has_second_signal: bool,
+    ) -> Result<()> {
+        let scratch = crate::scratch_dir::ScratchDir::new(label);
+        let settings = super::super::test_support::test_settings(
+            &scratch,
+            &[("SERPER_API_KEY", "test-key")],
+            false,
+        );
+        let context = crate::tools::ToolContext::with_base_url(settings, "http://127.0.0.1:9")
+            .expect("context");
+        let handler = OwnserpHandler::from_context(context, None).expect("handler");
+        let (mut input, reader) = tokio::io::duplex(64);
+        let (writer, mut output) = tokio::io::duplex(1);
+        input.write_all(b"{bad\n").await.expect("a line");
+        let is_stopping = CancellationToken::new();
+        let first = async {
+            output.read_exact(&mut [0_u8; 1]).await.expect("a byte");
+            is_stopping.cancel();
+        };
+        let second = async {
+            is_stopping.cancelled().await;
+            if !has_second_signal {
+                std::future::pending::<()>().await;
+            }
+        };
+        let stopped = serve_io(handler, reader, writer, first, second).await;
+        drop(input);
+        stopped
+    }
+
+    #[tokio::test]
+    async fn a_second_stop_signal_ends_the_wait_for_a_client_that_reads_nothing() {
+        tokio::select! {
+            stopped = stopped_with_an_answer_nobody_reads("stdio-two-signals", true) => {
+                assert!(stopped.is_ok(), "{stopped:?}");
+            }
+            _ = stopped_with_an_answer_nobody_reads("stdio-one-signal", false) => {
+                panic!("the second signal did not shorten the stop");
+            }
+        }
     }
 
     #[tokio::test]

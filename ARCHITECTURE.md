@@ -9,10 +9,10 @@ The workspace has two crates. `crates/ownserp-core` is the library, and all beha
 The library, under `crates/ownserp-core/src/`:
 
 - `tools/` holds the tool registry in `specs.rs`, one argument struct per tool kind in `args.rs`, the query builder and its checks in `query.rs`, the runner for one call in `call/`, the research planner in `research/`, and the typed `nextCalls` a failed call carries in `recovery.rs`.
-- `client.rs` is the Serper HTTP client, `cost.rs` holds the price of each endpoint, `holds.rs` works out the most and least a call can cost before it runs, and `cache.rs` is the in-memory response cache.
+- `client.rs` is the Serper HTTP client, `live_key.rs` reads the API key again from the OS keychain when it is missing or refused, `cost.rs` holds the price of each endpoint, `holds.rs` works out the most and least a call can cost before it runs, and `cache.rs` is the in-memory response cache.
 - `projection/` shapes a Serper answer into the `minimal`, `standard`, or `full` result. `page/` reads a scraped page. `text.rs` sanitizes every string. `response.rs` holds the result types.
-- `passage_model/` runs the local model that ranks passages for `research`. The first `research` call that reads pages downloads it in the background, and `ownserp passage-model sync` does it at once.
-- `ledger/` writes the hash-chained `calls.jsonl` and shares budget reservations across processes. `hash_key.rs` holds the key that turns call arguments into an HMAC.
+- `passage_model/` runs the local model that ranks passages for `research`. The section "The background download" below says how it gets installed.
+- `ledger/` writes the hash-chained `calls.jsonl` and shares budget reservations across processes; `heal.rs` in it moves a damaged file aside and carries its credits into a new chain. `hash_key.rs` holds the key that turns call arguments into an HMAC.
 - `server/` holds the MCP handler every transport shares (`mod.rs`), its instructions and icon (`instructions.rs`), the caller and trace of each call (`identity.rs`), shutdown signals (`signals.rs`), stdio (`stdio.rs`), Streamable HTTP with its auth, limits, health routes, readiness, and `/metrics` (`http/`), the REST routes (`rest.rs`) with their problem bodies (`rest_problem.rs`), content negotiation (`rest_negotiation.rs`), and argument reading (`rest_arguments.rs`), the OpenAPI document (`openapi.rs`), MCP tasks (`tasks.rs`), and run-once keys shared through the ledger folder (`run_once.rs`, with its files in `run_once_files.rs`).
 - `token_store/` keeps managed bearer tokens as hashes. `caller_policy.rs` applies the per-caller limits in `callers.json`; the day windows and `powerCredits` are checked in `ledger/`. `audit.rs` writes the audit line for each call, and `trace.rs` reads the W3C `traceparent`.
 - `config/` resolves every setting from flags, environment variables, the profile file, the OS keychain, and defaults.
@@ -31,6 +31,32 @@ The binary, under `crates/ownserp/src/`:
 - `skill_state.rs` reports the skill copies for `doctor`, `mcp_client.rs` holds the client model and builds each client's config entry, and `mcp_write.rs` merges an entry into a client's config file.
 - `output.rs` turns errors and warnings into those shapes and holds the helpers that write to stdout and stderr. `hidden_input.rs` reads the API key from a terminal without showing it, and `build_info.rs` holds the version line that `build.rs` stamps.
 - `exit.rs` maps each error code to an exit code.
+
+## The path of an HTTP request
+
+`build_app` and `protected_router` in `server/http/mod.rs` wrap the routes in layers. A request passes them in this order, and each one can answer in place of the next:
+
+1. `security_headers` stamps the fixed headers on every answer.
+2. `track_route` counts the route and the status for `/metrics`.
+3. `assign_request_id` gives the request its `x-request-id`.
+4. `problem_fallback` turns a plain error answer into a problem document.
+5. The health routes answer here, with no token. Every other route goes on.
+6. The body deadline of 30 seconds starts.
+7. `reject_origin`, then `require_host`, refuse a public web page and an unknown public host name.
+8. `require_bearer` checks the token and names the caller.
+9. `gate_requests` takes a call from the caller's minute and one of the request slots. `/metrics` takes no slot.
+10. `count_mcp_tool_calls` and `require_protocol_version` look at MCP requests only.
+11. The route runs: `/metrics`, the REST router under `/v1`, or the MCP service for every other path.
+
+So a request without a valid token never takes a slot, and an answer from any layer carries the request id and the security headers.
+
+## The background download
+
+The first `research` call that reads pages and finds no usable model starts the download and goes on with word match. `start` in `passage_model/install.rs` decides on the way: a failure in the last 10 minutes is told and not repeated, and `download.lock` in the model folder lets one process on the machine download. Only then does a task of its own build the client and read the files. A thread outside the async runtime writes and hashes each file, checks it against its pinned size and SHA-256, and puts it in place with a rename. A download may take any time, and one that stays silent for 60 seconds ends. The outcome stands in `last-failure`, which `doctor` and `passage-model status` read.
+
+A command that ends before its download does starts `ownserp passage-model sync` in a process group of its own, so the model is there for the next one.
+
+## Tests and scripts
 
 Tests live in `crates/ownserp-core/tests/` and `crates/ownserp/tests/`. The local scripts live in `scripts/`: one launcher per verb, their steps in `scripts/devkit.toml`, their code in `scripts/tasks/`, and their Bats tests in `scripts/tests/`.
 

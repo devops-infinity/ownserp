@@ -1,14 +1,14 @@
 use std::future::Future;
-use std::path::Path;
-use std::process::{Command, Stdio};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
 
 use anyhow::Context;
 use clap::{Args, Subcommand};
 use ownserp_core::serde_json::{Value, json};
 use ownserp_core::{
-    PassageModelDownload, PassageModelFileReport, PassageModelState, passage_model_directory,
-    passage_model_download, passage_model_download_is_unfinished, passage_model_plan,
-    passage_model_state, sync_passage_model,
+    PassageModelDownload, PassageModelFileReport, PassageModelState, ShutdownSignals,
+    passage_model_directory, passage_model_download, passage_model_download_is_unfinished,
+    passage_model_plan, passage_model_state, sync_passage_model,
 };
 
 use crate::exit::CommandExit;
@@ -23,6 +23,7 @@ const WORD_MATCH_FALLBACK: &str = "research picks passages by word match";
 const INTERRUPTED: &str = "the passage model sync was interrupted, and the file it was downloading was removed; run ownserp passage-model sync again, and it keeps every file already verified";
 const USED_NEXT: &str = "a running server uses the model from its next research call.";
 const BYTES_PER_MB: u64 = 1_000_000;
+const SYNC_ALONE: [&str; 3] = ["passage-model", "sync", "--json"];
 
 #[derive(Debug, Args)]
 pub(crate) struct PassageModelArgs {
@@ -84,7 +85,7 @@ pub(crate) fn run(args: PassageModelArgs) -> anyhow::Result<()> {
             };
             let reports = runtime::block_on_and_stop(
                 runtime::current_thread()?,
-                until_stopped(synced, ownserp_core::stop_signal()),
+                until_stopped(synced, async { ShutdownSignals::register().next().await }),
             )?;
             (reports, false, json)
         }
@@ -99,20 +100,22 @@ pub(crate) fn finish_download_alone() {
     if !passage_model_download_is_unfinished() {
         return;
     }
-    let started = std::env::current_exe().and_then(|binary| {
-        let mut command = Command::new(binary);
-        command
-            .args(["passage-model", "sync", "--json"])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null());
-        #[cfg(unix)]
-        std::os::unix::process::CommandExt::process_group(&mut command, 0);
-        command.spawn()
-    });
-    if let Err(error) = started {
+    if let Err(error) = std::env::current_exe().and_then(start_sync_alone) {
         tracing::warn!(%error, "the passage model download was cut off; the next research call starts it again");
     }
+}
+
+// Its own process group keeps a Ctrl-C at the terminal away from it.
+fn start_sync_alone(binary: PathBuf) -> std::io::Result<Child> {
+    let mut command = Command::new(binary);
+    command
+        .args(SYNC_ALONE)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    #[cfg(unix)]
+    std::os::unix::process::CommandExt::process_group(&mut command, 0);
+    command.spawn()
 }
 
 fn size_text(byte_count: u64) -> String {
@@ -357,6 +360,31 @@ mod tests {
         assert_eq!(document["dryRun"], true);
         assert_eq!(document["files"][0]["byteCount"], 127_737_036);
         assert_eq!(document["files"][1]["needsDownload"], false);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_cut_off_download_goes_on_in_a_process_group_of_its_own() {
+        use std::os::unix::fs::PermissionsExt;
+        let folder = crate::scratch::scratch_folder("passage-model", "hand-off");
+        let binary = folder.join("ownserp");
+        std::fs::write(
+            &binary,
+            "#!/bin/sh\necho \"$*\" >\"$0.words\"\nps -o pgid= -p $$ >\"$0.group\"\n",
+        )
+        .expect("a stand-in for the binary");
+        std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o700)).expect("chmod");
+        let mut child = start_sync_alone(binary.clone()).expect("started");
+        assert!(child.wait().expect("ended").success());
+        let written = |suffix: &str| {
+            std::fs::read_to_string(binary.with_extension(suffix)).expect("the stand-in ran")
+        };
+        assert_eq!(written("words").trim(), SYNC_ALONE.join(" "));
+        assert_eq!(written("group").trim(), child.id().to_string());
+        crate::cli::command(None)
+            .expect("commands")
+            .try_get_matches_from(std::iter::once("ownserp").chain(SYNC_ALONE))
+            .expect("the binary takes these words");
     }
 
     #[tokio::test]

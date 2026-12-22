@@ -6,20 +6,35 @@ The minimum supported Rust version is 1.94. Raising it is recorded in this file 
 
 ## [Unreleased]
 
-## [6.0.0] - 2026-12-22
-
-`UPGRADING.md` holds the steps for each breaking change.
+`UPGRADING.md` holds the steps for each breaking change. These notes cover everything since 5.0.0, the last published release.
 
 ### Added
 
+- A note `ledger_moved_aside` in `usage`, for 24 hours after a damaged ledger was moved aside.
+- `afterSecs` on a next call of `research`, when a caller limit or a busy ledger stopped the run.
+- The error body carries `causes` for a file, stream, or keychain failure too, with every path cut to its last part.
+- The OpenAPI document names every status a route can answer, `202` and `405` to `415` on `/mcp` included, and describes `budgetCause` and `causes`.
 - `ownserp skill install --json` carries `realFile`, and each skill copy in `ownserp doctor --json` carries `realFile`.
+- The container image carries the dependency list that `cargo audit bin` reads, and its `ownserp --version` names the commit and the build date.
+- `ownserp-core` exports `damaged_ledgers`, `args_key_damage`, `ReservationState::Repairable`, `Settings::skipped_entries`, `TokenStore::skipped`, `is_local_host`, `linked_skill_file`, `skill_record_folders`, `Settings::profile_warning`, `PassageModelDownload`, `passage_model_download`, `passage_model_download_is_unfinished`, and `ShutdownSignals`.
 
 ### Changed
 
+- **Breaking:** a bad bearer token entry, `allowed_hosts` entry, or `allowed_tools` name no longer stops a command. It is skipped, lets nobody in, and is named in the log and in `ownserp doctor`, and the good entries work. The first of two equal entries counts, and a static token wins over a store token of the same name. `serve --http` still refuses to start without one usable token, and a list with no good host or tool left is still an error.
+- **Breaking:** `serve --http` starts on every bind without `session_budget_credits`. The warning that spending is not capped stays.
+- **Breaking:** an entry in `callers.json` whose name no token has stops no start. It changes nothing until a token gets that name, and one warning names it.
 - **Breaking:** `ownserp skill install` always writes, and its `--force` flag is gone. A copy that you edited is replaced too, and its text is not kept. `--to auto` writes the same way for every client it finds. The `--json` outcomes `keptEdited` and `left` and the copy state `link` are gone.
 - **Breaking:** the skill install at the start of `ownserp serve` replaces a copy that was changed by hand too, and its text is not kept. An older build still leaves the copy of a newer build alone at startup, also when that copy was edited.
 - **Breaking:** the skill install follows a symbolic link at the file, the skill folder, the skills folder, or the client folder. The link stays, the write goes to the place it points to, and the output names the real path. With `--scope project`, a `SKILL.md` or a build record that is a link to a file outside the project becomes a regular file, and the file outside stays as it is.
 - **Breaking:** `scrape` and `lens` take a URL on a local address or name in place of refusing it, and the page reads of `research` try one. Serper reads from the internet, so when the read fails, or comes back empty, the answer says so and names `ownsearch fetch URL` as the next call. A failed call is booked like any other: at 0 credits when Serper refused it, and at its estimate when Serper may have billed it.
+- **Breaking:** in `ownserp-core`, `SkillCopy::Link` and `stop_signal` are gone, `ShutdownSignals` takes the place of the latter, `inspect_skill_copy` follows links, and `is_edited` is true for every text that no build record vouches for.
+- A token file, token store, `callers.json`, or `args.key` that other users can read or write, and a profile that they can write, gets mode 600 when this user owns it, in place of a refusal. The ledger folder and the folder of the token store lose the write permission of others. A machine with umask 002, as Ubuntu sets it, needs no `chmod`.
+- A running server reads the API key again from the OS keychain when it has none or Serper answers `401` or `403`, and sends the call once more. `ownserp config set-api-key` needs no restart. `SERPER_API_KEY` still wins.
+- An error that may have been billed says that the call is already counted at its price and that Serper does not say whether it billed it, in place of naming `usage` as the way to find out. After a deadline, the next calls offer a smaller request.
+- Error remedies lead with a step the caller can take, then name the operator's step.
+- `ownserp audit verify` exits `0` with a warning for a damaged reservation file, because the next paid call repairs it. It still exits `1` for a chain that does not verify.
+- A `replayed` note names the age of the stored answer.
+- An expired claim is recorded as an abandoned row only after a server has seen it unrenewed for 120 seconds of its own running time, and the row carries the time of the claim.
 - The HTTP server accepts every local address and local name as `Host` on `/mcp`, `/v1`, and `/metrics` with nothing to set, on every bind. A public host name still needs `OWNSERP_ALLOWED_HOSTS` or `allowed_hosts`, and a list that is set stays exact.
 - The HTTP server accepts an `Origin` header that names a local address or a local name. Any other origin is refused as before.
 - `ownserp mcp-config --url` and `scripts/smoke.sh` take plain `http://` for every local address and local name, such as `http://nas.lan:8777` or `http://nas:8777`, by the same rule as `Host`. A public host still needs `https://`.
@@ -28,7 +43,36 @@ The minimum supported Rust version is 1.94. Raising it is recorded in this file 
 - The memory cache is on by default and keeps an answer for 6 hours (`cache_ttl_secs = 21600`). A repeated search within that time costs 0 credits, and its `cost` says so. A call with `tbs` is always live, and `cache_ttl_secs = 0` turns the cache off.
 - The first `research` call that reads pages downloads the passage model in the background, and picks passages by word match until it is there. A failed download fails no call. `ownserp passage-model status` and `ownserp doctor` name a running and a failed download, and their JSON carries `download`.
 - No outgoing request names ownserp or its version. The user agent is `Mozilla/5.0`.
-- **Breaking:** in `ownserp-core`, `SkillCopy::Link` is gone, `inspect_skill_copy` follows links, and `is_edited` is true for every text that no build record vouches for. `is_local_host`, `linked_skill_file`, `skill_record_folders`, `Settings::profile_warning`, `PassageModelDownload`, `passage_model_download`, and `passage_model_download_is_unfinished` are new.
+- The download of the passage model may take any time and ends after 60 seconds of silence. Before, it ended after 15 minutes for one file, so a slow line never finished it.
+- `scripts/setup.sh machine` gives that download no time limit of its own.
+
+### Fixed
+
+- One damaged line in `calls.jsonl`, or a first row that was cut short, stopped every start and every tool command. The file is now moved aside, and a new chain carries the credits of every row that can still be read, on a running server too.
+- `ownserp audit rotate --archive-damaged` forgot each caller's last 24 hours, and a plain rotate forgot the credits of a call whose process was killed.
+- A process that was killed during a call locked a caller with `callsPerDay` or `creditsPerDay` out without end.
+- A damaged `args.key` stopped every start, and a damaged line in the reservation file refused paid calls. Both files are moved aside, and every good claim is kept.
+- A sleep or a clock jump counted the credits of a live call twice.
+- A damaged run-once store refused every keyed call. It is moved aside, every key that can be read is kept, a lost answer file gives `ownserp.run_once_unknown`, and a store that cannot be used offers the same call without its key.
+- A caller with spent day credits could not call a free tool or read `usage`.
+- `research` reported a used-up day limit or a busy ledger as failed pages and tried other pages. It stops, names the wait, and keeps what it has.
+- `research` left the credits of an answer that could not be shaped out of its cost, and `ownserp eval` counted 0 credits for a failed call that the ledger counted.
+- With the memory cache on, a search over the last hour could be answered from an older cached answer, and an empty answer was kept.
+- Two `scrape` calls with `offset` could both pay for one page.
+- A call that was cancelled while it waited for an identical one was marked as maybe billed and held its `runOnceKey`.
+- A rotation at the wrong moment was reported as a damaged ledger, and a rotation failed on a file system without hard links.
+- `ownserp audit remove` left `calls.carry.tmp` behind and deleted a `run-once.lock` that a server held.
+- `usage` called a caller's figures that could not be read a snapshot.
+- The text for a locked address said that a correct static token is refused. It is accepted.
+- A second Ctrl-C, SIGTERM, or SIGHUP did nothing on a stdio server and during `ownserp eval`. It ends the wait and writes the ledger.
+- `scripts/smoke.sh` asked for a route that no server has, so it failed against every one.
+- `scripts/setup.sh machine` stopped `ownserp serve` processes of other installs. It stops only those that run the binary it replaced.
+- A panic wrote plain text between the lines of `OWNSERP_LOG_FORMAT=json`. It is one JSON line now.
+- The passage model was written and hashed on the threads that serve requests.
+
+## [6.0.0] - 2026-12-22
+
+6.0.0 was tagged and never published, and the release after it carries its changes.
 
 ## [5.0.0] - 2026-12-22
 

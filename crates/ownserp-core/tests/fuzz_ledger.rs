@@ -102,7 +102,9 @@ fn open_and_recheck(path: &Path, first: &LedgerInspection) -> Result<Option<u64>
             let after = checked_inspect(path)?;
             prop_assert_eq!(after.state, LedgerState::Healthy, "{}", after.detail);
             let totals = ledger.totals().expect("totals after open");
-            prop_assert_eq!(totals.calls, after.rows);
+            if first.state != LedgerState::DamagedChain {
+                prop_assert_eq!(totals.calls, after.rows);
+            }
             prop_assert!(
                 first.state.is_usable(),
                 "open accepted and rewrote a {} file",
@@ -205,7 +207,7 @@ proptest! {
         } else if lacks_only_newline {
             (LedgerState::RepairableTail, Some(whole + 1))
         } else if whole == 0 {
-            (LedgerState::Foreign, None)
+            (LedgerState::DamagedChain, Some(0))
         } else {
             (LedgerState::RepairableTail, Some(whole))
         };
