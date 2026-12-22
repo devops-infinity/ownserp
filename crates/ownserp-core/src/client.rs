@@ -580,10 +580,6 @@ fn status_text(code: u16) -> &'static str {
     }
 }
 
-fn install_crypto_provider() {
-    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
-}
-
 // GitHub refuses a request without a user agent, and no request names this tool.
 const USER_AGENT: &str = "Mozilla/5.0";
 
@@ -616,7 +612,6 @@ pub(crate) fn outbound_client(
 }
 
 pub(crate) fn tls_client_config() -> Result<rustls::ClientConfig> {
-    install_crypto_provider();
     let mut roots = rustls::RootCertStore::empty();
     roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
     let native = rustls_native_certs::load_native_certs();
@@ -627,7 +622,10 @@ pub(crate) fn tls_client_config() -> Result<rustls::ClientConfig> {
                 .into(),
         ));
     }
-    let mut config = rustls::ClientConfig::builder()
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+    let mut config = rustls::ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .map_err(|error| Error::Config(format!("no usable TLS protocol version: {error}")))?
         .with_root_certificates(roots)
         .with_no_client_auth();
     config.alpn_protocols = vec![b"http/1.1".to_vec()];
@@ -884,7 +882,7 @@ mod tests {
         };
         for (first, sends) in [(Some("test-key"), 2), (None, 1)] {
             hits.store(0, Ordering::SeqCst);
-            let settings = keychain_settings(first).reading_keys_with(stored("new-key"));
+            let settings = keychain_settings(first).with_key_reader(stored("new-key"));
             let client = SerperClient::with_base_url(&settings, &base).expect("client");
             client.require_key().await.expect("a key");
             search(&client).await.expect("the new key works");
@@ -893,18 +891,18 @@ mod tests {
             assert_eq!(hits.load(Ordering::SeqCst), sends + 1);
         }
         hits.store(0, Ordering::SeqCst);
-        let same = keychain_settings(Some("test-key")).reading_keys_with(stored("test-key"));
+        let same = keychain_settings(Some("test-key")).with_key_reader(stored("test-key"));
         let client = SerperClient::with_base_url(&same, &base).expect("client");
         let refused = search(&client)
             .await
             .expect_err("the same key is not sent again");
         assert!(matches!(refused, Error::Upstream { status: 401, .. }));
         assert_eq!(hits.load(Ordering::SeqCst), 1);
-        let from_env = settings().reading_keys_with(stored("new-key"));
+        let from_env = settings().with_key_reader(stored("new-key"));
         let client = SerperClient::with_base_url(&from_env, &base).expect("client");
         assert!(search(&client).await.is_err(), "SERPER_API_KEY wins");
         let empty: crate::config::KeyReader = Arc::new(|| Ok(None));
-        let keyless = keychain_settings(None).reading_keys_with(empty);
+        let keyless = keychain_settings(None).with_key_reader(empty);
         let client = SerperClient::with_base_url(&keyless, &base).expect("client");
         assert!(matches!(
             client.require_key().await,

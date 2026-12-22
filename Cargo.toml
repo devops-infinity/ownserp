@@ -15,17 +15,18 @@ keywords = ["mcp", "serper", "search", "search-api"]
 categories = ["command-line-utilities", "web-programming"]
 
 [workspace.dependencies]
-rmcp = { version = "3.13.0", default-features = false, features = [
+rmcp = { version = "3.17.0", default-features = false, features = [
     "server",
     "transport-io",
     "transport-streamable-http-server",
     "request-state",
     "schemars",
+    "skill-digest",
 ] }
 schemars = "1.2.3"
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = { version = "1.0.157", features = ["float_roundtrip", "preserve_order"] }
-tokio = { version = "1.54.1", features = [
+tokio = { version = "1.55.0", features = [
     "rt",
     "rt-multi-thread",
     "macros",
@@ -48,8 +49,8 @@ keyring = { version = "4.2.0", default-features = false, features = [
     "zbus-secret-service-keyring-store",
 ] }
 thiserror = "2.0.21"
-tracing = "0.1.44"
-tracing-subscriber = { version = "0.3.23", features = ["env-filter", "json"] }
+tracing = "0.1.45"
+tracing-subscriber = { version = "0.3.24", features = ["env-filter", "json"] }
 clap = { version = "4.6.10", features = ["derive", "wrap_help"] }
 anstream = "1.0.1"
 terminal_size = "0.4.4"
@@ -61,9 +62,9 @@ anyhow = "1.0.105"
 sha2 = "0.11.3"
 hex = "0.4.3"
 url = "2.5.9"
-psl = "2.1.276"
+psl = "2.1.282"
 toml = "1.2.3"
-rustls = { version = "0.23.48", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
+rustls = { version = "0.23.49", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
 rustls-native-certs = "0.8.5"
 webpki-roots = "1.0.12"
 insta = { version = "1.49.0", features = ["json"] }
@@ -72,7 +73,7 @@ proptest = "1.12.0"
 tower = "0.5.3"
 hmac = "0.13.0"
 getrandom = "0.4.4"
-rustix = { version = "1.1.6", features = ["fs", "process"] }
+rustix = { version = "1.1.7", features = ["fs", "process"] }
 rten = "0.28.0"
 rten-tensor = "0.28.0"
 rten-text = "0.28.0"

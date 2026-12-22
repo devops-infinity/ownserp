@@ -6,6 +6,15 @@ The minimum supported Rust version is 1.94. Raising it is recorded in this file 
 
 ## [Unreleased]
 
+### Changed
+
+- `ownserp sbom` and the SBOM of each release are written in CycloneDX 1.7, in place of 1.6. The members are the same.
+- The MCPB bundle declares manifest version 0.4, in place of 0.3. Its other members are the same.
+- TLS 1.3 connections to Serper, GitHub, and Hugging Face send key shares for X25519MLKEM768 and P-384, in place of X25519MLKEM768 and X25519, which is the new default of `rustls` 0.23.49.
+- `ownserp-core` names the `aws-lc-rs` provider in its own TLS configuration and no longer installs it as the default of the whole process, because `rustls` 0.23.49 deprecates that way.
+- Dependencies: `rmcp` 3.17.0, `tokio` 1.55.0, `rustls` 0.23.49, `aws-lc-rs` 1.20.0, `tracing` 0.1.45, `tracing-subscriber` 0.3.24, `rustix` 1.1.7, `psl` 2.1.282, and every other crate in `Cargo.lock` that had a newer release.
+- The container image is built on the current Debian trixie-slim and Rust 1.100.1 images, with the Debian fixes since October.
+
 ## [7.0.0] - 2026-12-22
 
 `UPGRADING.md` holds the steps for each breaking change. These notes cover everything since 5.0.0, the last published release.

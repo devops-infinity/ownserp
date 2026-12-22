@@ -550,7 +550,7 @@ impl Settings {
     }
 
     #[cfg(test)]
-    pub(crate) fn reading_keys_with(mut self, reader: KeyReader) -> Self {
+    pub(crate) fn with_key_reader(mut self, reader: KeyReader) -> Self {
         self.key_reader = Some(reader);
         self
     }
