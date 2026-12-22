@@ -3,7 +3,7 @@ set -Eeuo pipefail
 
 REPO="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$REPO"
-source "$REPO/tools/lib.sh"
+source "$REPO/scripts/tasks/lib.sh"
 
 require_clean_tree "the working tree is not clean; the gate checks HEAD and the working tree, so commit or stash first"
 
@@ -12,11 +12,11 @@ if gate_pass_recorded "$REPO" strict plain; then
 	exit 0
 fi
 
-if [[ -x "$REPO/tools/reinstall.sh" ]]; then
+if [[ -x "$REPO/scripts/install.sh" ]]; then
 	log_line INFO "pruning stale build data from target/"
-	"$REPO/tools/reinstall.sh" --prune-only ||
+	"$REPO/scripts/install.sh" reinstall -- --prune-only ||
 		log_line WARNING "the build cache prune did not finish; the gate still runs"
 fi
 
 log_line INFO "running the gate on HEAD and the working tree before push"
-exec "$REPO/tools/verify.sh"
+exec "$REPO/scripts/verify.sh"
