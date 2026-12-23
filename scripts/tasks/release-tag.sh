@@ -120,3 +120,4 @@ tag_release() {
 
 load_current_version
 tag_release
+[[ $DRY_RUN -eq 1 ]] || clean_build_data "$REPO" --limit-gb "$DEFAULT_BUILD_LIMIT_GB"

@@ -24,6 +24,17 @@ fn version_prints_the_package_version() {
 }
 
 #[test]
+fn a_program_with_a_clean_environment_keeps_the_place_of_its_coverage_file() {
+    let dir = scratch_folder("cli", "coverage-file");
+    let command = isolated(&dir);
+    let kept = command
+        .get_envs()
+        .find(|(name, _)| *name == "LLVM_PROFILE_FILE")
+        .and_then(|(_, value)| value.map(std::ffi::OsStr::to_owned));
+    assert_eq!(kept, std::env::var_os("LLVM_PROFILE_FILE"));
+}
+
+#[test]
 fn a_subcommand_accepts_version_too() {
     let output = ownserp()
         .args(["serve", "--version"])

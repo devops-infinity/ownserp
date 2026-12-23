@@ -30,10 +30,18 @@ pub(crate) fn ownserp() -> Command {
 }
 
 #[allow(dead_code, reason = "some test binaries never call it")]
+pub(crate) fn clear_environment(command: &mut Command) -> &mut Command {
+    command.env_clear();
+    if let Some(coverage_file) = std::env::var_os("LLVM_PROFILE_FILE") {
+        command.env("LLVM_PROFILE_FILE", coverage_file);
+    }
+    command
+}
+
+#[allow(dead_code, reason = "some test binaries never call it")]
 pub(crate) fn isolated(dir: &std::path::Path) -> Command {
     let mut command = ownserp();
-    command
-        .env_clear()
+    clear_environment(&mut command)
         .env("TERM", "xterm")
         .env("HOME", dir)
         .env("RUST_LOG", "off")

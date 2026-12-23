@@ -435,24 +435,6 @@ fake_private_key() {
 	grep -qx 'version = "1x2y3"' "$directory/Cargo.toml"
 }
 
-@test "build_data_kb counts a build folder inside the target folder once" {
-	local target="$BATS_TEST_TMPDIR/repository/target" cache="$BATS_TEST_TMPDIR/cache" target_kb cache_kb
-	mkdir -p "$target/build/debug" "$target/debug" "$cache"
-	head -c 65536 /dev/zero >"$target/build/debug/unit"
-	head -c 65536 /dev/zero >"$target/debug/ownserp"
-	head -c 65536 /dev/zero >"$cache/unit"
-	target_kb="$(call_library dir_kb "$target")"
-	cache_kb="$(call_library dir_kb "$cache")"
-	[ "$target_kb" -gt 0 ]
-	[ "$cache_kb" -gt 0 ]
-	[ "$(call_library build_data_kb "$target/build" "$target")" -eq "$target_kb" ]
-	[ "$(call_library build_data_kb "$target" "$target/build")" -eq "$target_kb" ]
-	[ "$(call_library build_data_kb "$target" "$target")" -eq "$target_kb" ]
-	[ "$(call_library build_data_kb "$cache" "$target")" -eq $((cache_kb + target_kb)) ]
-	[ "$(call_library build_data_kb "$BATS_TEST_TMPDIR/missing" "$target")" -eq "$target_kb" ]
-	[ "$(call_library dir_kb "$BATS_TEST_TMPDIR/missing")" -eq 0 ]
-}
-
 @test "link_tools fails and names a tool that is not installed" {
 	run link_tools "$BATS_TEST_TMPDIR/linked" cat no-such-tool-for-ownserp
 	[ "$status" -ne 0 ]
@@ -592,7 +574,7 @@ fake_private_key() {
 	[ "$status" -eq 0 ]
 	run call_library require_build_limit lots
 	[ "$status" -eq 2 ]
-	[[ "$output" == *"--build-limit-gb must be a whole number of gigabytes or off (default 200), got: lots"* ]]
+	[[ "$output" == *"--build-limit-gb must be a whole number of gigabytes or off (default 60), got: lots"* ]]
 	run call_library require_build_limit -1
 	[ "$status" -eq 2 ]
 }

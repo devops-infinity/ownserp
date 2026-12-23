@@ -20,11 +20,7 @@ PRUNE_ONLY=0
 DRY_RUN=0
 STALE_DAYS=7
 BUILD_LIMIT_GB="$DEFAULT_BUILD_LIMIT_GB"
-KEEP_INCREMENTAL=8
 TARGET_DIR=""
-BUILD_DIR=""
-STALE_HASHES=""
-REMOVED_COUNT=0
 
 usage() {
 	cat <<'USAGE'
@@ -41,26 +37,23 @@ Build OwnSERP and install the binary into your own bin directory.
   --doctor          run the installed binary's doctor command afterwards
   --full-clean      empty target/ first, so the next build starts cold
   --keep-build      leave target/ alone this run, in the gate too
-  --stale-days <n>  drop unused build data older than this (default 7)
+  --stale-days <n>  drop build data unused for this many days (default 7)
   --build-limit-gb <n|off>
-                    empty the build data with cargo clean when it passes this
-                    many GB (default 200, off to disable)
-  --prune-only      drop stale build data and exit without building
+                    then drop the oldest builds until target/ is this many GB
+                    (default 60, off to disable)
+  --prune-only      drop old build data and exit without building
   --dry-run         show what would be dropped and what would be built, and
                     change nothing
   -h, --help        show this
 
-Every run drops stale and orphaned build data from the cargo target directory
-and says how much it reclaimed, unless --keep-build is given. The caches the next build
-reuses are kept, so a rebuild stays fast. A toolchain counts as stale only when none of
-its build data changed within --stale-days, so the MSRV build the gate needs is kept.
-The prune is skipped while a cargo process runs, and it needs neither cargo nor jq. Use
---full-clean to reclaim all of it and pay for one cold build; it wins over --keep-build.
-
-When the build data in the repository, target/ plus a build folder set with
-CARGO_BUILD_BUILD_DIR, passes the --build-limit-gb limit, it is emptied with
-cargo clean first. A build folder outside the repository is only cleaned when
-CARGO_BUILD_BUILD_DIR holds {workspace-path-hash} or {workspace-root}.
+Every run first drops what target/ no longer needs and says how much that gave
+back, unless --keep-build is given: raw coverage files, files of versions older
+than the newest release tag, builds that a newer one replaced, builds unused for
+--stale-days, and then the oldest builds over the limit. What the next build
+reuses is kept, the MSRV build included, so a rebuild stays fast. Nothing is
+dropped while cargo works in this project, and it needs neither cargo nor jq. Use
+--full-clean to reclaim all of it and pay for one cold build; it wins over
+--keep-build. A target folder outside target/ is left alone.
 
 The install folder is checked before the gate and the build. The new binary
 is staged beside the old one and must answer --version within 30 seconds
@@ -151,34 +144,6 @@ parse_args() {
 	INSTALL_DIR="$(absolute_path "$INSTALL_DIR" "$CALLER_DIR")"
 }
 
-if [[ "$(stat -f '%m' . 2>/dev/null)" =~ ^[0-9]+$ ]]; then
-	mtimes() { stat -f '%Fm %N' "$@"; }
-elif [[ "$(stat -c '%.9Y' . 2>/dev/null)" =~ ^[0-9] ]]; then
-	mtimes() { stat -c '%.9Y %n' "$@"; }
-else
-	mtimes() { stat -c '%Y %n' "$@"; }
-fi
-
-human_kb() {
-	awk -v kb="${1:-0}" 'BEGIN {
-		split("KB MB GB TB", unit, " ")
-		i = 1
-		while (kb >= 1024 && i < 4) {
-			kb /= 1024
-			i++
-		}
-		if (i == 1) {
-			printf "%d %s\n", kb, unit[i]
-		} else {
-			printf "%.1f %s\n", kb, unit[i]
-		}
-	}'
-}
-
-prune_target_dir() {
-	absolute_path "${CARGO_TARGET_DIR:-${CARGO_BUILD_TARGET_DIR:-$REPO/target}}" "$REPO"
-}
-
 resolve_target_dir() {
 	local metadata
 	metadata="$(cargo metadata --no-deps --format-version 1)" || die "cargo metadata failed; run it by hand to see why"
@@ -186,265 +151,9 @@ resolve_target_dir() {
 	[[ "$TARGET_DIR" == /* ]] || die "cargo reported no usable target directory, got: ${TARGET_DIR:-nothing}"
 }
 
-resolve_build_dir() {
-	local resolved_repository
-	[[ -d "$TARGET_DIR" ]] || return 1
-	if [[ -L "$TARGET_DIR" ]]; then
-		warn "the target directory is a link, so it is left alone"
-		return 1
-	fi
-	resolved_repository="$(cd -- "$REPO" && pwd -P)" || return 1
-	BUILD_DIR="$(cd -- "$TARGET_DIR" && pwd -P)" || return 1
-	case "$BUILD_DIR" in
-	"$resolved_repository"/*) return 0 ;;
-	esac
-	warn "the build directory sits outside $REPO, so it is left alone"
-	BUILD_DIR=""
-	return 1
-}
-
-inside_build_dir() {
-	local path="$1" resolved_path
-	[[ -n "$BUILD_DIR" && "$path" == /* ]] || return 1
-	[[ -d "$path" && ! -L "$path" ]] || return 1
-	resolved_path="$(cd -- "$path" 2>/dev/null && pwd -P)" || return 1
-	case "$resolved_path" in
-	"$BUILD_DIR" | "$BUILD_DIR"/*) return 0 ;;
-	esac
-	return 1
-}
-
-remove_path() {
-	local path="$1"
-	[[ -n "$path" ]] || return 0
-	if [[ "$path" != /* || "$path" == *..* ]]; then
-		warn "refused to remove $path"
-		return 0
-	fi
-	[[ -e "$path" || -L "$path" ]] || return 0
-	if ! inside_build_dir "$(dirname -- "$path")"; then
-		warn "refused to remove $path"
-		return 0
-	fi
-	REMOVED_COUNT=$((REMOVED_COUNT + 1))
-	if [[ $DRY_RUN -eq 1 ]]; then
-		log_line INFO "would remove ${path#"$BUILD_DIR"/}"
-		return 0
-	fi
-	rm -rf -- "$path" || warn "could not remove $path"
-}
-
-newest_mtime() {
-	local dir="$1" newest=0 stamp line
-	while IFS= read -r line; do
-		stamp="${line%% *}"
-		stamp="${stamp%%.*}"
-		[[ "$stamp" =~ ^[0-9]+$ ]] || continue
-		if [[ $stamp -gt $newest ]]; then
-			newest=$stamp
-		fi
-	done < <(mtimes "$dir" "$dir"/* 2>/dev/null)
-	printf '%s\n' "$newest"
-}
-
-add_stale_hashes() {
-	[[ -n "$1" ]] || return 0
-	STALE_HASHES="$(printf '%s\n%s\n' "$STALE_HASHES" "$1")"
-}
-
-prune_stale_dirs() {
-	local active="$BUILD_DIR/$PROFILE" cutoff entry touched
-	cutoff=$(($(date +%s) - STALE_DAYS * 86400))
-	while IFS= read -r entry; do
-		if [[ "$entry" == "$active" ]]; then
-			continue
-		fi
-		if [[ "$entry" == "$BUILD_DIR/tmp" ]]; then
-			remove_path "$entry"
-			continue
-		fi
-		touched="$(newest_mtime "$entry")"
-		if [[ $touched -gt 0 && $touched -lt $cutoff ]]; then
-			log_line INFO "dropping ${entry#"$BUILD_DIR"/}; nothing has touched it for $STALE_DAYS days"
-			remove_path "$entry"
-		fi
-	done < <(find "$BUILD_DIR" -mindepth 1 -maxdepth 1 -type d 2>/dev/null)
-}
-
-fingerprint_hashes() {
-	sed -n 's|.*-\([0-9a-f]\{16\}\)/[^/]*$|\1|p' | sort -u
-}
-
-stale_hashes_by_toolchain() {
-	local fingerprints="$1" recent_ids recent_pattern stamped recent stale
-	recent_ids="$(find "$fingerprints" -mindepth 2 -maxdepth 2 -name '*.json' -mtime "-$STALE_DAYS" \
-		-exec grep -h -o '"rustc":[0-9]*' {} + 2>/dev/null | sed 's/.*://' | sort -u)" || true
-	[[ -n "$recent_ids" ]] || return 0
-	recent_pattern="\"rustc\":($(printf '%s\n' "$recent_ids" | paste -sd'|' -)),"
-	stamped="$(find "$fingerprints" -mindepth 2 -maxdepth 2 -name '*.json' \
-		-exec grep -l -F '"rustc":' {} + 2>/dev/null | fingerprint_hashes)" || true
-	recent="$(find "$fingerprints" -mindepth 2 -maxdepth 2 -name '*.json' \
-		-exec grep -l -E "$recent_pattern" {} + 2>/dev/null | fingerprint_hashes)" || true
-	[[ -n "$stamped" && -n "$recent" ]] || return 0
-	stale="$(comm -23 <(printf '%s\n' "$stamped") <(printf '%s\n' "$recent"))" || true
-	if [[ -n "$stale" ]]; then
-		log_line INFO "dropping build data from toolchains not used for $STALE_DAYS days"
-		printf '%s\n' "$stale"
-	fi
-}
-
-unlocked_dependency_files() {
-	awk -v lock="$REPO/Cargo.lock" '
-		BEGIN {
-			name = ""
-			while ((getline line < lock) > 0) {
-				if (split(line, field, "\"") < 2) {
-					continue
-				}
-				if (line ~ /^name = /) {
-					name = field[2]
-				} else if (line ~ /^version = / && name != "") {
-					known[name "-" field[2]] = 1
-					name = ""
-				}
-			}
-		}
-		{
-			at = index($0, ":registry/src/")
-			if (at == 0) {
-				next
-			}
-			parts = split(substr($0, at + 1), piece, "/")
-			if (!(piece[parts - 1] in known)) {
-				print substr($0, 1, at - 1)
-			}
-		}
-	'
-}
-
-stale_hashes_by_lockfile() {
-	local dir="$1"
-	[[ -f "$REPO/Cargo.lock" && -d "$dir/deps" ]] || return 0
-	grep -o -H -E 'registry/src/[^/ ]+/[^/ ]+/' "$dir"/deps/*.d 2>/dev/null |
-		unlocked_dependency_files |
-		sed -n 's|.*-\([0-9a-f]\{16\}\)\.d$|\1|p' | sort -u || true
-}
-
-stale_hashes_orphaned() {
-	local dir="$1" live="$2"
-	if [[ -d "$dir/deps" ]]; then
-		find "$dir/deps" -mindepth 1 -maxdepth 1 2>/dev/null |
-			sed -n 's|.*/[^/]*-\([0-9a-f]\{16\}\)\(\..*\)\{0,1\}$|\1|p' | sort -u |
-			comm -23 - <(printf '%s\n' "$live" | sort -u) || true
-	fi
-	if [[ -d "$dir/build" ]]; then
-		find "$dir/build" -mindepth 1 -maxdepth 1 -type d 2>/dev/null |
-			sed -n 's|.*-\([0-9a-f]\{16\}\)$|\1|p' | sort -u |
-			comm -23 - <(printf '%s\n' "$live" | sort -u) || true
-	fi
-}
-
-prune_units() {
-	local dir="$1"
-	local fingerprints="$dir/.fingerprint"
-	local live hash entry
-	[[ -d "$fingerprints" ]] || return 0
-
-	live="$(find "$fingerprints" -mindepth 1 -maxdepth 1 -type d 2>/dev/null |
-		sed -n 's|.*-\([0-9a-f]\{16\}\)$|\1|p' | sort -u)" || true
-	[[ -n "$live" ]] || return 0
-
-	STALE_HASHES=""
-	add_stale_hashes "$(stale_hashes_by_toolchain "$fingerprints")"
-	add_stale_hashes "$(stale_hashes_by_lockfile "$dir")"
-	add_stale_hashes "$(stale_hashes_orphaned "$dir" "$live")"
-
-	[[ -n "$STALE_HASHES" ]] || return 0
-	while IFS= read -r hash; do
-		[[ -n "$hash" ]] || continue
-		for entry in \
-			"$fingerprints"/*-"$hash" \
-			"$dir"/deps/*-"$hash" \
-			"$dir"/deps/*-"$hash".* \
-			"$dir"/build/*-"$hash"; do
-			if [[ -e "$entry" ]]; then
-				remove_path "$entry"
-			fi
-		done
-	done < <(printf '%s\n' "$STALE_HASHES" | sort -u)
-	STALE_HASHES=""
-}
-
-prune_incremental() {
-	local dir="$1/incremental" line entry
-	local caches=()
-	[[ -d "$dir" ]] || return 0
-	while IFS= read -r line; do
-		caches+=("$line")
-	done < <(find "$dir" -mindepth 1 -maxdepth 1 -type d 2>/dev/null)
-	[[ ${#caches[@]} -gt $KEEP_INCREMENTAL ]] || return 0
-	while IFS= read -r line; do
-		entry="${line#* }"
-		remove_path "$entry"
-	done < <(mtimes "${caches[@]}" 2>/dev/null | sort -rn | tail -n +$((KEEP_INCREMENTAL + 1)))
-}
-
-prune_objects() {
-	local deps="$1/deps"
-	inside_build_dir "$deps" || return 0
-	[[ $DRY_RUN -eq 0 ]] || return 0
-	find "$deps" -maxdepth 1 -type f -name '*.rcgu.o' -delete 2>/dev/null || true
-}
-
-clean_build_dir() {
-	local before after reclaimed profile
-
-	resolve_build_dir || return 0
-
-	before="$(dir_kb "$BUILD_DIR")"
-	log_line INFO "the build directory holds $(human_kb "$before")"
-
-	if [[ $FULL_CLEAN -eq 1 ]]; then
-		if [[ $DRY_RUN -eq 1 ]]; then
-			log_line INFO "dry run: would empty $BUILD_DIR with cargo clean"
-			return 0
-		fi
-		require_cargo
-		cargo clean --target-dir "$BUILD_DIR" --color=never >/dev/null 2>&1 || warn "cargo clean did not finish"
-	elif cargo_running; then
-		warn "a cargo process is running, so the prune is skipped this time; run it again when cargo is idle"
-		return 0
-	else
-		if command -v cargo-sweep >/dev/null 2>&1 && [[ $DRY_RUN -eq 0 ]]; then
-			cargo sweep --installed "$BUILD_DIR" >/dev/null 2>&1 ||
-				warn "cargo-sweep did not finish; the built-in clean still ran"
-		fi
-		prune_stale_dirs
-		while IFS= read -r profile; do
-			prune_units "$profile"
-			prune_incremental "$profile"
-			prune_objects "$profile"
-		done < <(find "$BUILD_DIR" -maxdepth 3 -type d -name '.fingerprint' 2>/dev/null |
-			sed 's|/\.fingerprint$||')
-	fi
-
-	if [[ $DRY_RUN -eq 1 ]]; then
-		log_line INFO "dry run: $REMOVED_COUNT entries would be dropped from the build directory"
-		return 0
-	fi
-	after="$(dir_kb "$BUILD_DIR")"
-	reclaimed=$((before - after))
-	if [[ $after -eq 0 ]]; then
-		log_line SUCCESS "cleaned $(human_kb "$before"); the build directory is empty"
-	elif [[ $reclaimed -gt 0 ]]; then
-		log_line SUCCESS "cleaned $(human_kb "$reclaimed"); the build directory is now $(human_kb "$after")"
-	else
-		log_line INFO "nothing stale to clean; the build directory stays at $(human_kb "$after")"
-	fi
-}
-
 main() {
 	local binary gate_build_limit_gb
+	local -a clean_flags=()
 	parse_args "$@"
 	trap 'stop_timed_command; exit 130' INT
 	trap 'stop_timed_command; exit 143' TERM
@@ -460,11 +169,11 @@ main() {
 	fi
 
 	gate_build_limit_gb="$BUILD_LIMIT_GB"
-	if [[ $FULL_CLEAN -eq 1 || $KEEP_BUILD -eq 0 ]]; then
-		[[ $FULL_CLEAN -eq 0 || "$BUILD_LIMIT_GB" == off ]] || BUILD_LIMIT_GB=0
-		trim_build_artifacts "$REPO" "$BUILD_LIMIT_GB" "$DRY_RUN"
-		TARGET_DIR="$(prune_target_dir)"
-		clean_build_dir
+	[[ $DRY_RUN -eq 0 ]] || clean_flags+=(--dry-run)
+	if [[ $FULL_CLEAN -eq 1 ]]; then
+		clean_build_data "$REPO" --everything "${clean_flags[@]}"
+	elif [[ $KEEP_BUILD -eq 0 ]]; then
+		clean_build_data "$REPO" --stale-days "$STALE_DAYS" --limit-gb "$BUILD_LIMIT_GB" "${clean_flags[@]}"
 	else
 		gate_build_limit_gb=off
 		log_line INFO "leaving the build directory alone"

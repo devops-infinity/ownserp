@@ -46,15 +46,15 @@ never pushes, never starts a hosted pipeline, and never uses sudo.
                     scripts/setup.sh machine
   --check           print the detected platform and the plan, then exit
   --dry-run         same as --check
-  --prune-only      drop stale build data and exit without building
-  --stale-days <n>  drop build data untouched for this many days (default 7)
+  --prune-only      drop old build data and exit without building
+  --stale-days <n>  drop build data unused for this many days (default 7)
   --build-limit-gb <n|off>
-                    empty the build data with cargo clean when it passes this
-                    many GB (default 200, off to disable)
+                    then drop the oldest builds until target/ is this many GB
+                    (default 60, off to disable)
   -h, --help        show this
   -V, --version     show the repository commit this script will build
 
-The build, the pruning of stale data from target/, and the copy are done by
+The build, the cleaning of old data from target/, and the copy are done by
 scripts/tasks/reinstall.sh --dist. The new program must start before it replaces
 the old one, and the old one comes back when it does not. An existing Homebrew
 ownserp formula is removed next, without a question, only after the new binary is
