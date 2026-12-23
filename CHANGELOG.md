@@ -6,6 +6,8 @@ The minimum supported Rust version is 1.94. Raising it is recorded in this file 
 
 ## [Unreleased]
 
+## [9.0.0] - 2026-12-23
+
 `UPGRADING.md` holds the step for the one breaking change, which is about `lens`. Nothing has to be done for the profile or a stored file.
 
 The main changes: a search that is sent again is no longer paid again when some of its Google links were not resolved in time. A new version removes from the profile the keys that no longer exist and two old values of `cache_ttl_secs`, keeps every other line as you wrote it, and says what it removed. A full HTTP server lets a call wait for its turn.
@@ -982,7 +984,8 @@ The main change: ownserp says by itself when something fails, is lost, or is mis
 - The workspace README in both packages, so crates.io renders it.
 - A registry manifest, a bundle manifest, and a Dockerfile.
 
-[Unreleased]: https://github.com/devops-infinity/ownserp/compare/v8.0.0...HEAD
+[Unreleased]: https://github.com/devops-infinity/ownserp/compare/v9.0.0...HEAD
+[9.0.0]: https://github.com/devops-infinity/ownserp/compare/v8.0.0...v9.0.0
 [8.0.0]: https://github.com/devops-infinity/ownserp/compare/v7.0.1...v8.0.0
 [7.0.1]: https://github.com/devops-infinity/ownserp/compare/v7.0.0...v7.0.1
 [7.0.0]: https://github.com/devops-infinity/ownserp/compare/v6.0.0...v7.0.0

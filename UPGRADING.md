@@ -1,6 +1,6 @@
 # Upgrading OwnSERP
 
-This page holds the steps to move from 8.0.0 to [Unreleased], from 7.0.1 to 8.0.0, from 5.0.0 to 7.0.0, and from 4.0.0 to 5.0.0. `CHANGELOG.md` lists every change, including the ones that need no step.
+This page holds the steps to move from 8.0.0 to 9.0.0, from 7.0.1 to 8.0.0, from 5.0.0 to 7.0.0, and from 4.0.0 to 5.0.0. `CHANGELOG.md` lists every change, including the ones that need no step.
 
 6.0.0 was tagged and never published, and 7.0.0 carries its changes, so there is one step from 5.0.0.
 
@@ -8,7 +8,7 @@ On 4.0.0? Do the steps of both parts, and skip the two that changed again: they 
 
 On 3.x? Follow the [UPGRADING.md of the v4.0.0 release](https://github.com/devops-infinity/ownserp/blob/v4.0.0/UPGRADING.md) first, then come back here.
 
-## From 8.0.0 to [Unreleased]
+## From 8.0.0 to 9.0.0
 
 ### The profile is brought up to date by itself
 
@@ -258,7 +258,7 @@ Fix: in a checkout that has the git hooks on, pull and go on, because git reads 
 
 ## Roll back
 
-From [Unreleased] to 8.0.0, install 8.0.0 through the same channel. It reads every file as it is. To get the old profile back, copy `profile.<date>.toml` over `profile.toml`.
+From 9.0.0 to 8.0.0, install 8.0.0 through the same channel. It reads every file as it is. To get the old profile back, copy `profile.<date>.toml` over `profile.toml`.
 
 From 8.0.0 to 7.0.1, install 7.0.1 through the same channel. The credit and call numbers refuse calls again, and a number in `callers.json` that 7.0.1 does not take, such as `0`, or a broken entry stops `serve --http`. 7.0.1 reads the converted files, and `ownserp audit remove` of 7.0.1 leaves the `work-states` folder, which you can delete.
 
