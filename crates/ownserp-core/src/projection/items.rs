@@ -1,3 +1,5 @@
+use std::collections::BTreeMap;
+
 use serde_json::Value;
 
 use super::STANDARD_FIELD_CHARS;
@@ -276,7 +278,12 @@ pub(crate) fn lens(raw: &Value, preset: Preset) -> (Vec<LensItem>, bool) {
             image_url: unless_minimal(preset, || text_field(value, "imageUrl")),
             link: text_field(value, "link"),
             source: text_field(value, "source"),
-            thumbnail_url: unless_minimal(preset, || text_field(value, "thumbnailUrl")),
+            // The thumbnail is a small copy of the image, and lens answers with up to 60 of both.
+            thumbnail_url: if text_field(value, "imageUrl").is_some() {
+                full_only(preset, || text_field(value, "thumbnailUrl"))
+            } else {
+                unless_minimal(preset, || text_field(value, "thumbnailUrl"))
+            },
             position: integer_field(value, "position"),
             truncated: None,
         })
@@ -316,33 +323,45 @@ pub(crate) fn holds_goto_link(value: &Value) -> bool {
     }
 }
 
-pub(crate) fn adopt_resolved_links(target: &mut Value, resolved: &Value) -> usize {
-    match (target, resolved) {
-        (Value::Object(left), Value::Object(right)) => {
-            let mut changed = 0;
-            for (key, value) in left.iter_mut() {
-                let Some(pair) = right.get(key) else {
-                    continue;
-                };
-                if key == "link"
-                    && let (Some(old), Some(new)) = (value.as_str(), pair.as_str())
-                    && old != new
-                    && (new.starts_with("https://") || new.starts_with("http://"))
-                {
-                    *value = Value::String(new.to_owned());
-                    changed += 1;
-                    continue;
+/// Adds every link that `holds_goto_link` would find.
+pub(crate) fn collect_goto_links(value: &Value, links: &mut Vec<String>) {
+    match value {
+        Value::Array(items) => items
+            .iter()
+            .for_each(|item| collect_goto_links(item, links)),
+        Value::Object(map) => {
+            for (key, field) in map {
+                match field {
+                    Value::String(text) if key == "link" && is_google_redirect(text) => {
+                        links.push(text.clone());
+                    }
+                    other => collect_goto_links(other, links),
                 }
-                changed += adopt_resolved_links(value, pair);
             }
-            changed
         }
-        (Value::Array(left), Value::Array(right)) if left.len() == right.len() => left
+        _ => {}
+    }
+}
+
+/// Puts each known address in the place of its link.
+pub(crate) fn replace_links(value: &mut Value, addresses: &BTreeMap<String, String>) {
+    match value {
+        Value::Array(items) => items
             .iter_mut()
-            .zip(right.iter())
-            .map(|(left, right)| adopt_resolved_links(left, right))
-            .sum(),
-        _ => 0,
+            .for_each(|item| replace_links(item, addresses)),
+        Value::Object(map) => {
+            for (key, field) in map.iter_mut() {
+                match field {
+                    Value::String(text) if key == "link" => {
+                        if let Some(address) = addresses.get(text.as_str()) {
+                            text.clone_from(address);
+                        }
+                    }
+                    other => replace_links(other, addresses),
+                }
+            }
+        }
+        _ => {}
     }
 }
 
@@ -489,6 +508,31 @@ mod tests {
         assert_eq!(
             items.first().and_then(|item| item.title.as_deref()),
             Some("organic")
+        );
+    }
+
+    #[test]
+    fn lens_names_the_small_copy_of_an_image_only_in_full_or_in_place_of_the_image() {
+        let raw = json!({"organic": [
+            {"title": "a", "link": "l", "source": "s", "imageUrl": "i", "thumbnailUrl": "t"},
+            {"title": "b", "link": "l", "source": "s", "thumbnailUrl": "t"}
+        ]});
+        let shown = |preset| {
+            let (items, _) = lens(&raw, preset);
+            items
+                .into_iter()
+                .map(|item| (item.image_url, item.thumbnail_url))
+                .collect::<Vec<_>>()
+        };
+        let some = |text: &str| Some(text.to_owned());
+        assert_eq!(shown(Preset::Minimal), [(None, None), (None, None)]);
+        assert_eq!(
+            shown(Preset::Standard),
+            [(some("i"), None), (None, some("t"))]
+        );
+        assert_eq!(
+            shown(Preset::Full),
+            [(some("i"), some("t")), (None, some("t"))]
         );
     }
 

@@ -168,9 +168,11 @@ impl Rotation {
 }
 
 pub(crate) fn ledger_flag(path: &Path) -> Option<String> {
-    let default = Settings::ledger_dir_only(Overrides::default())
-        .ok()
-        .map(|dir| ledger_file_path(&dir));
+    // Only a comparison, so it never brings the default profile up to date.
+    let default =
+        Settings::ledger_dir_only_with(Overrides::default(), |name| std::env::var(name).ok())
+            .ok()
+            .map(|dir| ledger_file_path(&dir));
     (default.as_deref() != Some(path)).then(|| format!("--ledger-file {}", path_word(path)))
 }
 

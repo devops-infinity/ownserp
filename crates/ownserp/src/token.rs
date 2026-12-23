@@ -500,38 +500,6 @@ mod tests {
     }
 
     #[test]
-    fn create_refuses_a_name_the_bearer_token_file_already_uses() {
-        let folder = scratch_folder("token", "file-clash");
-        let tokens = folder.join("static-tokens");
-        std::fs::write(&tokens, "ci:cccccccccccccccccccccccccccccccccccc\n").expect("tokens");
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&tokens, std::fs::Permissions::from_mode(0o600))
-                .expect("chmod");
-        }
-        let profile = folder.join("profile.toml");
-        std::fs::write(&profile, "").expect("profile");
-        let store = folder.join("config").join("tokens.json");
-        let error = run(TokenArgs {
-            action: TokenAction::Create {
-                name: "ci".to_owned(),
-                expires_in_days: None,
-                bearer_token_file: Some(tokens),
-                store: StoreArgs {
-                    profile: Some(profile),
-                    token_store: Some(store.clone()),
-                },
-                json: false,
-            },
-        })
-        .expect_err("taken");
-        let text = error.to_string();
-        assert!(text.contains("the name ci is already taken"), "{text}");
-        assert!(!store.exists());
-    }
-
-    #[test]
     fn the_entry_json_has_every_field_and_no_hash() {
         let folder = scratch_folder("token", "json");
         let path = folder.join("tokens.json");

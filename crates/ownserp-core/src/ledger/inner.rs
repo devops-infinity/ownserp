@@ -20,7 +20,8 @@ use super::reservations::{
 };
 use super::rollover::{Carry, ROTATE_AFTER_BYTES, carried_rows, start_carried_chain};
 use super::{
-    BudgetView, CallRecord, CallStatus, LedgerRow, Recorded, Reservation, Totals, record_credits,
+    BudgetView, CallRecord, CallStatus, LedgerRow, Recorded, Reservation, Settles, Totals,
+    record_credits,
 };
 
 const QUEUE_CAPACITY: usize = 256;
@@ -42,6 +43,7 @@ pub(super) const ROWS_LOST_TOOL: &str = "ledger";
 pub(super) struct Queued {
     pub(super) record: CallRecord,
     pub(super) observed_unix: u64,
+    pub(super) settles: Option<Settles>,
 }
 
 #[derive(Debug, Default)]
@@ -95,6 +97,8 @@ pub(super) struct Inner {
     pub(super) flusher: Arc<AtomicBool>,
     pub(super) heartbeat: Arc<AtomicBool>,
     heartbeat_signal: Arc<Signal>,
+    /// The time in this process's claim as it stands on disk; 0 is no claim.
+    claimed_at_ms: AtomicU64,
     expired_since_by_claim_id: Mutex<BTreeMap<String, Instant>>,
     #[cfg(test)]
     pub(super) faults: Mutex<VecDeque<WriteFault>>,
@@ -166,6 +170,7 @@ impl Inner {
             flusher: Arc::new(AtomicBool::new(false)),
             heartbeat: Arc::new(AtomicBool::new(false)),
             heartbeat_signal: Arc::new(Signal::default()),
+            claimed_at_ms: AtomicU64::new(0),
             expired_since_by_claim_id: Mutex::new(BTreeMap::new()),
             rotate_after: AtomicU64::new(ROTATE_AFTER_BYTES),
             #[cfg(test)]
@@ -388,9 +393,9 @@ impl Inner {
         deadline: Instant,
     ) -> Result<Option<LedgerRow>> {
         let mut own = own;
-        let has_own = own.is_some();
         let outcome = self.with_chain(true, deadline, |chain, file| {
-            let written = self.write_locked(chain, file, own.take(), has_own);
+            let released = settles.map_or(0, |reservation| reservation.unsettled_credits());
+            let written = self.write_locked(chain, file, own.take(), released);
             if let (Ok(Some(_)), Some(reservation)) = (&written, settles) {
                 reservation.hold.release_in_lock();
             }
@@ -503,9 +508,17 @@ impl Inner {
         chain: &mut ChainState,
         file: &File,
         own: Option<Queued>,
-        has_own: bool,
+        released: u64,
     ) -> Result<Option<LedgerRow>> {
+        let has_own = own.is_some();
         let mut batch = self.take_queued();
+        for queued in &mut batch {
+            queued.settles = self.settling(u64::from(record_credits(&queued.record)));
+        }
+        let own = own.map(|queued| Queued {
+            settles: self.settling(released),
+            ..queued
+        });
         let marker = self.marker_due();
         if let Some((row, _)) = &marker {
             batch.push(row.clone());
@@ -556,6 +569,15 @@ impl Inner {
             Some(written) => written.map(Some),
             None => Err(Error::Ledger("no ledger row was written".into())),
         }
+    }
+
+    fn settling(&self, credits: u64) -> Option<Settles> {
+        let claimed_at_ms = self.claimed_at_ms.load(Ordering::Acquire);
+        (claimed_at_ms > 0 && credits > 0).then(|| Settles {
+            owner: self.owner.clone(),
+            claimed_at_ms,
+            credits,
+        })
     }
 
     pub(super) fn read_board(&self) -> Result<Board> {
@@ -639,7 +661,8 @@ impl Inner {
             )
         });
         match &published {
-            Ok(()) => {
+            Ok(claimed_at_ms) => {
+                self.claimed_at_ms.store(*claimed_at_ms, Ordering::Release);
                 self.board_unwritable.store(false, Ordering::Release);
                 *lock(&self.board_fault) = None;
             }
@@ -649,7 +672,7 @@ impl Inner {
                 *lock(&self.board_fault) = Some(error.to_string());
             }
         }
-        published
+        published.map(|_| ())
     }
 
     fn sync_board(&self, chain: &mut ChainState, file: &File) {
@@ -1045,11 +1068,12 @@ pub(super) fn unrecorded_expired(board: &Board, owner: &str, cursor: &Cursor) ->
         .expired(owner)
         .into_iter()
         .filter(|claim| !claim.is_recorded_in(&cursor.recorded_claim_ids))
+        .map(|claim| claim.without_settled(&cursor.settled))
         .collect()
 }
 
 fn unrecorded_others(owner: &str, board: &Board, cursor: &Cursor) -> ClaimSummary {
-    board.others(owner, &cursor.recorded_claim_ids)
+    board.others(owner, &cursor.recorded_claim_ids, &cursor.settled)
 }
 
 fn abandoned_rows(claim: &Claim) -> Vec<Queued> {
@@ -1100,6 +1124,7 @@ fn ledger_written_row(tool: &str, status: CallStatus, credits: u32) -> Queued {
             ..CallRecord::default()
         },
         observed_unix: unix_now(),
+        settles: None,
     }
 }
 
@@ -1174,6 +1199,7 @@ mod tests {
             ledger.inner.enqueue(Queued {
                 record: record_cost(2),
                 observed_unix: unix_now(),
+                settles: None,
             });
         }
         let _ = holder.unlock();
@@ -1229,6 +1255,7 @@ mod tests {
             ledger.inner.enqueue(Queued {
                 record: record_cost(2),
                 observed_unix: unix_now(),
+                settles: None,
             });
         }
         assert!(
@@ -1269,6 +1296,7 @@ mod tests {
         ledger.inner.enqueue(Queued {
             record: record(),
             observed_unix: minute_ago,
+            settles: None,
         });
         assert!(
             wait_until(Duration::from_secs(5), || warned() > 0),
@@ -1368,6 +1396,7 @@ mod tests {
             ledger.inner.enqueue(Queued {
                 record: record_cost(2),
                 observed_unix: unix_now(),
+                settles: None,
             });
         }
         assert_eq!(ledger.lost(), 1);
@@ -1657,6 +1686,7 @@ mod tests {
             ledger.inner.enqueue(Queued {
                 record: record(),
                 observed_unix: unix_now(),
+                settles: None,
             });
         }
         let mut writer = exclusive_holder(&path);

@@ -2314,6 +2314,22 @@ expression: document
         "tags": [
           "tools"
         ],
+        "parameters": [
+          {
+            "name": "live",
+            "in": "query",
+            "required": false,
+            "description": "Set true to also ask Serper for the account balance, a network call.",
+            "schema": {
+              "description": "Set true to also ask Serper for the account balance, a network call.",
+              "type": [
+                "boolean",
+                "null"
+              ],
+              "default": null
+            }
+          }
+        ],
         "responses": {
           "200": {
             "description": "The tool's structured result, or its text summary when the Accept header prefers text/markdown or text/plain.",
@@ -3424,7 +3440,7 @@ expression: document
             "default": null
           },
           "num": {
-            "description": "Number of results; a number below 10 is raised to 10, which costs the same.",
+            "description": "Number of results, at least 10. The web gives 10 a page: page brings more.",
             "type": [
               "integer",
               "null"
@@ -4044,7 +4060,7 @@ expression: document
             "default": null
           },
           "num": {
-            "description": "Number of results; a number below 10 is raised to 10, which costs the same.",
+            "description": "Number of results, at least 10. The web gives 10 a page: page brings more.",
             "type": [
               "integer",
               "null"
@@ -4529,7 +4545,7 @@ expression: document
             "default": null
           },
           "num": {
-            "description": "Number of results; a number below 10 is raised to 10, which costs the same.",
+            "description": "Number of results, at least 10. The web gives 10 a page: page brings more.",
             "type": [
               "integer",
               "null"
@@ -4984,7 +5000,7 @@ expression: document
             "default": null
           },
           "num": {
-            "description": "Number of results; a number below 10 is raised to 10, which costs the same.",
+            "description": "Number of results, at least 10. The web gives 10 a page: page brings more.",
             "type": [
               "integer",
               "null"
@@ -5369,7 +5385,7 @@ expression: document
             "default": null
           },
           "num": {
-            "description": "Number of results; a number below 10 is raised to 10, which costs the same.",
+            "description": "Number of results, at least 10. The web gives 10 a page: page brings more.",
             "type": [
               "integer",
               "null"
@@ -5754,7 +5770,7 @@ expression: document
             "default": null
           },
           "num": {
-            "description": "Number of results; a number below 10 is raised to 10, which costs the same.",
+            "description": "Number of results, at least 10. The web gives 10 a page: page brings more.",
             "type": [
               "integer",
               "null"
@@ -6227,7 +6243,7 @@ expression: document
             "default": null
           },
           "num": {
-            "description": "Number of results; a number below 10 is raised to 10, which costs the same.",
+            "description": "Number of results, at least 10. The web gives 10 a page: page brings more.",
             "type": [
               "integer",
               "null"
@@ -6560,7 +6576,7 @@ expression: document
             "default": null
           },
           "num": {
-            "description": "Number of results; a number below 10 is raised to 10, which costs the same.",
+            "description": "Number of results, at least 10. The web gives 10 a page: page brings more.",
             "type": [
               "integer",
               "null"
@@ -7039,7 +7055,7 @@ expression: document
             "default": null
           },
           "num": {
-            "description": "Number of results; a number below 10 is raised to 10, which costs the same.",
+            "description": "Number of results, at least 10. The web gives 10 a page: page brings more.",
             "type": [
               "integer",
               "null"
@@ -7774,7 +7790,7 @@ expression: document
             "default": null
           },
           "sortBy": {
-            "description": "Review order, passed to Serper unchanged, such as newest.",
+            "description": "Review order, passed to Serper unchanged, such as newest or lowestRating.",
             "type": [
               "string",
               "null"

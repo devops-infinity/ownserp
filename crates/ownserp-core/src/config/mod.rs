@@ -6,6 +6,7 @@ mod resolve;
 #[cfg(test)]
 pub(crate) mod test_support;
 mod tokens;
+mod upkeep;
 
 use std::path::{Path, PathBuf};
 

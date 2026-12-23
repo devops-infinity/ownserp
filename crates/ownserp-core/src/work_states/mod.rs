@@ -519,7 +519,8 @@ pub(crate) fn note_event(ledger_dir: &Path, report: &Report, message: &str) {
         Some(())
     });
     if report.kind.level == ProblemLevel::Recovered {
-        tracing::info!(code = report.kind.code, "{}", cleaned(message));
+        let effect = report.effect.as_str();
+        tracing::info!(code = report.kind.code, effect, "{}", cleaned(message));
     } else {
         tracing::warn!(code = report.kind.code, "{}", cleaned(message));
     }
@@ -584,6 +585,12 @@ pub(crate) fn note_converted_file(ledger_dir: &Path, name: &str, kept: &str) {
         "{name} had the form of an earlier release, so it was converted, and the old file is kept as {kept}"
     );
     note_event(ledger_dir, &report, &message);
+}
+
+/// Keeps that a settings file was brought into the form of this version; `effect` says why.
+pub(crate) fn note_updated_settings(ledger_dir: &Path, message: &str, effect: &str) {
+    let report = Report::new(&kinds::SETTINGS_UPDATED, "").with_effect(effect);
+    note_event(ledger_dir, &report, message);
 }
 
 /// Keeps an error of ownserp itself with its place in the code, and nothing of what the user sent.

@@ -342,12 +342,12 @@ impl OwnserpHandler {
     }
 
     #[cfg(not(test))]
-    fn deadline_for(&self, name: &str) -> Option<Duration> {
+    pub(in crate::server) fn deadline_for(&self, name: &str) -> Option<Duration> {
         self.floored_deadline(name)
     }
 
     #[cfg(test)]
-    fn deadline_for(&self, name: &str) -> Option<Duration> {
+    pub(in crate::server) fn deadline_for(&self, name: &str) -> Option<Duration> {
         match (self.floored_deadline(name), self.deadline_cap) {
             (Some(deadline), Some(cap)) => Some(deadline.min(cap)),
             (deadline, _) => deadline,

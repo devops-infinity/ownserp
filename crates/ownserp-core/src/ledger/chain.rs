@@ -14,6 +14,7 @@ use super::callers::{CallerBook, ChainUse, Spend};
 use super::file::{FileId, file_identity, file_label, file_len, lock_down_file};
 use super::heal::newer_format_error;
 use super::inner::{Queued, is_abandoned, is_bookkeeping, is_carried};
+use super::reservations::SettledClaims;
 use super::{LedgerRow, Totals, record_credits};
 
 pub(super) const MAX_LINE_BYTES: usize = 1024 * 1024;
@@ -27,6 +28,7 @@ pub(super) struct Cursor {
     pub(super) last_hash: String,
     pub(super) totals: Totals,
     pub(super) recorded_claim_ids: Vec<String>,
+    pub(super) settled: SettledClaims,
     pub(super) callers: CallerBook,
     pub(super) per_caller: BTreeMap<String, Totals>,
     costliest_call: u64,
@@ -40,6 +42,7 @@ impl Cursor {
             last_hash: String::from(GENESIS),
             totals: Totals::default(),
             recorded_claim_ids: Vec::new(),
+            settled: SettledClaims::default(),
             callers: CallerBook::default(),
             per_caller: BTreeMap::new(),
             costliest_call: 0,
@@ -53,6 +56,9 @@ impl Cursor {
         }
         if is_abandoned(&row.tool, &row.status) && !row.args_hash.is_empty() {
             self.recorded_claim_ids.push(row.args_hash.clone());
+        }
+        if let Some(settles) = &row.settles {
+            self.settled.note(settles, row.caller.as_deref());
         }
         if let Some(caller) = &row.caller {
             accumulate(self.per_caller.entry(caller.clone()).or_default(), row);
@@ -377,6 +383,7 @@ fn encode_row(queued: &Queued, seq: u64, previous: &str) -> Result<(LedgerRow, S
         cache_hit: record.cache_hit,
         caller: record.caller.clone(),
         carried_calls: 0,
+        settles: queued.settles.clone(),
         v: LEDGER_VERSION,
         prev: previous.to_owned(),
         hash: String::new(),
@@ -968,6 +975,7 @@ mod tests {
             cache_hit: false,
             caller: None,
             carried_calls: 0,
+            settles: None,
             v: 0,
             prev: GENESIS.to_owned(),
             hash: String::new(),

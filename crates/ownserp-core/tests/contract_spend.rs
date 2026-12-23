@@ -257,23 +257,26 @@ async fn a_scrape_without_a_reported_price_books_the_maximum_estimate() {
 
 #[tokio::test]
 async fn an_exhausted_balance_reports_its_own_code_and_top_up_remedy() {
-    let server = serve(
-        "POST",
-        "/search",
-        ResponseTemplate::new(400).set_body_json(json!({"message": "Not enough credits"})),
-    )
-    .await;
-    let context = tool_context("exhausted", &server.uri(), 0);
-    let body = call(&context, "search", json!({"q": "x"})).await;
-    assert_eq!(
-        error_code(&body),
-        Some("ownserp.credits_exhausted"),
-        "an exhausted balance must not read as a rate limit"
-    );
-    assert!(
-        body.to_string().contains("serper.dev/dashboard"),
-        "the remedy must name the top-up step: {body}"
-    );
+    for (status, message) in [(400, "Not enough credits"), (402, "Payment Required")] {
+        let server = serve(
+            "POST",
+            "/search",
+            ResponseTemplate::new(status).set_body_json(json!({ "message": message })),
+        )
+        .await;
+        let context = tool_context(&format!("exhausted-{status}"), &server.uri(), 0);
+        let body = call(&context, "search", json!({"q": "x"})).await;
+        assert_eq!(
+            error_code(&body),
+            Some("ownserp.credits_exhausted"),
+            "an exhausted balance must not read as another failure: {body}"
+        );
+        assert_eq!(body["structuredContent"]["mayBeBilled"], false, "{body}");
+        assert!(
+            body.to_string().contains("serper.dev/dashboard"),
+            "the remedy must name the top-up step: {body}"
+        );
+    }
 }
 
 #[tokio::test]

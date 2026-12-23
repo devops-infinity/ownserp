@@ -136,6 +136,7 @@ fn carried_row(tool: &str, status: &str, credits: u32, ts_unix: u64) -> LedgerRo
         cache_hit: false,
         caller: None,
         carried_calls: 0,
+        settles: None,
         v: LEDGER_VERSION,
         prev: String::new(),
         hash: String::new(),

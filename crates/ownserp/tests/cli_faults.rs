@@ -167,6 +167,10 @@ fn a_broken_profile_closes_the_paid_tools_names_the_fix_and_opens_them_again_onc
     assert_eq!(body["code"], "ownserp.config_error", "{body}");
     assert_eq!(body["mayBeBilled"], false, "{body}");
     assert!(body.to_string().contains("settings.unusable"), "{body}");
+    assert!(
+        !body.to_string().contains("ledger.unwritten"),
+        "one fault is one problem: {body}"
+    );
     assert!(client.problem("settings.unusable").is_some());
     std::fs::write(&profile, "allowed_tools = [\"usage\"]\n").expect("a good profile");
     client.until_solved("settings.unusable");
@@ -387,4 +391,89 @@ fn doctor_lists_the_recorded_problems_in_its_page_and_its_json() {
     let problem = &body["recordedProblems"][0];
     assert_eq!(problem["code"], "skill_copy.unwritten", "{body}");
     assert_eq!(problem["whoCanFix"], "operator", "{body}");
+}
+
+const OLD_PROFILE: &str = "version = 1\n# my prices\npack = \"standard\"\ncache_ttl_secs = 900\nqps = 50\nenable_batch = false\n";
+const PROFILE_OF_TODAY: &str =
+    "version = 1\n# my prices\npack = \"standard\"\nenable_batch = false\n";
+
+fn old_profile(name: &str) -> (support::ScratchFolder, std::path::PathBuf) {
+    let (dir, profile) = scratch_with_profile_text(name, OLD_PROFILE);
+    make_old(&profile);
+    (dir, profile)
+}
+
+fn make_old(profile: &Path) {
+    let before_the_change = std::time::UNIX_EPOCH + Duration::from_secs(1_793_000_000);
+    std::fs::File::options()
+        .write(true)
+        .open(profile)
+        .and_then(|file| file.set_modified(before_the_change))
+        .expect("an old file");
+}
+
+#[test]
+fn a_server_brings_an_old_profile_up_to_date_and_tells_it_once() {
+    let (dir, profile) = old_profile("upkeep-serve");
+    let mut client = Client::start(&mut serve(&dir, &profile));
+    assert_eq!(
+        std::fs::read_to_string(&profile).expect("profile"),
+        PROFILE_OF_TODAY
+    );
+    let told = |answer: &Value| {
+        answer["structuredContent"]["problems"]
+            .to_string()
+            .matches("removed cache_ttl_secs = 900 (line 4), removed qps (line 5)")
+            .count()
+    };
+    let first = client.call("locations", json!({}));
+    assert_eq!(told(&first), 1, "{first}");
+    let second = client.call("locations", json!({}));
+    assert_eq!(told(&second), 0, "{second}");
+    assert!(client.problem("settings.updated").is_some());
+    client.close();
+
+    std::fs::write(&profile, "cache_ttl_secs = 900\n").expect("written again");
+    let mut client = Client::start(&mut serve(&dir, &profile));
+    client.usage();
+    client.close();
+    assert_eq!(
+        std::fs::read_to_string(&profile).expect("profile"),
+        "cache_ttl_secs = 900\n"
+    );
+}
+
+#[test]
+fn a_start_that_is_killed_at_any_moment_leaves_a_whole_profile() {
+    let (dir, profile) = old_profile("upkeep-kill");
+    for round in 0..40_u64 {
+        std::fs::write(&profile, OLD_PROFILE).expect("profile");
+        make_old(&profile);
+        let _ = std::fs::remove_dir_all(dir.join(".local"));
+        let mut start = isolated(&dir)
+            .args(["config", "show"])
+            .args(profile_flags(&dir, &profile))
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn");
+        std::thread::sleep(Duration::from_millis(round % 20));
+        let _ = start.kill();
+        start.wait().expect("ended");
+        let found = std::fs::read_to_string(&profile).expect("profile");
+        assert!(
+            found == OLD_PROFILE || found == PROFILE_OF_TODAY,
+            "round {round}: {found}"
+        );
+    }
+    let output = isolated(&dir)
+        .args(["config", "show"])
+        .args(profile_flags(&dir, &profile))
+        .output()
+        .expect("run");
+    assert!(output.status.success(), "{}", text_of(&output));
+    assert_eq!(
+        std::fs::read_to_string(&profile).expect("profile"),
+        PROFILE_OF_TODAY
+    );
 }

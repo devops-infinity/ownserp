@@ -11,6 +11,7 @@ use crate::error::{Error, Result, io, json};
 use crate::file_safety::open_read_no_follow;
 use crate::utc::millis;
 
+use super::Settles;
 use super::callers::Held;
 use super::file::{
     create_private, file_label, hard_link, keep_aside, remove_if_present, sync_parent_dir,
@@ -60,6 +61,25 @@ impl Claim {
         self.credits == share.credits && self.callers == share.callers
     }
 
+    /// This claim without the calls whose rows stand in the chain already: its process died between the two writes.
+    pub(super) fn without_settled(mut self, settled: &SettledClaims) -> Self {
+        let Some(found) = settled
+            .by_owner
+            .get(&self.owner)
+            .filter(|found| found.claimed_at_ms == self.ts_unix_ms)
+        else {
+            return self;
+        };
+        self.credits = self.credits.saturating_sub(found.share.credits);
+        for (caller, settled) in &found.share.callers {
+            if let Some(held) = self.callers.get_mut(caller) {
+                *held = held.minus(*settled);
+            }
+        }
+        self.callers.retain(|_, held| !held.is_empty());
+        self
+    }
+
     pub(super) fn ledger_id(&self) -> String {
         let mut hasher = Sha256::new();
         hasher.update(format!("claim\u{1f}{}\u{1f}{}", self.owner, self.ts_unix_ms).as_bytes());
@@ -69,6 +89,38 @@ impl Claim {
     pub(super) fn is_recorded_in(&self, recorded_claim_ids: &[String]) -> bool {
         let id = self.ledger_id();
         recorded_claim_ids.contains(&id)
+    }
+}
+
+/// What the rows of each process took out of the claim that it had on disk last.
+#[derive(Clone, Debug, Default)]
+pub(super) struct SettledClaims {
+    by_owner: BTreeMap<String, SettledClaim>,
+}
+
+#[derive(Clone, Debug, Default)]
+struct SettledClaim {
+    claimed_at_ms: u64,
+    share: Share,
+}
+
+impl SettledClaims {
+    pub(super) fn note(&mut self, settles: &Settles, caller: Option<&str>) {
+        let known = self.by_owner.entry(settles.owner.clone()).or_default();
+        if settles.claimed_at_ms < known.claimed_at_ms {
+            return;
+        }
+        if settles.claimed_at_ms > known.claimed_at_ms {
+            *known = SettledClaim {
+                claimed_at_ms: settles.claimed_at_ms,
+                share: Share::default(),
+            };
+        }
+        known.share.credits = known.share.credits.saturating_add(settles.credits);
+        if let Some(caller) = caller {
+            let held = known.share.callers.entry(caller.to_owned()).or_default();
+            *held = held.plus(Held::one_call(settles.credits));
+        }
     }
 }
 
@@ -196,12 +248,19 @@ impl Board {
             .collect()
     }
 
-    pub(super) fn others(&self, owner: &str, recorded_claim_ids: &[String]) -> ClaimSummary {
-        self.summarize(
-            self.claims
-                .iter()
-                .filter(|claim| claim.owner != owner && !claim.is_recorded_in(recorded_claim_ids)),
-        )
+    pub(super) fn others(
+        &self,
+        owner: &str,
+        recorded_claim_ids: &[String],
+        settled: &SettledClaims,
+    ) -> ClaimSummary {
+        let others: Vec<Claim> = self
+            .claims
+            .iter()
+            .filter(|claim| claim.owner != owner && !claim.is_recorded_in(recorded_claim_ids))
+            .map(|claim| claim.clone().without_settled(settled))
+            .collect();
+        self.summarize(others.iter())
     }
 
     pub(super) fn everyone(&self) -> ClaimSummary {
@@ -252,9 +311,9 @@ impl Board {
         owner: &str,
         share: &Share,
         recorded_claim_ids: &[String],
-    ) -> Result<()> {
+    ) -> Result<u64> {
         if !self.needs_write(owner, share, recorded_claim_ids) {
-            return Ok(());
+            return Ok(self.claimed_at(owner));
         }
         let others = self
             .claims
@@ -263,7 +322,14 @@ impl Board {
         self.write_with(path, owner, share, others)
     }
 
-    pub(super) fn refresh(&self, path: &Path, owner: &str, share: &Share) -> Result<()> {
+    fn claimed_at(&self, owner: &str) -> u64 {
+        self.claims
+            .iter()
+            .find(|claim| claim.owner == owner)
+            .map_or(0, |claim| claim.ts_unix_ms)
+    }
+
+    pub(super) fn refresh(&self, path: &Path, owner: &str, share: &Share) -> Result<u64> {
         let others = self.claims.iter().filter(|claim| claim.owner != owner);
         self.write_with(path, owner, share, others)
     }
@@ -274,18 +340,21 @@ impl Board {
         owner: &str,
         share: &Share,
         others: impl Iterator<Item = &'a Claim>,
-    ) -> Result<()> {
+    ) -> Result<u64> {
         let mut next: Vec<Claim> = others.cloned().collect();
+        let mut claimed_at_ms = 0;
         if share.holds() {
-            next.push(
-                Claim::new(owner.to_owned(), share.credits, self.now_ms.unwrap_or(0))
-                    .holding(share),
-            );
+            // Two writes within one millisecond still get two times, because a row names the claim by its time.
+            claimed_at_ms = self
+                .now_ms
+                .unwrap_or(0)
+                .max(self.claimed_at(owner).saturating_add(1));
+            next.push(Claim::new(owner.to_owned(), share.credits, claimed_at_ms).holding(share));
         }
         if let Some(damage) = &self.damage {
             move_aside(path, damage)?;
         }
-        write(path, &next)
+        write(path, &next).map(|()| claimed_at_ms)
     }
 
     fn is_kept(&self, claim: &Claim, recorded_claim_ids: &[String]) -> bool {
@@ -758,6 +827,48 @@ mod tests {
     fn last_row(path: &Path) -> LedgerRow {
         let text = std::fs::read_to_string(path).expect("read the ledger");
         serde_json::from_str(text.lines().last().expect("a row")).expect("row")
+    }
+
+    #[test]
+    fn a_kill_between_the_row_and_the_claim_counts_the_call_once() {
+        let scratch = ScratchDir::new("ledger-board-killed-between");
+        let path = scratch.join("calls.jsonl");
+        let first = Ledger::open(&path).expect("ledger");
+        let settled = first.reserve(crate::Credits::new(2)).expect("a call");
+        let running = first.reserve(crate::Credits::new(3)).expect("another call");
+        let before = std::fs::read_to_string(board_path(&path)).expect("board");
+        first
+            .append_reserved(record_cost(2), Some(settled))
+            .expect("its row");
+        // This is what a kill right after the row leaves: the claim still holds both calls.
+        write_board(&path, &before);
+        let soon_stale = Timing {
+            stale_after: Duration::from_millis(50),
+            book_after: Duration::ZERO,
+            ..Timing::STANDARD
+        };
+        let second = open_timed(&path, soon_stale);
+        assert_eq!(counted_by(&second), 5, "2 in the row and 3 still held");
+        std::thread::sleep(Duration::from_millis(80));
+        drop(second.reserve(crate::Credits::new(1)).expect("reservation"));
+        assert_eq!(counted_by(&second), 5, "2 in the row and 3 abandoned");
+        let text = std::fs::read_to_string(&path).expect("ledger");
+        let rows: Vec<LedgerRow> = text
+            .lines()
+            .map(|line| serde_json::from_str(line).expect("row"))
+            .collect();
+        assert_eq!(rows.len(), 2, "{text}");
+        assert_eq!(
+            rows[0].settles.as_ref().map(|settles| settles.credits),
+            Some(2)
+        );
+        assert_eq!(
+            (rows[1].tool.as_str(), rows[1].credits_actual),
+            ("abandoned", Some(3))
+        );
+        assert_eq!(verify(&path).expect("the chain verifies"), 2);
+        drop(running);
+        drop((first, second));
     }
 
     #[test]

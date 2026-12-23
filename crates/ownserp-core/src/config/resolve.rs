@@ -1,15 +1,17 @@
 use std::fmt::Display;
 use std::ops::RangeInclusive;
 use std::path::PathBuf;
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use secrecy::{ExposeSecret, SecretString};
 
-use super::dirs::{checked_process_env, ledger_dir, process_env, token_store};
+use super::dirs::{checked_process_env, data_dir_from, ledger_dir, process_env, token_store};
 use super::keychain::{KEYCHAIN_DEADLINE, keychain_get, keychain_within};
 use super::network::is_host_entry;
-use super::profile::{Profile, load_profile, resolve_profile};
+use super::profile::{Profile, chosen_path, load_profile, resolve_profile};
 use super::tokens::{bearer_tokens, readable_static_names};
+use super::upkeep::Upkeep;
+use super::upkeep::table::TABLE;
 use super::{
     API_KEY_ENV, Access, BEARER_TOKENS_ENV, Costs, KNOBS, Overrides, SettingSource, Settings,
     TOKEN_STORE_ENV, TokenSources, ToolDefaults, env_var_named, knob_named,
@@ -211,13 +213,48 @@ impl<'a> Resolver<'a> {
     }
 }
 
+/// Checks the environment of this process and brings its settings file up to date, before anything reads it.
+fn prepare_process(overrides: &Overrides) -> Result<()> {
+    checked_process_env()?;
+    keep_settings_up_to_date(overrides, &process_env);
+    Ok(())
+}
+
+pub(super) fn keep_settings_up_to_date(
+    overrides: &Overrides,
+    env: &impl Fn(&str) -> Option<String>,
+) {
+    let (Some(profile), Some(state_dir)) = (
+        chosen_path(overrides.profile.clone(), env),
+        data_dir_from(env),
+    ) else {
+        return;
+    };
+    let upkeep = Upkeep {
+        version: crate::VERSION,
+        table: &TABLE,
+        state_dir: &state_dir,
+    };
+    let Some(update) = upkeep.bring_up_to_date(&profile, SystemTime::now()) else {
+        return;
+    };
+    let ledger_dir = Settings::ledger_dir_only_with(overrides.clone(), env).unwrap_or_default();
+    crate::work_states::note_updated_settings(&ledger_dir, &update.message, &update.effect);
+}
+
 impl Settings {
     /// Resolves the settings from the flags, the process environment, the profile, and the OS keychain.
     pub fn load(overrides: Overrides) -> Result<Self> {
-        checked_process_env()?;
+        prepare_process(&overrides)?;
         let mut settings = Self::load_with(overrides, process_env)?;
         settings.key_reader = Some(std::sync::Arc::new(keychain_get));
         Ok(settings)
+    }
+
+    /// Resolves the settings like `load`, but never looks into the OS keychain, for a command that sends nothing.
+    pub fn load_without_keychain(overrides: Overrides) -> Result<Self> {
+        prepare_process(&overrides)?;
+        Self::load_with_keychain(overrides, process_env, || Ok(None))
     }
 
     /// Resolves the settings of a stdio server, which starts in any case. The error, when there is one, says why its paid
@@ -295,7 +332,7 @@ impl Settings {
 
     /// Resolves only the ledger directory, without reading the API key.
     pub fn ledger_dir_only(overrides: Overrides) -> Result<PathBuf> {
-        checked_process_env()?;
+        prepare_process(&overrides)?;
         Self::ledger_dir_only_with(overrides, process_env)
     }
 
@@ -314,7 +351,7 @@ impl Settings {
 
     /// Resolves the token store path and the names of the static bearer tokens.
     pub fn token_sources(overrides: Overrides) -> Result<TokenSources> {
-        checked_process_env()?;
+        prepare_process(&overrides)?;
         Self::token_sources_with(overrides, process_env)
     }
 
@@ -337,7 +374,7 @@ impl Settings {
 
     /// Resolves only the token store path, without reading the static bearer tokens.
     pub fn token_store_path(overrides: Overrides) -> Result<PathBuf> {
-        checked_process_env()?;
+        prepare_process(&overrides)?;
         Self::token_store_path_with(overrides, process_env)
     }
 
@@ -351,7 +388,7 @@ impl Settings {
 
     /// Resolves the settings, replacing each invalid value with its default; returns the settings and the problems found.
     pub fn load_tolerant(overrides: Overrides) -> Result<(Self, Vec<String>)> {
-        checked_process_env()?;
+        prepare_process(&overrides)?;
         Self::load_tolerant_with(overrides, process_env)
     }
 

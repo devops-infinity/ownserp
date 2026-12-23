@@ -115,7 +115,7 @@ fn book_expired_claims(
     book_abandoned(&mut chain, file, path, &expired, WriteFault::None)?;
     let recorded_claim_ids = &chain.cursor.recorded_claim_ids;
     let board = match board.publish(&board_file, "", &Share::default(), recorded_claim_ids) {
-        Ok(()) => Board::read(&board_file, clock_millis(), Timing::STANDARD).ok(),
+        Ok(_) => Board::read(&board_file, clock_millis(), Timing::STANDARD).ok(),
         Err(error) => {
             tracing::warn!(%error, "the expired claims were recorded in the archived chain and stay in the reservation file, so the fresh chain records them again");
             Some(board)

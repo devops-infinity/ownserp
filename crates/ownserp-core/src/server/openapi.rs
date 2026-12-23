@@ -1194,7 +1194,10 @@ mod tests {
             .expect("links");
         assert_eq!(links["required"], true);
         assert_eq!(links["explode"], true);
-        assert!(document["paths"]["/v1/usage"]["get"]["parameters"].is_null());
+        let usage = &document["paths"]["/v1/usage"]["get"]["parameters"];
+        assert_eq!(usage[0]["name"], "live");
+        assert_eq!(usage[0]["required"], false);
+        assert!(document["paths"]["/v1/status"]["get"]["parameters"].is_null());
         assert!(document["paths"]["/v1/search"]["get"].is_null());
     }
 }

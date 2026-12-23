@@ -37,7 +37,7 @@ const STORE_FULL_MESSAGE: &str =
     "the run-once store is full of calls that still run or whose outcome is unknown";
 const FULL_REMEDY: &str = "Every run-once slot is held by a call that still runs or whose outcome is unknown, so nothing was sent or billed. Wait the seconds in retryAfterSecs and send the same call with the same runOnceKey.";
 pub(super) const UNKNOWN_REMEDY: &str = "Send the call with a new runOnceKey only when its answer is worth paying for twice. The first call with this key may have been billed, so nothing was sent again: usage already counts it at its price, and Serper does not say whether it billed it. This key is held for 24 hours after its first call.";
-const IN_FLIGHT_REMEDY: &str = "The first call with this runOnceKey is still running. Wait the seconds in retryAfterSecs and send the same call with the same key: it returns that call's answer without paying again.";
+const IN_FLIGHT_REMEDY: &str = "Wait the seconds in retryAfterSecs and send the same call with the same key: it returns the first call's answer without paying again. When the process of the first call has ended, no answer comes, and the code turns to ownserp.run_once_unknown once the time of that call is over.";
 const REUSED_REMEDY: &str = "This runOnceKey already belongs to a call with other arguments. Send a new key for new work, or the original arguments to get the stored answer.";
 
 const ANSWER_DROPPED: &str = "a stored answer was dropped before its 24 hours were over, because the run-once store was full";
@@ -500,7 +500,7 @@ impl Shared {
         match &entry.settled {
             Settled::Running { .. } => Err(Error::Refused {
                 code: code::RUN_ONCE_IN_FLIGHT,
-                message: "the first call with this runOnceKey is still running".to_owned(),
+                message: "the first call with this runOnceKey has not answered yet".to_owned(),
                 remedy: IN_FLIGHT_REMEDY,
             }),
             Settled::Unknown => Err(Error::Refused {
@@ -1463,6 +1463,11 @@ mod tests {
             )
             .expect_err("still inside its deadline");
         assert_eq!(in_flight.code(), "ownserp.run_once_in_flight");
+        assert!(
+            in_flight.remedy().contains("run_once_unknown"),
+            "nobody knows yet whether the first process still runs: {}",
+            in_flight.remedy()
+        );
         let abandoned = second
             .claim(
                 Some("reader"),

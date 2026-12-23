@@ -27,9 +27,10 @@ use crate::error::{Error, code};
 use crate::server::{BUSY_REMEDY, rest_problem};
 use crate::sync::lock;
 
-const MAX_CONNECTIONS: usize = 256;
+// Twice the running requests and as many again that wait for a place, so a probe finds a connection.
+const MAX_CONNECTIONS: usize = 512;
 const MAX_CONNECTIONS_PER_IP: usize = 16;
-const MAX_CONNECTIONS_PER_IPV6_48: usize = MAX_CONNECTIONS / 4;
+const MAX_CONNECTIONS_PER_IPV6_48: usize = 64;
 const WRITE_IDLE_SECS: u64 = 30;
 const MAX_CONNECTION_AGE_SECS: u64 = 600;
 const REFUSAL_LOG_SECS: u64 = 10;

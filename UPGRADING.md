@@ -1,12 +1,40 @@
 # Upgrading OwnSERP
 
-This page holds the steps to move from 7.0.1 to 8.0.0, from 5.0.0 to 7.0.0, and from 4.0.0 to 5.0.0. `CHANGELOG.md` lists every change, including the ones that need no step.
+This page holds the steps to move from 8.0.0 to [Unreleased], from 7.0.1 to 8.0.0, from 5.0.0 to 7.0.0, and from 4.0.0 to 5.0.0. `CHANGELOG.md` lists every change, including the ones that need no step.
 
 6.0.0 was tagged and never published, and 7.0.0 carries its changes, so there is one step from 5.0.0.
 
 On 4.0.0? Do the steps of both parts, and skip the two that changed again: they say so.
 
 On 3.x? Follow the [UPGRADING.md of the v4.0.0 release](https://github.com/devops-infinity/ownserp/blob/v4.0.0/UPGRADING.md) first, then come back here.
+
+## From 8.0.0 to [Unreleased]
+
+### The profile is brought up to date by itself
+
+Nothing has to be done. The first start of the new version removes the keys that no longer exist from the profile (`qps`, `http_qps`, `trusted_proxies`, `require_token`, and `rate_limit_per_minute`), and the values that only wrote down how a release before 6.0.0 worked (`cache_ttl_secs` with `0` or `900`, in a file that was last changed before December 22, 2026). Every "delete the key" in the steps below is done by it too, also when you skip releases.
+
+One line in the log, in the next answer, and in `ownserp doctor` names what was changed. To take a change back, write the line again: it stays. The old file is beside the new one for 30 days, as `profile.<date>.toml`. A read-only profile, such as one in a container image, is not touched, so edit that one yourself.
+
+`enable_batch = false` stays, although it was the default until 6.0.0, because removing it would open a tool. Delete it when you want `batch`.
+
+### `lens` leaves out the thumbnail next to the image
+
+This change is breaking for a client that reads `thumbnailUrl` from `lens`.
+
+Before: each match had `imageUrl` and `thumbnailUrl`, the address of a small copy of the same image.
+
+After: a match under `standard` has `thumbnailUrl` only when it has no `imageUrl`.
+
+Fix: read `imageUrl`, or send `fields: full`.
+
+### A full HTTP server lets a request wait
+
+Before: a request over the 128 slots, or over the 112 of one caller, got `503` at once.
+
+After: it waits for its turn, at most as long as its own call may take.
+
+Fix: nothing. A client that gives up earlier than the call may take leaves the line, and nothing is sent or billed for it.
 
 ## From 7.0.1 to 8.0.0
 
@@ -229,6 +257,8 @@ Fix: in a checkout that has the git hooks on, pull and go on, because git reads 
 3. For an HTTP server that callers beyond this machine reach, run `ownserp doctor --http --bind <your bind>` and confirm the same.
 
 ## Roll back
+
+From [Unreleased] to 8.0.0, install 8.0.0 through the same channel. It reads every file as it is. To get the old profile back, copy `profile.<date>.toml` over `profile.toml`.
 
 From 8.0.0 to 7.0.1, install 7.0.1 through the same channel. The credit and call numbers refuse calls again, and a number in `callers.json` that 7.0.1 does not take, such as `0`, or a broken entry stops `serve --http`. 7.0.1 reads the converted files, and `ownserp audit remove` of 7.0.1 leaves the `work-states` folder, which you can delete.
 

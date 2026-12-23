@@ -77,8 +77,8 @@ Dates and region:
 
 Results:
       --num <N>
-          Number of results; a number below 10 is raised to 10, which costs the
-          same.
+          Number of results, at least 10. The web gives 10 a page: page brings
+          more.
 
       --page <N>
           Result page to return, starting at 1.

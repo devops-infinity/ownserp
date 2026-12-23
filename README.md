@@ -182,7 +182,7 @@ per_call_credit_ceiling = 10
 
 `RUST_LOG` sets the log filter, and `OWNSERP_LOG_FORMAT=json` writes each log line as one JSON object. [docs/configuration.md](docs/configuration.md) lists every setting with its default and bounds.
 
-A running server reads an edited profile within a second. [docs/configuration.md](docs/configuration.md#edits-while-a-server-runs) lists the keys that count at once and the ones that need a restart.
+A new version brings the profile up to date by itself at its first start: it removes what earlier releases left in it, keeps the old file beside it for 30 days, and says in one line what it changed. A running server reads an edited profile within a second. [docs/configuration.md](docs/configuration.md#edits-while-a-server-runs) lists the keys that count at once and the ones that need a restart.
 
 ## Tools
 

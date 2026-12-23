@@ -64,7 +64,7 @@ Every other route needs a bearer token and a `Host` header the server accepts. W
 - `GET /metrics`: the counters listed under Metrics.
 - `GET /v1/tools`: the tools this token may call.
 - `GET /v1/tools/<tool>`: one tool, with its arguments and their bounds.
-- `/v1/<tool>`: calls a tool. Send `POST` with a JSON body. `status`, `usage`, `locations`, and `resolve` also take `GET` with query parameters.
+- `/v1/<tool>`: calls a tool. Send `POST` with a JSON body. `status`, `usage`, `locations`, and `resolve` also take `GET`: with their arguments as query parameters, such as `GET /v1/usage?live=true` for the account balance. A `GET` route names each query parameter that it does not read in the header `X-Ownserp-Ignored-Parameters`.
 - `GET /v1/openapi.json`: the OpenAPI document.
 - `GET /v1/capabilities`: the prices, the reference numbers, the limits, the argument bounds, and the route map.
 - `GET /v1/skill`: the agent skill as Markdown.
@@ -78,8 +78,8 @@ Every answer carries an `X-Request-Id` header, and a problem body names the same
 - Requests: ownserp does not limit how many requests a caller sends in a time. A server that the internet can reach needs such a limit in its reverse proxy, such as Caddy.
 - Body size: a request body may be at most 1 MiB. A larger body gets `413`.
 - Timing: the headers must arrive within 10 seconds and the body within 30 seconds. A late body gets `408`.
-- In flight: the server runs 128 requests at once. With a token store or more than one static token, one caller may hold 112 of them. A request over either cap is refused at once with `503` and `ownserp.busy`, and does not wait for a free slot. `/metrics` and the health routes take no slot.
-- Connections: 256 at once, 16 for each client address (an IPv6 client counts as its /64), and 64 for each IPv6 /48. Loopback clients are exempt from both address caps. A connection closes after 10 minutes, or when its client stops reading for 30 seconds.
+- In flight: the server runs 128 requests at once. With a token store or more than one static token, one caller may hold 112 of them. A request over either cap waits for a free slot, and callers take turns, so one caller's crowd holds up nobody else. It waits at most as long as its own call may take, and only then gets `503` with `ownserp.busy`. The 30 seconds for its body start once it has a slot. `/metrics` and the health routes take no slot and never wait.
+- Connections: 512 at once, 16 for each client address (an IPv6 client counts as its /64), and 64 for each IPv6 /48. Loopback clients are exempt from both address caps. A connection closes after 10 minutes, or when its client stops reading for 30 seconds.
 - Lockout: five failed tokens from one address within 60 seconds lock that address for 30 seconds, with `429` and `ownserp.auth_rate_limited`. A correct token still works during the lock, both one that `ownserp token create` printed and a static one from `OWNSERP_BEARER_TOKENS` or a token file. Every wrong or missing token is refused until the lock ends. Behind a reverse proxy every client has the proxy's address, so a stranger can start this lock for all of them; it then costs a client with a correct token nothing. The remaining risk is that a static token can be guessed at during a lock too, which its 32 characters with at least 10 distinct ones make hopeless.
 - Deadline: a request that runs 10 seconds past the longest tool deadline gets `504` with `ownserp.deadline_exceeded`. `request_timeout_secs` sets the time for one request to Serper.
 
@@ -133,7 +133,7 @@ The `503` body names only the code. The detail goes to the log and to `readiness
 
 `GET /metrics` returns one JSON object:
 
-- `calls`, `errors`, and `inflight`: tool calls served, failed, and running.
+- `calls`, `errors`, and `inflight`: tool calls served, failed, and running. `waitingRequests` counts the requests that wait for a slot.
 - `byTool`: calls for each tool.
 - `tasks`: MCP tasks running and kept.
 - `routes`: requests and latency for each route.
@@ -175,6 +175,7 @@ The ledger is `calls.jsonl` in the ledger folder. Each line is one call: the too
 - A ledger or run-once store of an earlier release is converted by itself when a server or a command opens it, under the exclusive lock. Every row stays, and the old ledger is kept beside the new one as `calls-<unix seconds>.jsonl`.
 - `work-states` holds the list of the section "Problems of ownserp itself", the paid calls that run now, and who heard of what. It is owner-only and never holds arguments, results, or tokens. It drops a problem 7 days after it was over, and an open one that was not seen for 30 days. A damaged file in it is moved aside there.
 - A damaged `args.key` is moved aside as `args.key.damaged-<unix seconds>`, and a new one is made. The chain goes on.
+- `settles` in a row names the claim that its process had in the reservation file and the credits the row takes out of it. So a process that is killed between the row and the claim never counts a call twice. The hash does not cover it, and older releases read past it.
 - A row that fails to write waits in memory, up to 256 rows, and is retried. Readiness stays off until a write succeeds.
 - The chain is not keyed, so a local user who can write the folder can rewrite it. Keep the folder owner-only.
 
@@ -215,7 +216,7 @@ A problem lasts until the same thing works again. One that nothing can solve, su
 - Ledger: `ledger.unwritten`, `ledger.busy` (another process holds it), `ledger.unrotated`, `ledger.rows_lost`, `ledger.row_cut` (the last row was half written), `ledger.replaced` (the file was removed, replaced, or cut short while ownserp ran), and `args_key.unusable`. Calls go on in each case.
 - Stored answers: `run_once.unwritten` and `run_once.answer_dropped`.
 - Serper: `serper.failing`, `serper.no_credits`, `serper.unknown_form` (its answers have a form this version does not know), `api_key.refused`, and `api_key.unusable`.
-- Settings and access: `settings.unusable`, `setting.without_effect`, `profile.unusable`, `token_store.unreadable`, `token_file.unreadable`, `caller_policy.unreadable`, `caller_policy.entry_unusable` (told to its caller only), and `file.was_shared` (other users could read or write a file until ownserp closed it).
+- Settings and access: `settings.updated` (a new version brought the profile up to date, told once), `settings.unusable`, `setting.without_effect`, `profile.unusable`, `token_store.unreadable`, `token_file.unreadable`, `caller_policy.unreadable`, `caller_policy.entry_unusable` (told to its caller only), and `file.was_shared` (other users could read or write a file until ownserp closed it).
 - Files: `file.moved_aside`, `file.converted`, `skill_copy.unwritten`, and `problem_list.unsaved`.
 - The rest: `connection.proxy` (no direct connection can be made), `passage_model.download`, `program.replaced` (a newer build is installed, and a reconnect loads it), `server.hung`, and `internal.error` (a bug, with its place in the code).
 

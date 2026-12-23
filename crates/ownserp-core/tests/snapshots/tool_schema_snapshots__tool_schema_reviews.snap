@@ -85,7 +85,7 @@ expression: contract
         "default": null
       },
       "sortBy": {
-        "description": "Review order, passed to Serper unchanged, such as newest.",
+        "description": "Review order, passed to Serper unchanged, such as newest or lowestRating.",
         "type": [
           "string",
           "null"

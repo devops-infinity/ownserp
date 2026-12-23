@@ -188,6 +188,11 @@ impl ResponseCache {
     }
 
     pub(crate) fn put(&self, key: String, body: CachedBody) {
+        self.put_aged(key, body, Duration::ZERO);
+    }
+
+    /// Stores an answer that Serper gave `age` ago, so it ends when the first copy would have.
+    pub(crate) fn put_aged(&self, key: String, body: CachedBody, age: Duration) {
         if !self.enabled() {
             return;
         }
@@ -210,7 +215,7 @@ impl ResponseCache {
             key,
             Entry {
                 body,
-                stored_at: Instant::now(),
+                stored_at: Instant::now().checked_sub(age).unwrap_or_else(Instant::now),
                 bytes,
                 generation,
             },
@@ -300,6 +305,21 @@ mod tests {
         assert!(entries <= 32, "cache holds {entries} entries");
         assert!(cache.get("key-0").is_none());
         assert!(cache.get("key-9999").is_some());
+    }
+
+    #[test]
+    fn an_answer_stored_again_keeps_its_age_and_its_end() {
+        let cache = ResponseCache::new(60, 1024);
+        let age = Duration::from_secs(50);
+        cache.put_aged("kept".to_owned(), cached(json!("a")), age);
+        let (_, told) = cache.get("kept").expect("still inside its time");
+        assert!(told >= 50, "{told}");
+        cache.put_aged(
+            "over".to_owned(),
+            cached(json!("a")),
+            Duration::from_secs(61),
+        );
+        assert!(cache.get("over").is_none(), "a repeat never lengthens it");
     }
 
     #[test]

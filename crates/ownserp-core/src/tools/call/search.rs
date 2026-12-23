@@ -7,6 +7,7 @@ use tokio_util::sync::CancellationToken;
 
 use super::ToolContext;
 use super::conditions::{form_notes, note_form};
+use super::links::{SHORT_RESOLVE_WAIT, resolve_links_in};
 use super::record::{
     Attempt, Payload, answer_clipped, append_call_or_log, args_hash, cost_info, deliver,
     kept_or_recorded, measure, recorded, reported_credits, reserve_credits, shaped,
@@ -103,7 +104,32 @@ const fn is_nearly_full(result_count: usize, size: usize) -> bool {
     result_count > 0 && result_count.saturating_mul(5) >= size.saturating_mul(4)
 }
 
-fn next_page_note(tool: &str, paging: Paging, result_count: usize) -> Option<Note> {
+/// Whether more results were asked for than came back, and one page of Google is what came.
+pub(super) fn is_one_page(result_count: usize, size: usize) -> bool {
+    let page = usize::from(DEFAULT_RESULT_COUNT);
+    size > page && result_count <= page && is_nearly_full(result_count, page)
+}
+
+fn next_page_note(endpoint: Endpoint, paging: Paging, result_count: usize) -> Option<Note> {
+    let tool = endpoint.tool_name();
+    if is_one_page(result_count, paging.size) {
+        let price = counted(
+            endpoint.estimated_cost(None).get().into(),
+            "credit",
+            "credits",
+        );
+        return Some(Note::new(
+            note::NEXT_PAGE,
+            format!(
+                "asked for {}, got {result_count}: Google gave one page of about {DEFAULT_RESULT_COUNT} results",
+                paging.size
+            ),
+            format!(
+                "call {tool} again without num and with page {} for the next results; it costs {price}",
+                paging.next
+            ),
+        ));
+    }
     let price = counted(paging.credits.into(), "credit", "credits");
     is_nearly_full(result_count, paging.size).then(|| {
         let held = if result_count >= paging.size {
@@ -176,7 +202,7 @@ fn thin_result_note(
         ));
     }
     let size = paging?.size;
-    let is_full = is_nearly_full(result_count, size);
+    let is_full = is_nearly_full(result_count, size) || is_one_page(result_count, size);
     let count = format!("{result_count} of the {size} results asked for came back");
     let Some(window) = default_window else {
         return (!is_full).then(|| {
@@ -468,9 +494,8 @@ async fn search_and_record(
     extra.extend(plan.adjusted);
     extra.extend(date_notes);
     extra.extend(
-        plan.paging.and_then(|paging| {
-            next_page_note(plan.endpoint.tool_name(), paging, inputs.result_count)
-        }),
+        plan.paging
+            .and_then(|paging| next_page_note(plan.endpoint, paging, inputs.result_count)),
     );
     let is_readable = !inputs.is_unreadable;
     extra.extend(
@@ -533,22 +558,56 @@ async fn fetch_or_join(
         lead.finish(&answer);
         return Ok(Fetched::shared(answer, age));
     }
+    let redirect_key = redirect_key(context, plan, attempt.tool)?;
+    if let Some(redirect_key) = &redirect_key
+        && let Some((answer, age)) = context.cache.get_within(redirect_key, max_answer_age)
+    {
+        let found_at = Instant::now();
+        let mut raw = Value::clone(&answer.body);
+        let is_settled = resolve_in_place(
+            context,
+            &mut raw,
+            SHORT_RESOLVE_WAIT,
+            plan.deadline,
+            cancellation,
+        )
+        .await;
+        let answer = CachedBody {
+            bytes: measure(&raw)?,
+            body: Arc::new(raw),
+        };
+        let kept_under = if is_settled { &key } else { redirect_key };
+        let age_now = Duration::from_secs(age).saturating_add(found_at.elapsed());
+        context
+            .cache
+            .put_aged(kept_under.clone(), answer.clone(), age_now);
+        lead.finish(&answer);
+        return Ok(Fetched::shared(answer, age));
+    }
     let mut reservation = reserve_credits(context, plan.credits).await;
     let outcome = context
         .client
         .post(plan.endpoint, &plan.body, cancellation)
         .await;
     let mut raw = recorded(context, attempt, outcome).await?;
-    let is_storable = plan.links == LinkPolicy::Keep
-        || resolve_in_place(context, &mut raw, plan.deadline, cancellation).await;
+    let is_settled = plan.links == LinkPolicy::Keep
+        || resolve_in_place(
+            context,
+            &mut raw,
+            Duration::MAX,
+            plan.deadline,
+            cancellation,
+        )
+        .await;
     let paid = attempt.success(reported_credits(&raw), 0);
     let bytes = kept_or_recorded(context, paid, &mut reservation, measure(&raw)).await?;
     let answer = CachedBody {
         body: Arc::new(raw),
         bytes,
     };
-    if is_cacheable && is_storable && has_results(plan.endpoint, &answer.body) {
-        context.cache.put(key, answer.clone());
+    if is_cacheable && has_results(plan.endpoint, &answer.body) {
+        let kept_under = redirect_key.filter(|_| !is_settled).unwrap_or(key);
+        context.cache.put(kept_under, answer.clone());
     }
     lead.finish(&answer);
     Ok(Fetched {
@@ -558,6 +617,18 @@ async fn fetch_or_join(
         reservation,
         is_joined: false,
     })
+}
+
+/// Where a paid answer waits while some of its links are still Google redirects, which is also where a batch keeps it.
+fn redirect_key(context: &ToolContext, plan: &SearchPlan, tool: &str) -> Result<Option<String>> {
+    if plan.cache == CachePolicy::Bypass || plan.links == LinkPolicy::Keep {
+        return Ok(None);
+    }
+    let mut body = plan.body.clone();
+    if let Some(object) = body.as_object_mut() {
+        object.remove("resolveLinks");
+    }
+    Ok(Some(cache_key(tool, &args_hash(context, &body)?)))
 }
 
 async fn project_or_record_failure(
@@ -666,6 +737,7 @@ fn summary_line(delivered: &Value, inputs: &SummaryInputs, notes: &[Note]) -> St
 async fn resolve_in_place(
     context: &ToolContext,
     raw: &mut Value,
+    longest_wait: Duration,
     deadline: Option<Instant>,
     cancellation: &CancellationToken,
 ) -> bool {
@@ -676,17 +748,14 @@ async fn resolve_in_place(
         tracing::warn!("no time was left in the call deadline to resolve the redirect links");
         return false;
     };
-    let outcome = tokio::time::timeout(
-        timeout,
-        context
-            .client
-            .post_within(Endpoint::Resolve, &*raw, timeout, cancellation),
-    )
-    .await;
-    adopt_resolution(raw, outcome)
+    resolve_links_in(context, &mut [raw], timeout.min(longest_wait), cancellation).await;
+    !projection::holds_goto_link(raw)
 }
 
-fn resolve_timeout(context: &ToolContext, deadline: Option<Instant>) -> Option<Duration> {
+pub(super) fn resolve_timeout(
+    context: &ToolContext,
+    deadline: Option<Instant>,
+) -> Option<Duration> {
     let profile_secs = context.client.default_timeout().as_secs();
     let own = Duration::from_secs(Endpoint::Resolve.request_timeout_secs(profile_secs));
     let timeout = deadline.map_or(own, |deadline| {
@@ -694,30 +763,6 @@ fn resolve_timeout(context: &ToolContext, deadline: Option<Instant>) -> Option<D
         own.min(remaining.saturating_sub(RESOLVE_DEADLINE_MARGIN))
     });
     (!timeout.is_zero()).then_some(timeout)
-}
-
-fn adopt_resolution(
-    raw: &mut Value,
-    outcome: std::result::Result<Result<Value>, tokio::time::error::Elapsed>,
-) -> bool {
-    match outcome {
-        Ok(Ok(resolved)) => {
-            projection::adopt_resolved_links(raw, &resolved);
-            let is_complete = !projection::holds_goto_link(raw);
-            if !is_complete {
-                tracing::warn!("the response held a Google link that resolve did not replace");
-            }
-            is_complete
-        }
-        Ok(Err(error)) => {
-            tracing::warn!(%error, "the redirect links could not be resolved before answering");
-            false
-        }
-        Err(_) => {
-            tracing::warn!("the redirect links were not resolved within the call deadline");
-            false
-        }
-    }
 }
 
 fn first_title(envelope: &Value) -> Option<String> {
@@ -751,6 +796,22 @@ mod tests {
     }
 
     #[test]
+    fn one_page_of_google_in_place_of_the_asked_number_is_told_with_the_way_to_more() {
+        let asked = |num: u8| paging(Endpoint::Search, &serde_json::json!({"q": "a", "num": num}));
+        let thirty = asked(30).expect("paging");
+        let note = next_page_note(Endpoint::Search, thirty, 10).expect("a note");
+        assert_eq!(note.code, "next_page");
+        assert!(note.message.starts_with("asked for 30, got 10"), "{note:?}");
+        assert!(
+            note.next_step.contains("without num and with page 2"),
+            "{note:?}"
+        );
+        assert!(note.next_step.ends_with("it costs 1 credit"), "{note:?}");
+        assert!(thin_result_note("search", 10, Some(thirty), None, 1).is_none());
+        assert!(!is_one_page(3, 30) && !is_one_page(20, 30) && !is_one_page(10, 10));
+    }
+
+    #[test]
     fn a_full_page_names_the_next_page_and_its_price() {
         let body = serde_json::json!({"q": "cats", "num": 20});
         let images = paging(Endpoint::Images, &body).expect("images page");
@@ -762,20 +823,21 @@ mod tests {
                 credits: 2
             }
         );
-        let full = next_page_note("images", images, 20).expect("a full page");
+        let full = next_page_note(Endpoint::Images, images, 20).expect("a full page");
         assert_eq!(full.code, "next_page");
         assert!(full.next_step.contains("page 2"), "{full:?}");
         assert!(full.next_step.contains("it costs 2 credits"), "{full:?}");
-        let short = next_page_note("images", images, 19).expect("an answer box can take a slot");
+        let short =
+            next_page_note(Endpoint::Images, images, 19).expect("an answer box can take a slot");
         assert!(
             short.message.contains("holds 19 of the 20 results"),
             "{short:?}"
         );
-        assert!(next_page_note("images", images, 15).is_none());
-        assert!(next_page_note("images", images, 0).is_none());
+        assert!(next_page_note(Endpoint::Images, images, 15).is_none());
+        assert!(next_page_note(Endpoint::Images, images, 0).is_none());
         let third =
             paging(Endpoint::News, &serde_json::json!({"q": "x", "page": 2})).expect("news page");
-        let note = next_page_note("news", third, 10).expect("ten is a full default page");
+        let note = next_page_note(Endpoint::News, third, 10).expect("ten is a full default page");
         assert!(note.next_step.contains("page 3"), "{note:?}");
         assert!(note.next_step.ends_with("it costs 1 credit"), "{note:?}");
         assert!(paging(Endpoint::Autocomplete, &serde_json::json!({"q": "x"})).is_none());

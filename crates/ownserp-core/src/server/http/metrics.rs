@@ -348,6 +348,7 @@ pub(super) async fn metrics_handler(State(state): State<HttpState>, request: Req
     body.insert("calls".to_owned(), json!(calls));
     body.insert("errors".to_owned(), json!(errors));
     body.insert("inflight".to_owned(), json!(running));
+    body.insert("waitingRequests".to_owned(), json!(state.queue.waiting()));
     body.insert("byTool".to_owned(), json!(state.metrics.per_tool()));
     let (running_tasks, kept_tasks) = state.handler.task_counts();
     body.insert(

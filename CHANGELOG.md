@@ -6,6 +6,36 @@ The minimum supported Rust version is 1.94. Raising it is recorded in this file 
 
 ## [Unreleased]
 
+`UPGRADING.md` holds the step for the one breaking change, which is about `lens`. Nothing has to be done for the profile or a stored file.
+
+The main changes: a search that is sent again is no longer paid again when some of its Google links were not resolved in time. A new version removes from the profile the keys that no longer exist and two old values of `cache_ttl_secs`, keeps every other line as you wrote it, and says what it removed. A full HTTP server lets a call wait for its turn.
+
+### Changed
+
+- **Breaking:** `lens` leaves out `thumbnailUrl` under `standard` when the match has its `imageUrl`, because it is a small copy of the same image. An answer of 60 matches is a quarter shorter. `fields: full` keeps it.
+- Redirect links are resolved in up to 5 small requests side by side, and one that fails is told by the note `links_unresolved` and no longer as the problem `serper.failing`. In a trial with 15 links, one request took 15 to 23 seconds and brought back 4 to 10 of them, and one request for each link brought back all 15 within 5 seconds.
+- When Google gives one page of about 10 results although `num` asked for more, the answer says "asked for 30, got 10" and names `page` 2 with its price. It used to advise a wider query. The description of `num` says that web results come 10 a page.
+- A request that finds every slot of `serve --http` taken waits for its turn, as long as its call may take, in place of an answer `503` at once. Callers take turns. `/metrics` counts the waiting ones in `waitingRequests`. The server takes 512 connections at once in place of 256, so a probe still finds one.
+
+### Added
+
+- The profile keeps itself up to date. The first start of a new version, by a server or a command, removes the keys that no longer exist (`qps`, `http_qps`, `trusted_proxies`, `require_token`, and `rate_limit_per_minute`) and the values that only wrote down how a release before 6.0.0 worked (`cache_ttl_secs` with `0` or `900`, in a file older than that release). Every other line stays byte for byte, and no setting that opens or closes access is removed because it equals an old default. A line that is written again stays. The old file is kept beside the new one for 30 days, and one line says what was changed and why, as the problem `settings.updated`. `docs/configuration.md` holds the rules.
+- `GET /v1/usage` takes `live`, as the tool does. Every `GET` route names the query parameters that it does not read in the header `X-Ownserp-Ignored-Parameters`. It used to ignore them in silence.
+- `batch` resolves the Google redirect links of its answers, also of cached ones, for up to 20 seconds, and names the free `resolve` for what is left. It used to hand all of them out as they came.
+- `research` asks the free resolver once more, for at most 10 seconds, for the links that it is about to read. A note names the sources that stay a redirect link and the ones among them that it would have read. The best source could go unread before.
+
+### Fixed
+
+- A repeat of a search costs 0 credits also when some of its Google redirect links were not resolved in time. It used to be paid again. The repeat sends only the open links to the free resolver again, so later repeats hold more real links. The answer of a `batch` serves a later single search in the same way.
+- `research` offers `resolve` for the best source it did not read when that source is still a Google redirect link. It used to offer `scrape`, which Serper refuses for Google addresses.
+- A `402` answer of Serper is `ownserp.credits_exhausted`, not billed, and opens the problem `serper.no_credits`. It used to be a failure that may have been billed.
+- Settings that cannot be used are told as `settings.unusable` alone. The second problem, `ledger.unwritten`, said that calls go on, which is not so while the paid tools are closed.
+- `ownserp.run_once_in_flight` no longer says that the first call still runs, because its process may have ended. It names the code that follows then.
+- An answer that is not JSON is told without the doubled "upstream returned".
+- `scripts/install.sh -- --check` no longer warns about a leftover process, which was a Homebrew usage report that ended by itself.
+- A process that is killed between writing a call's row and updating its claim no longer counts that call twice. The row names the claim that it takes its credits from. The ledger keeps its format, and older releases read it as before.
+- The agent skill says what `minimal` leaves out, that a shell call never uses the cache, and what to do with Google redirect links. The `sortBy` argument of `reviews` names `lowestRating`, which finds complaints.
+
 ## [8.0.0] - 2026-12-23
 
 `UPGRADING.md` holds the steps for each breaking change. Nothing has to be done for a stored file.

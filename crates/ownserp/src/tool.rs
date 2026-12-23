@@ -443,8 +443,7 @@ pub(crate) fn list(args: ToolsArgs) -> anyhow::Result<()> {
         overrides.profile = args.profile;
         overrides
     };
-    let settings =
-        Settings::load_with_keychain(overrides, |name| std::env::var(name).ok(), || Ok(None))?;
+    let settings = Settings::load_without_keychain(overrides)?;
     let entries = enabled_entries(&settings)?;
     let tools: Vec<Value> = entries.iter().copied().map(tool_json).collect();
     let value = json!({ "tools": tools });
