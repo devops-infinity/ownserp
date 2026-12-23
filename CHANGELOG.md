@@ -6,6 +6,8 @@ The minimum supported Rust version is 1.94. Raising it is recorded in this file 
 
 ## [Unreleased]
 
+## [8.0.0] - 2026-12-23
+
 `UPGRADING.md` holds the steps for each breaking change. Nothing has to be done for a stored file.
 
 The main change: ownserp says by itself when something fails, is lost, or is missing from an answer. No credit, call, or request number refuses a call any more, so a valid token can use all credits of the Serper account. An MCP client gets a running stdio server also when a setting is wrong, and an install no longer ends open sessions.
@@ -950,7 +952,8 @@ The main change: ownserp says by itself when something fails, is lost, or is mis
 - The workspace README in both packages, so crates.io renders it.
 - A registry manifest, a bundle manifest, and a Dockerfile.
 
-[Unreleased]: https://github.com/devops-infinity/ownserp/compare/v7.0.1...HEAD
+[Unreleased]: https://github.com/devops-infinity/ownserp/compare/v8.0.0...HEAD
+[8.0.0]: https://github.com/devops-infinity/ownserp/compare/v7.0.1...v8.0.0
 [7.0.1]: https://github.com/devops-infinity/ownserp/compare/v7.0.0...v7.0.1
 [7.0.0]: https://github.com/devops-infinity/ownserp/compare/v6.0.0...v7.0.0
 [6.0.0]: https://github.com/devops-infinity/ownserp/compare/v5.0.0...v6.0.0

@@ -1,6 +1,6 @@
 # Upgrading OwnSERP
 
-This page holds the steps to move from 7.0.1 to [Unreleased], from 5.0.0 to 7.0.0, and from 4.0.0 to 5.0.0. `CHANGELOG.md` lists every change, including the ones that need no step.
+This page holds the steps to move from 7.0.1 to 8.0.0, from 5.0.0 to 7.0.0, and from 4.0.0 to 5.0.0. `CHANGELOG.md` lists every change, including the ones that need no step.
 
 6.0.0 was tagged and never published, and 7.0.0 carries its changes, so there is one step from 5.0.0.
 
@@ -8,7 +8,7 @@ On 4.0.0? Do the steps of both parts, and skip the two that changed again: they 
 
 On 3.x? Follow the [UPGRADING.md of the v4.0.0 release](https://github.com/devops-infinity/ownserp/blob/v4.0.0/UPGRADING.md) first, then come back here.
 
-## From 7.0.1 to [Unreleased]
+## From 7.0.1 to 8.0.0
 
 Nothing here needs a new setting or a step for a stored file. A ledger or run-once store of an earlier release is converted by itself at the first start, and the old ledger is kept beside it.
 
@@ -230,7 +230,7 @@ Fix: in a checkout that has the git hooks on, pull and go on, because git reads 
 
 ## Roll back
 
-From [Unreleased] to 7.0.1, install 7.0.1 through the same channel. The credit and call numbers refuse calls again, and a number in `callers.json` that 7.0.1 does not take, such as `0`, or a broken entry stops `serve --http`. 7.0.1 reads the converted files, and `ownserp audit remove` of 7.0.1 leaves the `work-states` folder, which you can delete.
+From 8.0.0 to 7.0.1, install 7.0.1 through the same channel. The credit and call numbers refuse calls again, and a number in `callers.json` that 7.0.1 does not take, such as `0`, or a broken entry stops `serve --http`. 7.0.1 reads the converted files, and `ownserp audit remove` of 7.0.1 leaves the `work-states` folder, which you can delete.
 
 From 7.0.0 to 5.0.0, set `version = 1` in a profile that holds another version, then install 5.0.0 through the same channel. No stored file changed its format. A server on a bind beyond this machine needs `session_budget_credits` again.
 
