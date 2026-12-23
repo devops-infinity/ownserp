@@ -42,7 +42,7 @@ remove_temp_files() {
 	fi
 }
 
-readonly DEFAULT_BUILD_LIMIT_GB=200
+readonly DEFAULT_BUILD_LIMIT_GB=60
 readonly GATE_PASS_MAX_AGE_SECS=86400
 readonly VERSION_STAMPED_FILES=(Cargo.toml crates/ownserp/Cargo.toml Cargo.lock README.md server.json mcpb/manifest.json Dockerfile SECURITY.md UPGRADING.md)
 
@@ -138,7 +138,7 @@ require_jq() {
 }
 
 require_stale_days() {
-	[[ "$1" =~ ^[0-9]+$ ]] || usage_error "stale days must be a whole number, got: $1"
+	[[ "$1" =~ ^[0-9]{1,5}$ ]] || usage_error "stale days must be a whole number, got: $1"
 }
 
 require_build_limit() {
@@ -322,10 +322,6 @@ existing_tag_advice() {
 	esac
 }
 
-cargo_running() {
-	pgrep -x cargo >/dev/null 2>&1
-}
-
 npm_login_problem() {
 	if [[ -z "${NPM_TOKEN:-}" ]]; then
 		printf '%s' "npm is not authenticated, because NPM_TOKEN is not set in this shell; export it in your shell profile and start a new shell"
@@ -347,75 +343,11 @@ list_servers_to_reconnect() {
 	done <<<"$listing"
 }
 
-dir_kb() {
-	if [[ ! -d "$1" ]]; then
-		printf '0\n'
-		return 0
-	fi
-	du -sk "$1" 2>/dev/null | awk 'NR == 1 { print $1 + 0 }' || true
-}
-
-build_data_directories() {
-	local repository="$1" metadata build_directory target_directory resolved_repository
-	[[ -z "${CARGO_TARGET_DIR:-}${CARGO_BUILD_TARGET_DIR:-}" ]] || return 1
-	command -v cargo >/dev/null 2>&1 && command -v jq >/dev/null 2>&1 || return 1
-	resolved_repository="$(cd -- "$repository" && pwd -P)" || return 1
-	metadata="$(cd -- "$repository" && cargo metadata --format-version 1 --no-deps 2>/dev/null)" || return 1
-	build_directory="$(jq -r '.build_directory // empty' <<<"$metadata" 2>/dev/null)" || return 1
-	target_directory="$(jq -r '.target_directory // empty' <<<"$metadata" 2>/dev/null)" || return 1
-	[[ -n "$build_directory" && -n "$target_directory" ]] || return 1
-	case "$target_directory/" in
-	"$repository"/* | "$resolved_repository"/*) ;;
-	*) return 1 ;;
-	esac
-	case "$build_directory/" in
-	"$repository"/* | "$resolved_repository"/*) ;;
-	*)
-		case "${CARGO_BUILD_BUILD_DIR:-}" in
-		*"{workspace-path-hash}"* | *"{workspace-root}"*) ;;
-		*)
-			warn "the build folder $build_directory may be shared with other projects, so it is left alone; clean it by hand"
-			return 1
-			;;
-		esac
-		;;
-	esac
-	printf '%s\n%s\n' "$build_directory" "$target_directory"
-}
-
-build_data_kb() {
-	local build_directory="$1" target_directory="$2" build_kb target_kb
-	if [[ "$target_directory/" == "$build_directory"/* ]]; then
-		build_kb="$(dir_kb "$build_directory")"
-		printf '%s\n' "${build_kb:-0}"
-	elif [[ "$build_directory/" == "$target_directory"/* ]]; then
-		target_kb="$(dir_kb "$target_directory")"
-		printf '%s\n' "${target_kb:-0}"
-	else
-		build_kb="$(dir_kb "$build_directory")"
-		target_kb="$(dir_kb "$target_directory")"
-		printf '%s\n' "$((${build_kb:-0} + ${target_kb:-0}))"
-	fi
-}
-
-trim_build_artifacts() {
-	local repository="$1" limit_gb="$2" dry_run="${3:-0}" directories build_directory target_directory used_kb
-	[[ "$limit_gb" != off ]] || return 0
-	directories="$(build_data_directories "$repository")" || return 0
-	build_directory="${directories%%$'\n'*}"
-	target_directory="${directories#*$'\n'}"
-	used_kb="$(build_data_kb "$build_directory" "$target_directory")"
-	((used_kb > limit_gb * 1048576)) || return 0
-	if cargo_running; then
-		warn "a cargo process is running, so the build data is left alone this time"
-		return 0
-	fi
-	if [[ "$dry_run" -eq 1 ]]; then
-		log_line INFO "would run cargo clean: the build data holds $((used_kb / 1048576)) GB, over the $limit_gb GB limit"
-		return 0
-	fi
-	log_line INFO "the build data holds $((used_kb / 1048576)) GB, over the $limit_gb GB limit; emptying $build_directory and $target_directory with cargo clean"
-	(cd -- "$repository" && cargo clean --color=never) || warn "cargo clean did not finish"
+clean_build_data() {
+	local repository="$1"
+	shift
+	python3 "$repository/scripts/tasks/clean-build-data.py" "$@" ||
+		warn "the build data in $repository/target was not cleaned; the run goes on"
 }
 
 # rustup run leaves a cargo and rustc installed outside rustup first on PATH, so use the toolchain folder itself

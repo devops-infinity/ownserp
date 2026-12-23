@@ -42,8 +42,8 @@ checks, the secret scans, the advisories, and the semver check run every time.
   --strict                fail on a skipped check
   --fresh                 run every step, also one that passed before
   --build-limit-gb <n|off>
-                          build data limit in GB before cargo clean (default 200,
-                          off to disable)
+                          drop the oldest builds until target/ is this many GB
+                          (default 60), or off to leave the build data alone
   -h, --help              show this
 
 A failing step prints its last 40 lines and keeps the full output in
@@ -54,8 +54,10 @@ in .git/ownserp-gate-passed. scripts/rehearse.sh and scripts/release.sh tag need
 a strict pass for the same tree, and the pre-push hook reuses a strict or plain
 one.
 
-Before the cargo steps, build data over the --build-limit-gb limit is emptied
-with cargo clean, and incremental compiling is off so it does not pile up.
+Before the cargo steps and after a pass, target/ is cleaned of builds that newer
+ones replaced, files of earlier versions, and the oldest builds over the limit.
+The raw coverage files go at the end of every run, also a failed or stopped one.
+Incremental compiling is off, so it does not pile up.
 
 Exit codes:
   0      every check passed (skipped checks are listed in a warning)
@@ -98,12 +100,17 @@ STAGED_RECORD=""
 cleanup() {
 	[[ -z "$STAGED_RECORD" ]] || rm -f -- "$STAGED_RECORD"
 	rm -rf -- "$GATE_TEMP_DIRECTORY"
+	clean_build_data "$REPO" --coverage-only
+}
+
+clean_old_builds() {
+	[[ "$BUILD_LIMIT_GB" == off ]] || clean_build_data "$REPO" --limit-gb "$BUILD_LIMIT_GB"
 }
 
 on_signal() {
 	log_line FAILED "interrupted during: $STEP"
 	cleanup
-	trap - INT TERM
+	trap - INT TERM EXIT
 	kill -s "$1" "$$"
 }
 trap 'on_signal INT' INT
@@ -285,7 +292,7 @@ require_minimum_version jq "$JQ_REPORT"
 
 export CARGO_INCREMENTAL=0
 umask 022
-trim_build_artifacts "$REPO" "$BUILD_LIMIT_GB"
+clean_old_builds
 VERSION="$(workspace_version "$REPO")"
 MSRV="$(workspace_rust_version "$REPO")"
 [[ "$MSRV" =~ ^[0-9]+\.[0-9]+(\.[0-9]+)?$ ]] || die "could not read rust-version from Cargo.toml, got: $MSRV"
@@ -433,6 +440,7 @@ if ((${#SKIPPED[@]})); then
 else
 	log_line SUCCESS "gate passed: $REPO"
 fi
+clean_old_builds
 if [[ -n "$STAGED_RECORD" ]]; then
 	mv -f -- "$STAGED_RECORD" "$GATE_RECORD" || die "cannot place the gate pass record at $GATE_RECORD; give this user write access to its folder"
 	STAGED_RECORD=""

@@ -213,7 +213,7 @@ FETCH
 @test "install-local builds the dist profile, installs the skill, sets the machine up, then runs doctor" {
 	run install_run --dir "$INSTALL"
 	[ "$status" -eq 0 ]
-	[ "$(sed -n 1p "$CALL_LOG")" = "reinstall --dist --dir $INSTALL --stale-days 7 --build-limit-gb 200 --skip-gate" ]
+	[ "$(sed -n 1p "$CALL_LOG")" = "reinstall --dist --dir $INSTALL --stale-days 7 --build-limit-gb 60 --skip-gate" ]
 	[ "$(sed -n 2p "$CALL_LOG")" = "ownserp skill install --to auto --if-enabled" ]
 	[ "$(sed -n 3p "$CALL_LOG")" = "setup --binary $INSTALL/ownserp" ]
 	[ "$(sed -n 4p "$CALL_LOG")" = "ownserp doctor" ]
@@ -244,7 +244,7 @@ FETCH
 	[[ "$output" == *"brew: remove"* ]]
 	FAKE_BREW_LIST_EXIT=0 run install_run --dir "$INSTALL"
 	[ "$status" -eq 0 ]
-	[ "$(sed -n 1p "$CALL_LOG")" = "reinstall --dist --dir $INSTALL --stale-days 7 --build-limit-gb 200 --skip-gate" ]
+	[ "$(sed -n 1p "$CALL_LOG")" = "reinstall --dist --dir $INSTALL --stale-days 7 --build-limit-gb 60 --skip-gate" ]
 	[ "$(sed -n 2p "$CALL_LOG")" = "brew uninstall ownserp" ]
 	: >"$CALL_LOG"
 	FAKE_BREW_LIST_EXIT=0 run install_run --keep-brew --dir "$INSTALL"
@@ -285,18 +285,18 @@ exit 1'
 @test "install-local --gate leaves the gate on for reinstall" {
 	run install_run --gate --dir "$INSTALL"
 	[ "$status" -eq 0 ]
-	[ "$(sed -n 1p "$CALL_LOG")" = "reinstall --dist --dir $INSTALL --stale-days 7 --build-limit-gb 200" ]
+	[ "$(sed -n 1p "$CALL_LOG")" = "reinstall --dist --dir $INSTALL --stale-days 7 --build-limit-gb 60" ]
 }
 
 @test "install-local takes a relative directory from the caller and ignores the removed environment inputs" {
 	cd "$BATS_TEST_TMPDIR"
 	run install_run --dir bin
 	[ "$status" -eq 0 ]
-	grep -qxF "reinstall --dist --dir $PWD/bin --stale-days 7 --build-limit-gb 200 --skip-gate" "$CALL_LOG"
+	grep -qxF "reinstall --dist --dir $PWD/bin --stale-days 7 --build-limit-gb 60 --skip-gate" "$CALL_LOG"
 	: >"$CALL_LOG"
 	run install_run --dir "$INSTALL" --stale-days 3
 	[ "$status" -eq 0 ]
-	grep -qxF "reinstall --dist --dir $INSTALL --stale-days 3 --build-limit-gb 200 --skip-gate" "$CALL_LOG"
+	grep -qxF "reinstall --dist --dir $INSTALL --stale-days 3 --build-limit-gb 60 --skip-gate" "$CALL_LOG"
 	OWNSERP_INSTALL_DIR="$INSTALL" OWNSERP_STALE_DAYS=3 run --separate-stderr install_run --check
 	[ "$status" -eq 0 ]
 	[[ "$output" == *"install_dir: $HOME/.local/bin"* ]]
@@ -307,7 +307,7 @@ exit 1'
 	run install_run --prune-only --gate --stale-days 2 --dir "$INSTALL"
 	[ "$status" -eq 0 ]
 	[[ "$output" == *"--prune-only builds nothing, so --gate does not run"* ]]
-	[ "$(<"$CALL_LOG")" = "reinstall --dist --dir $INSTALL --stale-days 2 --build-limit-gb 200 --prune-only" ]
+	[ "$(<"$CALL_LOG")" = "reinstall --dist --dir $INSTALL --stale-days 2 --build-limit-gb 60 --prune-only" ]
 }
 
 @test "install-local stops before the skill and doctor when the build fails" {
@@ -350,7 +350,7 @@ exit 1'
 	[[ "$output" == *"--build-limit-gb <n|off>"* ]]
 	run --separate-stderr install_run --build-limit-gb lots
 	[ "$status" -eq 2 ]
-	[[ "$stderr" == *"--build-limit-gb must be a whole number of gigabytes or off (default 200), got: lots"* ]]
+	[[ "$stderr" == *"--build-limit-gb must be a whole number of gigabytes or off (default 60), got: lots"* ]]
 	run install_run --check --build-limit-gb off
 	[ "$status" -eq 0 ]
 	run install_run --build-limit-gb off --dir "$INSTALL"

@@ -96,7 +96,7 @@ line_of() {
 	[ "$status" -eq 2 ]
 	run "$REPO/scripts/tasks/verify.sh" --build-limit-gb lots
 	[ "$status" -eq 2 ]
-	[[ "$output" == *"--build-limit-gb must be a whole number of gigabytes or off (default 200), got: lots"* ]]
+	[[ "$output" == *"--build-limit-gb must be a whole number of gigabytes or off (default 60), got: lots"* ]]
 }
 
 @test "verify exits 2 on an unknown option" {
@@ -780,4 +780,25 @@ slow_step_runs() {
 	[ "$status" -eq 143 ]
 	grep -qF "[FAILED] interrupted during: shellcheck" "$BATS_TEST_TMPDIR/run.log"
 	[ -z "$(ls -A "$BATS_TEST_TMPDIR/tmp")" ]
+}
+
+@test "verify removes the raw coverage files when the tests under coverage fail, and the builds stay" {
+	local repository
+	repository="$(gate_repository)"
+	fake_gate_tools
+	cp "$REPO/scripts/tasks/clean-build-data.py" "$repository/scripts/tasks/"
+	REAL_PYTHON="$(program_path python3)"
+	export REAL_PYTHON
+	fake_tool python3 '[ "$1" != --version ] || { echo "Python 3.12.4"; exit 0; }
+case "$1" in *clean-build-data.py) exec "$REAL_PYTHON" "$@" ;; esac'
+	mkdir -p "$repository/target/llvm-cov-target" "$repository/target/abandoned"
+	: >"$repository/target/llvm-cov-target/ownserp-1.profraw"
+	touch -t 202001010000 "$repository/target/abandoned"
+	FAKE_COVERAGE_FAILS=1 run gate "$repository" --build-limit-gb off
+	[ "$status" -eq 1 ]
+	[ ! -e "$repository/target/llvm-cov-target/ownserp-1.profraw" ]
+	[ -e "$repository/target/abandoned" ]
+	run gate "$repository"
+	[ "$status" -eq 0 ]
+	[ ! -e "$repository/target/abandoned" ]
 }

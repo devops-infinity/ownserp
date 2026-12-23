@@ -10,10 +10,10 @@ setup() {
 	RI_ROOT="$(cd "$BATS_TEST_TMPDIR" && pwd -P)/ri"
 	export RI_ROOT
 	mkdir -p "$RI_ROOT/scripts/tasks"
-	cp "$REPO/scripts/tasks/lib.sh" "$REPO/scripts/tasks/install-lib.sh" "$REPO/scripts/tasks/reinstall.sh" "$RI_ROOT/scripts/tasks/"
+	cp "$REPO/scripts/tasks/lib.sh" "$REPO/scripts/tasks/install-lib.sh" "$REPO/scripts/tasks/reinstall.sh" "$REPO/scripts/tasks/clean-build-data.py" "$RI_ROOT/scripts/tasks/"
 	printf '#!/bin/sh\necho "verify" >>"$CALL_LOG"\n' >"$RI_ROOT/scripts/tasks/verify.sh"
 	chmod +x "$RI_ROOT/scripts/tasks/verify.sh"
-	printf '[[package]]\nname = "serde"\nversion = "1.0.0"\n' >"$RI_ROOT/Cargo.lock"
+	: >"$RI_ROOT/Cargo.toml"
 	BUILD="$RI_ROOT/target"
 	OLD=202001010000
 	fake_cargo
@@ -51,31 +51,15 @@ reinstall_run() {
 	PATH="$FAKE_BIN:$PATH" "$BASH" "$RI_ROOT/scripts/tasks/reinstall.sh" "$@"
 }
 
-in_build() {
-	local target="$1"
-	shift
-	"$BASH" -c 'set -Eeuo pipefail; source "$1/scripts/tasks/reinstall.sh"; TARGET_DIR="$2"; resolve_build_dir || exit 3; shift 2; "$@"' _ "$RI_ROOT" "$target" "$@"
-}
-
 age() {
 	find "$@" -exec touch -t "$OLD" {} +
 }
 
-fake_tree() {
-	local fingerprints="$BUILD/release/.fingerprint"
-	mkdir -p "$fingerprints/new-1111111111111111" "$fingerprints/old-2222222222222222" "$fingerprints/live-aaaaaaaaaaaaaaaa"
-	printf '{"rustc":222,"deps":[]}\n' >"$fingerprints/new-1111111111111111/lib-new.json"
-	printf '{"rustc":111,"deps":[]}\n' >"$fingerprints/old-2222222222222222/lib-old.json"
-	printf '{"rustc":222,"deps":[]}\n' >"$fingerprints/live-aaaaaaaaaaaaaaaa/lib-live.json"
-	touch -t "$OLD" "$fingerprints/old-2222222222222222/lib-old.json"
-	mkdir -p "$BUILD/release/deps" "$BUILD/release/build/live-aaaaaaaaaaaaaaaa" "$BUILD/release/build/orphan-7777777777777777"
-	printf 'x\n' >"$BUILD/release/deps/libgood-aaaaaaaaaaaaaaaa.rlib"
-	printf 'x\n' >"$BUILD/release/deps/libgone-6666666666666666.rlib"
-	printf 'x\n' >"$BUILD/release/deps/gone-6666666666666666.d"
-	printf 'x: /h/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/gone-9.9.9/src/lib.rs\n' >"$BUILD/release/deps/stale-4444444444444444.d"
-	printf 'x: /h/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/serde-1.0.0/src/lib.rs\n' >"$BUILD/release/deps/kept-5555555555555555.d"
-	mkdir -p "$RI_ROOT/outside"
-	printf 'keep\n' >"$RI_ROOT/outside/victim"
+old_build() {
+	mkdir -p "$BUILD/doc" "$BUILD/release"
+	printf 'x\n' >"$BUILD/doc/old.html"
+	printf 'x\n' >"$BUILD/release/fresh"
+	age "$BUILD/doc"
 }
 
 @test "reinstall exits 2 on a bad stale-days value, a missing value, and an unknown option" {
@@ -97,145 +81,18 @@ fake_tree() {
 	[ "$status" -eq 0 ]
 }
 
-@test "inside_build_dir accepts a real folder in the build directory and refuses everything else" {
-	fake_tree
-	ln -s "$RI_ROOT/outside" "$BUILD/link"
-	run in_build "$BUILD" inside_build_dir "$BUILD/release"
+@test "prune-only drops a folder nothing touched for the stale days and keeps the fresh ones" {
+	old_build
+	run reinstall_run --prune-only --stale-days 99999
 	[ "$status" -eq 0 ]
-	run in_build "$BUILD" inside_build_dir "$BUILD"
-	[ "$status" -eq 0 ]
-	run in_build "$BUILD" inside_build_dir "$BUILD/link"
-	[ "$status" -ne 0 ]
-	run in_build "$BUILD" inside_build_dir "$RI_ROOT/outside"
-	[ "$status" -ne 0 ]
-	run in_build "$BUILD" inside_build_dir "$BUILD/release/../../outside"
-	[ "$status" -ne 0 ]
-	run in_build "$BUILD" inside_build_dir release
-	[ "$status" -ne 0 ]
-	run in_build "$BUILD" inside_build_dir "$BUILD/missing"
-	[ "$status" -ne 0 ]
-	run in_build "$BUILD" inside_build_dir "$BUILD/release/deps/libgood-aaaaaaaaaaaaaaaa.rlib"
-	[ "$status" -ne 0 ]
-}
-
-@test "remove_path removes an entry inside the build directory and a link without following it" {
-	fake_tree
-	ln -s "$RI_ROOT/outside" "$BUILD/leaflink"
-	run in_build "$BUILD" remove_path "$BUILD/release/deps/libgone-6666666666666666.rlib"
-	[ "$status" -eq 0 ]
-	[ ! -e "$BUILD/release/deps/libgone-6666666666666666.rlib" ]
-	run in_build "$BUILD" remove_path "$BUILD/leaflink"
-	[ "$status" -eq 0 ]
-	[ ! -L "$BUILD/leaflink" ]
-	[ -f "$RI_ROOT/outside/victim" ]
-}
-
-@test "remove_path refuses a relative path, a path with .., and a path outside the build directory" {
-	fake_tree
-	printf 'keep\n' >"$BUILD/release/victim"
-	run in_build "$BUILD" remove_path "target/release/victim"
-	[ "$status" -eq 0 ]
-	[[ "$output" == *"refused to remove target/release/victim"* ]]
-	[ -f "$BUILD/release/victim" ]
-	run in_build "$BUILD" remove_path "$BUILD/release/../../outside/victim"
-	[[ "$output" == *"refused to remove"* ]]
-	[ -f "$RI_ROOT/outside/victim" ]
-	run in_build "$BUILD" remove_path "$RI_ROOT/outside/victim"
-	[[ "$output" == *"refused to remove $RI_ROOT/outside/victim"* ]]
-	[ -f "$RI_ROOT/outside/victim" ]
-}
-
-@test "remove_path refuses a path through a link, the build directory itself, and the filesystem root" {
-	fake_tree
-	ln -s "$RI_ROOT/outside" "$BUILD/link"
-	run in_build "$BUILD" remove_path "$BUILD/link/victim"
-	[[ "$output" == *"refused to remove $BUILD/link/victim"* ]]
-	[ -f "$RI_ROOT/outside/victim" ]
-	run in_build "$BUILD" remove_path "$BUILD"
-	[[ "$output" == *"refused to remove $BUILD"* ]]
-	[ -d "$BUILD/release" ]
-	run in_build "$BUILD" remove_path "/"
-	[[ "$output" == *"refused to remove /"* ]]
-	[ -d "$BUILD/release" ]
-}
-
-@test "stale_hashes_by_toolchain names the units an older compiler left" {
-	fake_tree
-	run --separate-stderr in_build "$BUILD" stale_hashes_by_toolchain "$BUILD/release/.fingerprint"
-	[ "$status" -eq 0 ]
-	[ "$output" = "2222222222222222" ]
-	[[ "$stderr" == *"dropping build data from toolchains not used for 7 days"* ]]
-}
-
-@test "stale_hashes_by_toolchain names nothing when every unit comes from the newest compiler" {
-	fake_tree
-	rm -rf "$BUILD/release/.fingerprint/old-2222222222222222"
-	run --separate-stderr in_build "$BUILD" stale_hashes_by_toolchain "$BUILD/release/.fingerprint"
-	[ "$status" -eq 0 ]
-	[ -z "$output" ]
-	[ -z "$stderr" ]
-}
-
-@test "stale_hashes_by_lockfile names the units built from a crate version the lockfile dropped" {
-	fake_tree
-	run in_build "$BUILD" stale_hashes_by_lockfile "$BUILD/release"
-	[ "$status" -eq 0 ]
-	[ "$output" = "4444444444444444" ]
-	rm "$RI_ROOT/Cargo.lock"
-	run in_build "$BUILD" stale_hashes_by_lockfile "$BUILD/release"
-	[ "$status" -eq 0 ]
-	[ -z "$output" ]
-}
-
-@test "stale_hashes_orphaned names the files and build folders no fingerprint owns" {
-	fake_tree
-	run in_build "$BUILD" stale_hashes_orphaned "$BUILD/release" "$(printf '%s\n' aaaaaaaaaaaaaaaa 1111111111111111 2222222222222222)"
-	[ "$status" -eq 0 ]
-	[ "$(printf '%s\n' "$output" | sort -u | tr '\n' ' ')" = "4444444444444444 5555555555555555 6666666666666666 7777777777777777 " ]
-}
-
-@test "prune_units drops the stale, unlocked, and orphaned units and keeps the live ones" {
-	fake_tree
-	run in_build "$BUILD" prune_units "$BUILD/release"
-	[ "$status" -eq 0 ]
-	[ ! -e "$BUILD/release/.fingerprint/old-2222222222222222" ]
-	[ ! -e "$BUILD/release/deps/stale-4444444444444444.d" ]
-	[ ! -e "$BUILD/release/deps/libgone-6666666666666666.rlib" ]
-	[ ! -e "$BUILD/release/deps/gone-6666666666666666.d" ]
-	[ ! -e "$BUILD/release/build/orphan-7777777777777777" ]
-	[ -d "$BUILD/release/.fingerprint/new-1111111111111111" ]
-	[ -d "$BUILD/release/.fingerprint/live-aaaaaaaaaaaaaaaa" ]
-	[ -f "$BUILD/release/deps/libgood-aaaaaaaaaaaaaaaa.rlib" ]
-	[ -d "$BUILD/release/build/live-aaaaaaaaaaaaaaaa" ]
-}
-
-@test "prune-only drops a stale profile folder and the tmp folder and keeps the active and the fresh ones" {
-	fake_tree
-	mkdir -p "$BUILD/debug/deps" "$BUILD/doc" "$BUILD/tmp"
-	printf 'x\n' >"$BUILD/debug/deps/old.rlib"
-	printf 'x\n' >"$BUILD/doc/index.html"
-	age "$BUILD/debug"
-	touch -t "$OLD" "$BUILD/release"
+	[ -e "$BUILD/doc" ]
 	run reinstall_run --prune-only
 	[ "$status" -eq 0 ]
-	[ ! -e "$BUILD/debug" ]
-	[ ! -e "$BUILD/tmp" ]
-	[ -d "$BUILD/release" ]
-	[ -d "$BUILD/doc" ]
-	[[ "$output" == *"dropping debug; nothing has touched it for 7 days"* ]]
+	[[ "$output" == *"cleaned target/: old builds"* ]]
+	[ ! -e "$BUILD/doc" ]
+	[ -e "$BUILD/release/fresh" ]
 	run grep -q '^cargo build' "$CALL_LOG"
 	[ "$status" -ne 0 ]
-	[ ! -e "$BUILD/release/.fingerprint/old-2222222222222222" ]
-	[ -d "$BUILD/release/.fingerprint/live-aaaaaaaaaaaaaaaa" ]
-}
-
-@test "prune-only keeps a profile folder younger than the stale-days value" {
-	fake_tree
-	mkdir -p "$BUILD/debug"
-	printf 'x\n' >"$BUILD/debug/fresh.rlib"
-	run reinstall_run --prune-only --stale-days 30
-	[ "$status" -eq 0 ]
-	[ -d "$BUILD/debug" ]
 }
 
 @test "reinstall leaves a target folder it cannot prove is inside the repository alone" {
@@ -244,7 +101,7 @@ fake_tree() {
 	age "$BATS_TEST_TMPDIR/elsewhere/debug"
 	CARGO_TARGET_DIR="$BATS_TEST_TMPDIR/elsewhere" run reinstall_run --prune-only
 	[ "$status" -eq 0 ]
-	[[ "$output" == *"the build directory sits outside $RI_ROOT, so it is left alone"* ]]
+	[[ "$output" == *"CARGO_TARGET_DIR names another folder, so no build data was cleaned"* ]]
 	[ -d "$BATS_TEST_TMPDIR/elsewhere/debug" ]
 }
 
@@ -258,7 +115,7 @@ fake_tree() {
 	[[ "$output" == *"installed ownserp 9.9.9 to $install/ownserp"* ]]
 	[ -x "$install/ownserp" ]
 	[ -x "$custom/release/ownserp" ]
-	[ ! -e "$custom/debug" ]
+	[ -e "$custom/debug" ]
 	[ ! -e "$RI_ROOT/target" ]
 	grep -q '^cargo metadata --no-deps --format-version 1$' "$CALL_LOG"
 	grep -q '^cargo build --release --locked --bin ownserp$' "$CALL_LOG"
@@ -326,16 +183,12 @@ fake_tree() {
 }
 
 @test "reinstall reads a stale-days value with a leading zero as a decimal number" {
-	local days shown
+	local days
 	for days in 08 010; do
-		shown="${days#0}"
-		mkdir -p "$BUILD/debug"
-		printf 'x\n' >"$BUILD/debug/old.rlib"
-		age "$BUILD/debug"
+		old_build
 		run reinstall_run --prune-only --stale-days "$days"
 		[ "$status" -eq 0 ]
-		[[ "$output" == *"dropping debug; nothing has touched it for $shown days"* ]]
-		[ ! -e "$BUILD/debug" ]
+		[ ! -e "$BUILD/doc" ]
 	done
 }
 
@@ -370,7 +223,7 @@ fake_tree() {
 
 @test "reinstall --dist stops before the gate when cargo-auditable is missing, and prune-only does not need it" {
 	local bare="$BATS_TEST_TMPDIR/bare"
-	link_tools "$bare" awk date dirname du find head jq sed sort stat
+	link_tools "$bare" awk date dirname find git head jq python3 sed sort stat
 	PATH="$FAKE_BIN:$bare" run "$BASH" "$RI_ROOT/scripts/tasks/reinstall.sh" --dist
 	[ "$status" -eq 1 ]
 	[[ "$output" == *"cargo-auditable is not installed; run: cargo install --locked cargo-auditable"* ]]
@@ -403,71 +256,37 @@ fake_tree() {
 	grep -qx 'pinned cargo build' "$CALL_LOG"
 }
 
-@test "stale_hashes_by_toolchain keeps every toolchain used within the stale days, such as the MSRV build" {
-	fake_tree
-	touch "$BUILD/release/.fingerprint/old-2222222222222222/lib-old.json"
-	run --separate-stderr in_build "$BUILD" stale_hashes_by_toolchain "$BUILD/release/.fingerprint"
-	[ "$status" -eq 0 ]
-	[ -z "$output" ]
-	run reinstall_run --prune-only
-	[ "$status" -eq 0 ]
-	[ -d "$BUILD/release/.fingerprint/old-2222222222222222" ]
-	[ -d "$BUILD/release/.fingerprint/new-1111111111111111" ]
-}
-
-@test "reinstall skips the prune while a cargo process runs" {
-	fake_tree
-	mkdir -p "$BUILD/debug"
-	printf 'x\n' >"$BUILD/debug/old.rlib"
-	age "$BUILD/debug"
-	fake_tool pgrep 'exit 0'
-	run reinstall_run --prune-only
-	[ "$status" -eq 0 ]
-	[[ "$output" == *"a cargo process is running, so the prune is skipped this time"* ]]
-	[ -d "$BUILD/debug" ]
-	[ -d "$BUILD/release/.fingerprint/old-2222222222222222" ]
-}
-
-@test "reinstall --prune-only needs neither cargo nor jq" {
+@test "reinstall --prune-only needs neither cargo nor jq, and goes on without python3" {
 	local bare="$BATS_TEST_TMPDIR/bare"
-	fake_tree
-	mkdir -p "$BUILD/debug"
-	printf 'x\n' >"$BUILD/debug/old.rlib"
-	age "$BUILD/debug"
-	link_tools "$bare" awk comm date dirname du find grep head paste rm sed sort stat tail
+	old_build
+	link_tools "$bare" awk date dirname git python3 sed stat
 	rm "$FAKE_BIN/cargo"
 	PATH="$FAKE_BIN:$bare" run "$BASH" "$RI_ROOT/scripts/tasks/reinstall.sh" --prune-only
 	[ "$status" -eq 0 ]
-	[ ! -e "$BUILD/debug" ]
-	[ ! -e "$BUILD/release/.fingerprint/old-2222222222222222" ]
-	[ -d "$BUILD/release/.fingerprint/live-aaaaaaaaaaaaaaaa" ]
+	[ ! -e "$BUILD/doc" ]
+	rm "$bare/python3"
+	PATH="$FAKE_BIN:$bare" run "$BASH" "$RI_ROOT/scripts/tasks/reinstall.sh" --prune-only
+	[ "$status" -eq 0 ]
+	[[ "$output" == *"the build data in $RI_ROOT/target was not cleaned; the run goes on"* ]]
 }
 
 @test "reinstall --dry-run says what it would drop and build and changes nothing" {
 	local install="$BATS_TEST_TMPDIR/bin"
-	fake_tree
-	mkdir -p "$BUILD/debug"
-	printf 'x\n' >"$BUILD/debug/old.rlib"
-	age "$BUILD/debug"
+	old_build
 	run reinstall_run --dry-run --dir "$install"
 	[ "$status" -eq 0 ]
-	[[ "$output" == *"would remove debug"* ]]
-	[[ "$output" == *"entries would be dropped from the build directory"* ]]
-	[[ "$output" == *"dry run: would run scripts/verify.sh -- --build-limit-gb 200"* ]]
+	[[ "$output" == *"would clean old builds"*"from target/"* ]]
+	[[ "$output" == *"dry run: would run scripts/verify.sh -- --build-limit-gb 60"* ]]
 	[[ "$output" == *"dry run: would build the release binary and install it into $install/ownserp"* ]]
-	[ -d "$BUILD/debug" ]
-	[ -d "$BUILD/release/.fingerprint/old-2222222222222222" ]
-	[ -f "$BUILD/release/deps/libgone-6666666666666666.rlib" ]
+	[ -e "$BUILD/doc/old.html" ]
 	[ ! -e "$install" ]
 	run grep -q -E '^(verify|cargo build)' "$CALL_LOG"
 	[ "$status" -ne 0 ]
 	run reinstall_run --dry-run --full-clean --skip-gate --dir "$install"
 	[ "$status" -eq 0 ]
-	[[ "$output" == *"dry run: would empty"*"with cargo clean"* ]]
+	[[ "$output" == *"would clean all build data"* ]]
 	[[ "$output" != *"would run scripts/verify.sh"* ]]
-	[ -d "$BUILD/release" ]
-	run grep -q '^cargo clean' "$CALL_LOG"
-	[ "$status" -ne 0 ]
+	[ -e "$BUILD/release/fresh" ]
 }
 
 @test "reinstall exits 2 on a missing or unreadable build limit" {
@@ -475,51 +294,20 @@ fake_tree() {
 	[ "$status" -eq 2 ]
 	run --separate-stderr reinstall_run --build-limit-gb lots
 	[ "$status" -eq 2 ]
-	[[ "$stderr" == *"--build-limit-gb must be a whole number of gigabytes or off (default 200), got: lots"* ]]
+	[[ "$stderr" == *"--build-limit-gb must be a whole number of gigabytes or off (default 60), got: lots"* ]]
 	[ ! -e "$CALL_LOG" ]
 }
 
-external_build_data() {
-	export FAKE_BUILD_DIRECTORY="$BATS_TEST_TMPDIR/cache/ab12"
-	mkdir -p "$FAKE_BUILD_DIRECTORY/debug"
-	head -c 8192 /dev/zero >"$FAKE_BUILD_DIRECTORY/debug/unit"
-}
-
-@test "reinstall empties build data over the limit with cargo clean when the build folder belongs to this repository" {
-	external_build_data
-	export CARGO_BUILD_BUILD_DIR="$BATS_TEST_TMPDIR/cache/{workspace-path-hash}"
-	run reinstall_run --prune-only --build-limit-gb 1
+@test "reinstall leaves the build data alone with --keep-build, and --full-clean wins over it" {
+	old_build
+	run reinstall_run --prune-only --keep-build
 	[ "$status" -eq 0 ]
-	run grep -q '^cargo clean' "$CALL_LOG"
-	[ "$status" -ne 0 ]
-	run reinstall_run --prune-only --build-limit-gb 0 --dry-run
+	[[ "$output" == *"leaving the build directory alone"* ]]
+	[ -e "$BUILD/doc" ]
+	run reinstall_run --prune-only --keep-build --full-clean
 	[ "$status" -eq 0 ]
-	[[ "$output" == *"would run cargo clean"* ]]
-	run grep -q '^cargo clean' "$CALL_LOG"
-	[ "$status" -ne 0 ]
-	run reinstall_run --prune-only --build-limit-gb 0
-	[ "$status" -eq 0 ]
-	[[ "$output" == *"over the 0 GB limit"* ]]
-	grep -qx 'cargo clean --color=never' "$CALL_LOG"
-}
-
-@test "reinstall leaves build data alone for a shared folder, a running cargo, a set target folder, or the off switch" {
-	external_build_data
-	CARGO_BUILD_BUILD_DIR="$BATS_TEST_TMPDIR/cache/ab12" run reinstall_run --prune-only --build-limit-gb 0
-	[ "$status" -eq 0 ]
-	[[ "$output" == *"may be shared with other projects"* ]]
-	export CARGO_BUILD_BUILD_DIR="$BATS_TEST_TMPDIR/cache/{workspace-path-hash}"
-	CARGO_TARGET_DIR="$BATS_TEST_TMPDIR/elsewhere" run reinstall_run --prune-only --build-limit-gb 0
-	[ "$status" -eq 0 ]
-	run reinstall_run --prune-only --build-limit-gb off
-	[ "$status" -eq 0 ]
-	fake_tool pgrep 'exit 0'
-	run reinstall_run --prune-only --build-limit-gb 0
-	[ "$status" -eq 0 ]
-	[[ "$output" == *"a cargo process is running, so the build data is left alone this time"* ]]
-	run grep -q '^cargo clean' "$CALL_LOG"
-	[ "$status" -ne 0 ]
-	[ -e "$FAKE_BUILD_DIRECTORY/debug/unit" ]
+	[[ "$output" == *"cleaned target/: all build data"* ]]
+	[ -z "$(ls -A "$BUILD")" ]
 }
 
 @test "reinstall hands the gate its build limit, and off when the build data is kept" {
@@ -536,13 +324,13 @@ external_build_data() {
 			return 1
 		}
 	done <<'CASES'
---stale-days 7|200
+--stale-days 7|60
 --build-limit-gb 50|50
 --build-limit-gb off|off
 --keep-build|off
 --keep-build --build-limit-gb 50|off
 --keep-build --full-clean --build-limit-gb 50|50
---full-clean|200
+--full-clean|60
 CASES
 }
 

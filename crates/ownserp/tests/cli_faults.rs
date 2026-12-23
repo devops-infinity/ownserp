@@ -16,7 +16,10 @@ use std::sync::mpsc::{Receiver, channel};
 use std::time::{Duration, Instant};
 
 use ownserp_core::serde_json::{self, Value, json};
-use support::{isolated, profile_flags, scratch_with_profile, scratch_with_profile_text, text_of};
+use support::{
+    clear_environment, isolated, profile_flags, scratch_with_profile, scratch_with_profile_text,
+    text_of,
+};
 
 const ANSWER_WAIT: Duration = Duration::from_secs(20);
 const HEAL_WAIT: Duration = Duration::from_secs(15);
@@ -324,8 +327,7 @@ fn a_program_that_another_version_replaced_is_told_and_goes_on() {
     let program = dir.join("ownserp");
     std::fs::copy(env!("CARGO_BIN_EXE_ownserp"), &program).expect("copy");
     let mut command = Command::new(&program);
-    command
-        .env_clear()
+    clear_environment(&mut command)
         .env("HOME", dir.join("home"))
         .env("RUST_LOG", "off")
         .env("SERPER_API_KEY", "abcdefgh-test-key")
