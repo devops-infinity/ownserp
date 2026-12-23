@@ -617,7 +617,7 @@ fn auto_install(home: &Path, run: Run<'_>) -> Vec<(ClientTool, anyhow::Result<In
         .collect()
 }
 
-pub(crate) fn auto_install_on_serve() {
+pub(crate) fn auto_install_on_serve(ledger_dir: &Path) {
     let Some(home) = client_home(&environment_value) else {
         return;
     };
@@ -627,13 +627,17 @@ pub(crate) fn auto_install_on_serve() {
     }
     let project = std::env::current_dir().ok();
     let report = serve_report(&reading, &home, project.as_deref());
+    let mut problems = Vec::new();
     for (client, is_warning, line) in report {
         if is_warning {
             tracing::warn!(client = client, "{line}");
+            problems.push(format!("{client}: {line}"));
         } else {
             tracing::info!(client = client, "{line}");
         }
     }
+    let problem = (!problems.is_empty()).then(|| problems.join(". "));
+    ownserp_core::note_skill_copy(ledger_dir, problem.as_deref());
 }
 
 fn serve_unwritable_step(reading: &SkillAutoInstallReading) -> String {

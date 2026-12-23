@@ -47,7 +47,7 @@ pub(crate) fn settings_in(
     pairs: &[(&str, &str)],
     tweak: impl FnOnce(Overrides) -> Overrides,
 ) -> Settings {
-    load_overrides(
+    let settings = load_overrides(
         tweak(Overrides {
             profile: Some(scratch.profile()),
             ledger_dir: Some(scratch.path().to_path_buf()),
@@ -56,5 +56,8 @@ pub(crate) fn settings_in(
         }),
         pairs,
     )
-    .expect("settings load")
+    .expect("settings load");
+    // Under umask 002 a test writes its profile open to the group, which is not what it tests.
+    let _ = crate::file_safety::take_shared_files();
+    settings
 }

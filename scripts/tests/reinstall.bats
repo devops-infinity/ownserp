@@ -10,7 +10,7 @@ setup() {
 	RI_ROOT="$(cd "$BATS_TEST_TMPDIR" && pwd -P)/ri"
 	export RI_ROOT
 	mkdir -p "$RI_ROOT/scripts/tasks"
-	cp "$REPO/scripts/tasks/lib.sh" "$REPO/scripts/tasks/reinstall.sh" "$RI_ROOT/scripts/tasks/"
+	cp "$REPO/scripts/tasks/lib.sh" "$REPO/scripts/tasks/install-lib.sh" "$REPO/scripts/tasks/reinstall.sh" "$RI_ROOT/scripts/tasks/"
 	printf '#!/bin/sh\necho "verify" >>"$CALL_LOG"\n' >"$RI_ROOT/scripts/tasks/verify.sh"
 	chmod +x "$RI_ROOT/scripts/tasks/verify.sh"
 	printf '[[package]]\nname = "serde"\nversion = "1.0.0"\n' >"$RI_ROOT/Cargo.lock"
@@ -270,6 +270,7 @@ fake_tree() {
 	[ "$status" -eq 0 ]
 	[ -x "$custom/debug/ownserp" ]
 	[ -x "$install/ownserp" ]
+	[[ "$output" == *"no running server uses an old ownserp"* ]]
 }
 
 @test "reinstall takes a relative install directory from the folder it was run in" {

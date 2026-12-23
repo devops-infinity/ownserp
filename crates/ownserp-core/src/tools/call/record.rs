@@ -2,20 +2,19 @@ use std::time::Instant;
 
 use hmac::{Hmac, KeyInit, Mac};
 use rmcp::model::{CallToolResult, ContentBlock};
-use secrecy::ExposeSecret;
 use serde::Serialize;
-use serde_json::{Map, Value};
+use serde_json::Value;
 use sha2::Sha256;
 
 use super::ToolContext;
-use crate::caller_policy::{self, CallerCaps};
+use crate::caller_policy;
 use crate::cost::{usd_for_call, usd_for_credits};
-use crate::error::{BudgetCause, Error, Result, budget_refused, json};
+use crate::error::{Error, Result, json};
 use crate::ledger::{CallRecord, CallStatus, Reservation};
 use crate::projection::{self, MAX_RESULT_BYTES};
-use crate::response::{CostInfo, Note};
-use crate::tools::specs::USAGE_TOOL;
+use crate::response::{CostInfo, Note, note_clauses};
 use crate::types::TextMode;
+use crate::work_states;
 
 const NOTE_FIT_ROUNDS: usize = 3;
 const NOTES_KEY_BYTES: usize = ",\"notes\":".len();
@@ -149,10 +148,6 @@ fn notes_bytes(notes: &[Note]) -> Result<usize> {
     Ok(measure(&shaped(notes)?)?.saturating_add(NOTES_KEY_BYTES))
 }
 
-pub(super) fn no_notes(_: &Value) -> Vec<Note> {
-    Vec::new()
-}
-
 pub(super) fn answer_clipped(delivered: &Value) -> bool {
     delivered.get("truncated").and_then(Value::as_bool) == Some(true)
 }
@@ -160,19 +155,19 @@ pub(super) fn answer_clipped(delivered: &Value) -> bool {
 pub(super) async fn finish_free(
     context: &ToolContext,
     attempt: &Attempt<'_>,
-    hold: Option<Reservation>,
     response_bytes: u64,
     payload: Payload,
+    notes: Vec<Note>,
     summary: impl FnOnce(&Value) -> String,
 ) -> Result<CallToolResult> {
-    append_call_or_log(context, attempt.success(Some(0), response_bytes), hold).await;
+    append_call_or_log(context, attempt.success(Some(0), response_bytes), None).await;
     let cost = cost_info(context, 0, None);
     deliver(
         payload,
         &cost,
         TextMode::Summary,
-        no_notes,
-        |delivered, _| summary(delivered),
+        |_| notes.clone(),
+        |delivered, notes| summary(delivered) + &note_clauses(notes),
     )
 }
 
@@ -190,6 +185,7 @@ pub(super) fn placeholder_cost() -> CostInfo {
         session_usd: None,
         cache_hit: None,
         cached_age_secs: None,
+        is_estimate: None,
     }
 }
 
@@ -210,112 +206,39 @@ pub(super) fn cost_info(context: &ToolContext, credits: u32, cache_age: Option<u
         ),
         cache_hit: cache_age.map(|_| true),
         cached_age_secs: cache_age,
+        is_estimate: None,
     }
 }
 
-pub(super) async fn reserve_budget(
-    context: &ToolContext,
-    credits: u32,
-) -> Result<Option<Reservation>> {
-    reserve_budget_at(context, credits, credits).await
-}
-
-pub(super) async fn reserve_budget_at(
-    context: &ToolContext,
-    credits: u32,
-    usual: u32,
-) -> Result<Option<Reservation>> {
-    if let Some(ceiling) = context.settings.per_call_credit_ceiling()
-        && credits > ceiling
-    {
-        return Err(ceiling_refusal(credits, usual, ceiling));
-    }
-    let budget = context.settings.session_budget_credits();
-    let caps = caller_policy::scoped_caps();
-    let is_enforced = budget.is_some() || caps.as_ref().is_some_and(CallerCaps::limits_spend);
+/// Holds the credits of a call in flight; a claim that cannot be written never stops the call.
+pub(super) async fn reserve_credits(context: &ToolContext, credits: u32) -> Option<Reservation> {
     let ledger = context.ledger.clone();
+    let caller = caller_policy::scoped_caller();
+    let note_request = work_states::note_paid_request();
     let reserved = tokio::task::spawn_blocking(move || {
-        ledger.reserve_for(crate::Credits::from(credits), budget, caps.as_ref())
+        if let Some(note_request) = note_request {
+            note_request(credits);
+        }
+        ledger.reserve_for(crate::Credits::from(credits), caller.as_deref())
     })
     .await
-    .map_err(|error| Error::Ledger(error.to_string()))?;
-    let error = match reserved {
-        Ok(reservation) => return Ok(Some(reservation)),
-        Err(error) => error,
-    };
-    if is_enforced || is_limit_refusal(&error) || budget_elsewhere(context).await {
-        caller_policy::scoped_note_refusal(&error);
-        return Err(error);
-    }
-    tracing::warn!(%error, "no claim was published for a paid call; with no budget or caller cap to check the call still runs");
-    Ok(None)
-}
-
-async fn budget_elsewhere(context: &ToolContext) -> bool {
-    let ledger = context.ledger.clone();
-    tokio::task::spawn_blocking(move || ledger.budget_view(None))
-        .await
-        .is_ok_and(|view| view.is_ok_and(|view| view.budget.is_some()))
-}
-
-fn is_limit_refusal(error: &Error) -> bool {
-    matches!(
-        error,
-        Error::BudgetRefused { .. } | Error::CallerRateLimited { .. }
-    )
-}
-
-pub(super) async fn check_caller_day(
-    context: &ToolContext,
-    tool: &str,
-    arguments: Option<&Map<String, Value>>,
-) -> Result<()> {
-    let Some(caps) = caller_policy::scoped_caps().filter(CallerCaps::counts_day) else {
-        return Ok(());
-    };
-    if tool == USAGE_TOOL {
-        return Ok(());
-    }
-    let hold = caller_policy::scoped_hold(tool, arguments);
-    let ledger = context.ledger.clone();
-    let caller = caps.name.clone();
-    let usage = tokio::task::spawn_blocking(move || ledger.caller_use(&caller))
-        .await
-        .map_err(|error| Error::Ledger(error.to_string()))??;
-    match caps.refusal(&usage, hold) {
-        Some(refusal) => {
-            caller_policy::scoped_note_refusal(&refusal);
-            Err(refusal)
-        }
-        None => Ok(()),
-    }
-}
-
-pub(super) async fn hold_caller_call(context: &ToolContext) -> Result<Option<Reservation>> {
-    let Some(caps) = caller_policy::scoped_caps().filter(CallerCaps::counts_day) else {
-        return Ok(None);
-    };
-    let ledger = context.ledger.clone();
-    let held = tokio::task::spawn_blocking(move || ledger.hold_call(&caps))
-        .await
-        .map_err(|error| Error::Ledger(error.to_string()))?;
-    match held {
-        Ok(reservation) => Ok(Some(reservation)),
+    .unwrap_or_else(|error| Err(Error::Ledger(error.to_string())));
+    match reserved {
+        Ok(reservation) => Some(reservation),
         Err(error) => {
-            caller_policy::scoped_note_refusal(&error);
-            Err(error)
+            tracing::warn!(%error, "no claim was published for a paid call; the call still runs");
+            None
         }
     }
 }
 
-fn ceiling_refusal(credits: u32, usual: u32, ceiling: u32) -> Error {
-    let mut detail = format!("{credits} credits is above the per-call ceiling of {ceiling}");
-    if usual < credits {
-        detail.push_str(&format!(
-            "; the call is checked at its worst price of {credits} credits, and it usually costs {usual}"
-        ));
+fn note_known_cost(call_record: &CallRecord) {
+    if let Some(billed) = call_record
+        .credits_actual
+        .filter(|_| !call_record.cache_hit)
+    {
+        work_states::note_billed(call_record.credits_estimated, billed);
     }
-    budget_refused(BudgetCause::Ceiling, &detail)
 }
 
 async fn append_call_record(
@@ -330,6 +253,7 @@ async fn append_call_record(
         status = %call_record.status,
         "tool call"
     );
+    note_known_cost(&call_record);
     let pending = context.ledger.pending_row(call_record, reservation);
     tokio::task::spawn_blocking(move || pending.write())
         .await
@@ -352,22 +276,10 @@ pub(super) async fn recorded<T>(
     attempt: &Attempt<'_>,
     outcome: Result<T>,
 ) -> Result<T> {
-    recorded_holding(context, attempt, &mut None, outcome).await
-}
-
-pub(super) async fn recorded_holding<T>(
-    context: &ToolContext,
-    attempt: &Attempt<'_>,
-    hold: &mut Option<Reservation>,
-    outcome: Result<T>,
-) -> Result<T> {
-    match outcome {
-        Ok(value) => Ok(value),
-        Err(error) => {
-            write_failure(context, attempt, &error, hold.take()).await;
-            Err(error)
-        }
+    if let Err(error) = &outcome {
+        append_failure(context, attempt, error).await;
     }
+    outcome
 }
 
 pub(super) async fn kept_or_recorded<T>(
@@ -390,18 +302,9 @@ pub(super) async fn kept_or_recorded<T>(
 }
 
 pub(super) async fn append_failure(context: &ToolContext, attempt: &Attempt<'_>, error: &Error) {
-    write_failure(context, attempt, error, None).await;
-}
-
-async fn write_failure(
-    context: &ToolContext,
-    attempt: &Attempt<'_>,
-    error: &Error,
-    reservation: Option<Reservation>,
-) {
-    let pending = context
-        .ledger
-        .pending_row(attempt.failure(error), reservation);
+    let call_record = attempt.failure(error);
+    note_known_cost(&call_record);
+    let pending = context.ledger.pending_row(call_record, None);
     match tokio::task::spawn_blocking(move || pending.write()).await {
         Ok(Ok(_)) => {}
         Ok(Err(ledger_error)) => {
@@ -415,7 +318,9 @@ async fn write_failure(
 
 pub(super) fn args_hash(context: &ToolContext, body: &Value) -> Result<String> {
     let bytes = serde_json::to_vec(body).map_err(json("hashing the call arguments"))?;
-    let mut mac = Hmac::<Sha256>::new_from_slice(context.hash_key.expose_secret())
+    let mut mac = context
+        .hash_key
+        .with_key(|key| Hmac::<Sha256>::new_from_slice(key))
         .map_err(|error| Error::Config(format!("the arguments key is unusable: {error}")))?;
     mac.update(&bytes);
     Ok(hex::encode(mac.finalize().into_bytes()))
@@ -439,54 +344,37 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_paid_call_holds_a_claim_even_without_a_session_budget() {
-        let (context, _scratch) = tool_context("record-claim-no-budget", "");
-        let reservation = reserve_budget(&context, 3).await.expect("reservation");
-        assert!(reservation.is_some(), "a crash mid-call must leave a claim");
-        assert_eq!(context.ledger.pending(), 3);
-        drop(reservation);
-        assert_eq!(context.ledger.pending(), 0);
-    }
-
-    fn block_reservation_writes(context: &ToolContext) {
-        let ledger = context.ledger.path();
-        let stem = ledger
-            .file_stem()
-            .and_then(|stem| stem.to_str())
-            .expect("ledger stem");
-        let temp = ledger.with_file_name(format!("{stem}.reservations.jsonl.tmp"));
-        std::fs::create_dir(temp).expect("a folder where the claim copy goes");
+    async fn a_paid_call_holds_a_claim_with_or_without_a_number_it_passes() {
+        for profile in [
+            "",
+            "session_budget_credits = 1\nper_call_credit_ceiling = 1\n",
+        ] {
+            let (context, _scratch) = tool_context("record-claim", profile);
+            let reservation = reserve_credits(&context, 3).await;
+            assert!(reservation.is_some(), "a crash mid-call must leave a claim");
+            assert_eq!(context.ledger.pending(), 3);
+            drop(reservation);
+            assert_eq!(context.ledger.pending(), 0);
+        }
     }
 
     #[tokio::test]
-    async fn a_ledger_fault_refuses_an_unbudgeted_call_while_another_process_has_a_budget() {
-        let scratch = ScratchDir::new("record-fault-budget-elsewhere");
-        std::fs::write(scratch.profile(), "session_budget_credits = 10\n").expect("profile");
-        let budgeted = ToolContext::new(settings_in(&scratch, &[], |overrides| overrides))
-            .expect("budgeted process");
-        std::fs::write(scratch.profile(), "").expect("profile");
-        let unbudgeted = ToolContext::new(settings_in(&scratch, &[], |overrides| overrides))
-            .expect("unbudgeted process on the same ledger");
-        let _held = reserve_budget(&budgeted, 2).await.expect("2 of 10");
-        block_reservation_writes(&unbudgeted);
-        let refused = reserve_budget(&unbudgeted, 1)
-            .await
-            .expect_err("the budget of 10 elsewhere cannot be checked");
-        assert_eq!(refused.code(), "ownserp.ledger_fault");
-        assert_eq!(unbudgeted.ledger.pending(), 0);
-
-        let (alone, _alone_scratch) = tool_context("record-fault-no-budget", "");
-        block_reservation_writes(&alone);
-        let unclaimed = reserve_budget(&alone, 1)
-            .await
-            .expect("no budget anywhere, so the call runs");
-        assert!(unclaimed.is_none());
+    async fn a_claim_that_cannot_be_written_never_stops_a_call() {
+        let (context, _scratch) =
+            tool_context("record-claim-fault", "session_budget_credits = 10\n");
+        let ledger = context.ledger.path();
+        let temp = ledger.with_file_name("calls.reservations.jsonl.tmp");
+        std::fs::create_dir(temp).expect("a folder where the claim copy goes");
+        for _ in 0..2 {
+            assert!(reserve_credits(&context, 1).await.is_none());
+            assert_eq!(context.ledger.pending(), 0);
+        }
     }
 
     #[tokio::test]
     async fn a_shaping_failure_after_a_paid_call_still_records_the_call() {
-        let (context, _scratch) = tool_context("record-shaping", "session_budget_credits = 10\n");
-        let mut reservation = reserve_budget(&context, 3).await.expect("reservation");
+        let (context, _scratch) = tool_context("record-shaping", "");
+        let mut reservation = reserve_credits(&context, 3).await;
         assert_eq!(context.ledger.pending(), 3);
         let attempt = Attempt::new("search", "/search", "0", 3);
         let shaping: Result<Payload> = Err(Error::Projection("shape".to_owned()));
@@ -567,142 +455,18 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_scoped_caller_marks_its_rows_and_its_day_holds_across_processes() {
-        let scratch = ScratchDir::new("record-caller-day");
-        crate::caller_policy::write_policy(
-            &scratch,
-            r#"{"callers": {"alpha": {"creditsPerDay": 3}}}"#,
-        );
-        let store = scratch.join("tokens.json");
-        let pairs = [
-            (
-                "OWNSERP_BEARER_TOKENS",
-                "alpha:alpha-token-0918273645akblcmdneofpgqhr",
-            ),
-            ("OWNSERP_TOKEN_STORE", store.to_str().expect("utf-8 path")),
-        ];
-        let settings = settings_in(&scratch, &pairs, |overrides| overrides);
-        let policy = std::sync::Arc::new(
-            crate::caller_policy::CallerPolicy::load(&settings).expect("policy"),
-        );
-        let first = ToolContext::new(settings.clone()).expect("context");
-        let second = ToolContext::new(settings).expect("another process on the same ledger");
+    async fn a_scoped_caller_marks_its_holds_and_its_rows() {
+        let (context, _scratch) = tool_context("record-caller", "");
+        let policy = std::sync::Arc::new(crate::caller_policy::CallerPolicy::default());
         caller_policy::acting_for(&policy, Some("alpha"), async {
-            let held = reserve_budget(&first, 2).await.expect("2 of 3");
+            let held = reserve_credits(&context, 2).await;
             let attempt = Attempt::new("search", "/search", "0", 2);
-            append_call_or_log(&first, attempt.success(Some(2), 0), held).await;
-            let refused = reserve_budget(&second, 2)
-                .await
-                .expect_err("2 spent and 2 more pass creditsPerDay 3");
-            assert_eq!(refused.code(), "ownserp.caller_rate_limited");
-            let early = check_caller_day(&second, "maps", None)
-                .await
-                .expect_err("maps reserves 3, more than the 1 credit left");
-            assert!(early.to_string().contains("creditsPerDay 3"), "{early}");
-            check_caller_day(&second, "search", None)
-                .await
-                .expect("one credit is left for a search");
+            append_call_or_log(&context, attempt.success(Some(2), 0), held).await;
         })
         .await;
-        let ledger = std::fs::read_to_string(first.ledger.path()).expect("ledger");
-        assert!(ledger.contains(r#""caller":"alpha""#), "{ledger}");
-        check_caller_day(&second, "maps", None)
-            .await
-            .expect("stdio has no caller, so no day cap applies");
-        let stdio = reserve_budget(&second, 2).await.expect("stdio reserves");
-        assert!(stdio.is_some());
-    }
-
-    #[tokio::test]
-    async fn a_caller_with_no_calls_left_can_still_read_its_usage() {
-        let scratch = ScratchDir::new("record-usage-day");
-        crate::caller_policy::write_policy(
-            &scratch,
-            r#"{"callers": {"alpha": {"callsPerDay": 1}}}"#,
+        assert_eq!(
+            crate::ledger::testing::day_of(&context.ledger, "alpha"),
+            (1, 2)
         );
-        let store = scratch.join("tokens.json");
-        let pairs = [
-            (
-                "OWNSERP_BEARER_TOKENS",
-                "alpha:alpha-token-0918273645akblcmdneofpgqhr",
-            ),
-            ("OWNSERP_TOKEN_STORE", store.to_str().expect("utf-8 path")),
-        ];
-        let settings = settings_in(&scratch, &pairs, |overrides| overrides);
-        let policy = std::sync::Arc::new(
-            crate::caller_policy::CallerPolicy::load(&settings).expect("policy"),
-        );
-        let context = ToolContext::new(settings).expect("context");
-        caller_policy::acting_for(&policy, Some("alpha"), async {
-            let attempt = Attempt::new("search", "/search", "0", 1);
-            append_call_or_log(&context, attempt.success(Some(1), 0), None).await;
-            check_caller_day(&context, "status", None)
-                .await
-                .expect_err("the one call of the day is used");
-            check_caller_day(&context, "usage", None)
-                .await
-                .expect("usage says when the next call is free");
-        })
-        .await;
-    }
-
-    #[tokio::test]
-    async fn a_free_call_of_a_day_capped_caller_holds_its_call_until_its_row_is_written() {
-        let scratch = ScratchDir::new("record-free-hold");
-        crate::caller_policy::write_policy(
-            &scratch,
-            r#"{"callers": {"alpha": {"callsPerDay": 1}}}"#,
-        );
-        let store = scratch.join("tokens.json");
-        let pairs = [
-            (
-                "OWNSERP_BEARER_TOKENS",
-                "alpha:alpha-token-0918273645akblcmdneofpgqhr",
-            ),
-            ("OWNSERP_TOKEN_STORE", store.to_str().expect("utf-8 path")),
-        ];
-        let settings = settings_in(&scratch, &pairs, |overrides| overrides);
-        let policy = std::sync::Arc::new(
-            crate::caller_policy::CallerPolicy::load(&settings).expect("policy"),
-        );
-        let first = ToolContext::new(settings.clone()).expect("context");
-        let second = ToolContext::new(settings).expect("another process on the same ledger");
-        caller_policy::acting_for(&policy, Some("alpha"), async {
-            let hold = hold_caller_call(&first)
-                .await
-                .expect("the one call of the day")
-                .expect("a day-capped caller takes a hold");
-            let refused = hold_caller_call(&second)
-                .await
-                .expect_err("the held call fills callsPerDay 1");
-            assert_eq!(refused.code(), "ownserp.caller_rate_limited");
-            assert!(refused.retry_after_secs().is_some());
-            let attempt = Attempt::new("status", "/health", "0", 0);
-            let payload = Payload::measured(serde_json::json!({})).expect("payload");
-            finish_free(&first, &attempt, Some(hold), 0, payload, |_| String::new())
-                .await
-                .expect("delivered");
-            let usage = second.ledger.caller_use("alpha").expect("usage");
-            assert_eq!((usage.day_calls(), usage.held.calls), (1, 0));
-        })
-        .await;
-        let stdio = hold_caller_call(&second)
-            .await
-            .expect("stdio has no caller");
-        assert!(stdio.is_none(), "stdio takes no hold");
-    }
-
-    #[tokio::test]
-    async fn a_ceiling_refusal_names_the_usual_price_of_a_reserved_call() {
-        let (context, _scratch) = tool_context("record-ceiling", "per_call_credit_ceiling = 5\n");
-        let error = reserve_budget_at(&context, 10, 2)
-            .await
-            .expect_err("10 is above 5");
-        let message = error.to_string();
-        assert!(message.contains("per-call ceiling: "), "{message}");
-        assert!(message.contains("usually costs 2"), "{message}");
-        assert!(error.remedy().contains("a scrape reserves 10 credits"));
-        let plain = reserve_budget(&context, 6).await.expect_err("6 is above 5");
-        assert!(!plain.to_string().contains("usually costs"), "{plain}");
     }
 }

@@ -42,6 +42,9 @@ pub(crate) fn init_tracing(fallback: &str) {
 pub(crate) fn install_panic_hook() {
     let previous = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |panic_details| {
+        if let Some(place) = panic_details.location() {
+            ownserp_core::note_panic(place.file(), place.line());
+        }
         let has_backtrace = backtrace_requested();
         if LOG_FORMAT.get() == Some(&LogFormat::Json) {
             let backtrace =

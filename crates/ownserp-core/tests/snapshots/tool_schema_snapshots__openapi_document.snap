@@ -111,7 +111,7 @@ expression: document
           },
           "429": {
             "$ref": "#/components/responses/RetryableProblem",
-            "description": "Budget refused (ownserp.budget_refused); Rate limited (ownserp.rate_limited); Caller rate limited (ownserp.caller_rate_limited); Too many failed authentication attempts (ownserp.auth_rate_limited); Update check rate limited (ownserp.update_rate_limited). The call failed. The body is an RFC 9457 problem document with the ownserp error code, message, and remedy."
+            "description": "Rate limited (ownserp.rate_limited); Too many failed authentication attempts (ownserp.auth_rate_limited); Update check rate limited (ownserp.update_rate_limited). The call failed. The body is an RFC 9457 problem document with the ownserp error code, message, and remedy."
           },
           "500": {
             "$ref": "#/components/responses/Problem",
@@ -221,7 +221,7 @@ expression: document
           },
           "429": {
             "$ref": "#/components/responses/RetryableProblem",
-            "description": "Budget refused (ownserp.budget_refused); Rate limited (ownserp.rate_limited); Caller rate limited (ownserp.caller_rate_limited); Too many failed authentication attempts (ownserp.auth_rate_limited); Update check rate limited (ownserp.update_rate_limited). The call failed. The body is an RFC 9457 problem document with the ownserp error code, message, and remedy."
+            "description": "Rate limited (ownserp.rate_limited); Too many failed authentication attempts (ownserp.auth_rate_limited); Update check rate limited (ownserp.update_rate_limited). The call failed. The body is an RFC 9457 problem document with the ownserp error code, message, and remedy."
           },
           "500": {
             "$ref": "#/components/responses/Problem",
@@ -332,7 +332,7 @@ expression: document
           },
           "429": {
             "$ref": "#/components/responses/RetryableProblem",
-            "description": "Budget refused (ownserp.budget_refused); Rate limited (ownserp.rate_limited); Caller rate limited (ownserp.caller_rate_limited); Too many failed authentication attempts (ownserp.auth_rate_limited); Update check rate limited (ownserp.update_rate_limited). The call failed. The body is an RFC 9457 problem document with the ownserp error code, message, and remedy."
+            "description": "Rate limited (ownserp.rate_limited); Too many failed authentication attempts (ownserp.auth_rate_limited); Update check rate limited (ownserp.update_rate_limited). The call failed. The body is an RFC 9457 problem document with the ownserp error code, message, and remedy."
           },
           "500": {
             "$ref": "#/components/responses/Problem",
@@ -443,7 +443,7 @@ expression: document
           },
           "429": {
             "$ref": "#/components/responses/RetryableProblem",
-            "description": "Budget refused (ownserp.budget_refused); Rate limited (ownserp.rate_limited); Caller rate limited (ownserp.caller_rate_limited); Too many failed authentication attempts (ownserp.auth_rate_limited); Update check rate limited (ownserp.update_rate_limited). The call failed. The body is an RFC 9457 problem document with the ownserp error code, message, and remedy."
+            "description": "Rate limited (ownserp.rate_limited); Too many failed authentication attempts (ownserp.auth_rate_limited); Update check rate limited (ownserp.update_rate_limited). The call failed. The body is an RFC 9457 problem document with the ownserp error code, message, and remedy."
           },
           "500": {
             "$ref": "#/components/responses/Problem",
@@ -554,7 +554,7 @@ expression: document
           },
           "429": {
             "$ref": "#/components/responses/RetryableProblem",
-            "description": "Budget refused (ownserp.budget_refused); Rate limited (ownserp.rate_limited); Caller rate limited (ownserp.caller_rate_limited); Too many failed authentication attempts (ownserp.auth_rate_limited); Update check rate limited (ownserp.update_rate_limited). The call failed. The body is an RFC 9457 problem document with the ownserp error code, message, and remedy."
+            "description": "Rate limited (ownserp.rate_limited); Too many failed authentication attempts (ownserp.auth_rate_limited); Update check rate limited (ownserp.update_rate_limited). The call failed. The body is an RFC 9457 problem document with the ownserp error code, message, and remedy."
           },
           "500": {
             "$ref": "#/components/responses/Problem",
@@ -664,7 +664,7 @@ expression: document
           },
           "429": {
             "$ref": "#/components/responses/RetryableProblem",
-            "description": "Budget refused (ownserp.budget_refused); Rate limited (ownserp.rate_limited); Caller rate limited (ownserp.caller_rate_limited); Too many failed authentication attempts (ownserp.auth_rate_limited); Update check rate limited (ownserp.update_rate_limited). The call failed. The body is an RFC 9457 problem document with the ownserp error code, message, and remedy."
+            "description": "Rate limited (ownserp.rate_limited); Too many failed authentication attempts (ownserp.auth_rate_limited); Update check rate limited (ownserp.update_rate_limited). The call failed. The body is an RFC 9457 problem document with the ownserp error code, message, and remedy."
           },
           "500": {
             "$ref": "#/components/responses/Problem",
@@ -774,7 +774,7 @@ expression: document
           },
           "429": {
             "$ref": "#/components/responses/RetryableProblem",
-            "description": "Budget refused (ownserp.budget_refused); Rate limited (ownserp.rate_limited); Caller rate limited (ownserp.caller_rate_limited); Too many failed authentication attempts (ownserp.auth_rate_limited); Update check rate limited (ownserp.update_rate_limited). The call failed. The body is an RFC 9457 problem document with the ownserp error code, message, and remedy."
+            "description": "Rate limited (ownserp.rate_limited); Too many failed authentication attempts (ownserp.auth_rate_limited); Update check rate limited (ownserp.update_rate_limited). The call failed. The body is an RFC 9457 problem document with the ownserp error code, message, and remedy."
           },
           "500": {
             "$ref": "#/components/responses/Problem",
@@ -885,7 +885,7 @@ expression: document
           },
           "429": {
             "$ref": "#/components/responses/RetryableProblem",
-            "description": "Budget refused (ownserp.budget_refused); Rate limited (ownserp.rate_limited); Caller rate limited (ownserp.caller_rate_limited); Too many failed authentication attempts (ownserp.auth_rate_limited); Update check rate limited (ownserp.update_rate_limited). The call failed. The body is an RFC 9457 problem document with the ownserp error code, message, and remedy."
+            "description": "Rate limited (ownserp.rate_limited); Too many failed authentication attempts (ownserp.auth_rate_limited); Update check rate limited (ownserp.update_rate_limited). The call failed. The body is an RFC 9457 problem document with the ownserp error code, message, and remedy."
           },
           "500": {
             "$ref": "#/components/responses/Problem",
@@ -995,7 +995,7 @@ expression: document
           },
           "429": {
             "$ref": "#/components/responses/RetryableProblem",
-            "description": "Budget refused (ownserp.budget_refused); Rate limited (ownserp.rate_limited); Caller rate limited (ownserp.caller_rate_limited); Too many failed authentication attempts (ownserp.auth_rate_limited); Update check rate limited (ownserp.update_rate_limited). The call failed. The body is an RFC 9457 problem document with the ownserp error code, message, and remedy."
+            "description": "Rate limited (ownserp.rate_limited); Too many failed authentication attempts (ownserp.auth_rate_limited); Update check rate limited (ownserp.update_rate_limited). The call failed. The body is an RFC 9457 problem document with the ownserp error code, message, and remedy."
           },
           "500": {
             "$ref": "#/components/responses/Problem",
@@ -1020,7 +1020,7 @@ expression: document
       "post": {
         "operationId": "autocomplete",
         "summary": "Google autocomplete",
-        "description": "Query suggestions for a partial phrase, with gl and hl as the only search filters. Use it to widen or correct a query before a paid search. Batch is not supported. Costs 1 credit.",
+        "description": "Query suggestions for a partial phrase, with gl and hl as the only search filters. A repeated phrase is answered from the cache; tbs all asks for a live answer. Use it to widen or correct a query before a paid search. Batch is not supported. Costs 1 credit.",
         "tags": [
           "tools"
         ],
@@ -1105,7 +1105,7 @@ expression: document
           },
           "429": {
             "$ref": "#/components/responses/RetryableProblem",
-            "description": "Budget refused (ownserp.budget_refused); Rate limited (ownserp.rate_limited); Caller rate limited (ownserp.caller_rate_limited); Too many failed authentication attempts (ownserp.auth_rate_limited); Update check rate limited (ownserp.update_rate_limited). The call failed. The body is an RFC 9457 problem document with the ownserp error code, message, and remedy."
+            "description": "Rate limited (ownserp.rate_limited); Too many failed authentication attempts (ownserp.auth_rate_limited); Update check rate limited (ownserp.update_rate_limited). The call failed. The body is an RFC 9457 problem document with the ownserp error code, message, and remedy."
           },
           "500": {
             "$ref": "#/components/responses/Problem",
@@ -1215,7 +1215,7 @@ expression: document
           },
           "429": {
             "$ref": "#/components/responses/RetryableProblem",
-            "description": "Budget refused (ownserp.budget_refused); Rate limited (ownserp.rate_limited); Caller rate limited (ownserp.caller_rate_limited); Too many failed authentication attempts (ownserp.auth_rate_limited); Update check rate limited (ownserp.update_rate_limited). The call failed. The body is an RFC 9457 problem document with the ownserp error code, message, and remedy."
+            "description": "Rate limited (ownserp.rate_limited); Too many failed authentication attempts (ownserp.auth_rate_limited); Update check rate limited (ownserp.update_rate_limited). The call failed. The body is an RFC 9457 problem document with the ownserp error code, message, and remedy."
           },
           "500": {
             "$ref": "#/components/responses/Problem",
@@ -1325,7 +1325,7 @@ expression: document
           },
           "429": {
             "$ref": "#/components/responses/RetryableProblem",
-            "description": "Budget refused (ownserp.budget_refused); Rate limited (ownserp.rate_limited); Caller rate limited (ownserp.caller_rate_limited); Too many failed authentication attempts (ownserp.auth_rate_limited); Update check rate limited (ownserp.update_rate_limited). The call failed. The body is an RFC 9457 problem document with the ownserp error code, message, and remedy."
+            "description": "Rate limited (ownserp.rate_limited); Too many failed authentication attempts (ownserp.auth_rate_limited); Update check rate limited (ownserp.update_rate_limited). The call failed. The body is an RFC 9457 problem document with the ownserp error code, message, and remedy."
           },
           "500": {
             "$ref": "#/components/responses/Problem",
@@ -1350,7 +1350,7 @@ expression: document
       "post": {
         "operationId": "scrape",
         "summary": "Extract page content",
-        "description": "Extract readable content from one public page as Markdown, plus text when it differs from the Markdown, optionally with images, links, and videos. Use it after a search returns a URL worth reading. Costs 2, 6, or 10 credits by page difficulty, while the response reports the actual figure. The session budget reserves 10 credits before the call.",
+        "description": "Extract readable content from one public page as Markdown, plus text when it differs from the Markdown, optionally with images, links, and videos. Use it after a search returns a URL worth reading. Costs 2, 6, or 10 credits by page difficulty, while the response reports the actual figure.",
         "tags": [
           "tools"
         ],
@@ -1436,7 +1436,7 @@ expression: document
           },
           "429": {
             "$ref": "#/components/responses/RetryableProblem",
-            "description": "Budget refused (ownserp.budget_refused); Rate limited (ownserp.rate_limited); Caller rate limited (ownserp.caller_rate_limited); Too many failed authentication attempts (ownserp.auth_rate_limited); Update check rate limited (ownserp.update_rate_limited). The call failed. The body is an RFC 9457 problem document with the ownserp error code, message, and remedy."
+            "description": "Rate limited (ownserp.rate_limited); Too many failed authentication attempts (ownserp.auth_rate_limited); Update check rate limited (ownserp.update_rate_limited). The call failed. The body is an RFC 9457 problem document with the ownserp error code, message, and remedy."
           },
           "500": {
             "$ref": "#/components/responses/Problem",
@@ -1547,7 +1547,7 @@ expression: document
           },
           "429": {
             "$ref": "#/components/responses/RetryableProblem",
-            "description": "Budget refused (ownserp.budget_refused); Rate limited (ownserp.rate_limited); Caller rate limited (ownserp.caller_rate_limited); Too many failed authentication attempts (ownserp.auth_rate_limited); Update check rate limited (ownserp.update_rate_limited). The call failed. The body is an RFC 9457 problem document with the ownserp error code, message, and remedy."
+            "description": "Rate limited (ownserp.rate_limited); Too many failed authentication attempts (ownserp.auth_rate_limited); Update check rate limited (ownserp.update_rate_limited). The call failed. The body is an RFC 9457 problem document with the ownserp error code, message, and remedy."
           },
           "500": {
             "$ref": "#/components/responses/Problem",
@@ -1663,7 +1663,7 @@ expression: document
           },
           "429": {
             "$ref": "#/components/responses/RetryableProblem",
-            "description": "Budget refused (ownserp.budget_refused); Rate limited (ownserp.rate_limited); Caller rate limited (ownserp.caller_rate_limited); Too many failed authentication attempts (ownserp.auth_rate_limited); Update check rate limited (ownserp.update_rate_limited). The call failed. The body is an RFC 9457 problem document with the ownserp error code, message, and remedy."
+            "description": "Rate limited (ownserp.rate_limited); Too many failed authentication attempts (ownserp.auth_rate_limited); Update check rate limited (ownserp.update_rate_limited). The call failed. The body is an RFC 9457 problem document with the ownserp error code, message, and remedy."
           },
           "500": {
             "$ref": "#/components/responses/Problem",
@@ -1775,7 +1775,7 @@ expression: document
           },
           "429": {
             "$ref": "#/components/responses/RetryableProblem",
-            "description": "Budget refused (ownserp.budget_refused); Rate limited (ownserp.rate_limited); Caller rate limited (ownserp.caller_rate_limited); Too many failed authentication attempts (ownserp.auth_rate_limited); Update check rate limited (ownserp.update_rate_limited). The call failed. The body is an RFC 9457 problem document with the ownserp error code, message, and remedy."
+            "description": "Rate limited (ownserp.rate_limited); Too many failed authentication attempts (ownserp.auth_rate_limited); Update check rate limited (ownserp.update_rate_limited). The call failed. The body is an RFC 9457 problem document with the ownserp error code, message, and remedy."
           },
           "500": {
             "$ref": "#/components/responses/Problem",
@@ -1876,7 +1876,7 @@ expression: document
           },
           "429": {
             "$ref": "#/components/responses/RetryableProblem",
-            "description": "Budget refused (ownserp.budget_refused); Rate limited (ownserp.rate_limited); Caller rate limited (ownserp.caller_rate_limited); Too many failed authentication attempts (ownserp.auth_rate_limited); Update check rate limited (ownserp.update_rate_limited). The call failed. The body is an RFC 9457 problem document with the ownserp error code, message, and remedy."
+            "description": "Rate limited (ownserp.rate_limited); Too many failed authentication attempts (ownserp.auth_rate_limited); Update check rate limited (ownserp.update_rate_limited). The call failed. The body is an RFC 9457 problem document with the ownserp error code, message, and remedy."
           },
           "500": {
             "$ref": "#/components/responses/Problem",
@@ -1901,7 +1901,7 @@ expression: document
       "post": {
         "operationId": "research",
         "summary": "Research a question",
-        "description": "Answer one question in a bounded run: it searches 1 to 3 angles picked from the question words and the effort, or up to 4 named in angles, merges the results by URL, reads the best pages through scrape at most 2 per host, and returns numbered sources with the passages that match the question, a verdict of empty, thin, or sufficient with its reasons, and up to 3 next calls. Every search and page read is reserved, sent, and recorded on its own, and a budget refusal stops the run with what it gathered. Set isPlanOnly to see the plan and its credit estimate without spending. Costs the sum of its sub-calls: 1 credit per search angle and 2, 6, or 10 credits per page read, each read reserving 10 credits before it is sent; isPlanOnly costs nothing.",
+        "description": "Answer one question in a bounded run: it searches 1 to 3 angles picked from the question words and the effort, or up to 4 named in angles, merges the results by URL, reads the best pages through scrape at most 2 per host, and returns numbered sources with the passages that match the question, a verdict of empty, thin, or sufficient with its reasons, and up to 3 next calls. Every search and page read is sent and recorded on its own, and a run that reaches its deadline returns what it gathered. Set isPlanOnly to see the plan and its credit estimate without spending. Costs the sum of its sub-calls: 1 credit per search angle and 2, 6, or 10 credits per page read; isPlanOnly costs nothing.",
         "tags": [
           "tools"
         ],
@@ -1987,7 +1987,7 @@ expression: document
           },
           "429": {
             "$ref": "#/components/responses/RetryableProblem",
-            "description": "Budget refused (ownserp.budget_refused); Rate limited (ownserp.rate_limited); Caller rate limited (ownserp.caller_rate_limited); Too many failed authentication attempts (ownserp.auth_rate_limited); Update check rate limited (ownserp.update_rate_limited). The call failed. The body is an RFC 9457 problem document with the ownserp error code, message, and remedy."
+            "description": "Rate limited (ownserp.rate_limited); Too many failed authentication attempts (ownserp.auth_rate_limited); Update check rate limited (ownserp.update_rate_limited). The call failed. The body is an RFC 9457 problem document with the ownserp error code, message, and remedy."
           },
           "500": {
             "$ref": "#/components/responses/Problem",
@@ -2095,7 +2095,7 @@ expression: document
           },
           "429": {
             "$ref": "#/components/responses/RetryableProblem",
-            "description": "Budget refused (ownserp.budget_refused); Rate limited (ownserp.rate_limited); Caller rate limited (ownserp.caller_rate_limited); Too many failed authentication attempts (ownserp.auth_rate_limited); Update check rate limited (ownserp.update_rate_limited). The call failed. The body is an RFC 9457 problem document with the ownserp error code, message, and remedy."
+            "description": "Rate limited (ownserp.rate_limited); Too many failed authentication attempts (ownserp.auth_rate_limited); Update check rate limited (ownserp.update_rate_limited). The call failed. The body is an RFC 9457 problem document with the ownserp error code, message, and remedy."
           },
           "500": {
             "$ref": "#/components/responses/Problem",
@@ -2177,7 +2177,7 @@ expression: document
           },
           "429": {
             "$ref": "#/components/responses/RetryableProblem",
-            "description": "Budget refused (ownserp.budget_refused); Rate limited (ownserp.rate_limited); Caller rate limited (ownserp.caller_rate_limited); Too many failed authentication attempts (ownserp.auth_rate_limited); Update check rate limited (ownserp.update_rate_limited). The call failed. The body is an RFC 9457 problem document with the ownserp error code, message, and remedy."
+            "description": "Rate limited (ownserp.rate_limited); Too many failed authentication attempts (ownserp.auth_rate_limited); Update check rate limited (ownserp.update_rate_limited). The call failed. The body is an RFC 9457 problem document with the ownserp error code, message, and remedy."
           },
           "500": {
             "$ref": "#/components/responses/Problem",
@@ -2202,7 +2202,7 @@ expression: document
       "post": {
         "operationId": "usage",
         "summary": "Session usage and spend",
-        "description": "Call count, credits, dollars, tokens served and saved, cache hits, and the budget left for this ledger, read locally with no network call. Set live to also probe the account balance. Free.",
+        "description": "Call count, credits, dollars, tokens served and saved, cache hits, and the operator's reference numbers with what was used, read locally with no network call. Set live to also probe the account balance. Free.",
         "tags": [
           "tools"
         ],
@@ -2287,7 +2287,7 @@ expression: document
           },
           "429": {
             "$ref": "#/components/responses/RetryableProblem",
-            "description": "Budget refused (ownserp.budget_refused); Rate limited (ownserp.rate_limited); Caller rate limited (ownserp.caller_rate_limited); Too many failed authentication attempts (ownserp.auth_rate_limited); Update check rate limited (ownserp.update_rate_limited). The call failed. The body is an RFC 9457 problem document with the ownserp error code, message, and remedy."
+            "description": "Rate limited (ownserp.rate_limited); Too many failed authentication attempts (ownserp.auth_rate_limited); Update check rate limited (ownserp.update_rate_limited). The call failed. The body is an RFC 9457 problem document with the ownserp error code, message, and remedy."
           },
           "500": {
             "$ref": "#/components/responses/Problem",
@@ -2310,7 +2310,7 @@ expression: document
       "get": {
         "operationId": "usageRead",
         "summary": "Session usage and spend",
-        "description": "Call count, credits, dollars, tokens served and saved, cache hits, and the budget left for this ledger, read locally with no network call. Set live to also probe the account balance. Free.",
+        "description": "Call count, credits, dollars, tokens served and saved, cache hits, and the operator's reference numbers with what was used, read locally with no network call. Set live to also probe the account balance. Free.",
         "tags": [
           "tools"
         ],
@@ -2369,7 +2369,7 @@ expression: document
           },
           "429": {
             "$ref": "#/components/responses/RetryableProblem",
-            "description": "Budget refused (ownserp.budget_refused); Rate limited (ownserp.rate_limited); Caller rate limited (ownserp.caller_rate_limited); Too many failed authentication attempts (ownserp.auth_rate_limited); Update check rate limited (ownserp.update_rate_limited). The call failed. The body is an RFC 9457 problem document with the ownserp error code, message, and remedy."
+            "description": "Rate limited (ownserp.rate_limited); Too many failed authentication attempts (ownserp.auth_rate_limited); Update check rate limited (ownserp.update_rate_limited). The call failed. The body is an RFC 9457 problem document with the ownserp error code, message, and remedy."
           },
           "500": {
             "$ref": "#/components/responses/Problem",
@@ -2464,7 +2464,7 @@ expression: document
           },
           "429": {
             "$ref": "#/components/responses/RetryableProblem",
-            "description": "Budget refused (ownserp.budget_refused); Rate limited (ownserp.rate_limited); Caller rate limited (ownserp.caller_rate_limited); Too many failed authentication attempts (ownserp.auth_rate_limited); Update check rate limited (ownserp.update_rate_limited). The call failed. The body is an RFC 9457 problem document with the ownserp error code, message, and remedy."
+            "description": "Rate limited (ownserp.rate_limited); Too many failed authentication attempts (ownserp.auth_rate_limited); Update check rate limited (ownserp.update_rate_limited). The call failed. The body is an RFC 9457 problem document with the ownserp error code, message, and remedy."
           },
           "500": {
             "$ref": "#/components/responses/Problem",
@@ -2544,7 +2544,7 @@ expression: document
           },
           "429": {
             "$ref": "#/components/responses/RetryableProblem",
-            "description": "Budget refused (ownserp.budget_refused); Rate limited (ownserp.rate_limited); Caller rate limited (ownserp.caller_rate_limited); Too many failed authentication attempts (ownserp.auth_rate_limited); Update check rate limited (ownserp.update_rate_limited). The call failed. The body is an RFC 9457 problem document with the ownserp error code, message, and remedy."
+            "description": "Rate limited (ownserp.rate_limited); Too many failed authentication attempts (ownserp.auth_rate_limited); Update check rate limited (ownserp.update_rate_limited). The call failed. The body is an RFC 9457 problem document with the ownserp error code, message, and remedy."
           },
           "500": {
             "$ref": "#/components/responses/Problem",
@@ -2613,7 +2613,7 @@ expression: document
           },
           "429": {
             "$ref": "#/components/responses/RetryableProblem",
-            "description": "Budget refused (ownserp.budget_refused); Rate limited (ownserp.rate_limited); Caller rate limited (ownserp.caller_rate_limited); Too many failed authentication attempts (ownserp.auth_rate_limited); Update check rate limited (ownserp.update_rate_limited). The call failed. The body is an RFC 9457 problem document with the ownserp error code, message, and remedy."
+            "description": "Rate limited (ownserp.rate_limited); Too many failed authentication attempts (ownserp.auth_rate_limited); Update check rate limited (ownserp.update_rate_limited). The call failed. The body is an RFC 9457 problem document with the ownserp error code, message, and remedy."
           },
           "500": {
             "$ref": "#/components/responses/Problem",
@@ -2637,13 +2637,13 @@ expression: document
     "/v1/capabilities": {
       "get": {
         "operationId": "capabilities",
-        "summary": "The price of each enabled tool, the budget and rate limits in force, the argument bounds, and the route map.",
+        "summary": "The price of each enabled tool, the request limits in force, the operator's reference numbers, the argument bounds, and the route map.",
         "tags": [
           "meta"
         ],
         "responses": {
           "200": {
-            "description": "The price of each enabled tool, the budget and rate limits in force, the argument bounds, and the route map.",
+            "description": "The price of each enabled tool, the request limits in force, the operator's reference numbers, the argument bounds, and the route map.",
             "content": {
               "application/json": {
                 "schema": {
@@ -2682,7 +2682,7 @@ expression: document
           },
           "429": {
             "$ref": "#/components/responses/RetryableProblem",
-            "description": "Budget refused (ownserp.budget_refused); Rate limited (ownserp.rate_limited); Caller rate limited (ownserp.caller_rate_limited); Too many failed authentication attempts (ownserp.auth_rate_limited); Update check rate limited (ownserp.update_rate_limited). The call failed. The body is an RFC 9457 problem document with the ownserp error code, message, and remedy."
+            "description": "Rate limited (ownserp.rate_limited); Too many failed authentication attempts (ownserp.auth_rate_limited); Update check rate limited (ownserp.update_rate_limited). The call failed. The body is an RFC 9457 problem document with the ownserp error code, message, and remedy."
           },
           "500": {
             "$ref": "#/components/responses/Problem",
@@ -2751,7 +2751,7 @@ expression: document
           },
           "429": {
             "$ref": "#/components/responses/RetryableProblem",
-            "description": "Budget refused (ownserp.budget_refused); Rate limited (ownserp.rate_limited); Caller rate limited (ownserp.caller_rate_limited); Too many failed authentication attempts (ownserp.auth_rate_limited); Update check rate limited (ownserp.update_rate_limited). The call failed. The body is an RFC 9457 problem document with the ownserp error code, message, and remedy."
+            "description": "Rate limited (ownserp.rate_limited); Too many failed authentication attempts (ownserp.auth_rate_limited); Update check rate limited (ownserp.update_rate_limited). The call failed. The body is an RFC 9457 problem document with the ownserp error code, message, and remedy."
           },
           "500": {
             "$ref": "#/components/responses/Problem",
@@ -2828,7 +2828,7 @@ expression: document
           },
           "429": {
             "$ref": "#/components/responses/RetryableProblem",
-            "description": "Budget refused (ownserp.budget_refused); Rate limited (ownserp.rate_limited); Caller rate limited (ownserp.caller_rate_limited); Too many failed authentication attempts (ownserp.auth_rate_limited); Update check rate limited (ownserp.update_rate_limited). The call failed. The body is an RFC 9457 problem document with the ownserp error code, message, and remedy."
+            "description": "Rate limited (ownserp.rate_limited); Too many failed authentication attempts (ownserp.auth_rate_limited); Update check rate limited (ownserp.update_rate_limited). The call failed. The body is an RFC 9457 problem document with the ownserp error code, message, and remedy."
           },
           "503": {
             "$ref": "#/components/responses/RetryableProblem",
@@ -2942,7 +2942,7 @@ expression: document
           },
           "429": {
             "$ref": "#/components/responses/RetryableProblem",
-            "description": "Budget refused (ownserp.budget_refused); Rate limited (ownserp.rate_limited); Caller rate limited (ownserp.caller_rate_limited); Too many failed authentication attempts (ownserp.auth_rate_limited); Update check rate limited (ownserp.update_rate_limited). The call failed. The body is an RFC 9457 problem document with the ownserp error code, message, and remedy."
+            "description": "Rate limited (ownserp.rate_limited); Too many failed authentication attempts (ownserp.auth_rate_limited); Update check rate limited (ownserp.update_rate_limited). The call failed. The body is an RFC 9457 problem document with the ownserp error code, message, and remedy."
           },
           "503": {
             "$ref": "#/components/responses/RetryableProblem",
@@ -3012,19 +3012,19 @@ expression: document
     "/readyz": {
       "get": {
         "operationId": "readyz",
-        "summary": "Answers ready while the server takes new work.",
+        "summary": "Answers ready while the server takes new work, and names the open problems after it.",
         "tags": [
           "operations"
         ],
         "security": [],
         "responses": {
           "200": {
-            "description": "Answers ready while the server takes new work.",
+            "description": "Answers ready while the server takes new work, and names the open problems after it.",
             "content": {
               "text/plain": {
                 "schema": {
                   "type": "string",
-                  "const": "ready"
+                  "pattern": "^ready"
                 }
               }
             }
@@ -3072,7 +3072,7 @@ expression: document
           },
           "429": {
             "$ref": "#/components/responses/RetryableProblem",
-            "description": "Budget refused (ownserp.budget_refused); Rate limited (ownserp.rate_limited); Caller rate limited (ownserp.caller_rate_limited); Too many failed authentication attempts (ownserp.auth_rate_limited); Update check rate limited (ownserp.update_rate_limited). The call failed. The body is an RFC 9457 problem document with the ownserp error code, message, and remedy."
+            "description": "Rate limited (ownserp.rate_limited); Too many failed authentication attempts (ownserp.auth_rate_limited); Update check rate limited (ownserp.update_rate_limited). The call failed. The body is an RFC 9457 problem document with the ownserp error code, message, and remedy."
           },
           "503": {
             "$ref": "#/components/responses/RetryableProblem",
@@ -3161,7 +3161,7 @@ expression: document
           },
           "429": {
             "$ref": "#/components/responses/RetryableProblem",
-            "description": "Budget refused (ownserp.budget_refused); Rate limited (ownserp.rate_limited); Caller rate limited (ownserp.caller_rate_limited); Too many failed authentication attempts (ownserp.auth_rate_limited); Update check rate limited (ownserp.update_rate_limited). The call failed. The body is an RFC 9457 problem document with the ownserp error code, message, and remedy."
+            "description": "Rate limited (ownserp.rate_limited); Too many failed authentication attempts (ownserp.auth_rate_limited); Update check rate limited (ownserp.update_rate_limited). The call failed. The body is an RFC 9457 problem document with the ownserp error code, message, and remedy."
           },
           "500": {
             "$ref": "#/components/responses/Problem",
@@ -3244,10 +3244,6 @@ expression: document
           "upstreamStatus": {
             "type": "integer",
             "description": "The HTTP status the upstream search API answered, when the failure came from it."
-          },
-          "budgetCause": {
-            "type": "string",
-            "description": "Which cap refused a paid call, one of ceiling, spent, aboveBudget, heldHere, heldElsewhere."
           },
           "causes": {
             "type": "array",
@@ -3770,6 +3766,10 @@ expression: document
             "type": "boolean",
             "default": false
           },
+          "problems": {
+            "type": "array",
+            "items": true
+          },
           "notes": {
             "type": "array",
             "items": {
@@ -3827,10 +3827,7 @@ expression: document
           },
           "attributes": true,
           "truncated": {
-            "type": [
-              "boolean",
-              "null"
-            ]
+            "type": "boolean"
           }
         }
       },
@@ -3881,10 +3878,7 @@ expression: document
           },
           "attributes": true,
           "truncated": {
-            "type": [
-              "boolean",
-              "null"
-            ]
+            "type": "boolean"
           }
         }
       },
@@ -3925,10 +3919,7 @@ expression: document
             }
           },
           "truncated": {
-            "type": [
-              "boolean",
-              "null"
-            ]
+            "type": "boolean"
           }
         }
       },
@@ -3960,10 +3951,7 @@ expression: document
             ]
           },
           "truncated": {
-            "type": [
-              "boolean",
-              "null"
-            ]
+            "type": "boolean"
           }
         }
       },
@@ -3974,31 +3962,22 @@ expression: document
             "type": "integer"
           },
           "usd": {
-            "type": [
-              "number",
-              "null"
-            ]
+            "type": "number"
           },
           "sessionCredits": {
             "type": "integer"
           },
           "sessionUsd": {
-            "type": [
-              "number",
-              "null"
-            ]
+            "type": "number"
           },
           "cacheHit": {
-            "type": [
-              "boolean",
-              "null"
-            ]
+            "type": "boolean"
           },
           "cachedAgeSecs": {
-            "type": [
-              "integer",
-              "null"
-            ]
+            "type": "integer"
+          },
+          "isEstimate": {
+            "type": "boolean"
           }
         },
         "required": [
@@ -4010,6 +3989,9 @@ expression: document
         "type": "object",
         "properties": {
           "code": {
+            "type": "string"
+          },
+          "level": {
             "type": "string"
           },
           "message": {
@@ -4365,6 +4347,10 @@ expression: document
             "type": "boolean",
             "default": false
           },
+          "problems": {
+            "type": "array",
+            "items": true
+          },
           "notes": {
             "type": "array",
             "items": {
@@ -4450,10 +4436,7 @@ expression: document
             ]
           },
           "truncated": {
-            "type": [
-              "boolean",
-              "null"
-            ]
+            "type": "boolean"
           }
         }
       },
@@ -4464,31 +4447,22 @@ expression: document
             "type": "integer"
           },
           "usd": {
-            "type": [
-              "number",
-              "null"
-            ]
+            "type": "number"
           },
           "sessionCredits": {
             "type": "integer"
           },
           "sessionUsd": {
-            "type": [
-              "number",
-              "null"
-            ]
+            "type": "number"
           },
           "cacheHit": {
-            "type": [
-              "boolean",
-              "null"
-            ]
+            "type": "boolean"
           },
           "cachedAgeSecs": {
-            "type": [
-              "integer",
-              "null"
-            ]
+            "type": "integer"
+          },
+          "isEstimate": {
+            "type": "boolean"
           }
         },
         "required": [
@@ -4500,6 +4474,9 @@ expression: document
         "type": "object",
         "properties": {
           "code": {
+            "type": "string"
+          },
+          "level": {
             "type": "string"
           },
           "message": {
@@ -4855,6 +4832,10 @@ expression: document
             "type": "boolean",
             "default": false
           },
+          "problems": {
+            "type": "array",
+            "items": true
+          },
           "notes": {
             "type": "array",
             "items": {
@@ -4910,10 +4891,7 @@ expression: document
             ]
           },
           "truncated": {
-            "type": [
-              "boolean",
-              "null"
-            ]
+            "type": "boolean"
           }
         }
       },
@@ -4924,31 +4902,22 @@ expression: document
             "type": "integer"
           },
           "usd": {
-            "type": [
-              "number",
-              "null"
-            ]
+            "type": "number"
           },
           "sessionCredits": {
             "type": "integer"
           },
           "sessionUsd": {
-            "type": [
-              "number",
-              "null"
-            ]
+            "type": "number"
           },
           "cacheHit": {
-            "type": [
-              "boolean",
-              "null"
-            ]
+            "type": "boolean"
           },
           "cachedAgeSecs": {
-            "type": [
-              "integer",
-              "null"
-            ]
+            "type": "integer"
+          },
+          "isEstimate": {
+            "type": "boolean"
           }
         },
         "required": [
@@ -4960,6 +4929,9 @@ expression: document
         "type": "object",
         "properties": {
           "code": {
+            "type": "string"
+          },
+          "level": {
             "type": "string"
           },
           "message": {
@@ -5175,6 +5147,10 @@ expression: document
             "type": "boolean",
             "default": false
           },
+          "problems": {
+            "type": "array",
+            "items": true
+          },
           "notes": {
             "type": "array",
             "items": {
@@ -5300,10 +5276,7 @@ expression: document
             ]
           },
           "truncated": {
-            "type": [
-              "boolean",
-              "null"
-            ]
+            "type": "boolean"
           }
         }
       },
@@ -5314,31 +5287,22 @@ expression: document
             "type": "integer"
           },
           "usd": {
-            "type": [
-              "number",
-              "null"
-            ]
+            "type": "number"
           },
           "sessionCredits": {
             "type": "integer"
           },
           "sessionUsd": {
-            "type": [
-              "number",
-              "null"
-            ]
+            "type": "number"
           },
           "cacheHit": {
-            "type": [
-              "boolean",
-              "null"
-            ]
+            "type": "boolean"
           },
           "cachedAgeSecs": {
-            "type": [
-              "integer",
-              "null"
-            ]
+            "type": "integer"
+          },
+          "isEstimate": {
+            "type": "boolean"
           }
         },
         "required": [
@@ -5350,6 +5314,9 @@ expression: document
         "type": "object",
         "properties": {
           "code": {
+            "type": "string"
+          },
+          "level": {
             "type": "string"
           },
           "message": {
@@ -5565,6 +5532,10 @@ expression: document
             "type": "boolean",
             "default": false
           },
+          "problems": {
+            "type": "array",
+            "items": true
+          },
           "notes": {
             "type": "array",
             "items": {
@@ -5690,10 +5661,7 @@ expression: document
             ]
           },
           "truncated": {
-            "type": [
-              "boolean",
-              "null"
-            ]
+            "type": "boolean"
           }
         }
       },
@@ -5704,31 +5672,22 @@ expression: document
             "type": "integer"
           },
           "usd": {
-            "type": [
-              "number",
-              "null"
-            ]
+            "type": "number"
           },
           "sessionCredits": {
             "type": "integer"
           },
           "sessionUsd": {
-            "type": [
-              "number",
-              "null"
-            ]
+            "type": "number"
           },
           "cacheHit": {
-            "type": [
-              "boolean",
-              "null"
-            ]
+            "type": "boolean"
           },
           "cachedAgeSecs": {
-            "type": [
-              "integer",
-              "null"
-            ]
+            "type": "integer"
+          },
+          "isEstimate": {
+            "type": "boolean"
           }
         },
         "required": [
@@ -5740,6 +5699,9 @@ expression: document
         "type": "object",
         "properties": {
           "code": {
+            "type": "string"
+          },
+          "level": {
             "type": "string"
           },
           "message": {
@@ -6095,6 +6057,10 @@ expression: document
             "type": "boolean",
             "default": false
           },
+          "problems": {
+            "type": "array",
+            "items": true
+          },
           "notes": {
             "type": "array",
             "items": {
@@ -6168,10 +6134,7 @@ expression: document
             ]
           },
           "truncated": {
-            "type": [
-              "boolean",
-              "null"
-            ]
+            "type": "boolean"
           }
         }
       },
@@ -6182,31 +6145,22 @@ expression: document
             "type": "integer"
           },
           "usd": {
-            "type": [
-              "number",
-              "null"
-            ]
+            "type": "number"
           },
           "sessionCredits": {
             "type": "integer"
           },
           "sessionUsd": {
-            "type": [
-              "number",
-              "null"
-            ]
+            "type": "number"
           },
           "cacheHit": {
-            "type": [
-              "boolean",
-              "null"
-            ]
+            "type": "boolean"
           },
           "cachedAgeSecs": {
-            "type": [
-              "integer",
-              "null"
-            ]
+            "type": "integer"
+          },
+          "isEstimate": {
+            "type": "boolean"
           }
         },
         "required": [
@@ -6218,6 +6172,9 @@ expression: document
         "type": "object",
         "properties": {
           "code": {
+            "type": "string"
+          },
+          "level": {
             "type": "string"
           },
           "message": {
@@ -6433,6 +6390,10 @@ expression: document
             "type": "boolean",
             "default": false
           },
+          "problems": {
+            "type": "array",
+            "items": true
+          },
           "notes": {
             "type": "array",
             "items": {
@@ -6506,10 +6467,7 @@ expression: document
             ]
           },
           "truncated": {
-            "type": [
-              "boolean",
-              "null"
-            ]
+            "type": "boolean"
           }
         }
       },
@@ -6520,31 +6478,22 @@ expression: document
             "type": "integer"
           },
           "usd": {
-            "type": [
-              "number",
-              "null"
-            ]
+            "type": "number"
           },
           "sessionCredits": {
             "type": "integer"
           },
           "sessionUsd": {
-            "type": [
-              "number",
-              "null"
-            ]
+            "type": "number"
           },
           "cacheHit": {
-            "type": [
-              "boolean",
-              "null"
-            ]
+            "type": "boolean"
           },
           "cachedAgeSecs": {
-            "type": [
-              "integer",
-              "null"
-            ]
+            "type": "integer"
+          },
+          "isEstimate": {
+            "type": "boolean"
           }
         },
         "required": [
@@ -6556,6 +6505,9 @@ expression: document
         "type": "object",
         "properties": {
           "code": {
+            "type": "string"
+          },
+          "level": {
             "type": "string"
           },
           "message": {
@@ -6911,6 +6863,10 @@ expression: document
             "type": "boolean",
             "default": false
           },
+          "problems": {
+            "type": "array",
+            "items": true
+          },
           "notes": {
             "type": "array",
             "items": {
@@ -6990,10 +6946,7 @@ expression: document
             ]
           },
           "truncated": {
-            "type": [
-              "boolean",
-              "null"
-            ]
+            "type": "boolean"
           }
         }
       },
@@ -7004,31 +6957,22 @@ expression: document
             "type": "integer"
           },
           "usd": {
-            "type": [
-              "number",
-              "null"
-            ]
+            "type": "number"
           },
           "sessionCredits": {
             "type": "integer"
           },
           "sessionUsd": {
-            "type": [
-              "number",
-              "null"
-            ]
+            "type": "number"
           },
           "cacheHit": {
-            "type": [
-              "boolean",
-              "null"
-            ]
+            "type": "boolean"
           },
           "cachedAgeSecs": {
-            "type": [
-              "integer",
-              "null"
-            ]
+            "type": "integer"
+          },
+          "isEstimate": {
+            "type": "boolean"
           }
         },
         "required": [
@@ -7040,6 +6984,9 @@ expression: document
         "type": "object",
         "properties": {
           "code": {
+            "type": "string"
+          },
+          "level": {
             "type": "string"
           },
           "message": {
@@ -7395,6 +7342,10 @@ expression: document
             "type": "boolean",
             "default": false
           },
+          "problems": {
+            "type": "array",
+            "items": true
+          },
           "notes": {
             "type": "array",
             "items": {
@@ -7487,10 +7438,7 @@ expression: document
             ]
           },
           "truncated": {
-            "type": [
-              "boolean",
-              "null"
-            ]
+            "type": "boolean"
           }
         }
       },
@@ -7501,31 +7449,22 @@ expression: document
             "type": "integer"
           },
           "usd": {
-            "type": [
-              "number",
-              "null"
-            ]
+            "type": "number"
           },
           "sessionCredits": {
             "type": "integer"
           },
           "sessionUsd": {
-            "type": [
-              "number",
-              "null"
-            ]
+            "type": "number"
           },
           "cacheHit": {
-            "type": [
-              "boolean",
-              "null"
-            ]
+            "type": "boolean"
           },
           "cachedAgeSecs": {
-            "type": [
-              "integer",
-              "null"
-            ]
+            "type": "integer"
+          },
+          "isEstimate": {
+            "type": "boolean"
           }
         },
         "required": [
@@ -7537,6 +7476,9 @@ expression: document
         "type": "object",
         "properties": {
           "code": {
+            "type": "string"
+          },
+          "level": {
             "type": "string"
           },
           "message": {
@@ -7588,6 +7530,18 @@ expression: document
             "maxLength": 7,
             "default": null
           },
+          "tbs": {
+            "description": "Send all for a live answer in place of a cached one; suggestions carry no date, so a time window does the same.",
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/autocomplete.input.TimeFilter"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null
+          },
           "resolveLinks": {
             "description": "Set false to keep Google redirect links; the server setting decides by default.",
             "type": [
@@ -7626,6 +7580,17 @@ expression: document
             "description": "A repeat with this key within 24 hours replays the answer at 0 credits."
           }
         }
+      },
+      "autocomplete.input.TimeFilter": {
+        "type": "string",
+        "enum": [
+          "qdr:h",
+          "qdr:d",
+          "qdr:w",
+          "qdr:m",
+          "qdr:y",
+          "all"
+        ]
       },
       "autocomplete.input.Preset": {
         "type": "string",
@@ -7669,6 +7634,10 @@ expression: document
             "type": "boolean",
             "default": false
           },
+          "problems": {
+            "type": "array",
+            "items": true
+          },
           "notes": {
             "type": "array",
             "items": {
@@ -7696,31 +7665,22 @@ expression: document
             "type": "integer"
           },
           "usd": {
-            "type": [
-              "number",
-              "null"
-            ]
+            "type": "number"
           },
           "sessionCredits": {
             "type": "integer"
           },
           "sessionUsd": {
-            "type": [
-              "number",
-              "null"
-            ]
+            "type": "number"
           },
           "cacheHit": {
-            "type": [
-              "boolean",
-              "null"
-            ]
+            "type": "boolean"
           },
           "cachedAgeSecs": {
-            "type": [
-              "integer",
-              "null"
-            ]
+            "type": "integer"
+          },
+          "isEstimate": {
+            "type": "boolean"
           }
         },
         "required": [
@@ -7732,6 +7692,9 @@ expression: document
         "type": "object",
         "properties": {
           "code": {
+            "type": "string"
+          },
+          "level": {
             "type": "string"
           },
           "message": {
@@ -7915,6 +7878,10 @@ expression: document
             "type": "boolean",
             "default": false
           },
+          "problems": {
+            "type": "array",
+            "items": true
+          },
           "notes": {
             "type": "array",
             "items": {
@@ -7964,10 +7931,7 @@ expression: document
             ]
           },
           "truncated": {
-            "type": [
-              "boolean",
-              "null"
-            ]
+            "type": "boolean"
           }
         }
       },
@@ -7978,31 +7942,22 @@ expression: document
             "type": "integer"
           },
           "usd": {
-            "type": [
-              "number",
-              "null"
-            ]
+            "type": "number"
           },
           "sessionCredits": {
             "type": "integer"
           },
           "sessionUsd": {
-            "type": [
-              "number",
-              "null"
-            ]
+            "type": "number"
           },
           "cacheHit": {
-            "type": [
-              "boolean",
-              "null"
-            ]
+            "type": "boolean"
           },
           "cachedAgeSecs": {
-            "type": [
-              "integer",
-              "null"
-            ]
+            "type": "integer"
+          },
+          "isEstimate": {
+            "type": "boolean"
           }
         },
         "required": [
@@ -8014,6 +7969,9 @@ expression: document
         "type": "object",
         "properties": {
           "code": {
+            "type": "string"
+          },
+          "level": {
             "type": "string"
           },
           "message": {
@@ -8138,6 +8096,10 @@ expression: document
             "type": "boolean",
             "default": false
           },
+          "problems": {
+            "type": "array",
+            "items": true
+          },
           "notes": {
             "type": "array",
             "items": {
@@ -8187,10 +8149,7 @@ expression: document
             ]
           },
           "truncated": {
-            "type": [
-              "boolean",
-              "null"
-            ]
+            "type": "boolean"
           }
         }
       },
@@ -8201,31 +8160,22 @@ expression: document
             "type": "integer"
           },
           "usd": {
-            "type": [
-              "number",
-              "null"
-            ]
+            "type": "number"
           },
           "sessionCredits": {
             "type": "integer"
           },
           "sessionUsd": {
-            "type": [
-              "number",
-              "null"
-            ]
+            "type": "number"
           },
           "cacheHit": {
-            "type": [
-              "boolean",
-              "null"
-            ]
+            "type": "boolean"
           },
           "cachedAgeSecs": {
-            "type": [
-              "integer",
-              "null"
-            ]
+            "type": "integer"
+          },
+          "isEstimate": {
+            "type": "boolean"
           }
         },
         "required": [
@@ -8237,6 +8187,9 @@ expression: document
         "type": "object",
         "properties": {
           "code": {
+            "type": "string"
+          },
+          "level": {
             "type": "string"
           },
           "message": {
@@ -8462,6 +8415,10 @@ expression: document
           "cost": {
             "$ref": "#/components/schemas/scrape.output.CostInfo"
           },
+          "problems": {
+            "type": "array",
+            "items": true
+          },
           "notes": {
             "type": "array",
             "items": {
@@ -8582,31 +8539,22 @@ expression: document
             "type": "integer"
           },
           "usd": {
-            "type": [
-              "number",
-              "null"
-            ]
+            "type": "number"
           },
           "sessionCredits": {
             "type": "integer"
           },
           "sessionUsd": {
-            "type": [
-              "number",
-              "null"
-            ]
+            "type": "number"
           },
           "cacheHit": {
-            "type": [
-              "boolean",
-              "null"
-            ]
+            "type": "boolean"
           },
           "cachedAgeSecs": {
-            "type": [
-              "integer",
-              "null"
-            ]
+            "type": "integer"
+          },
+          "isEstimate": {
+            "type": "boolean"
           }
         },
         "required": [
@@ -8618,6 +8566,9 @@ expression: document
         "type": "object",
         "properties": {
           "code": {
+            "type": "string"
+          },
+          "level": {
             "type": "string"
           },
           "message": {
@@ -8689,6 +8640,10 @@ expression: document
             "type": "boolean",
             "default": false
           },
+          "problems": {
+            "type": "array",
+            "items": true
+          },
           "notes": {
             "type": "array",
             "items": {
@@ -8740,31 +8695,22 @@ expression: document
             "type": "integer"
           },
           "usd": {
-            "type": [
-              "number",
-              "null"
-            ]
+            "type": "number"
           },
           "sessionCredits": {
             "type": "integer"
           },
           "sessionUsd": {
-            "type": [
-              "number",
-              "null"
-            ]
+            "type": "number"
           },
           "cacheHit": {
-            "type": [
-              "boolean",
-              "null"
-            ]
+            "type": "boolean"
           },
           "cachedAgeSecs": {
-            "type": [
-              "integer",
-              "null"
-            ]
+            "type": "integer"
+          },
+          "isEstimate": {
+            "type": "boolean"
           }
         },
         "required": [
@@ -8776,6 +8722,9 @@ expression: document
         "type": "object",
         "properties": {
           "code": {
+            "type": "string"
+          },
+          "level": {
             "type": "string"
           },
           "message": {
@@ -8835,6 +8784,10 @@ expression: document
             "type": "boolean",
             "default": false
           },
+          "problems": {
+            "type": "array",
+            "items": true
+          },
           "notes": {
             "type": "array",
             "items": {
@@ -8868,31 +8821,22 @@ expression: document
             "type": "integer"
           },
           "usd": {
-            "type": [
-              "number",
-              "null"
-            ]
+            "type": "number"
           },
           "sessionCredits": {
             "type": "integer"
           },
           "sessionUsd": {
-            "type": [
-              "number",
-              "null"
-            ]
+            "type": "number"
           },
           "cacheHit": {
-            "type": [
-              "boolean",
-              "null"
-            ]
+            "type": "boolean"
           },
           "cachedAgeSecs": {
-            "type": [
-              "integer",
-              "null"
-            ]
+            "type": "integer"
+          },
+          "isEstimate": {
+            "type": "boolean"
           }
         },
         "required": [
@@ -8904,6 +8848,9 @@ expression: document
         "type": "object",
         "properties": {
           "code": {
+            "type": "string"
+          },
+          "level": {
             "type": "string"
           },
           "message": {
@@ -9255,6 +9202,10 @@ expression: document
             "type": "boolean",
             "default": false
           },
+          "problems": {
+            "type": "array",
+            "items": true
+          },
           "notes": {
             "type": "array",
             "items": {
@@ -9535,12 +9486,6 @@ expression: document
           "arguments": true,
           "reason": {
             "type": "string"
-          },
-          "afterSecs": {
-            "type": [
-              "integer",
-              "null"
-            ]
           }
         },
         "required": [
@@ -9556,31 +9501,22 @@ expression: document
             "type": "integer"
           },
           "usd": {
-            "type": [
-              "number",
-              "null"
-            ]
+            "type": "number"
           },
           "sessionCredits": {
             "type": "integer"
           },
           "sessionUsd": {
-            "type": [
-              "number",
-              "null"
-            ]
+            "type": "number"
           },
           "cacheHit": {
-            "type": [
-              "boolean",
-              "null"
-            ]
+            "type": "boolean"
           },
           "cachedAgeSecs": {
-            "type": [
-              "integer",
-              "null"
-            ]
+            "type": "integer"
+          },
+          "isEstimate": {
+            "type": "boolean"
           }
         },
         "required": [
@@ -9592,6 +9528,9 @@ expression: document
         "type": "object",
         "properties": {
           "code": {
+            "type": "string"
+          },
+          "level": {
             "type": "string"
           },
           "message": {
@@ -9626,6 +9565,10 @@ expression: document
           "cost": {
             "$ref": "#/components/schemas/status.output.CostInfo"
           },
+          "problems": {
+            "type": "array",
+            "items": true
+          },
           "notes": {
             "type": "array",
             "items": {
@@ -9642,31 +9585,22 @@ expression: document
             "type": "integer"
           },
           "usd": {
-            "type": [
-              "number",
-              "null"
-            ]
+            "type": "number"
           },
           "sessionCredits": {
             "type": "integer"
           },
           "sessionUsd": {
-            "type": [
-              "number",
-              "null"
-            ]
+            "type": "number"
           },
           "cacheHit": {
-            "type": [
-              "boolean",
-              "null"
-            ]
+            "type": "boolean"
           },
           "cachedAgeSecs": {
-            "type": [
-              "integer",
-              "null"
-            ]
+            "type": "integer"
+          },
+          "isEstimate": {
+            "type": "boolean"
           }
         },
         "required": [
@@ -9678,6 +9612,9 @@ expression: document
         "type": "object",
         "properties": {
           "code": {
+            "type": "string"
+          },
+          "level": {
             "type": "string"
           },
           "message": {
@@ -9732,10 +9669,7 @@ expression: document
             "type": "integer"
           },
           "usd": {
-            "type": [
-              "number",
-              "null"
-            ]
+            "type": "number"
           },
           "tokens": {
             "type": "integer"
@@ -9753,28 +9687,22 @@ expression: document
             }
           },
           "budgetCredits": {
-            "type": [
-              "integer",
-              "null"
-            ]
+            "type": "integer"
           },
           "budgetRemaining": {
-            "type": [
-              "integer",
-              "null"
-            ]
+            "type": "integer"
+          },
+          "referenceNumbers": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/usage.output.ReferenceNumber"
+            }
           },
           "liveBalance": {
-            "type": [
-              "integer",
-              "null"
-            ]
+            "type": "integer"
           },
           "liveBalanceError": {
-            "type": [
-              "string",
-              "null"
-            ]
+            "type": "string"
           },
           "ledger": {
             "anyOf": [
@@ -9786,11 +9714,13 @@ expression: document
               }
             ]
           },
-          "notes": {
+          "runningCalls": {
             "type": "array",
-            "items": {
-              "$ref": "#/components/schemas/usage.output.Note"
-            }
+            "items": true
+          },
+          "problems": {
+            "type": "array",
+            "items": true
           }
         },
         "type": "object"
@@ -9821,6 +9751,31 @@ expression: document
           "tokens",
           "cacheHits"
         ]
+      },
+      "usage.output.ReferenceNumber": {
+        "required": [
+          "name",
+          "number",
+          "counts"
+        ],
+        "type": "object",
+        "properties": {
+          "name": {
+            "type": "string"
+          },
+          "number": {
+            "type": "integer"
+          },
+          "used": {
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "counts": {
+            "type": "string"
+          }
+        }
       },
       "usage.output.LedgerHealth": {
         "type": "object",
@@ -9854,25 +9809,6 @@ expression: document
           "lost",
           "lostCredits",
           "creditsStale"
-        ]
-      },
-      "usage.output.Note": {
-        "type": "object",
-        "properties": {
-          "code": {
-            "type": "string"
-          },
-          "message": {
-            "type": "string"
-          },
-          "nextStep": {
-            "type": "string"
-          }
-        },
-        "required": [
-          "code",
-          "message",
-          "nextStep"
         ]
       }
     },

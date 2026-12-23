@@ -1,11 +1,25 @@
 use serde_json::Value;
 
 use super::record::answer_clipped;
-use super::research::{Run, Stop};
+use super::research::{PAGE_READ_CHARS, Run};
 use crate::projection::{SUMMARY_TITLE_CHARS, usd_text};
 use crate::response::{CostInfo, Note, ResearchCoverage, note, note_clauses};
 use crate::text::{self, MESSAGE_CHARS};
+use crate::tools::args::ResearchAngle;
 use crate::tools::research::ResearchRequest;
+
+fn names_of(angles: &[ResearchAngle]) -> String {
+    let names: Vec<&str> = angles.iter().map(|angle| angle.as_str()).collect();
+    names.join(" and ")
+}
+
+fn source_name(index: usize) -> String {
+    format!("S{}", index.saturating_add(1))
+}
+
+fn source_names(indexes: impl Iterator<Item = usize>) -> String {
+    indexes.map(source_name).collect::<Vec<_>>().join(" and ")
+}
 
 pub(super) fn run_notes(
     request: &ResearchRequest,
@@ -14,7 +28,7 @@ pub(super) fn run_notes(
 ) -> Vec<Note> {
     let mut notes: Vec<Note> = request.routed_note().into_iter().collect();
     notes.extend(run.withheld.notes());
-    notes.extend(run.stop.as_ref().map(Stop::note));
+    notes.extend(run.stop_note());
     if !run.failed_angles.is_empty() {
         let failed: Vec<String> = run
             .failed_angles
@@ -25,6 +39,30 @@ pub(super) fn run_notes(
             note::ANGLE_FAILED,
             format!("a search angle failed: {}", failed.join(", ")),
             "run research again, or call the failed endpoint's own tool to see its error",
+        ));
+    }
+    if !run.empty_angles.is_empty() {
+        notes.push(Note::new(
+            note::ANGLE_EMPTY,
+            format!("no result came back from {}", names_of(&run.empty_angles)),
+            "ask in other words, or name other angles, when this kind of source matters",
+        ));
+    }
+    notes.extend(run.angle_notes.iter().map(|told| {
+        Note::new(
+            note::ANGLE_NOTE,
+            format!("{}: {}", names_of(&told.angles), told.message),
+            told.next_step.clone(),
+        )
+    }));
+    if !run.cut_reads.is_empty() {
+        notes.push(Note::new(
+            note::SOURCE_CUT,
+            format!(
+                "only the first {PAGE_READ_CHARS} characters of {} were read",
+                source_names(run.cut_reads.iter().copied())
+            ),
+            format!("call scrape on it with offset {PAGE_READ_CHARS} to read on"),
         ));
     }
     if let Some(fallback) = &run.passages_fallback {
@@ -54,7 +92,16 @@ pub(super) fn run_notes(
     }
     if coverage.pages_failed > 0 {
         let tried = coverage.pages_failed.saturating_add(coverage.pages_read);
-        let failed = format!("{} of {tried} page reads failed", coverage.pages_failed);
+        let causes: Vec<String> = run
+            .failed_reads
+            .iter()
+            .map(|(index, cause)| format!("{} ({cause})", source_name(*index)))
+            .collect();
+        let failed = format!(
+            "{} of {tried} page reads failed, so they do not count as read: {}",
+            coverage.pages_failed,
+            causes.join(", ")
+        );
         notes.push(match &run.local_address_advice {
             Some(advice) => Note::new(
                 note::READ_FAILED,
@@ -64,7 +111,7 @@ pub(super) fn run_notes(
             None => Note::new(
                 note::READ_FAILED,
                 failed,
-                "call scrape on a source whose page is failed to see its error, or read another source",
+                "read another source for the same fact, because reading a failed page again is paid again",
             ),
         });
     }
@@ -111,7 +158,8 @@ pub(super) fn research_line(delivered: &Value, cost: &CostInfo, notes: &[Note]) 
             .count()
     });
     let mut line = format!(
-        "{verdict}: {count} sources, {read} pages read; cost: {} credits ({})",
+        "{verdict}: {count} sources, {read} pages read; {}: {} credits ({})",
+        cost.cost_word(),
         cost.credits,
         usd_text(cost.usd)
     );

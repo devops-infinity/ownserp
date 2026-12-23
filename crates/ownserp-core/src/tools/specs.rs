@@ -214,7 +214,7 @@ pub const SPECS: &[ToolSpec] = &[
         title: "Google autocomplete",
         kind: ToolKind::Autocomplete,
         endpoint: Some(Endpoint::Autocomplete),
-        description: "Query suggestions for a partial phrase, with gl and hl as the only search filters. Use it to widen or correct a query before a paid search. Batch is not supported.",
+        description: "Query suggestions for a partial phrase, with gl and hl as the only search filters. A repeated phrase is answered from the cache; tbs all asks for a live answer. Use it to widen or correct a query before a paid search. Batch is not supported.",
         output_schema: output_schema::<ListOutput<Suggestion>>,
         example: r#"{"q":"how to"}"#,
         runs_as_task: false,
@@ -274,7 +274,7 @@ pub const SPECS: &[ToolSpec] = &[
         title: "Research a question",
         kind: ToolKind::Research,
         endpoint: None,
-        description: "Answer one question in a bounded run: it searches 1 to 3 angles picked from the question words and the effort, or up to 4 named in angles, merges the results by URL, reads the best pages through scrape at most 2 per host, and returns numbered sources with the passages that match the question, a verdict of empty, thin, or sufficient with its reasons, and up to 3 next calls. Every search and page read is reserved, sent, and recorded on its own, and a budget refusal stops the run with what it gathered. Set isPlanOnly to see the plan and its credit estimate without spending.",
+        description: "Answer one question in a bounded run: it searches 1 to 3 angles picked from the question words and the effort, or up to 4 named in angles, merges the results by URL, reads the best pages through scrape at most 2 per host, and returns numbered sources with the passages that match the question, a verdict of empty, thin, or sufficient with its reasons, and up to 3 next calls. Every search and page read is sent and recorded on its own, and a run that reaches its deadline returns what it gathered. Set isPlanOnly to see the plan and its credit estimate without spending.",
         output_schema: output_schema::<ResearchOutput>,
         example: r#"{"question":"what did recent papers find about transformer attention","effort":"quick"}"#,
         runs_as_task: true,
@@ -284,7 +284,7 @@ pub const SPECS: &[ToolSpec] = &[
         title: "Batch search",
         kind: ToolKind::Batch,
         endpoint: None,
-        description: "Run up to 100 queries against one search family in a single call. When the request carries a progressToken, the server sends one progress notification per finished query. Each query costs its single price, so 50 search queries cost 50 credits: count them before a run.",
+        description: "Run up to 100 queries against one search family in a single call. When the request carries a progressToken, the server sends one progress notification per finished query. Each query costs its single price, so 50 search queries cost 50 credits: count them before a run. A query still in the cache costs 0.",
         output_schema: output_schema::<BatchOutput>,
         example: r#"{"kind":"search","queries":[{"q":"apple inc"},{"q":"microsoft"}]}"#,
         runs_as_task: true,
@@ -304,7 +304,7 @@ pub const SPECS: &[ToolSpec] = &[
         title: "Session usage and spend",
         kind: ToolKind::Usage,
         endpoint: None,
-        description: "Call count, credits, dollars, tokens served and saved, cache hits, and the budget left for this ledger, read locally with no network call. Set live to also probe the account balance.",
+        description: "Call count, credits, dollars, tokens served and saved, cache hits, and the operator's reference numbers with what was used, read locally with no network call. Set live to also probe the account balance.",
         output_schema: output_schema::<UsageOutput>,
         example: r#"{"live":false}"#,
         runs_as_task: false,
@@ -332,37 +332,6 @@ pub(crate) fn free(spec: &ToolSpec) -> bool {
     }
 }
 
-fn smallest_reservation(spec: &ToolSpec) -> u64 {
-    match spec.kind {
-        ToolKind::Scrape => u64::from(crate::cost::SCRAPE_RESERVATION_CREDITS),
-        _ => spec.estimated_credits().map_or(1, u64::from).max(1),
-    }
-}
-
-/// Each enabled paid tool that the per-call ceiling or the session budget refuses on every call, with the reason.
-#[must_use]
-pub fn tools_closed_by_limits(settings: &Settings) -> Vec<(&'static str, String)> {
-    let ceiling = settings.per_call_credit_ceiling().map(u64::from);
-    let budget = settings.session_budget_credits().map(crate::Credits::get);
-    enabled_specs(settings)
-        .into_iter()
-        .filter(|spec| !free(spec))
-        .filter_map(|spec| {
-            let smallest = smallest_reservation(spec);
-            let reason = match (ceiling, budget) {
-                (Some(limit), _) if smallest > limit => format!(
-                    "reserves at least {smallest} credits per call, above per_call_credit_ceiling {limit}"
-                ),
-                (_, Some(limit)) if smallest > limit => format!(
-                    "reserves at least {smallest} credits per call, above session_budget_credits {limit}"
-                ),
-                _ => return None,
-            };
-            Some((spec.name, reason))
-        })
-        .collect()
-}
-
 pub(crate) fn enabled_specs(settings: &Settings) -> Vec<&'static ToolSpec> {
     SPECS
         .iter()
@@ -380,11 +349,11 @@ pub(crate) fn cost_sentence(spec: &ToolSpec) -> String {
             "Costs 1 credit, doubling to 2 when num exceeds 10.".to_owned()
         }
         (ToolKind::Scrape, _) => {
-            "Costs 2, 6, or 10 credits by page difficulty, while the response reports the actual figure. The session budget reserves 10 credits before the call.".to_owned()
+            "Costs 2, 6, or 10 credits by page difficulty, while the response reports the actual figure.".to_owned()
         }
         (ToolKind::Batch, _) => "Every query costs its single price.".to_owned(),
         (ToolKind::Research, _) => {
-            "Costs the sum of its sub-calls: 1 credit per search angle and 2, 6, or 10 credits per page read, each read reserving 10 credits before it is sent; isPlanOnly costs nothing.".to_owned()
+            "Costs the sum of its sub-calls: 1 credit per search angle and 2, 6, or 10 credits per page read; isPlanOnly costs nothing.".to_owned()
         }
         (ToolKind::Locations | ToolKind::Resolve | ToolKind::Usage | ToolKind::Status, _) => {
             "Free.".to_owned()
@@ -404,41 +373,6 @@ pub(crate) fn cost_sentence(spec: &ToolSpec) -> String {
 mod tests {
     use super::*;
 
-    #[test]
-    fn a_limit_below_a_tools_smallest_reservation_closes_that_tool() {
-        let scratch = crate::scratch_dir::ScratchDir::new("specs-closed-by-limits");
-        let settings_with = |profile: &str| {
-            std::fs::write(scratch.profile(), profile).expect("profile");
-            crate::config::test_support::settings_in(&scratch, &[], |overrides| overrides)
-        };
-        let names = |profile: &str| -> Vec<&'static str> {
-            tools_closed_by_limits(&settings_with(profile))
-                .into_iter()
-                .map(|(name, _)| name)
-                .collect()
-        };
-        assert!(names("").is_empty());
-        let ceiling = names("per_call_credit_ceiling = 5\n");
-        assert_eq!(ceiling, ["scrape"]);
-        let budget = names("session_budget_credits = 2\n");
-        assert!(
-            budget.contains(&"maps") && budget.contains(&"lens"),
-            "{budget:?}"
-        );
-        assert!(budget.contains(&"scrape"), "{budget:?}");
-        assert!(
-            !budget.contains(&"search") && !budget.contains(&"shopping"),
-            "{budget:?}"
-        );
-        let settings = settings_with("per_call_credit_ceiling = 0\n");
-        assert!(
-            tools_closed_by_limits(&settings)
-                .iter()
-                .all(
-                    |(name, reason)| !free(find(name).expect("spec")) && reason.contains("ceiling")
-                )
-        );
-    }
     use crate::tools::args::{
         AutocompleteArgs, BatchArgs, LensArgs, LocationsArgs, PlainSearchArgs, ResearchArgs,
         ResolveArgs, ReviewsArgs, ScrapeArgs, SearchArgs, StatusArgs, UsageArgs,

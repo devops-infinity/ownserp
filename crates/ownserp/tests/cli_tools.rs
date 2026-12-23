@@ -30,9 +30,9 @@ fn a_disabled_batch_tool_exits_with_the_tool_disabled_code() {
 
 #[test]
 fn the_args_file_is_read_and_a_flag_beside_it_overrides_its_field() {
-    let (dir, profile) = scratch_with_profile_text("args-file", "per_call_credit_ceiling = 0\n");
+    let (dir, profile) = scratch_with_profile("args-file");
     let file = dir.join("args.json");
-    std::fs::write(&file, r#"{"q":"rust","num":20}"#).expect("args file");
+    std::fs::write(&file, r#"{"q":"rust","num":101}"#).expect("args file");
     let from_file = format!("@{}", file.display());
     let run = |extra: &[&str]| {
         isolated(&dir)
@@ -43,24 +43,12 @@ fn the_args_file_is_read_and_a_flag_beside_it_overrides_its_field() {
             .expect("run")
     };
     let read = run(&[]);
-    assert_eq!(read.status.code(), Some(4), "{}", text_of(&read));
-    assert!(
-        text_of(&read).contains("2 credits is above the per-call ceiling of 0"),
-        "{}",
-        text_of(&read)
-    );
-    let overridden = run(&["--num", "5"]);
-    assert_eq!(
-        overridden.status.code(),
-        Some(4),
-        "{}",
-        text_of(&overridden)
-    );
-    assert!(
-        text_of(&overridden).contains("1 credits is above the per-call ceiling of 0"),
-        "{}",
-        text_of(&overridden)
-    );
+    assert_eq!(read.status.code(), Some(2), "{}", text_of(&read));
+    assert!(text_of(&read).contains("101"), "{}", text_of(&read));
+    let overridden = run(&["--num", "102"]);
+    let text = text_of(&overridden);
+    assert_eq!(overridden.status.code(), Some(2), "{text}");
+    assert!(text.contains("102") && !text.contains("101"), "{text}");
 }
 
 fn assert_bad_request_body(output: &std::process::Output) {
@@ -184,19 +172,19 @@ fn tools_prints_a_table_with_the_price_and_purpose_of_each_enabled_tool() {
 
 #[test]
 fn a_tool_command_writes_only_its_error_to_stderr_and_v_brings_the_log_back() {
-    let (dir, profile) = scratch_with_profile_text("tool-quiet", "per_call_credit_ceiling = 0\n");
+    let (dir, profile) = scratch_with_profile("tool-quiet");
     let run = |flags: &[&str]| {
         isolated(&dir)
             .env_remove("RUST_LOG")
             .args(flags)
-            .args(["search", "rust"])
+            .args(["lens", "ftp://example.org/a"])
             .args(profile_flags(&dir, &profile))
             .output()
             .expect("run")
     };
     let quiet = run(&[]);
-    assert_eq!(quiet.status.code(), Some(4), "{}", text_of(&quiet));
-    assert_eq!(parse_json(&quiet.stderr)["code"], "ownserp.budget_refused");
+    assert_eq!(quiet.status.code(), Some(2), "{}", text_of(&quiet));
+    assert_eq!(parse_json(&quiet.stderr)["code"], "ownserp.bad_request");
     let loud = run(&["-v"]);
     let text = text_of(&loud);
     assert!(text.contains("tool call failed"), "{text}");
@@ -249,24 +237,6 @@ fn each_failure_class_exits_with_its_documented_code() {
         text_of(&config).contains("unknown variant `gold`"),
         "{}",
         text_of(&config)
-    );
-
-    let zero_ceiling = dir.join("zero-ceiling.toml");
-    std::fs::write(&zero_ceiling, "per_call_credit_ceiling = 0\n").expect("profile");
-    let refused = isolated(&dir)
-        .args(["search", "rust"])
-        .args(profile_flags(&dir, &zero_ceiling))
-        .output()
-        .expect("run");
-    assert_eq!(refused.status.code(), Some(4), "{}", text_of(&refused));
-    assert!(refused.stdout.is_empty());
-    let refusal = String::from_utf8_lossy(&refused.stderr);
-    assert!(refusal.contains("ownserp.budget_refused"), "{refusal}");
-    assert!(
-        refusal.contains(
-            "budget refused: per-call ceiling: 1 credits is above the per-call ceiling of 0"
-        ),
-        "{refusal}"
     );
 
     let plain = ownserp()

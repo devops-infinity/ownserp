@@ -1,7 +1,12 @@
+mod broken_start;
+mod delivery;
 mod http;
 mod identity;
 mod instructions;
+mod live_serving;
 mod openapi;
+mod problem_news;
+mod program_file;
 mod rest;
 mod rest_arguments;
 mod rest_negotiation;
@@ -10,12 +15,17 @@ pub(crate) mod run_once;
 mod run_once_files;
 pub(crate) mod signals;
 mod skills;
+mod start_fault;
 mod stdio;
 mod tasks;
 #[cfg(test)]
 mod test_support;
+#[cfg(test)]
+mod told_tests;
 
 pub use http::{serve_http, serve_http_on};
+pub use program_file::{program_file, watch_program_file};
+pub use start_fault::StartFault;
 pub use stdio::{serve_io, serve_stdio};
 
 use std::borrow::Cow;
@@ -45,17 +55,21 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
 
-use crate::audit::{self, AuditEntry, CallIdentity};
+use crate::audit::{self, AuditEntry, CallIdentity, Surface};
 use crate::caller_policy::{self, CallerPolicy};
 use crate::config::Settings;
-use crate::error::{Error, RUNNING_TOOL_CALL, Result};
+use crate::error::{CREDITS_AT_RISK, Error, MAY_BE_BILLED, RUNNING_TOOL_CALL, Result};
+use crate::response::{rewrite_body, with_fitted_note};
 use crate::sync::lock;
 use crate::tools::progress::{Progress, ProgressSink};
 use crate::tools::{self, ToolContext};
+use crate::work_states::{self, CallEnd, PaidCall, opening_problems};
 use crate::{APP_NAME, VERSION};
 
+use delivery::Delivery;
 use identity::{echo_trace, identity_of};
 use instructions::{instructions, server_icon};
+use live_serving::LiveServing;
 use tasks::{CancelEffect, TaskSnapshot};
 
 const CACHE_TTL_MS: u64 = 60_000;
@@ -159,8 +173,7 @@ impl Metrics {
 /// MCP server handler that lists the tools and runs each call.
 #[derive(Clone)]
 pub struct OwnserpHandler {
-    context: Arc<ToolContext>,
-    tools: Arc<Vec<Tool>>,
+    live: Arc<LiveServing>,
     metrics: Arc<Metrics>,
     shutdown: CancellationToken,
     client_gone: CancellationToken,
@@ -169,7 +182,7 @@ pub struct OwnserpHandler {
     callers: Arc<CallerPolicy>,
     calls: TaskTracker,
     keyed_running: TaskTracker,
-    run_once: Arc<run_once::RunOnceStore>,
+    audience: Arc<problem_news::Audience>,
     keyed_calls: Arc<Semaphore>,
     #[cfg(test)]
     deadline_cap: Option<Duration>,
@@ -186,11 +199,23 @@ impl OwnserpHandler {
         call_deadline: Option<Duration>,
     ) -> Result<Self> {
         let tools = tools::definitions(&settings)?;
-        Self::assemble(ToolContext::new(settings)?, tools, call_deadline)
+        Ok(Self::assemble(
+            ToolContext::new(settings)?,
+            tools,
+            call_deadline,
+        ))
     }
 
     pub(crate) async fn start(settings: Settings, call_deadline: Duration) -> Result<Self> {
-        tokio::task::spawn_blocking(move || Self::with_deadline(settings, Some(call_deadline)))
+        let start = move || {
+            let tools = tools::definitions(&settings)?;
+            let context = ToolContext::for_server(settings)?;
+            work_states::make_own_mark(context.settings.ledger_dir());
+            let handler = Self::assemble(context, tools, Some(call_deadline));
+            tools::note_conditions(&handler.context());
+            Ok(handler)
+        };
+        tokio::task::spawn_blocking(start)
             .await
             .map_err(|error| Error::Io {
                 context: "starting the server",
@@ -200,7 +225,7 @@ impl OwnserpHandler {
 
     pub(crate) async fn flush_ledger(&self) {
         self.drain_calls().await;
-        let ledger = self.context.ledger.clone();
+        let ledger = self.context().ledger.clone();
         match tokio::task::spawn_blocking(move || ledger.flush()).await {
             Ok(Ok(())) => {}
             Ok(Err(error)) => {
@@ -269,19 +294,13 @@ impl OwnserpHandler {
     #[doc(hidden)]
     pub fn from_context(context: ToolContext, call_deadline: Option<Duration>) -> Result<Self> {
         let tools = tools::definitions(&context.settings)?;
-        Self::assemble(context, tools, call_deadline)
+        Ok(Self::assemble(context, tools, call_deadline))
     }
 
-    fn assemble(
-        context: ToolContext,
-        tools: Vec<Tool>,
-        call_deadline: Option<Duration>,
-    ) -> Result<Self> {
-        let run_once = run_once::RunOnceStore::in_ledger_dir(context.settings.ledger_dir());
+    fn assemble(context: ToolContext, tools: Vec<Tool>, call_deadline: Option<Duration>) -> Self {
         let shutdown = CancellationToken::new();
-        Ok(Self {
-            context: Arc::new(context),
-            tools: Arc::new(tools),
+        Self {
+            live: Arc::new(LiveServing::new(context, tools)),
             metrics: Arc::new(Metrics::default()),
             client_gone: shutdown.child_token(),
             shutdown,
@@ -290,11 +309,17 @@ impl OwnserpHandler {
             callers: Arc::default(),
             calls: TaskTracker::new(),
             keyed_running: TaskTracker::new(),
-            run_once: Arc::new(run_once),
+            audience: Arc::default(),
             keyed_calls: Arc::new(Semaphore::new(MAX_KEYED_CALLS)),
             #[cfg(test)]
             deadline_cap: None,
-        })
+        }
+    }
+
+    /// Keeps the paid tools closed until the settings can be used.
+    pub(crate) fn with_start_fault(self, fault: StartFault) -> Self {
+        self.live.close(fault);
+        self
     }
 
     pub(crate) fn with_callers(mut self, callers: CallerPolicy) -> Self {
@@ -309,7 +334,7 @@ impl OwnserpHandler {
     }
 
     fn floored_deadline(&self, name: &str) -> Option<Duration> {
-        let own = tools::specs::find(name).map(|spec| spec.call_deadline(&self.context.settings));
+        let own = tools::specs::find(name).map(|spec| spec.call_deadline(&self.context().settings));
         match (own, self.call_deadline) {
             (Some(own), Some(floor)) => Some(own.max(floor)),
             (own, floor) => own.or(floor),
@@ -338,10 +363,11 @@ impl OwnserpHandler {
     }
 
     fn refusal(&self, name: &str) -> Option<Error> {
-        if self.tools.iter().any(|tool| tool.name == name) {
+        if self.tools().iter().any(|tool| tool.name == name) {
             return None;
         }
-        let settings = &self.context.settings;
+        let context = self.context();
+        let settings = &context.settings;
         let switch = tools::specs::find(name)
             .and_then(|spec| settings.disabled_by(spec.name, tools::specs::switch(spec)));
         Some(match switch {
@@ -355,21 +381,24 @@ impl OwnserpHandler {
         })
     }
 
-    /// Tools this handler serves.
-    pub fn tools(&self) -> &[Tool] {
-        &self.tools
+    pub(crate) fn context(&self) -> Arc<ToolContext> {
+        self.live.current().context
+    }
+
+    /// Tools this handler serves now; an edit of the profile can change them.
+    pub fn tools(&self) -> Arc<Vec<Tool>> {
+        self.live.current().tools
     }
 
     pub(crate) fn tools_for(&self, caller: Option<&str>) -> Vec<Tool> {
         let allowed = self.callers.tools_of(caller);
-        self.tools
+        self.tools()
             .iter()
             .filter(|tool| {
                 allowed
                     .as_ref()
                     .is_none_or(|names| names.iter().any(|name| tool.name == name.as_str()))
             })
-            .filter(|tool| self.callers.can_ever_fit(caller, tool.name.as_ref()))
             .cloned()
             .collect()
     }
@@ -383,10 +412,16 @@ impl OwnserpHandler {
         move |tool: &str| allowed.iter().any(|name| name == tool)
     }
 
+    #[expect(
+        deprecated,
+        reason = "clients on 2025-11-25 take log messages only from a server that declares them"
+    )]
     fn info_for(&self, caller: Option<&str>) -> ServerConfig {
         let mut server_config = ServerConfig::new(
             ServerCapabilities::builder()
                 .enable_tools()
+                .enable_tool_list_changed()
+                .enable_logging()
                 .enable_resources()
                 .enable_prompts()
                 .enable_completions()
@@ -401,8 +436,19 @@ impl OwnserpHandler {
             .with_website_url("https://github.com/devops-infinity/ownserp")
             .with_icons(vec![server_icon()]);
         let may_call = self.may_call_for(caller);
-        server_config.instructions = Some(instructions(&self.context.settings, &may_call));
+        let context = self.context();
+        let usual = instructions(&context.settings, &may_call);
+        let opening = opening_problems(context.settings.ledger_dir(), caller, &may_call);
+        server_config.instructions = Some(match opening {
+            Some(problems) => format!("{problems}\n{usual}"),
+            None => usual,
+        });
         server_config
+    }
+
+    #[cfg(test)]
+    fn get_info_text(&self) -> String {
+        self.info_for(None).instructions.expect("instructions")
     }
 
     /// Shared call counters.
@@ -419,8 +465,8 @@ impl std::fmt::Debug for OwnserpHandler {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let mut debug = formatter.debug_struct("OwnserpHandler");
         debug
-            .field("context", &self.context)
-            .field("tools", &self.tools.len())
+            .field("context", &self.context())
+            .field("tools", &self.tools().len())
             .field("metrics", &self.metrics)
             .field("shutdown", &self.shutdown)
             .field("client_gone", &self.client_gone)
@@ -447,8 +493,28 @@ impl ServerHandler for OwnserpHandler {
     ) -> std::result::Result<ServerConfig, McpError> {
         context.peer.set_peer_info(request.clone());
         let mut server_config = self.negotiate_initialize(&request)?;
-        server_config.instructions = self.info_for(identity_of(&context).caller()).instructions;
+        let identity = identity_of(&context);
+        self.audience.begin(identity.caller());
+        if identity.surface() == Surface::Stdio {
+            self.audience.follow(context.peer.clone());
+        }
+        server_config.instructions = self.info_for(identity.caller()).instructions;
         Ok(server_config)
+    }
+
+    #[expect(
+        deprecated,
+        reason = "clients on 2025-11-25 choose the level of the log messages with it"
+    )]
+    async fn set_level(
+        &self,
+        request: rmcp::model::SetLevelRequestParams,
+        context: RequestContext<RoleServer>,
+    ) -> std::result::Result<(), McpError> {
+        if identity_of(&context).surface() == Surface::Stdio {
+            self.audience.set_least_level(request.level);
+        }
+        Ok(())
     }
 
     fn supported_protocol_versions(&self) -> Cow<'static, [ProtocolVersion]> {
@@ -467,7 +533,9 @@ impl ServerHandler for OwnserpHandler {
         &self,
         context: RequestContext<RoleServer>,
     ) -> std::result::Result<DiscoverResult, McpError> {
-        let server_config = self.info_for(identity_of(&context).caller());
+        let identity = identity_of(&context);
+        self.audience.begin(identity.caller());
+        let server_config = self.info_for(identity.caller());
         Ok(
             DiscoverResult::from_server_info(PROTOCOL_VERSIONS.to_vec(), server_config)
                 .with_ttl_ms(CACHE_TTL_MS),
@@ -574,7 +642,7 @@ impl ServerHandler for OwnserpHandler {
     }
 
     fn get_tool(&self, name: &str) -> Option<Tool> {
-        self.tools.iter().find(|tool| tool.name == name).cloned()
+        self.tools().iter().find(|tool| tool.name == name).cloned()
     }
 
     async fn call_tool(
@@ -588,7 +656,9 @@ impl ServerHandler for OwnserpHandler {
         let identity = identity_of(&context);
         let span_id = identity.trace().map(|_| crate::trace::new_span_id());
         if let Some(error) = self.refusal(&name) {
-            let body = error.to_json();
+            let refused = CallToolResult::structured_error(error.to_json());
+            let told = self.with_problems(&identity, &name, refused).await;
+            let body = told.structured_content.unwrap_or_default();
             record_call(
                 &identity,
                 &name,
@@ -633,6 +703,10 @@ impl ServerHandler for OwnserpHandler {
                 .is_err()
         {
             forwarder.abort();
+        }
+        if let Some(level) = context.meta.log_level() {
+            self.send_problems_of_call(&context.peer, identity.caller(), level)
+                .await;
         }
         Ok(echo_trace(&identity, span_id.as_deref(), call_result).into())
     }
@@ -724,15 +798,17 @@ impl OwnserpHandler {
         cancellation: &CancellationToken,
     ) -> CallToolResult {
         let span_id = identity.trace().map(|_| crate::trace::new_span_id());
-        self.invoke_recorded(
-            identity,
-            name,
-            arguments,
-            cancellation,
-            Progress::silent(),
-            span_id.as_deref(),
-        )
-        .await
+        let call_result = self
+            .invoke_recorded(
+                identity,
+                name,
+                arguments,
+                cancellation,
+                Progress::silent(),
+                span_id.as_deref(),
+            )
+            .await;
+        self.with_problems(identity, name, call_result).await
     }
 
     /// Runs a tool call as `invoke_with` does, and reports each finished part of it to `sink`.
@@ -745,15 +821,17 @@ impl OwnserpHandler {
         sink: ProgressSink,
     ) -> CallToolResult {
         let span_id = identity.trace().map(|_| crate::trace::new_span_id());
-        self.invoke_recorded(
-            identity,
-            name,
-            arguments,
-            cancellation,
-            Progress::reporting_to(sink),
-            span_id.as_deref(),
-        )
-        .await
+        let call_result = self
+            .invoke_recorded(
+                identity,
+                name,
+                arguments,
+                cancellation,
+                Progress::reporting_to(sink),
+                span_id.as_deref(),
+            )
+            .await;
+        self.with_problems(identity, name, call_result).await
     }
 
     async fn invoke_recorded(
@@ -790,6 +868,11 @@ impl OwnserpHandler {
         span_id: Option<&str>,
     ) -> Screened {
         let started = Instant::now();
+        if let Some(error) = self.closed_tool(name).await {
+            record_call(identity, name, arguments, error.code(), started, span_id);
+            let refused = self.refused_result(identity.caller(), name, arguments, &error);
+            return Screened::Answered(refused);
+        }
         if let Some(error) = self.callers.tool_refusal(identity.caller(), name) {
             self.callers.note_refusal(&error);
             record_call(identity, name, arguments, error.code(), started, span_id);
@@ -824,23 +907,21 @@ impl OwnserpHandler {
         mut ticket: Option<run_once::Ticket>,
     ) -> CallToolResult {
         let started = Instant::now();
-        let worst = self
-            .callers
-            .credits_to_hold(identity.caller(), name, arguments);
-        let call_result = match self.admit_caller(identity, name, worst, started) {
+        let call_result = match self.admit_caller(identity, name, started) {
             Err(error) => self.refused_result(identity.caller(), name, arguments, &error),
             Ok(()) => {
                 if let Some(ticket) = ticket.as_mut() {
                     ticket.start();
                 }
-                let run = self.run_tool(identity.caller(), name, arguments, cancellation, progress);
+                let run = self.run_tool(identity, name, arguments, cancellation, progress);
                 let call_result = audit::on_surface(identity.surface(), run).await;
                 self.callable_next_calls(identity.caller(), name, call_result)
             }
         };
-        if let Some(ticket) = ticket {
-            self.settle_run_once(ticket, call_result.clone()).await;
-        }
+        let call_result = match ticket {
+            Some(ticket) => self.settle_run_once(ticket, call_result).await,
+            None => call_result,
+        };
         record_call(
             identity,
             name,
@@ -852,11 +933,39 @@ impl OwnserpHandler {
         call_result
     }
 
-    async fn settle_run_once(&self, ticket: run_once::Ticket, call_result: CallToolResult) {
-        let store = Arc::clone(&self.run_once);
-        let settled = tokio::task::spawn_blocking(move || store.settle(ticket, &call_result)).await;
-        if let Err(error) = settled {
+    async fn closed_tool(&self, name: &str) -> Option<Error> {
+        if !self.live.is_closed() {
+            return None;
+        }
+        let live = Arc::clone(&self.live);
+        let tool = name.to_owned();
+        tokio::task::spawn_blocking(move || live.closed_tool(&tool))
+            .await
+            .unwrap_or_else(|error| {
+                Some(Error::Io {
+                    context: "reading the settings again",
+                    source: std::io::Error::other(error),
+                })
+            })
+    }
+
+    /// Stores the answer for a repeat, and says so in the answer when it could not be stored.
+    async fn settle_run_once(
+        &self,
+        ticket: run_once::Ticket,
+        call_result: CallToolResult,
+    ) -> CallToolResult {
+        let store = self.live.current().run_once;
+        let answer = call_result.clone();
+        let settled = tokio::task::spawn_blocking(move || store.settle(ticket, &answer)).await;
+        let is_stored = settled.unwrap_or_else(|error| {
             tracing::warn!(%error, "the task that stores a run-once answer failed");
+            false
+        });
+        if is_stored || call_result.is_error == Some(true) {
+            call_result
+        } else {
+            with_fitted_note(call_result, &run_once::not_stored_note())
         }
     }
 
@@ -870,7 +979,7 @@ impl OwnserpHandler {
             return Ok(RunOnce::Run(None));
         };
         let running_for = self.running_for(name);
-        let store = Arc::clone(&self.run_once);
+        let store = self.live.current().run_once;
         let (caller, name, key, arguments) = (
             caller.map(str::to_owned),
             name.to_owned(),
@@ -895,8 +1004,9 @@ impl OwnserpHandler {
         Ok(match claimed {
             run_once::Claim::Run(ticket) => RunOnce::Run(Some(ticket)),
             run_once::Claim::Replay(call_result) => {
-                let session = self.context.ledger.committed_credits();
-                let settings = &self.context.settings;
+                let context = self.context();
+                let session = context.ledger.committed_credits();
+                let settings = &context.settings;
                 let usd =
                     crate::cost::usd_for_credits(session, settings.pack(), settings.usd_per_1k());
                 RunOnce::Replay(run_once::with_session_cost(call_result, session, usd))
@@ -924,6 +1034,21 @@ impl OwnserpHandler {
     }
 
     async fn invoke_call(
+        &self,
+        identity: CallIdentity,
+        name: String,
+        arguments: Option<Map<String, Value>>,
+        cancellation: &CancellationToken,
+        progress: Progress,
+        span_id: Option<String>,
+    ) -> CallToolResult {
+        let (caller, tool) = (identity.clone(), name.clone());
+        let answered = self.answer_call(identity, name, arguments, cancellation, progress, span_id);
+        let call_result = answered.await;
+        self.with_problems(&caller, &tool, call_result).await
+    }
+
+    async fn answer_call(
         &self,
         identity: CallIdentity,
         name: String,
@@ -960,10 +1085,15 @@ impl OwnserpHandler {
         };
         let handler = self.clone();
         let survives_disconnect = self.shutdown.child_token();
-        self.calls
+        let ledger_dir = self.context().settings.ledger_dir().to_path_buf();
+        let delivery = Delivery::new(ledger_dir, &name, identity.caller());
+        let waiting = delivery.waiting();
+        let client = cancellation.clone();
+        let call_result = self
+            .calls
             .spawn(async move {
                 let _slot = slot;
-                handler
+                let call_result = handler
                     .invoke_detached_with(
                         identity,
                         name,
@@ -972,10 +1102,15 @@ impl OwnserpHandler {
                         progress,
                         span_id,
                     )
-                    .await
+                    .await;
+                let has_left = client.is_cancelled() || handler.client_gone.is_cancelled();
+                delivery.end(&call_result, has_left);
+                call_result
             })
             .await
-            .unwrap_or_else(|_| CallToolResult::structured_error(Error::Cancelled.to_json()))
+            .unwrap_or_else(|_| CallToolResult::structured_error(Error::Cancelled.to_json()));
+        waiting.hand_over();
+        call_result
     }
 
     fn keyed_slot(
@@ -1100,7 +1235,7 @@ impl OwnserpHandler {
         self.callable_next_calls(caller, name, refused)
     }
 
-    fn refused_response(
+    async fn refused_response(
         &self,
         identity: &CallIdentity,
         span_id: Option<&str>,
@@ -1117,7 +1252,8 @@ impl OwnserpHandler {
             span_id,
         );
         let refused = self.refused_result(identity.caller(), name, arguments, error);
-        echo_trace(identity, span_id, refused).into()
+        let told = self.with_problems(identity, name, refused).await;
+        echo_trace(identity, span_id, told).into()
     }
 
     fn callable_next_calls(
@@ -1134,9 +1270,7 @@ impl OwnserpHandler {
         };
         let before = body.get("nextCalls").cloned();
         tools::drop_refused_calls(&mut body, name, |tool| {
-            self.refusal(tool).is_none()
-                && self.callers.tool_refusal(caller, tool).is_none()
-                && self.callers.can_ever_fit(caller, tool)
+            self.refusal(tool).is_none() && self.callers.tool_refusal(caller, tool).is_none()
         });
         if body.get("nextCalls") == before.as_ref() {
             return call_result;
@@ -1144,20 +1278,14 @@ impl OwnserpHandler {
         CallToolResult::structured_error(body)
     }
 
-    fn admit_caller(
-        &self,
-        identity: &CallIdentity,
-        name: &str,
-        worst: u64,
-        now: Instant,
-    ) -> Result<()> {
+    fn admit_caller(&self, identity: &CallIdentity, name: &str, now: Instant) -> Result<()> {
         let caller = identity.caller().filter(|_| self.refusal(name).is_none());
-        self.callers.admit(caller, name, worst, now)
+        self.callers.admit(caller, name, now)
     }
 
     async fn run_tool(
         &self,
-        caller: Option<&str>,
+        identity: &CallIdentity,
         name: &str,
         arguments: Option<&Map<String, Value>>,
         cancellation: &CancellationToken,
@@ -1168,12 +1296,19 @@ impl OwnserpHandler {
         }
         let guard = self.metrics.begin_call();
         self.metrics.count_tool_call(name);
+        let context = self.context();
+        let paid_call = PaidCall::new(context.settings.ledger_dir(), name, identity.caller());
         let call = tools::progress::reporting(
             progress,
             caller_policy::acting_for(
                 &self.callers,
-                caller,
-                Box::pin(tools::call(&self.context, name, arguments, cancellation)),
+                identity.caller(),
+                Arc::clone(&paid_call).scope(Box::pin(tools::call(
+                    &context,
+                    name,
+                    arguments,
+                    cancellation,
+                ))),
             ),
         );
         let stop = if is_keyed(name, arguments) {
@@ -1186,11 +1321,30 @@ impl OwnserpHandler {
             arguments,
             run_call(call, cancellation, stop, self.deadline_for(name)).await,
         );
-        if call_result.is_error.unwrap_or(false) {
+        let call_result = if call_result.is_error.unwrap_or(false) {
             self.metrics.count_error();
+            with_credits_at_risk(call_result, paid_call.at_risk())
+        } else {
+            call_result
+        };
+        let end = self.end_of(identity, &call_result);
+        let ended = tokio::task::spawn_blocking(move || paid_call.end(end)).await;
+        if let Err(error) = ended {
+            tracing::warn!(%error, "the task that ends the state of a paid call failed");
         }
         drop(guard);
         call_result
+    }
+
+    // The command line tells its user about a stop itself, so only a cut off server call waits for a notice.
+    fn end_of(&self, identity: &CallIdentity, call_result: &CallToolResult) -> CallEnd {
+        if !is_cancelled(call_result) || identity.surface() == Surface::Cli {
+            CallEnd::Answered
+        } else if self.shutdown.is_cancelled() {
+            CallEnd::CutOff("the server stopped before its answer was ready,")
+        } else {
+            CallEnd::CutOff("it was cancelled, or its client left, before its answer was ready,")
+        }
     }
 
     async fn start_task(
@@ -1211,7 +1365,8 @@ impl OwnserpHandler {
                 span_id.as_deref(),
             );
             let refused = self.refused_result(identity.caller(), &name, arguments.as_ref(), &error);
-            let answered = echo_trace(&identity, span_id.as_deref(), refused);
+            let told = self.with_problems(&identity, &name, refused).await;
+            let answered = echo_trace(&identity, span_id.as_deref(), told);
             return TaskStart::Answered(Box::new(answered.into()));
         }
         let screened = self
@@ -1220,18 +1375,13 @@ impl OwnserpHandler {
         let ticket = match screened {
             Screened::Run(ticket) => ticket,
             Screened::Answered(call_result) => {
-                let answered = echo_trace(&identity, span_id.as_deref(), call_result);
+                let told = self.with_problems(&identity, &name, call_result).await;
+                let answered = echo_trace(&identity, span_id.as_deref(), told);
                 return TaskStart::Answered(Box::new(answered.into()));
             }
         };
-        let worst = self
-            .callers
-            .credits_to_hold(identity.caller(), &name, arguments.as_ref());
-        let admitted = self
-            .callers
-            .check_admit(identity.caller(), &name, worst, Instant::now());
-        let run = admitted
-            .and_then(|()| self.keyed_slot(&name, arguments.as_ref()))
+        let run = self
+            .keyed_slot(&name, arguments.as_ref())
             .map(|keyed| TaskRun {
                 identity: identity.clone(),
                 name: name.clone(),
@@ -1251,6 +1401,7 @@ impl OwnserpHandler {
                     arguments.as_ref(),
                     &error,
                 );
+                let refused = refused.await;
                 TaskStart::Answered(Box::new(refused))
             }
         }
@@ -1285,6 +1436,7 @@ impl OwnserpHandler {
             ticket,
             keyed,
         } = run;
+        let tool = name.clone();
         let cancellation = self.shutdown.child_token();
         let status = task_context.clone();
         let sink: ProgressSink = Arc::new(move |progress, total, message: &str| {
@@ -1322,7 +1474,10 @@ impl OwnserpHandler {
         if is_cancelled(&call_result) && self.client_gone.is_cancelled() {
             return Err(cancelled_task(&task_context));
         }
-        Ok(echo_trace(&identity, span_id.as_deref(), call_result))
+        let told = self
+            .with_problems_unmarked(&identity, &tool, call_result)
+            .await;
+        Ok(echo_trace(&identity, span_id.as_deref(), told))
     }
 }
 
@@ -1387,10 +1542,7 @@ fn with_next_calls(
     let content = call_result.structured_content.as_ref();
     let is_complete = content.is_some_and(|body| {
         body.get("nextCalls").is_some()
-            || body
-                .get(crate::error::MAY_BE_BILLED)
-                .and_then(Value::as_bool)
-                == Some(false)
+            || body.get(MAY_BE_BILLED).and_then(Value::as_bool) == Some(false)
     });
     if is_complete {
         return call_result;
@@ -1404,6 +1556,21 @@ fn with_next_calls(
         _ => return call_result,
     };
     CallToolResult::structured_error(tools::error_body(name, arguments, &error))
+}
+
+/// Says in a failed answer how many credits it can have cost, also when only an earlier part of it was billed.
+fn with_credits_at_risk(call_result: CallToolResult, credits: u64) -> CallToolResult {
+    if credits == 0 {
+        return call_result;
+    }
+    rewrite_body(
+        call_result,
+        |body| {
+            body.insert(MAY_BE_BILLED.to_owned(), Value::Bool(true));
+            body.insert(CREDITS_AT_RISK.to_owned(), Value::from(credits));
+        },
+        None,
+    )
 }
 
 fn is_cancelled(call_result: &CallToolResult) -> bool {
@@ -1997,7 +2164,7 @@ mod tests {
             ("OWNSERP_TOKEN_STORE", store.to_str().expect("utf-8 path")),
         ];
         let settings = test_settings(&scratch, &env, false);
-        let callers = CallerPolicy::load(&settings).expect("the caller policy loads");
+        let callers = CallerPolicy::load(&settings);
         let context = ToolContext::with_base_url(settings, "http://127.0.0.1:9").expect("context");
         let handler = OwnserpHandler::from_context(context, None).expect("handler");
         (handler.with_callers(callers), scratch)
@@ -2011,7 +2178,7 @@ mod tests {
 
     fn claim_key(handler: &OwnserpHandler, caller: &str, key: &str) -> run_once::Ticket {
         let arguments = keyed_scrape(key);
-        let claimed = handler.run_once.claim(
+        let claimed = handler.live.current().run_once.claim(
             Some(caller),
             "scrape",
             key,
@@ -2066,11 +2233,8 @@ mod tests {
         .expect("profile");
         let settings = test_settings(&scratch, &[], true);
         let handler = OwnserpHandler::new(settings.clone()).expect("handler");
-        let names: Vec<&str> = handler
-            .tools()
-            .iter()
-            .map(|tool| tool.name.as_ref())
-            .collect();
+        let tools = handler.tools();
+        let names: Vec<&str> = tools.iter().map(|tool| tool.name.as_ref()).collect();
         assert_eq!(names, ["search", "usage"]);
         let text = instructions(&settings, &|_| true);
         assert!(text.contains("search: "), "{text}");
@@ -2402,21 +2566,17 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_stored_answer_replays_on_the_task_path_with_the_caller_window_full() {
+    async fn a_stored_answer_replays_and_a_fresh_task_starts_past_calls_per_minute() {
         let (handler, _scratch) = handler_with_policy("task-replay", ONE_CALL_A_MINUTE);
         let ticket = claim_key(&handler, "alpha", "stored-0001");
         let stored = serde_json::json!({"answer": "stored", "notes": []});
-        handler
-            .run_once
-            .settle(ticket, &CallToolResult::structured(stored));
+        let store = handler.live.current().run_once;
+        assert!(store.settle(ticket, &CallToolResult::structured(stored)));
         let now = Instant::now();
-        let used = handler.callers.admit(Some("alpha"), "search", 0, now);
-        used.expect("the minute window holds one call");
-        let limited = handler
-            .callers
-            .check_admit(Some("alpha"), "scrape", 0, now)
-            .expect_err("the minute window is full");
-        assert_eq!(limited.code(), "ownserp.caller_rate_limited");
+        for _ in 0..2 {
+            let counted = handler.callers.admit(Some("alpha"), "search", now);
+            counted.expect("a call past callsPerMinute runs");
+        }
         let replay = answered(
             handler
                 .start_task(
@@ -2431,19 +2591,18 @@ mod tests {
         let body = replay.structured_content.expect("body");
         assert_eq!(body["answer"], "stored");
         assert_eq!(body["notes"][0]["code"], "replayed");
-        let fresh = answered(
-            handler
-                .start_task(
-                    CallIdentity::rest().with_caller(Some("alpha")),
-                    "scrape".to_owned(),
-                    keyed_scrape("fresh-0001"),
-                    None,
-                )
-                .await,
-        );
-        assert_eq!(code_of(&fresh), Some("ownserp.caller_rate_limited"));
-        assert_eq!(handler.task_counts(), (0, 0));
-        drop(claim_key(&handler, "alpha", "fresh-0001"));
+        let fresh = handler
+            .start_task(
+                CallIdentity::rest().with_caller(Some("alpha")),
+                "scrape".to_owned(),
+                keyed_scrape("fresh-0001"),
+                None,
+            )
+            .await;
+        let TaskStart::Answered(started) = fresh else {
+            panic!("the task was sent back to run now");
+        };
+        assert!(matches!(*started, CallToolResponse::Task(_)), "{started:?}");
     }
 
     #[tokio::test]
@@ -2514,9 +2673,8 @@ mod tests {
         let (handler, scratch) = handler_at("run-once-restart", "http://127.0.0.1:9");
         let ticket = claim_key(&handler, "reader", "restart-0001");
         let stored = serde_json::json!({"answer": "before", "notes": []});
-        handler
-            .run_once
-            .settle(ticket, &CallToolResult::structured(stored));
+        let store = handler.live.current().run_once;
+        assert!(store.settle(ticket, &CallToolResult::structured(stored)));
         handler.flush_ledger().await;
         drop(handler);
         let settings = test_settings(&scratch, &[("SERPER_API_KEY", "test-key")], false);
@@ -2864,5 +3022,138 @@ mod tests {
             serde_json::json!(["news"]),
             "{answer}"
         );
+    }
+
+    fn problems_in(call_result: &CallToolResult) -> Vec<(String, String)> {
+        let word = |problem: &Value, key: &str| problem[key].as_str().expect("a word").to_owned();
+        call_result
+            .structured_content
+            .as_ref()
+            .and_then(|body| body.get("problems"))
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .map(|problem| (word(problem, "level"), word(problem, "code")))
+            .collect()
+    }
+
+    fn query(words: &str) -> Map<String, Value> {
+        serde_json::json!({"q": words})
+            .as_object()
+            .cloned()
+            .expect("object")
+    }
+
+    #[tokio::test]
+    async fn a_call_its_client_left_is_told_in_the_next_answer_of_that_caller_once() {
+        let upstream =
+            crate::test_upstream::delayed_search_upstream(Duration::from_millis(400), 200).await;
+        let (handler, _scratch) = handler_at("told-cut-off", &upstream.uri());
+        let alpha = CallIdentity::http().with_caller(Some("alpha"));
+        let beta = CallIdentity::http().with_caller(Some("beta"));
+        let cancellation = CancellationToken::new();
+        let leaving = async {
+            tokio::time::sleep(Duration::from_millis(150)).await;
+            cancellation.cancel();
+        };
+        let first = query("first");
+        let (left, ()) = tokio::join!(
+            handler.invoke_with(&alpha, "search", Some(&first), &cancellation),
+            leaving
+        );
+        assert_eq!(left.is_error, Some(true));
+        let ask = async |identity: &CallIdentity, words: &str| {
+            let given = query(words);
+            handler
+                .invoke_with(identity, "search", Some(&given), &CancellationToken::new())
+                .await
+        };
+        assert!(problems_in(&ask(&beta, "second").await).is_empty());
+        let told = ask(&alpha, "third").await;
+        assert_eq!(
+            problems_in(&told),
+            [("failed".to_owned(), "call.cut_off".to_owned())]
+        );
+        let body = told.structured_content.expect("body");
+        let problem = &body["problems"][0];
+        let message = problem["message"].as_str().expect("message");
+        assert!(message.contains("after 1 paid request"), "{message}");
+        assert_eq!(problem["nextCall"]["tool"], "usage");
+        assert!(problems_in(&ask(&alpha, "fourth").await).is_empty());
+        let row = handler.context().ledger.totals().expect("totals");
+        assert_eq!(row.credits, 4, "the cut off call is counted once");
+    }
+
+    #[tokio::test]
+    async fn a_refused_key_and_an_empty_account_are_told_until_a_call_works_again() {
+        for (status, message, code) in [
+            (401, "Unauthorized.", "api_key.refused"),
+            (400, "Not enough credits", "serper.no_credits"),
+        ] {
+            let upstream = wiremock::MockServer::start().await;
+            wiremock::Mock::given(wiremock::matchers::path("/search"))
+                .respond_with(
+                    wiremock::ResponseTemplate::new(status)
+                        .set_body_json(serde_json::json!({"message": message})),
+                )
+                .up_to_n_times(1)
+                .mount(&upstream)
+                .await;
+            let (handler, _scratch) = handler_at("told-account", &upstream.uri());
+            let identity = CallIdentity::default();
+            let ask = async |words: &str| {
+                let given = query(words);
+                handler
+                    .invoke_with(&identity, "search", Some(&given), &CancellationToken::new())
+                    .await
+            };
+            assert_eq!(ask("first").await.is_error, Some(true));
+            let usage = handler
+                .invoke_with(&identity, "usage", None, &CancellationToken::new())
+                .await;
+            let body = usage.structured_content.expect("body");
+            let problem = &body["problems"][0];
+            assert_eq!(problem["level"], "failed", "{body}");
+            assert_eq!(problem["code"], code, "{body}");
+            wiremock::Mock::given(wiremock::matchers::path("/search"))
+                .respond_with(
+                    wiremock::ResponseTemplate::new(200)
+                        .set_body_json(serde_json::json!({"organic": []})),
+                )
+                .mount(&upstream)
+                .await;
+            let healed = ask("second").await;
+            assert!(
+                problems_in(&healed).contains(&("recovered".to_owned(), code.to_owned())),
+                "{healed:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_ledger_that_cannot_be_written_is_told_and_its_end_too() {
+        let (handler, _scratch) = handler_at("told-ledger", "http://127.0.0.1:9");
+        let ledger_dir = handler.context().settings.ledger_dir().to_path_buf();
+        let blocked = ledger_dir.join("calls.reservations.jsonl.tmp");
+        std::fs::create_dir(&blocked).expect("a folder where the claim copy goes");
+        let context = handler.context();
+        assert!(context.ledger.reserve(crate::Credits::new(1)).is_err());
+        tools::note_conditions(&context);
+        let session = work_states::Sessions::default();
+        let told = |caller| session.take_news(&ledger_dir, caller, &|_| true);
+        let notes = told(None);
+        assert_eq!(notes[0].code, "ledger.unwritten", "{notes:?}");
+        assert!(notes[0].message.contains("writing the ledger fails: "));
+        std::fs::remove_dir(&blocked).expect("free again");
+        drop(
+            context
+                .ledger
+                .reserve(crate::Credits::new(1))
+                .expect("a claim"),
+        );
+        let record = crate::ledger::CallRecord::default();
+        context.ledger.append(record).expect("a row");
+        tools::note_conditions(&context);
+        assert_eq!(told(None)[0].level, work_states::ProblemLevel::Recovered);
     }
 }

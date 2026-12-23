@@ -62,6 +62,17 @@ impl LiveKey {
         lock(&self.state).key.clone()
     }
 
+    pub(crate) fn problem(&self) -> Option<String> {
+        let state = lock(&self.state);
+        if state.key.is_some() {
+            return None;
+        }
+        Some(state.error.as_ref().map_or_else(
+            || "no Serper API key is set".to_owned(),
+            |cause| format!("no usable Serper API key: {cause}"),
+        ))
+    }
+
     pub(crate) async fn require(&self) -> Result<()> {
         if self.current().is_some() || self.replacement_for(None).await.is_some() {
             return Ok(());
@@ -91,10 +102,25 @@ impl LiveKey {
             }
             Err(error) => {
                 tracing::warn!(%error, "the keychain read task failed");
+                lock(&self.state).error =
+                    Some("reading the OS keychain crashed inside ownserp".to_owned());
                 return None;
             }
         };
-        let key = Arc::new(ApiKey::new(found?).ok()?);
+        let Some(found) = found else {
+            lock(&self.state).error = None;
+            return None;
+        };
+        let key = match ApiKey::new(found) {
+            Ok(key) => Arc::new(key),
+            Err(error) => {
+                lock(&self.state).error = Some(format!(
+                    "the OS keychain holds a key, but {}",
+                    error.problem_text()
+                ));
+                return None;
+            }
+        };
         {
             let mut state = lock(&self.state);
             state.error = None;

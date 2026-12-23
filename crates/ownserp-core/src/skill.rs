@@ -10,7 +10,7 @@ const SKILL_DOCUMENT: &str = include_str!("../skill/SKILL.md");
 const SKILL_MIME_TYPE: &str = "text/markdown";
 const SKILL_RESOURCE_NAME: &str = "ownserp-skill";
 const SKILL_TITLE: &str = "OwnSERP agent skill";
-const SKILL_DESCRIPTION: &str = "How to pick an OwnSERP tool by job and price, keep spend inside the budget, shape results, and recover from every ownserp error code. Read it before the first tool call.";
+const SKILL_DESCRIPTION: &str = "How to pick an OwnSERP tool by job and price, spend few credits, shape results, and recover from every ownserp error code. Read it before the first tool call.";
 
 /// Text of the embedded SKILL.md.
 #[must_use]

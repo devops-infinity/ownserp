@@ -32,6 +32,15 @@ pub(crate) fn stamp_of(path: &Path) -> std::io::Result<Option<FileStamp>> {
     }
 }
 
+/// The stamp of the file a link names, for a file that ownserp reads through links.
+pub(crate) fn target_stamp_of(path: &Path) -> std::io::Result<Option<FileStamp>> {
+    match std::fs::metadata(path) {
+        Ok(metadata) => Ok(Some(stamp_from(&metadata))),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
 #[cfg(unix)]
 fn stamp_from(metadata: &std::fs::Metadata) -> FileStamp {
     use std::os::unix::fs::MetadataExt;

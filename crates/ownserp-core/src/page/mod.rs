@@ -1,7 +1,9 @@
+mod blocked;
 mod linked_data;
 mod markdown;
 mod meta;
 
+pub(crate) use blocked::shown_instead;
 pub(crate) use markdown::{outline, tidy};
 pub(crate) use meta::{metadata, title};
 

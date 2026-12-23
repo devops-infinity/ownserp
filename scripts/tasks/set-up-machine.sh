@@ -3,17 +3,17 @@ set -Eeuo pipefail
 
 REPO="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd)"
 source "$REPO/scripts/tasks/lib.sh"
+INSTALL_PROGRAM="ownserp"
+source "$REPO/scripts/tasks/install-lib.sh"
+use_newer_bash "${BASH_SOURCE[0]}" "$@"
 require_bash 4.4
 shopt -s inherit_errexit
 
 BINARY="${HOME:+$HOME/.local/bin/ownserp}"
 CHECK_ONLY=0
 FAILED_STEPS=()
-OLD_PROCESSES=()
-readonly SERVER_STOP_TRIES=50
 CURRENT_STEP=""
 STEP_HAS_REASON=0
-STAGED_FILE=""
 
 usage() {
 	cat <<'USAGE'
@@ -41,24 +41,19 @@ Options:
   -V, --version     show the repository version
 
 HOME must be set. An XDG folder variable or CODEX_HOME counts only when it
-holds an absolute path. jq is needed.
+holds an absolute path. The Claude Code entry needs jq.
 
 Example:
   scripts/setup.sh machine
 
 Exit codes:
   0    every step finished or was not needed
-  1    one or more steps did not finish, each is named; or HOME is unset, jq is
-       missing, or there is no installed binary
+  1    one or more steps did not finish, each is named; or HOME is unset, or
+       there is no installed binary
   2    the command line was wrong
   130  the run was interrupted
   143  the run was stopped by a termination signal
 USAGE
-}
-
-discard_staged_file() {
-	[[ -z "$STAGED_FILE" ]] || rm -f -- "$STAGED_FILE"
-	STAGED_FILE=""
 }
 
 rerun_command() {
@@ -113,20 +108,6 @@ parse_args() {
 	BINARY="$(absolute_path "$BINARY" "$PWD")"
 }
 
-absolute_or_default() {
-	local value="$1" fallback="$2"
-	[[ "$value" == /* ]] || value="$fallback"
-	printf '%s\n' "$value"
-}
-
-data_home() {
-	absolute_or_default "${XDG_DATA_HOME:-}" "$HOME/.local/share"
-}
-
-config_home() {
-	absolute_or_default "${XDG_CONFIG_HOME:-}" "$HOME/.config"
-}
-
 has_command() {
 	command -v "$1" >/dev/null 2>&1
 }
@@ -175,48 +156,12 @@ sync_passage_model() {
 	return "$status"
 }
 
-write_output_of() {
-	local target="$1" directory name
-	shift
-	directory="$(dirname -- "$target")"
-	name="${target##*/}"
-	mkdir -p -- "$directory" || return 1
-	find "$directory/" -maxdepth 1 -type f -name ".$name.new.??????" -mmin +60 -delete 2>/dev/null || true
-	STAGED_FILE="$(mktemp "$directory/.$name.new.XXXXXX")" || return 1
-	if ! { run_limited 60 "$@" >"$STAGED_FILE" && chmod 0644 "$STAGED_FILE" && mv -f -- "$STAGED_FILE" "$target"; }; then
-		discard_staged_file
-		step_problem "$CURRENT_STEP: $target was not written from $(shell_command "$@")"
-		return 1
-	fi
-	STAGED_FILE=""
-	log_line INFO "wrote $target"
+run_help_command() {
+	run_limited 60 "$@"
 }
 
-zsh_completion_directory() {
-	local brew_prefix=""
-	if has_command brew; then
-		brew_prefix="$(brew --prefix 2>/dev/null || true)"
-	fi
-	if [[ -n "$brew_prefix" && -w "$brew_prefix/share/zsh/site-functions" ]]; then
-		printf '%s/share/zsh/site-functions\n' "$brew_prefix"
-		return 0
-	fi
-	printf '%s/zsh/site-functions\n' "$(data_home)"
-}
-
-write_shell_help() {
-	local zsh_directory
-	write_output_of "$(data_home)/bash-completion/completions/ownserp" "$BINARY" completions bash || return 1
-	if has_command zsh; then
-		zsh_directory="$(zsh_completion_directory)"
-		write_output_of "$zsh_directory/_ownserp" "$BINARY" completions zsh || return 1
-		[[ "$zsh_directory" != "$(data_home)/zsh/site-functions" ]] ||
-			log_line INFO "for zsh completions, add this line to ~/.zshrc before compinit: fpath=($(shell_command "$zsh_directory") \$fpath)"
-	fi
-	if has_command fish; then
-		write_output_of "$(config_home)/fish/completions/ownserp.fish" "$BINARY" completions fish || return 1
-	fi
-	write_output_of "$(data_home)/man/man1/ownserp.1" "$BINARY" man
+write_ownserp_help() {
+	write_shell_help "$BINARY"
 }
 
 claude_entry_field() {
@@ -295,6 +240,11 @@ claude_config_entry() {
 
 register_with_claude_code() {
 	local status=0 description
+	if ! has_command jq; then
+		has_command claude || [[ -f "${CLAUDE_CONFIG_DIR:-$HOME}/.claude.json" ]] || return 0
+		step_problem "$CURRENT_STEP: jq is missing, so the Claude Code entry was not checked; $(install_hint jq), then run: $(rerun_command)"
+		return 1
+	fi
 	description="$(claude_config_entry)"
 	if [[ -n "$description" ]]; then
 		keep_claude_entry "$description"
@@ -335,106 +285,6 @@ register_with_ai_tools() {
 	return "$status"
 }
 
-elapsed_secs() {
-	local elapsed
-	elapsed="$(ps -o etime= -p "$1" 2>/dev/null || true)"
-	elapsed="${elapsed//[[:space:]]/}"
-	[[ "$elapsed" =~ ^(([0-9]+)-)?(([0-9]+):)?([0-9]+):([0-9]+)$ ]] || return 1
-	printf '%s\n' "$((10#${BASH_REMATCH[2]:-0} * 86400 + 10#${BASH_REMATCH[4]:-0} * 3600 + 10#${BASH_REMATCH[5]} * 60 + 10#${BASH_REMATCH[6]}))"
-}
-
-modified_secs() {
-	local seconds
-	seconds="$(stat -c %Y "$1" 2>/dev/null || true)"
-	[[ "$seconds" =~ ^[0-9]+$ ]] || seconds="$(stat -f %m "$1" 2>/dev/null || true)"
-	[[ "$seconds" =~ ^[0-9]+$ ]] || return 1
-	printf '%s\n' "$seconds"
-}
-
-started_before_install() {
-	local elapsed installed_at
-	elapsed="$(elapsed_secs "$1")" || return 0
-	installed_at="$(modified_secs "$BINARY")" || return 0
-	(($(date +%s) - elapsed < installed_at))
-}
-
-runs_the_replaced_binary() {
-	local process_id="$1" program
-	if [[ -d "/proc/$process_id" ]]; then
-		program="$(readlink "/proc/$process_id/exe" 2>/dev/null || true)"
-		[[ "$program" == *" (deleted)" && "${program% (deleted)}" -ef "$BINARY" ]]
-		return
-	fi
-	program="$(ps -o comm= -p "$process_id" 2>/dev/null || true)"
-	[[ "$program" == /* && "$program" -ef "$BINARY" ]] && started_before_install "$process_id"
-}
-
-processes_on_the_replaced_binary() {
-	local process_id
-	while IFS= read -r process_id; do
-		[[ -n "$process_id" ]] || continue
-		if runs_the_replaced_binary "$process_id"; then
-			printf '%s\n' "$process_id"
-		fi
-	done < <(pgrep -x ownserp || true)
-}
-
-report_running_servers() {
-	local subject pronoun label listed
-	has_command pgrep || return 0
-	mapfile -t OLD_PROCESSES < <(processes_on_the_replaced_binary)
-	((${#OLD_PROCESSES[@]})) || return 0
-	subject="${#OLD_PROCESSES[@]} running ownserp processes still run the build they started with"
-	pronoun="them"
-	label="process IDs"
-	if ((${#OLD_PROCESSES[@]} == 1)); then
-		subject="1 running ownserp process still runs the build it started with"
-		pronoun="it"
-		label="process ID"
-	fi
-	listed="$(printf '%s, ' "${OLD_PROCESSES[@]}")"
-	warn "$subject; reconnect or restart $pronoun to use this one ($label ${listed%, })"
-}
-
-is_own_server() {
-	local arguments owner
-	arguments="$(ps -o args= -p "$1" 2>/dev/null || true)"
-	[[ "$arguments" =~ (^|/)ownserp[[:space:]]+serve([[:space:]]|$) ]] || return 1
-	owner="$(ps -o uid= -p "$1" 2>/dev/null || true)"
-	[[ "${owner//[[:space:]]/}" == "$EUID" ]]
-}
-
-stop_old_servers() {
-	local process_id waited listed label
-	local -a stopping=() running=() stopped=()
-	for process_id in "${OLD_PROCESSES[@]}"; do
-		is_own_server "$process_id" || continue
-		kill -TERM "$process_id" 2>/dev/null && stopping+=("$process_id")
-	done
-	((${#stopping[@]})) || return 0
-	for ((waited = 0; waited < SERVER_STOP_TRIES; waited++)); do
-		running=()
-		for process_id in "${stopping[@]}"; do
-			kill -0 "$process_id" 2>/dev/null && running+=("$process_id")
-		done
-		((${#running[@]})) || break
-		sleep 0.1 2>/dev/null || true
-	done
-	for process_id in "${stopping[@]}"; do
-		[[ " ${running[*]} " == *" $process_id "* ]] || stopped+=("$process_id")
-	done
-	if ((${#stopped[@]})); then
-		listed="$(printf '%s, ' "${stopped[@]}")"
-		label="process IDs"
-		((${#stopped[@]} == 1)) && label="process ID"
-		log_line SUCCESS "stopped the old ownserp servers ($label ${listed%, }); a client starts this build on its next call, or after its session restarts when it does not start servers again"
-	fi
-	if ((${#running[@]})); then
-		listed="$(printf '%s, ' "${running[@]}")"
-		warn "these old ownserp servers did not stop within 5 seconds: ${listed%, }; stop them by hand"
-	fi
-}
-
 report_plan() {
 	printf 'binary: %s\n' "$BINARY"
 	printf 'step: %s\n' 'passage model' 'shell help' 'AI tools'
@@ -446,13 +296,10 @@ main() {
 		report_plan
 		return 0
 	fi
-	require_jq
 	[[ -x "$BINARY" ]] || die "$BINARY is not an installed ownserp; run scripts/install.sh, or pass --binary"
 	run_step "passage model" sync_passage_model
-	run_step "shell help" write_shell_help
+	run_step "shell help" write_ownserp_help
 	run_step "AI tools" register_with_ai_tools
-	report_running_servers
-	stop_old_servers
 	if ((${#FAILED_STEPS[@]})); then
 		die "these steps did not finish: $(printf '%s, ' "${FAILED_STEPS[@]}" | sed 's/, $//'); fix what is listed above, then run: $(rerun_command)"
 	fi

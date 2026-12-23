@@ -1,4 +1,5 @@
 use std::future::Future;
+use std::time::Duration;
 
 use rmcp::ServiceExt;
 use rmcp::transport::stdio;
@@ -9,8 +10,9 @@ use tokio::io::{
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
-use super::OwnserpHandler;
+use super::http::watchdog::Watchdog;
 use super::signals::StopRequests;
+use super::{OwnserpHandler, StartFault, broken_start, live_serving};
 use crate::config::Settings;
 use crate::error::{Error, Result};
 
@@ -18,16 +20,27 @@ const MAX_LINE_BYTES: usize = 16 * 1024 * 1024;
 const BYTE_ORDER_MARK: &[u8] = &[0xEF, 0xBB, 0xBF];
 const PIPE_BYTES: usize = 64 * 1024;
 const QUEUED_LINES: usize = 64;
+const STALL_TELL_SECS: u64 = 120;
 const MAX_PARSE_REASON_CHARS: usize = 200;
 
-/// Serves MCP over stdin and stdout until the client disconnects or a shutdown signal arrives.
-pub async fn serve_stdio(settings: Settings) -> Result<()> {
+/// Serves MCP over stdin and stdout until the client disconnects or a shutdown signal arrives. With a fault, only usage
+/// and status work until the settings can be used.
+pub async fn serve_stdio(settings: Settings, fault: Option<StartFault>) -> Result<()> {
     let stops = StopRequests::listen();
     let deadline = crate::client::call_deadline(settings.request_timeout_secs());
     let handler = tokio::select! {
-        handler = OwnserpHandler::start(settings, deadline) => handler?,
+        handler = OwnserpHandler::start(settings, deadline) => handler,
         () = stops.first.cancelled() => return Ok(()),
     };
+    let handler = match (handler, fault) {
+        (Ok(handler), None) => handler,
+        (Ok(handler), Some(fault)) => handler.with_start_fault(fault),
+        (Err(error), _) => return broken_start::serve(error, stops.first.cancelled()).await,
+    };
+    live_serving::keep_fresh(&handler);
+    let served = handler.clone();
+    let ledger_dir = handler.context().settings.ledger_dir().to_path_buf();
+    let _watchdog = Watchdog::telling(Duration::from_secs(STALL_TELL_SECS), ledger_dir);
     let (reader, writer) = stdio();
     serve_io(
         handler,
@@ -36,7 +49,8 @@ pub async fn serve_stdio(settings: Settings) -> Result<()> {
         stops.first.cancelled(),
         stops.second.cancelled(),
     )
-    .await
+    .await?;
+    served.live.fault_error().map_or(Ok(()), Err)
 }
 
 #[doc(hidden)]
@@ -124,11 +138,60 @@ enum Inbound<'a> {
     Ignore,
 }
 
-fn parse_error_line(reason: &str) -> Vec<u8> {
-    let answer = json!({
+/// The id of a request whose line cannot be parsed to its end, so its caller can match the error.
+fn readable_id(line: &[u8]) -> Option<Value> {
+    let mut depth = 0u32;
+    let mut index = 0usize;
+    while let Some(byte) = line.get(index) {
+        match byte {
+            b'{' | b'[' => depth = depth.saturating_add(1),
+            b'}' | b']' => depth = depth.saturating_sub(1),
+            b'"' => {
+                let end = string_end(line, index)?;
+                let after = line.get(end..)?.trim_ascii_start();
+                if depth == 1
+                    && line.get(index..end) == Some(b"\"id\"")
+                    && let Some(given) = after.strip_prefix(b":")
+                {
+                    let mut values = serde_json::Deserializer::from_slice(given).into_iter();
+                    let id: Value = values.next()?.ok()?;
+                    return (id.is_string() || id.is_number()).then_some(id);
+                }
+                index = end;
+                continue;
+            }
+            _ => {}
+        }
+        index = index.saturating_add(1);
+    }
+    None
+}
+
+fn string_end(line: &[u8], start: usize) -> Option<usize> {
+    let mut is_escaped = false;
+    let inner = line.get(start.saturating_add(1)..)?;
+    let length = inner.iter().position(|byte| match byte {
+        _ if is_escaped => {
+            is_escaped = false;
+            false
+        }
+        b'\\' => {
+            is_escaped = true;
+            false
+        }
+        byte => *byte == b'"',
+    })?;
+    Some(start.saturating_add(length).saturating_add(2))
+}
+
+fn parse_error_line(line: &[u8], reason: &str) -> Vec<u8> {
+    let mut answer = json!({
         "jsonrpc": "2.0",
         "error": {"code": -32_700, "message": format!("Parse error: {reason}")},
     });
+    if let (Some(id), Some(members)) = (readable_id(line), answer.as_object_mut()) {
+        members.insert("id".to_owned(), id);
+    }
     let mut line = answer.to_string().into_bytes();
     line.push(b'\n');
     line
@@ -141,10 +204,10 @@ fn screen_line(line: &[u8]) -> Inbound<'_> {
     }
     match serde_json::from_slice::<Value>(text) {
         Ok(_) => Inbound::Forward(text),
-        Err(error) => Inbound::Answer(parse_error_line(&crate::text::clean(
-            &error.to_string(),
-            MAX_PARSE_REASON_CHARS,
-        ))),
+        Err(error) => Inbound::Answer(parse_error_line(
+            text,
+            &crate::text::clean(&error.to_string(), MAX_PARSE_REASON_CHARS),
+        )),
     }
 }
 
@@ -185,9 +248,10 @@ async fn screen_input<R: AsyncRead + Unpin>(
             if line.last() != Some(&b'\n') && skip_to_line_end(&mut reader).await.is_err() {
                 return;
             }
-            Inbound::Answer(parse_error_line(&format!(
-                "the line is longer than {max_line_bytes} bytes"
-            )))
+            Inbound::Answer(parse_error_line(
+                &line,
+                &format!("the line is longer than {max_line_bytes} bytes"),
+            ))
         } else {
             screen_line(&line)
         };
@@ -290,6 +354,27 @@ fn session_error(context: &'static str, error: impl std::fmt::Display) -> Error 
 mod tests {
     use super::super::test_support::McpClient;
     use super::*;
+
+    #[test]
+    fn the_id_of_a_request_that_cannot_be_parsed_is_still_answered() {
+        for (line, id) in [
+            (
+                r#"{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"#,
+                Some(json!(7)),
+            ),
+            (
+                r#"{"params":{"id":1},"id":"a\"b","x":"#,
+                Some(json!("a\"b")),
+            ),
+            (r#"{"params":{"id":1,"x"#, None),
+            (r#"{"id":null,"#, None),
+            ("not json", None),
+        ] {
+            let answer: Value =
+                serde_json::from_slice(&parse_error_line(line.as_bytes(), "x")).expect("json");
+            assert_eq!(answer.get("id"), id.as_ref(), "{line}");
+        }
+    }
 
     #[test]
     fn a_session_failure_is_an_io_error_not_a_config_error() {

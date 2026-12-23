@@ -5,6 +5,8 @@ CALLER_DIR="$PWD"
 REPO="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd)"
 cd "$REPO"
 source "$REPO/scripts/tasks/lib.sh"
+INSTALL_PROGRAM="ownserp"
+source "$REPO/scripts/tasks/install-lib.sh"
 require_bash 4.4
 shopt -s inherit_errexit
 
@@ -62,7 +64,9 @@ CARGO_BUILD_BUILD_DIR holds {workspace-path-hash} or {workspace-root}.
 
 The install folder is checked before the gate and the build. The new binary
 is staged beside the old one and must answer --version within 30 seconds
-before it replaces the old one.
+before it replaces the old one. No running server is stopped. The script names
+each one that still runs the old program, and with --dist scripts/install.sh
+does that.
 
 Environment:
   CARGO_BUILD_TARGET    must be unset, so the binary lands where this looks
@@ -497,8 +501,10 @@ main() {
 	binary="$TARGET_DIR/$PROFILE/ownserp"
 
 	install_binary "$binary" "$INSTALL_DIR"
-	warn_unless_first_on_path "$INSTALL_DIR"
-	log_line INFO "restart any running ownserp serve to use the new binary"
+	if [[ "$PROFILE" != dist ]]; then
+		warn_unless_first_on_path "$INSTALL_DIR"
+		list_servers_to_reconnect "$INSTALL_DIR"
+	fi
 
 	if [[ "$RUN_DOCTOR" -eq 1 ]]; then
 		"$INSTALL_DIR/ownserp" doctor

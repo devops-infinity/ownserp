@@ -7,10 +7,11 @@
 
 use std::collections::BTreeSet;
 
-use ownserp_core::{Overrides, SPECS, SettingRow, Settings};
+use ownserp_core::{Overrides, PROBLEM_CODES, SPECS, SettingRow, Settings};
 
 const README: &str = include_str!("../../../README.md");
 const CONFIGURATION: &str = include_str!("../../../docs/configuration.md");
+const OPERATIONS: &str = include_str!("../../../docs/operations.md");
 const TOOLS: &str = include_str!("../../../docs/tools.md");
 const TROUBLESHOOTING: &str = include_str!("../../../docs/troubleshooting.md");
 const ERROR_SOURCE: &str = include_str!("../src/error.rs");
@@ -162,7 +163,6 @@ fn a_tuning_setting_has_a_profile_key_and_no_variable_once_its_variable_is_remov
         "cache_max_bytes",
         "per_call_credit_ceiling",
         "session_budget_credits",
-        "rate_limit_per_minute",
         "enable_batch",
         "allowed_tools",
         "default_freshness",
@@ -215,6 +215,15 @@ fn the_tools_page_names_every_tool() {
             spec.name
         );
     }
+}
+
+#[test]
+fn the_operations_page_names_every_problem_code() {
+    let missing: Vec<&&str> = PROBLEM_CODES
+        .iter()
+        .filter(|code| !in_backticks(OPERATIONS, code))
+        .collect();
+    assert!(missing.is_empty(), "docs/operations.md lacks {missing:?}");
 }
 
 #[test]

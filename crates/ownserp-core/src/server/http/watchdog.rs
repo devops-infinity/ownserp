@@ -1,11 +1,15 @@
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use tokio::task::JoinHandle;
 
+use crate::work_states::{self, Report, SERVER_HUNG};
+
 const BEAT_EVERY: Duration = Duration::from_secs(1);
 const EXIT_STALLED: i32 = 75;
+const TELL_WAIT: Duration = Duration::from_secs(1);
 
 #[derive(Debug, Default)]
 struct Pulse {
@@ -14,20 +18,37 @@ struct Pulse {
 }
 
 #[derive(Debug)]
-pub(super) struct Watchdog {
+pub(in crate::server) struct Watchdog {
     pulse: Arc<Pulse>,
     beater: JoinHandle<()>,
 }
 
 impl Watchdog {
-    pub(super) fn start(stale_after: Duration) -> Self {
+    pub(super) fn start(stale_after: Duration, ledger_dir: PathBuf) -> Self {
         Self::start_with(stale_after, BEAT_EVERY, move || {
             tracing::error!(
                 stalled_secs = stale_after.as_secs(),
                 exit_code = EXIT_STALLED,
                 "the HTTP server's async runtime made no progress for the whole window; exiting so its supervisor restarts it"
             );
+            let message = format!(
+                "the HTTP server made no progress for {} seconds, so it ended itself",
+                stale_after.as_secs()
+            );
+            tell_hang(ledger_dir, message);
             std::process::exit(EXIT_STALLED);
+        })
+    }
+
+    /// Watches a stdio server, whose client has no other process to turn to, so a hang is told and ends nothing.
+    pub(in crate::server) fn telling(stale_after: Duration, ledger_dir: PathBuf) -> Self {
+        Self::start_with(stale_after, BEAT_EVERY, move || {
+            let message = format!(
+                "the stdio server made no progress for {} seconds",
+                stale_after.as_secs()
+            );
+            tracing::error!("{message}");
+            tell_hang(ledger_dir, message);
         })
     }
 
@@ -50,6 +71,16 @@ impl Watchdog {
         std::thread::spawn(move || watch(&watched, stale_after, poll, on_stall));
         Self { pulse, beater }
     }
+}
+
+// The hung part can hold the lock of the problem list, and the exit must not wait for that.
+fn tell_hang(ledger_dir: PathBuf, message: String) {
+    let (done, wait) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        work_states::note_event(&ledger_dir, &Report::new(&SERVER_HUNG, ""), &message);
+        let _ = done.send(());
+    });
+    let _ = wait.recv_timeout(TELL_WAIT);
 }
 
 impl Drop for Watchdog {

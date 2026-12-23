@@ -6,10 +6,10 @@ use serde_json::Value;
 use tokio_util::sync::CancellationToken;
 
 use super::ToolContext;
+use super::conditions::{form_notes, note_form};
 use super::record::{
     Attempt, Payload, answer_clipped, append_call_or_log, args_hash, cost_info, deliver,
-    hold_caller_call, kept_or_recorded, measure, recorded, reported_credits, reserve_budget,
-    shaped,
+    kept_or_recorded, measure, recorded, reported_credits, reserve_credits, shaped,
 };
 use super::search_shaping::{DateShaping, Projection, project, result_count, shape_dates};
 use crate::cache::{CachedBody, Joined, cache_key};
@@ -17,7 +17,7 @@ use crate::cost::Endpoint;
 use crate::error::Result;
 use crate::ledger::{CallRecord, CallStatus, Reservation};
 use crate::projection::{self, MAX_RESULT_BYTES};
-use crate::response::{Note, note, note_clauses};
+use crate::response::{CostInfo, Note, WHERE_RESULTS_ARE, note, note_clauses};
 use crate::text::{self, counted};
 use crate::tools::args::{
     DEFAULT_RESULT_COUNT, LensArgs, MAX_PAGE_TOKEN_CHARS, PresentedArgs, ReviewsArgs, SearchArgs,
@@ -175,17 +175,52 @@ fn thin_result_note(
             next_step,
         ));
     }
-    let window = default_window?;
     let size = paging?.size;
-    (!is_nearly_full(result_count, size)).then(|| {
-        Note::new(
-            note::DEFAULT_WINDOW,
-            format!(
-                "{result_count} of the {size} results asked for came back, and the search kept to the default date window tbs {window}"
-            ),
-            format!("call {tool} again with tbs all to search every date; {price}"),
-        )
-    })
+    let is_full = is_nearly_full(result_count, size);
+    let count = format!("{result_count} of the {size} results asked for came back");
+    let Some(window) = default_window else {
+        return (!is_full).then(|| {
+            Note::new(
+                note::FEW_RESULTS,
+                count,
+                format!("widen q or drop a filter when these are too few; {price}"),
+            )
+        });
+    };
+    let kept_to = format!("the search kept to the default date window tbs {window}");
+    Some(Note::new(
+        note::DEFAULT_WINDOW,
+        if is_full {
+            kept_to
+        } else {
+            format!("{count}, and {kept_to}")
+        },
+        format!("call {tool} again with tbs all to search every date; {price}"),
+    ))
+}
+
+/// The other words that Google searched in place of the ones it got.
+pub(super) fn rewritten_query(raw: &Value) -> Option<String> {
+    raw.pointer("/searchInformation/showingResultsFor")
+        .and_then(Value::as_str)
+        .map(|words| text::clean(words, text::MESSAGE_CHARS))
+        .filter(|words| !words.is_empty())
+}
+
+fn rewritten_note(raw: &Value) -> Option<Note> {
+    let words = rewritten_query(raw)?;
+    Some(Note::new(
+        note::QUERY_REWRITTEN,
+        format!("Google searched for \"{words}\" instead of the words in q"),
+        "put the exact words into exactPhrases when they matter",
+    ))
+}
+
+// The answer is asked for with its Google links as they are, and ownserp resolves them itself.
+pub(super) fn mark_links_as_ours(body: &mut Value) {
+    if let Some(object) = body.as_object_mut() {
+        object.insert("resolveLinks".to_owned(), Value::Bool(false));
+    }
 }
 
 pub(super) async fn search_from_args(
@@ -199,8 +234,8 @@ pub(super) async fn search_from_args(
         .resolve_links
         .unwrap_or_else(|| context.settings.auto_resolve_links());
     let mut body = args.body(endpoint, context.settings.default_freshness())?;
-    if resolve_links && let Some(object) = body.as_object_mut() {
-        object.insert("resolveLinks".to_owned(), Value::Bool(false));
+    if resolve_links {
+        mark_links_as_ours(&mut body);
     }
     let paging = paging(endpoint, &body);
     let default_window = args
@@ -276,20 +311,20 @@ struct Fetched {
 }
 
 impl Fetched {
-    fn shared(answer: CachedBody, age: u64, hold: Option<Reservation>) -> Self {
+    fn shared(answer: CachedBody, age: u64) -> Self {
         Self {
             raw: answer.body,
             raw_bytes: answer.bytes,
             cache_age: Some(age),
-            reservation: hold,
+            reservation: None,
             is_joined: false,
         }
     }
 
-    fn joined(answer: CachedBody, hold: Option<Reservation>) -> Self {
+    fn joined(answer: CachedBody) -> Self {
         Self {
             is_joined: true,
-            ..Self::shared(answer, 0, hold)
+            ..Self::shared(answer, 0)
         }
     }
 }
@@ -323,6 +358,10 @@ impl<'a> Booking<'a> {
         }
     }
 
+    const fn is_estimate(&self) -> bool {
+        !self.cache_hit && self.credits_actual.is_none()
+    }
+
     fn record(&self, response_bytes: u64) -> CallRecord {
         CallRecord {
             cache_hit: self.cache_hit,
@@ -351,9 +390,9 @@ struct SummaryInputs {
     top_title: Option<String>,
     answer: Option<String>,
     next_token: Option<String>,
-    charged: u32,
-    usd: Option<f64>,
-    is_cached: bool,
+    cost: CostInfo,
+    cache_age: Option<u64>,
+    is_unreadable: bool,
     is_joined: bool,
     is_over_budget: bool,
     has_unresolved_links: bool,
@@ -404,29 +443,39 @@ async fn search_and_record(
         fetched.reservation.take(),
     )
     .await;
-    let cost = cost_info(context, booking.charged, fetched.cache_age);
+    let form = projection::answer_form(plan.endpoint, &fetched.raw);
+    if fetched.cache_age.is_none() {
+        note_form(context, plan.endpoint, &form).await;
+    }
+    let cost =
+        cost_info(context, booking.charged, fetched.cache_age).estimated(booking.is_estimate());
     let inputs = SummaryInputs {
         result_count: projection.result_count,
         top_title: projection.top_title,
         answer,
         next_token: projection.next_token,
-        charged: booking.charged,
-        usd: cost.usd,
-        is_cached: booking.cache_hit,
+        cost: cost.clone(),
+        cache_age: fetched.cache_age,
+        is_unreadable: form.fault.is_some(),
         is_joined: fetched.is_joined,
         is_over_budget: whole_bytes.saturating_add(measure(&shaped(&cost)?)?) > MAX_RESULT_BYTES,
         has_unresolved_links: plan.links == LinkPolicy::Resolve
             && projection::holds_goto_link(&fetched.raw),
     };
-    let mut extra = plan.adjusted;
+    let mut extra = form_notes(plan.endpoint.tool_name(), &form);
+    extra.extend(rewritten_note(&fetched.raw));
+    extra.extend(cost.estimate_note());
+    extra.extend(plan.adjusted);
     extra.extend(date_notes);
     extra.extend(
         plan.paging.and_then(|paging| {
             next_page_note(plan.endpoint.tool_name(), paging, inputs.result_count)
         }),
     );
+    let is_readable = !inputs.is_unreadable;
     extra.extend(
         no_local_image_note(&plan.body, inputs.result_count).or_else(|| {
+            is_readable.then_some(())?;
             thin_result_note(
                 plan.endpoint.tool_name(),
                 inputs.result_count,
@@ -445,12 +494,12 @@ async fn search_and_record(
             notes.extend(extra.iter().cloned());
             notes
         },
-        |delivered, notes| summary_line(delivered, &inputs, notes),
+        |delivered, notes| summary_line(delivered, &inputs, notes) + WHERE_RESULTS_ARE,
     )
 }
 
 // An answer about the last hour is out of date once it is an hour old, whatever the cache keeps.
-fn max_answer_age(default_window: Option<&str>) -> Duration {
+pub(super) fn max_answer_age(default_window: Option<&str>) -> Duration {
     match default_window {
         Some("qdr:h") => Duration::from_secs(60 * 60),
         Some("qdr:d") => Duration::from_secs(24 * 60 * 60),
@@ -458,8 +507,8 @@ fn max_answer_age(default_window: Option<&str>) -> Duration {
     }
 }
 
-fn has_results(plan: &SearchPlan, raw: &Value) -> bool {
-    project(plan.endpoint, raw, plan.preset).is_ok_and(|found| found.result_count > 0)
+pub(super) fn has_results(endpoint: Endpoint, raw: &Value) -> bool {
+    project(endpoint, raw, Preset::default()).is_ok_and(|found| found.result_count > 0)
 }
 
 async fn fetch_or_join(
@@ -472,27 +521,19 @@ async fn fetch_or_join(
     let key = cache_key(attempt.tool, attempt.args_hash);
     let max_answer_age = max_answer_age(plan.default_window.as_deref());
     if is_cacheable && let Some((answer, age)) = context.cache.get_within(&key, max_answer_age) {
-        return Ok(Fetched::shared(
-            answer,
-            age,
-            hold_caller_call(context).await?,
-        ));
+        return Ok(Fetched::shared(answer, age));
     }
     let lead = match context.cache.join_flight(&key, cancellation).await? {
         Joined::Shared(answer) => {
-            return Ok(Fetched::joined(answer, hold_caller_call(context).await?));
+            return Ok(Fetched::joined(answer));
         }
         Joined::Lead(lead) => lead,
     };
     if is_cacheable && let Some((answer, age)) = context.cache.get_within(&key, max_answer_age) {
         lead.finish(&answer);
-        return Ok(Fetched::shared(
-            answer,
-            age,
-            hold_caller_call(context).await?,
-        ));
+        return Ok(Fetched::shared(answer, age));
     }
-    let mut reservation = reserve_budget(context, plan.credits).await?;
+    let mut reservation = reserve_credits(context, plan.credits).await;
     let outcome = context
         .client
         .post(plan.endpoint, &plan.body, cancellation)
@@ -506,7 +547,7 @@ async fn fetch_or_join(
         body: Arc::new(raw),
         bytes,
     };
-    if is_cacheable && is_storable && has_results(plan, &answer.body) {
+    if is_cacheable && is_storable && has_results(plan.endpoint, &answer.body) {
         context.cache.put(key, answer.clone());
     }
     lead.finish(&answer);
@@ -592,7 +633,16 @@ fn summary_line(delivered: &Value, inputs: &SummaryInputs, notes: &[Note]) -> St
         .and_then(Value::as_array)
         .map_or(inputs.result_count, Vec::len);
     let top = first_title(delivered).or_else(|| inputs.top_title.clone());
-    let mut line = projection::summary_text(count, top.as_deref(), inputs.charged, inputs.usd);
+    let mut line = if inputs.is_unreadable && count == 0 {
+        format!(
+            "the answer could not be read; {}: {} credits ({})",
+            inputs.cost.cost_word(),
+            inputs.cost.credits,
+            projection::usd_text(inputs.cost.usd)
+        )
+    } else {
+        projection::summary_text(count, top.as_deref(), &inputs.cost)
+    };
     if let Some(answer) = &inputs.answer {
         line.push_str(&format!("; answer: {answer}"));
     }
@@ -604,8 +654,11 @@ fn summary_line(delivered: &Value, inputs: &SummaryInputs, notes: &[Note]) -> St
     }
     if inputs.is_joined {
         line.push_str("; shared with an identical call in flight");
-    } else if inputs.is_cached {
-        line.push_str("; served from cache");
+    } else if let Some(age) = inputs.cache_age {
+        line.push_str(&format!(
+            "; from the cache, {} old: pass tbs to get a live answer",
+            text::age_text(age)
+        ));
     }
     line
 }
@@ -756,8 +809,12 @@ mod tests {
         let thin = thin_result_note("search", 3, Some(page), Some("qdr:y"), 1).expect("thin");
         assert_eq!(thin.code, "default_window");
         assert!(thin.message.starts_with("3 of the 10 results"), "{thin:?}");
-        assert!(thin_result_note("search", 9, Some(page), Some("qdr:y"), 1).is_none());
-        assert!(thin_result_note("search", 3, Some(page), None, 1).is_none());
+        let full = thin_result_note("search", 9, Some(page), Some("qdr:y"), 1).expect("a window");
+        assert_eq!(full.code, "default_window");
+        assert!(full.message.starts_with("the search kept to"), "{full:?}");
+        let few = thin_result_note("search", 3, Some(page), None, 1).expect("few");
+        assert_eq!(few.code, "few_results");
+        assert!(thin_result_note("search", 9, Some(page), None, 1).is_none());
         assert!(thin_result_note("autocomplete", 3, None, None, 1).is_none());
     }
 
@@ -791,9 +848,9 @@ mod tests {
             answer: None,
             top_title: None,
             next_token: None,
-            charged: 1,
-            usd: None,
-            is_cached: false,
+            cost: super::super::record::placeholder_cost(),
+            cache_age: None,
+            is_unreadable: false,
             is_joined: false,
             is_over_budget: true,
             has_unresolved_links: true,
@@ -835,9 +892,9 @@ mod tests {
                 answer: None,
                 top_title: None,
                 next_token: Some(token),
-                charged: 1,
-                usd: None,
-                is_cached: false,
+                cost: super::super::record::placeholder_cost(),
+                cache_age: None,
+                is_unreadable: false,
                 is_joined: false,
                 is_over_budget: false,
                 has_unresolved_links: false,
@@ -873,9 +930,9 @@ mod tests {
             answer: None,
             top_title: None,
             next_token: None,
-            charged: 1,
-            usd: None,
-            is_cached: false,
+            cost: super::super::record::placeholder_cost(),
+            cache_age: None,
+            is_unreadable: false,
             is_joined: false,
             is_over_budget: false,
             has_unresolved_links: false,
@@ -916,9 +973,9 @@ mod tests {
             answer: None,
             top_title: Some("fallback".to_owned()),
             next_token: Some("tok\u{200B}en".to_owned()),
-            charged: 0,
-            usd: Some(0.0),
-            is_cached: true,
+            cost: super::super::record::placeholder_cost(),
+            cache_age: Some(180),
+            is_unreadable: false,
             is_joined: false,
             is_over_budget: true,
             has_unresolved_links: true,
@@ -930,7 +987,10 @@ mod tests {
         assert!(line.contains(UNRESOLVED_NOTE), "{line}");
         assert!(line.contains("; next page token: tok"), "{line}");
         assert!(!line.contains('\u{200B}'), "{line}");
-        assert!(line.ends_with("; served from cache"), "{line}");
+        assert!(
+            line.ends_with("; from the cache, 3 minutes old: pass tbs to get a live answer"),
+            "{line}"
+        );
         let unshaped = render_search(&serde_json::json!({}), &inputs);
         assert!(unshaped.contains("fallback"), "{unshaped}");
     }

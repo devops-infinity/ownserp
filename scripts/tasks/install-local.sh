@@ -4,6 +4,10 @@ set -Eeuo pipefail
 CALLER_DIR="$PWD"
 REPO="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd)"
 source "$REPO/scripts/tasks/lib.sh"
+INSTALL_PROGRAM="ownserp"
+RELEASES_URL="https://github.com/devops-infinity/ownserp/releases"
+source "$REPO/scripts/tasks/install-lib.sh"
+use_newer_bash "${BASH_SOURCE[0]}" "$@"
 require_bash 4.4
 shopt -s inherit_errexit
 
@@ -19,19 +23,20 @@ HAS_BREW_FORMULA=0
 HAS_SETUP_FAILED=0
 INSTALL_STAGE=""
 INODE_BEFORE_BUILD=""
+RELEASE_FOLDER=""
 ORIGINAL_ARGUMENTS=()
-PLATFORM=""
-ARCH=""
 
 usage() {
 	cat <<'USAGE'
 Usage: scripts/install.sh [-- options]
 
-Build the dist profile from this checkout, as a release does, and install it on
-this machine. The platform and the architecture are detected, so a Mac builds
-for the Mac and a Linux host builds for Linux. Linux and macOS are supported;
-Windows is refused. The script never publishes, never pushes, never starts a
-hosted pipeline, and never uses sudo.
+Install OwnSERP on this machine. The system, the CPU, and the C library are
+detected. With Rust, a C compiler, cargo-auditable, and jq, the dist profile is
+built from this checkout, as a release does it. Without one of them, the
+released file for this machine is downloaded, checked against its signature and
+checksum, and installed. Linux and macOS are supported; on Windows the script
+names the command that installs OwnSERP there. The script never publishes,
+never pushes, never starts a hosted pipeline, and never uses sudo.
 
   --dir <path>      install into this directory (default ~/.local/bin); a
                     relative path starts from the project folder
@@ -50,15 +55,18 @@ hosted pipeline, and never uses sudo.
   -V, --version     show the repository commit this script will build
 
 The build, the pruning of stale data from target/, and the copy are done by
-scripts/tasks/reinstall.sh --dist. An existing Homebrew ownserp formula is removed next,
-without a question, only after the new binary is installed, so a failed build
-keeps the formula. The agent skill is installed into every client folder under
+scripts/tasks/reinstall.sh --dist. The new program must start before it replaces
+the old one, and the old one comes back when it does not. An existing Homebrew
+ownserp formula is removed next, without a question, only after the new binary is
+installed, so a failed build keeps the formula. The agent skill is installed into every client folder under
 the home folder, unless ownserp skill auto-install off turned that off.
 scripts/setup.sh machine then downloads the passage model, writes the shell
 completions and the manual page, and adds the MCP entry to the AI tools that
-miss it. A process started before the install keeps the old build, so restart
-it. ownserp doctor runs last. A setup that cannot finish is a warning, and the
-last line repeats the command that finishes it.
+miss it. No running server is stopped: the script names each one that still runs
+the old program, and how to load the new one. ownserp doctor runs last, and a
+missing API key is a warning, because a first install has none. A setup that
+cannot finish is a warning, and the last line repeats the command that finishes
+it.
 
 Example:
   scripts/install.sh -- --gate
@@ -120,7 +128,7 @@ interruption_report() {
 		unfinished_install_report
 		return 0
 		;;
-	build)
+	build | download)
 		if ! binary_was_replaced; then
 			unfinished_install_report
 			return 0
@@ -146,6 +154,8 @@ on_signal() {
 }
 
 repeat_unfinished_setup() {
+	discard_staged_binary
+	[[ -z "$RELEASE_FOLDER" ]] || rm -rf -- "$RELEASE_FOLDER"
 	[[ $HAS_SETUP_FAILED -eq 0 ]] || warn "the binary is installed, but the machine setup did not finish; run: $(setup_command)"
 }
 
@@ -231,25 +241,29 @@ report_plan() {
 	[[ $RUN_SETUP -eq 1 && $PRUNE_ONLY -eq 0 ]] || setup="skipped"
 	if [[ $PRUNE_ONLY -eq 1 ]]; then
 		action="prune stale build data only"
+	elif [[ "$INSTALL_WAY" == release ]]; then
+		action="download and install $INSTALL_VERSION for $INSTALL_TARGET"
 	elif [[ $RUN_GATE -eq 1 ]]; then
 		gate="scripts/verify.sh"
 	fi
-	toolchain="$(host_target 2>/dev/null)" || toolchain="missing"
-	printf 'platform: %s\narchitecture: %s\ntoolchain: %s\nprofile: dist\ninstall_dir: %s\naction: %s\ngate: %s\nsetup: %s\nbrew: %s\nstale_days: %s\n' \
-		"$PLATFORM" "$ARCH" "$toolchain" "$INSTALL_DIR" "$action" "$gate" "$setup" "$(brew_plan)" "$STALE_DAYS"
+	toolchain="$(RUSTUP_AUTO_INSTALL=0 host_target 2>/dev/null)" || toolchain="missing"
+	printf 'platform: %s\narchitecture: %s\nlibc: %s\ntoolchain: %s\nprofile: dist\ninstalled: %s\ninstall_dir: %s\naction: %s\ngate: %s\nsetup: %s\nbrew: %s\nstale_days: %s\n' \
+		"$MACHINE_SYSTEM" "$MACHINE_ARCH" "${MACHINE_LIBC:-none}${MACHINE_LIBC_VERSION:+ $MACHINE_LIBC_VERSION}" "$toolchain" \
+		"${INSTALLED_VERSION:-none}" "$INSTALL_DIR" "$action" "$gate" "$setup" "$(brew_plan)" "$STALE_DAYS"
 }
 
-warn_toolchain_mismatch() {
-	local host expected_os
-	host="$(host_target 2>/dev/null)" || return 0
-	[[ -n "$host" ]] || return 0
-	case "$PLATFORM" in
-	macos) expected_os="apple-darwin" ;;
-	*) expected_os="linux" ;;
-	esac
-	if [[ "$host" != "$ARCH"-*"$expected_os"* ]]; then
-		warn "the Rust toolchain builds for $host, but this machine is $PLATFORM ($ARCH); install the native toolchain with rustup to build a native binary"
-	fi
+install_the_release() {
+	[[ $RUN_GATE -eq 0 ]] || warn "nothing is built, so --gate does not run"
+	RELEASE_FOLDER="$(mktemp -d "${DEVKIT_TMP:-${TMPDIR:-/tmp}}/ownserp-release.XXXXXX")" || die "could not make a temporary folder"
+	install_released_file "$REPO" "$INSTALL_DIR" "$RELEASE_FOLDER"
+}
+
+install_this_checkout() {
+	local -a reinstall=("$REPO/scripts/tasks/reinstall.sh" --dist --dir "$INSTALL_DIR" --stale-days "$STALE_DAYS" --build-limit-gb "$BUILD_LIMIT_GB")
+	[[ $RUN_GATE -eq 1 ]] || reinstall+=(--skip-gate)
+	[[ "$BUILD_RUST" != *"rustup installs first"* ]] || rustup toolchain install >&2 ||
+		die "rustup could not install the Rust version that rust-toolchain.toml names, so $INSTALL_DIR/ownserp was left as it was; check the network, then run this again"
+	"$BASH" "${reinstall[@]}"
 }
 
 remove_brew_formula() {
@@ -284,7 +298,7 @@ set_up_this_machine() {
 		log_line INFO "--skip-setup was given; set the machine up later with: $(setup_command)"
 		return 0
 	fi
-	"$REPO/scripts/tasks/set-up-machine.sh" --binary "$INSTALL_DIR/ownserp" || {
+	"$BASH" "$REPO/scripts/tasks/set-up-machine.sh" --binary "$INSTALL_DIR/ownserp" || {
 		HAS_SETUP_FAILED=1
 		warn "the binary is installed, but the machine setup did not finish; fix what is listed above, then run: $(setup_command)"
 	}
@@ -296,7 +310,7 @@ run_installed_doctor() {
 	local installed="the install succeeded and the binary is at $binary, but ownserp doctor"
 	case "$status" in
 	0) return 0 ;;
-	3) die "$installed found no usable API key, missing or rejected (doctor exit 3); store one with: printf '%s' \"\$SERPER_API_KEY\" | $binary config set-api-key, or export SERPER_API_KEY, then run: $binary doctor" ;;
+	3) warn "$installed found no usable API key, missing or rejected (doctor exit 3); store one with: printf '%s' \"\$SERPER_API_KEY\" | $binary config set-api-key, or export SERPER_API_KEY, then run: $binary doctor" ;;
 	5) die "$installed got no good answer from api.serper.dev (doctor exit 5); check the network, then run: $binary doctor" ;;
 	124 | 137) die "$installed did not finish within 120 seconds; run: $binary doctor, and fix what it stops on" ;;
 	*) die "$installed found problems (doctor exit $status); fix what it lists above, then run: $binary doctor" ;;
@@ -306,30 +320,33 @@ run_installed_doctor() {
 main() {
 	ORIGINAL_ARGUMENTS=("$@")
 	parse_args "$@"
-	PLATFORM="$(host_platform)"
-	ARCH="$(host_arch)"
+	detect_machine
+	if [[ "$MACHINE_SYSTEM" == windows ]]; then
+		die "Windows is not supported by this script; install the released OwnSERP with: npm install -g @devops-infinity/ownserp, or in PowerShell with: irm $RELEASES_URL/latest/download/ownserp-installer.ps1 | iex"
+	fi
 	detect_brew_formula
 	cd "$REPO"
-	use_pinned_toolchain "$REPO" "builds"
-	if [[ $CHECK_ONLY -eq 1 ]]; then
-		report_plan
-		warn_toolchain_mismatch
-		return 0
-	fi
-
-	local -a reinstall=("$REPO/scripts/tasks/reinstall.sh" --dist --dir "$INSTALL_DIR" --stale-days "$STALE_DAYS" --build-limit-gb "$BUILD_LIMIT_GB")
-	if [[ $PRUNE_ONLY -eq 1 ]]; then
+	if [[ $PRUNE_ONLY -eq 1 && $CHECK_ONLY -eq 0 ]]; then
 		[[ $RUN_GATE -eq 0 ]] || warn "--prune-only builds nothing, so --gate does not run; run scripts/verify.sh for the gate"
 		INSTALL_STAGE="prune"
-		"${reinstall[@]}" --prune-only
+		"$BASH" "$REPO/scripts/tasks/reinstall.sh" --dist --dir "$INSTALL_DIR" --stale-days "$STALE_DAYS" --build-limit-gb "$BUILD_LIMIT_GB" --prune-only
 		INSTALL_STAGE=""
 		return 0
 	fi
-	[[ $RUN_GATE -eq 1 ]] || reinstall+=(--skip-gate)
-	warn_toolchain_mismatch
+	find_build_problem "$REPO" cargo cc cargo-auditable jq
+	[[ $PRUNE_ONLY -eq 1 ]] || plan_install "$REPO" "$INSTALL_DIR"
+	if [[ $CHECK_ONLY -eq 1 ]]; then
+		report_plan
+		return 0
+	fi
 	INODE_BEFORE_BUILD="$(installed_inode)"
-	INSTALL_STAGE="build"
-	"${reinstall[@]}"
+	if [[ "$INSTALL_WAY" == build ]]; then
+		INSTALL_STAGE="build"
+		install_this_checkout
+	else
+		INSTALL_STAGE="download"
+		install_the_release
+	fi
 	INSTALL_STAGE="Homebrew removal"
 	remove_brew_formula
 	warn_unless_first_on_path "$INSTALL_DIR"
@@ -338,9 +355,10 @@ main() {
 	INSTALL_STAGE="machine setup"
 	set_up_this_machine
 	INSTALL_STAGE="doctor"
+	list_servers_to_reconnect "$INSTALL_DIR"
 	run_installed_doctor
 	INSTALL_STAGE=""
-	[[ $HAS_SETUP_FAILED -eq 1 ]] || log_line SUCCESS "install-local.sh finished"
+	[[ $HAS_SETUP_FAILED -eq 1 ]] || log_line SUCCESS "the install finished"
 }
 
 trap repeat_unfinished_setup EXIT

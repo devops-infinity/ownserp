@@ -8,6 +8,17 @@ expression: contract
       "q"
     ],
     "$defs": {
+      "TimeFilter": {
+        "type": "string",
+        "enum": [
+          "qdr:h",
+          "qdr:d",
+          "qdr:w",
+          "qdr:m",
+          "qdr:y",
+          "all"
+        ]
+      },
       "Preset": {
         "type": "string",
         "enum": [
@@ -53,6 +64,18 @@ expression: contract
         ],
         "minLength": 2,
         "maxLength": 7,
+        "default": null
+      },
+      "tbs": {
+        "description": "Send all for a live answer in place of a cached one; suggestions carry no date, so a time window does the same.",
+        "anyOf": [
+          {
+            "$ref": "#/$defs/TimeFilter"
+          },
+          {
+            "type": "null"
+          }
+        ],
         "default": null
       },
       "resolveLinks": {
@@ -120,31 +143,22 @@ expression: contract
             "type": "integer"
           },
           "usd": {
-            "type": [
-              "number",
-              "null"
-            ]
+            "type": "number"
           },
           "sessionCredits": {
             "type": "integer"
           },
           "sessionUsd": {
-            "type": [
-              "number",
-              "null"
-            ]
+            "type": "number"
           },
           "cacheHit": {
-            "type": [
-              "boolean",
-              "null"
-            ]
+            "type": "boolean"
           },
           "cachedAgeSecs": {
-            "type": [
-              "integer",
-              "null"
-            ]
+            "type": "integer"
+          },
+          "isEstimate": {
+            "type": "boolean"
           }
         },
         "required": [
@@ -156,6 +170,9 @@ expression: contract
         "type": "object",
         "properties": {
           "code": {
+            "type": "string"
+          },
+          "level": {
             "type": "string"
           },
           "message": {
@@ -193,6 +210,10 @@ expression: contract
       "truncated": {
         "type": "boolean",
         "default": false
+      },
+      "problems": {
+        "type": "array",
+        "items": true
       },
       "notes": {
         "type": "array",

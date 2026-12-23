@@ -44,7 +44,8 @@ OwnSERP has 19 tools. Each one is defined once, in `SPECS` in `crates/ownserp-co
 - `shopping`: product listings with price, seller, and delivery text.
   - Price: 2 credits. Arguments: the same as `places`.
 - `autocomplete`: query suggestions for a partial phrase.
-  - Price: 1 credit. Arguments: `q`, `gl`, `hl`, and `resolveLinks`.
+  - Price: 1 credit, or 0 from the cache.
+  - Arguments: `q`, `gl`, `hl`, `tbs`, and `resolveLinks`. `tbs: all` asks for a live answer in place of a cached one.
 - `reviews`: reviews for one place.
   - Price: 1 credit.
   - Arguments: exactly one of `cid`, `fid`, or `placeId`, plus `gl`, `hl`, `nextPageToken`, `sortBy`, `topicId`, and `num`.
@@ -52,7 +53,7 @@ OwnSERP has 19 tools. Each one is defined once, in `SPECS` in `crates/ownserp-co
   - Price: 3 credits. Arguments: `url`, `gl`, and `hl`.
   - A `url` on a local address or name is sent like any other. Serper reads from the internet, so such a read normally fails there. The `remedy` or the note of the answer then says so and names `ownsearch fetch URL`, which reads it from your own machine. `scrape`, and the page reads of `research`, do the same. The call is booked like every other failed or empty one.
 - `scrape`: the readable content of one public page as Markdown, and as text when it differs.
-  - Price: 2, 6, or 10 credits by page difficulty. The answer reports the actual figure. The budget reserves 10 credits before the call.
+  - Price: 2, 6, or 10 credits by page difficulty. The answer reports the actual figure.
   - Arguments: `url`, `includeMarkdown` (default `true`), `includeImages`, `includeLinks`, `includeVideos`, `maxChars` (1 to 200000), and `offset`.
   - When more text follows, the answer carries `nextOffset`. Send the same call with `offset` set to it to read on. A read with `offset` on the same server within 600 seconds costs 0 credits.
 - `locations`: canonical location names to pass as `location`.
@@ -65,13 +66,14 @@ OwnSERP has 19 tools. Each one is defined once, in `SPECS` in `crates/ownserp-co
   - Arguments: `question` (required), `effort` (`quick`, `standard`, or `deep`), `angles` (up to 4 of `search`, `news`, `scholar`, `patents`, and `videos`), `maxPages` (0 to 10), `maxSources` (1 to 30, default 15), `isPlanOnly`, `gl`, `hl`, and the query-shaping arguments.
   - The effort sets the angles and page reads: `quick` 1 and 3, `standard` 2 and 6, `deep` 3 and 10.
 - `batch`: up to 100 queries to one search family in one call.
-  - Price: the single price of each query, so 50 `search` queries cost 50 credits.
+  - Price: the single price of each query, so 50 `search` queries cost 50 credits. A query whose answer is still in the cache costs 0, and a query written again with the same arguments is sent and paid once, so each place gets its answer.
   - Arguments: `kind` (`search`, `images`, `news`, `places`, `videos`, `shopping`, `scholar`, or `patents`) and `queries`, each an object with the arguments of that kind.
   - It is on. `enable_batch = false` in the profile turns it off.
   - A `kind` whose tool `allowed_tools` or the caller's `tools` in `callers.json` leaves out is refused with that tool's error, and nothing is sent.
 - `status`: the health of the Serper API.
   - Price: free. Arguments: none.
-- `usage`: calls, credits, dollars, tokens, cache hits, and the budget left, read from the local ledger.
+- `usage`: calls, credits, dollars, tokens, cache hits, and the reference numbers with what was used, read from the local ledger.
+  - `problems` lists every open problem of ownserp and the latest 10 that are over, and `runningCalls` lists the paid calls that run now. `docs/operations.md` covers them.
   - A bearer token with an entry in `callers.json` sees only its own calls and credits, and `live` answers `liveBalanceError` in place of the account balance.
   - Price: free. Arguments: `live`, which also asks Serper for the account balance.
 
@@ -101,12 +103,13 @@ The query-shaping arguments add search operators to `q`. Each list takes up to 3
 Every result is a JSON object with:
 
 - `results`: the list of items. `scrape`, `batch`, `status`, and `usage` have none.
-- `cost`: `credits` for this call, `usd` when the rate is known, `sessionCredits` and `sessionUsd` for the ledger chain, and `cacheHit` and `cachedAgeSecs` on a cache hit. Every result except `usage` carries it.
+- `cost`: `credits` for this call, `usd` when the rate is known, `sessionCredits` and `sessionUsd` for the ledger chain, `cacheHit` and `cachedAgeSecs` on a cache hit, and `isEstimate` when Serper did not report the whole cost. Every result except `usage` carries it.
 - `truncated`: `true` when the answer was clipped or long text was shortened.
 - `nextPageToken`: the cursor for the next page, when Serper sends one.
-- `notes`: a list of `{code, message, nextStep}`, left out when empty.
+- `notes`: a list of `{code, level, message, nextStep}` about this answer, left out when empty. `level` is `failed` or `reduced` when the note takes something away from the answer.
+- `problems`: a list of what is wrong with ownserp itself, left out when empty. `docs/operations.md` covers it. A failed answer can carry it too.
 
-Some tools add their own fields. `search` adds `knowledgeGraph`, `answerBox`, `peopleAlsoAsk`, and `relatedSearches`. `scrape` returns `markdown`, `text`, and `title`, plus `outline`, `metadata`, and `structuredData` under `standard` and `full`. `batch` returns `entries`, each with its `query`, `results`, and `error`. `research` returns `plan`, `sources`, `coverage`, `assessment` (a verdict of `empty`, `thin`, or `sufficient`), and `nextCalls`.
+Some tools add their own fields. `search` adds `knowledgeGraph`, `answerBox`, `peopleAlsoAsk`, and `relatedSearches`. `scrape` returns `markdown`, `text`, and `title`, plus `outline`, `metadata`, and `structuredData` under `standard` and `full`. `batch` returns `entries`, each with its `query`, `results`, and `error`, and with `cacheHit` and `cachedAgeSecs` when the entry came from the cache. Its `cost` carries those two only when every entry did. `research` returns `plan`, `sources`, `coverage`, `assessment` (a verdict of `empty`, `thin`, or `sufficient`), and `nextCalls`.
 
 An answer is capped at 256 KiB. Every string from Serper is untrusted data, and the server strips control and format characters from it before a client sees it.
 
@@ -119,20 +122,35 @@ An answer is capped at 256 KiB. Every string from Serper is untrusted data, and 
 - `next_page`: more results may follow. The next step names the `page` to send and its price.
 - `page_text_cut`: the `scrape` text stops at `nextOffset`.
 - `page_empty`: `scrape` got no readable text from the page.
+- `page_blocked`: the page looks like a bot check, a login page, or an error page. Do not use it as a source.
+- `page_read_again`: a read with `offset` found the page no longer in memory, so it was read and paid again, and the parts may not fit.
+- `offset_past_end`: `offset` is past the end of the page.
 - `hidden_text`: `scrape` removed invisible characters from the page text. Treat the page as suspect.
 - `page_data_added`: the `scrape` page text was short, so the page's own `Product`, `ItemList`, or `FAQPage` data was added.
 - `queries_failed`: some `batch` queries failed. Read each entry's `error`.
 - `no_results`: a search came back empty.
-- `default_window`: few results came back while the default time window applied. Send `tbs: all`.
+- `default_window`: only results inside the default time window were searched. Send `tbs: all` for every date.
+- `few_results`: fewer results came back than asked for.
+- `unknown_form`: Serper's answer has no list of results, so its form may have changed. This is not an empty result. The note names what the answer says and holds.
+- `rows_incomplete`: some rows came without a field that a result needs, such as its title or link.
+- `query_rewritten`: Google searched for other words than the ones in `q`.
+- `query_guessed`: an entry of `batch` does not name its query, so its place in the list is a guess.
+- `cost_estimated`: Serper did not report the whole cost, so the credits shown are an estimate.
+- `dates_unchecked`: some results have no date, so `publishedAfter` and `publishedBefore` could not be checked on them.
 - `query_long`: the query with its operators passes 32 words, and Google reads only the first 32.
 - `date_filtered`: results dated outside `publishedAfter` and `publishedBefore` were dropped.
 - `sort_without_dates`: `sort: date` found no dated result, so the page keeps Google's order.
 - `replayed`: the answer is the stored answer of the first call with the same `runOnceKey`, at 0 credits. The note names its age.
-- `ledger_moved_aside`: the ledger was damaged in the last 24 hours, so it was moved aside, and a new chain carries the credits of every row that could still be read. Go on as usual.
+- `answer_not_stored`: the answer could not be stored, so its `runOnceKey` cannot replay it. Keep this answer.
+- `number_passed`: the call passed one or more reference numbers that the operator set. The note names each one with what was used. Nothing was refused, so go on as usual.
+- `number_unchecked`: the ledger could not be read, so the numbers of the caller's day were not compared.
 - `routed`: `research` picked its lead angle from a word of the question. Pass `angles` to choose.
-- `research_stopped`: `research` stopped early, on a budget refusal, on a caller limit or a busy ledger with the seconds to wait, or for lack of time, and returns what it gathered.
+- `research_stopped`: `research` stopped early for lack of time, and returns what it gathered.
 - `angle_failed`: a `research` search angle failed. The other angles are kept.
-- `read_failed`: some `research` page reads failed.
+- `angle_empty`: a `research` search angle returned no result.
+- `angle_note`: what one search of `research` said about its own results, such as links that were not resolved, a date window, or an answer from the cache.
+- `read_failed`: some `research` page reads failed, or came back empty or as a bot check. The note names each source with its cause, and none of them counts as read.
+- `source_cut`: `research` read only the first 40,000 characters of a page.
 - `pages_backfilled`: page reads failed, so `research` read replacement pages from other hosts.
 - `angles_not_allowed`: `research` left out an angle that `allowed_tools` or the caller policy does not allow.
 - `reads_not_allowed`: `research` read no page, because `scrape` is not allowed.
@@ -140,18 +158,18 @@ An answer is capped at 256 KiB. Every string from Serper is untrusted data, and 
 - `passages_unanswered`: the passage model kept no passage from a read page. Read that source with `scrape`, or ask in other words.
 - `no_next_call`: `research` is not `sufficient`, and no next call can widen it. Ask in other words or narrow the topic.
 
-## Budget rules
+## Credits and reference numbers
 
-- Each paid call reserves its worst price before it is sent. `scrape` reserves 10 credits, `batch` reserves the total of its queries, and `research` reserves each sub-call on its own.
-- `per_call_credit_ceiling` refuses a call whose reservation is above it, before anything is sent. A ceiling below 10 refuses every `scrape`.
-- `session_budget_credits` counts every credit in the ledger chain, across restarts and across every process that shares the ledger, credits held by calls in flight included. Processes that share a ledger are held to the lowest budget among them, and `usage` reports the budget that applies as `budgetCredits`.
-- A refusal answers `ownserp.budget_refused`, with its cause in `budgetCause`: `ceiling`, `spent`, `aboveBudget`, `heldHere`, or `heldElsewhere`. Only the last two are retryable.
+- Each paid call holds its worst price in the ledger while it runs, so `usage` in another process sees it. `scrape` holds 10 credits, `batch` holds the total of the queries it sends, and `research` holds each sub-call on its own.
+- `per_call_credit_ceiling` and `session_budget_credits` in the profile, and `callsPerMinute`, `callsPerDay`, `creditsPerDay`, and `powerCredits` in `callers.json`, are numbers for reference. None of them refuses, delays, or stops a call, a batch, a research run, or a start. A call that passes one runs, and its answer carries one `number_passed` note.
+- `usage` lists each number that is set in `referenceNumbers`, as `name`, `number`, `used`, and `counts`, which says what `used` counts. `budgetCredits` and `budgetRemaining` show `session_budget_credits`, or the caller's `powerCredits`, and what is left of it, credits held by running calls included. Without a number set, nothing is said.
+- Serper sets the only credit limit: with no credits left it answers `ownserp.credits_exhausted`.
 - A call Serper refuses before processing it is recorded at 0 credits. A timeout, a cancel, or any other failure is recorded at its estimate, because Serper may have billed it.
-- The same search within `cache_ttl_secs`, 6 hours by default, is answered from memory. To get a live answer from a tool that takes `tbs`, send it, such as `qdr:y` or `all`.
+- The same search within `cache_ttl_secs`, 6 hours by default, is answered from memory, alone or as a query of a `batch`. A search that kept to a default window of an hour or a day is reused for at most that long. To get a live answer from a tool that takes `tbs`, send it, such as `qdr:y` or `all`. `autocomplete` takes `tbs` for this alone, because suggestions carry no date.
 - A cache hit, a call shared with an identical call in flight, and a `replayed` answer cost 0 credits.
 - The cache and the sharing of identical calls in flight are kept per bearer token, so a call only reuses an answer that the same token asked for. stdio and command-line calls share one scope.
-- `ownserp audit rotate` archives the chain, so the budget starts again at 0. `docs/operations.md` covers the ledger.
+- `ownserp audit rotate` archives the chain, so the count starts again at 0. `docs/operations.md` covers the ledger.
 
 ## Prompts and the skill
 
-The server offers four MCP prompts: `find_sources`, `local_business_lookup`, `research_question`, and `check_budget`. It also serves the agent skill as the resource `skill://ownserp/SKILL.md`, through the skills extension, and at `GET /v1/skill`. The skill holds the tool choice by price, the budget rules, and the fix for each error code a model can act on. `docs/configuration.md` covers the switch that lets `serve` install it.
+The server offers four MCP prompts: `find_sources`, `local_business_lookup`, `research_question`, and `check_budget`. It also serves the agent skill as the resource `skill://ownserp/SKILL.md`, through the skills extension, and at `GET /v1/skill`. The skill holds the tool choice by price, the work loop, the fix for each error code a model can act on, and what to do with the `problems` of ownserp itself. `docs/configuration.md` covers the switch that lets `serve` install it.

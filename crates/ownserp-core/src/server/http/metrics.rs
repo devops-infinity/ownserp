@@ -11,10 +11,11 @@ use axum::response::{IntoResponse, Response};
 use serde_json::{Map, Value, json};
 
 use super::auth::{Caller, current_view};
-use super::readiness::readiness_problem;
+use super::readiness::{open_problems, problem_counts, readiness_problem};
 use super::{HttpState, LogLimiter, full_path, refusal, request_id_of};
 use crate::error::{Error, Result, code};
-use crate::ledger::{BudgetView, Ledger, ReservationState, Totals};
+use crate::ledger::{BudgetView, ChainUse, Ledger, ReservationState, Totals};
+use crate::numbers::settings_numbers;
 use crate::server::rest;
 use crate::sync::lock;
 use crate::token_store::{StoreView, TokenStatus};
@@ -26,6 +27,7 @@ const METRICS_POLICY_REMEDY: &str = "/metrics lists every caller with its counte
 #[derive(Debug, Clone)]
 struct LedgerRead {
     totals: Totals,
+    chain: Option<ChainUse>,
     view: Option<BudgetView>,
     reservations: Option<ReservationState>,
     are_totals_stale: bool,
@@ -116,7 +118,6 @@ pub(in crate::server) struct HttpMetrics {
     auth_locked_refusals: AtomicU64,
     auth_expired_tokens: AtomicU64,
     auth_revoked_tokens: AtomicU64,
-    rate_limited: AtomicU64,
     callers: Mutex<BTreeMap<String, CallerStats>>,
     budget_view_log: BudgetViewLog,
     ledger_reuse: LedgerReuse,
@@ -179,10 +180,6 @@ impl HttpMetrics {
             _ => &self.auth_expired_tokens,
         };
         counter.fetch_add(1, Ordering::Relaxed);
-    }
-
-    pub(super) fn count_rate_limited(&self) {
-        self.rate_limited.fetch_add(1, Ordering::Relaxed);
     }
 
     fn update_caller(&self, name: &str, update: impl FnOnce(&mut CallerStats)) {
@@ -269,7 +266,6 @@ impl HttpMetrics {
                 "revokedTokens": load(&self.auth_revoked_tokens),
             }),
         );
-        body.insert("rateLimited".to_owned(), json!(load(&self.rate_limited)));
         body.insert("callers".to_owned(), Value::Object(callers));
         body
     }
@@ -363,7 +359,7 @@ pub(super) async fn metrics_handler(State(state): State<HttpState>, request: Req
         }),
     );
     body.extend(state.http_metrics.to_json());
-    let view = current_view(&state.credentials, state.clock.now()).await;
+    let view = current_view(&state.credentials, state.clock.now(), false).await;
     if let Some(Value::Object(auth)) = body.get_mut("auth") {
         auth.insert(
             "usableTokens".to_owned(),
@@ -371,25 +367,45 @@ pub(super) async fn metrics_handler(State(state): State<HttpState>, request: Req
         );
         auth.insert("tokenStore".to_owned(), token_store_metrics(view.as_ref()));
     }
-    body.insert("callerPolicy".to_owned(), caller_policy_metrics(&state));
     let problem = readiness_problem(&state).await;
     body.insert(
         "readiness".to_owned(),
         json!({ "ready": problem.is_none(), "problem": problem }),
     );
-    body.insert("ledger".to_owned(), ledger_metrics(&state).await);
+    body.insert(
+        "openProblems".to_owned(),
+        problem_counts(&open_problems(&state).await),
+    );
+    let read = current_ledger_read(&state).await;
+    body.insert(
+        "callerPolicy".to_owned(),
+        caller_policy_metrics(&state, read.chain.as_ref()),
+    );
+    body.insert("ledger".to_owned(), ledger_metrics(&state, read));
     (StatusCode::OK, Json(Value::Object(body))).into_response()
 }
 
-fn caller_policy_metrics(state: &HttpState) -> Value {
-    let Some(health) = state.handler.callers.health(state.clock.now()) else {
+fn caller_policy_metrics(state: &HttpState, chain: Option<&ChainUse>) -> Value {
+    let now = state.clock.now();
+    let policy = &state.handler.callers;
+    let Some(health) = policy.health(now) else {
         return Value::Null;
     };
+    let context = state.handler.context();
+    let settings = &context.settings;
+    let numbers: Map<String, Value> = policy
+        .callers_with_numbers()
+        .into_iter()
+        .map(|caller| {
+            let numbers = policy.numbers_with_use(settings, &caller, chain, now);
+            (caller, json!(numbers))
+        })
+        .collect();
     json!({
         "reloadFailing": health.is_reload_failing,
         "lastGoodAgeSecs": health.last_good_age.map(|age| age.as_secs()),
         "refusedCalls": health.refused_calls,
-        "rateLimitedCalls": health.rate_limited_calls,
+        "referenceNumbers": numbers,
     })
 }
 
@@ -407,29 +423,33 @@ fn token_store_metrics(view: Option<&StoreView>) -> Value {
 }
 
 async fn read_ledger(state: &HttpState, budget: Option<u64>) -> LedgerRead {
-    let context = &state.handler.context;
+    let context = state.handler.context();
     let ledger = context.ledger.clone();
+    let callers = state.handler.callers.callers_with_numbers();
     let read = tokio::task::spawn_blocking(move || {
         let totals = ledger.totals();
+        let chain = ledger.chain_use(&callers).ok();
         let view = ledger.budget_view(budget);
         let reservations = Ledger::inspect_reservations(ledger.path());
-        (totals, view, reservations)
+        (totals, chain, view, reservations)
     })
     .await;
-    let (totals, view, reservations, are_totals_stale) = match read {
-        Ok((Ok(totals), view, reservations)) => (
+    let (totals, chain, view, reservations, are_totals_stale) = match read {
+        Ok((Ok(totals), chain, view, reservations)) => (
             totals,
+            chain,
             view_or_logged(view, state),
             Some(reservations),
             false,
         ),
-        Ok((Err(error), view, reservations)) => {
+        Ok((Err(error), chain, view, reservations)) => {
             tracing::warn!(
                 %error,
                 "the ledger totals could not be read; /metrics shows the in-memory totals"
             );
             (
                 context.ledger.snapshot(),
+                chain,
                 view_or_logged(view, state),
                 Some(reservations),
                 true,
@@ -440,36 +460,42 @@ async fn read_ledger(state: &HttpState, budget: Option<u64>) -> LedgerRead {
                 %error,
                 "the ledger totals task failed; /metrics shows the in-memory totals"
             );
-            (context.ledger.snapshot(), None, None, true)
+            (context.ledger.snapshot(), None, None, None, true)
         }
     };
     LedgerRead {
         totals,
+        chain,
         view,
         reservations,
         are_totals_stale,
     }
 }
 
-async fn ledger_metrics(state: &HttpState) -> Value {
-    let context = &state.handler.context;
-    let budget = context
-        .settings
-        .session_budget_credits()
-        .map(crate::Credits::get);
+async fn current_ledger_read(state: &HttpState) -> LedgerRead {
     let now = state.clock.now();
     let reuse = &state.http_metrics.ledger_reuse;
-    let read = match reuse.recent(now) {
-        Some(read) => read,
-        None => {
-            let read = read_ledger(state, budget).await;
-            reuse.keep(now, &read);
-            read
-        }
-    };
+    if let Some(read) = reuse.recent(now) {
+        return read;
+    }
+    let read = read_ledger(state, budget_of(state)).await;
+    reuse.keep(now, &read);
+    read
+}
+
+fn budget_of(state: &HttpState) -> Option<u64> {
+    let context = state.handler.context();
+    let settings = &context.settings;
+    settings.session_budget_credits().map(crate::Credits::get)
+}
+
+fn ledger_metrics(state: &HttpState, read: LedgerRead) -> Value {
+    let context = state.handler.context();
+    let budget = budget_of(state);
     let LedgerRead {
         totals,
         view,
+        chain,
         reservations,
         are_totals_stale,
     } = read;
@@ -499,6 +525,10 @@ async fn ledger_metrics(state: &HttpState) -> Value {
         body.insert("budgetHeldHere".to_owned(), json!(view.held_here));
         body.insert("budgetHeldElsewhere".to_owned(), json!(view.held_elsewhere));
     }
+    let numbers = settings_numbers(&context.settings, None, chain.as_ref());
+    if !numbers.is_empty() {
+        body.insert("referenceNumbers".to_owned(), json!(numbers));
+    }
     if let Some(reservations) = reservations {
         body.insert(
             "reservations".to_owned(),
@@ -517,7 +547,7 @@ fn view_or_logged(view: Result<BudgetView>, state: &HttpState) -> Option<BudgetV
         tracing::warn!(
             %error,
             suppressed,
-            "the budget could not be read with the other processes' claims; /metrics shows this process's share and marks the ledger stale"
+            "the other processes' claims could not be read; /metrics shows this process's share and marks the ledger stale"
         );
     }
     None
@@ -773,7 +803,7 @@ mod tests {
         .await;
         let store = &body["auth"]["tokenStore"];
         assert_eq!(store["reloadFailing"], true, "{body}");
-        assert_eq!(store["storeTokensRefused"], false, "{body}");
+        assert_eq!(store["storeTokensRefused"], true, "{body}");
         assert!(store["lastGoodAgeSecs"].is_null(), "{body}");
         assert_eq!(store["tokens"], 0, "{body}");
         assert_eq!(store["usableTokens"], 0, "{body}");
@@ -793,6 +823,12 @@ mod tests {
         let body = json_of(metrics).await;
         assert_eq!(body["ledger"]["budgetCredits"], 40);
         assert_eq!(body["ledger"]["budgetRemaining"], 40);
+        let number = &body["ledger"]["referenceNumbers"][0];
+        assert_eq!(number["name"], "session_budget_credits", "{body}");
+        assert_eq!(
+            (&number["number"], &number["used"]),
+            (&json!(40), &json!(0))
+        );
         assert_eq!(body["ledger"]["reservations"]["state"], "absent");
     }
 
@@ -804,7 +840,7 @@ mod tests {
         let path = crate::ledger::ledger_file_path(scratch.path());
         let other = Ledger::open(&path).expect("another handle");
         let held = other
-            .reserve(crate::Credits::new(15), crate::Credits::new(40))
+            .reserve(crate::Credits::new(15))
             .expect("reservation elsewhere");
         let metrics = router
             .oneshot(get_with("/metrics", Some(ALPHA)))
@@ -870,7 +906,7 @@ mod tests {
         let scratch = ScratchDir::new("metrics-policy");
         crate::caller_policy::write_policy(
             &scratch,
-            r#"{"callers": {"alpha": {"tools": ["search"]}}}"#,
+            r#"{"callers": {"alpha": {"tools": ["search"], "callsPerDay": 9}}}"#,
         );
         let store = scratch.join("tokens.json");
         let tokens = format!("alpha:{ALPHA},beta:{BETA}");
@@ -882,7 +918,7 @@ mod tests {
             ],
             false,
         );
-        let callers = crate::caller_policy::CallerPolicy::load(&settings).expect("policy");
+        let callers = crate::caller_policy::CallerPolicy::load(&settings);
         let handler = crate::server::OwnserpHandler::new(settings.clone())
             .expect("handler")
             .with_callers(callers);
@@ -915,7 +951,12 @@ mod tests {
         let body = json_of(allowed).await;
         let policy = &body["callerPolicy"];
         assert_eq!(policy["refusedCalls"], 1, "{body}");
-        assert_eq!(policy["rateLimitedCalls"], 0, "{body}");
+        assert_eq!(
+            policy["referenceNumbers"]["alpha"][0]["name"], "callsPerDay",
+            "{body}"
+        );
+        assert_eq!(policy["referenceNumbers"]["alpha"][0]["number"], 9);
+        assert_eq!(policy["referenceNumbers"]["alpha"][0]["used"], 0);
         assert_eq!(policy["reloadFailing"], false, "{body}");
         assert!(policy["lastGoodAgeSecs"].is_u64(), "{body}");
     }

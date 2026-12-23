@@ -18,7 +18,7 @@ FROM debian:trixie-slim@sha256:faa19aad47c2bab02ff384beff2e98af8a452d6a089015a63
 LABEL org.opencontainers.image.title="OwnSERP" \
       org.opencontainers.image.description="OwnSERP, an MCP server and REST API for the Serper.dev search API" \
       org.opencontainers.image.source="https://github.com/devops-infinity/ownserp" \
-      org.opencontainers.image.version="7.0.1" \
+      org.opencontainers.image.version="8.0.0" \
       org.opencontainers.image.licenses="MIT OR Apache-2.0"
 RUN apt-get update \
     && apt-get install -y --no-install-recommends ca-certificates curl \

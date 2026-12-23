@@ -35,8 +35,8 @@ pub(super) fn carried_rows(
             .per_tool
             .get(ABANDONED_TOOL)
             .map_or(0, |entry| entry.credits);
-        let budget = cursor.totals.credits.saturating_sub(abandoned);
-        for credits in credit_chunks(budget) {
+        let left = cursor.totals.credits.saturating_sub(abandoned);
+        for credits in credit_chunks(left) {
             rows.push(carried_row(CARRIED_TOOL, CARRIED_STATUS, credits, now_unix));
         }
         for credits in credit_chunks(abandoned) {
@@ -220,7 +220,7 @@ mod tests {
     use std::sync::atomic::Ordering;
 
     use super::*;
-    use crate::ledger::testing::record;
+    use crate::ledger::testing::{day_of, record};
     use crate::ledger::{CallRecord, Ledger, rotate, verify};
     use crate::scratch_dir::ScratchDir;
 
@@ -246,8 +246,8 @@ mod tests {
     }
 
     fn day_use(ledger: &Ledger, caller: &str) -> (u64, u64) {
-        let used = ledger.caller_use(caller).expect("caller use");
-        (used.day_credits(), used.day_calls())
+        let (calls, credits) = day_of(ledger, caller);
+        (credits, calls)
     }
 
     #[test]
@@ -292,9 +292,7 @@ mod tests {
         let blocker = temp_path(&board_path(&path));
         std::fs::create_dir(&blocker).expect("block the rewrite");
         assert!(
-            ledger
-                .reserve(crate::Credits::new(1), crate::Credits::new(100))
-                .is_err(),
+            ledger.reserve(crate::Credits::new(1)).is_err(),
             "the claim is recorded and stays on the board"
         );
         ledger.inner.rotate_after.store(1, Ordering::Release);
@@ -305,7 +303,7 @@ mod tests {
         std::fs::remove_dir(&blocker).expect("unblock");
         drop(
             ledger
-                .reserve(crate::Credits::new(1), crate::Credits::new(100))
+                .reserve(crate::Credits::new(1))
                 .expect("the rewrite works again"),
         );
         assert_eq!(Ledger::inspect(&path).abandoned_credits, 6);
@@ -327,9 +325,7 @@ mod tests {
         let blocker = temp_path(&board_path(&path));
         std::fs::create_dir(&blocker).expect("block the rewrite");
         assert!(
-            ledger
-                .reserve(crate::Credits::new(1), crate::Credits::new(100))
-                .is_err(),
+            ledger.reserve(crate::Credits::new(1)).is_err(),
             "the claim is recorded and stays on the board"
         );
         assert_eq!(day_use(&ledger, "alpha").0, 6);
@@ -337,14 +333,14 @@ mod tests {
         std::fs::remove_dir(&blocker).expect("unblock");
         drop(
             ledger
-                .reserve(crate::Credits::new(1), crate::Credits::new(100))
+                .reserve(crate::Credits::new(1))
                 .expect("the fresh chain records the claim again"),
         );
         assert_eq!(day_use(&ledger, "alpha").0, 6);
     }
 
     #[test]
-    fn a_manual_rotate_starts_the_budget_again_and_keeps_each_caller_window() {
+    fn a_manual_rotate_starts_the_count_again_and_keeps_each_callers_day() {
         let scratch = ScratchDir::new("ledger-rotate-carry");
         let path = scratch.join("calls.jsonl");
         let ledger = Ledger::open(&path).expect("ledger");

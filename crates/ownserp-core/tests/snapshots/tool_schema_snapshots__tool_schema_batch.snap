@@ -354,32 +354,6 @@ expression: contract
               "string",
               "null"
             ]
-          }
-        },
-        "required": [
-          "results"
-        ]
-      },
-      "CostInfo": {
-        "type": "object",
-        "properties": {
-          "credits": {
-            "type": "integer"
-          },
-          "usd": {
-            "type": [
-              "number",
-              "null"
-            ]
-          },
-          "sessionCredits": {
-            "type": "integer"
-          },
-          "sessionUsd": {
-            "type": [
-              "number",
-              "null"
-            ]
           },
           "cacheHit": {
             "type": [
@@ -395,6 +369,35 @@ expression: contract
           }
         },
         "required": [
+          "results"
+        ]
+      },
+      "CostInfo": {
+        "type": "object",
+        "properties": {
+          "credits": {
+            "type": "integer"
+          },
+          "usd": {
+            "type": "number"
+          },
+          "sessionCredits": {
+            "type": "integer"
+          },
+          "sessionUsd": {
+            "type": "number"
+          },
+          "cacheHit": {
+            "type": "boolean"
+          },
+          "cachedAgeSecs": {
+            "type": "integer"
+          },
+          "isEstimate": {
+            "type": "boolean"
+          }
+        },
+        "required": [
           "credits",
           "sessionCredits"
         ]
@@ -403,6 +406,9 @@ expression: contract
         "type": "object",
         "properties": {
           "code": {
+            "type": "string"
+          },
+          "level": {
             "type": "string"
           },
           "message": {
@@ -433,6 +439,10 @@ expression: contract
       "truncated": {
         "type": "boolean",
         "default": false
+      },
+      "problems": {
+        "type": "array",
+        "items": true
       },
       "notes": {
         "type": "array",

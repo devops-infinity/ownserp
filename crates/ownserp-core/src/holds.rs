@@ -2,9 +2,7 @@ use serde::de::DeserializeOwned;
 use serde_json::{Map, Value};
 
 use crate::cost::{Endpoint, SCRAPE_RESERVATION_CREDITS, research_credits};
-use crate::tools::args::{
-    BatchArgs, BatchKind, RESEARCH_RESULT_COUNT, ResearchAngle, ResearchArgs,
-};
+use crate::tools::args::{BatchArgs, RESEARCH_RESULT_COUNT, ResearchAngle, ResearchArgs};
 use crate::tools::specs::{self, ToolKind};
 
 const RESEARCH_ANGLES: [ResearchAngle; 5] = [
@@ -15,25 +13,14 @@ const RESEARCH_ANGLES: [ResearchAngle; 5] = [
     ResearchAngle::Videos,
 ];
 
-pub(crate) fn scrape_tool() -> Option<&'static str> {
-    specs::SPECS
-        .iter()
-        .find(|spec| spec.kind == ToolKind::Scrape)
-        .map(|spec| spec.name)
-}
-
-pub(crate) fn worst_hold(
-    name: &str,
-    arguments: Option<&Map<String, Value>>,
-    can_read_pages: bool,
-) -> u64 {
+pub(crate) fn worst_hold(name: &str, arguments: Option<&Map<String, Value>>) -> u64 {
     let Some(spec) = specs::find(name) else {
         return 0;
     };
     let held = match spec.kind {
         ToolKind::Scrape => Some(SCRAPE_RESERVATION_CREDITS),
         ToolKind::Batch => batch_hold(arguments),
-        ToolKind::Research => research_hold(arguments, can_read_pages),
+        ToolKind::Research => research_hold(arguments),
         _ => spec.estimated_credits().map(|usual| {
             let num = arguments
                 .and_then(|given| given.get("num"))
@@ -47,32 +34,21 @@ pub(crate) fn worst_hold(
     u64::from(held.unwrap_or(0))
 }
 
-pub(crate) fn least_hold(name: &str) -> u64 {
-    match specs::find(name).map(|spec| spec.kind) {
-        Some(ToolKind::Research) | None => 0,
-        Some(ToolKind::Batch) => u64::from(BatchKind::Search.endpoint().estimated_cost(None).get()),
-        Some(_) => worst_hold(name, None, true),
-    }
-}
-
 fn batch_hold(arguments: Option<&Map<String, Value>>) -> Option<u32> {
-    let args: BatchArgs = parsed(arguments)?;
+    let mut args: BatchArgs = parsed(arguments)?;
+    args.merge_repeats();
     let endpoint = args.kind.endpoint();
     Some(args.queries.iter().fold(0u32, |sum, query| {
         sum.saturating_add(endpoint.estimated_cost(query.num).get())
     }))
 }
 
-fn research_hold(arguments: Option<&Map<String, Value>>, can_read_pages: bool) -> Option<u32> {
+fn research_hold(arguments: Option<&Map<String, Value>>) -> Option<u32> {
     let args: ResearchArgs = parsed(arguments)?;
     if args.is_plan_only == Some(true) {
         return Some(0);
     }
-    let pages = if can_read_pages {
-        args.page_reads().ok()?.min(args.source_count().ok()?)
-    } else {
-        0
-    };
+    let pages = args.page_reads().ok()?.min(args.source_count().ok()?);
     let searches: Vec<Endpoint> = match args.asked_angles().ok()? {
         Some(angles) => angles.into_iter().map(ResearchAngle::endpoint).collect(),
         None => {
@@ -102,7 +78,7 @@ mod tests {
 
     #[test]
     fn each_tool_holds_its_worst_price() {
-        let hold = |name: &str, arguments: Value| worst_hold(name, arguments.as_object(), true);
+        let hold = |name: &str, arguments: Value| worst_hold(name, arguments.as_object());
         assert_eq!(hold("search", json!({"q": "apple"})), 1);
         assert_eq!(hold("images", json!({"q": "cats", "num": 40})), 2);
         assert_eq!(hold("maps", json!({"q": "coffee"})), 3);
@@ -110,6 +86,9 @@ mod tests {
         assert_eq!(hold("scrape", json!({"url": "https://example.com"})), 10);
         let queries = json!({"kind": "images", "queries": [{"q": "a"}, {"q": "b", "num": 40}]});
         assert_eq!(hold("batch", queries), 3);
+        let repeated =
+            json!({"kind": "images", "queries": [{"q": "a"}, {"q": "a"}, {"q": "a", "num": 40}]});
+        assert_eq!(hold("batch", repeated), 3);
         assert_eq!(hold("research", json!({"question": "tides"})), 2 + 6 * 10);
         let named = json!({"question": "tides", "angles": ["news"], "maxPages": 1});
         assert_eq!(hold("research", named), 1 + 10);
@@ -120,7 +99,7 @@ mod tests {
 
     #[test]
     fn a_run_once_key_does_not_change_the_hold() {
-        let hold = |name: &str, arguments: Value| worst_hold(name, arguments.as_object(), true);
+        let hold = |name: &str, arguments: Value| worst_hold(name, arguments.as_object());
         let batch = json!({
             "kind": "news",
             "queries": [{"q": "a"}, {"q": "b"}],

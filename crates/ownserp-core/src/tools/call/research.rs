@@ -13,78 +13,42 @@ use super::search::search_from_args;
 use super::sub_call_refusal;
 use crate::client::call_deadline;
 use crate::cost::{Endpoint, SCRAPE_RESERVATION_CREDITS};
-use crate::error::{BudgetCause, Error, Result, code};
+use crate::error::{Error, Result, code};
 use crate::passage_model::Fallback;
 use crate::projection::{self, ResearchHit};
+use crate::redact::client_text;
 use crate::response::{
-    Note, PageState, ResearchCoverage, ResearchOutput, ResearchSource, Verdict, note, note_clauses,
+    Note, PageState, ResearchCoverage, ResearchOutput, ResearchSource, Verdict, WHERE_RESULTS_ARE,
+    note, note_clauses,
 };
-use crate::text::{self, MESSAGE_CHARS};
+use crate::text;
 use crate::tools::args::{ResearchAngle, ResearchArgs, ScrapeArgs};
 use crate::tools::progress;
 use crate::tools::research::{
-    self, Candidate, NextCallInputs, ReadAccess, ReadPage, Reads, ResearchRequest, StopKind,
-    WordOverlap, rank_passages,
+    self, Candidate, NextCallInputs, ReadPage, Reads, ResearchRequest, WordOverlap, rank_passages,
 };
 use crate::types::{Preset, TextMode};
 use crate::urls::{LocalAddressAdvice, local_address_advice};
 
-const PAGE_READ_CHARS: u32 = 40_000;
+pub(super) const PAGE_READ_CHARS: u32 = 40_000;
 const PAGES_AT_ONCE: usize = 2;
 const PASSAGE_SCORING_BUDGET: Duration = Duration::from_secs(30);
 const MIN_REPLACEMENT_TIME: Duration = Duration::from_secs(10);
 const PROGRESS_STEPS: usize = 4;
 
-#[derive(Debug)]
-pub(super) enum Stop {
-    Budget { detail: String, cause: BudgetCause },
-    Wait { detail: String, after_secs: u64 },
-    Deadline,
-}
+const LATE_REASON: &str = "too little of the run's deadline was left for another sub-call";
 
-impl Stop {
-    fn reason(&self) -> String {
-        match self {
-            Self::Budget { detail, .. } => format!("the budget refused a sub-call ({detail})"),
-            Self::Wait { detail, .. } => format!("a sub-call has to wait ({detail})"),
-            Self::Deadline => {
-                "too little of the run's deadline was left for another sub-call".to_owned()
-            }
-        }
-    }
-
-    const fn kind(&self) -> StopKind {
-        match self {
-            Self::Budget { .. } => StopKind::Budget,
-            Self::Wait { after_secs, .. } => StopKind::Wait(*after_secs),
-            Self::Deadline => StopKind::Deadline,
-        }
-    }
-
-    pub(super) fn note(&self) -> Note {
-        let next_step = match self {
-            Self::Budget { .. } => format!(
-                "call usage to see the budget left, or pass a lower maxPages: each page read reserves {SCRAPE_RESERVATION_CREDITS} credits"
-            ),
-            Self::Wait { after_secs, .. } => format!(
-                "work from what came back, or run the research again after {}",
-                text::counted(*after_secs, "second", "seconds")
-            ),
-            Self::Deadline => "lower effort or maxPages so the run fits its deadline".to_owned(),
-        };
-        let why = self.reason();
-        Note::new(
-            note::RESEARCH_STOPPED,
-            format!("research stopped early and returns what it gathered: {why}"),
-            next_step,
-        )
-    }
+fn late_note() -> Note {
+    Note::new(
+        note::RESEARCH_STOPPED,
+        format!("research stopped early and returns what it gathered: {LATE_REASON}"),
+        "lower effort or maxPages so the run fits its deadline",
+    )
 }
 
 #[derive(Debug)]
 enum Absorbed {
     Fatal(Error),
-    Stopped,
     Failed(&'static str),
 }
 
@@ -138,13 +102,57 @@ struct Deadlines {
     run: Option<Instant>,
 }
 
+/// What a search says that changes how far its results can be trusted.
+const ANGLE_NOTE_CODES: [&str; 7] = [
+    note::DATE_FILTERED,
+    note::DATES_UNCHECKED,
+    note::DEFAULT_WINDOW,
+    note::LINKS_UNRESOLVED,
+    note::QUERY_REWRITTEN,
+    note::ROWS_INCOMPLETE,
+    note::UNKNOWN_FORM,
+];
+const UNKNOWN_FORM_CODE: &str = "its answer has an unknown form";
+const MAX_READ_CAUSE_CHARS: usize = 160;
+
+/// One note of the searches, with every angle that carries it.
+#[derive(Debug)]
+pub(super) struct AngleNote {
+    pub(super) angles: Vec<ResearchAngle>,
+    pub(super) message: String,
+    pub(super) next_step: String,
+}
+
+fn notes_of(body: &Value) -> impl Iterator<Item = Note> + '_ {
+    body.get("notes")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|note| serde_json::from_value(note.clone()).ok())
+}
+
+/// Why a page that came back is no source: it holds no text, or something else than the page.
+fn unusable_page(body: &Value) -> Option<String> {
+    notes_of(body)
+        .find(|found| {
+            [note::PAGE_BLOCKED, note::PAGE_EMPTY, note::UNKNOWN_FORM]
+                .contains(&found.code.as_str())
+        })
+        .map(|found| found.message)
+}
+
 #[derive(Debug, Default)]
 pub(super) struct Run {
     credits: u32,
     read_credits: u32,
-    pub(super) stop: Option<Stop>,
+    is_late: bool,
     kept_error: Option<Error>,
+    is_estimate: bool,
     pub(super) failed_angles: Vec<(ResearchAngle, &'static str)>,
+    pub(super) empty_angles: Vec<ResearchAngle>,
+    pub(super) angle_notes: Vec<AngleNote>,
+    pub(super) failed_reads: Vec<(usize, String)>,
+    pub(super) cut_reads: Vec<usize>,
     pub(super) passages_fallback: Option<Fallback>,
     pub(super) unanswered: usize,
     pub(super) replacement_reads: Option<(usize, usize)>,
@@ -153,6 +161,10 @@ pub(super) struct Run {
 }
 
 impl Run {
+    pub(super) fn stop_note(&self) -> Option<Note> {
+        self.is_late.then(late_note)
+    }
+
     fn charge(&mut self, body: &Value) {
         let credits = body
             .pointer("/cost/credits")
@@ -160,6 +172,38 @@ impl Run {
             .and_then(|credits| u32::try_from(credits).ok())
             .unwrap_or(0);
         self.credits = self.credits.saturating_add(credits);
+        self.is_estimate |= body.pointer("/cost/isEstimate").and_then(Value::as_bool) == Some(true);
+    }
+
+    /// Keeps what one search says about its results, which the sources alone do not show.
+    fn hear(&mut self, angle: ResearchAngle, body: &Value) {
+        let cached = body
+            .pointer("/cost/cachedAgeSecs")
+            .and_then(Value::as_u64)
+            .filter(|age| *age > 0)
+            .map(|age| {
+                (
+                    format!("the results come from the cache, {} old", text::age_text(age)),
+                    "pass publishedAfter or publishedBefore, or call the endpoint's own tool with tbs, for a live search".to_owned(),
+                )
+            });
+        let told = notes_of(body)
+            .filter(|note| ANGLE_NOTE_CODES.contains(&note.code.as_str()))
+            .map(|note| (note.message, note.next_step));
+        for (message, next_step) in told.chain(cached) {
+            match self
+                .angle_notes
+                .iter_mut()
+                .find(|known| known.message == message)
+            {
+                Some(known) => known.angles.push(angle),
+                None => self.angle_notes.push(AngleNote {
+                    angles: vec![angle],
+                    message,
+                    next_step,
+                }),
+            }
+        }
     }
 
     fn absorb(&mut self, error: Error, estimate: u32) -> Absorbed {
@@ -167,32 +211,17 @@ impl Run {
         match error {
             // An earlier part of the run may be billed, also when this part was never sent.
             error if error.code() == code::CANCELLED => Absorbed::Fatal(Error::Cancelled),
-            error @ Error::BudgetRefused { .. } => {
-                if self.stop.is_none()
-                    && let Error::BudgetRefused { cause, message, .. } = &error
-                {
-                    self.stop = Some(Stop::Budget {
-                        detail: text::clean(message, MESSAGE_CHARS),
-                        cause: *cause,
-                    });
-                }
-                self.keep(error);
-                Absorbed::Stopped
-            }
-            error @ (Error::CallerRateLimited { .. } | Error::LedgerBusy(_)) => {
-                self.stop.get_or_insert_with(|| Stop::Wait {
-                    detail: text::clean(&error.to_string(), MESSAGE_CHARS),
-                    after_secs: error.retry_after_secs().unwrap_or(1),
-                });
-                self.keep(error);
-                Absorbed::Stopped
-            }
             other => {
                 let code = other.code();
                 self.keep(other);
                 Absorbed::Failed(code)
             }
         }
+    }
+
+    fn keep_advice(&mut self, source: Option<&Candidate>) {
+        let advice = source.and_then(|source| local_address_advice(&source.hit.url));
+        self.local_address_advice = self.local_address_advice.take().or(advice);
     }
 
     fn keep(&mut self, error: Error) {
@@ -206,42 +235,17 @@ impl Run {
     }
 
     fn may_continue(&mut self, context: &ToolContext, deadlines: Deadlines) -> bool {
-        if self.stop.is_some() {
+        if self.is_late {
             return false;
         }
         let room = call_deadline(context.settings.request_timeout_secs());
-        let is_late = deadlines
+        self.is_late = deadlines
             .call
             .is_some_and(|deadline| time_left(deadline) < room)
             || deadlines
                 .run
                 .is_some_and(|deadline| time_left(deadline).is_zero());
-        if is_late {
-            self.stop = Some(Stop::Deadline);
-        }
-        !is_late
-    }
-
-    fn read_access(&self, context: &ToolContext) -> ReadAccess {
-        if self.withheld.are_reads_withheld {
-            return ReadAccess::Withheld;
-        }
-        let is_capped = context
-            .settings
-            .per_call_credit_ceiling()
-            .is_some_and(|ceiling| ceiling < SCRAPE_RESERVATION_CREDITS)
-            || matches!(
-                self.stop,
-                Some(Stop::Budget {
-                    cause: BudgetCause::Ceiling,
-                    ..
-                })
-            );
-        if is_capped {
-            ReadAccess::Ceiling
-        } else {
-            ReadAccess::Open
-        }
+        !self.is_late
     }
 }
 
@@ -381,11 +385,19 @@ async fn run_searches(
             Ok(result) => {
                 let body = result.structured_content.unwrap_or_default();
                 run.charge(&body);
-                found.push((angle, projection::research_hits(&body)));
+                run.hear(angle, &body);
+                if notes_of(&body).any(|found| found.code == note::UNKNOWN_FORM) {
+                    run.failed_angles.push((angle, UNKNOWN_FORM_CODE));
+                    continue;
+                }
+                let hits = projection::research_hits(&body);
+                if hits.is_empty() {
+                    run.empty_angles.push(angle);
+                }
+                found.push((angle, hits));
             }
             Err(error) => match run.absorb(error, estimate) {
                 Absorbed::Fatal(error) => return Err(error),
-                Absorbed::Stopped => {}
                 Absorbed::Failed(code) => run.failed_angles.push((angle, code)),
             },
         }
@@ -428,7 +440,7 @@ impl PageRun<'_> {
 
     // A replacement read never lifts the page credits past what the plan holds for its reads.
     fn replacement_room(&self, run: &Run, failed: usize) -> usize {
-        if failed == 0 || run.stop.is_some() {
+        if failed == 0 || run.is_late {
             return 0;
         }
         let has_time = self
@@ -467,6 +479,16 @@ impl PageRun<'_> {
                 match outcome {
                     Ok(body) => {
                         run.charge(&body);
+                        if let Some(cause) = unusable_page(&body) {
+                            let cause = text::cap(&cause, MAX_READ_CAUSE_CHARS).0;
+                            run.failed_reads.push((index, cause));
+                            run.keep_advice(self.kept.get(index));
+                            reads.insert(index, None);
+                            continue;
+                        }
+                        if body.get("nextOffset").is_some() {
+                            run.cut_reads.push(index);
+                        }
                         let text = page_text(&body);
                         reads.insert(
                             index,
@@ -478,18 +500,19 @@ impl PageRun<'_> {
                         );
                         texts.push((index, text.to_owned()));
                     }
-                    Err(error) => match run.absorb(error, SCRAPE_RESERVATION_CREDITS) {
-                        Absorbed::Fatal(error) => return Err(error),
-                        Absorbed::Stopped => {}
-                        Absorbed::Failed(_) => {
-                            let url = self.kept.get(index).map(|kept| kept.hit.url.as_str());
-                            run.local_address_advice = run
-                                .local_address_advice
-                                .take()
-                                .or(url.and_then(local_address_advice));
-                            reads.insert(index, None);
+                    Err(error) => {
+                        let cause = format!("{}: {error}", error.code());
+                        let cause = self.context.client.scrub_key(&cause);
+                        match run.absorb(error, SCRAPE_RESERVATION_CREDITS) {
+                            Absorbed::Fatal(error) => return Err(error),
+                            Absorbed::Failed(_) => {
+                                let cause = client_text(&cause, MAX_READ_CAUSE_CHARS);
+                                run.failed_reads.push((index, cause));
+                                run.keep_advice(self.kept.get(index));
+                                reads.insert(index, None);
+                            }
                         }
-                    },
+                    }
                 }
             }
         }
@@ -597,14 +620,13 @@ fn answer_run(
     run: &Run,
 ) -> Result<CallToolResult> {
     let Gathered { sources, coverage } = gathered;
-    let stopped = run.stop.as_ref().map(Stop::reason);
-    let assessment = research::assess(&coverage, request.needs(), stopped.as_deref());
+    let stopped = run.is_late.then_some(LATE_REASON);
+    let assessment = research::assess(&coverage, request.needs(), stopped);
     progress::step(
         Some(PROGRESS_STEPS),
         &format!("assessed: {}", verdict_word(assessment.verdict)),
     );
     let angles = request.endpoints();
-    let reads = run.read_access(context);
     let unread_url = sources
         .iter()
         .find(|source| source.page == PageState::NotRead)
@@ -618,8 +640,8 @@ fn answer_run(
         max_pages: request.max_pages,
         verdict: assessment.verdict,
         unread_url,
-        stop: run.stop.as_ref().map(Stop::kind),
-        reads,
+        is_late: run.is_late,
+        can_read_pages: !run.withheld.are_reads_withheld,
         permits: &permits,
     });
     let mut notes = run_notes(request, run, &coverage);
@@ -634,16 +656,18 @@ fn answer_run(
         next_calls,
         cost: placeholder_cost(),
         truncated: false,
+        problems: Vec::new(),
         notes: Vec::new(),
     };
     let payload = Payload::fitted(shaped(&output)?)?;
-    let cost = cost_info(context, run.credits, None);
+    let cost = cost_info(context, run.credits, None).estimated(run.is_estimate);
+    notes.extend(cost.estimate_note());
     deliver(
         payload,
         &cost,
         request.mode,
         |delivered| with_clip_note(&notes, delivered),
-        |delivered, notes| research_line(delivered, &cost, notes),
+        |delivered, notes| research_line(delivered, &cost, notes) + WHERE_RESULTS_ARE,
     )
 }
 
@@ -685,6 +709,7 @@ fn answer_plan(
         next_calls,
         cost: placeholder_cost(),
         truncated: false,
+        problems: Vec::new(),
         notes: Vec::new(),
     };
     let mut notes: Vec<Note> = request.routed_note().into_iter().collect();
@@ -905,7 +930,7 @@ mod tests {
         assert_eq!(context.ledger.pending(), 0);
         let text = value["content"][0]["text"].as_str().expect("summary");
         assert!(
-            text.starts_with("sufficient: 4 sources, 3 pages read; cost: 7 credits"),
+            text.starts_with("sufficient: 4 sources, 3 pages read; estimated cost: 7 credits"),
             "{text}"
         );
         assert!(
@@ -913,7 +938,7 @@ mod tests {
             "{text}"
         );
         assert!(
-            text.ends_with("; top: Transformer attention on alpha.example"),
+            text.contains("; top: Transformer attention on alpha.example\n"),
             "{text}"
         );
     }
@@ -945,61 +970,45 @@ mod tests {
     #[tokio::test]
     async fn research_that_reads_no_page_adds_no_passage_note() {
         let server = upstream(200).await;
-        let (context, _scratch) = tool_context(
-            "research-no-pages",
-            &server.uri(),
-            "per_call_credit_ceiling = 5\n",
-        );
-        let value = run_research(&context, json!({"question": QUESTION, "effort": "quick"})).await;
+        let (context, _scratch) = tool_context("research-no-pages", &server.uri(), "");
+        let arguments = json!({"question": QUESTION, "effort": "quick", "maxPages": 0});
+        let value = run_research(&context, arguments).await;
         let body = &value["structuredContent"];
         assert_eq!(body["coverage"]["pagesRead"], 0, "{body}");
         assert!(!note_codes(body).contains(&"passages_by_words"), "{body}");
     }
 
     #[tokio::test]
-    async fn a_sub_call_above_the_ceiling_stops_the_run_and_keeps_what_was_gathered() {
+    async fn a_run_past_every_credit_number_finishes_and_says_so_in_one_note() {
         let server = upstream(200).await;
         let (context, _scratch) = tool_context(
-            "research-ceiling",
+            "research-numbers",
             &server.uri(),
-            "per_call_credit_ceiling = 5\n",
+            "per_call_credit_ceiling = 5\nsession_budget_credits = 2\n",
         );
-        let value = run_research(&context, json!({"question": QUESTION, "effort": "quick"})).await;
+        let arguments = json!({"question": QUESTION, "effort": "quick"});
+        let value = run_research(&context, arguments).await;
         assert_eq!(value["isError"], Value::Bool(false), "{value}");
         let body = &value["structuredContent"];
-        let sources = body["sources"].as_array().expect("sources");
-        assert_eq!(sources.len(), 4);
-        assert!(sources.iter().all(|source| source["page"] == "notRead"));
-        assert!(note_codes(body).contains(&"research_stopped"), "{body}");
-        assert!(body.to_string().contains("per-call ceiling"), "{body}");
-        assert_eq!(body["assessment"]["verdict"], "thin");
-        assert_eq!(body["nextCalls"][0]["tool"], "usage");
-        assert_eq!(body["cost"]["credits"], 1);
-        assert_eq!(page_reads(&server).await, 0);
-        assert_eq!(ledger_tools(&context), ["search"]);
+        let codes = note_codes(body);
+        assert!(!codes.contains(&"research_stopped"), "{body}");
+        let passed: Vec<_> = codes
+            .iter()
+            .filter(|code| **code == "number_passed")
+            .collect();
+        assert_eq!(passed.len(), 1, "{body}");
+        assert_eq!(body["coverage"]["pagesRead"], 3, "{body}");
+        assert_eq!(body["cost"]["credits"], 7, "{body}");
+        assert_eq!(page_reads(&server).await, 3);
         assert_eq!(context.ledger.pending(), 0);
         let text = value["content"][0]["text"].as_str().expect("summary");
-        assert!(text.contains("; research stopped early"), "{text}");
-    }
-
-    #[tokio::test]
-    async fn a_spent_session_budget_stops_after_the_reads_it_could_hold() {
-        let server = upstream(200).await;
-        let (context, _scratch) = tool_context(
-            "research-budget",
-            &server.uri(),
-            "session_budget_credits = 12\n",
-        );
-        let value = run_research(&context, json!({"question": QUESTION, "effort": "quick"})).await;
-        assert_eq!(value["isError"], Value::Bool(false), "{value}");
-        let body = &value["structuredContent"];
-        assert_eq!(body["coverage"]["pagesRead"], 1, "{body}");
-        assert!(note_codes(body).contains(&"research_stopped"), "{body}");
-        assert_eq!(body["cost"]["credits"], 3);
-        assert_eq!(page_reads(&server).await, 1);
-        assert_eq!(ledger_tools(&context).len(), 2);
-        assert_eq!(context.ledger.totals().expect("totals").credits, 3);
-        assert_eq!(context.ledger.pending(), 0);
+        for part in [
+            "2 reference numbers are passed",
+            "per_call_credit_ceiling is 5, with 7 used",
+            "session_budget_credits is 2, with 7 used",
+        ] {
+            assert!(text.contains(part), "{part}: {text}");
+        }
     }
 
     #[tokio::test]
@@ -1096,7 +1105,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_used_up_day_stops_the_run_with_its_wait_and_offers_no_new_read() {
+    async fn a_used_up_day_lets_the_run_finish_with_a_note() {
         let server = upstream(200).await;
         let scratch = ScratchDir::new("research-day-limit");
         crate::caller_policy::write_policy(
@@ -1116,7 +1125,7 @@ mod tests {
             ],
             |overrides| overrides,
         );
-        let policy = Arc::new(crate::caller_policy::CallerPolicy::load(&settings).expect("policy"));
+        let policy = Arc::new(crate::caller_policy::CallerPolicy::load(&settings));
         let context = ToolContext::with_base_url(settings, &server.uri()).expect("context");
         let arguments = json!({"question": QUESTION, "angles": ["search"], "maxPages": 4});
         let value = crate::caller_policy::acting_for(
@@ -1128,14 +1137,15 @@ mod tests {
         assert_eq!(value["isError"], Value::Bool(false), "{value}");
         let body = &value["structuredContent"];
         let codes = note_codes(body);
-        assert!(codes.contains(&"research_stopped"), "{body}");
-        assert!(!codes.contains(&"read_failed"), "{body}");
-        assert!(!codes.contains(&"pages_backfilled"), "{body}");
-        assert_eq!(page_reads(&server).await, 2, "no replacement was tried");
-        assert_eq!(body["coverage"]["pagesFailed"], 0, "{body}");
-        for offered in body["nextCalls"].as_array().into_iter().flatten() {
-            assert!(offered["afterSecs"].as_u64().is_some(), "{offered}");
-        }
+        assert!(!codes.contains(&"research_stopped"), "{body}");
+        assert!(codes.contains(&"number_passed"), "{body}");
+        assert_eq!(page_reads(&server).await, 4, "every planned page is read");
+        assert!(
+            body["notes"]
+                .to_string()
+                .contains("callsPerDay is 3, with 5 used"),
+            "{body}"
+        );
     }
 
     #[tokio::test]
@@ -1186,7 +1196,7 @@ mod tests {
     }
 
     #[test]
-    fn the_caller_hold_covers_every_routed_research_plan() {
+    fn the_highest_price_covers_every_routed_research_plan() {
         let questions = [
             "latest news on tides",
             "papers on tides",
@@ -1198,7 +1208,7 @@ mod tests {
                 let arguments = json!({"question": question, "effort": effort});
                 let args: ResearchArgs = serde_json::from_value(arguments.clone()).expect("args");
                 let plan = ResearchRequest::new(&args).expect("request").plan();
-                let held = crate::holds::worst_hold("research", arguments.as_object(), true);
+                let held = crate::holds::worst_hold("research", arguments.as_object());
                 assert!(
                     held >= u64::from(plan.reserved_credits),
                     "{question} {effort}"
@@ -1401,40 +1411,5 @@ mod tests {
         let searched = sources[0]["publishedAt"].as_str().expect("a day");
         assert_eq!(searched.len(), 10, "{searched}");
         assert_eq!(body["coverage"]["newestDate"], searched, "{body}");
-    }
-
-    #[tokio::test]
-    async fn a_ceiling_below_a_read_offers_research_without_reads_and_never_scrape() {
-        let server = upstream(200).await;
-        let (context, _scratch) = tool_context(
-            "research-ceiling-next",
-            &server.uri(),
-            "per_call_credit_ceiling = 5\n",
-        );
-        let value = run_research(&context, json!({"question": QUESTION, "effort": "quick"})).await;
-        let body = &value["structuredContent"];
-        let calls = body["nextCalls"].as_array().expect("nextCalls");
-        assert!(calls.iter().all(|call| call["tool"] != "scrape"), "{body}");
-        assert!(
-            calls
-                .iter()
-                .any(|call| call["tool"] == "research" && call["arguments"]["maxPages"] == 0),
-            "{body}"
-        );
-    }
-
-    #[tokio::test]
-    async fn next_calls_leave_out_a_tool_the_caller_may_not_call() {
-        let server = upstream(200).await;
-        let (context, _scratch) = tool_context(
-            "research-next-allowed",
-            &server.uri(),
-            "session_budget_credits = 12\nallowed_tools = [\"research\", \"search\", \"scrape\"]\n",
-        );
-        let value = run_research(&context, json!({"question": QUESTION, "effort": "quick"})).await;
-        let body = &value["structuredContent"];
-        assert!(note_codes(body).contains(&"research_stopped"), "{body}");
-        let calls = body["nextCalls"].as_array().expect("nextCalls");
-        assert!(calls.iter().all(|call| call["tool"] != "usage"), "{body}");
     }
 }

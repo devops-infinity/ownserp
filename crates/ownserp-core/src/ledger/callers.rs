@@ -87,70 +87,51 @@ impl CallerBook {
         found.sort_by_key(|spend| spend.ts_unix);
         found
     }
+
+    pub(super) fn day(&self, caller: &str, now_unix: u64) -> DayUse {
+        self.recent(caller, now_unix)
+            .into_iter()
+            .map(|spend| DayUse {
+                calls: spend.calls,
+                credits: spend.credits,
+            })
+            .fold(DayUse::default(), DayUse::plus)
+    }
 }
 
-/// One caller's rows in the shared ledger over the last 24 hours, and what it holds in flight in every process.
+/// What one caller's rows in the shared ledger add up to over the last 24 hours.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct DayUse {
+    pub(crate) calls: u64,
+    pub(crate) credits: u64,
+}
+
+impl DayUse {
+    pub(super) const fn plus(self, other: Self) -> Self {
+        Self {
+            calls: self.calls.saturating_add(other.calls),
+            credits: self.credits.saturating_add(other.credits),
+        }
+    }
+}
+
+/// What the current ledger chain holds against the numbers an operator set for reference.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub(crate) struct CallerUse {
-    pub(crate) now_unix: u64,
-    pub(crate) recent: Vec<Spend>,
-    pub(crate) held: Held,
+pub(crate) struct ChainUse {
+    pub(crate) credits: u64,
+    pub(crate) costliest_call: u64,
+    pub(crate) days: BTreeMap<String, DayUse>,
 }
 
-impl CallerUse {
-    fn counted(&self) -> impl Iterator<Item = &Spend> {
-        self.recent
-            .iter()
-            .filter(|spend| spend.counts_at(self.now_unix))
-    }
-
-    pub(crate) fn day_credits(&self) -> u64 {
-        self.counted()
-            .map(|spend| spend.credits)
-            .fold(0u64, u64::saturating_add)
-    }
-
-    pub(crate) fn day_calls(&self) -> u64 {
-        self.counted()
-            .map(|spend| spend.calls)
-            .fold(0u64, u64::saturating_add)
-    }
-
-    pub(crate) fn secs_until_credits_at_most(&self, most: u64) -> u64 {
-        let mut left = self.day_credits();
-        for spend in self.counted() {
-            if left <= most {
-                break;
-            }
-            left = left.saturating_sub(spend.credits);
-            if left <= most {
-                return self.leaves_in(spend);
-            }
+impl ChainUse {
+    pub(crate) fn unspent(callers: &[String]) -> Self {
+        Self {
+            days: callers
+                .iter()
+                .map(|caller| (caller.clone(), DayUse::default()))
+                .collect(),
+            ..Self::default()
         }
-        0
-    }
-
-    pub(crate) fn secs_until_calls_below(&self, limit: u64) -> u64 {
-        let surplus = self.day_calls().saturating_add(1).saturating_sub(limit);
-        if surplus == 0 {
-            return 0;
-        }
-        let mut aged = 0u64;
-        for spend in self.counted() {
-            aged = aged.saturating_add(spend.calls);
-            if aged >= surplus {
-                return self.leaves_in(spend);
-            }
-        }
-        DAY_SECS
-    }
-
-    fn leaves_in(&self, spend: &Spend) -> u64 {
-        spend
-            .ts_unix
-            .saturating_add(DAY_SECS)
-            .saturating_sub(self.now_unix)
-            .max(1)
     }
 }
 
@@ -182,22 +163,19 @@ mod tests {
     #[test]
     fn a_spend_that_carries_several_calls_counts_each_and_ages_out_as_one() {
         let now = 1_000_000;
+        let mut book = CallerBook::default();
         let carried = Spend {
             ts_unix: now - 100,
             credits: 30,
             calls: 10,
         };
-        let usage = CallerUse {
-            now_unix: now,
-            recent: vec![carried, spend(now - 10, 1)],
-            held: Held::default(),
-        };
-        assert_eq!(usage.day_calls(), 11);
-        assert_eq!(usage.day_credits(), 31);
-        assert_eq!(usage.secs_until_calls_below(12), 0);
-        assert_eq!(usage.secs_until_calls_below(11), DAY_SECS - 100);
-        assert_eq!(usage.secs_until_calls_below(2), DAY_SECS - 100);
-        assert_eq!(usage.secs_until_calls_below(1), DAY_SECS - 10);
+        book.note("alpha", carried, now);
+        book.note("alpha", spend(now - 10, 1), now);
+        let day = |now_unix| book.day("alpha", now_unix);
+        assert_eq!((day(now).calls, day(now).credits), (11, 31));
+        let later = now + DAY_SECS - 60;
+        assert_eq!((day(later).calls, day(later).credits), (1, 1));
+        assert_eq!(book.day("gamma", now), DayUse::default());
     }
 
     #[test]
@@ -213,28 +191,5 @@ mod tests {
         }
         book.note("alpha", spend(now + 2, 1), now + 2);
         assert_eq!(book.recent("alpha", now + 2).len(), 3);
-    }
-
-    #[test]
-    fn the_wait_names_when_enough_rows_age_out() {
-        let now = 1_000_000;
-        let usage = CallerUse {
-            now_unix: now,
-            recent: vec![spend(now - 100, 3), spend(now - 50, 4), spend(now - 10, 1)],
-            held: Held::default(),
-        };
-        assert_eq!(usage.day_credits(), 8);
-        assert_eq!(usage.day_calls(), 3);
-        assert_eq!(usage.secs_until_credits_at_most(8), 0);
-        assert_eq!(usage.secs_until_credits_at_most(5), DAY_SECS - 100);
-        assert_eq!(usage.secs_until_credits_at_most(1), DAY_SECS - 50);
-        assert_eq!(usage.secs_until_calls_below(4), 0);
-        assert_eq!(usage.secs_until_calls_below(3), DAY_SECS - 100);
-        assert_eq!(usage.secs_until_calls_below(1), DAY_SECS - 10);
-        let later = CallerUse {
-            now_unix: now + DAY_SECS - 60,
-            ..usage
-        };
-        assert_eq!(later.day_credits(), 5, "the oldest row aged out");
     }
 }

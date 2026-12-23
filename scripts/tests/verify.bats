@@ -681,7 +681,7 @@ slow_step_runs() {
 	fake_gate_tools
 	run gate "$repository"
 	mkdir -p "$repository/docs" "$repository/crates/core/src"
-	printf 'a guide\n' >"$repository/docs/operations.md"
+	printf 'a guide\n' >"$repository/docs/README.md"
 	commit_all "$repository" guide
 	run gate "$repository"
 	[ "$status" -eq 0 ]

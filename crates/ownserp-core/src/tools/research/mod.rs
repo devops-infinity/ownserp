@@ -12,9 +12,7 @@ use sha2::{Digest, Sha256};
 pub(crate) use dates::page_day;
 pub(crate) use passages::{WordOverlap, rank_passages};
 pub(crate) use sources::{Candidate, keep_related, merge, pick_pages, replacement_picks};
-pub(crate) use verdict::{
-    NextCallInputs, ReadAccess, StopKind, assess, dead_end_note, next_calls, plan_call,
-};
+pub(crate) use verdict::{NextCallInputs, assess, dead_end_note, next_calls, plan_call};
 
 use crate::cost::{Endpoint, research_credits};
 use crate::error::{Error, Result};

@@ -19,7 +19,7 @@ pub(crate) const EXIT_STATUS: &[(u8, &str)] = &[
     (3, "the API key is missing or was rejected"),
     (
         4,
-        "refused by the budget, the credits, a rate limit, or a held run-once key",
+        "refused for no Serper credits, a rate limit, or a held run-once key",
     ),
     (5, "Serper did not answer, or the deadline passed"),
     (
@@ -456,7 +456,7 @@ const TOOL_LINES: &[(&str, &str)] = &[
     ),
     ("resolve", "Targets of Google redirect links (free)"),
     ("locations", "Location names for --location (free)"),
-    ("usage", "Calls, credits, and the budget left (free)"),
+    ("usage", "Calls, credits, and the reference numbers (free)"),
     ("status", "Whether the Serper API is up (free)"),
 ];
 

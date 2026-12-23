@@ -7,7 +7,9 @@ mod research;
 pub(crate) mod specs;
 
 pub use call::{ToolContext, call};
-pub(crate) use call::{check_arguments, error_body};
+pub(crate) use call::{
+    check_arguments, error_body, note_conditions, note_shared_files, settle_ledger_problem,
+};
 pub(crate) use recovery::drop_refused_calls;
 
 use std::sync::Arc;

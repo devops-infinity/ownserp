@@ -20,6 +20,25 @@ pub(crate) fn multi_thread() -> anyhow::Result<Runtime> {
         .context("building the multithread runtime")
 }
 
+/// Whether an MCP client holds the other end of the standard input, and not a terminal, a file, or /dev/null.
+#[cfg(unix)]
+pub(crate) fn has_client() -> bool {
+    use std::os::fd::AsFd;
+    use std::os::unix::fs::FileTypeExt;
+    std::io::stdin()
+        .as_fd()
+        .try_clone_to_owned()
+        .map(std::fs::File::from)
+        .and_then(|input| input.metadata())
+        .is_ok_and(|found| found.file_type().is_fifo() || found.file_type().is_socket())
+}
+
+#[cfg(not(unix))]
+pub(crate) fn has_client() -> bool {
+    use std::io::IsTerminal;
+    !std::io::stdin().is_terminal()
+}
+
 pub(crate) fn block_on_and_stop<F: Future>(runtime: Runtime, future: F) -> F::Output {
     let outcome = runtime.block_on(future);
     runtime.shutdown_timeout(SHUTDOWN_GRACE);

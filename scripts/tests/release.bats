@@ -95,7 +95,7 @@ package_repository() {
 	PKG_ROOT="$BATS_TEST_TMPDIR/pkgrepo"
 	export PKG_ROOT
 	mkdir -p "$PKG_ROOT/scripts/tasks" "$PKG_ROOT/mcpb"
-	cp "$REPO"/scripts/tasks/{lib,release-lib,release-prepare,build-artifacts,test-artifacts,install-archive}.sh "$PKG_ROOT/scripts/tasks/"
+	cp "$REPO"/scripts/tasks/{lib,install-lib,release-lib,release-prepare,build-artifacts,test-artifacts,install-archive}.sh "$PKG_ROOT/scripts/tasks/"
 	printf '[workspace.package]\nversion = "1.2.3"\nrepository = "https://github.com/example-org/example"\n' >"$PKG_ROOT/Cargo.toml"
 	printf '# Changelog\n\n## [Unreleased]\n\n## [1.2.3] - 2026-01-01\n\n- Entry.\n\n[Unreleased]: https://github.com/example-org/example/compare/v1.2.3...HEAD\n' >"$PKG_ROOT/CHANGELOG.md"
 	printf '{"version": "1.2.3"}\n' >"$PKG_ROOT/mcpb/manifest.json"

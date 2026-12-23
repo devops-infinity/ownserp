@@ -22,7 +22,8 @@ resolve       free                          Targets of Google redirect links
 research      about 14 credits              Search, read, and cite in one run
 batch         each at its price             Up to 100 queries at once
 status        free                          Whether the Serper API is up
-usage         free                          Calls, credits, and the budget left
+usage         free                          Calls, credits, and the reference
+                                            numbers
 
 The arguments of one tool:
   ownserp search --help
@@ -90,7 +91,7 @@ status
 usage
   price: free
   purpose: Calls, credits, and the
-    budget left
+    reference numbers
 
 The arguments of one tool:
   ownserp search --help

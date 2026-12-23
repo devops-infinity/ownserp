@@ -41,6 +41,7 @@ const RESULT_COUNT: &str =
     "Number of results; a number below 10 is raised to 10, which costs the same.";
 const PAGE: &str = "Result page to return, starting at 1.";
 const TIME_WINDOW: &str = "Time window for the results; all lifts the server's default window.";
+const SUGGESTION_TIME_WINDOW: &str = "Send all for a live answer in place of a cached one; suggestions carry no date, so a time window does the same.";
 const AUTOCORRECT: &str = "Set false to stop Google from correcting the query's spelling.";
 const RESOLVE_LINKS: &str =
     "Set false to keep Google redirect links; the server setting decides by default.";
@@ -335,6 +336,9 @@ pub(crate) struct AutocompleteArgs {
     #[schemars(description = LANGUAGE, length(min = 2, max = 7))]
     pub(crate) hl: Option<String>,
     #[serde(default)]
+    #[schemars(description = SUGGESTION_TIME_WINDOW)]
+    pub(crate) tbs: Option<TimeFilter>,
+    #[serde(default)]
     #[schemars(description = RESOLVE_LINKS)]
     pub(crate) resolve_links: Option<bool>,
     #[serde(default)]
@@ -353,7 +357,7 @@ impl From<AutocompleteArgs> for SearchArgs {
             hl: args.hl,
             num: None,
             page: None,
-            tbs: None,
+            tbs: args.tbs,
             autocorrect: None,
             resolve_links: args.resolve_links,
             location: None,
@@ -752,7 +756,7 @@ impl BatchKind {
     }
 }
 
-#[derive(Debug, Clone, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub(crate) struct BatchQueryArgs {
     #[schemars(description = QUERY, example = &"apple inc", length(min = 1, max = MAX_QUERY_CHARS))]
@@ -883,6 +887,20 @@ impl BatchArgs {
             .iter()
             .map(|query| query.body(self.kind.endpoint(), default_freshness))
             .collect()
+    }
+
+    pub(crate) fn merge_repeats(&mut self) -> Vec<usize> {
+        let mut kept: Vec<BatchQueryArgs> = Vec::new();
+        let mut places = Vec::with_capacity(self.queries.len());
+        for query in std::mem::take(&mut self.queries) {
+            let place = kept.iter().position(|earlier| *earlier == query);
+            places.push(place.unwrap_or(kept.len()));
+            if place.is_none() {
+                kept.push(query);
+            }
+        }
+        self.queries = kept;
+        places
     }
 
     pub(crate) fn adjustments(&self) -> Vec<Note> {
@@ -1351,8 +1369,6 @@ mod tests {
             ("autocorrect", json!(false)),
             ("location", json!("Dhaka, Bangladesh")),
             ("ll", json!("@40.75,-73.98,14z")),
-            ("tbs", json!("all")),
-            ("tbs", json!("qdr:d")),
         ] {
             let mut raw = Map::new();
             raw.insert("q".to_owned(), json!("appl"));
@@ -1363,7 +1379,8 @@ mod tests {
             assert!(error.starts_with("unknown field"), "{name}: {error}");
         }
         let accepted: AutocompleteArgs =
-            serde_json::from_value(json!({"q": "appl", "gl": "US", "hl": "en"})).expect("parse");
+            serde_json::from_value(json!({"q": "appl", "gl": "US", "hl": "en", "tbs": "qdr:d"}))
+                .expect("parse");
         let body = SearchArgs::from(accepted)
             .body(Endpoint::Autocomplete, Some(TimeFilter::Year))
             .expect("body");

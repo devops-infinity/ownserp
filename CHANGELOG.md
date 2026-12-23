@@ -6,6 +6,52 @@ The minimum supported Rust version is 1.94. Raising it is recorded in this file 
 
 ## [Unreleased]
 
+## [8.0.0] - 2026-12-23
+
+`UPGRADING.md` holds the steps for each breaking change. Nothing has to be done for a stored file.
+
+The main change: ownserp says by itself when something fails, is lost, or is missing from an answer. No credit, call, or request number refuses a call any more, so a valid token can use all credits of the Serper account. An MCP client gets a running stdio server also when a setting is wrong, and an install no longer ends open sessions.
+
+### Changed
+
+- **Breaking:** the credit and call numbers refuse nothing any more. `session_budget_credits` and `per_call_credit_ceiling` in the profile, and `callsPerMinute`, `callsPerDay`, `creditsPerDay`, and `powerCredits` in `callers.json`, are optional numbers for reference. A call, a batch, a research run, or a start that passes one goes on, and the answer carries one `number_passed` note. A valid token can use all credits of the account: only the credits on the Serper account cap the spend. To keep a caller from the paid tools, leave them out of its `tools` in `callers.json`, and to stop a caller, revoke its token. `usage`, `ownserp doctor`, and `/metrics` show each number with what was used, in `referenceNumbers`. A number that cannot be used, such as a text, is left out and named. A caller's tool list, the tokens, and the lock after wrong tokens work as before.
+- **Breaking:** `serve --http` limits no requests any more. `rate_limit_per_minute`, its default of 600 requests a minute for each caller, the `429` for a caller over it, and the `RateLimit-Limit` and `RateLimit-Remaining` headers are gone. A profile that still sets the key loads with one warning. A public server puts such a limit in its reverse proxy.
+- **Breaking:** `/readyz` answers `ready, with open problems: ` and their codes in place of `ready` while a problem is open. The status stays `200`.
+- **Breaking:** `GET /v1/capabilities` names `sessionBudgetCredits` and `perCallCreditCeiling` under `referenceNumbers` in place of `limits`. `callerPolicy` in `/metrics` holds `referenceNumbers` in place of `rateLimitedCalls`. `budgetCredits` in `usage` is this process's own number, no longer the lowest one of all processes on the ledger.
+- **Breaking:** a token store that breaks while the server runs keeps its last good version in force, in place of refusing its tokens after 60 seconds. `ownserp.token_store_unreadable` means that the store could not be read since the start, and `/readyz` stays `200` while a static token works.
+- **Breaking:** a broken `callers.json` no longer stops `serve --http`, and one broken entry no longer keeps the whole file out. The caller of a broken entry gets only the tools that the entry surely names and that its last good version allowed. A file that cannot be read at a start gives no caller a tool until it is fixed.
+- **Breaking:** `ownserp serve` over stdio starts with a fault in its settings, its key, its ledger, or its command line, when an MCP client started it. It used to end with a line that no AI ever saw. `instructions` and every answer name the fault and the fix. While the list of allowed tools or the ledger folder is not known, also after a misspelled `--allowed-tools`, only `usage` and `status` work. A corrected profile counts within a second.
+- **Breaking:** in `ownserp-core`, `serve_stdio` takes an optional `StartFault`, `Ledger::reserve` takes only the credits to hold, `OwnserpHandler::tools` returns an `Arc<Vec<Tool>>`, and `PassageModelDownload` has the state `Interrupted`.
+- `scripts/install.sh` and `scripts/setup.sh machine` stop no running server, so an open session keeps its tools. The install names each server that still runs the old program and says how it loads the new one, and the server itself tells its client with the problem `program.replaced`.
+- `scripts/install.sh` installs the released file for the machine, after a check of its signature and checksum, when Rust, a C compiler, `cargo-auditable`, or `jq` is missing. One line says what it found and what it will do. The old program comes back when the new one does not start. A first install without an API key ends with a warning and exit code 0, where it used to exit 1.
+- Outgoing requests use the proxy of the machine when no direct connection can be made. Every request goes out directly first. When no connection was made, it is sent once through the proxy that `HTTPS_PROXY`, `HTTP_PROXY`, or `ALL_PROXY` names, SOCKS included, unless `NO_PROXY` covers the host. A request that may have reached Serper is never sent again. With a proxy set, the direct try ends after 3 seconds, and the process keeps to the proxy for 10 minutes before it tries a direct connection again.
+- `batch` answers a query from the cache at 0 credits when a single search would, and keeps its fresh answers for later searches and batches. Such an entry carries `cacheHit` and `cachedAgeSecs`. A query that is written more than once with the same arguments is sent and paid once, and each place gets its answer.
+- A running server reads its edited files again. The profile counts within a second for `allowed_tools`, `enable_batch`, the two credit numbers, `allowed_hosts`, `pack`, `usd_per_1k`, `default_freshness`, and `auto_resolve_links`; its other keys need a restart. `callers.json` counts within a second too. A token that was revoked or removed from the store or the token file stops on its next request. A broken file keeps its last good version in force.
+- A ledger that cannot be read or written never stops a paid call of a running server. Its row waits in memory, and `/readyz` answers `503`.
+- A page that shows a bot check, a login page, or nothing no longer counts as a read source of `research`.
+- A ledger with rows of the first releases (2.0.0 and earlier) and a run-once store of 4.0.0 are converted when they are opened. Every row stays, and the old ledger is kept beside the new one.
+- `ownserp serve` goes on with a passage model download that was cut off, and replaces the files of an older pinned revision.
+- The agent skill teaches an agent to run ownserp by itself: what to decide alone, when to ask, how to read `problems`, and what to hand to a developer.
+- Dependencies: `thiserror` 2.0.23, `psl` 2.1.283, and `uuid` 1.30.0.
+
+### Removed
+
+- **Breaking:** the error codes `ownserp.budget_refused` and `ownserp.caller_rate_limited`, the `budgetCause` field of an error, and `afterSecs` in the `nextCalls` of a `research` answer.
+- **Breaking:** `notes` of `usage`, with its only note `ledger_moved_aside`. The problem `file.moved_aside` names a damaged file.
+- **Breaking:** `limits.rateLimitPerMinute` in `/v1/capabilities` and `rateLimited` in `/metrics`.
+- **Breaking:** from `ownserp-core`: `BudgetCause`, `Error::BudgetRefused`, `Error::CallerRateLimited`, `Error::budget`, `Error::budget_cause`, `tools_closed_by_limits`, and from `Settings` `rate_limit_per_minute`, `UNCAPPED_SPEND_WARNING`, `spending_is_capped`, and `per_call_ceiling_warning`.
+- The warning of `serve --http` and `ownserp doctor` that spending is not capped.
+
+### Added
+
+- Problems of ownserp itself are told. The next answer of any tool carries them in `problems`, also an answer that failed, and its text ends with the same lines. Each has a stable `code`, a `level` (`data_lost`, `damaged`, `failed`, `reduced`, or `recovered`), what happened, what it means, who can fix it, and how, and some carry a typed `nextCall`. Each caller hears of a problem once and of its end once, and a new session hears of every open one in the MCP `instructions`. A stdio client also gets a `notifications/message` at once. They cover the ledger, the stored answers of a `runOnceKey`, paid calls that were cut off or finished after their client left, Serper and the API key, the settings and the access files, the connection, the passage model, a replaced program, a server that hangs, and bugs with their place in the code. `docs/operations.md` lists every code. They live in `work-states` in the ledger folder and survive a restart.
+- `usage` lists every open problem and the latest 10 that are over in `problems`, and the paid calls that run now in `runningCalls`. `ownserp doctor` lists all problems, with `--json` in `recordedProblems`, and `/metrics` counts the open ones in `openProblems`.
+- Answers say what is missing from them. A note that takes something away has a `level`, `failed` or `reduced`, and the text of a result says where the results are. New notes: `unknown_form` (Serper's answer cannot be read, which is not an empty result), `rows_incomplete`, `few_results`, `query_rewritten`, `query_guessed`, `dates_unchecked`, `page_blocked` (a bot check, a login page, or an error page), `page_read_again`, `offset_past_end`, `cost_estimated`, `answer_not_stored`, `number_unchecked`, and for `research` `angle_empty`, `angle_note`, and `source_cut`. `read_failed` names each source with its cause.
+- `cost.isEstimate` marks credits that Serper did not report, and the text then says "estimated cost". A failed answer names in `creditsAtRisk` the most credits it can have cost.
+- `autocomplete` takes `tbs`, as the other cached tools do: `all`, or a time window, asks for a live answer in place of a cached one.
+- A stdio client gets `notifications/tools/list_changed` when an edit of the profile changed its tools, and a request that cannot be parsed is answered under its own id.
+- `ownserp-core` exports `Problem`, `ProblemLevel`, `WhoCanFix`, `PROBLEM_CODES`, `recorded_problems`, `note_panic`, `note_skill_copy`, `StartFault`, `Settings::load_for_stdio`, `Settings::with_ignored_words`, `watch_program_file`, `program_file`, `reference_numbers_text`, `caller_policy_problems`, and `resume_passage_model_download`.
+
 ## [7.0.1] - 2026-12-23
 
 ### Changed
@@ -906,7 +952,8 @@ The minimum supported Rust version is 1.94. Raising it is recorded in this file 
 - The workspace README in both packages, so crates.io renders it.
 - A registry manifest, a bundle manifest, and a Dockerfile.
 
-[Unreleased]: https://github.com/devops-infinity/ownserp/compare/v7.0.1...HEAD
+[Unreleased]: https://github.com/devops-infinity/ownserp/compare/v8.0.0...HEAD
+[8.0.0]: https://github.com/devops-infinity/ownserp/compare/v7.0.1...v8.0.0
 [7.0.1]: https://github.com/devops-infinity/ownserp/compare/v7.0.0...v7.0.1
 [7.0.0]: https://github.com/devops-infinity/ownserp/compare/v6.0.0...v7.0.0
 [6.0.0]: https://github.com/devops-infinity/ownserp/compare/v5.0.0...v6.0.0

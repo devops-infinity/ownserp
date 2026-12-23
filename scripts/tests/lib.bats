@@ -652,10 +652,10 @@ fake_private_key() {
 
 @test "gate_reads_path counts the source and the docs the tests read, and leaves out other documentation" {
 	local path
-	for path in crates/ownserp-core/src/lib.rs scripts/tasks/verify.sh skills/ownserp/SKILL.md README.md docs/tools.md docs/configuration.md docs/troubleshooting.md Cargo.toml deny.toml; do
+	for path in crates/ownserp-core/src/lib.rs scripts/tasks/verify.sh skills/ownserp/SKILL.md README.md docs/tools.md docs/configuration.md docs/operations.md docs/troubleshooting.md Cargo.toml deny.toml; do
 		call_library gate_reads_path "$path"
 	done
-	for path in CHANGELOG.md docs/operations.md RELEASING.md UPGRADING.md; do
+	for path in CHANGELOG.md docs/README.md RELEASING.md UPGRADING.md; do
 		run call_library gate_reads_path "$path"
 		[ "$status" -eq 1 ]
 	done
@@ -689,20 +689,20 @@ fake_private_key() {
 @test "require_install_directory refuses an unwritable folder and a folder named ownserp, and creates nothing" {
 	local base="$BATS_TEST_TMPDIR/install"
 	mkdir -p "$base/locked" "$base/taken/ownserp"
-	run call_library require_install_directory "$base/new/bin"
+	run call_install_library require_install_directory "$base/new/bin"
 	[ "$status" -eq 0 ]
 	[ ! -e "$base/new" ]
-	run call_library require_install_directory "$base/taken"
+	run call_install_library require_install_directory "$base/taken"
 	[ "$status" -eq 1 ]
 	[[ "$output" == *"$base/taken/ownserp is a folder, so no binary can be installed there; move that folder away, or pass --dir with a folder you own"* ]]
 	if [ "$(id -u)" -ne 0 ]; then
 		chmod 500 "$base/locked"
-		run call_library require_install_directory "$base/locked/bin"
+		run call_install_library require_install_directory "$base/locked/bin"
 		chmod 755 "$base/locked"
 		[ "$status" -eq 1 ]
 		[[ "$output" == *"cannot write to $base/locked/bin; pass --dir with a folder you own"* ]]
 	fi
-	run call_library require_install_directory "$base/taken" "make ~/.local/bin a folder you own"
+	run call_install_library require_install_directory "$base/taken" "make ~/.local/bin a folder you own"
 	[[ "$output" == *"or make ~/.local/bin a folder you own"* ]]
 }
 
@@ -712,12 +712,12 @@ fake_private_key() {
 	printf '#!/bin/sh\necho ownserp 9.9.9\n' >"$built"
 	chmod +x "$built"
 	printf 'old\n' >"$install/ownserp"
-	run call_library install_binary "$built" "$install"
+	run call_install_library install_binary "$built" "$install"
 	[ "$status" -eq 0 ]
 	[[ "$output" == *"installed ownserp 9.9.9 to $install/ownserp"* ]]
 	[ "$("$install/ownserp")" = "ownserp 9.9.9" ]
 	[ -z "$(find "$install" -name '.ownserp.new.*')" ]
-	run call_library install_binary "$BATS_TEST_TMPDIR/missing/ownserp" "$install"
+	run call_install_library install_binary "$BATS_TEST_TMPDIR/missing/ownserp" "$install"
 	[ "$status" -eq 1 ]
 	[[ "$output" == *"the build did not produce $BATS_TEST_TMPDIR/missing/ownserp"*"CARGO_BUILD_TARGET"* ]]
 }
@@ -730,7 +730,7 @@ fake_private_key() {
 	printf 'old\n' >"$install/ownserp"
 	export TIMEOUT_LOG="$BATS_TEST_TMPDIR/timeout.log"
 	fake_tool timeout 'echo "$*" >>"$TIMEOUT_LOG"; exit 124'
-	PATH="$FAKE_BIN:$PATH" run call_library install_binary "$built" "$install"
+	PATH="$FAKE_BIN:$PATH" run call_install_library install_binary "$built" "$install"
 	[ "$status" -eq 1 ]
 	[[ "$output" == *"the new binary did not answer --version within 30 seconds, so $install/ownserp was left as it was"* ]]
 	grep -q '^--kill-after=10s 30s .*/\.ownserp\.new\.[A-Za-z0-9]* --version$' "$TIMEOUT_LOG"
@@ -743,14 +743,43 @@ fake_private_key() {
 	mkdir -p "$install"
 	printf '#!/bin/sh\n' >"$install/ownserp"
 	chmod +x "$install/ownserp"
-	PATH="$install:/usr/bin:/bin" run call_library warn_unless_first_on_path "$install"
+	PATH="$install:/usr/bin:/bin" run call_install_library warn_unless_first_on_path "$install"
 	[ "$status" -eq 0 ]
 	[ -z "$output" ]
-	PATH="/usr/bin:/bin" run call_library warn_unless_first_on_path "$install"
+	SHELL="" PATH="/usr/bin:/bin" run call_install_library warn_unless_first_on_path "$install"
 	[[ "$output" == *"$install is not on PATH; add this line to your shell profile: export PATH=\"$install:\$PATH\""* ]]
 	fake_tool ownserp 'exit 0'
-	PATH="$FAKE_BIN:$install:/usr/bin:/bin" run call_library warn_unless_first_on_path "$install"
+	PATH="$FAKE_BIN:$install:/usr/bin:/bin" run call_install_library warn_unless_first_on_path "$install"
 	[[ "$output" == *"the shell runs $FAKE_BIN/ownserp, not $install/ownserp"* ]]
+}
+
+# A process number this high is never in /proc, so the script asks ps for the program, as it does on macOS.
+@test "list_servers_to_reconnect says why a server of 4.0.0 or older needs a reconnect soon" {
+	local install="$BATS_TEST_TMPDIR/bin" listing="INSTALLED_VERSION=4.0.0; list_servers_to_reconnect"
+	local reason="soon, because ownserp 4.0.0 and older cannot read today's run-once store, so a call with a runOnceKey fails there"
+	mkdir -p "$install"
+	printf '#!/bin/sh\n' >"$install/ownserp"
+	export FAKE_PROGRAM="$install/ownserp" FAKE_ARGUMENTS="serve"
+	fake_tool pgrep 'echo 999999999'
+	fake_tool launchctl 'exit 1'
+	# shellcheck disable=SC2016 # the fake tool body expands in its own shell
+	fake_tool ps 'case "$2" in
+comm=) echo "$FAKE_PROGRAM" ;;
+args=) echo "$FAKE_PROGRAM $FAKE_ARGUMENTS" ;;
+etime=) echo "01:00:00" ;;
+lstart=) echo "Wed Dec 23 09:05:00 2026" ;;
+esac'
+	PATH="$FAKE_BIN:$PATH" run call_install_library eval "$listing '$install'"
+	[ "$status" -eq 0 ]
+	[[ "$output" == *"[WARNING] process 999999999 still serves with the old ownserp 4.0.0 or older, over stdio, since 2026-12-23 09:05; it was not stopped; reconnect this session $reason"* ]]
+	[[ "$output" == *"[HINT] each open session loads the new ownserp with /mcp, or by starting a new session"* ]]
+	FAKE_ARGUMENTS="serve --http" PATH="$FAKE_BIN:$PATH" run call_install_library eval "$listing '$install'"
+	[[ "$output" == *"over HTTP, since 2026-12-23 09:05; it was not stopped; restart it $reason"* ]]
+	PATH="$FAKE_BIN:$PATH" run call_install_library eval "INSTALLED_VERSION=5.0.0; list_servers_to_reconnect '$install'"
+	[[ "$output" == *"the old ownserp 5.0.0 or older, over stdio"* ]]
+	[[ "$output" != *"run-once store"* ]]
+	FAKE_PROGRAM="$BATS_TEST_TMPDIR/other/ownserp" PATH="$FAKE_BIN:$PATH" run call_install_library eval "$listing '$install'"
+	[[ "$output" == *"no running server uses an old ownserp"* ]]
 }
 
 @test "a timed command inside a command substitution is stopped when that subshell is terminated" {

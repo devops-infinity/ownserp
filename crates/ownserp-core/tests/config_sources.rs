@@ -95,7 +95,6 @@ fn every_knob_has_one_row() {
         "bearer_token_file",
         "bearer_tokens",
         "allowed_hosts",
-        "rate_limit_per_minute",
         "pack",
         "usd_per_1k",
         "cache_ttl_secs",
@@ -118,62 +117,23 @@ fn every_knob_has_one_row() {
 }
 
 #[test]
-fn the_rate_limit_defaults_to_600_and_reads_the_profile() {
-    let dir = ScratchDir::new("rate-limit");
-    let default = strict(overrides(&dir, ""), &[]).expect("settings");
-    assert_eq!(default.rate_limit_per_minute(), 600);
-    assert_eq!(
-        default.source("rate_limit_per_minute"),
-        SettingSource::Default
-    );
-    let rows = default.describe();
-    let rate = row(&rows, "rate_limit_per_minute");
-    assert_eq!(rate.value, "600");
-    assert_eq!(rate.env_var, None);
-    assert_eq!(rate.profile_key, Some("rate_limit_per_minute"));
-    assert_eq!(rate.flag, None);
-
-    let body = "rate_limit_per_minute = 1200\n";
-    let profiled = strict(overrides(&dir, body), &[]).expect("settings");
-    assert_eq!(profiled.rate_limit_per_minute(), 1200);
-    assert_eq!(
-        profiled.source("rate_limit_per_minute"),
-        SettingSource::Profile
-    );
-    let off = strict(overrides(&dir, "rate_limit_per_minute = 0\n"), &[]).expect("settings");
-    assert_eq!(off.rate_limit_per_minute(), 0, "0 turns the limit off");
-    assert_eq!(off.source("rate_limit_per_minute"), SettingSource::Profile);
-    let ceiling =
-        strict(overrides(&dir, "rate_limit_per_minute = 100000\n"), &[]).expect("settings");
-    assert_eq!(ceiling.rate_limit_per_minute(), 100_000);
-}
-
-#[test]
-fn a_rate_limit_outside_its_bounds_is_refused() {
-    let dir = ScratchDir::new("rate-limit-bounds");
-    let error =
-        strict(overrides(&dir, "rate_limit_per_minute = 100001\n"), &[]).expect_err("too high");
-    assert_eq!(
-        error.to_string(),
-        "configuration: rate_limit_per_minute is 100001; use 0 to 100000, where 0 turns the limit off"
-    );
-    let error = strict(overrides(&dir, "rate_limit_per_minute = -1\n"), &[]).expect_err("negative");
-    assert!(
-        error.to_string().contains("rate_limit_per_minute"),
-        "{error}"
-    );
-    let (settings, problems) =
-        tolerant(overrides(&dir, "rate_limit_per_minute = \"often\"\n"), &[]);
-    assert_eq!(problems.len(), 1, "{problems:?}");
-    assert!(
-        problems[0].contains(" in rate_limit_per_minute: "),
-        "{problems:?}"
-    );
-    assert_eq!(settings.rate_limit_per_minute(), 600);
-    assert_eq!(
-        settings.source("rate_limit_per_minute"),
-        SettingSource::Fallback
-    );
+fn a_left_over_request_limit_key_only_warns_whatever_its_value() {
+    let dir = ScratchDir::new("request-limit-key");
+    for value in ["600", "0", "-1", "\"often\""] {
+        let body = format!("rate_limit_per_minute = {value}\ncache_ttl_secs = 12\n");
+        let settings = strict(overrides(&dir, &body), &[]).expect("the key stops nothing");
+        let warning = settings.profile_warning().expect("one warning");
+        assert!(
+            warning.contains("rate_limit_per_minute, which does nothing any more"),
+            "{warning}"
+        );
+        assert_eq!(settings.cache_ttl_secs(), 12);
+        let is_shown = settings
+            .describe()
+            .iter()
+            .any(|row| row.name == "rate_limit_per_minute");
+        assert!(!is_shown);
+    }
 }
 
 #[test]
@@ -258,14 +218,14 @@ fn a_tolerant_load_collects_every_problem_and_keeps_the_rest() {
     let (settings, problems) = tolerant(
         overrides(
             &dir,
-            "cache_ttl_secs = 12\nrequest_timeout_secs = 0\nusd_per_1k = nan\ncache_max_bytes = 1073741825\nrate_limit_per_minute = 100001\n",
+            "cache_ttl_secs = 12\nrequest_timeout_secs = 0\nusd_per_1k = nan\ncache_max_bytes = 1073741825\n",
         ),
         &[
             ("SERPER_API_KEY", "test-key"),
             ("OWNSERP_BEARER_TOKENS", "bare-secret-value"),
         ],
     );
-    assert_eq!(problems.len(), 4, "{problems:?}");
+    assert_eq!(problems.len(), 3, "{problems:?}");
     let joined = format!(
         "{}\n{}",
         problems.join("\n"),
@@ -275,7 +235,6 @@ fn a_tolerant_load_collects_every_problem_and_keeps_the_rest() {
         "request_timeout_secs is 0; use 1 to 600",
         "USD rate",
         "cache_max_bytes is 1073741825",
-        "rate_limit_per_minute is 100001",
         "OWNSERP_BEARER_TOKENS entry 1 has no name",
     ] {
         assert!(joined.contains(expected), "{expected}: {joined}");
@@ -294,7 +253,6 @@ fn a_tolerant_load_collects_every_problem_and_keeps_the_rest() {
         "<unset; the starter pack rate $1.00 applies>"
     );
     assert_eq!(settings.cache_max_bytes(), 16 * 1024 * 1024);
-    assert_eq!(settings.rate_limit_per_minute(), 600);
     assert_eq!(settings.default_freshness(), Some(TimeFilter::Year));
     assert!(settings.bearer_tokens().is_empty());
 }

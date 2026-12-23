@@ -7,18 +7,23 @@ use std::time::{Duration, Instant};
 
 use super::files::{
     DOWNLOAD_SILENCE, MODEL_FILES, MODEL_REPOSITORY_URL, MODEL_REVISION, ModelFile,
-    PassageModelFileReport, download_client, sync_files,
+    PassageModelFileReport, download_client, holds_older_revision, sync_files,
 };
 use super::{Fallback, PassageModelState};
 use crate::error::{Error, Result, io};
 use crate::file_safety::{create_private_dir, create_private_file, open_private_read_write};
 use crate::fs_read::read_capped_text;
+use crate::outbound::Outbound;
 use crate::sync::lock;
 use crate::text::{self, MESSAGE_CHARS};
 use crate::utc::{parse_rfc3339, rfc3339, unix_now};
+use crate::work_states::{self, Report};
 
 const LOCK_FILE: &str = "download.lock";
 const FAILURE_FILE: &str = "last-failure";
+const STARTED_FILE: &str = "download-started";
+const CUT_OFF: &str =
+    "it was cut off when its ownserp process ended, and every verified file is kept";
 const MAX_FAILURE_BYTES: u64 = 4 * 1024;
 const RETRY_AFTER_SECS: u64 = 600;
 const LOCK_POLL: Duration = Duration::from_millis(500);
@@ -43,6 +48,11 @@ pub enum PassageModelDownload {
         /// What went wrong.
         reason: String,
     },
+    /// The last download was cut off, because its process ended.
+    Interrupted {
+        /// When it started, as an RFC 3339 time.
+        started_at: String,
+    },
 }
 
 /// Reads what the download of the passage model in `directory` is doing.
@@ -57,7 +67,59 @@ pub fn passage_model_download(directory: &Path) -> PassageModelDownload {
     if is_locked {
         return PassageModelDownload::Running;
     }
+    if let Some(started_at) = cut_off_start(directory) {
+        return PassageModelDownload::Interrupted { started_at };
+    }
     last_failure(directory).unwrap_or(PassageModelDownload::Idle)
+}
+
+/// Brings the problem list in the ledger folder in line with what the model folder shows about the last download.
+pub(crate) fn note_download_state(directory: &Path, ledger_dir: &Path) {
+    let report = Report::passage_model();
+    match passage_model_download(directory) {
+        PassageModelDownload::Running => {}
+        PassageModelDownload::Idle => work_states::note_success(ledger_dir, &[report]),
+        PassageModelDownload::Failed { failed_at, reason } => {
+            if let Some(failed_at) = parse_rfc3339(&failed_at) {
+                work_states::note_failure_at(ledger_dir, &report, &reason, failed_at);
+            }
+        }
+        PassageModelDownload::Interrupted { .. } => {
+            work_states::note_condition(ledger_dir, &report, CUT_OFF);
+        }
+    }
+}
+
+/// Goes on with a download that was cut off, and replaces the files of an older pinned revision; needs a runtime.
+pub fn resume_passage_model_download(ledger_dir: &Path) {
+    let Ok(directory) = super::passage_model_directory() else {
+        return;
+    };
+    let is_cut_off = matches!(
+        passage_model_download(&directory),
+        PassageModelDownload::Interrupted { .. }
+    );
+    if !is_cut_off && !holds_older_revision(&directory) {
+        return;
+    }
+    note_download_state(&directory, ledger_dir);
+    if start_download(Source::pinned, directory) == Fallback::Downloading {
+        tracing::info!("the passage model is downloaded in the background");
+    }
+}
+
+fn cut_off_start(directory: &Path) -> Option<String> {
+    let file = File::open(directory.join(STARTED_FILE)).ok()?;
+    let started_at = read_capped_text(file, MAX_FAILURE_BYTES).ok()??;
+    parse_rfc3339(&started_at).map(|_| started_at)
+}
+
+fn record_start(directory: &Path) {
+    let written = create_private_file(&directory.join(STARTED_FILE))
+        .and_then(|mut file| std::io::Write::write_all(&mut file, rfc3339(unix_now()).as_bytes()));
+    if let Err(error) = written {
+        tracing::debug!(%error, "the start of the passage model download was not recorded");
+    }
 }
 
 /// Whether this process started a download in the background and it has not ended, as after the runtime that ran it stopped.
@@ -101,6 +163,7 @@ fn failure_text(error: &Error) -> String {
 }
 
 fn record_outcome<T>(directory: &Path, outcome: &Result<T>) {
+    let _ = std::fs::remove_file(directory.join(STARTED_FILE));
     let file = directory.join(FAILURE_FILE);
     let recorded = match outcome {
         Ok(_) => match std::fs::remove_file(&file) {
@@ -161,7 +224,7 @@ impl DownloadLock {
 /// Where the pinned files come from.
 #[derive(Debug, Clone)]
 pub(super) struct Source {
-    pub(super) client: reqwest::Client,
+    pub(super) client: Outbound,
     pub(super) base_url: String,
     pub(super) files: Vec<ModelFile>,
     pub(super) revision: &'static str,
@@ -204,7 +267,9 @@ pub async fn sync_passage_model(
     let _lock = DownloadLock::acquire(directory)
         .await
         .map_err(io("locking the passage model folder"))?;
-    Source::pinned()?.sync(directory, starting).await
+    let source = Source::pinned()?;
+    record_start(directory);
+    source.sync(directory, starting).await
 }
 
 /// Starts the download that `fallback` calls for in the background, and returns what the caller of research is told.
@@ -239,6 +304,7 @@ pub(super) fn start_download(
         Ok(None) => return Fallback::Downloading,
         Err(error) => return Fallback::DownloadFailed(error.to_string()),
     };
+    record_start(&directory);
     RUNNING_DOWNLOAD_COUNT.fetch_add(1, Ordering::AcqRel);
     tokio::spawn(async move {
         let _lock = lock;

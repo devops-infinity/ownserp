@@ -30,6 +30,23 @@ call_library() {
 	"$BASH" -c 'set -Eeuo pipefail; source "$1/scripts/tasks/lib.sh"; shift; "$@"' _ "$REPO" "$@"
 }
 
+call_install_library() {
+	# shellcheck disable=SC2016 # the child bash expands $1, not this shell
+	"$BASH" -c 'set -Eeuo pipefail; source "$1/scripts/tasks/lib.sh"; INSTALL_PROGRAM=ownserp; source "$1/scripts/tasks/install-lib.sh"; shift; "$@"' _ "$REPO" "$@"
+}
+
+# The copy of bash carries the program path of an ownserp server, and runs the file named after its first argument.
+start_fake_ownserp() {
+	local program="$1" command="$2"
+	mkdir -p "${program%/*}"
+	cp "$BASH" "$program.copy"
+	mv -f "$program.copy" "$program"
+	printf 'trap "exit 0" TERM\nwhile :; do sleep 0.1; done\n' >"${program%/*}/$command"
+	(cd "${program%/*}" && exec "$program" "$command") >/dev/null 2>&1 3>&- &
+	# shellcheck disable=SC2034 # the tests read it
+	STARTED_PROCESS_ID=$!
+}
+
 # The dev kit puts its publish guard first on PATH, and a link to that guard would find itself forever.
 program_path() {
 	local candidate

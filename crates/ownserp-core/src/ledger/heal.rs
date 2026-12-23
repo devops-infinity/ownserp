@@ -9,13 +9,14 @@ use super::LedgerState;
 use super::chain::{
     Cursor, LEDGER_VERSION, Line, newer_version, parse_line, read_line_capped, reader_from,
 };
+use super::convert::convert_old_form;
 use super::file::{file_label, file_len, file_matches};
 use super::maintenance::{aside_path, classify};
 use super::reservations::{Board, Timing, board_path, clock_millis};
 use super::rollover::{Carry, carried_rows, start_carried_chain};
 
 const ROW_START: &[u8] = b"{\"seq\":";
-const DAMAGED_MARK: &str = "damaged";
+pub(super) const DAMAGED_MARK: &str = "damaged";
 
 /// What can still be read from a ledger file, whatever its chain says.
 #[derive(Debug)]
@@ -94,6 +95,9 @@ fn is_cut_row(raw: &[u8]) -> bool {
 
 /// Moves a damaged ledger aside and starts a chain that carries every readable row; the caller holds the exclusive lock.
 pub(super) fn heal(file: &File, path: &Path) -> Result<bool> {
+    if convert_old_form(file, path)? {
+        return Ok(true);
+    }
     let (state, _, detail) = classify(file)?;
     if state != LedgerState::DamagedChain {
         return Ok(false);
@@ -113,6 +117,14 @@ pub(super) fn heal(file: &File, path: &Path) -> Result<bool> {
         credits = found.cursor.totals.credits,
         "the ledger was damaged, so it was moved aside and a new chain carries the credits of every row that could still be read"
     );
+    if let Some(ledger_dir) = path.parent() {
+        crate::work_states::note_moved_file(
+            ledger_dir,
+            &file_label(path),
+            &file_label(&archive),
+            "a new chain carries the credits of every row that could still be read, and a call whose row could not be read is missing from the totals",
+        );
+    }
     Ok(true)
 }
 
@@ -136,32 +148,32 @@ pub fn damaged_ledgers(ledger: &Path) -> Vec<PathBuf> {
     let mut found: Vec<PathBuf> = entries
         .flatten()
         .map(|entry| entry.path())
-        .filter(|path| moved_aside_at(ledger, path).is_some())
+        .filter(|path| is_moved_aside(ledger, path))
         .collect();
     found.sort();
     found
 }
 
-pub(crate) fn newest_damaged_ledger_within(ledger: &Path, window_secs: u64) -> Option<String> {
-    let newest = damaged_ledgers(ledger).pop()?;
-    let age = unix_now().saturating_sub(moved_aside_at(ledger, &newest)?);
-    (age < window_secs).then(|| file_label(&newest))
-}
-
-fn moved_aside_at(ledger: &Path, aside: &Path) -> Option<u64> {
-    let rest = aside
-        .file_name()?
-        .to_str()?
-        .strip_prefix(ledger.file_stem()?.to_str()?)?
-        .strip_prefix('-')?
-        .strip_suffix(".jsonl")?;
-    let (stamp, mark) = rest.split_once('-')?;
-    let counter = mark.strip_prefix(DAMAGED_MARK)?;
-    let is_marked = counter.is_empty()
-        || counter
-            .strip_prefix('-')
-            .is_some_and(|number| number.parse::<u32>().is_ok());
-    stamp.parse().ok().filter(|_| is_marked)
+fn is_moved_aside(ledger: &Path, aside: &Path) -> bool {
+    let (Some(stem), Some(aside)) = (
+        ledger.file_stem().and_then(|stem| stem.to_str()),
+        aside.file_name().and_then(|name| name.to_str()),
+    ) else {
+        return false;
+    };
+    let mark = aside
+        .strip_prefix(stem)
+        .and_then(|rest| rest.strip_prefix('-'))
+        .and_then(|rest| rest.strip_suffix(".jsonl"))
+        .and_then(|rest| rest.split_once('-'))
+        .filter(|(stamp, _)| stamp.parse::<u64>().is_ok())
+        .and_then(|(_, mark)| mark.strip_prefix(DAMAGED_MARK));
+    mark.is_some_and(|counter| {
+        counter.is_empty()
+            || counter
+                .strip_prefix('-')
+                .is_some_and(|number| number.parse::<u32>().is_ok())
+    })
 }
 
 pub(super) fn newer_format_error(path: &Path, version: u64) -> Error {
@@ -177,7 +189,7 @@ mod tests {
     use crate::ledger::chain::GENESIS;
     use crate::ledger::reservations::{Claim, unix_millis};
     use crate::ledger::testing::{
-        append_raw, line_of, plant_claim, record, record_cost, record_for, row_with,
+        append_raw, day_of, line_of, plant_claim, record, record_cost, record_for, row_with,
     };
     use crate::ledger::{Ledger, rotate_damaged, verify};
     use crate::scratch_dir::ScratchDir;
@@ -194,7 +206,7 @@ mod tests {
     fn spend(ledger: &Ledger) -> (u64, u64) {
         (
             ledger.totals().expect("totals").credits,
-            ledger.caller_use("alpha").expect("use").day_credits(),
+            day_of(ledger, "alpha").1,
         )
     }
 
@@ -321,7 +333,7 @@ mod tests {
     }
 
     #[test]
-    fn archiving_a_damaged_ledger_by_hand_keeps_each_caller_window_and_starts_the_budget_again() {
+    fn archiving_a_damaged_ledger_by_hand_keeps_each_callers_day_and_starts_the_count_again() {
         let scratch = ScratchDir::new("ledger-heal-by-hand");
         let path = scratch.join("calls.jsonl");
         let _ = seeded(&path);

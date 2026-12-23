@@ -34,7 +34,8 @@ impl Reply {
 
 pub(crate) struct LiveServer {
     pub(crate) port: u16,
-    _scratch: ScratchDir,
+    #[allow(dead_code, reason = "some test binaries never edit a file")]
+    pub(crate) scratch: ScratchDir,
 }
 
 pub(crate) fn serving_settings<F>(
@@ -60,20 +61,7 @@ pub(crate) async fn start<F>(label: &str, enable_batch: bool, env: F) -> LiveSer
 where
     F: Fn(&str) -> Option<String>,
 {
-    start_with_profile(label, enable_batch, "", env).await
-}
-
-pub(crate) async fn start_with_profile<F>(
-    label: &str,
-    enable_batch: bool,
-    profile: &str,
-    env: F,
-) -> LiveServer
-where
-    F: Fn(&str) -> Option<String>,
-{
     let scratch = ScratchDir::new(label);
-    std::fs::write(scratch.profile(), profile).expect("profile");
     let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
     let port = listener.local_addr().expect("address").port();
     let settings = serving_settings(&scratch, port, enable_batch, env).expect("settings load");
@@ -82,10 +70,7 @@ where
         if let Ok(reply) = exchange(port, &request(port, "GET", "/healthz", &[])).await
             && reply.status == 200
         {
-            return LiveServer {
-                port,
-                _scratch: scratch,
-            };
+            return LiveServer { port, scratch };
         }
         tokio::time::sleep(Duration::from_millis(50)).await;
     }

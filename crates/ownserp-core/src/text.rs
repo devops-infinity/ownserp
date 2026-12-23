@@ -266,6 +266,15 @@ pub(crate) fn counted(count: u64, one: &str, many: &str) -> String {
     format!("{count} {}", if count == 1 { one } else { many })
 }
 
+pub(crate) fn age_text(seconds: u64) -> String {
+    let (count, one, many) = match seconds {
+        0..120 => (seconds, "second", "seconds"),
+        120..7_200 => (seconds / 60, "minute", "minutes"),
+        _ => (seconds / 3_600, "hour", "hours"),
+    };
+    counted(count, one, many)
+}
+
 // A config parser's message can quote a pasted value; no key name it may cite is this long.
 pub(crate) fn hide_long_words(message: &str) -> String {
     let in_word = |character: char| {

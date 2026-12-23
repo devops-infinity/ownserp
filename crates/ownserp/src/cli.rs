@@ -3,7 +3,7 @@ use std::io::IsTerminal;
 use std::path::PathBuf;
 
 use clap::builder::{PossibleValuesParser, TypedValueParser};
-use clap::error::ErrorKind;
+use clap::error::{ContextKind, ContextValue, ErrorKind};
 use clap::{
     ArgAction, ArgMatches, Args, CommandFactory, FromArgMatches, Parser, Subcommand, ValueHint,
 };
@@ -141,11 +141,91 @@ fn stop(error: &clap::Error) -> ! {
     std::process::exit(error.exit_code())
 }
 
+/// Flags whose loss could open a tool that the operator closed, or count in another ledger.
+const GUARDING_FLAGS: [&str; 4] = ["--allowed-tools", "--no-batch", "--ledger-dir", "--profile"];
+
+/// The words of a serve command that this build does not know.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct UnknownWords {
+    pub(crate) names: Vec<String>,
+    /// Why the tools stay closed: a word looks like a misspelled flag that guards them.
+    pub(crate) misspelled: Option<String>,
+}
+
+fn misspelled_guard(error: &clap::Error, name: &str) -> Option<String> {
+    let ContextValue::String(meant) = error.get(ContextKind::SuggestedArg)? else {
+        return None;
+    };
+    GUARDING_FLAGS.contains(&meant.as_str()).then(|| {
+        format!(
+            "{name} in the command of the client's entry is not known, and it looks like {meant}, so what it was meant to close is not certain; write {meant}, or remove {name}"
+        )
+    })
+}
+
+/// The place of the word that this build does not know, in the words of a serve command.
+fn unknown_word(error: &clap::Error, words: &[OsString]) -> Option<usize> {
+    if error.kind() != ErrorKind::UnknownArgument || subcommand_word(words) != Some("serve") {
+        return None;
+    }
+    let ContextValue::String(refused) = error.get(ContextKind::InvalidArg)? else {
+        return None;
+    };
+    words.iter().skip(1).position(|word| {
+        word.to_str().is_some_and(|word| {
+            word == refused
+                || word
+                    .strip_prefix(refused.as_str())
+                    .is_some_and(|rest| rest.starts_with('='))
+        })
+    })
+}
+
+/// Reads the words, and leaves out each one that an update removed when an MCP client started the server, because nobody reads the refusal then.
+fn matches_of(
+    command: &clap::Command,
+    words: &mut Vec<OsString>,
+    has_client: bool,
+) -> (std::result::Result<ArgMatches, clap::Error>, UnknownWords) {
+    let mut unknown_words = UnknownWords::default();
+    loop {
+        let error = match command.clone().try_get_matches_from(words.iter()) {
+            Ok(matches) => return (Ok(matches), unknown_words),
+            Err(error) => error,
+        };
+        let is_http = words.iter().any(|word| word == "--http");
+        let unknown = unknown_word(&error, words).filter(|_| has_client && !is_http);
+        let Some(index) = unknown else {
+            return (Err(error), unknown_words);
+        };
+        let word = words.remove(index + 1);
+        let name = flag_name(&word.to_string_lossy());
+        unknown_words.misspelled = unknown_words
+            .misspelled
+            .or_else(|| misspelled_guard(&error, &name));
+        unknown_words.names.push(name);
+    }
+}
+
+// The value of a flag can be a secret, so only the name of the flag is repeated.
+fn flag_name(word: &str) -> String {
+    match word.split_once('=') {
+        Some((name, _)) => name.to_owned(),
+        None if word.starts_with('-') => word.to_owned(),
+        None => "a word without a flag".to_owned(),
+    }
+}
+
 pub(crate) fn parse() -> anyhow::Result<Invocation> {
-    let words: Vec<OsString> = std::env::args_os().collect();
+    let mut words: Vec<OsString> = std::env::args_os().collect();
     let requested = ui::requested_color(&words);
     ui::choose_color(requested, |name| std::env::var(name).ok()).write_global();
-    let matches = match command(ui::width(Stream::Stdout))?.try_get_matches_from(&words) {
+    let (matches, unknown_words) = matches_of(
+        &command(ui::width(Stream::Stdout))?,
+        &mut words,
+        crate::runtime::has_client(),
+    );
+    let matches = match matches {
         Ok(matches) => matches,
         Err(error) if is_tool_refusal(&error, &words) => {
             let wants_json = asks_for_json(&words) || !std::io::stderr().is_terminal();
@@ -167,9 +247,11 @@ pub(crate) fn parse() -> anyhow::Result<Invocation> {
             matches: subcommand.clone(),
         });
     }
-    Ok(Invocation::Builtin(
-        Cli::from_arg_matches(&matches).unwrap_or_else(|error| stop(&error)),
-    ))
+    let mut parsed = Cli::from_arg_matches(&matches).unwrap_or_else(|error| stop(&error));
+    if let Command::Serve(args) = &mut parsed.command {
+        args.unknown_words = unknown_words;
+    }
+    Ok(Invocation::Builtin(parsed))
 }
 
 #[derive(Debug, Clone, Args)]
@@ -278,7 +360,7 @@ pub(crate) enum Command {
     Tools(crate::tool::ToolsArgs),
     #[command(
         about = "Score search quality against a golden file",
-        long_about = "Score search quality against a golden file of queries and expected results. Every case is a paid call that is reserved against the budget and written to the ledger like a tool command. The command refuses to start when the credits the cases plan pass --max-credits. It exits 1 when a threshold is missed, and with the code of the first failed case when a case failed."
+        long_about = "Score search quality against a golden file of queries and expected results. Every case is a paid call that is written to the ledger like a tool command. The command refuses to start when the credits the cases plan pass --max-credits. It exits 1 when a threshold is missed, and with the code of the first failed case when a case failed."
     )]
     Eval(EvalArgs),
     #[command(
@@ -292,7 +374,7 @@ pub(crate) enum Command {
     Audit(AuditArgs),
     #[command(
         about = "Manage the bearer tokens of serve --http",
-        long_about = "Create, list, revoke, or remove the bearer tokens that serve --http accepts. The store keeps only a SHA-256 hash of each token, so create prints the token once and never again. A running server reads the store again within about one second, so a new or revoked token takes effect without a restart."
+        long_about = "Create, list, revoke, or remove the bearer tokens that serve --http accepts. The store keeps only a SHA-256 hash of each token, so create prints the token once and never again. A running server looks at the store on every request, so a new or revoked token takes effect at once."
     )]
     Token(TokenArgs),
     #[command(
@@ -539,6 +621,8 @@ pub(crate) struct ServeArgs {
         long_help = "Serve only these tools, as a comma-separated list such as search,usage. The allowed_tools profile key sets the same."
     )]
     pub(crate) allowed_tools: Vec<String>,
+    #[arg(skip)]
+    pub(crate) unknown_words: UnknownWords,
 }
 
 const fn flag_pair_choice(is_enabled: bool, is_disabled: bool) -> Option<bool> {
@@ -691,7 +775,7 @@ pub(crate) enum AuditAction {
     },
     #[command(
         about = "Archive the ledger and start a fresh one",
-        long_about = "Verify the chain, archive the ledger, and start a fresh chain on the next write. A running server on Linux or macOS picks up the fresh chain on its next write; on Windows, restart it. The session budget counts per ledger chain, so a fresh chain starts the budget again at zero."
+        long_about = "Verify the chain, archive the ledger, and start a fresh chain on the next write. A running server on Linux or macOS picks up the fresh chain on its next write; on Windows, restart it. Credits are counted per ledger chain, so a fresh chain starts the count again at zero."
     )]
     Rotate {
         #[arg(
@@ -734,7 +818,7 @@ pub(crate) enum AuditAction {
     },
     #[command(
         about = "Delete the file of held credits",
-        long_about = "Delete calls.reservations.jsonl and its .tmp file under the ledger lock, so paid calls that a damaged reservation file refuses can run again. Without --yes it lists what it would remove and exits 2. Each running ownserp process that holds credits writes its claim again at its next heartbeat, within 60 seconds."
+        long_about = "Delete calls.reservations.jsonl and its .tmp file under the ledger lock, so a folder or a link in the way of it is gone and other processes see the credits of running calls again. Without --yes it lists what it would remove and exits 2. Each running ownserp process that holds credits writes its claim again at its next heartbeat, within 60 seconds."
     )]
     ClearReservations {
         #[arg(
@@ -834,7 +918,7 @@ pub(crate) enum TokenAction {
     },
     #[command(
         about = "Refuse a token from now on",
-        long_about = "Revoke a token by id or name. A running server refuses it within about one second."
+        long_about = "Revoke a token by id or name. A running server refuses it on its next request."
     )]
     Revoke {
         #[arg(value_name = "ID_OR_NAME", help = TOKEN_ARGUMENT_HELP)]
@@ -1075,7 +1159,7 @@ mod tests {
     }
 
     #[test]
-    fn the_rotate_help_names_the_next_write_and_the_budget() {
+    fn the_rotate_help_names_the_next_write_and_the_credit_count() {
         let command = Cli::command();
         let rotate = command
             .find_subcommand("audit")
@@ -1083,7 +1167,7 @@ mod tests {
             .expect("rotate");
         let about = rotate.get_long_about().expect("about").to_string();
         assert!(about.contains("next write"), "{about}");
-        assert!(about.contains("budget again at zero"), "{about}");
+        assert!(about.contains("count again at zero"), "{about}");
     }
 
     #[test]

@@ -192,9 +192,8 @@ pub(super) fn query_arguments(
     if !takes_query(tool) {
         return Ok(None);
     }
-    let schema = state
-        .handler
-        .tools()
+    let tools = state.handler.tools();
+    let schema = tools
         .iter()
         .find(|known| known.name == tool)
         .map(|known| known.input_schema.as_ref());

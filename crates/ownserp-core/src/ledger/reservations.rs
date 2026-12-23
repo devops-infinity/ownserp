@@ -28,13 +28,13 @@ const CLAIM_FORMAT: u64 = 1;
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Claim {
-    #[serde(default)]
     v: u64,
     pub(super) owner: String,
     pub(super) credits: u64,
     pub(super) ts_unix_ms: u64,
+    // Part of the claim format: another build may write it, and it goes back to the file as read.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(super) budget: Option<u64>,
+    budget: Option<u64>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub(super) callers: BTreeMap<String, Held>,
 }
@@ -52,15 +52,12 @@ impl Claim {
     }
 
     pub(super) fn holding(mut self, share: &Share) -> Self {
-        self.budget = share.budget;
         self.callers.clone_from(&share.callers);
         self
     }
 
     fn shows(&self, share: &Share) -> bool {
-        self.credits == share.credits
-            && self.budget == share.budget
-            && self.callers == share.callers
+        self.credits == share.credits && self.callers == share.callers
     }
 
     pub(super) fn ledger_id(&self) -> String {
@@ -78,7 +75,6 @@ impl Claim {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(super) struct Share {
     pub(super) credits: u64,
-    pub(super) budget: Option<u64>,
     pub(super) callers: BTreeMap<String, Held>,
 }
 
@@ -167,7 +163,6 @@ pub(super) struct ClaimSummary {
     pub(super) expired: usize,
     pub(super) expired_credits: u64,
     pub(super) soonest_expiry_secs: Option<u64>,
-    pub(super) lowest_budget: Option<u64>,
 }
 
 impl Board {
@@ -219,13 +214,6 @@ impl Board {
             if self.is_live(claim) {
                 summary.live = summary.live.saturating_add(1);
                 summary.live_credits = summary.live_credits.saturating_add(claim.credits);
-                if let Some(budget) = claim.budget {
-                    summary.lowest_budget = Some(
-                        summary
-                            .lowest_budget
-                            .map_or(budget, |lowest| lowest.min(budget)),
-                    );
-                }
                 if let Some(left) = self.expires_in_secs(claim) {
                     summary.soonest_expiry_secs = Some(
                         summary
@@ -239,19 +227,6 @@ impl Board {
             }
         }
         summary
-    }
-
-    pub(super) fn caller_held(
-        &self,
-        owner: &str,
-        recorded_claim_ids: &[String],
-        caller: &str,
-    ) -> Held {
-        self.claims
-            .iter()
-            .filter(|claim| claim.owner != owner && !claim.is_recorded_in(recorded_claim_ids))
-            .filter_map(|claim| claim.callers.get(caller))
-            .fold(Held::default(), |sum, held| sum.plus(*held))
     }
 
     fn expires_in_secs(&self, claim: &Claim) -> Option<u64> {
@@ -508,6 +483,14 @@ fn move_aside(path: &Path, damage: &str) -> Result<()> {
         damage,
         "the reservation file was damaged, so it was moved aside and every claim that could be read was written to a new one; a running process whose claim was lost writes it again within 60 seconds"
     );
+    if let Some(ledger_dir) = path.parent() {
+        crate::work_states::note_moved_file(
+            ledger_dir,
+            &file_label(path),
+            &file_label(&aside),
+            "every claim that could be read is in a new file, and a running process writes a lost claim again within 60 seconds",
+        );
+    }
     Ok(())
 }
 
@@ -557,8 +540,9 @@ mod tests {
     };
     use crate::error::Error;
     use crate::ledger::testing::{
-        SHORT, assert_the_heartbeat_exits_with_the_last_handle, claims_on_disk, expired_stamp,
-        open_booking, open_pair, open_timed, plant_claim, record, record_cost, wait_until,
+        SHORT, assert_the_heartbeat_exits_with_the_last_handle, claims_on_disk, counted_by,
+        expired_stamp, open_booking, open_pair, open_timed, plant_claim, record, record_cost,
+        wait_until, write_board,
     };
     use crate::ledger::{Ledger, LedgerRow, rotate, verify};
     use crate::scratch_dir::ScratchDir;
@@ -581,7 +565,7 @@ mod tests {
         let first = open_timed(&path, SHORT);
         let second = open_timed(&path, SHORT);
         let held = first
-            .reserve(crate::Credits::new(6), crate::Credits::new(10))
+            .reserve(crate::Credits::new(6))
             .expect("first reservation");
         let stamped = stamp_of(&path, 6).expect("the record is written");
         std::thread::sleep(SHORT.stale_after.saturating_add(Duration::from_millis(300)));
@@ -590,10 +574,10 @@ mod tests {
             refreshed > stamped,
             "the heartbeat must move the stamp forward: {stamped} then {refreshed}"
         );
-        let refused = second.reserve(crate::Credits::new(6), crate::Credits::new(10));
-        assert!(
-            matches!(refused, Err(Error::BudgetRefused { .. })),
-            "a call held past the stale window must still count: {refused:?}"
+        assert_eq!(
+            counted_by(&second),
+            6,
+            "a call held past the stale window must still count"
         );
         held.disarm();
         assert!(wait_until(Duration::from_secs(1), || board_is_empty(&path)));
@@ -607,9 +591,7 @@ mod tests {
         let ledger = open_timed(&path, SHORT);
         let running = || ledger.inner.heartbeat.load(Ordering::Acquire);
         assert!(!running(), "no thread before the first reservation");
-        let held = ledger
-            .reserve(crate::Credits::new(2), crate::Credits::new(10))
-            .expect("reservation");
+        let held = ledger.reserve(crate::Credits::new(2)).expect("reservation");
         assert!(running());
         drop(held);
         assert!(
@@ -617,7 +599,7 @@ mod tests {
             "the heartbeat must exit once the reservation settles"
         );
         let again = ledger
-            .reserve(crate::Credits::new(2), crate::Credits::new(10))
+            .reserve(crate::Credits::new(2))
             .expect("second reservation");
         assert!(running(), "a new reservation starts the heartbeat again");
         drop(again);
@@ -657,7 +639,7 @@ mod tests {
                 claims.soonest_expiry_secs
             ),
             (1, 6, 0, None),
-            "an unreadable clock counts the claim against the budget as held"
+            "an unreadable clock counts the claim as held"
         );
         let read =
             Board::read(&board_path(&path), Some(unix_millis()), Timing::STANDARD).expect("board");
@@ -684,9 +666,7 @@ mod tests {
         let scratch = ScratchDir::new("ledger-board-heartbeat-damaged");
         let path = scratch.join("calls.jsonl");
         let ledger = open_timed(&path, SHORT);
-        let held = ledger
-            .reserve(crate::Credits::new(4), crate::Credits::new(10))
-            .expect("reservation");
+        let held = ledger.reserve(crate::Credits::new(4)).expect("reservation");
         let damaged = scratch.join("damaged");
         std::fs::write(&damaged, b"{not a record}\n").expect("damage");
         std::fs::rename(&damaged, board_path(&path)).expect("swap in the damage");
@@ -701,26 +681,22 @@ mod tests {
     }
 
     #[test]
-    fn a_reservation_held_in_one_process_refuses_another_until_it_settles() {
+    fn a_reservation_held_in_one_process_counts_in_another_until_it_settles() {
         let scratch = ScratchDir::new("ledger-board-shared");
         let path = scratch.join("calls.jsonl");
         let (first, second) = open_pair(&path);
         let held = first
-            .reserve(crate::Credits::new(6), crate::Credits::new(10))
+            .reserve(crate::Credits::new(6))
             .expect("first reservation");
-        let refused = second.reserve(crate::Credits::new(6), crate::Credits::new(10));
-        assert!(
-            matches!(refused, Err(Error::BudgetRefused { .. })),
-            "6 held elsewhere plus 6 passes a budget of 10: {refused:?}"
-        );
+        assert_eq!(counted_by(&second), 6);
         held.disarm();
         assert!(
             wait_until(Duration::from_secs(5), || board_is_empty(&path)),
             "a settled reservation must leave the file"
         );
         let second_held = second
-            .reserve(crate::Credits::new(6), crate::Credits::new(10))
-            .expect("the budget frees once settled");
+            .reserve(crate::Credits::new(6))
+            .expect("a new hold once the first is settled");
         second
             .append_reserved(record_cost(6), Some(second_held))
             .expect("append");
@@ -728,18 +704,7 @@ mod tests {
             board_is_empty(&path),
             "the write and the void share one lock"
         );
-        assert!(
-            first
-                .reserve(crate::Credits::new(5), crate::Credits::new(10))
-                .is_err(),
-            "6 spent and 5 more passes 10"
-        );
-        assert!(
-            first
-                .reserve(crate::Credits::new(4), crate::Credits::new(10))
-                .is_ok(),
-            "6 spent and 4 more fits 10"
-        );
+        assert_eq!(counted_by(&first), 6);
         drop((first, second));
     }
 
@@ -748,9 +713,7 @@ mod tests {
         let scratch = ScratchDir::new("ledger-board-drop");
         let path = scratch.join("calls.jsonl");
         let ledger = Ledger::open(&path).expect("ledger");
-        let held = ledger
-            .reserve(crate::Credits::new(3), crate::Credits::new(100))
-            .expect("reservation");
+        let held = ledger.reserve(crate::Credits::new(3)).expect("reservation");
         let claims = claims_on_disk(&path);
         assert_eq!(claims.len(), 1, "{claims:?}");
         assert_eq!(claims.first().map(|claim| claim.credits), Some(3));
@@ -779,14 +742,16 @@ mod tests {
         let path = scratch.join("calls.jsonl");
         let ledger = Ledger::open(&path).expect("ledger");
         plant_claim(&path, "elsewhere", 9, unix_millis());
-        assert!(
-            matches!(
-                ledger.reserve(crate::Credits::new(6), crate::Credits::new(10)),
-                Err(Error::BudgetRefused { .. })
-            ),
+        drop(ledger.reserve(crate::Credits::new(6)).expect("reservation"));
+        assert_eq!(
+            counted_by(&ledger),
+            9,
             "a live record from another process must count"
         );
-        assert_eq!(claims_on_disk(&path).len(), 1, "a live record stays");
+        assert!(
+            claims_on_disk(&path).iter().any(|claim| claim.credits == 9),
+            "a live record stays"
+        );
         drop(ledger);
     }
 
@@ -804,13 +769,9 @@ mod tests {
         let window = millis(RESERVATION_STALE_AFTER);
         plant_claim(&path, "killed", 6, expired_stamp());
         let second = open_booking(&path);
-        assert!(
-            matches!(
-                second.reserve(crate::Credits::new(5), crate::Credits::new(10)),
-                Err(Error::BudgetRefused { .. })
-            ),
-            "1 spent and 6 abandoned leave no room for 5 in 10"
-        );
+        drop(second.reserve(crate::Credits::new(5)).expect("reservation"));
+        assert_eq!(counted_by(&second), 7, "1 spent and 6 abandoned");
+        assert!(second.flush().is_ok(), "the settled hold leaves the file");
         assert!(board_is_empty(&path), "the expired record is dropped");
         assert_eq!(verify(&path).expect("the new row verifies"), 2);
         let abandoned = last_row(&path);
@@ -824,7 +785,7 @@ mod tests {
             "the abandoned row adds its credits but is not a call"
         );
         let held = second
-            .reserve(crate::Credits::new(3), crate::Credits::new(10))
+            .reserve(crate::Credits::new(3))
             .expect("3 still fits");
         assert_eq!(verify(&path).expect("no second abandoned row"), 2);
         drop(held);
@@ -835,11 +796,10 @@ mod tests {
             3,
             unix_millis().saturating_add(window.saturating_add(1_000)),
         );
-        assert!(
-            matches!(
-                first.reserve(crate::Credits::new(1), crate::Credits::new(10)),
-                Err(Error::BudgetRefused { .. })
-            ),
+        drop(first.reserve(crate::Credits::new(1)).expect("reservation"));
+        assert_eq!(
+            counted_by(&first),
+            10,
             "a record stamped past the window ahead of the clock is counted as abandoned too"
         );
         assert_eq!(verify(&path).expect("chain verifies"), 3);
@@ -853,17 +813,9 @@ mod tests {
         let ledger = open_booking(&path);
         ledger.append(record()).expect("one recorded credit");
         plant_claim(&path, "killed", 6, expired_stamp());
-        let held = ledger
-            .reserve(crate::Credits::new(3), crate::Credits::new(10))
-            .expect("1 recorded and 6 abandoned leave exactly 3 of 10");
+        let held = ledger.reserve(crate::Credits::new(3)).expect("reservation");
         assert_eq!(verify(&path).expect("chain verifies"), 2);
-        assert!(
-            matches!(
-                ledger.reserve(crate::Credits::new(1), crate::Credits::new(10)),
-                Err(Error::BudgetRefused { .. })
-            ),
-            "the budget is full"
-        );
+        assert_eq!(counted_by(&ledger), 10);
         drop(held);
         drop(ledger);
     }
@@ -910,16 +862,9 @@ mod tests {
             .budget_view(Some(10))
             .expect("a read counts what it can");
         assert_eq!(view.held_elsewhere, 6);
-        assert!(
-            matches!(
-                ledger.reserve(crate::Credits::new(5), crate::Credits::new(10)),
-                Err(Error::BudgetRefused { .. })
-            ),
-            "the good claim still counts"
-        );
         drop(
             ledger
-                .reserve(crate::Credits::new(4), crate::Credits::new(10))
+                .reserve(crate::Credits::new(4))
                 .expect("paid calls go on"),
         );
         assert!(ledger.healthy());
@@ -935,13 +880,13 @@ mod tests {
     }
 
     #[test]
-    fn a_claim_of_a_newer_build_still_refuses_and_leaves_the_file() {
+    fn a_claim_of_a_newer_build_fails_the_hold_and_leaves_the_file() {
         let scratch = ScratchDir::new("ledger-board-newer");
         let path = scratch.join("calls.jsonl");
         let ledger = Ledger::open(&path).expect("ledger");
         let text = "{broken}\n{\"v\":9,\"owner\":\"next\",\"lane\":\"x\"}\n";
         std::fs::write(board_path(&path), text).expect("write");
-        let refused = ledger.reserve(crate::Credits::new(1), crate::Credits::new(100));
+        let refused = ledger.reserve(crate::Credits::new(1));
         assert!(refused.is_err(), "{refused:?}");
         assert_eq!(
             std::fs::read_to_string(board_path(&path)).expect("read"),
@@ -961,7 +906,7 @@ mod tests {
         std::fs::write(&target, b"").expect("target");
         symlink(&target, board_path(&path)).expect("link");
         let held = ledger
-            .reserve(crate::Credits::new(1), crate::Credits::new(100))
+            .reserve(crate::Credits::new(1))
             .expect("paid calls go on");
         assert_eq!(std::fs::read(&target).expect("read"), b"");
         assert_eq!(claims_on_disk(&path).len(), 1);
@@ -982,18 +927,12 @@ mod tests {
                 ..Timing::STANDARD
             },
         );
-        let held = owner
-            .reserve(crate::Credits::new(6), crate::Credits::new(100))
-            .expect("a live call");
+        let held = owner.reserve(crate::Credits::new(6)).expect("a live call");
         let mut asleep = claims_on_disk(&path);
         asleep[0].ts_unix_ms = expired_stamp();
         let line = format!("{}\n", serde_json::to_string(&asleep[0]).expect("claim"));
-        std::fs::write(board_path(&path), line).expect("the clock jumped");
-        drop(
-            watcher
-                .reserve(crate::Credits::new(1), crate::Credits::new(100))
-                .expect("reserve"),
-        );
+        write_board(&path, &line);
+        drop(watcher.reserve(crate::Credits::new(1)).expect("reserve"));
         let view = watcher.budget_view(Some(100)).expect("view");
         assert_eq!(
             (view.abandoned, view.expired_elsewhere),
@@ -1004,19 +943,11 @@ mod tests {
             .append_reserved(record_cost(6), Some(held))
             .expect("the call ends");
         std::thread::sleep(Duration::from_millis(500));
-        drop(
-            watcher
-                .reserve(crate::Credits::new(1), crate::Credits::new(100))
-                .expect("reserve"),
-        );
+        drop(watcher.reserve(crate::Credits::new(1)).expect("reserve"));
         assert_eq!(watcher.totals().expect("totals").credits, 6, "never twice");
         plant_claim(&path, "killed", 4, expired_stamp());
         for expected in [6, 10] {
-            drop(
-                watcher
-                    .reserve(crate::Credits::new(1), crate::Credits::new(100))
-                    .expect("reserve"),
-            );
+            drop(watcher.reserve(crate::Credits::new(1)).expect("reserve"));
             assert_eq!(watcher.totals().expect("totals").credits, expected);
             std::thread::sleep(Duration::from_millis(500));
         }
@@ -1030,9 +961,7 @@ mod tests {
         let ledger = Ledger::open(&path).expect("ledger");
         ledger.append(record()).expect("row");
         plant_claim(&path, "elsewhere", 4, unix_millis());
-        let held = ledger
-            .reserve(crate::Credits::new(2), crate::Credits::new(100))
-            .expect("reservation");
+        let held = ledger.reserve(crate::Credits::new(2)).expect("reservation");
         assert_eq!(claims_on_disk(&path).len(), 2);
         rotate(&path).expect("rotate");
         assert_eq!(claims_on_disk(&path).len(), 2, "rotate keeps every record");
@@ -1048,22 +977,15 @@ mod tests {
         assert_eq!(verify(&path).expect("chain verifies"), 1);
     }
 
-    fn spend_until_refused(ledger: &Ledger, worker: usize, budget: u64, admitted: &AtomicU64) {
-        let mut refusals = 0u32;
-        for round in 0..60usize {
-            match ledger.reserve(crate::Credits::new(2), crate::Credits::new(budget)) {
+    fn spend_or_drop(ledger: &Ledger, worker: usize, spent: &AtomicU64) {
+        for round in 0..20usize {
+            match ledger.reserve(crate::Credits::new(2)) {
                 Ok(held) if (worker + round).is_multiple_of(4) => drop(held),
                 Ok(held) => {
-                    admitted.fetch_add(2, Ordering::SeqCst);
+                    spent.fetch_add(2, Ordering::SeqCst);
                     ledger
                         .append_reserved(record_cost(2), Some(held))
                         .expect("append");
-                }
-                Err(Error::BudgetRefused { .. }) => {
-                    refusals = refusals.saturating_add(1);
-                    if refusals >= 8 {
-                        break;
-                    }
                 }
                 Err(Error::LedgerBusy(_)) => {}
                 Err(error) => panic!("reserve: {error}"),
@@ -1072,11 +994,10 @@ mod tests {
     }
 
     #[test]
-    fn concurrent_handles_never_pass_the_budget() {
+    fn concurrent_handles_count_every_credit_once_and_leave_no_hold() {
         let scratch = ScratchDir::new("ledger-board-stress");
         let path = scratch.join("calls.jsonl");
-        let budget = 41u64;
-        let admitted = Arc::new(AtomicU64::new(0));
+        let expected = Arc::new(AtomicU64::new(0));
         let handles: Vec<Ledger> = (0..6)
             .map(|_| Ledger::open(&path).expect("handle"))
             .collect();
@@ -1085,8 +1006,8 @@ mod tests {
             .flat_map(|ledger| [ledger.clone(), ledger.clone()])
             .enumerate()
             .map(|(worker, ledger)| {
-                let admitted = Arc::clone(&admitted);
-                std::thread::spawn(move || spend_until_refused(&ledger, worker, budget, &admitted))
+                let expected = Arc::clone(&expected);
+                std::thread::spawn(move || spend_or_drop(&ledger, worker, &expected))
             })
             .collect();
         for worker in workers {
@@ -1098,12 +1019,8 @@ mod tests {
             .totals()
             .expect("totals")
             .credits;
-        assert_eq!(spent, admitted.load(Ordering::SeqCst));
-        assert!(
-            spent <= budget,
-            "{spent} credits passed the budget of {budget}"
-        );
-        assert!(spent > 0, "some calls must be admitted");
+        assert_eq!(spent, expected.load(Ordering::SeqCst));
+        assert!(spent > 0, "some calls must be recorded");
         drop(handles);
         assert!(
             wait_until(Duration::from_secs(5), || board_is_empty(&path)),

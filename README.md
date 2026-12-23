@@ -25,9 +25,9 @@ An MCP server and REST API for the Serper.dev search API, over stdio and HTTP.
 
 OwnSERP runs Google searches through the Serper.dev API and keeps count of what each call costs. It works three ways: as an MCP server for agent clients such as Claude Code, Codex, Cursor, and VS Code, as a REST API under `/v1`, and as a command line tool. All three share one tool list and one local ledger, the file that records every paid call and its credits.
 
-It is for anyone who hands an agent a paid search key and wants to see and cap the spend. Each tool description states its price. Each result carries a `cost` object. A hash-chained ledger on disk records every paid call, and it stores a keyed hash of the arguments, never the query text. A per-call ceiling and a session budget can refuse a call before it spends anything. Both are off until you set them.
+It is for anyone who hands an agent a paid search key and wants to see the spend. Each tool description states its price. Each result carries a `cost` object. A hash-chained ledger on disk records every paid call, and it stores a keyed hash of the arguments, never the query text. You can set credit and call numbers for reference: an answer says when one is passed, and no call is refused for it.
 
-OwnSERP is one binary with no language runtime. The server sends queries only to Serper, over TLS, and sends no telemetry.
+OwnSERP is one binary with no language runtime. The server sends queries only to Serper, over TLS, and sends no telemetry. Every request goes out directly, and through the proxy that `HTTPS_PROXY`, `HTTP_PROXY`, or `ALL_PROXY` names only when no direct connection can be made.
 
 ## Status
 
@@ -80,7 +80,7 @@ cargo install --locked ownserp
 ### Release archive
 
 ```sh
-VERSION=7.0.1
+VERSION=8.0.0
 BASE="https://github.com/devops-infinity/ownserp/releases/download/v$VERSION"
 TARGET=x86_64-unknown-linux-gnu
 curl -LO "$BASE/ownserp-$TARGET.tar.gz"
@@ -117,9 +117,9 @@ The image is built for `linux/amd64` and runs `ownserp serve --http` on port 877
 
 Download `ownserp-<version>.mcpb` from the release page and open it in a client that supports MCP Bundles. The client asks for the API key and keeps it in the OS keychain. The bundle carries the Linux x86_64 binary only.
 
-### From a checkout
+### From this folder
 
-This path installs any branch or commit on macOS or Linux, with no release. It needs Rust through rustup, `cargo-auditable`, bash 4.4 or later, `git`, and `jq`.
+One command installs OwnSERP from a checkout on macOS or Linux.
 
 ```sh
 git clone https://github.com/devops-infinity/ownserp.git
@@ -127,7 +127,7 @@ cd ownserp
 scripts/install.sh
 ```
 
-The script builds the binary, installs it into `~/.local/bin`, installs the agent skill, downloads the passage model, writes the shell completions and the manual page, and adds an `ownserp` entry to Claude Code, Codex, and Command Code where one is missing. It runs `ownserp doctor` last. `scripts/install.sh -- --help` lists its options, which stand after `--`. It needs `python3` 3.11 or later.
+The script detects the system, the CPU, and on Linux the C library. With Rust, a C compiler, `cargo-auditable`, and `jq`, it builds this checkout, any branch or commit. Without one of them, it downloads the released file for the machine and checks its signature and checksum. It installs the program into `~/.local/bin` once the new one starts, installs the agent skill, downloads the passage model, writes the shell completions and the manual page, and adds an `ownserp` entry to Claude Code, Codex, and Command Code where one is missing. It stops no running server. It names each one that still runs the old program: an open AI session loads the new one with `/mcp` or a new session, and for a system service it prints the restart command. It runs `ownserp doctor` last. `scripts/install.sh -v -- --check` shows what it found and what it would do, and changes nothing. `scripts/install.sh -v -- --help` lists its options, which stand after `--`. It needs `python3` 3.11 and bash 4.4 or later, and never `sudo`. On Windows, use the npm package or the PowerShell installer.
 
 ## Quick start
 
@@ -173,7 +173,7 @@ Only the values the process needs to start have an environment variable:
 - `OWNSERP_BEARER_TOKENS` and `OWNSERP_BEARER_TOKEN_FILE`: static bearer tokens, as a list or as a file.
 - `OWNSERP_ALLOWED_HOSTS`: the Host names the HTTP server accepts. Without it, every local address and local name works, and a public name has to be listed.
 
-Every other setting comes from a flag or a key in the profile, a TOML file at `~/.config/ownserp/profile.toml` on Linux and macOS. That covers the spending caps, the cache, the credit pack, the rate limit, and the tool list. For example, to cap spend:
+Every other setting comes from a flag or a key in the profile, a TOML file at `~/.config/ownserp/profile.toml` on Linux and macOS. That covers the credit numbers for reference, the cache, the credit pack, and the tool list. For example, to get a note on the answers once 500 credits are spent, or when one call costs more than 10:
 
 ```toml
 session_budget_credits = 500
@@ -181,6 +181,8 @@ per_call_credit_ceiling = 10
 ```
 
 `RUST_LOG` sets the log filter, and `OWNSERP_LOG_FORMAT=json` writes each log line as one JSON object. [docs/configuration.md](docs/configuration.md) lists every setting with its default and bounds.
+
+A running server reads an edited profile within a second. [docs/configuration.md](docs/configuration.md#edits-while-a-server-runs) lists the keys that count at once and the ones that need a restart.
 
 ## Tools
 
@@ -191,7 +193,7 @@ OwnSERP has 19 tools:
 - Reverse image search: `lens`.
 - Page reading: `scrape`.
 - Research: `research`, which answers one question in a bounded run with numbered sources.
-- Bulk: `batch`, up to 100 queries in one call. Each query costs its single price. `enable_batch = false` in the profile turns it off.
+- Bulk: `batch`, up to 100 queries in one call. Each query costs its single price, or nothing when its answer is still in the cache. `enable_batch = false` in the profile turns it off.
 - Free helpers: `locations`, `resolve`, `status`, and `usage`.
 
 Most paid tools cost 1 credit. `shopping` costs 2, `maps` and `lens` cost 3, `scrape` costs 2, 6, or 10 by page difficulty, and `images` costs 2 above 10 results. A `research` run costs the sum of its searches and page reads. [docs/tools.md](docs/tools.md) gives each tool's arguments, price, and result shape.
@@ -202,7 +204,7 @@ Each tool also runs as a command, such as `ownserp search "rust async"`. The oth
 
 - `serve`: serve the tools over stdio, or over HTTP with `--http`.
 - `tools`: list every enabled tool with its price. `--json` adds the arguments, the REST route, and the input schema.
-- `doctor`: check the setup, name the fix for each problem, and probe the Serper API.
+- `doctor`: check the setup, name the fix for each problem, list the recorded problems of OwnSERP itself, and probe the Serper API.
 - `config`: show every setting with its source, or store or remove the Serper API key.
 - `token`: create, list, revoke, or remove the bearer tokens the HTTP server accepts.
 - `audit`: verify, rotate, or remove the call ledger, or clear its reservation file.
@@ -248,7 +250,7 @@ The [documentation index](docs/README.md) lists every reference page: configurat
 
 ## Help
 
-For a setup problem, run `ownserp doctor` first, then look up the error code in [docs/troubleshooting.md](docs/troubleshooting.md). Ask a question or report a bug at https://github.com/devops-infinity/ownserp/issues. Report a security problem through the private channel in [SECURITY.md](SECURITY.md), never in a public issue.
+When a part of OwnSERP fails, loses something, or is cut off, such as a paid call of a killed process, the next answer says so once in `problems`, and `ownserp usage` and `ownserp doctor` list it with the fix. [docs/operations.md](docs/operations.md#problems-of-ownserp-itself) explains each one. For a setup problem, run `ownserp doctor` first, then look up the error code in [docs/troubleshooting.md](docs/troubleshooting.md). Ask a question or report a bug at https://github.com/devops-infinity/ownserp/issues. Report a security problem through the private channel in [SECURITY.md](SECURITY.md), never in a public issue.
 
 ## Contributing
 

@@ -6,8 +6,8 @@ expression: "shown.join(\"\\n\")"
 Would archive the ledger and start a fresh one.
   File: /data/ledger/calls.jsonl
   Rows: 12 rows verified, hash chain intact
-  Budget: The session budget counts per ledger chain, so the fresh chain starts
-      the budget at zero.
+  Credits: Counted per ledger chain, so the fresh chain starts the count at
+      zero.
 
 ===== 40 columns =====
 Would archive the ledger and start a
@@ -15,16 +15,16 @@ fresh one.
   File: /data/ledger/calls.jsonl
   Rows: 12 rows verified, hash chain
       intact
-  Budget: The session budget counts per
-      ledger chain, so the fresh chain
-      starts the budget at zero.
+  Credits: Counted per ledger chain, so
+      the fresh chain starts the count
+      at zero.
 
 ===== 80 columns =====
 Archived the ledger.
   File: /data/ledger/calls-1.jsonl
   Rows: 12 rows verified, hash chain intact
-  Budget: The session budget counts per ledger chain, so the fresh chain starts
-      the budget at zero.
+  Credits: Counted per ledger chain, so the fresh chain starts the count at
+      zero.
   Next: the next write starts a fresh chain at /data/ledger/calls.jsonl. A
       running server on Linux or macOS picks it up on that write, and on Windows
       it needs a restart.
@@ -34,9 +34,9 @@ Archived the ledger.
   File: /data/ledger/calls-1.jsonl
   Rows: 12 rows verified, hash chain
       intact
-  Budget: The session budget counts per
-      ledger chain, so the fresh chain
-      starts the budget at zero.
+  Credits: Counted per ledger chain, so
+      the fresh chain starts the count
+      at zero.
   Next: the next write starts a fresh
       chain at /data/ledger/calls.jsonl.
       A running server on Linux or macOS

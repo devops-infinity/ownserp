@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use rmcp::model::{CallToolResult, ContentBlock};
+use rmcp::model::CallToolResult;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
@@ -14,10 +14,11 @@ use super::run_once_files::{
     FAILED_REMEDY, Fault, Files, NEWER_REMEDY, STORE_FILE, answer_label, is_claim_id,
 };
 use crate::error::{Error, MAY_BE_BILLED, code};
-use crate::response::{Note, note};
-use crate::sync::lock;
+use crate::response::{Note, note, rewrite_body, with_added_note};
+use crate::sync::{lock, off_the_workers};
 use crate::text;
 use crate::utc::millis;
+use crate::work_states::{self, RUN_ONCE_DROPPED, RUN_ONCE_UNWRITTEN, Report};
 
 const KEY_ARGUMENT: &str = crate::tools::RUN_ONCE_KEY;
 const MIN_KEY_CHARS: usize = 8;
@@ -28,6 +29,7 @@ const MAX_STORED_BYTES: usize = 64 * 1024 * 1024;
 const MAX_CALLER_ENTRIES: usize = MAX_ENTRIES / 4;
 const MAX_CALLER_BYTES: usize = MAX_STORED_BYTES / 4;
 const STORE_FORMAT: u64 = 2;
+const FIRST_STORE_FORMAT: u64 = 1;
 const CLAIM_ID_BYTES: usize = 16;
 const FULL_RETRY_SECS: u64 = 2;
 const CALLER_FULL_MESSAGE: &str = "this caller holds the most run-once keys kept for one caller, and each one still runs or has an unknown outcome";
@@ -38,6 +40,7 @@ pub(super) const UNKNOWN_REMEDY: &str = "Send the call with a new runOnceKey onl
 const IN_FLIGHT_REMEDY: &str = "The first call with this runOnceKey is still running. Wait the seconds in retryAfterSecs and send the same call with the same key: it returns that call's answer without paying again.";
 const REUSED_REMEDY: &str = "This runOnceKey already belongs to a call with other arguments. Send a new key for new work, or the original arguments to get the stored answer.";
 
+const ANSWER_DROPPED: &str = "a stored answer was dropped before its 24 hours were over, because the run-once store was full";
 const UNKNOWN_MESSAGE: &str =
     "the first call with this runOnceKey ended with no stored answer and may have been billed";
 
@@ -188,15 +191,6 @@ impl Drop for Ticket {
     }
 }
 
-fn off_the_workers<T>(work: impl FnOnce() -> T) -> T {
-    match tokio::runtime::Handle::try_current() {
-        Ok(runtime) if runtime.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread => {
-            tokio::task::block_in_place(work)
-        }
-        _ => work(),
-    }
-}
-
 pub(crate) fn key_of(arguments: Option<&Map<String, Value>>) -> Result<Option<&str>, Error> {
     let Some(value) = arguments.and_then(|arguments| arguments.get(KEY_ARGUMENT)) else {
         return Ok(None);
@@ -252,41 +246,21 @@ fn canonical_form(value: &Value) -> Value {
     }
 }
 
-fn age_text(seconds: u64) -> String {
-    let (count, one, many) = match seconds {
-        0..120 => (seconds, "second", "seconds"),
-        120..7_200 => (seconds / 60, "minute", "minutes"),
-        _ => (seconds / 3_600, "hour", "hours"),
-    };
-    text::counted(count, one, many)
-}
-
 fn replayed(result: CallToolResult, age_secs: u64) -> CallToolResult {
     let replay_note = Note::new(
         note::REPLAYED,
         format!(
             "this is the stored answer of the first call with this runOnceKey, {} old; nothing was sent again, and this answer cost 0 credits",
-            age_text(age_secs)
+            text::age_text(age_secs)
         ),
         "send a new runOnceKey to run the call again",
     );
-    let clause = replay_note.clause();
-    rewrite_body(
-        result,
-        |body| {
-            if let Some(Value::Object(cost)) = body.get_mut("cost") {
-                cost.insert("credits".to_owned(), Value::from(0));
-                cost.insert("usd".to_owned(), Value::from(0.0));
-            }
-            let notes = body
-                .entry("notes".to_owned())
-                .or_insert_with(|| Value::Array(Vec::new()));
-            if let (Value::Array(list), Ok(value)) = (notes, serde_json::to_value(&replay_note)) {
-                list.push(value);
-            }
-        },
-        Some(&clause),
-    )
+    with_added_note(result, &replay_note, |body| {
+        if let Some(Value::Object(cost)) = body.get_mut("cost") {
+            cost.insert("credits".to_owned(), Value::from(0));
+            cost.insert("usd".to_owned(), Value::from(0.0));
+        }
+    })
 }
 
 pub(crate) fn with_session_cost(
@@ -307,31 +281,6 @@ pub(crate) fn with_session_cost(
         },
         None,
     )
-}
-
-fn rewrite_body(
-    mut result: CallToolResult,
-    edit: impl FnOnce(&mut Map<String, Value>),
-    summary_clause: Option<&str>,
-) -> CallToolResult {
-    let Some(Value::Object(body)) = result.structured_content.as_mut() else {
-        return result;
-    };
-    let stored = Value::Object(body.clone());
-    edit(body);
-    let full_text = Value::Object(body.clone()).to_string();
-    for block in &mut result.content {
-        if let ContentBlock::Text(shown) = block {
-            let is_full =
-                serde_json::from_str::<Value>(&shown.text).is_ok_and(|text| text == stored);
-            if is_full {
-                shown.text.clone_from(&full_text);
-            } else if let Some(clause) = summary_clause {
-                shown.text.push_str(clause);
-            }
-        }
-    }
-    result
 }
 
 fn unix_millis(now: SystemTime) -> u64 {
@@ -367,6 +316,23 @@ impl RunOnceStore {
         }
     }
 
+    /// Converts the store of an earlier release and moves a damaged one aside, before the first call needs it.
+    pub(crate) fn prepare(&self) {
+        let shared = &self.shared;
+        if !shared.files.has_folder() || !shared.files.has_store() {
+            return;
+        }
+        let _turn = lock(&shared.turn);
+        let prepared = shared.files.lock().and_then(|_held| {
+            shared
+                .load(unix_millis(SystemTime::now()))
+                .map(|_entries| ())
+        });
+        if let Err(fault) = prepared {
+            tracing::warn!(error = %fault.into_error(), "the run-once store could not be checked at the start");
+        }
+    }
+
     pub(crate) fn claim(
         &self,
         caller: Option<&str>,
@@ -390,7 +356,7 @@ impl RunOnceStore {
         if let Some(entry) = entries.iter().find(|entry| entry.is_for(&scope)) {
             return shared.answer_held(entry, &fingerprint, now_ms);
         }
-        shared.make_slot(&mut entries, &scope.caller, now_ms)?;
+        let dropped = shared.make_slot(&mut entries, &scope.caller, now_ms)?;
         let claim_id = new_claim_id();
         entries.push(Entry {
             v: STORE_FORMAT,
@@ -406,6 +372,7 @@ impl RunOnceStore {
             },
         });
         shared.commit(&entries).map_err(Fault::into_error)?;
+        shared.tell_dropped(&dropped);
         Ok(Claim::Run(Ticket {
             shared: Arc::clone(shared),
             scope,
@@ -432,15 +399,31 @@ impl RunOnceStore {
         })
     }
 
-    pub(crate) fn settle(&self, mut ticket: Ticket, result: &CallToolResult) {
+    /// Keeps the answer for a repeat; false says that this answer cannot be replayed.
+    pub(crate) fn settle(&self, mut ticket: Ticket, result: &CallToolResult) -> bool {
         ticket.is_settled = true;
-        if let Err(fault) = self.shared.store(&ticket, result) {
-            tracing::warn!(
-                error = %fault.into_error(),
-                "a run-once answer could not be stored; its key is held for 24 hours after its first call"
-            );
+        let ledger_dir = self.shared.files.folder();
+        let report = Report::new(&RUN_ONCE_UNWRITTEN, "storing the answer of a runOnceKey");
+        match self.shared.store(&ticket, result) {
+            Ok(is_stored) => {
+                work_states::note_success(ledger_dir, &[report]);
+                is_stored
+            }
+            Err(fault) => {
+                work_states::note_failure(ledger_dir, &report, &fault.into_error().to_string());
+                false
+            }
         }
     }
+}
+
+/// What an answer says when it could not be stored for its runOnceKey.
+pub(super) fn not_stored_note() -> Note {
+    Note::new(
+        note::ANSWER_NOT_STORED,
+        "this answer was not stored, so its runOnceKey cannot replay it",
+        "keep this answer; a repeat with the same key is refused, and one with a new key pays again",
+    )
 }
 
 fn is_known_unbilled(result: &CallToolResult) -> bool {
@@ -459,7 +442,14 @@ impl Shared {
             mut entries,
             damage,
         } = match self.files.read_store()? {
-            Ok(text) => parse(&text)?,
+            Ok(text) => match in_the_current_format(&text) {
+                Some(converted) => {
+                    self.files.write_store(&converted)?;
+                    tracing::info!("the run-once store of an earlier release was converted");
+                    parse(&converted)?
+                }
+                None => parse(&text)?,
+            },
             Err(damage) => ParsedStore {
                 entries: Vec::new(),
                 damage: Some(damage),
@@ -550,34 +540,54 @@ impl Shared {
             .map_err(|_| Fault::answer_lost(answer_label(claim_id), "it is not a stored answer"))
     }
 
-    fn make_slot(&self, entries: &mut Vec<Entry>, caller: &str, now_ms: u64) -> Result<(), Error> {
+    /// Frees a slot, and returns the callers whose oldest stored answer had to go for it.
+    fn make_slot(
+        &self,
+        entries: &mut Vec<Entry>,
+        caller: &str,
+        now_ms: u64,
+    ) -> Result<Vec<String>, Error> {
+        let mut dropped = Vec::new();
         let held_by_caller = entries
             .iter()
             .filter(|entry| entry.caller == caller)
             .count();
-        if held_by_caller >= self.limits.caller_entries && !evict(entries, Some(caller), count_one)
+        if held_by_caller >= self.limits.caller_entries
+            && !evict(entries, Some(caller), count_one, &mut dropped)
         {
             let wait = slot_wait(entries, Some(caller), now_ms);
             return Err(store_full(CALLER_FULL_MESSAGE, wait));
         }
-        if entries.len() >= self.limits.entries && !evict(entries, None, count_one) {
+        if entries.len() >= self.limits.entries && !evict(entries, None, count_one, &mut dropped) {
             let wait = slot_wait(entries, None, now_ms);
             return Err(store_full(STORE_FULL_MESSAGE, wait));
         }
-        Ok(())
+        Ok(dropped)
     }
 
-    fn store(&self, ticket: &Ticket, result: &CallToolResult) -> Result<(), Fault> {
+    /// Tells each caller that a stored answer went before its 24 hours were over.
+    fn tell_dropped(&self, callers: &[String]) {
+        for caller in callers {
+            let owner = Some(caller.as_str()).filter(|name| !name.is_empty());
+            work_states::note_event(
+                self.files.folder(),
+                &Report::new(&RUN_ONCE_DROPPED, "").of_caller(owner),
+                ANSWER_DROPPED,
+            );
+        }
+    }
+
+    fn store(&self, ticket: &Ticket, result: &CallToolResult) -> Result<bool, Fault> {
         let now_ms = unix_millis(SystemTime::now());
         let _turn = lock(&self.turn);
         let _held = self.files.lock()?;
         let mut entries = self.load(now_ms)?;
         if !entries.iter().any(|entry| ticket.owns(entry)) {
-            return Ok(());
+            return Ok(false);
         }
         if is_known_unbilled(result) {
             entries.retain(|entry| !ticket.owns(entry));
-            return self.commit(&entries);
+            return self.commit(&entries).map(|()| false);
         }
         let encoded = if result.is_error == Some(true) {
             None
@@ -585,18 +595,33 @@ impl Shared {
             serde_json::to_vec(result).ok()
         };
         let Some(answer) = encoded.filter(|answer| answer.len() <= self.limits.caller_bytes) else {
-            return self.commit_unknown(&mut entries, ticket);
+            return self.commit_unknown(&mut entries, ticket).map(|()| false);
         };
+        let mut dropped = Vec::new();
         let bytes = answer.len();
         let caller = ticket.scope.caller.as_str();
-        let fits = make_room(&mut entries, Some(caller), bytes, self.limits.caller_bytes)
-            && make_room(&mut entries, None, bytes, self.limits.stored_bytes);
+        let fits = make_room(
+            &mut entries,
+            Some(caller),
+            bytes,
+            self.limits.caller_bytes,
+            &mut dropped,
+        ) && make_room(
+            &mut entries,
+            None,
+            bytes,
+            self.limits.stored_bytes,
+            &mut dropped,
+        );
         if !fits {
-            return self.commit_unknown(&mut entries, ticket);
+            self.commit_unknown(&mut entries, ticket)?;
+            self.tell_dropped(&dropped);
+            return Ok(false);
         }
         let sha256 = hex::encode(Sha256::digest(&answer));
         if let Err(fault) = self.files.write_answer(&ticket.claim_id, &answer) {
             self.commit_unknown(&mut entries, ticket)?;
+            self.tell_dropped(&dropped);
             return Err(fault);
         }
         if let Some(entry) = entries.iter_mut().find(|entry| ticket.owns(entry)) {
@@ -606,7 +631,9 @@ impl Shared {
                 sha256,
             };
         }
-        self.commit(&entries)
+        self.commit(&entries)?;
+        self.tell_dropped(&dropped);
+        Ok(true)
     }
 
     fn commit_unknown(&self, entries: &mut [Entry], ticket: &Ticket) -> Result<(), Fault> {
@@ -646,6 +673,29 @@ fn newer_version(line: &str) -> Option<u64> {
         .filter(|version| *version > STORE_FORMAT)
 }
 
+/// The text with every entry of the first store format in the one of today, when it holds any.
+fn in_the_current_format(text: &str) -> Option<String> {
+    let mut has_changed = false;
+    let lines: Vec<String> = text
+        .lines()
+        .map(|line| {
+            let mut entry: Value = match serde_json::from_str(line) {
+                Ok(entry) => entry,
+                Err(_) => return line.to_owned(),
+            };
+            match entry.get_mut("v") {
+                Some(version) if version.as_u64() == Some(FIRST_STORE_FORMAT) => {
+                    *version = Value::from(STORE_FORMAT);
+                    has_changed = true;
+                    entry.to_string()
+                }
+                _ => line.to_owned(),
+            }
+        })
+        .collect();
+    has_changed.then(|| lines.join("\n") + "\n")
+}
+
 #[derive(Debug, Default)]
 struct ParsedStore {
     entries: Vec<Entry>,
@@ -667,13 +717,13 @@ fn parse(text: &str) -> Result<ParsedStore, Fault> {
                 version,
             });
         }
-        let Ok(mut entry) = serde_json::from_str::<Entry>(line) else {
+        let entry = serde_json::from_str::<Entry>(line).ok();
+        let Some(entry) = entry.filter(|entry| entry.v == STORE_FORMAT) else {
             found
                 .damage
                 .get_or_insert_with(|| format!("line {line_number} is not a run-once entry"));
             continue;
         };
-        entry.v = STORE_FORMAT;
         let is_new = is_claim_id(&entry.claim_id)
             && claim_ids.insert(entry.claim_id.clone())
             && scopes.insert((entry.caller.clone(), entry.tool.clone(), entry.key.clone()));
@@ -744,22 +794,34 @@ fn held_bytes(entries: &[Entry], caller: Option<&str>) -> usize {
     total
 }
 
-fn make_room(entries: &mut Vec<Entry>, caller: Option<&str>, bytes: usize, cap: usize) -> bool {
+fn make_room(
+    entries: &mut Vec<Entry>,
+    caller: Option<&str>,
+    bytes: usize,
+    cap: usize,
+    dropped: &mut Vec<String>,
+) -> bool {
     while held_bytes(entries, caller).saturating_add(bytes) > cap {
-        if !evict(entries, caller, answered_bytes) {
+        if !evict(entries, caller, answered_bytes, dropped) {
             return false;
         }
     }
     true
 }
 
-fn evict(entries: &mut Vec<Entry>, caller: Option<&str>, weight: fn(&Entry) -> usize) -> bool {
-    let Some(chosen) = victim(entries, caller, weight) else {
+fn evict(
+    entries: &mut Vec<Entry>,
+    caller: Option<&str>,
+    weight: fn(&Entry) -> usize,
+    dropped: &mut Vec<String>,
+) -> bool {
+    let chosen = victim(entries, caller, weight)
+        .and_then(|chosen| entries.iter().position(|entry| entry.claim_id == chosen));
+    let Some(index) = chosen else {
         return false;
     };
-    let before = entries.len();
-    entries.retain(|entry| entry.claim_id != chosen);
-    entries.len() < before
+    dropped.push(entries.remove(index).caller);
+    true
 }
 
 // Only an answered entry is a victim: dropping a running or unknown one would let a repeat pay again.
@@ -784,6 +846,7 @@ mod tests {
     use super::super::run_once_files::{ANSWERS_DIR, LOCK_FILE, NEWER_REMEDY};
     use super::*;
     use crate::scratch_dir::ScratchDir;
+    use rmcp::model::ContentBlock;
 
     const RUNNING_FOR: Duration = Duration::from_secs(120);
     const SMALL: Limits = Limits {
@@ -865,6 +928,33 @@ mod tests {
             "cost": {"credits": 2, "usd": 0.002, "sessionCredits": 7},
             "notes": [],
         }))
+    }
+
+    #[test]
+    fn a_stored_answer_that_goes_before_its_day_is_over_is_told_to_its_caller() {
+        let scratch = ScratchDir::new("run-once-dropped");
+        let store = small_store_in(&scratch);
+        for index in 0..=SMALL.caller_entries {
+            let key = format!("dropped-{index:04}");
+            let ticket = started(store.claim(
+                Some("reader"),
+                "search",
+                &key,
+                None,
+                SystemTime::now(),
+                RUNNING_FOR,
+            ));
+            assert!(store.settle(ticket, &answer("kept")));
+            let dropped = work_states::recorded_problems(scratch.path());
+            assert_eq!(dropped.len(), usize::from(index == SMALL.caller_entries));
+        }
+        let told = |caller| {
+            work_states::Sessions::default().take_news(scratch.path(), Some(caller), &|_| true)
+        };
+        assert!(told("writer").is_empty());
+        let problems = told("reader");
+        assert_eq!(problems[0].code, "run_once.answer_dropped");
+        assert_eq!(problems[0].level, work_states::ProblemLevel::DataLost);
     }
 
     #[test]
@@ -968,7 +1058,7 @@ mod tests {
             Error::RateLimited {
                 message: String::new(),
             },
-            Error::budget(crate::error::BudgetCause::Spent, "2 credits"),
+            Error::CallerRefused("scrape".to_owned()),
         ] {
             let ticket = started(store.claim(None, "scrape", "key-0002", None, now, RUNNING_FOR));
             store.settle(ticket, &failure(&unbilled));
@@ -1446,7 +1536,7 @@ mod tests {
         let ticket = run(store.claim(None, "search", "kept-0001", None, now, RUNNING_FOR));
         store.settle(ticket, &answer("kept"));
         let good = std::fs::read_to_string(scratch.join(STORE_FILE)).expect("store");
-        let damaged = format!("not json\n{good}{{\"v\":1}}");
+        let damaged = format!("not json\n{good}{{\"v\":2}}");
         std::fs::write(scratch.join(STORE_FILE), &damaged).expect("damage");
         let body = replay(store.claim(None, "search", "kept-0001", None, now, RUNNING_FOR));
         assert_eq!(body["answer"], "kept", "nothing is paid again");

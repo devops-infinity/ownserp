@@ -1,12 +1,84 @@
 # Upgrading OwnSERP
 
-This page holds the steps to move from 5.0.0 to 7.0.0, and from 4.0.0 to 5.0.0. `CHANGELOG.md` lists every change, including the ones that need no step.
+This page holds the steps to move from 7.0.1 to 8.0.0, from 5.0.0 to 7.0.0, and from 4.0.0 to 5.0.0. `CHANGELOG.md` lists every change, including the ones that need no step.
 
 6.0.0 was tagged and never published, and 7.0.0 carries its changes, so there is one step from 5.0.0.
 
 On 4.0.0? Do the steps of both parts, and skip the two that changed again: they say so.
 
 On 3.x? Follow the [UPGRADING.md of the v4.0.0 release](https://github.com/devops-infinity/ownserp/blob/v4.0.0/UPGRADING.md) first, then come back here.
+
+## From 7.0.1 to 8.0.0
+
+Nothing here needs a new setting or a step for a stored file. A ledger or run-once store of an earlier release is converted by itself at the first start, and the old ledger is kept beside it.
+
+### Credit and call numbers refuse nothing
+
+This change is breaking for an operator who counts on `session_budget_credits`, `per_call_credit_ceiling`, or a number in `callers.json` to stop the spending.
+
+Before: a call that passed one of these numbers was refused with `ownserp.budget_refused` or `ownserp.caller_rate_limited`, and a research run stopped early.
+
+After: the call runs, and its answer carries one `number_passed` note. `usage`, `ownserp doctor`, `/metrics`, and the log show the number and what was used. The keys keep their names, and leaving them out says nothing.
+
+Fix: remove the handling of the two error codes, the `budgetCause` field, and exit code `4` for them from every script and client. To keep a caller from a paid tool, leave the tool out of the caller's `tools` in `callers.json`, or out of `allowed_tools`. To stop a caller, revoke its token. Only the credits on the Serper account cap the spend.
+
+### ownserp limits no requests
+
+This change is breaking for an operator who counts on `rate_limit_per_minute` to slow a caller down.
+
+Before: each caller of `serve --http` got 600 requests a minute, and one over it got `429` with `ownserp.rate_limited`.
+
+After: ownserp does not count requests a minute. The key does nothing, and a profile that still sets it loads with one warning. The `RateLimit-Limit` and `RateLimit-Remaining` headers, `limits.rateLimitPerMinute` in `/v1/capabilities`, and `rateLimited` in `/metrics` are gone. `ownserp.rate_limited` now only means that Serper itself declined a call.
+
+Fix: delete the key. Put a request limit into the reverse proxy (Caddy) of a server that the internet can reach.
+
+### Broken token stores and caller policies
+
+This change is breaking for an operator who counts on a broken file to stop a server.
+
+- A token store that breaks while the server runs keeps its last good version in force. Before, its tokens were refused after 60 seconds.
+- A broken `callers.json`, or one broken entry in it, no longer stops `serve --http`. The caller of a broken entry gets only the tools that are certain, and a file that cannot be read at a start gives no caller a tool until it is fixed.
+
+Fix: nothing. `ownserp doctor` names each broken entry.
+
+### Moved fields
+
+This change is breaking for a script that reads these JSON documents.
+
+- `GET /v1/capabilities`: `limits.sessionBudgetCredits` and `limits.perCallCreditCeiling` are in `referenceNumbers`.
+- `GET /metrics`: `callerPolicy.rateLimitedCalls` is gone, and `callerPolicy.referenceNumbers` holds each caller's numbers.
+- `research`: an entry of `nextCalls` in an answer has no `afterSecs`.
+- `usage`: `notes`, which only ever held `ledger_moved_aside`, is gone. `problems` names a damaged file with the code `file.moved_aside`. `budgetCredits` is this process's own number.
+- `GET /readyz`: the text is `ready`, or `ready, with open problems: ` and their codes. A check that compares the whole text with `ready` fails while a problem is open: compare the status `200`, or the start of the text.
+
+Every answer and every error can carry `problems`, a note can carry `level`, `cost` can carry `isEstimate`, and an error can carry `creditsAtRisk`. A client that refuses unknown members needs the schemas of this version.
+
+### A stdio server starts with a fault
+
+This change is breaking for a script that starts `ownserp serve` over stdio and waits for it to exit on a bad setting.
+
+Before: a bad setting, an unknown flag, or a ledger that could not be opened ended the process before it answered `initialize`.
+
+After: when a pipe or a socket is on its standard input, as with every MCP client, the server starts, and `instructions`, `problems`, and `ownserp.config_error` name the fault. On a terminal, and with `--http`, it still refuses. It exits with code `1` at its end when the fault was never solved.
+
+Fix: check a setup with `ownserp doctor`, which exits with an error code.
+
+### The proxy of the machine is used when it is needed
+
+Before: `HTTPS_PROXY`, `HTTP_PROXY`, `ALL_PROXY`, and `NO_PROXY` were ignored.
+
+After: every request still goes out directly first. Only when no direct connection can be made is it sent through the proxy that these variables name.
+
+Fix: nothing. To keep ownserp off a proxy that is set, start it with `NO_PROXY='*'`.
+
+### Rust API of ownserp-core
+
+- `BudgetCause`, `Error::BudgetRefused`, `Error::CallerRateLimited`, `Error::budget`, `Error::budget_cause`, `tools_closed_by_limits`, `Settings::UNCAPPED_SPEND_WARNING`, `Settings::spending_is_capped`, and `Settings::per_call_ceiling_warning` are gone.
+- `serve_stdio` takes a second argument, `Option<StartFault>`. Pass `None` for settings that load, or the error of `Settings::load_for_stdio` in a `StartFault`.
+- `Ledger::reserve` takes only the credits, and it fails only when the claim cannot be written.
+- `Settings::rate_limit_per_minute` is gone, and `OwnserpHandler::tools` returns an `Arc<Vec<Tool>>`, because an edited profile can change the list.
+- `LedgerRow` needs the member `v` when it is read, and `PassageModelDownload` has the state `Interrupted`.
+- `reference_numbers_text` returns one line for each reference number of the settings with what was used.
 
 ## From 5.0.0 to 7.0.0
 
@@ -157,6 +229,8 @@ Fix: in a checkout that has the git hooks on, pull and go on, because git reads 
 3. For an HTTP server that callers beyond this machine reach, run `ownserp doctor --http --bind <your bind>` and confirm the same.
 
 ## Roll back
+
+From 8.0.0 to 7.0.1, install 7.0.1 through the same channel. The credit and call numbers refuse calls again, and a number in `callers.json` that 7.0.1 does not take, such as `0`, or a broken entry stops `serve --http`. 7.0.1 reads the converted files, and `ownserp audit remove` of 7.0.1 leaves the `work-states` folder, which you can delete.
 
 From 7.0.0 to 5.0.0, set `version = 1` in a profile that holds another version, then install 5.0.0 through the same channel. No stored file changed its format. A server on a bind beyond this machine needs `session_budget_credits` again.
 

@@ -27,6 +27,7 @@ pub use keychain::{
 pub use network::is_local_host;
 pub(crate) use network::{HostIdentity, bind_host, bind_is_loopback, parse_host};
 pub use resolve::{api_key_problem, removed_variables_set};
+pub(crate) use tokens::read_token_file_entries;
 
 /// The environment variable that holds the Serper API key.
 pub const API_KEY_ENV: &str = "SERPER_API_KEY";
@@ -220,13 +221,6 @@ const KNOBS: &[Knob] = &[
         None,
         show_allowed_hosts,
     ),
-    knob(
-        "rate_limit_per_minute",
-        None,
-        Some("rate_limit_per_minute"),
-        None,
-        show_rate_limit_per_minute,
-    ),
     knob("pack", None, Some("pack"), Some("--pack"), show_pack),
     knob(
         "usd_per_1k",
@@ -375,10 +369,6 @@ fn show_allowed_hosts(settings: &Settings) -> String {
     )
 }
 
-fn show_rate_limit_per_minute(settings: &Settings) -> String {
-    settings.access.rate_limit_per_minute.to_string()
-}
-
 fn show_pack(settings: &Settings) -> String {
     pack_name(settings.costs.pack).to_owned()
 }
@@ -473,6 +463,7 @@ pub struct Settings {
     sources: Vec<(&'static str, SettingSource)>,
     failed: Vec<&'static str>,
     skipped_entries: Vec<String>,
+    ignored_words: Vec<String>,
     key_reader: Option<KeyReader>,
 }
 
@@ -486,7 +477,6 @@ struct Access {
     has_ignored_token_variable: bool,
     token_store: Option<PathBuf>,
     allowed_hosts: Option<Vec<String>>,
-    rate_limit_per_minute: u32,
 }
 
 #[derive(Clone)]
@@ -496,7 +486,7 @@ struct Costs {
     cache_ttl_secs: u64,
     cache_max_bytes: usize,
     ledger_dir: PathBuf,
-    per_call_credit_ceiling: Option<u32>,
+    per_call_credit_ceiling: Option<u64>,
     session_budget_credits: Option<u64>,
 }
 
@@ -515,14 +505,42 @@ impl Settings {
         self.removed_variables.clone()
     }
 
-    /// The profile keys this build does not know, in one warning, when the profile is of another version.
+    /// The profile keys that do nothing in this build, in one warning.
     pub fn profile_warning(&self) -> Option<&str> {
         self.profile_warning.as_deref()
     }
 
-    /// Each bearer token, allowed host, or tool name that could not be used and was skipped, with its reason.
+    /// Each bearer token, allowed host, tool name, or reference number that could not be used and was skipped, with its reason.
     pub fn skipped_entries(&self) -> &[String] {
         &self.skipped_entries
+    }
+
+    /// Keeps the words of a command line that this build does not know, so they are told and stop nothing.
+    #[must_use]
+    pub fn with_ignored_words(mut self, words: Vec<String>) -> Self {
+        self.ignored_words = words;
+        self
+    }
+
+    /// Every setting that is given and changes nothing, each as one clause that names it and the cause.
+    pub(crate) fn without_effect(&self) -> Vec<String> {
+        let removed = self.removed_variables.iter().map(|(name, instead)| {
+            let instead = instead.as_ref().map_or_else(String::new, |instead| {
+                format!(", and {instead} replaced it")
+            });
+            format!("the environment variable {name} has no effect: it was removed{instead}")
+        });
+        let ignored = self.ignored_words.iter().map(|word| {
+            format!("{word} in the command of the client's entry has no effect: this version does not know it")
+        });
+        let mut found: Vec<String> = self.skipped_entries.clone();
+        found.extend(self.profile_warning.clone());
+        found.extend(removed);
+        found.extend(ignored);
+        found.extend(self.note("bearer_tokens").filter(|_| self.http()));
+        found.sort();
+        found.dedup();
+        found
     }
 
     /// Serper API key, when one was found.
@@ -589,11 +607,6 @@ impl Settings {
         self.access.allowed_hosts.as_deref()
     }
 
-    /// Requests each HTTP caller may make per minute; 0 turns the limit off.
-    pub fn rate_limit_per_minute(&self) -> u32 {
-        self.access.rate_limit_per_minute
-    }
-
     /// Serper credit pack used to price calls in US dollars.
     pub fn pack(&self) -> PackTier {
         self.costs.pack
@@ -618,55 +631,13 @@ impl Settings {
         &self.costs.ledger_dir
     }
 
-    pub(crate) fn per_call_credit_ceiling(&self) -> Option<u32> {
+    pub(crate) fn per_call_credit_ceiling(&self) -> Option<u64> {
         self.costs.per_call_credit_ceiling
     }
 
-    /// Most credits all callers may spend together in the current ledger chain, when a cap is set.
+    /// The credits the operator noted for the current ledger chain, for reference; nothing is refused above them.
     pub fn session_budget_credits(&self) -> Option<crate::Credits> {
         self.costs.session_budget_credits.map(crate::Credits::new)
-    }
-
-    /// Warning shown when no session budget caps spending.
-    pub const UNCAPPED_SPEND_WARNING: &'static str = "spending is not capped; set session_budget_credits to cap what all callers spend together, because per_call_credit_ceiling alone caps only one call";
-
-    /// Whether a session budget is set.
-    pub fn spending_is_capped(&self) -> bool {
-        self.costs.session_budget_credits.is_some()
-    }
-
-    /// Warning for an HTTP server reachable beyond this machine that has a session budget but no per-call ceiling.
-    pub fn per_call_ceiling_warning(&self) -> Option<String> {
-        if !self.access.http
-            || self.costs.session_budget_credits.is_none()
-            || self.costs.per_call_credit_ceiling.is_some()
-        {
-            return None;
-        }
-        self.reach_beyond_this_machine().map(|reason| {
-            format!(
-                "{reason} and per_call_credit_ceiling is not set, so one call may spend the whole session budget; set the per_call_credit_ceiling profile key"
-            )
-        })
-    }
-
-    pub(crate) fn reach_beyond_this_machine(&self) -> Option<String> {
-        if !bind_is_loopback(&self.access.bind) {
-            return Some(format!(
-                "bind {} reaches beyond this machine",
-                self.access.bind
-            ));
-        }
-        let outside_host = self
-            .access
-            .allowed_hosts
-            .iter()
-            .flatten()
-            .find(|host| !bind_is_loopback(host))?;
-        Some(format!(
-            "{} names the host {outside_host}, so callers beyond this machine reach the server by that name",
-            self.set_by("allowed_hosts")
-        ))
     }
 
     /// Whether the batch search tool is turned on.
@@ -759,12 +730,6 @@ impl Settings {
         }
     }
 
-    fn set_by(&self, name: &'static str) -> &'static str {
-        knob_named(name)
-            .and_then(|knob| set_by_for(knob, self.source(name)))
-            .unwrap_or(name)
-    }
-
     /// Problems that stop the server from starting; always empty for stdio.
     pub fn serve_refusals(&self) -> Vec<Error> {
         if self.access.http {
@@ -794,6 +759,10 @@ impl Settings {
             self.missing_token_remedy()
         )));
         refusals
+    }
+
+    pub(crate) fn profile_path(&self) -> Option<&Path> {
+        self.profile_path.as_deref()
     }
 
     pub(crate) fn static_token_names(&self) -> Vec<String> {
@@ -913,7 +882,6 @@ impl std::fmt::Debug for Settings {
             .field("bearer_token_file", &self.access.bearer_token_file)
             .field("token_store", &self.access.token_store)
             .field("allowed_hosts", &self.access.allowed_hosts)
-            .field("rate_limit_per_minute", &self.access.rate_limit_per_minute)
             .field("pack", &self.costs.pack)
             .field("usd_per_1k", &self.costs.usd_per_1k)
             .field("cache_ttl_secs", &self.costs.cache_ttl_secs)
@@ -979,29 +947,6 @@ mod tests {
         assert_eq!(mask("abc"), "****");
     }
 
-    #[test]
-    fn spending_is_capped_only_by_a_session_budget() {
-        let pairs = [("SERPER_API_KEY", "test-key")];
-        let open = load("cap-none", "", &pairs, base_overrides()).expect("settings");
-        assert!(!open.spending_is_capped());
-        let budget = load(
-            "cap-budget",
-            "session_budget_credits = 10\n",
-            &pairs,
-            base_overrides(),
-        )
-        .expect("settings");
-        assert!(budget.spending_is_capped());
-        let ceiling = load(
-            "cap-ceiling",
-            "per_call_credit_ceiling = 2\n",
-            &pairs,
-            base_overrides(),
-        )
-        .expect("settings");
-        assert!(!ceiling.spending_is_capped());
-    }
-
     const STRONG_TOKENS: (&str, &str) = (
         "OWNSERP_BEARER_TOKENS",
         "alpha:alpha-token-0918273645akblcmdneofpgqhr",
@@ -1023,7 +968,7 @@ mod tests {
     }
 
     #[test]
-    fn an_outside_host_or_an_open_bind_needs_a_token_and_no_budget() {
+    fn an_outside_host_or_an_open_bind_needs_only_a_token() {
         let settings = load(
             "outside-host-missing",
             "allowed_hosts = [\"search.example.com\"]\n",
@@ -1053,7 +998,6 @@ mod tests {
         )
         .expect("settings");
         assert!(refusal_texts(&open).is_empty());
-        assert!(!open.spending_is_capped());
         let local = load(
             "outside-host-none",
             "",
@@ -1062,7 +1006,6 @@ mod tests {
         )
         .expect("settings");
         assert!(local.serve_refusals().is_empty());
-        assert!(local.reach_beyond_this_machine().is_none());
     }
 
     #[test]

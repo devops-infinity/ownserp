@@ -84,19 +84,9 @@ pub(super) const STATUS_TABLE: &[(&str, StatusCode, &str)] = &[
         "Run-once outcome unknown",
     ),
     (
-        code::BUDGET_REFUSED,
-        StatusCode::TOO_MANY_REQUESTS,
-        "Budget refused",
-    ),
-    (
         code::RATE_LIMITED,
         StatusCode::TOO_MANY_REQUESTS,
         "Rate limited",
-    ),
-    (
-        code::CALLER_RATE_LIMITED,
-        StatusCode::TOO_MANY_REQUESTS,
-        "Caller rate limited",
     ),
     (
         code::AUTH_RATE_LIMITED,
@@ -341,14 +331,7 @@ fn policy_refusal(handler: &OwnserpHandler, caller: Option<&str>, tool: &str) ->
     if !handler.tools().iter().any(|known| known.name == tool) {
         return None;
     }
-    if let Some(refused) = handler.callers.tool_refusal(caller, tool) {
-        return Some(refused);
-    }
-    let worst = handler.callers.credits_to_hold(caller, tool, None);
-    handler
-        .callers
-        .check_admit(caller, tool, worst, Instant::now())
-        .err()
+    handler.callers.tool_refusal(caller, tool)
 }
 
 async fn openapi_document(State(state): State<HttpState>, request: Request) -> Response {
@@ -370,7 +353,8 @@ async fn capabilities(State(state): State<HttpState>, request: Request) -> Respo
 }
 
 fn capabilities_body(state: &HttpState, tools: &[Tool]) -> Value {
-    let settings = &state.handler.context.settings;
+    let context = state.handler.context();
+    let settings = &context.settings;
     let prices: Map<String, Value> = tools
         .iter()
         .filter_map(|tool| specs::find(tool.name.as_ref()))
@@ -379,10 +363,11 @@ fn capabilities_body(state: &HttpState, tools: &[Tool]) -> Value {
     json!({
         "name": APP_NAME,
         "prices": prices,
-        "limits": {
+        "referenceNumbers": {
             "sessionBudgetCredits": settings.session_budget_credits(),
             "perCallCreditCeiling": settings.per_call_credit_ceiling(),
-            "rateLimitPerMinute": settings.rate_limit_per_minute(),
+        },
+        "limits": {
             "maxBodyBytes": MAX_BODY_BYTES,
         },
         "argumentBounds": argument_bounds(),
@@ -852,8 +837,6 @@ fn content_text<T: serde::Serialize>(content: &T) -> String {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Arc;
-
     use axum::body::Body;
     use axum::http::Request as HttpRequest;
     use axum::http::header::{ACCEPT, ACCEPT_ENCODING, CONTENT_LENGTH, RETRY_AFTER};
@@ -902,7 +885,6 @@ mod tests {
             Error::CreditsExhausted {
                 message: String::new(),
             },
-            Error::budget(crate::error::BudgetCause::Spent, ""),
             Error::network("probing", std::io::Error::other("reset")),
             Error::Config(String::new()),
             Error::keychain("reading", std::io::Error::other("locked")),
@@ -924,10 +906,6 @@ mod tests {
                 switch: "enable_batch",
             },
             Error::CallerRefused(String::new()),
-            Error::CallerRateLimited {
-                message: String::new(),
-                retry_after_secs: 1,
-            },
             Error::Cancelled,
             Error::DeadlineExceeded,
             Error::connect_failed(std::io::Error::other("refused")),
@@ -947,7 +925,6 @@ mod tests {
             | Error::Upstream { .. }
             | Error::RateLimited { .. }
             | Error::CreditsExhausted { .. }
-            | Error::BudgetRefused { .. }
             | Error::Network { .. }
             | Error::Config(_)
             | Error::Keychain { .. }
@@ -959,7 +936,6 @@ mod tests {
             | Error::UnknownTool { .. }
             | Error::ToolDisabled { .. }
             | Error::CallerRefused(_)
-            | Error::CallerRateLimited { .. }
             | Error::Cancelled
             | Error::DeadlineExceeded
             | Error::ConnectFailed { .. }
@@ -1002,9 +978,7 @@ mod tests {
             ("ownserp.run_once_in_flight", 409),
             ("ownserp.run_once_key_reused", 422),
             ("ownserp.run_once_unknown", 409),
-            ("ownserp.budget_refused", 429),
             ("ownserp.rate_limited", 429),
-            ("ownserp.caller_rate_limited", 429),
             ("ownserp.auth_rate_limited", 429),
             ("ownserp.update_rate_limited", 429),
             ("ownserp.busy", 503),
@@ -1071,7 +1045,7 @@ mod tests {
         let context =
             crate::tools::ToolContext::with_base_url(settings.clone(), upstream).expect("context");
         let mut handler = OwnserpHandler::new(settings.clone()).expect("handler");
-        handler.context = Arc::new(context);
+        handler.live.replace_context(context);
         if let Some(cap) = deadline_cap {
             handler = handler.with_deadline_cap(cap);
         }
@@ -1458,7 +1432,7 @@ mod tests {
             "capabilities",
             "http://127.0.0.1:9",
             None,
-            "session_budget_credits = 500\nper_call_credit_ceiling = 20\nrate_limit_per_minute = 120\n",
+            "session_budget_credits = 500\nper_call_credit_ceiling = 20\n",
         );
         let response = router
             .oneshot(request("GET", CAPABILITIES_PATH, ""))
@@ -1491,9 +1465,10 @@ mod tests {
         assert_eq!(prices["locations"]["credits"], 0);
         assert_eq!(prices["locations"]["free"], true);
         let limits = &body["limits"];
-        assert_eq!(limits["sessionBudgetCredits"], 500);
-        assert_eq!(limits["perCallCreditCeiling"], 20);
-        assert_eq!(limits["rateLimitPerMinute"], 120);
+        let numbers = &body["referenceNumbers"];
+        assert_eq!(numbers["sessionBudgetCredits"], 500);
+        assert_eq!(numbers["perCallCreditCeiling"], 20);
+        assert!(limits.get("rateLimitPerMinute").is_none());
         assert_eq!(body["argumentBounds"]["num"]["min"], 1);
         assert_eq!(body["argumentBounds"]["num"]["max"], 100);
         assert_eq!(body["argumentBounds"]["resolveLinks"]["max"], 100);
@@ -1855,12 +1830,11 @@ mod tests {
         let settings = test_settings(&scratch, &env, false);
         let context =
             crate::tools::ToolContext::with_base_url(settings.clone(), upstream).expect("context");
-        let callers =
-            crate::caller_policy::CallerPolicy::load(&settings).expect("the caller policy loads");
-        let mut handler = OwnserpHandler::new(settings.clone())
+        let callers = crate::caller_policy::CallerPolicy::load(&settings);
+        let handler = OwnserpHandler::new(settings.clone())
             .expect("handler")
             .with_callers(callers);
-        handler.context = Arc::new(context);
+        handler.live.replace_context(context);
         let served = Served {
             router: super::super::http::app(handler.clone(), &settings),
             _scratch: scratch,
@@ -1969,138 +1943,58 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_caller_past_calls_per_minute_gets_429_with_retry_after() {
+    async fn a_caller_past_every_number_is_answered_with_one_note_and_usage_shows_them() {
+        let server =
+            crate::test_upstream::delayed_search_upstream(std::time::Duration::ZERO, 200).await;
         let Served { router, _scratch } = served_with_policy(
-            "caller-minute",
-            "http://127.0.0.1:9",
-            r#"{"callers": {"searcher": {"callsPerMinute": 1}}}"#,
+            "caller-numbers",
+            &server.uri(),
+            r#"{"callers": {"searcher": {"callsPerMinute": 1, "callsPerDay": 1, "creditsPerDay": 1, "powerCredits": 1}}}"#,
         );
-        let first = router
-            .clone()
-            .oneshot(as_searcher("POST", "/v1/usage", "{}"))
-            .await
-            .expect("response");
-        assert_eq!(first.status(), StatusCode::OK);
-        let second = router
-            .clone()
-            .oneshot(as_searcher("POST", "/v1/usage", "{}"))
-            .await
-            .expect("response");
-        assert!(second.headers().get(RETRY_AFTER).is_some());
-        let problem = assert_problem(
-            second,
-            StatusCode::TOO_MANY_REQUESTS,
-            code::CALLER_RATE_LIMITED,
-        )
-        .await;
-        assert!(
-            problem["retryAfterSecs"]
-                .as_u64()
-                .is_some_and(|secs| (1..=60).contains(&secs)),
-            "{problem}"
-        );
-        assert!(
-            problem["remedy"]
-                .as_str()
-                .is_some_and(|remedy| remedy.contains("in memory"))
-        );
-        let other = router
-            .oneshot(request("POST", "/v1/usage", "{}"))
-            .await
-            .expect("response");
+        let mut answers = Vec::new();
+        for query in ["apple", "pear"] {
+            let call = as_searcher("POST", "/v1/search", &json!({"q": query}).to_string());
+            let response = router.clone().oneshot(call).await.expect("response");
+            assert_eq!(response.status(), StatusCode::OK, "{query}");
+            answers.push(json_body(response).await);
+        }
+        let passed = |body: &Value| -> Vec<String> {
+            body["notes"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter(|note| note["code"] == "number_passed")
+                .map(|note| note["message"].to_string())
+                .collect()
+        };
+        assert!(passed(&answers[0]).is_empty(), "{}", answers[0]);
+        let notes = passed(&answers[1]);
+        assert_eq!(notes.len(), 1, "{}", answers[1]);
+        for part in [
+            "4 reference numbers are passed",
+            "callsPerMinute is 1, with 2 used",
+            "callsPerDay is 1, with 2 used",
+            "creditsPerDay is 1, with 2 used",
+            "powerCredits is 1, with 2 used",
+        ] {
+            assert!(notes[0].contains(part), "{part}: {}", notes[0]);
+        }
+        let usage = as_searcher("POST", "/v1/usage", "{}");
+        let usage = json_body(router.oneshot(usage).await.expect("response")).await;
+        let shown: Vec<(&str, u64)> = usage["referenceNumbers"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|entry| Some((entry["name"].as_str()?, entry["used"].as_u64()?)))
+            .collect();
         assert_eq!(
-            other.status(),
-            StatusCode::OK,
-            "another caller has its own window"
-        );
-    }
-
-    #[tokio::test]
-    async fn a_caller_past_credits_per_day_gets_429_with_retry_after() {
-        let server = MockServer::start().await;
-        Mock::given(method("POST"))
-            .and(path("/search"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
-                "organic": [
-                    {"title": "Apple", "link": "https://www.apple.com", "snippet": "Phones.", "position": 1}
-                ]
-            })))
-            .expect(1)
-            .mount(&server)
-            .await;
-        let Served { router, _scratch } = served_with_policy(
-            "caller-credits",
-            &server.uri(),
-            r#"{"callers": {"searcher": {"creditsPerDay": 1}}}"#,
-        );
-        let first = router
-            .clone()
-            .oneshot(as_searcher("POST", "/v1/search", r#"{"q": "apple"}"#))
-            .await
-            .expect("response");
-        assert_eq!(first.status(), StatusCode::OK);
-        let body = json_body(first).await;
-        assert_eq!(body["cost"]["credits"], 1, "{body}");
-        let second = router
-            .oneshot(as_searcher("POST", "/v1/search", r#"{"q": "apple"}"#))
-            .await
-            .expect("response");
-        let problem = assert_problem(
-            second,
-            StatusCode::TOO_MANY_REQUESTS,
-            code::CALLER_RATE_LIMITED,
-        )
-        .await;
-        assert!(
-            problem["retryAfterSecs"]
-                .as_u64()
-                .is_some_and(|secs| secs > 60),
-            "{problem}"
-        );
-        assert!(
-            problem["detail"]
-                .as_str()
-                .is_some_and(|detail| detail.contains("creditsPerDay 1")),
-            "{problem}"
-        );
-    }
-
-    #[tokio::test]
-    async fn a_billed_failure_counts_its_estimate_against_credits_per_day() {
-        let server = MockServer::start().await;
-        let gateway = ResponseTemplate::new(502).set_body_json(json!({"message": "bad gateway"}));
-        Mock::given(method("POST"))
-            .and(path("/search"))
-            .respond_with(gateway)
-            .expect(1)
-            .mount(&server)
-            .await;
-        let Served { router, _scratch } = served_with_policy(
-            "caller-billed-failure",
-            &server.uri(),
-            r#"{"callers": {"searcher": {"creditsPerDay": 1}}}"#,
-        );
-        let failed = router
-            .clone()
-            .oneshot(as_searcher("POST", "/v1/search", r#"{"q": "apple"}"#))
-            .await
-            .expect("response");
-        assert_problem(failed, StatusCode::BAD_GATEWAY, code::UPSTREAM_FAILED).await;
-        let second = router
-            .oneshot(as_searcher("POST", "/v1/search", r#"{"q": "apple"}"#))
-            .await
-            .expect("response");
-        let problem = assert_problem(
-            second,
-            StatusCode::TOO_MANY_REQUESTS,
-            code::CALLER_RATE_LIMITED,
-        )
-        .await;
-        assert!(
-            problem["detail"]
-                .as_str()
-                .is_some_and(|detail| detail.contains("has spent 1 credit")),
-            "{problem}"
+            shown,
+            [
+                ("callsPerMinute", 3),
+                ("callsPerDay", 2),
+                ("creditsPerDay", 2),
+                ("powerCredits", 2)
+            ]
         );
     }
 
@@ -2556,28 +2450,16 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn describing_a_tool_the_caller_may_never_afford_answers_the_policy_refusal() {
+    async fn a_tool_that_costs_more_than_the_callers_day_is_still_listed_and_described() {
         let Served { router, _scratch } = served_with_policy(
-            "describe-never-fits",
+            "describe-costly",
             "http://127.0.0.1:9",
             r#"{"callers": {"searcher": {"creditsPerDay": 1}}}"#,
         );
-        let refused = router
-            .clone()
-            .oneshot(as_searcher("GET", "/v1/tools/maps", ""))
+        let described = router
+            .oneshot(as_searcher("GET", "/v1/tools/scrape", ""))
             .await
             .expect("response");
-        let problem = assert_problem(refused, StatusCode::FORBIDDEN, code::CALLER_REFUSED).await;
-        assert!(
-            problem["detail"]
-                .as_str()
-                .is_some_and(|detail| detail.contains("creditsPerDay")),
-            "{problem}"
-        );
-        let affordable = router
-            .oneshot(as_searcher("GET", "/v1/tools/search", ""))
-            .await
-            .expect("response");
-        assert_eq!(affordable.status(), StatusCode::OK);
+        assert_eq!(described.status(), StatusCode::OK);
     }
 }

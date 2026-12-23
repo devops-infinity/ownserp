@@ -56,6 +56,31 @@ expression: contract
           "cacheHits"
         ]
       },
+      "ReferenceNumber": {
+        "required": [
+          "name",
+          "number",
+          "counts"
+        ],
+        "type": "object",
+        "properties": {
+          "name": {
+            "type": "string"
+          },
+          "number": {
+            "type": "integer"
+          },
+          "used": {
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "counts": {
+            "type": "string"
+          }
+        }
+      },
       "LedgerHealth": {
         "type": "object",
         "properties": {
@@ -89,25 +114,6 @@ expression: contract
           "lostCredits",
           "creditsStale"
         ]
-      },
-      "Note": {
-        "type": "object",
-        "properties": {
-          "code": {
-            "type": "string"
-          },
-          "message": {
-            "type": "string"
-          },
-          "nextStep": {
-            "type": "string"
-          }
-        },
-        "required": [
-          "code",
-          "message",
-          "nextStep"
-        ]
       }
     },
     "type": "object",
@@ -125,10 +131,7 @@ expression: contract
         "type": "integer"
       },
       "usd": {
-        "type": [
-          "number",
-          "null"
-        ]
+        "type": "number"
       },
       "tokens": {
         "type": "integer"
@@ -146,28 +149,22 @@ expression: contract
         }
       },
       "budgetCredits": {
-        "type": [
-          "integer",
-          "null"
-        ]
+        "type": "integer"
       },
       "budgetRemaining": {
-        "type": [
-          "integer",
-          "null"
-        ]
+        "type": "integer"
+      },
+      "referenceNumbers": {
+        "type": "array",
+        "items": {
+          "$ref": "#/$defs/ReferenceNumber"
+        }
       },
       "liveBalance": {
-        "type": [
-          "integer",
-          "null"
-        ]
+        "type": "integer"
       },
       "liveBalanceError": {
-        "type": [
-          "string",
-          "null"
-        ]
+        "type": "string"
       },
       "ledger": {
         "anyOf": [
@@ -179,11 +176,13 @@ expression: contract
           }
         ]
       },
-      "notes": {
+      "runningCalls": {
         "type": "array",
-        "items": {
-          "$ref": "#/$defs/Note"
-        }
+        "items": true
+      },
+      "problems": {
+        "type": "array",
+        "items": true
       }
     }
   }

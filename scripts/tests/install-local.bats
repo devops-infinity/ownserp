@@ -10,7 +10,8 @@ setup() {
 	unset CARGO_TARGET_DIR
 	IL_ROOT="$(cd "$BATS_TEST_TMPDIR" && pwd -P)/il"
 	mkdir -p "$IL_ROOT/scripts/tasks"
-	cp "$REPO/scripts/tasks/lib.sh" "$REPO/scripts/tasks/install-local.sh" "$IL_ROOT/scripts/tasks/"
+	cp "$REPO/scripts/tasks/lib.sh" "$REPO/scripts/tasks/install-lib.sh" "$REPO/scripts/tasks/install-local.sh" "$IL_ROOT/scripts/tasks/"
+	cp "$REPO/Cargo.toml" "$REPO/rust-toolchain.toml" "$IL_ROOT/"
 	printf '#!/bin/sh\necho "reinstall $*" >>"$CALL_LOG"\nexit "${FAKE_REINSTALL_EXIT:-0}"\n' >"$IL_ROOT/scripts/tasks/reinstall.sh"
 	chmod +x "$IL_ROOT/scripts/tasks/reinstall.sh"
 	printf '#!/bin/sh\necho "setup $*" >>"$CALL_LOG"\nexit "${FAKE_SETUP_EXIT:-0}"\n' >"$IL_ROOT/scripts/tasks/set-up-machine.sh"
@@ -19,6 +20,7 @@ setup() {
 	mkdir -p "$INSTALL"
 	cat >"$INSTALL/ownserp" <<'FAKE'
 #!/bin/sh
+[ "$1" != --version ] || { echo "OwnSERP ${FAKE_INSTALLED:-1.0.0} (commit abc)"; exit 0; }
 echo "ownserp $*" >>"$CALL_LOG"
 case "$1" in
 skill) exit "${FAKE_SKILL_EXIT:-0}" ;;
@@ -30,11 +32,17 @@ FAKE
 -m) echo "${FAKE_MACHINE:-arm64}" ;;
 *) echo "${FAKE_SYSTEM:-Darwin}" ;;
 esac'
-	fake_tool sysctl 'exit 1'
+	fake_tool sysctl 'echo "${FAKE_TRANSLATED:-0}"'
+	fake_tool ldd 'echo "${FAKE_LDD:-ldd (Ubuntu GLIBC 2.43-2ubuntu2.8) 2.43}"'
+	fake_tool xcode-select 'exit 0'
+	fake_tool cargo 'exit 0'
+	fake_tool cargo-auditable 'exit 0'
+	fake_tool cc 'exit 0'
 	fake_tool rustup 'exit 1'
 	fake_tool rustc 'echo "host: ${FAKE_HOST:-aarch64-apple-darwin}"'
 	fake_tool timeout 'shift 2
 exec "$@"'
+	fake_tool pgrep 'exit 1'
 	fake_tool brew 'case "$1" in
 list) exit "${FAKE_BREW_LIST_EXIT:-1}" ;;
 uninstall)
@@ -121,16 +129,78 @@ install_run() {
 	[[ "$output" != *"WARNING] the Rust toolchain builds for"* ]]
 }
 
-@test "install-local warns when the toolchain builds for another architecture" {
-	FAKE_HOST=x86_64-apple-darwin run install_run --check
+@test "install-local says in one line what it found and what it will do" {
+	run --separate-stderr install_run --check --dir "$INSTALL"
 	[ "$status" -eq 0 ]
-	[[ "$output" == *"the Rust toolchain builds for x86_64-apple-darwin, but this machine is macos (aarch64)"* ]]
+	[[ "$stderr" == *"[PLAN] this machine is macOS on arm64, with Rust; building ownserp "*" from this checkout and installing it in $INSTALL, in place of 1.0.0" ]]
+	[[ "$output" == *"installed: 1.0.0"* ]]
+	FAKE_INSTALLED=99.0.0 FAKE_SYSTEM=Linux FAKE_MACHINE=aarch64 FAKE_HOST=aarch64-unknown-linux-gnu FAKE_LDD="ldd (GNU libc) 2.36" run --separate-stderr install_run --check --dir "$INSTALL"
+	[[ "$stderr" == *"[PLAN] this machine is Linux on arm64 with glibc 2.36, with Rust; building"*", in place of 99.0.0, which is newer, so this is a step back"*"[WARNING] ownserp 99.0.0 is installed, and the older "*" takes its place" ]]
+	[[ "$output" == *"libc: glibc 2.36"* ]]
+}
+
+fake_release() {
+	cat >"$IL_ROOT/scripts/tasks/fetch-release.py" <<'FETCH'
+import os, sys
+words = sys.argv[1:]
+value = lambda name: words[words.index(name) + 1]
+print("fetch " + " ".join(words), file=open(os.environ["CALL_LOG"], "a"))
+if words[0] == "find":
+    print("7.0.1", value("--target"))
+else:
+    target = os.path.join(value("--folder"), "ownserp")
+    with open(target, "w") as file:
+        file.write("#!/bin/sh\n[ \"$1\" = --version ] || echo \"new $*\" >>\"$CALL_LOG\"\necho OwnSERP %s\n" % os.environ.get("FAKE_RELEASED", "7.0.1"))
+    os.chmod(target, 0o755)
+    print(target)
+FETCH
+}
+
+@test "install-local takes the released file when a shell under Rosetta has only an x86_64 toolchain" {
+	fake_release
+	FAKE_MACHINE=x86_64 FAKE_TRANSLATED=1 FAKE_HOST=x86_64-apple-darwin run install_run --dir "$INSTALL"
+	[ "$status" -eq 0 ]
+	[[ "$output" == *"this machine is macOS on arm64 (this shell runs under Rosetta), and its Rust toolchain builds for x86_64-apple-darwin; installing the released ownserp 7.0.1 for aarch64-apple-darwin in $INSTALL, in place of 1.0.0"* ]]
+	grep -q '^fetch find --releases https://github.com/devops-infinity/ownserp/releases --program ownserp .* --target aarch64-apple-darwin$' "$CALL_LOG"
+	grep -q "^fetch get .* --version 7.0.1 --target aarch64-apple-darwin --public-key $IL_ROOT/minisign.pub " "$CALL_LOG"
+	grep -qx 'new skill install --to auto --if-enabled' "$CALL_LOG"
+	grep -qx "setup --binary $INSTALL/ownserp" "$CALL_LOG"
+	[[ "$output" == *"no running server uses an old ownserp"* ]]
+	run ! grep -q '^reinstall' "$CALL_LOG"
+}
+
+@test "install-local leaves a running server alone and names it with the way to load the new program" {
+	local is_alive=0
+	fake_release
+	start_fake_ownserp "$INSTALL/ownserp" serve
+	sleep 0.5
+	fake_tool pgrep "echo $STARTED_PROCESS_ID"
+	FAKE_MACHINE=x86_64 FAKE_TRANSLATED=1 FAKE_HOST=x86_64-apple-darwin run install_run --dir "$INSTALL"
+	kill -0 "$STARTED_PROCESS_ID" && is_alive=1
+	kill -9 "$STARTED_PROCESS_ID"
+	[ "$status" -eq 0 ]
+	[ "$is_alive" -eq 1 ]
+	[ "$("$INSTALL/ownserp" --version)" = "OwnSERP 7.0.1" ]
+	[[ "$output" == *"process $STARTED_PROCESS_ID still serves with the old ownserp "*", over stdio, since 20"*"; it was not stopped"* ]]
+	[[ "$output" == *"each open session loads the new ownserp with /mcp, or by starting a new session"* ]]
+	[[ "$output" != *"cannot read today's run-once store"* ]]
+}
+
+@test "install-local keeps the old program when the released file is not the version it names" {
+	fake_release
+	mv "$FAKE_BIN/cargo-auditable" "$FAKE_BIN/cargo-auditable.gone"
+	link_tools "$BATS_TEST_TMPDIR/bare" awk bash cat chmod cmp cp date dirname find git grep ln ls mkdir mktemp mv python3 rm sed
+	FAKE_RELEASED=6.0.0 PATH="$FAKE_BIN:$BATS_TEST_TMPDIR/bare" run "$BASH" "$IL_ROOT/scripts/tasks/install-local.sh" --dir "$INSTALL"
+	[ "$status" -eq 1 ]
+	[[ "$output" == *"it lacks what the build needs: cargo-auditable, jq; installing the released"* ]]
+	[[ "$output" == *"the new binary says it is OwnSERP 6.0.0 and not 7.0.1, so $INSTALL/ownserp was left as it was"* ]]
+	[ "$("$INSTALL/ownserp" --version)" = "OwnSERP 1.0.0 (commit abc)" ]
 }
 
 @test "install-local refuses Windows, an unknown system, and an unknown architecture" {
 	FAKE_SYSTEM=MINGW64_NT-10.0 run install_run
 	[ "$status" -eq 1 ]
-	[[ "$output" == *"Windows is not supported"* ]]
+	[[ "$output" == *"Windows is not supported by this script; install the released OwnSERP with: npm install -g @devops-infinity/ownserp"* ]]
 	FAKE_SYSTEM=Plan9 run install_run
 	[ "$status" -eq 1 ]
 	[[ "$output" == *"unknown platform: Plan9"* ]]
@@ -147,7 +217,7 @@ install_run() {
 	[ "$(sed -n 2p "$CALL_LOG")" = "ownserp skill install --to auto --if-enabled" ]
 	[ "$(sed -n 3p "$CALL_LOG")" = "setup --binary $INSTALL/ownserp" ]
 	[ "$(sed -n 4p "$CALL_LOG")" = "ownserp doctor" ]
-	[[ "$output" == *"install-local.sh finished"* ]]
+	[[ "$output" == *"the install finished"* ]]
 }
 
 @test "install-local --skip-setup leaves the machine setup out and names its command" {
@@ -165,7 +235,7 @@ install_run() {
 	FAKE_SETUP_EXIT=1 run install_run --dir "$INSTALL"
 	[ "$status" -eq 0 ]
 	grep -qx 'ownserp doctor' "$CALL_LOG"
-	[[ "$output" != *"install-local.sh finished"* ]]
+	[[ "$output" != *"the install finished"* ]]
 	[[ "${lines[-1]}" == *"the machine setup did not finish; run: $IL_ROOT/scripts/setup.sh machine -- --binary $INSTALL/ownserp"* ]]
 }
 
@@ -247,13 +317,13 @@ install_run() {
 	grep -qx 'ownserp doctor' "$CALL_LOG"
 }
 
-@test "install-local says the install succeeded and exits 1 when doctor finds no usable key" {
+@test "install-local finishes with a warning when doctor finds no usable key, as on a first install" {
 	FAKE_DOCTOR_EXIT=3 run install_run --dir "$INSTALL"
-	[ "$status" -eq 1 ]
+	[ "$status" -eq 0 ]
 	[[ "$output" == *"the install succeeded and the binary is at $INSTALL/ownserp"* ]]
 	[[ "$output" == *"no usable API key"* ]]
 	[[ "$output" == *"config set-api-key"* ]]
-	[[ "$output" != *"install-local.sh finished"* ]]
+	[[ "$output" == *"the install finished"* ]]
 }
 
 @test "install-local names the cause of every other doctor failure" {
@@ -263,6 +333,7 @@ install_run() {
 		[ "$status" -eq 1 ]
 		[[ "$output" == *"the install succeeded"* ]]
 		[[ "$output" == *"${pair#*:}"* ]]
+		[[ "$output" == *"no running server uses an old ownserp"* ]]
 	done
 }
 
