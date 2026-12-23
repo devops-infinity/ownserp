@@ -241,13 +241,13 @@ pub enum Error {
 
 const LEFT_FOR_SERPER_REMEDY: &str = "The request had already left for Serper, so the call may already have been billed. `usage` already counts it at its price, and Serper does not say whether it billed it. Check network reachability, then send the call again only when its answer is worth paying for twice.";
 const CANCELLED_REMEDY: &str = "Call the tool again only if the work is still needed: the cancelled call may already have been billed. `usage` already counts it at its price, and Serper does not say whether it billed it.";
-const CANCELLED_WAITING_REMEDY: &str = "Call the tool again if the work is still needed: the cancelled call only waited for an identical call, so it was not sent and nothing was billed for it.";
+const CANCELLED_UNSENT_REMEDY: &str = "Call the tool again if the work is still needed: the cancelled call was not sent to Serper, so nothing was billed for it.";
 
-pub(crate) fn cancelled_waiting() -> Error {
+pub(crate) fn cancelled_unsent() -> Error {
     Error::Refused {
         code: code::CANCELLED,
-        message: "request cancelled while it waited for an identical call".to_owned(),
-        remedy: CANCELLED_WAITING_REMEDY,
+        message: "request cancelled before it was sent to Serper".to_owned(),
+        remedy: CANCELLED_UNSENT_REMEDY,
     }
 }
 
@@ -331,7 +331,7 @@ impl Error {
             Self::CreditsExhausted { .. } => true,
             Self::ConnectFailed { .. } => true,
             Self::Refused {
-                remedy: HEALTH_RETRY_REMEDY,
+                remedy: HEALTH_RETRY_REMEDY | CANCELLED_UNSENT_REMEDY,
                 ..
             } => true,
             _ => false,

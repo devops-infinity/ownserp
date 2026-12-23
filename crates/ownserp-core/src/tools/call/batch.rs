@@ -7,17 +7,18 @@ use tokio_util::sync::CancellationToken;
 
 use super::ToolContext;
 use super::conditions::note_form;
-use super::links::resolve_links_in;
+use super::links::{ANSWER_WAIT, resolve_links_in, unresolved_note};
 use super::record::{
     Attempt, Payload, answer_clipped, append_call_or_log, append_failure, args_hash, cost_info,
     deliver, kept_or_recorded, measure, placeholder_cost, recorded, reported_credits,
     reserve_credits, shaped,
 };
 use super::search::{
-    has_results, is_one_page, mark_links_as_ours, max_answer_age, resolve_timeout, rewritten_query,
+    answer_key, has_results, is_one_page, mark_links_as_ours, max_answer_age, resolve_timeout,
+    rewritten_query,
 };
 use super::search_shaping::project;
-use crate::cache::{CachedBody, cache_key};
+use crate::cache::CachedBody;
 use crate::cost::Endpoint;
 use crate::error::{Error, Result};
 use crate::ledger::{CallRecord, CallStatus};
@@ -30,7 +31,6 @@ use crate::tools::args::{BatchArgs, MAX_BATCH_QUERIES, PresentedArgs};
 use crate::tools::specs::BATCH_TOOL;
 use crate::types::Preset;
 
-const LINKS_WAIT: Duration = Duration::from_secs(20);
 const NO_ENTRY: &str = "Serper returned no entry for this query, and it may still have been billed";
 
 pub(super) fn reject_oversized_queries(arguments: Option<&Map<String, Value>>) -> Result<()> {
@@ -82,13 +82,19 @@ pub(super) async fn batch(
     };
     let answered_at = Instant::now();
     let mut waiting: Vec<Option<Value>> = asked.iter().map(AskedQuery::waiting_answer).collect();
-    if context.settings.auto_resolve_links() {
-        let wait = resolve_timeout(context, deadline)
-            .map_or(Duration::ZERO, |timeout| timeout.min(LINKS_WAIT));
+    if context.settings.auto_resolve_links()
+        && let Some(timeout) = resolve_timeout(context, deadline)
+    {
         let mut open: Vec<&mut Value> = std::iter::once(&mut raw)
             .chain(waiting.iter_mut().flatten())
             .collect();
-        resolve_links_in(context, &mut open, wait, cancellation).await;
+        resolve_links_in(
+            context,
+            &mut open,
+            ANSWER_WAIT.within(timeout),
+            cancellation,
+        )
+        .await;
     }
     let kept: Vec<Option<(CachedBody, u64)>> = asked
         .iter()
@@ -255,17 +261,8 @@ fn batch_extra_notes(
     cost: &CostInfo,
 ) -> Vec<Note> {
     let mut notes: Vec<Note> = cost.estimate_note().into_iter().collect();
-    if entries
-        .iter()
-        .flat_map(|entry| &entry.results)
-        .any(projection::holds_goto_link)
-    {
-        notes.push(Note::new(
-            note::LINKS_UNRESOLVED,
-            "some links are still Google redirects",
-            "pass them to the resolve tool, which is free, to get their targets",
-        ));
-    }
+    let shown = entries.iter().flat_map(|entry| entry.results.clone());
+    notes.extend(unresolved_note(&Value::Array(shown.collect())));
     notes.extend(one_page_note(asked, entries));
     let guessed: Vec<usize> = entries
         .iter()
@@ -370,19 +367,16 @@ impl CacheSlot {
         body: &Value,
         max_age: Duration,
     ) -> Result<Self> {
-        let key_of = |body: &Value| -> Result<String> {
-            Ok(cache_key(endpoint.tool_name(), &args_hash(context, body)?))
-        };
         let resolved = if context.settings.auto_resolve_links() {
             let mut resolved_body = body.clone();
             mark_links_as_ours(&mut resolved_body);
-            Some(key_of(&resolved_body)?)
+            Some(answer_key(context, endpoint, &resolved_body)?)
         } else {
             None
         };
         Ok(Self {
             resolved,
-            plain: key_of(body)?,
+            plain: answer_key(context, endpoint, body)?,
             max_age,
         })
     }

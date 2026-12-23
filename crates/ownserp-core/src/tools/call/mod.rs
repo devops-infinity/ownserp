@@ -907,6 +907,15 @@ mod tests {
         serde_json::json!({ "organic": organic })
     }
 
+    async fn answering_search(links: &[&str]) -> wiremock::MockServer {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::path("/search"))
+            .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(organic_links(links)))
+            .mount(&server)
+            .await;
+        server
+    }
+
     async fn redirect_upstream(
         resolve_status: u16,
         resolved_links: &[&str],
@@ -1027,6 +1036,126 @@ mod tests {
             4,
             "one for each link, then one for the open link"
         );
+    }
+
+    #[tokio::test]
+    async fn an_answer_waits_no_longer_for_its_links_once_the_quota_is_used_up() {
+        let links: Vec<String> = (0..9)
+            .map(|rank| format!("https://www.google.com/goto?url={}", 9 - rank))
+            .collect();
+        let server = wiremock::MockServer::start().await;
+        let results = links.iter().map(String::as_str).collect::<Vec<_>>();
+        wiremock::Mock::given(wiremock::matchers::path("/search"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200).set_body_json(organic_links(&results)),
+            )
+            .mount(&server)
+            .await;
+        let known = links.clone();
+        // As Serper does: the first address at once, two requests held back, and the others refused with a time.
+        wiremock::Mock::given(wiremock::matchers::path("/resolve"))
+            .respond_with(move |request: &wiremock::Request| {
+                let mut body: Value = serde_json::from_slice(&request.body).expect("json");
+                let asked = body["organic"][0]["link"].as_str().map(str::to_owned);
+                let rank = known.iter().position(|link| Some(link) == asked.as_ref());
+                let answer = wiremock::ResponseTemplate::new(200);
+                match rank {
+                    Some(0) => answer.set_body_json(organic_links(&["https://first.example/"])),
+                    Some(1 | 2) => answer
+                        .set_body_json(organic_links(&["https://late.example/"]))
+                        .set_delay(std::time::Duration::from_secs(30)),
+                    _ => {
+                        body["retryAfter"] = serde_json::json!(26);
+                        answer.set_body_json(body)
+                    }
+                }
+            })
+            .mount(&server)
+            .await;
+        let (context, _scratch) = keyed_context("resolve-quota", &server.uri(), 60);
+        let started = std::time::Instant::now();
+        let result = call_once(&context, "search", serde_json::json!({"q": "rust"})).await;
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(8),
+            "{:?}",
+            started.elapsed()
+        );
+        let body = result.structured_content.expect("body");
+        assert_eq!(
+            body["results"][0]["link"], "https://first.example/",
+            "the first result comes first, whatever its link looks like"
+        );
+        assert!(
+            body["notes"]
+                .to_string()
+                .contains("8 links are still Google redirects"),
+            "{body}"
+        );
+        let asked = server.received_requests().await.expect("recording");
+        let resolves = asked
+            .iter()
+            .filter(|request| request.url.path() == "/resolve");
+        assert!(resolves.count() <= 6, "a used-up quota is not asked again");
+    }
+
+    #[tokio::test]
+    async fn the_same_search_written_in_another_way_is_paid_once() {
+        let server = answering_search(&["https://a.example/"]).await;
+        let (context, _scratch) = keyed_context("one-search", &server.uri(), 60);
+        for (arguments, credits) in [
+            (
+                serde_json::json!({"q": "rust", "sites": ["b.example", "a.example"]}),
+                1,
+            ),
+            (
+                serde_json::json!({"sites": ["a.example", "b.example"], "q": " rust "}),
+                0,
+            ),
+            (
+                serde_json::json!({"q": "rust", "sites": ["a.example", "b.example", "a.example"], "page": 1, "num": 10}),
+                0,
+            ),
+            (
+                serde_json::json!({"q": "rust", "sites": ["a.example", "b.example"], "num": 20}),
+                0,
+            ),
+            (
+                serde_json::json!({"q": "rust", "sites": ["a.example", "b.example"], "page": 2}),
+                1,
+            ),
+        ] {
+            let body = call_once(&context, "search", arguments.clone())
+                .await
+                .structured_content
+                .expect("body");
+            assert_eq!(body["cost"]["credits"], credits, "{arguments}");
+        }
+        let queries = serde_json::json!({"kind": "search", "queries": [
+            {"q": "rust  ", "sites": ["b.example", "a.example"], "num": 30}
+        ]});
+        let body = call_once(&context, "batch", queries)
+            .await
+            .structured_content
+            .expect("body");
+        assert_eq!(body["cost"]["credits"], 0, "{body}");
+    }
+
+    #[tokio::test]
+    async fn a_call_that_is_cancelled_before_it_is_sent_costs_nothing_and_leaves_no_problem() {
+        let server = answering_search(&["https://a.example/"]).await;
+        let (context, _scratch) = keyed_context("cancelled-unsent", &server.uri(), 0);
+        let gone = CancellationToken::new();
+        gone.cancel();
+        let arguments = same_words();
+        let result = call(&context, "search", Some(&arguments), &gone).await;
+        let body = result.structured_content.expect("body");
+        assert_eq!(body["code"], "ownserp.cancelled", "{body}");
+        assert_eq!(body["mayBeBilled"], false, "{body}");
+        let sent = server.received_requests().await.expect("recording");
+        assert!(sent.is_empty(), "nothing went out");
+        let usage = call_once(&context, "usage", serde_json::json!({})).await;
+        assert_eq!(usage.structured_content.expect("usage")["credits"], 0);
+        assert!(crate::work_states::recorded_problems(context.settings.ledger_dir()).is_empty());
     }
 
     #[tokio::test]

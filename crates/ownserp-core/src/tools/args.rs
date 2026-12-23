@@ -1222,7 +1222,7 @@ mod tests {
         assert!(
             bodies[0]["q"]
                 .as_str()
-                .is_some_and(|q| q.contains("(site:wiki.lan OR site:intranet OR site:192.168.1.5)")),
+                .is_some_and(|q| q.contains("(site:192.168.1.5 OR site:intranet OR site:wiki.lan)")),
             "{bodies:?}"
         );
         let research: ResearchArgs =
@@ -1795,7 +1795,7 @@ mod tests {
             (json!({"filetypes": ["PDF"]}), "rust filetype:pdf"),
             (
                 json!({"filetypes": ["pdf", "docx"]}),
-                "rust (filetype:pdf OR filetype:docx)",
+                "rust (filetype:docx OR filetype:pdf)",
             ),
             (json!({"titleTerms": ["guide"]}), "rust intitle:guide"),
             (json!({"urlTerms": ["blog"]}), "rust inurl:blog"),

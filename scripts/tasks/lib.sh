@@ -326,6 +326,14 @@ cargo_running() {
 	pgrep -x cargo >/dev/null 2>&1
 }
 
+npm_login_problem() {
+	if [[ -z "${NPM_TOKEN:-}" ]]; then
+		printf '%s' "npm is not authenticated, because NPM_TOKEN is not set in this shell; export it in your shell profile and start a new shell"
+	else
+		printf '%s' "npm is not authenticated, although NPM_TOKEN is set; check that the _authToken line of npm's user settings names NPM_TOKEN, and that the token has not expired"
+	fi
+}
+
 list_servers_to_reconnect() {
 	local listing line action
 	listing="$(list_old_servers "$1" 2>&1)"

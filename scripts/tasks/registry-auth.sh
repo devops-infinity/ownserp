@@ -16,7 +16,7 @@ credential from the environment. Nothing is printed except the account name.
   GitHub CLI        GITHUB_TOKEN, read by gh
   MCP Registry      MCP_GITHUB_TOKEN, else GITHUB_PAT, else
                     GITHUB_PERSONAL_ACCESS_TOKEN
-  npm               the token already stored in the user npmrc
+  npm               NPM_TOKEN, which npm's user settings name
   crates.io         CARGO_REGISTRY_TOKEN
   ghcr              GITHUB_TOKEN, through gh auth token
 
@@ -45,7 +45,7 @@ if command -v npm >/dev/null 2>&1; then
 	if who="$(npm whoami 2>/dev/null)"; then
 		log_line SUCCESS "npm is authenticated as $who"
 	else
-		warn "npm is not authenticated; run bash scripts/tasks/npm-auth-setup.sh once"
+		warn "$(npm_login_problem)"
 	fi
 fi
 

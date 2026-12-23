@@ -143,7 +143,7 @@ problem_kinds! {
         "nothing has to be done by hand; keep the copy as long as somebody may need it";
     FILE_WAS_SHARED: "file.was_shared", "access", Damaged, Operator, OneDay,
         "ownserp closed the file to them, and what they read or wrote before is not known",
-        "replace every token and key in it that another user may have read, and check what it says";
+        "check what it says, and when it holds tokens or keys, replace each one that another user may have read";
     INTERNAL_ERROR: "internal.error", "ownserp itself", Failed, Developer, OneDay,
         "the call that hit it did not do its work to the end; other calls go on",
         "report it at https://github.com/devops-infinity/ownserp/issues with the code, the version, the times, the count, and the place";

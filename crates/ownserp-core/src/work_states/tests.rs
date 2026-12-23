@@ -147,6 +147,11 @@ fn an_answered_call_leaves_nothing_and_a_dropped_one_is_cut_off() {
     assert!(recorded_problems(&scratch).is_empty());
     drop(PaidCall::new(&scratch, "search", None));
     assert!(recorded_problems(&scratch).is_empty(), "nothing was sent");
+    let free = PaidCall::new(&scratch, "search", None);
+    free.send(1);
+    free.settle(1, 0);
+    drop(free);
+    assert!(recorded_problems(&scratch).is_empty(), "it cost nothing");
     let dropped = PaidCall::new(&scratch, "search", None);
     dropped.send(1);
     drop(dropped);

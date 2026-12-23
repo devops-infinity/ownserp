@@ -6,6 +6,31 @@ The minimum supported Rust version is 1.94. Raising it is recorded in this file 
 
 ## [Unreleased]
 
+## [9.0.1] - 2026-12-24
+
+Nothing has to be done to upgrade. A search that is written in another way is no longer paid twice, the date filters work with `fields: minimal`, and an answer with Google redirect links comes back sooner.
+
+### Changed
+
+- An answer waits at most 10 seconds for its Google redirect links, and only 3 seconds once Serper says that its quota for them is used up. It used to wait up to 20 seconds for them all. Serper gives a few addresses at once and then about one in 8 seconds, so a longer wait brought back one or two more links. Each link has a request of its own, so one that is held back keeps no other waiting, and the first results come first.
+- `research` waits up to 20 seconds for the addresses of the pages that it is about to read, where it used to wait 10, and leaves at least half of its time for the pages.
+- The note `links_unresolved` counts the links in the answer that are still redirects, and says to pass the one you want to read to `resolve`.
+- `fields: minimal` keeps the `date` of a web result, the `publicationDate` of a patent, the `source` of a news story, and the words of a review. A paid `reviews` call used to come back with stars and dates alone.
+- The npm token of a release comes from `NPM_TOKEN` in the shell. `scripts/setup.sh registries` and the publish steps say whether the variable is missing or npm refused it.
+
+### Removed
+
+- `scripts/tasks/npm-auth-setup.sh`, which wrote an npm token into npm's user settings.
+
+### Fixed
+
+- A search is no longer paid again because it was written in another way: with other spacing, with `sites` or `filetypes` in another order, with `page` 1, or with another `num` for the first page of a web search, which Google answers with the same 10 results. So a web search and a `research` run on the same words share one paid answer.
+- `publishedAfter`, `publishedBefore`, and `sort: date` work with `fields: minimal`, and for papers and patents. They used to say that no result has a date and to filter nothing, because `minimal` had left the dates out, and because a paper has only a year and a patent a `publicationDate`.
+- A call whose client leaves before the request is sent to Serper counts 0 credits and opens no `call.cut_off` problem. A crowd of clients that left a busy server at once used to count as if each call was billed.
+- A shopping offer without a link no longer counts as an incomplete row. Google sends about half of the offers without one, and the note `rows_incomplete` told the reader to skip them, although the title, the price, and the seller are right.
+- An older ownserp leaves the memory of the profile upkeep alone when a newer release wrote it in another shape. It used to take that file for a damaged one and to start it again.
+- The fix that `file.was_shared` names no longer says that a profile holds tokens or keys.
+
 ## [9.0.0] - 2026-12-23
 
 `UPGRADING.md` holds the step for the one breaking change, which is about `lens`. Nothing has to be done for the profile or a stored file.
@@ -984,7 +1009,8 @@ The main change: ownserp says by itself when something fails, is lost, or is mis
 - The workspace README in both packages, so crates.io renders it.
 - A registry manifest, a bundle manifest, and a Dockerfile.
 
-[Unreleased]: https://github.com/devops-infinity/ownserp/compare/v9.0.0...HEAD
+[Unreleased]: https://github.com/devops-infinity/ownserp/compare/v9.0.1...HEAD
+[9.0.1]: https://github.com/devops-infinity/ownserp/compare/v9.0.0...v9.0.1
 [9.0.0]: https://github.com/devops-infinity/ownserp/compare/v8.0.0...v9.0.0
 [8.0.0]: https://github.com/devops-infinity/ownserp/compare/v7.0.1...v8.0.0
 [7.0.1]: https://github.com/devops-infinity/ownserp/compare/v7.0.0...v7.0.1

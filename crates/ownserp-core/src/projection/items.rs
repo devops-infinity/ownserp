@@ -53,7 +53,7 @@ pub(crate) fn organic(raw: &Value, preset: Preset) -> (Vec<OrganicItem>, bool) {
             displayed_link: text_field(value, "displayedLink"),
             snippet,
             position: integer_field(value, "position"),
-            date: unless_minimal(preset, || text_field(value, "date")),
+            date: text_field(value, "date"),
             sitelinks: full_only(preset, || sanitized_array(value, "sitelinks")),
             attributes: full_only(preset, || sanitized_object(value, "attributes")),
             truncated: cut.then_some(true),
@@ -92,7 +92,7 @@ pub(crate) fn news(raw: &Value, preset: Preset) -> (Vec<NewsItem>, bool) {
             link: text_field(value, "link"),
             snippet,
             date: text_field(value, "date"),
-            source: unless_minimal(preset, || text_field(value, "source")),
+            source: text_field(value, "source"),
             image_url: full_only(preset, || text_field(value, "imageUrl")),
             position: integer_field(value, "position"),
             truncated: cut.then_some(true),
@@ -220,7 +220,7 @@ pub(crate) fn patents(raw: &Value, preset: Preset) -> (Vec<PatentItem>, bool) {
             assignee: unless_minimal(preset, || text_field(value, "assignee")),
             inventor: unless_minimal(preset, || text_field(value, "inventor")),
             language: unless_minimal(preset, || text_field(value, "language")),
-            publication_date: unless_minimal(preset, || text_field(value, "publicationDate")),
+            publication_date: text_field(value, "publicationDate"),
             publication_number: text_field(value, "publicationNumber"),
             filing_date: unless_minimal(preset, || text_field(value, "filingDate")),
             grant_date: unless_minimal(preset, || text_field(value, "grantDate")),
@@ -254,7 +254,12 @@ pub(crate) fn suggestions(raw: &Value) -> Vec<Suggestion> {
 
 pub(crate) fn reviews(raw: &Value, preset: Preset) -> (Vec<ReviewItem>, bool) {
     shape_items(array(raw, "reviews"), |value| {
-        let (snippet, cut) = tiered_text(value, "snippet", preset);
+        // The words of a review are what the call is for, so the short form keeps them too.
+        let words = match preset {
+            Preset::Minimal => Preset::Standard,
+            other => other,
+        };
+        let (snippet, cut) = tiered_text(value, "snippet", words);
         let item = ReviewItem {
             rating: number_field(value, "rating"),
             date: text_field(value, "date"),
@@ -486,7 +491,7 @@ mod tests {
     }
 
     #[test]
-    fn the_minimal_preset_keeps_rank_title_and_link() {
+    fn the_minimal_preset_keeps_what_each_answer_is_asked_for() {
         let raw = json!({
             "organic": [{"title": "t", "link": "l", "position": 2, "snippet": "s", "date": "d"}]
         });
@@ -494,7 +499,14 @@ mod tests {
         let first = items.first().expect("one item");
         assert_eq!(first.position, Some(2));
         assert!(first.snippet.is_none());
-        assert!(first.date.is_none());
+        assert_eq!(first.date.as_deref(), Some("d"));
+        let raw = json!({"reviews": [{"rating": 1, "date": "d", "snippet": "always closed", "author": "a"}]});
+        let (items, _) = reviews(&raw, Preset::Minimal);
+        assert_eq!(items[0].snippet.as_deref(), Some("always closed"));
+        assert!(items[0].author.is_none());
+        let raw = json!({"news": [{"title": "t", "link": "l", "source": "The Paper"}]});
+        let (items, _) = news(&raw, Preset::Minimal);
+        assert_eq!(items[0].source.as_deref(), Some("The Paper"));
     }
 
     #[test]

@@ -20,7 +20,7 @@ setup() {
 
 @test "every script exits 2 with its usage on an unknown option" {
 	local script
-	for script in release-prepare release-tag build-artifacts test-artifacts install-archive npm-preview publish-npm reinstall install-local install-hooks registry-auth npm-auth-setup; do
+	for script in release-prepare release-tag build-artifacts test-artifacts install-archive npm-preview publish-npm reinstall install-local install-hooks registry-auth; do
 		run --separate-stderr "$REPO/scripts/tasks/$script.sh" --nonsense
 		[ "$status" -eq 2 ]
 		[ -z "$output" ]
@@ -60,12 +60,6 @@ setup() {
 	run "$REPO/scripts/tasks/install-hooks.sh" --help
 	[ "$status" -eq 0 ]
 	[[ "$output" == *"--remove"* ]]
-}
-
-@test "npm auth setup help exits zero" {
-	run "$REPO/scripts/tasks/npm-auth-setup.sh" --help
-	[ "$status" -eq 0 ]
-	[[ "$output" == *"Bypass two-factor authentication"* ]]
 }
 
 @test "registry auth help exits zero" {

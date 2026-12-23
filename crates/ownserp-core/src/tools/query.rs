@@ -76,15 +76,19 @@ fn compiled_query(raw: &str, shaping: &QueryShaping<'_>) -> Result<String> {
     })?);
     push_prefixed(&mut operands, "intitle:", shaping.title_terms, "titleTerms")?;
     push_prefixed(&mut operands, "inurl:", shaping.url_terms, "urlTerms")?;
-    operands.extend(either_of(shaping.sites, |site| {
-        query_host(site, "sites").map(|host| format!("site:{host}"))
-    })?);
-    for site in shaping.exclude_sites {
-        operands.push(format!("-site:{}", query_host(site, "excludeSites")?));
+    operands.extend(either_of(
+        &in_one_order(shaping.sites, |site| query_host(site, "sites"))?,
+        |host| Ok(format!("site:{host}")),
+    )?);
+    for host in in_one_order(shaping.exclude_sites, |site| {
+        query_host(site, "excludeSites")
+    })? {
+        operands.push(format!("-site:{host}"));
     }
-    operands.extend(either_of(shaping.filetypes, |filetype| {
-        query_filetype(filetype).map(|filetype| format!("filetype:{filetype}"))
-    })?);
+    operands.extend(either_of(
+        &in_one_order(shaping.filetypes, query_filetype)?,
+        |filetype| Ok(format!("filetype:{filetype}")),
+    )?);
     push_prefixed(&mut operands, "-", shaping.exclude_words, "excludeWords")?;
     let after = shaping
         .published_after
@@ -111,6 +115,17 @@ fn compiled_query(raw: &str, shaping: &QueryShaping<'_>) -> Result<String> {
         )));
     }
     Ok(query)
+}
+
+/// Hosts or file types in another order are the same search, so they get the same words and one cached answer.
+fn in_one_order(items: &[String], valid: impl Fn(&str) -> Result<String>) -> Result<Vec<String>> {
+    let mut valid_items = items
+        .iter()
+        .map(|item| valid(item))
+        .collect::<Result<Vec<_>>>()?;
+    valid_items.sort_unstable();
+    valid_items.dedup();
+    Ok(valid_items)
 }
 
 fn push_prefixed(
@@ -228,7 +243,10 @@ pub(crate) fn search_body(
         if page == 0 {
             return Err(Error::InvalidArgs("page starts at 1".into()));
         }
-        body.insert("page".to_owned(), json!(page));
+        // Page 1 is what comes without it, and the cache keeps one answer for both.
+        if page > 1 {
+            body.insert("page".to_owned(), json!(page));
+        }
     }
     let tbs = match fields.tbs {
         _ if endpoint == Endpoint::Autocomplete => None,

@@ -62,8 +62,8 @@ fn holds_what_is_needed(endpoint: Endpoint, row: &Value) -> bool {
     let has = |key: &str| text_field(row, key).is_some();
     match endpoint {
         Endpoint::Images => has("imageUrl"),
-        // A citation that Google Scholar only counts has no link of its own.
-        Endpoint::Places | Endpoint::Maps | Endpoint::Scholar => has("title"),
+        // A counted citation has no link of its own, and Google sends about half of the offers without one.
+        Endpoint::Places | Endpoint::Maps | Endpoint::Scholar | Endpoint::Shopping => has("title"),
         Endpoint::Autocomplete => row.is_string() || has("value"),
         Endpoint::Reviews => has("snippet") || row.get("rating").is_some(),
         Endpoint::Locations => has("canonicalName") || has("name"),
@@ -71,7 +71,6 @@ fn holds_what_is_needed(endpoint: Endpoint, row: &Value) -> bool {
         Endpoint::Search
         | Endpoint::News
         | Endpoint::Videos
-        | Endpoint::Shopping
         | Endpoint::Patents
         | Endpoint::Lens => has("title") && has("link"),
     }
@@ -191,6 +190,9 @@ mod tests {
             answer_form(Endpoint::Scholar, &citation).incomplete_count,
             0
         );
+        let offer =
+            json!({"shopping": [{"title": "a kit", "price": "$175.00", "source": "A Shop"}]});
+        assert_eq!(answer_form(Endpoint::Shopping, &offer).incomplete_count, 0);
         let suggestions = json!({"suggestions": [{"value": "a"}, "b", {"text": "c"}]});
         assert_eq!(
             answer_form(Endpoint::Autocomplete, &suggestions).incomplete_count,

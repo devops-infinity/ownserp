@@ -6,7 +6,7 @@ use serde_json::{Map, Value, json};
 use tokio_util::sync::CancellationToken;
 
 use super::ToolContext;
-use super::links::{SHORT_RESOLVE_WAIT, resolve_links_in};
+use super::links::{READING_WAIT, resolve_links_in};
 use super::pages::scrape;
 use super::record::{Payload, cost_info, deliver, placeholder_cost, shaped};
 use super::research_notes::{research_line, run_notes, with_clip_note};
@@ -430,13 +430,12 @@ async fn resolve_links_to_read(
     cancellation: &CancellationToken,
 ) -> Vec<Candidate> {
     let wanted = request.redirects_to_read(&kept);
-    let wait = deadlines
+    // Half of the time stays for the pages themselves.
+    let left = deadlines
         .run
         .or(deadlines.call)
-        .map_or(SHORT_RESOLVE_WAIT, |deadline| {
-            time_left(deadline).min(SHORT_RESOLVE_WAIT)
-        });
-    if wanted.is_empty() || wait.is_zero() || !context.settings.auto_resolve_links() {
+        .map_or(Duration::MAX, |deadline| time_left(deadline) / 2);
+    if wanted.is_empty() || left.is_zero() || !context.settings.auto_resolve_links() {
         return kept;
     }
     let mut links = Value::Array(
@@ -446,7 +445,13 @@ async fn resolve_links_to_read(
             .map(|candidate| json!({"link": candidate.hit.url}))
             .collect(),
     );
-    resolve_links_in(context, &mut [&mut links], wait, cancellation).await;
+    resolve_links_in(
+        context,
+        &mut [&mut links],
+        READING_WAIT.within(left),
+        cancellation,
+    )
+    .await;
     let addresses = wanted
         .into_iter()
         .enumerate()
