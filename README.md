@@ -80,7 +80,7 @@ cargo install --locked ownserp
 ### Release archive
 
 ```sh
-VERSION=9.0.0
+VERSION=9.0.1
 BASE="https://github.com/devops-infinity/ownserp/releases/download/v$VERSION"
 TARGET=x86_64-unknown-linux-gnu
 curl -LO "$BASE/ownserp-$TARGET.tar.gz"

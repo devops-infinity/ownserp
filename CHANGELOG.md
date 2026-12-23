@@ -6,6 +6,8 @@ The minimum supported Rust version is 1.94. Raising it is recorded in this file 
 
 ## [Unreleased]
 
+## [9.0.1] - 2026-12-24
+
 Nothing has to be done to upgrade. A search that is written in another way is no longer paid twice, the date filters work with `fields: minimal`, and an answer with Google redirect links comes back sooner.
 
 ### Changed
@@ -1007,7 +1009,8 @@ The main change: ownserp says by itself when something fails, is lost, or is mis
 - The workspace README in both packages, so crates.io renders it.
 - A registry manifest, a bundle manifest, and a Dockerfile.
 
-[Unreleased]: https://github.com/devops-infinity/ownserp/compare/v9.0.0...HEAD
+[Unreleased]: https://github.com/devops-infinity/ownserp/compare/v9.0.1...HEAD
+[9.0.1]: https://github.com/devops-infinity/ownserp/compare/v9.0.0...v9.0.1
 [9.0.0]: https://github.com/devops-infinity/ownserp/compare/v8.0.0...v9.0.0
 [8.0.0]: https://github.com/devops-infinity/ownserp/compare/v7.0.1...v8.0.0
 [7.0.1]: https://github.com/devops-infinity/ownserp/compare/v7.0.0...v7.0.1
