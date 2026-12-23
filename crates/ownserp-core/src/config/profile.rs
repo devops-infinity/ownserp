@@ -8,6 +8,7 @@ use serde::de::{DeserializeSeed, IgnoredAny, IntoDeserializer, MapAccess, Visito
 use super::KNOBS;
 use super::dirs::config_dir_from;
 use super::resolve::{Resolver, setting_env};
+use super::upkeep::table::gone_key;
 use crate::error::{Error, Result};
 #[cfg(unix)]
 use crate::file_safety::{effective_uid, restrict_to_owner, writable_by_others};
@@ -19,17 +20,6 @@ const MAX_PROFILE_BYTES: u64 = 64 * 1024;
 const VERSION_KEY: &str = "version";
 const REQUEST_LIMIT_KEY: &str = "rate_limit_per_minute";
 static IDLE_KEYS_LOG: Once = Once::new();
-
-const REMOVED_PROFILE_KEYS: &[(&str, &str)] = &[
-    (
-        "trusted_proxies",
-        "the server reads each client address from its own TCP connection; delete the key",
-    ),
-    (
-        "require_token",
-        "serve --http now requires a bearer token on every bind, loopback included; delete the key, then run ownserp token create <name> and give the token to each HTTP client, or connect the client over stdio (ownserp serve without --http), which needs no token",
-    ),
-];
 
 #[derive(Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -149,6 +139,19 @@ where
     .transpose()
 }
 
+/// The profile that these flags and variables name, or the default one.
+pub(super) fn chosen_path(
+    flag: Option<PathBuf>,
+    env: &impl Fn(&str) -> Option<String>,
+) -> Option<PathBuf> {
+    flag.or_else(|| setting_env(env, "profile").map(|(_, path)| PathBuf::from(path)))
+        .or_else(|| default_path(env))
+}
+
+fn default_path(env: &impl Fn(&str) -> Option<String>) -> Option<PathBuf> {
+    config_dir_from(env).map(|dir| dir.join("profile.toml"))
+}
+
 pub(super) fn resolve_profile(
     resolver: &mut Resolver<'_>,
     flag: Option<PathBuf>,
@@ -159,7 +162,7 @@ pub(super) fn resolve_profile(
     let is_path_given = requested.is_some();
     let path = match requested {
         Some(path) => Some(path),
-        None => config_dir_from(env).map(|dir| dir.join("profile.toml")),
+        None => default_path(env),
     };
     let profile = resolver
         .tolerate("profile", load_profile(path.as_deref(), is_path_given))?
@@ -249,13 +252,18 @@ fn read_profile(path: &Path) -> Result<Profile> {
         profile.idle_keys_warning = unknown_keys_warning(path, &unknown_keys);
         return Ok(profile);
     }
-    if let Some((key, reason)) = REMOVED_PROFILE_KEYS
-        .iter()
-        .find(|(key, _)| table.contains_key(*key))
+    if let Some(gone) = table
+        .keys()
+        .filter(|key| *key != REQUEST_LIMIT_KEY)
+        .find_map(|key| gone_key(key))
     {
+        let step = if gone.step.is_empty() { "" } else { ", then " };
         return Err(Error::Config(format!(
-            "profile {} sets {key}, which is removed because {reason}",
-            path.display()
+            "profile {} sets {}, which is removed because {}; delete the key{step}{}",
+            path.display(),
+            gone.key,
+            gone.why,
+            gone.step
         )));
     }
     let mut profile: Profile =

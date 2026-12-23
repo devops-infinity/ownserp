@@ -30,6 +30,7 @@ fn doctor_lists_every_check_and_every_problem_then_exits_one() {
         "doctor-problems",
         "request_timeout_secs = 0\ncache_max_bytes = 2147483648\nrate_limit_per_minute = 100001\n",
     );
+    make_read_only(&profile);
     let output = isolated(&dir)
         .args(["doctor"])
         .args(profile_flags(&dir, &profile))
@@ -178,9 +179,56 @@ fn serve_refuses_to_start_without_a_token_on_every_bind() {
 }
 
 #[test]
-fn a_profile_with_the_removed_require_token_key_is_refused_by_serve_and_token_create() {
+fn a_removed_key_leaves_the_profile_at_the_first_start_and_opens_nothing() {
+    let (dir, profile) = scratch_with_profile_text(
+        "serve-require-upkeep",
+        "require_token = false\npack = \"scale\"\n",
+    );
+    let serve = isolated(&dir)
+        .args(["serve", "--http"])
+        .args(profile_flags(&dir, &profile))
+        .output()
+        .expect("run");
+    assert!(!serve.status.success(), "{}", text_of(&serve));
+    assert!(
+        text_of(&serve).contains("needs a bearer token on every bind"),
+        "{}",
+        text_of(&serve)
+    );
+    assert_eq!(
+        std::fs::read_to_string(&profile).expect("profile"),
+        "pack = \"scale\"\n"
+    );
+    let doctor = isolated(&dir)
+        .arg("doctor")
+        .args(profile_flags(&dir, &profile))
+        .output()
+        .expect("run");
+    let text = text_of(&doctor)
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    for part in [
+        "brought profile.toml up to date: removed require_token (line 1)",
+        "require_token is gone since 4.0.0",
+        "ownserp token create <name>",
+    ] {
+        assert!(text.contains(part), "{part}: {text}");
+    }
+}
+
+/// A profile that the upkeep may not change is told as it is.
+fn make_read_only(profile: &std::path::Path) {
+    let mut access = std::fs::metadata(profile).expect("stat").permissions();
+    access.set_readonly(true);
+    std::fs::set_permissions(profile, access).expect("read-only");
+}
+
+#[test]
+fn a_read_only_profile_with_the_removed_require_token_key_is_refused_by_serve_and_token_create() {
     let (dir, profile) =
         scratch_with_profile_text("serve-require-removed", "require_token = false\n");
+    make_read_only(&profile);
     let expected = "sets require_token, which is removed because serve --http now requires a bearer token on every bind";
     let serve = isolated(&dir)
         .args(["serve", "--http"])
@@ -197,6 +245,29 @@ fn a_profile_with_the_removed_require_token_key_is_refused_by_serve_and_token_cr
         "{}",
         text_of(&create)
     );
+}
+
+#[test]
+fn create_refuses_a_name_the_bearer_token_file_already_uses() {
+    let (dir, profile) = scratch_with_profile("serve-token-clash");
+    let tokens = dir.join("static-tokens");
+    std::fs::write(&tokens, "ci:cccccccccccccccccccccccccccccccccccc\n").expect("tokens");
+    #[cfg(unix)]
+    std::fs::set_permissions(&tokens, std::os::unix::fs::PermissionsExt::from_mode(0o600))
+        .expect("mode");
+    let file = tokens.display().to_string();
+    let refused = token(
+        &dir,
+        &profile,
+        &["create", "ci", "--bearer-token-file", &file],
+    );
+    assert!(!refused.status.success(), "{}", text_of(&refused));
+    assert!(
+        text_of(&refused).contains("the name ci is already taken"),
+        "{}",
+        text_of(&refused)
+    );
+    assert!(!dir.join(".config/ownserp/tokens.json").exists());
 }
 
 fn token(dir: &std::path::Path, profile: &std::path::Path, words: &[&str]) -> std::process::Output {

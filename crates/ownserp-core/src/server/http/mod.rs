@@ -4,6 +4,7 @@ mod hosts;
 mod listener;
 mod metrics;
 mod readiness;
+mod request_queue;
 #[cfg(test)]
 mod test_support;
 pub(super) mod watchdog;
@@ -27,13 +28,15 @@ use rmcp::transport::StreamableHttpService;
 use rmcp::transport::streamable_http_server::session::never::NeverSessionManager;
 use serde_json::{Value, json};
 use tokio::net::TcpListener;
-use tokio::sync::{Semaphore, watch};
+use tokio::sync::watch;
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 use tower_http::timeout::RequestBodyDeadlineLayer;
 
 use super::signals::StopRequests;
-use super::{Metrics, OwnserpHandler, PROTOCOL_VERSIONS, live_serving, rest, rest_problem};
+use super::{
+    Metrics, OwnserpHandler, PROTOCOL_VERSIONS, live_serving, rest, rest_arguments, rest_problem,
+};
 use crate::caller_policy::CallerPolicy;
 use crate::client::call_deadline;
 use crate::config::{Settings, bind_is_loopback};
@@ -42,10 +45,10 @@ use crate::sync::lock;
 use crate::utc::unix_now;
 
 use auth::{AuthLog, Credentials, FailedAuth};
-use gate::CallerGate;
 use listener::{LimitedListener, ListenerLimits, connection_service};
 use metrics::HttpMetrics;
 use readiness::readyz;
+use request_queue::RequestQueue;
 
 pub(super) use auth::Caller;
 pub(super) use gate::request_id_of;
@@ -107,8 +110,8 @@ pub(super) struct HttpState {
     pub(super) http_metrics: Arc<HttpMetrics>,
     failed_auth: Arc<FailedAuth>,
     auth_log: Arc<AuthLog>,
-    gate: Arc<Semaphore>,
-    caller_gate: Option<Arc<CallerGate>>,
+    queue: Arc<RequestQueue>,
+    has_several_callers: bool,
     clock: Clock,
     readiness_log: Arc<LogLimiter>,
     draining: Arc<AtomicBool>,
@@ -122,8 +125,19 @@ pub(super) struct HttpState {
 struct Shared {
     http_metrics: Arc<HttpMetrics>,
     draining: Arc<AtomicBool>,
-    gate: Arc<Semaphore>,
-    gate_capacity: usize,
+    queue: Arc<RequestQueue>,
+}
+
+impl HttpState {
+    /// How long a request may wait for a place: as long as its call may take.
+    fn longest_wait(&self, request: &Request) -> Duration {
+        full_path(request)
+            .strip_prefix(rest::REST_PREFIX)
+            .and_then(|rest| rest.strip_prefix('/'))
+            .and_then(crate::tools::specs::find)
+            .and_then(|spec| self.handler.deadline_for(spec.name))
+            .unwrap_or(self.request_deadline)
+    }
 }
 
 impl Shared {
@@ -131,26 +145,23 @@ impl Shared {
         Self {
             http_metrics: Arc::default(),
             draining: Arc::default(),
-            gate: Arc::new(Semaphore::new(max_concurrent_requests)),
-            gate_capacity: max_concurrent_requests,
+            queue: Arc::new(RequestQueue::new(max_concurrent_requests)),
         }
     }
 }
 
 struct InFlight {
-    gate: Arc<Semaphore>,
-    gate_capacity: usize,
+    queue: Arc<RequestQueue>,
     calls: Arc<Metrics>,
 }
 
 impl InFlight {
     fn idle(&self) -> bool {
-        self.gate.available_permits() >= self.gate_capacity && self.calls.snapshot().2 <= 0
+        self.queue.is_idle() && self.calls.snapshot().2 <= 0
     }
 
     fn requests(&self) -> usize {
-        self.gate_capacity
-            .saturating_sub(self.gate.available_permits())
+        self.queue.running().saturating_add(self.queue.waiting())
     }
 }
 
@@ -331,22 +342,21 @@ fn build_app(handler: OwnserpHandler, settings: &Settings, shared: Shared) -> Ro
         .layer(middleware::from_fn(problem_fallback))
         .layer(middleware::from_fn(gate::assign_request_id))
         .layer(middleware::from_fn_with_state(state, metrics::track_route))
+        .layer(middleware::from_fn(rest_arguments::name_unread_parameters))
         .layer(middleware::from_fn(security_headers))
 }
 
 fn build_state(settings: &Settings, handler: OwnserpHandler, shared: Shared) -> HttpState {
     let credentials = Credentials::from_settings(settings);
-    let caller_gate = credentials
-        .may_name_several_callers()
-        .then(|| Arc::new(CallerGate::new(shared.gate_capacity)));
+    let has_several_callers = credentials.may_name_several_callers();
     HttpState {
         credentials: Arc::new(credentials),
         metrics: handler.metrics(),
         http_metrics: shared.http_metrics,
         failed_auth: Arc::new(FailedAuth::default()),
         auth_log: Arc::default(),
-        gate: shared.gate,
-        caller_gate,
+        queue: shared.queue,
+        has_several_callers,
         clock: Clock::system(),
         readiness_log: Arc::new(LogLimiter::new(Duration::from_secs(READINESS_LOG_SECS))),
         draining: shared.draining,
@@ -389,6 +399,8 @@ fn protected_router(state: HttpState, service: McpService) -> Router {
             state.clone(),
             gate::count_mcp_tool_calls,
         ))
+        // A body gets its time once its request has a place, not while it waits for one.
+        .layer(RequestBodyDeadlineLayer::new(state.body_deadline))
         .layer(middleware::from_fn_with_state(
             state.clone(),
             gate::gate_requests,
@@ -402,7 +414,6 @@ fn protected_router(state: HttpState, service: McpService) -> Router {
             hosts::require_host,
         ))
         .layer(middleware::from_fn(hosts::reject_origin))
-        .layer(RequestBodyDeadlineLayer::new(state.body_deadline))
         .with_state(state)
 }
 
@@ -494,8 +505,7 @@ async fn serve_listener(
     let cancel = handler.cancellation_token();
     let shared = Shared::new(MAX_CONCURRENT_REQUESTS);
     let in_flight = InFlight {
-        gate: Arc::clone(&shared.gate),
-        gate_capacity: shared.gate_capacity,
+        queue: Arc::clone(&shared.queue),
         calls: handler.metrics(),
     };
     let flusher = handler.clone();
@@ -1295,20 +1305,22 @@ mod tests {
 
     #[tokio::test]
     async fn the_idle_wait_ends_when_the_last_request_and_call_end() {
-        let gate = Arc::new(Semaphore::new(2));
+        let queue = Arc::new(RequestQueue::new(2));
         let calls = Arc::new(Metrics::default());
         let in_flight = InFlight {
-            gate: Arc::clone(&gate),
-            gate_capacity: 2,
+            queue: Arc::clone(&queue),
             calls: Arc::clone(&calls),
         };
         assert!(in_flight.idle());
-        let permit = Arc::clone(&gate).try_acquire_owned().expect("permit");
+        let slot = queue
+            .enter("", 2, Duration::from_secs(5))
+            .await
+            .expect("a place");
         let call = calls.begin_call();
         assert!(!in_flight.idle());
         assert_eq!(in_flight.requests(), 1);
         assert!(!wait_for_idle(&in_flight, Duration::from_millis(120)).await);
-        drop(permit);
+        drop(slot);
         assert!(!in_flight.idle(), "a detached call still counts");
         let release = tokio::spawn(async move {
             tokio::time::sleep(Duration::from_millis(100)).await;
@@ -1729,10 +1741,7 @@ mod tests {
             rest::REST_PREFIX
         );
         stream.write_all(partial.as_bytes()).await.expect("write");
-        wait_until(Duration::from_secs(5), || {
-            shared.gate.available_permits() == MAX_CONCURRENT_REQUESTS - 1
-        })
-        .await;
+        wait_until(Duration::from_secs(5), || shared.queue.running() == 1).await;
         let received = read_until_closed(&mut stream, Duration::from_secs(5))
             .await
             .expect("the body deadline must end the request");
@@ -1741,10 +1750,7 @@ mod tests {
         assert!(text.contains("ownserp.bad_request"), "{text}");
         assert!(text.contains("Request timeout"), "{text}");
         assert!(text.contains("within 30 seconds"), "{text}");
-        wait_until(Duration::from_secs(5), || {
-            shared.gate.available_permits() == MAX_CONCURRENT_REQUESTS
-        })
-        .await;
+        wait_until(Duration::from_secs(5), || shared.queue.running() == 0).await;
         assert_eq!(upstream_count(&upstream).await, 0);
         server.abort();
     }

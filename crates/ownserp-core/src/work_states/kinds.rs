@@ -198,6 +198,9 @@ problem_kinds! {
     SETTING_WITHOUT_EFFECT: "setting.without_effect", "settings", Reduced, Operator, UntilSolved,
         "the rest of the settings counts",
         "correct or remove what is named here; ownserp doctor lists every setting";
+    SETTINGS_UPDATED: "settings.updated", "settings", Recovered, ToolItself, ToldOnce,
+        "the rest of the settings counts as before",
+        "nothing has to be done by hand; a line that you write again stays";
     SETTINGS_UNUSABLE: "settings.unusable", "settings", Failed, Operator, UntilSolved,
         "only usage and status work until then, and nothing is sent or billed",
         "correct what is named here; ownserp doctor lists every setting";

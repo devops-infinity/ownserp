@@ -1,6 +1,7 @@
 use serde_json::{Map, Value, json};
 
 use crate::cost::Endpoint;
+use crate::projection::is_google_redirect;
 use crate::response::{
     Assessment, Note, ResearchCoverage, ResearchNextCall, ResearchPlan, Verdict, note,
 };
@@ -327,6 +328,13 @@ fn read_unread(inputs: &NextCallInputs<'_>) -> Option<ResearchNextCall> {
         return None;
     }
     let url = inputs.unread_url?;
+    if is_google_redirect(url) {
+        return Some(call(
+            Endpoint::Resolve.tool_name(),
+            json!({"links": [url]}),
+            "Free: gives the real address of the best source that research did not read, for scrape to read.",
+        ));
+    }
     Some(call(
         Endpoint::Scrape.tool_name(),
         json!({"url": url, "maxChars": NEXT_READ_CHARS}),
@@ -575,6 +583,18 @@ mod tests {
         assert_eq!(lighter[0].arguments["effort"], "quick");
         let sufficient = next_calls(&inputs(&given, Verdict::Sufficient));
         assert_eq!(tools(&sufficient), ["scrape"]);
+    }
+
+    #[test]
+    fn an_unread_google_redirect_is_resolved_for_free_and_never_offered_to_a_paid_read() {
+        let given = Map::new();
+        let redirect = "https://www.google.com/goto?url=CAESa";
+        let calls = next_calls(&NextCallInputs {
+            unread_url: Some(redirect),
+            ..inputs(&given, Verdict::Sufficient)
+        });
+        assert_eq!(tools(&calls), ["resolve"]);
+        assert_eq!(calls[0].arguments, json!({"links": [redirect]}));
     }
 
     #[test]

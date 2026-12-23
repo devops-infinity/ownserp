@@ -28,8 +28,9 @@ A running server, over stdio or HTTP, reads a changed profile within a second. A
 - `--profile` or `OWNSERP_PROFILE` names another file. A missing default profile is fine. A missing profile that you named is refused.
 - Every key is optional. An unknown key is refused, so a typing mistake shows. `version = 1` is optional. The file may be at most 64 KiB.
 - A profile with any other `version` loads too. Its known keys are used, and the unknown ones are named in one warning, in the log of `serve` and the tool commands, in `ownserp doctor`, and in the notes of `ownserp config show`.
-- `rate_limit_per_minute` does nothing any more, because ownserp does not limit requests. A profile that still sets it loads, and one warning in the log and in `ownserp doctor` says to delete it.
-- In a profile of version 1, two removed keys are refused with `ownserp.config_error`, and the message says to delete the key:
+- A new version brings the profile up to date by itself. The section "Upkeep of the profile" says how.
+- `rate_limit_per_minute` does nothing any more, because ownserp does not limit requests. When the upkeep cannot remove it, such as from a read-only file, the profile loads, and one warning in the log and in `ownserp doctor` says to delete it.
+- In a profile of version 1 that the upkeep did not change, any other removed key (`qps`, `http_qps`, and the two below) is refused with `ownserp.config_error`, and the message says to delete the key:
   - `trusted_proxies`: the server reads each client address from its own TCP connection.
   - `require_token`: `serve --http` requires a bearer token on every bind. Delete the key, run `ownserp token create <name>`, and give the token to each HTTP client, or connect the client over stdio, which needs no token. `OWNSERP_REQUIRE_TOKEN` is removed with no replacement too, and a set value is named in the removed-variables warning.
 - On Linux and macOS, a profile that the group or other users can write gets mode 600 when this user owns it, with a warning in the log, so a file made under Ubuntu's umask 002 works. It is refused when its owner is neither the user that runs ownserp nor root, or when root owns it and others can write it. Mode `644` and `600` both stay as they are. A symbolic link is followed, and the file it points at is checked. Windows skips these checks.
@@ -45,6 +46,20 @@ http = true
 bind = "127.0.0.1:8777"
 default_freshness = "month"
 ```
+
+## Upkeep of the profile
+
+The first start of a new version, by a server or by any command that reads the settings, looks at the profile once and brings it up to date. Nothing has to be edited by hand.
+
+- A key that no longer exists is removed: `qps`, `http_qps`, `trusted_proxies`, `require_token`, and `rate_limit_per_minute`.
+- A value that only wrote down how an earlier release worked is removed, so today's default counts: `cache_ttl_secs = 0`, the default until 6.0.0, and `cache_ttl_secs = 900`, which turned the cache on while it was off by default. Both are removed only from a file that was last changed before 6.0.0, of December 22, 2026. In a newer file each is your choice, and it stays.
+- Every other line stays byte for byte, with its comments. A setting that opens or closes access, or that names a folder or a file, is never removed because it equals an old default. So `enable_batch = false` keeps `batch` closed.
+- A line that you write again after that stays, in this version and in later ones. Only a key that no longer exists is removed again.
+- The old file is kept beside the new one for 30 days, as `profile.<date>.toml`, readable for you only. The new one takes its place in one step, with the same mode and group. A link stays a link.
+- One line says what was changed and why: in the log of the server, in the next answer (`settings.updated` in `problems`), and in `ownserp doctor`.
+- A profile that cannot be parsed, has a `version` other than 1, is read-only, or belongs to another user is not touched, and neither is one that a newer ownserp looked at.
+- `settings-upkeep.json` in the data folder remembers which version looked at which file. Without a data folder there is no upkeep.
+- `callers.json`, the token store, the token file, and `skill-auto-install` need no upkeep: today's version knows every key they ever had. The settings of other programs, such as `~/.claude.json`, are not touched.
 
 ## Settings
 
@@ -112,7 +127,7 @@ Each entry starts with the profile key. A flag or a variable is listed only when
   - Default: `year`.
   - Values: `hour`, `day`, `week`, `month`, `year`, or `all`, which sends no window.
 - `auto_resolve_links`: resolve the `https://www.google.com/goto` links in search results before the answer returns.
-  - Default: `true`. A call can still send `resolveLinks: false`.
+  - Default: `true`. A call can still send `resolveLinks: false`. `batch` tries for up to 20 seconds, and `research` tries once more for the links that it is about to read.
 
 ### Settings with no profile key
 

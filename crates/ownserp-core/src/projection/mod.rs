@@ -9,8 +9,8 @@ pub(crate) use budget::fit_to_budget;
 pub(crate) use fields::sanitize_value;
 pub(crate) use form::{AnswerForm, answer_form};
 pub(crate) use items::{
-    ResearchHit, adopt_resolved_links, holds_goto_link, images, is_google_redirect, lens,
-    locations, news, organic, patents, places, research_hits, resolved_links, reviews, scholar,
+    ResearchHit, collect_goto_links, holds_goto_link, images, is_google_redirect, lens, locations,
+    news, organic, patents, places, replace_links, research_hits, resolved_links, reviews, scholar,
     shopping, suggestions, videos,
 };
 pub(crate) use sections::{PageWindow, ScrapeLists, ScrapeRequest, scrape_window};

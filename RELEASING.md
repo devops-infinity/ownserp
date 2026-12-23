@@ -41,7 +41,7 @@ Use the path of your own key. Without a signing key, `tag` stops. A key that `al
 
    Use `--minor`, `--major`, or `--version X.Y.Z` in place of `--patch`, and add `--dry-run` to preview. The script stamps the version into the manifests, the README, the supported line of `SECURITY.md`, and every `[Unreleased]` of `UPGRADING.md`, moves the `[Unreleased]` notes under a `## [X.Y.Z] - DATE` heading in `CHANGELOG.md`, and adds the compare link. If it fails partway, it restores every file it touched.
 
-2. Read the changelog entries under the heading. Then commit, open a pull request, and merge it.
+2. Read the changelog entries under the heading. When the profile lost or renamed a key, or a default changed, check that `config/upkeep/table.rs` has its entry with the version and the date of this release, so no user has to edit a file by hand. A test compares the table with every key and default that a release ever had. Then commit, open a pull request, and merge it.
 
    ```sh
    git add -A && git commit -m "chore(release): prepare X.Y.Z"

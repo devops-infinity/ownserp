@@ -188,7 +188,7 @@ fn normalize_version(tag: &str) -> String {
     tag.split(['+', '-']).next().unwrap_or(tag).to_owned()
 }
 
-fn is_newer(candidate: &str, current: &str) -> bool {
+pub(crate) fn is_newer(candidate: &str, current: &str) -> bool {
     match (parse_version(candidate), parse_version(current)) {
         (Some(candidate), Some(current)) => candidate > current,
         _ => false,

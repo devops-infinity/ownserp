@@ -13,9 +13,9 @@ The library, under `crates/ownserp-core/src/`:
 - `projection/` shapes a Serper answer into the `minimal`, `standard`, or `full` result, and `form.rs` in it says when an answer has a form that this version does not know. `page/` reads a scraped page, and `blocked.rs` in it tells a bot check or a login page from a real one. `text.rs` sanitizes every string. `response.rs` holds the result types.
 - `passage_model/` runs the local model that ranks passages for `research`. The section "The background download" below says how it gets installed.
 - `ledger/` writes the hash-chained `calls.jsonl` and shares the credits of running calls across processes; `heal.rs` in it moves a damaged file aside and carries its credits into a new chain, and `convert.rs` is the only reader of the rows of the first releases. `hash_key.rs` holds the key that turns call arguments into an HMAC.
-- `server/` holds the MCP handler every transport shares (`mod.rs`), its instructions and icon (`instructions.rs`), the caller and trace of each call (`identity.rs`), shutdown signals (`signals.rs`), stdio (`stdio.rs`), Streamable HTTP with its auth, limits, health routes, readiness, and `/metrics` (`http/`), the REST routes (`rest.rs`) with their problem bodies (`rest_problem.rs`), content negotiation (`rest_negotiation.rs`), and argument reading (`rest_arguments.rs`), the OpenAPI document (`openapi.rs`), MCP tasks (`tasks.rs`), and run-once keys shared through the ledger folder (`run_once.rs`, with its files in `run_once_files.rs`).
+- `server/` holds the MCP handler every transport shares (`mod.rs`), its instructions and icon (`instructions.rs`), the caller and trace of each call (`identity.rs`), shutdown signals (`signals.rs`), stdio (`stdio.rs`), Streamable HTTP with its auth, limits, waiting line (`request_queue.rs`), health routes, readiness, and `/metrics` (`http/`), the REST routes (`rest.rs`) with their problem bodies (`rest_problem.rs`), content negotiation (`rest_negotiation.rs`), and argument reading (`rest_arguments.rs`), the OpenAPI document (`openapi.rs`), MCP tasks (`tasks.rs`), and run-once keys shared through the ledger folder (`run_once.rs`, with its files in `run_once_files.rs`).
 - `token_store/` keeps managed bearer tokens as hashes. `caller_policy.rs` applies the tool list of each caller in `callers.json` and holds its reference numbers, and `numbers.rs` compares every reference number with what the ledger counts and writes the one note. `audit.rs` writes the audit line for each call, and `trace.rs` reads the W3C `traceparent`.
-- `config/` resolves every setting from flags, environment variables, the profile file, the OS keychain, and defaults.
+- `config/` resolves every setting from flags, environment variables, the profile file, the OS keychain, and defaults. `upkeep/` in it brings the profile of an earlier release up to date before anything reads it: `table.rs` holds every removed key and every old default, `edit.rs` changes only the lines that the table names, and `mod.rs` replaces the file in one step and remembers which version looked at it.
 - `error.rs` holds the one `Error` type, and `redact.rs` cuts paths and URL queries out of the text a client sees.
 - `work_states/` keeps the problems of ownserp itself and the paid calls that run now in the `work-states` folder of the ledger folder. `kinds.rs` lists every problem with its level, effect, and remedy, `hearing.rs` decides who still has to hear of one, `paid_call.rs` marks a paid call as running from its first paid request, and `panics.rs` keeps a crash. `tools/call/conditions.rs` feeds the list after each call, and `server/problem_news.rs` puts it into answers, `instructions`, and log messages.
 - `server/start_fault.rs` keeps a stdio server open whose settings cannot be used, `server/broken_start.rs` answers in place of one that could not build its parts, `server/delivery.rs` notices a client that left a keyed call, and `server/program_file.rs` notices a newer build.
@@ -44,10 +44,10 @@ The binary, under `crates/ownserp/src/`:
 3. `assign_request_id` gives the request its `x-request-id`.
 4. `problem_fallback` turns a plain error answer into a problem document.
 5. The health routes answer here, with no token. Every other route goes on.
-6. The body deadline of 30 seconds starts.
-7. `reject_origin`, then `require_host`, refuse a public web page and an unknown public host name.
-8. `require_bearer` checks the token and names the caller.
-9. `gate_requests` takes one of the request slots, or refuses at once when none is free. `/metrics` takes no slot.
+6. `reject_origin`, then `require_host`, refuse a public web page and an unknown public host name.
+7. `require_bearer` checks the token and names the caller.
+8. `gate_requests` takes one of the request slots, or waits for one in `request_queue.rs`, where callers take turns. `/metrics` takes no slot.
+9. The body deadline of 30 seconds starts, so a request that waited still gets it whole.
 10. `count_mcp_tool_calls` and `require_protocol_version` look at MCP requests only.
 11. The route runs: `/metrics`, the REST router under `/v1`, or the MCP service for every other path.
 

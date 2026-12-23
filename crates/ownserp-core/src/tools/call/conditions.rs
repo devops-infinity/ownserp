@@ -149,6 +149,10 @@ fn note_missing_key(context: &ToolContext) {
 
 fn note_ledger(context: &ToolContext) {
     let ledger_dir = context.settings.ledger_dir();
+    // Settings that cannot be used name no ledger folder, and their own problem already says so.
+    if ledger_dir.as_os_str().is_empty() {
+        return;
+    }
     let ledger = &context.ledger;
     ledger.tell_waiting_rows();
     if ledger.healthy() {

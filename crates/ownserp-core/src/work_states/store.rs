@@ -3,7 +3,7 @@ use std::fs::{File, TryLockError};
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -11,8 +11,8 @@ use serde_json::Value;
 use super::{Entry, Report, States, WorkState, kinds};
 use crate::error::file_label;
 use crate::file_safety::{
-    create_private_dir, create_private_file, open_private_read_write, open_read_no_follow,
-    path_names_file,
+    create_private_dir, create_private_file, lock_within, open_private_read_write,
+    open_read_no_follow, path_names_file,
 };
 use crate::fs_read::read_capped;
 use crate::ledger::WORK_STATES_DIR;
@@ -30,7 +30,6 @@ const MAX_ENTRIES: usize = 256;
 const KEEP_SECS: u64 = 7 * SECONDS_PER_DAY;
 const KEEP_OPEN_SECS: u64 = 30 * SECONDS_PER_DAY;
 const LOCK_WAIT: Duration = Duration::from_millis(500);
-const LOCK_STEP: Duration = Duration::from_millis(5);
 const RUN_ID_BYTES: usize = 8;
 
 type Unsaved = BTreeMap<String, Option<Entry>>;
@@ -294,17 +293,8 @@ fn lock_folder(ledger_dir: &Path) -> std::io::Result<File> {
     let folder = folder(ledger_dir);
     create_private_dir(&folder)?;
     let file = open_private_read_write(&folder.join(LOCK_FILE))?;
-    let started = Instant::now();
-    loop {
-        match file.try_lock() {
-            Ok(()) => return Ok(file),
-            Err(TryLockError::Error(error)) => return Err(error),
-            Err(TryLockError::WouldBlock) if started.elapsed() >= LOCK_WAIT => {
-                return Err(std::io::ErrorKind::TimedOut.into());
-            }
-            Err(TryLockError::WouldBlock) => std::thread::sleep(LOCK_STEP),
-        }
-    }
+    lock_within(&file, LOCK_WAIT)?;
+    Ok(file)
 }
 
 fn move_aside(ledger_dir: &Path, damage: &str) -> Option<States> {

@@ -1,12 +1,15 @@
-use std::fs::{File, Metadata, OpenOptions};
+use std::fs::{File, Metadata, OpenOptions, TryLockError};
 use std::path::Path;
 use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
 #[cfg(unix)]
 use crate::error::file_label;
 use crate::error::{Error, Result};
 use crate::fs_read::read_capped_text;
 use crate::sync::lock;
+
+const LOCK_STEP: Duration = Duration::from_millis(5);
 
 /// Creates a folder and its missing parents, each open to its owner alone.
 #[doc(hidden)]
@@ -53,6 +56,21 @@ pub(crate) fn open_private_read_write(path: &Path) -> std::io::Result<File> {
     let mut options = OpenOptions::new();
     options.create(true).read(true).write(true).truncate(false);
     open_private(path, &mut options)
+}
+
+/// Takes the exclusive lock of a file, and fails with `TimedOut` when another process keeps it longer than `wait`.
+pub(crate) fn lock_within(file: &File, wait: Duration) -> std::io::Result<()> {
+    let started = Instant::now();
+    loop {
+        match file.try_lock() {
+            Ok(()) => return Ok(()),
+            Err(TryLockError::Error(error)) => return Err(error),
+            Err(TryLockError::WouldBlock) if started.elapsed() >= wait => {
+                return Err(std::io::ErrorKind::TimedOut.into());
+            }
+            Err(TryLockError::WouldBlock) => std::thread::sleep(LOCK_STEP),
+        }
+    }
 }
 
 pub(crate) fn open_read_no_follow(path: &Path) -> std::io::Result<File> {

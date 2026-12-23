@@ -70,7 +70,7 @@ expression: contract
         "default": null
       },
       "num": {
-        "description": "Number of results; a number below 10 is raised to 10, which costs the same.",
+        "description": "Number of results, at least 10. The web gives 10 a page: page brings more.",
         "type": [
           "integer",
           "null"

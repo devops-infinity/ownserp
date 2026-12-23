@@ -279,10 +279,7 @@ async fn a_search_answers_with_the_destination_links_by_default() {
         "POST",
         "/resolve",
         ResponseTemplate::new(200).set_body_json(json!({
-            "organic": [
-                {"title": "Apple", "link": "https://www.apple.com/", "position": 1},
-                {"title": "Wikipedia", "link": "https://en.wikipedia.org/wiki/Apple_Inc.", "position": 2}
-            ]
+            "organic": [{"link": "https://en.wikipedia.org/wiki/Apple_Inc."}]
         })),
     )
     .await;

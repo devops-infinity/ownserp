@@ -3,7 +3,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use url::Url;
 
 use super::passages::{keyword_hits, keywords, required_hits};
-use crate::projection::ResearchHit;
+use crate::projection::{ResearchHit, is_google_redirect};
 use crate::tools::args::ResearchAngle;
 
 const FUSION_RANK_OFFSET: f64 = 60.0;
@@ -156,6 +156,54 @@ fn haystack(hit: &ResearchHit) -> String {
 
 pub(crate) fn pick_pages(candidates: &[Candidate], budget: usize, per_host: usize) -> Vec<usize> {
     picks_after(candidates, &[], &BTreeSet::new(), budget, per_host)
+}
+
+/// The sources whose pages would be read if their Google redirect links were real addresses.
+pub(crate) fn redirects_to_read(
+    candidates: &[Candidate],
+    budget: usize,
+    per_host: usize,
+) -> Vec<usize> {
+    let is_redirect = |candidate: &Candidate| is_google_redirect(&candidate.hit.url);
+    let mut stand_ins = candidates.to_vec();
+    for (index, candidate) in stand_ins.iter_mut().enumerate() {
+        if is_redirect(candidate) {
+            candidate.hit.url = format!("https://{index}.invalid/");
+        }
+    }
+    let mut picked = pick_pages(&stand_ins, budget, per_host);
+    picked.retain(|index| candidates.get(*index).is_some_and(is_redirect));
+    picked
+}
+
+/// Gives each source its real address, and joins two that turn out to be the same page.
+pub(crate) fn with_addresses(
+    mut candidates: Vec<Candidate>,
+    addresses: Vec<(usize, String)>,
+) -> Vec<Candidate> {
+    for (index, address) in addresses {
+        if let Some(candidate) = candidates.get_mut(index) {
+            candidate.hit.url = address;
+        }
+    }
+    let mut kept: Vec<Candidate> = Vec::with_capacity(candidates.len());
+    for candidate in candidates {
+        let key = crate::urls::dedupe_key(&candidate.hit.url);
+        let known = kept
+            .iter_mut()
+            .find(|known| crate::urls::dedupe_key(&known.hit.url) == key);
+        let Some(known) = known else {
+            kept.push(candidate);
+            continue;
+        };
+        for angle in candidate.found_by {
+            if !known.found_by.contains(&angle) {
+                known.found_by.push(angle);
+            }
+        }
+        fill_gaps(&mut known.hit, &candidate.hit);
+    }
+    kept
 }
 
 // Replacement reads after failed ones: never a host that failed, never a page already picked.
@@ -366,5 +414,41 @@ mod tests {
         );
         assert!(replacement_picks(&candidates, &picked, &[0], 0, PAGES_PER_HOST).is_empty());
         assert!(replacement_picks(&candidates, &picked, &[], 3, PAGES_PER_HOST).is_empty());
+    }
+
+    #[test]
+    fn only_redirects_that_would_be_read_are_resolved_and_a_page_found_twice_is_one_source() {
+        let redirect = |name: &str| format!("https://www.google.com/goto?url={name}");
+        let candidates = merge(&[
+            (
+                ResearchAngle::Search,
+                vec![
+                    hit(&redirect("one"), "a"),
+                    hit("https://b.example/", "b"),
+                    hit(&redirect("two"), "c"),
+                    hit(&redirect("three"), "d"),
+                ],
+            ),
+            (ResearchAngle::News, vec![]),
+        ])
+        .candidates;
+        assert_eq!(redirects_to_read(&candidates, 3, 1), [0, 2]);
+        assert_eq!(redirects_to_read(&candidates, 1, 1), [0]);
+        assert!(redirects_to_read(&candidates, 0, 1).is_empty());
+        assert!(pick_pages(&candidates, 9, 1) == [1]);
+        let addresses = vec![
+            (0, "https://a.example/".to_owned()),
+            (2, "https://b.example/".to_owned()),
+        ];
+        let resolved = with_addresses(candidates, addresses);
+        let urls: Vec<&str> = resolved.iter().map(|one| one.hit.url.as_str()).collect();
+        assert_eq!(
+            urls,
+            [
+                "https://a.example/",
+                "https://b.example/",
+                &redirect("three")
+            ]
+        );
     }
 }

@@ -37,7 +37,7 @@ Over MCP, the body is the `structuredContent` of a result with `isError: true`. 
 - `ownserp.run_once_key_reused`: this `runOnceKey` was first sent with other arguments.
   - REST status: `422`.
   - Fix: send a fresh key for different work, or the original arguments to get the stored answer.
-- `ownserp.run_once_in_flight`: the first call with this `runOnceKey` is still running.
+- `ownserp.run_once_in_flight`: the first call with this `runOnceKey` has not answered yet, because it still runs or because its process ended.
   - REST status: `409`.
   - Fix: wait `retryAfterSecs`, then send the same call with the same key. It returns the first call's answer without paying again.
 - `ownserp.run_once_unknown`: the first call with this `runOnceKey` ended with no stored answer, and it may have been billed: the connection was lost, the deadline passed, the call was cancelled, Serper answered `502` or `504`, the answer could not be stored or its file is lost, or the process died. Nothing was sent for this repeat.
@@ -70,7 +70,7 @@ Over MCP, the body is the `structuredContent` of a result with `isError: true`. 
 - `ownserp.rate_limited`: Serper refused the call for its own rate limit.
   - REST status: `429`.
   - Fix: wait `retryAfterSecs` and send the call again. The wait is 60 seconds.
-- `ownserp.busy`: the server is full. It already runs 128 requests, a connection cap is reached, the caller holds its share of the request slots, the caller already runs 16 MCP tasks or holds the most finished tasks the server keeps for one caller, 128 calls with `runOnceKey` already run, or the run-once store (or the caller's share of it) is full of calls that still run or whose outcome is unknown. Nothing was sent or billed; resend after `retryAfterSecs`, with the same `runOnceKey` when the call had one.
+- `ownserp.busy`: the server is full. All 128 request slots, or the caller's share of them, stayed taken for as long as the call may take, a connection cap is reached, the caller already runs 16 MCP tasks or holds the most finished tasks the server keeps for one caller, 128 calls with `runOnceKey` already run, or the run-once store (or the caller's share of it) is full of calls that still run or whose outcome is unknown. Nothing was sent or billed; resend after `retryAfterSecs`, with the same `runOnceKey` when the call had one.
   - REST status: `503`.
   - Fix: wait `retryAfterSecs`, then send the request again.
 - `ownserp.update_rate_limited`: GitHub declined the release lookup of `ownserp update`, usually for its rate limit.

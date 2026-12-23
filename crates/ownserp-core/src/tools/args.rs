@@ -38,7 +38,7 @@ const QUERY: &str = "Search query, 1 to 2048 characters.";
 const COUNTRY: &str = "Two-letter country code the results come from; us when not set.";
 const LANGUAGE: &str = "Language code for the results, such as fil or pt-br; en when not set.";
 const RESULT_COUNT: &str =
-    "Number of results; a number below 10 is raised to 10, which costs the same.";
+    "Number of results, at least 10. The web gives 10 a page: page brings more.";
 const PAGE: &str = "Result page to return, starting at 1.";
 const TIME_WINDOW: &str = "Time window for the results; all lifts the server's default window.";
 const SUGGESTION_TIME_WINDOW: &str = "Send all for a live answer in place of a cached one; suggestions carry no date, so a time window does the same.";
@@ -426,7 +426,7 @@ pub(crate) struct ReviewsArgs {
     pub(crate) next_page_token: Option<String>,
     #[serde(default)]
     #[schemars(
-        description = "Review order, passed to Serper unchanged, such as newest.",
+        description = "Review order, passed to Serper unchanged, such as newest or lowestRating.",
         length(min = 1, max = MAX_IDENTIFIER_CHARS)
     )]
     pub(crate) sort_by: Option<String>,

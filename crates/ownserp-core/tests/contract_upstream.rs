@@ -318,7 +318,20 @@ async fn a_non_json_success_body_is_an_upstream_error() {
     assert_eq!(value.get("isError"), Some(&Value::Bool(true)));
     assert_eq!(error_code(&value), Some("ownserp.upstream_failed"));
     let message = error_message(&value);
-    assert!(message.contains("not JSON"), "message was: {message}");
+    assert_eq!(
+        message, "upstream returned 200: a body of 21 bytes that is not JSON",
+        "it is told once, and nothing of the body is repeated"
+    );
+    let body = &value["structuredContent"];
+    assert_eq!(body["mayBeBilled"], true, "{body}");
+    assert_eq!(body["isRetryable"], false, "{body}");
+    let ledger = std::fs::read_to_string(context.ledger().path()).expect("ledger");
+    assert!(
+        ledger.contains("\"credits_estimated\":1") && ledger.contains("\"credits_actual\":null"),
+        "it is booked at its price, because it may have been billed: {ledger}"
+    );
+    let requests = server.received_requests().await.expect("recording");
+    assert_eq!(requests.len(), 1, "a paid call is not sent again by itself");
 }
 
 #[tokio::test]

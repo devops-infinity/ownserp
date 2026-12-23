@@ -163,10 +163,22 @@ pub struct LedgerRow {
     pub(crate) caller: Option<String>,
     #[serde(default, skip_serializing_if = "is_zero")]
     pub(crate) carried_calls: u64,
+    // No part of the hash, so a build that does not know it still verifies the chain.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) settles: Option<Settles>,
     pub(crate) v: u64,
     /// Hash of the previous row, which links this row into the chain.
     pub prev: String,
     pub(crate) hash: String,
+}
+
+/// The credits that a row takes out of the claim its process had on disk, so a process that was killed before it could
+/// rewrite the claim never counts them twice.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct Settles {
+    pub(crate) owner: String,
+    pub(crate) claimed_at_ms: u64,
+    pub(crate) credits: u64,
 }
 
 const fn is_zero(value: &u64) -> bool {
@@ -550,6 +562,15 @@ impl fmt::Debug for Reservation {
 }
 
 impl Reservation {
+    /// The credits that this process's claim still holds for the call.
+    fn unsettled_credits(&self) -> u64 {
+        if self.hold.settled.load(Ordering::Acquire) {
+            0
+        } else {
+            u64::from(self.hold.credits)
+        }
+    }
+
     #[cfg(test)]
     pub(crate) fn disarm(&self) {
         self.hold.release();
@@ -714,6 +735,7 @@ impl Ledger {
                 Queued {
                     record,
                     observed_unix: unix_now(),
+                    settles: None,
                 },
                 reservation,
             )),

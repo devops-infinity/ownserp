@@ -1,5 +1,5 @@
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use rmcp::model::CallToolResult;
 use serde_json::{Map, Value};
@@ -7,12 +7,15 @@ use tokio_util::sync::CancellationToken;
 
 use super::ToolContext;
 use super::conditions::note_form;
+use super::links::resolve_links_in;
 use super::record::{
     Attempt, Payload, answer_clipped, append_call_or_log, append_failure, args_hash, cost_info,
     deliver, kept_or_recorded, measure, placeholder_cost, recorded, reported_credits,
     reserve_credits, shaped,
 };
-use super::search::{has_results, mark_links_as_ours, max_answer_age, rewritten_query};
+use super::search::{
+    has_results, is_one_page, mark_links_as_ours, max_answer_age, resolve_timeout, rewritten_query,
+};
 use super::search_shaping::project;
 use crate::cache::{CachedBody, cache_key};
 use crate::cost::Endpoint;
@@ -27,6 +30,7 @@ use crate::tools::args::{BatchArgs, MAX_BATCH_QUERIES, PresentedArgs};
 use crate::tools::specs::BATCH_TOOL;
 use crate::types::Preset;
 
+const LINKS_WAIT: Duration = Duration::from_secs(20);
 const NO_ENTRY: &str = "Serper returned no entry for this query, and it may still have been billed";
 
 pub(super) fn reject_oversized_queries(arguments: Option<&Map<String, Value>>) -> Result<()> {
@@ -48,6 +52,7 @@ pub(super) fn reject_oversized_queries(arguments: Option<&Map<String, Value>>) -
 pub(super) async fn batch(
     context: &ToolContext,
     mut args: BatchArgs,
+    deadline: Option<Instant>,
     cancellation: &CancellationToken,
 ) -> Result<CallToolResult> {
     let endpoint = args.kind.endpoint();
@@ -67,7 +72,7 @@ pub(super) async fn batch(
         .fold(0u32, |sum, query| sum.saturating_add(query.credits));
     let attempt = Attempt::new(BATCH_TOOL, endpoint.path(), &hashed, total);
     let mut reservation = None;
-    let raw = if sent.is_empty() {
+    let mut raw = if sent.is_empty() {
         Value::Array(Vec::new())
     } else {
         reservation = reserve_credits(context, total).await;
@@ -75,6 +80,21 @@ pub(super) async fn batch(
         let outcome = context.client.post(endpoint, &body, cancellation).await;
         recorded(context, &attempt, outcome).await?
     };
+    let answered_at = Instant::now();
+    let mut waiting: Vec<Option<Value>> = asked.iter().map(AskedQuery::waiting_answer).collect();
+    if context.settings.auto_resolve_links() {
+        let wait = resolve_timeout(context, deadline)
+            .map_or(Duration::ZERO, |timeout| timeout.min(LINKS_WAIT));
+        let mut open: Vec<&mut Value> = std::iter::once(&mut raw)
+            .chain(waiting.iter_mut().flatten())
+            .collect();
+        resolve_links_in(context, &mut open, wait, cancellation).await;
+    }
+    let kept: Vec<Option<(CachedBody, u64)>> = asked
+        .iter()
+        .zip(waiting)
+        .map(|(query, now)| query.kept_answer(context, now, answered_at))
+        .collect();
     let Some(responses) = raw.as_array() else {
         let error = Error::Upstream {
             status: 200,
@@ -94,7 +114,8 @@ pub(super) async fn batch(
     keep_answers(context, endpoint, &sent, responses, &answers);
     let cached: Vec<Option<BatchEntry>> = asked
         .iter()
-        .map(|query| cached_entry(query, endpoint, args.preset()))
+        .zip(&kept)
+        .map(|(query, kept)| cached_entry(query, kept.as_ref(), endpoint, args.preset()))
         .collect();
     let entries = batch_entries(responses, names, endpoint, args.preset());
     let mut entries = in_asked_places(entries, &answers, responses.len(), &cached, &places);
@@ -145,7 +166,14 @@ pub(super) async fn batch(
         .max()
         .filter(|_| sent.is_empty());
     let cost = cost_info(context, charged, oldest_age).estimated(is_estimate);
-    let extra = batch_extra_notes(responses, &shown_entries, endpoint, args.preset(), &cost);
+    let extra = batch_extra_notes(
+        &asked,
+        responses,
+        &shown_entries,
+        endpoint,
+        args.preset(),
+        &cost,
+    );
     deliver(
         payload,
         &cost,
@@ -219,6 +247,7 @@ fn listed(positions: &[usize]) -> String {
 
 /// What the entries of a batch do not say themselves.
 fn batch_extra_notes(
+    asked: &[AskedQuery],
     responses: &[Value],
     entries: &[BatchEntry],
     endpoint: Endpoint,
@@ -237,6 +266,7 @@ fn batch_extra_notes(
             "pass them to the resolve tool, which is free, to get their targets",
         ));
     }
+    notes.extend(one_page_note(asked, entries));
     let guessed: Vec<usize> = entries
         .iter()
         .enumerate()
@@ -285,6 +315,37 @@ fn batch_extra_notes(
         ));
     }
     notes
+}
+
+/// Names the queries that asked for more results than the one page that Google gave.
+fn one_page_note(asked: &[AskedQuery], entries: &[BatchEntry]) -> Option<Note> {
+    let cut: Vec<&str> = asked
+        .iter()
+        .filter(|query| {
+            let size = query.body.get("num").and_then(Value::as_u64);
+            let given = entries
+                .iter()
+                .find(|entry| entry.query.as_deref() == Some(query.name.as_str()))
+                .map_or(0, |entry| entry.results.len());
+            size.and_then(|size| usize::try_from(size).ok())
+                .is_some_and(|size| is_one_page(given, size))
+        })
+        .map(|query| query.name.as_str())
+        .collect();
+    let first = cut.first()?;
+    Some(Note::new(
+        note::NEXT_PAGE,
+        format!(
+            "{} asked for more results than the one page of about 10 that Google gave, such as {}",
+            text::counted(
+                u64::try_from(cut.len()).unwrap_or(u64::MAX),
+                "query",
+                "queries"
+            ),
+            text::clean(first, LABEL_CHARS)
+        ),
+        "send the query again without num and with page 2 for the next results; each page costs the price of one query",
+    ))
 }
 
 struct AskedQuery {
@@ -374,8 +435,47 @@ fn bodies_of<'a>(queries: impl Iterator<Item = &'a AskedQuery>) -> Value {
     Value::Array(queries.map(|query| query.body.clone()).collect())
 }
 
-fn cached_entry(query: &AskedQuery, endpoint: Endpoint, preset: Preset) -> Option<BatchEntry> {
-    let (answer, age) = query.cached.as_ref()?;
+impl AskedQuery {
+    /// The cached answer when some of its links are still Google redirects.
+    fn waiting_answer(&self) -> Option<Value> {
+        let (answer, _) = self.cached.as_ref()?;
+        projection::holds_goto_link(&answer.body).then(|| Value::clone(&answer.body))
+    }
+
+    /// The cached answer with the links that were resolved now, which later calls get too.
+    fn kept_answer(
+        &self,
+        context: &ToolContext,
+        now: Option<Value>,
+        answered_at: Instant,
+    ) -> Option<(CachedBody, u64)> {
+        let (cached, age) = self.cached.as_ref()?;
+        let changed = now.filter(|now| *cached.body != *now);
+        let (Some(now), Some(slot)) = (changed, &self.slot) else {
+            return self.cached.clone();
+        };
+        let Ok(bytes) = measure(&now) else {
+            return self.cached.clone();
+        };
+        let answer = CachedBody {
+            body: Arc::new(now),
+            bytes,
+        };
+        let age_now = Duration::from_secs(*age).saturating_add(answered_at.elapsed());
+        context
+            .cache
+            .put_aged(slot.key_for(&answer.body), answer.clone(), age_now);
+        Some((answer, *age))
+    }
+}
+
+fn cached_entry(
+    query: &AskedQuery,
+    kept: Option<&(CachedBody, u64)>,
+    endpoint: Endpoint,
+    preset: Preset,
+) -> Option<BatchEntry> {
+    let (answer, age) = kept?;
     let entry = batch_entry(&answer.body, endpoint, preset);
     Some(BatchEntry {
         query: entry.query.or_else(|| Some(query.name.clone())),

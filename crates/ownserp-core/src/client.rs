@@ -181,20 +181,8 @@ impl SerperClient {
         timeout: Duration,
         cancellation: &CancellationToken,
     ) -> Result<Value> {
-        let url = format!("{}{}", self.base_for(endpoint.host()), endpoint.path());
-        let bytes = serde_json::to_vec(body).map_err(|error| Error::Json {
-            context: "encoding the request body",
-            source: error,
-        })?;
         let answer = self
-            .send_with_retry(cancellation, false, |http, key| {
-                let request = http
-                    .post(&url)
-                    .timeout(timeout)
-                    .header(CONTENT_TYPE, "application/json")
-                    .body(bytes.clone());
-                with_key(request, key)
-            })
+            .post_unnoted(endpoint, body, timeout, cancellation)
             .await;
         // Serper answers 403 for a page it may not read too, so a local address says nothing about the key.
         let is_local_read = body
@@ -205,6 +193,30 @@ impl SerperClient {
             self.note_standing(endpoint, &answer);
         }
         answer
+    }
+
+    /// Sends a request whose failure costs the answer nothing that its notes do not say, so it is no problem of Serper.
+    pub(crate) async fn post_unnoted(
+        &self,
+        endpoint: Endpoint,
+        body: &Value,
+        timeout: Duration,
+        cancellation: &CancellationToken,
+    ) -> Result<Value> {
+        let url = format!("{}{}", self.base_for(endpoint.host()), endpoint.path());
+        let bytes = serde_json::to_vec(body).map_err(|error| Error::Json {
+            context: "encoding the request body",
+            source: error,
+        })?;
+        self.send_with_retry(cancellation, false, |http, key| {
+            let request = http
+                .post(&url)
+                .timeout(timeout)
+                .header(CONTENT_TYPE, "application/json")
+                .body(bytes.clone());
+            with_key(request, key)
+        })
+        .await
     }
 
     fn note_standing(&self, endpoint: Endpoint, answer: &Result<Value>) {
@@ -617,10 +629,7 @@ async fn read_response(response: Response, scrub: impl Fn(&str) -> String) -> Re
     if (200..300).contains(&code) {
         return serde_json::from_slice::<Value>(&bytes).map_err(|_| Error::Upstream {
             status: code,
-            message: format!(
-                "upstream returned {code} with a body of {} bytes that is not JSON",
-                bytes.len()
-            ),
+            message: format!("a body of {} bytes that is not JSON", bytes.len()),
         });
     }
     let body = serde_json::from_slice::<Value>(&bytes).unwrap_or_else(|_| json!({}));
@@ -630,7 +639,7 @@ async fn read_response(response: Response, scrub: impl Fn(&str) -> String) -> Re
         .unwrap_or_else(|| status_text(code));
     let cleaned = scrub(&text::sanitize(&scrub(raw)));
     let (message, _) = text::cap(&cleaned, MESSAGE_CHARS);
-    let is_exhausted = code == 400 && mentions_exhausted_credits(&message);
+    let is_exhausted = code == 402 || (code == 400 && mentions_exhausted_credits(&message));
     if is_exhausted {
         return Err(Error::CreditsExhausted { message });
     }

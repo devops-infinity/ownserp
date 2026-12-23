@@ -1,5 +1,3 @@
-use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use axum::body::Body;
@@ -13,48 +11,12 @@ use tracing::Instrument;
 use super::auth::{Caller, client_ip};
 use super::{
     HttpState, MAX_BODY_BYTES, SHUTDOWN_GRACE_SECS, full_path, is_uuid, mint_request_id, refusal,
-    release_slot, take_slot,
 };
 use crate::audit::CallIdentity;
 use crate::error::{Error, code};
 use crate::server::{BUSY_REMEDY, rest, rest_arguments};
-use crate::sync::lock;
 
 const MAX_LOGGED_CLIENT_ID_CHARS: usize = 128;
-
-pub(super) struct CallerGate {
-    held: Mutex<HashMap<String, usize>>,
-    per_caller: usize,
-}
-
-struct CallerHold {
-    gate: Arc<CallerGate>,
-    name: String,
-}
-
-impl CallerGate {
-    pub(super) fn new(max_concurrent_requests: usize) -> Self {
-        Self {
-            held: Mutex::new(HashMap::new()),
-            per_caller: max_concurrent_requests
-                .saturating_sub(max_concurrent_requests / 8)
-                .max(1),
-        }
-    }
-
-    fn try_enter(self: &Arc<Self>, name: &str) -> Option<CallerHold> {
-        take_slot(&mut lock(&self.held), name.to_owned(), self.per_caller).then(|| CallerHold {
-            gate: Arc::clone(self),
-            name: name.to_owned(),
-        })
-    }
-}
-
-impl Drop for CallerHold {
-    fn drop(&mut self) {
-        release_slot(&mut lock(&self.gate.held), &self.name);
-    }
-}
 
 #[derive(Debug, Clone)]
 struct RequestId(String);
@@ -108,23 +70,24 @@ async fn hold_slot(
     next: Next,
     instance: Option<&str>,
 ) -> Response {
-    let Ok(_permit) = state.gate.clone().try_acquire_owned() else {
+    let caller = request.extensions().get::<Caller>().map(Caller::name);
+    let most = match caller {
+        Some(_) if state.has_several_callers => state.queue.share(),
+        _ => usize::MAX,
+    };
+    let entered = state
+        .queue
+        .enter(
+            caller.unwrap_or_default(),
+            most,
+            state.longest_wait(&request),
+        )
+        .await;
+    let Some(_slot) = entered else {
         return busy(
-            "too many requests are already in flight on this server",
+            "every place for a running request stayed taken for as long as this call may take",
             instance,
         );
-    };
-    let _caller_hold = match (&state.caller_gate, request.extensions().get::<Caller>()) {
-        (Some(gate), Some(caller)) => match gate.try_enter(caller.name()) {
-            Some(hold) => Some(hold),
-            None => {
-                return busy(
-                    "this caller already holds its share of the running requests",
-                    instance,
-                );
-            }
-        },
-        _ => None,
     };
     let identity = CallIdentity::http()
         .with_caller(request.extensions().get::<Caller>().map(Caller::name))
@@ -344,12 +307,9 @@ mod tests {
                 .expect("response");
             assert_eq!(response.status(), StatusCode::OK, "{path}");
         }
-        let gated = router
-            .oneshot(get_with(rest::TOOLS_PATH, Some(ALPHA)))
-            .await
-            .expect("response");
-        assert_eq!(gated.status(), StatusCode::SERVICE_UNAVAILABLE);
-        assert_eq!(json_of(gated).await["code"], "ownserp.busy");
+        let gated = router.oneshot(get_with(rest::TOOLS_PATH, Some(ALPHA)));
+        let waited = tokio::time::timeout(Duration::from_millis(100), gated).await;
+        assert!(waited.is_err(), "it waits for a place, and is not refused");
     }
 
     const TWO_CALLERS: (&str, &str) = (
@@ -378,35 +338,49 @@ mod tests {
         };
         let ask = |token: &'static str| router.clone().oneshot(get_with("/v1/tools", Some(token)));
         let mut running: Vec<_> = (0..7).map(|query| slow(ALPHA, query)).collect();
-        wait_until(Duration::from_secs(5), || {
-            shared.gate.available_permits() == 1
-        })
-        .await;
-        let own = ask(ALPHA).await.expect("response");
-        assert_eq!(own.status(), StatusCode::SERVICE_UNAVAILABLE);
-        let own = json_of(own).await;
-        assert_eq!(own["code"], "ownserp.busy");
-        assert!(
-            own["detail"]
-                .as_str()
-                .is_some_and(|detail| detail.contains("this caller already holds")),
-            "{own}"
-        );
+        wait_until(Duration::from_secs(5), || shared.queue.running() == 7).await;
+        let own = tokio::spawn(ask(ALPHA));
+        wait_until(Duration::from_secs(5), || shared.queue.waiting() == 1).await;
         let other = ask(BETA).await.expect("response");
         assert_eq!(other.status(), StatusCode::OK);
+        assert!(!own.is_finished(), "alpha holds its share and waits");
         running.push(slow(BETA, 7));
-        wait_until(Duration::from_secs(5), || {
-            shared.gate.available_permits() == 0
-        })
-        .await;
-        let full = ask(BETA).await.expect("response");
-        assert_eq!(full.status(), StatusCode::SERVICE_UNAVAILABLE);
-        assert_eq!(json_of(full).await["code"], "ownserp.busy");
+        wait_until(Duration::from_secs(5), || shared.queue.running() == 8).await;
+        let metrics = ask_metrics(&router).await;
+        assert_eq!(metrics["waitingRequests"], 1);
+        let own = own.await.expect("task").expect("response");
+        assert_eq!(own.status(), StatusCode::OK, "it got its turn");
         for call in running {
             let response = call.await.expect("task").expect("response");
             assert_eq!(response.status(), StatusCode::OK);
         }
-        assert_eq!(shared.gate.available_permits(), 8);
+        assert!(shared.queue.is_idle());
+    }
+
+    async fn ask_metrics(router: &axum::Router) -> Value {
+        let response = router
+            .clone()
+            .oneshot(get_with("/metrics", Some(BETA)))
+            .await
+            .expect("response");
+        json_of(response).await
+    }
+
+    #[tokio::test]
+    async fn a_request_is_told_that_the_server_is_busy_once_its_time_is_over() {
+        let scratch = ScratchDir::new("gate-over");
+        let (handler, settings) =
+            handler_against(&scratch, &[KEY_ENV, TWO_CALLERS], "http://127.0.0.1:9");
+        let limit = Duration::from_millis(200);
+        let router = build_app(handler.with_deadline_cap(limit), &settings, Shared::new(0));
+        let started = std::time::Instant::now();
+        let refused = router
+            .oneshot(get_with("/v1/usage", Some(ALPHA)))
+            .await
+            .expect("response");
+        assert!(started.elapsed() >= limit);
+        assert_eq!(refused.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(json_of(refused).await["code"], "ownserp.busy");
     }
 
     #[tokio::test]
@@ -437,21 +411,6 @@ mod tests {
                 .is_some_and(|detail| detail.contains("larger than 1048576 bytes")),
             "{body}"
         );
-    }
-
-    #[test]
-    fn one_caller_holds_at_most_seven_eighths_of_the_slots() {
-        let gate = Arc::new(CallerGate::new(8));
-        let holds: Vec<CallerHold> = (0..7)
-            .map(|_| gate.try_enter("alpha").expect("hold"))
-            .collect();
-        assert!(gate.try_enter("alpha").is_none());
-        let other = gate.try_enter("beta").expect("another caller still enters");
-        drop(holds);
-        drop(other);
-        assert!(lock(&gate.held).is_empty());
-        assert!(gate.try_enter("alpha").is_some());
-        assert_eq!(CallerGate::new(MAX_CONCURRENT_REQUESTS).per_caller, 112);
     }
 
     #[tokio::test]

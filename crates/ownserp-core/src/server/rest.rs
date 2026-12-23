@@ -174,8 +174,12 @@ pub(super) fn status_for(code: &str) -> Option<(StatusCode, &'static str)> {
 }
 
 pub(super) fn takes_query(name: &str) -> bool {
-    specs::find(name)
-        .is_some_and(|spec| matches!(spec.kind, ToolKind::Locations | ToolKind::Resolve))
+    specs::find(name).is_some_and(|spec| {
+        matches!(
+            spec.kind,
+            ToolKind::Locations | ToolKind::Resolve | ToolKind::Usage
+        )
+    })
 }
 
 pub(super) fn reads_by_get(name: &str) -> bool {
@@ -845,7 +849,9 @@ mod tests {
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
     use super::super::http::BODY_DEADLINE_SECS;
-    use super::super::rest_arguments::{BODY_SIZE_REMEDY, BODY_TIMEOUT_REMEDY, JSON_BODY_REMEDY};
+    use super::super::rest_arguments::{
+        BODY_SIZE_REMEDY, BODY_TIMEOUT_REMEDY, JSON_BODY_REMEDY, UNREAD_PARAMETERS_HEADER,
+    };
     use super::super::rest_problem::{CODE_PREFIX, PROBLEM_CONTENT_TYPE, PROBLEM_TYPE_PREFIX};
     use super::*;
     use crate::scratch_dir::ScratchDir;
@@ -1166,6 +1172,60 @@ mod tests {
             .await
             .expect("response");
         assert_eq!(response.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn usage_over_get_asks_for_the_balance_and_a_parameter_nobody_reads_is_named() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/account"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(json!({"balance": 41, "rateLimit": 5})),
+            )
+            .mount(&server)
+            .await;
+        let Served { router, _scratch } = router_against("get-usage-live", &server.uri());
+        let ask = async |uri: &str| {
+            let response = router
+                .clone()
+                .oneshot(request("GET", uri, ""))
+                .await
+                .expect("response");
+            assert_eq!(response.status(), StatusCode::OK, "{uri}");
+            let unread = response
+                .headers()
+                .get(UNREAD_PARAMETERS_HEADER)
+                .map(|value| value.to_str().expect("text").to_owned());
+            let bytes = axum::body::to_bytes(response.into_body(), MAX_BODY_BYTES)
+                .await
+                .expect("body");
+            (unread, String::from_utf8_lossy(&bytes).into_owned())
+        };
+        let (unread, body) = ask("/v1/usage?live=true").await;
+        assert_eq!(unread, None);
+        assert!(body.contains("\"liveBalance\":41"), "{body}");
+        let (unread, body) = ask("/v1/usage?live=false&lvie=true").await;
+        assert_eq!(unread.as_deref(), Some("lvie"));
+        assert!(!body.contains("\"liveBalance\":41"), "{body}");
+        for uri in [
+            TOOLS_PATH,
+            "/v1/tools/search",
+            CAPABILITIES_PATH,
+            OPENAPI_PATH,
+            SKILL_PATH,
+            METRICS_PATH,
+            HEALTHZ_PATH,
+        ] {
+            let (unread, _) = ask(&format!("{uri}?fields=minimal&fields=x&%C3%A9=1")).await;
+            assert_eq!(unread.as_deref(), Some("fields, ?"), "{uri}");
+            assert_eq!(ask(uri).await.0, None, "{uri}");
+        }
+        let refused = router
+            .clone()
+            .oneshot(request("GET", "/v1/usage?live=maybe", ""))
+            .await
+            .expect("response");
+        assert_problem(refused, StatusCode::BAD_REQUEST, code::BAD_REQUEST).await;
     }
 
     #[tokio::test]

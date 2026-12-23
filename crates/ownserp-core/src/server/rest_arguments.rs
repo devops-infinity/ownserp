@@ -1,16 +1,21 @@
 use axum::body::Bytes;
 use axum::extract::{DefaultBodyLimit, FromRequest, Request};
 use axum::http::header::{ACCEPT_ENCODING, CONTENT_ENCODING, CONTENT_LENGTH, CONTENT_TYPE};
-use axum::http::{HeaderMap, HeaderValue, StatusCode};
+use axum::http::{HeaderMap, HeaderValue, Method, StatusCode};
+use axum::middleware::Next;
 use axum::response::Response;
 use rmcp::model::JsonObject;
 use serde_json::{Map, Value, json};
 
 use super::http::{BODY_DEADLINE_SECS, HttpState, MAX_BODY_BYTES};
-use super::rest::{schema_types, takes_query};
+use super::rest::{REST_PREFIX, schema_types, takes_query};
 use super::rest_problem::{problem_with_errors, refused_request};
 use crate::error::{Error, code};
+use crate::tools::specs::{self, ToolKind};
 
+pub(super) const UNREAD_PARAMETERS_HEADER: &str = "x-ownserp-ignored-parameters";
+const USAGE_PARAMETER: &str = "live";
+const MAX_NAMED_PARAMETERS: usize = 10;
 const BODY_REMEDY: &str = "Send the tool arguments as an uncompressed JSON object with Content-Type: application/json, or send no body to call a tool with no arguments.";
 pub(super) const JSON_BODY_REMEDY: &str = "Send the tool arguments as one complete JSON object, such as {\"q\": \"apple\"}, with Content-Type: application/json, or send no body to call a tool with no arguments.";
 pub(super) const QUERY_REMEDY: &str = "Fix the query parameter that errors names and send the request again; GET /v1/tools/{name} lists each parameter and its type.";
@@ -178,6 +183,56 @@ pub(super) async fn read_arguments(request: Request) -> Result<Map<String, Value
     }
 }
 
+/// Whether the GET route at this path does something with the query parameter, or refuses it by name.
+fn reads_parameter(path: &str, name: &str) -> bool {
+    let kind = path
+        .strip_prefix(REST_PREFIX)
+        .and_then(|rest| rest.strip_prefix('/'))
+        .and_then(specs::find)
+        .map(|spec| spec.kind);
+    match kind {
+        Some(ToolKind::Locations | ToolKind::Resolve) => true,
+        Some(ToolKind::Usage) => name == USAGE_PARAMETER,
+        _ => false,
+    }
+}
+
+fn unread_parameters(path: &str, query: &str) -> String {
+    let mut names: Vec<String> = Vec::new();
+    for (name, _) in url::form_urlencoded::parse(query.as_bytes()) {
+        if reads_parameter(path, &name) {
+            continue;
+        }
+        let label: String = crate::text::tool_label(&name)
+            .chars()
+            .map(|letter| if letter.is_ascii() { letter } else { '?' })
+            .collect();
+        if !label.is_empty() && !names.contains(&label) && names.len() < MAX_NAMED_PARAMETERS {
+            names.push(label);
+        }
+    }
+    names.join(", ")
+}
+
+/// Names each query parameter that a GET route does not read, so nobody takes its answer for a filtered one.
+pub(super) async fn name_unread_parameters(request: Request, next: Next) -> Response {
+    let unread = match request.uri().query() {
+        Some(query) if matches!(*request.method(), Method::GET | Method::HEAD) => {
+            unread_parameters(request.uri().path(), query)
+        }
+        _ => String::new(),
+    };
+    let mut response = next.run(request).await;
+    if !unread.is_empty()
+        && let Ok(names) = HeaderValue::from_str(&unread)
+    {
+        response
+            .headers_mut()
+            .insert(UNREAD_PARAMETERS_HEADER, names);
+    }
+    response
+}
+
 #[derive(Debug, PartialEq, Eq)]
 struct QueryError {
     message: String,
@@ -197,8 +252,12 @@ pub(super) fn query_arguments(
         .iter()
         .find(|known| known.name == tool)
         .map(|known| known.input_schema.as_ref());
+    let path = super::rest::rest_path(tool);
     query_object(schema, query.unwrap_or_default())
-        .map(Some)
+        .map(|mut arguments| {
+            arguments.retain(|name, _| reads_parameter(&path, name));
+            Some(arguments)
+        })
         .map_err(|error| Refusal::Query {
             message: error.message,
             parameter: error.parameter,
@@ -302,6 +361,18 @@ mod tests {
         let empty = query_object(schema("locations"), "").expect("empty");
         assert!(empty.is_empty());
         assert!(takes_query("locations") && takes_query("resolve"));
-        assert!(!takes_query("search") && !takes_query("usage"));
+        assert!(takes_query("usage") && !takes_query("search") && !takes_query("status"));
+        let usage = schema("usage").and_then(|schema| schema.get("properties"));
+        let names: Vec<&String> = usage
+            .and_then(Value::as_object)
+            .map(|properties| properties.keys().collect())
+            .unwrap_or_default();
+        assert_eq!(unread_parameters("/v1/status", "live=true&live=1"), "live");
+        assert_eq!(unread_parameters("/v1/locations", "q=a&bogus=1"), "");
+        assert_eq!(
+            names,
+            [USAGE_PARAMETER],
+            "GET /v1/usage takes what the tool takes"
+        );
     }
 }

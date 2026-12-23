@@ -259,6 +259,14 @@ FETCH
 	[ "$status" -ne 0 ]
 }
 
+@test "install-local asks Homebrew without a usage report, which would outlive a short check" {
+	fake_tool brew 'echo "report off: ${HOMEBREW_NO_ANALYTICS:-no}" >>"$CALL_LOG"
+exit 1'
+	run install_run --check --dir "$INSTALL"
+	[ "$status" -eq 0 ]
+	grep -qx 'report off: 1' "$CALL_LOG"
+}
+
 @test "install-local names every remaining step when Homebrew cannot remove its formula" {
 	FAKE_BREW_LIST_EXIT=0 FAKE_BREW_UNINSTALL_EXIT=1 run install_run --dir "$INSTALL"
 	[ "$status" -eq 1 ]

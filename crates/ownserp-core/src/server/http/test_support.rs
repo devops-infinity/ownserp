@@ -14,12 +14,12 @@ use secrecy::SecretString;
 use serde_json::Value;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
-use tokio::sync::Semaphore;
 
 use super::auth::{Credentials, FailedAuth, require_bearer};
 use super::gate::assign_request_id;
 use super::hosts::LiveHosts;
 use super::metrics::HttpMetrics;
+use super::request_queue::RequestQueue;
 use super::{
     Clock, HttpState, LogLimiter, MAX_CONCURRENT_REQUESTS, READINESS_LOG_SECS, Shared, build_app,
 };
@@ -138,8 +138,8 @@ pub(super) fn state_with(scratch: &ScratchDir, credentials: Credentials) -> Http
         http_metrics: Arc::new(HttpMetrics::default()),
         failed_auth: Arc::new(FailedAuth::default()),
         auth_log: Arc::default(),
-        gate: Arc::new(Semaphore::new(MAX_CONCURRENT_REQUESTS)),
-        caller_gate: None,
+        queue: Arc::new(RequestQueue::new(MAX_CONCURRENT_REQUESTS)),
+        has_several_callers: false,
         clock: Clock::system(),
         readiness_log: Arc::new(LogLimiter::new(Duration::from_secs(READINESS_LOG_SECS))),
         draining: Arc::new(AtomicBool::new(false)),

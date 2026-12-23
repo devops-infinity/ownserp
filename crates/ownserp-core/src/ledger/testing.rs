@@ -40,6 +40,7 @@ pub(crate) fn queue_waiting_row(ledger: &Ledger, waited_secs: u64) {
     ledger.inner.enqueue(Queued {
         record: record(),
         observed_unix: unix_now().saturating_sub(waited_secs),
+        settles: None,
     });
 }
 
@@ -139,6 +140,7 @@ pub(super) fn row_with(seq: u64, previous: &str, format_version: u64) -> LedgerR
         cache_hit: false,
         caller: None,
         carried_calls: 0,
+        settles: None,
         v: format_version,
         prev: previous.to_owned(),
         hash: String::new(),

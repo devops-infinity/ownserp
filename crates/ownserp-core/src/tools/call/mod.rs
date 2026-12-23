@@ -2,6 +2,7 @@ mod account;
 mod arguments;
 mod batch;
 mod conditions;
+mod links;
 mod pages;
 mod passed_numbers;
 mod record;
@@ -289,7 +290,7 @@ async fn dispatch(
         ToolKind::Scrape => pages::scrape(context, parse(arguments)?, cancellation).await,
         ToolKind::Locations => pages::locations(context, parse(arguments)?, cancellation).await,
         ToolKind::Resolve => pages::resolve(context, parse(arguments)?, cancellation).await,
-        ToolKind::Batch => batch::batch(context, parse(arguments)?, cancellation).await,
+        ToolKind::Batch => batch::batch(context, parse(arguments)?, deadline, cancellation).await,
         ToolKind::Research => {
             research::research(
                 context,
@@ -930,6 +931,150 @@ mod tests {
         server
     }
 
+    /// Answers like the resolver: each link it was asked for, or the address it knows for it.
+    fn resolver(known: &'static [(&'static str, &'static str)]) -> impl wiremock::Respond {
+        move |request: &wiremock::Request| {
+            let mut body: Value = serde_json::from_slice(&request.body).expect("json");
+            for entry in body["organic"].as_array_mut().expect("links") {
+                let address = known.iter().find(|(link, _)| entry["link"] == *link);
+                if let Some((_, address)) = address {
+                    entry["link"] = serde_json::json!(address);
+                }
+            }
+            wiremock::ResponseTemplate::new(200).set_body_json(body)
+        }
+    }
+
+    #[tokio::test]
+    async fn a_batch_resolves_all_its_links_side_by_side_and_names_what_is_left() {
+        const LINKS: [&str; 3] = [
+            "https://www.google.com/goto?url=a",
+            "https://www.google.com/goto?url=b",
+            "https://www.google.com/goto?url=c",
+        ];
+        let server = wiremock::MockServer::start().await;
+        let answer = |query: &str, links: &[&str]| {
+            let mut entry = organic_links(links);
+            entry["searchParameters"] = serde_json::json!({"q": query, "type": "search"});
+            entry["credits"] = serde_json::json!(1);
+            entry
+        };
+        wiremock::Mock::given(wiremock::matchers::path("/search"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!([
+                    answer("one", &LINKS[..2]),
+                    answer("two", &LINKS[2..])
+                ])),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        wiremock::Mock::given(wiremock::matchers::path("/resolve"))
+            .respond_with(resolver(&[
+                (LINKS[0], "https://a.example/"),
+                (LINKS[2], "https://c.example/"),
+            ]))
+            .up_to_n_times(3)
+            .mount(&server)
+            .await;
+        wiremock::Mock::given(wiremock::matchers::path("/resolve"))
+            .respond_with(resolver(&[(LINKS[1], "https://b.example/")]))
+            .mount(&server)
+            .await;
+        let (context, _scratch) = keyed_context("batch-links", &server.uri(), 60);
+        let ask = || {
+            let queries =
+                serde_json::json!({"kind": "search", "queries": [{"q": "one"}, {"q": "two"}]});
+            call_once(&context, "batch", queries)
+        };
+        let seen = |result: &CallToolResult| {
+            let body = result.structured_content.clone().expect("body");
+            let links: Vec<Value> = [
+                "/entries/0/results/0/link",
+                "/entries/0/results/1/link",
+                "/entries/1/results/0/link",
+            ]
+            .iter()
+            .map(|path| body.pointer(path).cloned().unwrap_or_default())
+            .collect();
+            let is_told = body["notes"].to_string().contains("links_unresolved");
+            (links, is_told, body["cost"]["credits"].clone())
+        };
+        assert_eq!(
+            seen(&ask().await),
+            (
+                vec![
+                    serde_json::json!("https://a.example/"),
+                    serde_json::json!(LINKS[1]),
+                    serde_json::json!("https://c.example/")
+                ],
+                true,
+                serde_json::json!(2)
+            )
+        );
+        for _ in 0..2 {
+            let (links, is_told, credits) = seen(&ask().await);
+            assert_eq!(links[1], "https://b.example/");
+            assert!(!is_told);
+            assert_eq!(credits, 0);
+        }
+        let requests = server.received_requests().await.expect("recording");
+        let resolves = requests
+            .iter()
+            .filter(|request| request.url.path() == "/resolve");
+        assert_eq!(
+            resolves.count(),
+            4,
+            "one for each link, then one for the open link"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_link_that_cannot_be_resolved_is_a_note_and_no_problem_of_serper() {
+        let server = redirect_upstream(429, &["https://a.example/"]).await;
+        let (context, _scratch) = keyed_context("resolve-429", &server.uri(), 0);
+        let result = call_once(&context, "search", serde_json::json!({"q": "rust"})).await;
+        let body = result.structured_content.expect("body");
+        assert_eq!(body["results"][0]["link"], REDIRECT);
+        assert!(
+            body["notes"].to_string().contains("links_unresolved"),
+            "{body}"
+        );
+        let recorded = crate::work_states::recorded_problems(context.settings.ledger_dir());
+        assert!(
+            recorded
+                .iter()
+                .all(|problem| problem.code != "serper.failing"),
+            "{recorded:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_batch_names_the_queries_that_asked_for_more_than_one_page() {
+        let server = wiremock::MockServer::start().await;
+        let page: Vec<String> = (0..10)
+            .map(|page| format!("https://{page}.example/"))
+            .collect();
+        let links: Vec<&str> = page.iter().map(String::as_str).collect();
+        let mut entry = organic_links(&links);
+        entry["searchParameters"] = serde_json::json!({"q": "wide", "num": 30});
+        wiremock::Mock::given(wiremock::matchers::path("/search"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!([entry])),
+            )
+            .mount(&server)
+            .await;
+        let (context, _scratch) = keyed_context("batch-num", &server.uri(), 0);
+        let queries = serde_json::json!({"kind": "search", "queries": [{"q": "wide", "num": 30}]});
+        let result = call_once(&context, "batch", queries).await;
+        let notes = result.structured_content.expect("body")["notes"].to_string();
+        assert!(
+            notes.contains("next_page") && notes.contains("such as wide"),
+            "{notes}"
+        );
+        assert!(notes.contains("with page 2"), "{notes}");
+    }
+
     async fn searches_sent_for_two_calls(label: &str, server: &wiremock::MockServer) -> usize {
         let (context, _scratch) = keyed_context(label, &server.uri(), 60);
         let arguments = same_words();
@@ -951,28 +1096,96 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn an_unresolved_result_is_not_cached() {
+    async fn a_repeat_is_never_paid_again_for_links_that_stayed_redirects() {
         let failed = redirect_upstream(500, &["https://a.example/"]).await;
         assert_eq!(
             searches_sent_for_two_calls("resolve-failed", &failed).await,
-            2
+            1
         );
         let unchanged = redirect_upstream(200, &[REDIRECT]).await;
         assert_eq!(
             searches_sent_for_two_calls("resolve-unchanged", &unchanged).await,
-            2
+            1
         );
         let partial = redirect_upstream(200, &["https://a.example/", REDIRECT]).await;
         assert_eq!(
             searches_sent_for_two_calls("resolve-partial", &partial).await,
-            2,
-            "an answer that still holds a redirect is not cached"
+            1
         );
         let resolved = redirect_upstream(200, &["https://a.example/"]).await;
         assert_eq!(
             searches_sent_for_two_calls("resolve-done", &resolved).await,
-            1,
-            "a resolved result is cached as before"
+            1
+        );
+    }
+
+    #[tokio::test]
+    async fn a_repeat_tries_the_waiting_links_again_for_free_and_a_batch_answer_serves_it() {
+        let server = wiremock::MockServer::start().await;
+        let resolve = |links: &[&str]| {
+            wiremock::Mock::given(wiremock::matchers::path("/resolve")).respond_with(
+                wiremock::ResponseTemplate::new(200).set_body_json(organic_links(links)),
+            )
+        };
+        let mut paid = organic_links(&[REDIRECT]);
+        paid["credits"] = serde_json::json!(1);
+        wiremock::Mock::given(wiremock::matchers::path("/search"))
+            .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(paid.clone()))
+            .mount(&server)
+            .await;
+        resolve(&[REDIRECT]).up_to_n_times(1).mount(&server).await;
+        resolve(&["https://a.example/"]).mount(&server).await;
+        let (context, _scratch) = keyed_context("resolve-again", &server.uri(), 60);
+        let link_and_credits = |result: &CallToolResult| {
+            let body = result.structured_content.as_ref().expect("body");
+            (
+                body["results"][0]["link"].clone(),
+                body["cost"]["credits"].clone(),
+            )
+        };
+        let ask = || call_once(&context, "search", serde_json::json!({"q": "rust"}));
+        assert_eq!(
+            link_and_credits(&ask().await),
+            (serde_json::json!(REDIRECT), serde_json::json!(1))
+        );
+        for _ in 0..2 {
+            assert_eq!(
+                link_and_credits(&ask().await),
+                (
+                    serde_json::json!("https://a.example/"),
+                    serde_json::json!(0)
+                )
+            );
+        }
+        let requests = server.received_requests().await.expect("recording");
+        let sent_to = |path: &str| {
+            requests
+                .iter()
+                .filter(|request| request.url.path() == path)
+                .count()
+        };
+        assert_eq!((sent_to("/search"), sent_to("/resolve")), (1, 2));
+
+        let after_batch = wiremock::MockServer::start().await;
+        let mut entry = paid;
+        entry["searchParameters"] = serde_json::json!({"q": "rust", "type": "search"});
+        wiremock::Mock::given(wiremock::matchers::path("/search"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!([entry])),
+            )
+            .mount(&after_batch)
+            .await;
+        resolve(&["https://a.example/"]).mount(&after_batch).await;
+        let (context, _scratch) = keyed_context("resolve-after-batch", &after_batch.uri(), 60);
+        let batch = serde_json::json!({"kind": "search", "queries": [{"q": "rust"}]});
+        let _ = call_once(&context, "batch", batch).await;
+        let single = call_once(&context, "search", serde_json::json!({"q": "rust"})).await;
+        assert_eq!(
+            link_and_credits(&single),
+            (
+                serde_json::json!("https://a.example/"),
+                serde_json::json!(0)
+            )
         );
     }
 

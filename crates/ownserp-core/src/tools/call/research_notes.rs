@@ -55,6 +55,23 @@ pub(super) fn run_notes(
             told.next_step.clone(),
         )
     }));
+    if !run.unresolved.is_empty() {
+        let mut message = format!(
+            "still a Google redirect link: {}",
+            source_names(run.unresolved.iter().copied())
+        );
+        if !run.unread_redirects.is_empty() {
+            message.push_str(&format!(
+                "; research would have read {}",
+                source_names(run.unread_redirects.iter().copied())
+            ));
+        }
+        notes.push(Note::new(
+            note::LINKS_UNRESOLVED,
+            message,
+            "pass the links to resolve, which is free, then call scrape on the address you need",
+        ));
+    }
     if !run.cut_reads.is_empty() {
         notes.push(Note::new(
             note::SOURCE_CUT,

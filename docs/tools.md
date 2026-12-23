@@ -24,6 +24,7 @@ OwnSERP has 19 tools. Each one is defined once, in `SPECS` in `crates/ownserp-co
 - `search`: Google web results with the knowledge graph, answer box, people also ask, and related searches.
   - Price: 1 credit.
   - Arguments: `q` (required, up to 2048 characters), `gl`, `hl`, `num` (1 to 100), `page`, `tbs`, `location`, `autocorrect`, `resolveLinks`, and the query-shaping arguments.
+  - Google gives web results 10 a page, also when `num` asks for more: a search with `num` 30 returned 10. The answer then says so in a `next_page` note. For more results, leave `num` out and send `page` 2, 3, and so on, each at the price of one search.
 - `images`: image results with size, source, and thumbnail.
   - Price: 1 credit, or 2 when `num` is above 10.
   - Arguments: the same as `search`.
@@ -51,6 +52,7 @@ OwnSERP has 19 tools. Each one is defined once, in `SPECS` in `crates/ownserp-co
   - Arguments: exactly one of `cid`, `fid`, or `placeId`, plus `gl`, `hl`, `nextPageToken`, `sortBy`, `topicId`, and `num`.
 - `lens`: reverse image search for a public image.
   - Price: 3 credits. Arguments: `url`, `gl`, and `hl`.
+  - An answer holds up to 60 matches. `standard` leaves out the thumbnail when the address of the image is there, `minimal` keeps the title, the page, and its source, and `full` keeps everything.
   - A `url` on a local address or name is sent like any other. Serper reads from the internet, so such a read normally fails there. The `remedy` or the note of the answer then says so and names `ownsearch fetch URL`, which reads it from your own machine. `scrape`, and the page reads of `research`, do the same. The call is booked like every other failed or empty one.
 - `scrape`: the readable content of one public page as Markdown, and as text when it differs.
   - Price: 2, 6, or 10 credits by page difficulty. The answer reports the actual figure.
@@ -118,8 +120,8 @@ An answer is capped at 256 KiB. Every string from Serper is untrusted data, and 
 - `answer_clipped`: the answer was cut to fit the size cap. Ask for less.
 - `fields_shortened`: long text was shortened under `minimal` or `standard`. Send `fields: full` to see it whole.
 - `input_adjusted`: an argument was changed before the call, such as a `num` below 10 raised to 10.
-- `links_unresolved`: some links are still Google redirects. Pass them to `resolve`.
-- `next_page`: more results may follow. The next step names the `page` to send and its price.
+- `links_unresolved`: some links are still Google redirects. Pass them to `resolve`, which is free. In `research` the note names the sources, and which of them it would have read.
+- `next_page`: more results may follow, or fewer came than `num` asked for because Google gave one page. The next step names the `page` to send and its price.
 - `page_text_cut`: the `scrape` text stops at `nextOffset`.
 - `page_empty`: `scrape` got no readable text from the page.
 - `page_blocked`: the page looks like a bot check, a login page, or an error page. Do not use it as a source.
@@ -148,7 +150,7 @@ An answer is capped at 256 KiB. Every string from Serper is untrusted data, and 
 - `research_stopped`: `research` stopped early for lack of time, and returns what it gathered.
 - `angle_failed`: a `research` search angle failed. The other angles are kept.
 - `angle_empty`: a `research` search angle returned no result.
-- `angle_note`: what one search of `research` said about its own results, such as links that were not resolved, a date window, or an answer from the cache.
+- `angle_note`: what one search of `research` said about its own results, such as a date window or an answer from the cache.
 - `read_failed`: some `research` page reads failed, or came back empty or as a bot check. The note names each source with its cause, and none of them counts as read.
 - `source_cut`: `research` read only the first 40,000 characters of a page.
 - `pages_backfilled`: page reads failed, so `research` read replacement pages from other hosts.

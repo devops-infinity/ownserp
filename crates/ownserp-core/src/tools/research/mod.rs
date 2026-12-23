@@ -11,7 +11,10 @@ use sha2::{Digest, Sha256};
 
 pub(crate) use dates::page_day;
 pub(crate) use passages::{WordOverlap, rank_passages};
-pub(crate) use sources::{Candidate, keep_related, merge, pick_pages, replacement_picks};
+pub(crate) use sources::{
+    Candidate, keep_related, merge, pick_pages, redirects_to_read, replacement_picks,
+    with_addresses,
+};
 pub(crate) use verdict::{NextCallInputs, assess, dead_end_note, next_calls, plan_call};
 
 use crate::cost::{Endpoint, research_credits};
@@ -90,6 +93,10 @@ impl ResearchRequest {
     }
 
     // Named sites lift the per-host cap, so a run within one site can read enough of it.
+    pub(crate) fn redirects_to_read(&self, kept: &[Candidate]) -> Vec<usize> {
+        redirects_to_read(kept, usize::from(self.max_pages), self.pages_per_host())
+    }
+
     pub(crate) fn pages_per_host(&self) -> usize {
         if self.named_origins > 0 {
             usize::from(self.max_pages).max(sources::PAGES_PER_HOST)

@@ -2,10 +2,11 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use rmcp::model::CallToolResult;
-use serde_json::{Map, Value};
+use serde_json::{Map, Value, json};
 use tokio_util::sync::CancellationToken;
 
 use super::ToolContext;
+use super::links::{SHORT_RESOLVE_WAIT, resolve_links_in};
 use super::pages::scrape;
 use super::record::{Payload, cost_info, deliver, placeholder_cost, shaped};
 use super::research_notes::{research_line, run_notes, with_clip_note};
@@ -103,11 +104,10 @@ struct Deadlines {
 }
 
 /// What a search says that changes how far its results can be trusted.
-const ANGLE_NOTE_CODES: [&str; 7] = [
+const ANGLE_NOTE_CODES: [&str; 6] = [
     note::DATE_FILTERED,
     note::DATES_UNCHECKED,
     note::DEFAULT_WINDOW,
-    note::LINKS_UNRESOLVED,
     note::QUERY_REWRITTEN,
     note::ROWS_INCOMPLETE,
     note::UNKNOWN_FORM,
@@ -153,6 +153,8 @@ pub(super) struct Run {
     pub(super) angle_notes: Vec<AngleNote>,
     pub(super) failed_reads: Vec<(usize, String)>,
     pub(super) cut_reads: Vec<usize>,
+    pub(super) unresolved: Vec<usize>,
+    pub(super) unread_redirects: Vec<usize>,
     pub(super) passages_fallback: Option<Fallback>,
     pub(super) unanswered: usize,
     pub(super) replacement_reads: Option<(usize, usize)>,
@@ -204,6 +206,16 @@ impl Run {
                 }),
             }
         }
+    }
+
+    fn note_redirects(&mut self, request: &ResearchRequest, kept: &[Candidate]) {
+        self.unread_redirects = request.redirects_to_read(kept);
+        self.unresolved = (0..kept.len())
+            .filter(|index| {
+                kept.get(*index)
+                    .is_some_and(|source| projection::is_google_redirect(&source.hit.url))
+            })
+            .collect();
     }
 
     fn absorb(&mut self, error: Error, estimate: u32) -> Absorbed {
@@ -305,12 +317,16 @@ pub(super) async fn research(
         return Err(error);
     }
     let merged = research::merge(&found);
-    let distinct_sources = merged.candidates.len();
-    let (kept, filtered_out) = research::keep_related(
+    let mut distinct_sources = merged.candidates.len();
+    let (mut kept, filtered_out) = research::keep_related(
         &request.question,
         merged.candidates,
         usize::from(request.max_sources),
     );
+    let found_before = kept.len();
+    kept = resolve_links_to_read(context, &request, kept, deadlines, cancellation).await;
+    distinct_sources = distinct_sources.saturating_sub(found_before.saturating_sub(kept.len()));
+    run.note_redirects(&request, &kept);
     let pages = PageRun {
         context,
         request: &request,
@@ -403,6 +419,43 @@ async fn run_searches(
         }
     }
     Ok(found)
+}
+
+/// Asks the free resolver once more for the links that are about to be read, because it often has them by now.
+async fn resolve_links_to_read(
+    context: &ToolContext,
+    request: &ResearchRequest,
+    kept: Vec<Candidate>,
+    deadlines: Deadlines,
+    cancellation: &CancellationToken,
+) -> Vec<Candidate> {
+    let wanted = request.redirects_to_read(&kept);
+    let wait = deadlines
+        .run
+        .or(deadlines.call)
+        .map_or(SHORT_RESOLVE_WAIT, |deadline| {
+            time_left(deadline).min(SHORT_RESOLVE_WAIT)
+        });
+    if wanted.is_empty() || wait.is_zero() || !context.settings.auto_resolve_links() {
+        return kept;
+    }
+    let mut links = Value::Array(
+        wanted
+            .iter()
+            .filter_map(|index| kept.get(*index))
+            .map(|candidate| json!({"link": candidate.hit.url}))
+            .collect(),
+    );
+    resolve_links_in(context, &mut [&mut links], wait, cancellation).await;
+    let addresses = wanted
+        .into_iter()
+        .enumerate()
+        .filter_map(|(position, index)| {
+            let link = links.get(position)?.get("link")?;
+            Some((index, link.as_str()?.to_owned()))
+        })
+        .collect();
+    research::with_addresses(kept, addresses)
 }
 
 struct PageRun<'a> {
@@ -727,7 +780,6 @@ fn answer_plan(
 
 #[cfg(test)]
 mod tests {
-    use serde_json::json;
     use wiremock::matchers::{method, path};
     use wiremock::{Mock, MockServer, Request, ResponseTemplate};
 
@@ -964,6 +1016,75 @@ mod tests {
                 "; passages were picked by word match: the passage model is not installed: run ownserp passage-model sync"
             ),
             "{text}"
+        );
+    }
+
+    const REDIRECTS: [&str; 2] = [
+        "https://www.google.com/goto?url=one",
+        "https://www.google.com/goto?url=two",
+    ];
+
+    async fn research_on_redirects(label: &str, second_answer: Value) -> (Value, MockServer) {
+        let results = organic_on(&[
+            REDIRECTS[0],
+            REDIRECTS[1],
+            "https://gamma.example/attention",
+        ]);
+        let server = upstream_with(200, results, scraped).await;
+        // The search asks once for each of the two links and gets no address.
+        for (answer, times) in [(json!({"organic": []}), 2), (second_answer, 9)] {
+            Mock::given(method("POST"))
+                .and(path("/resolve"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(answer))
+                .up_to_n_times(times)
+                .mount(&server)
+                .await;
+        }
+        let (context, _scratch) = tool_context(label, &server.uri(), "");
+        let arguments = json!({"question": QUESTION, "effort": "quick", "maxPages": 1});
+        let value = run_research(&context, arguments).await;
+        (value["structuredContent"].clone(), server)
+    }
+
+    #[tokio::test]
+    async fn research_asks_once_more_for_the_link_it_is_about_to_read_and_reads_it() {
+        let answer = json!({"organic": [{"link": "https://best.example/attention"}]});
+        let (body, server) = research_on_redirects("research-redirect", answer).await;
+        assert_eq!(body["sources"][0]["url"], "https://best.example/attention");
+        assert_eq!(body["sources"][0]["page"], "read", "{body}");
+        assert_eq!(body["sources"][1]["url"], REDIRECTS[1]);
+        let requests = server.received_requests().await.expect("recording");
+        let asked: Vec<Value> = requests
+            .iter()
+            .filter(|request| request.url.path() == "/resolve")
+            .map(|request| serde_json::from_slice(&request.body).expect("json"))
+            .collect();
+        assert_eq!(asked.len(), 3);
+        assert_eq!(asked[2], json!({"organic": [{"link": REDIRECTS[0]}]}));
+        let note = body["notes"]
+            .as_array()
+            .and_then(|notes| notes.iter().find(|note| note["code"] == "links_unresolved"))
+            .expect("the other link is told");
+        assert_eq!(note["message"], "still a Google redirect link: S2");
+    }
+
+    #[tokio::test]
+    async fn a_link_that_stays_a_redirect_is_named_and_another_page_is_read() {
+        let answer = json!({"organic": [{"link": REDIRECTS[0]}]});
+        let (body, _server) = research_on_redirects("research-redirect-stays", answer).await;
+        assert_eq!(body["sources"][0]["page"], "notRead", "{body}");
+        assert_eq!(body["sources"][2]["page"], "read", "{body}");
+        assert!(
+            body["notes"]
+                .to_string()
+                .contains("still a Google redirect link: S1 and S2; research would have read S1"),
+            "{body}"
+        );
+        assert!(
+            body["nextCalls"]
+                .as_array()
+                .is_some_and(|calls| calls.iter().any(|call| call["tool"] == "resolve")),
+            "{body}"
         );
     }
 
