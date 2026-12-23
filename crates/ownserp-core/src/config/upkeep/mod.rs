@@ -8,6 +8,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use sha2::{Digest, Sha256};
 
 use self::edit::{Edited, OldDefault, Reading, Table};
@@ -122,11 +123,16 @@ impl Upkeep<'_> {
 
     /// The looks so far; None is a list that a newer version wrote.
     fn looks(self) -> Option<Looks> {
-        let looks: Looks = std::fs::read(self.state_dir.join(LOOKS_FILE))
+        let found: Value = std::fs::read(self.state_dir.join(LOOKS_FILE))
             .ok()
             .and_then(|bytes| serde_json::from_slice(&bytes).ok())
             .unwrap_or_default();
-        (looks.v <= LOOKS_FORMAT).then_some(looks)
+        // The format is read first, because a newer one may hold its files in another shape.
+        let format = found.get("v").and_then(Value::as_u64);
+        if format.is_some_and(|format| format > LOOKS_FORMAT) {
+            return None;
+        }
+        Some(serde_json::from_value(found).unwrap_or_default())
     }
 
     fn has_work(self, looks: &Looks, key: &str, now: u64) -> bool {

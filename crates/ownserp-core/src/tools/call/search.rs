@@ -7,7 +7,7 @@ use tokio_util::sync::CancellationToken;
 
 use super::ToolContext;
 use super::conditions::{form_notes, note_form};
-use super::links::{SHORT_RESOLVE_WAIT, resolve_links_in};
+use super::links::{ANSWER_WAIT, resolve_links_in, unresolved_note};
 use super::record::{
     Attempt, Payload, answer_clipped, append_call_or_log, args_hash, cost_info, deliver,
     kept_or_recorded, measure, recorded, reported_credits, reserve_credits, shaped,
@@ -421,7 +421,7 @@ struct SummaryInputs {
     is_unreadable: bool,
     is_joined: bool,
     is_over_budget: bool,
-    has_unresolved_links: bool,
+    is_resolving_links: bool,
 }
 
 async fn search_and_record(
@@ -485,8 +485,7 @@ async fn search_and_record(
         is_unreadable: form.fault.is_some(),
         is_joined: fetched.is_joined,
         is_over_budget: whole_bytes.saturating_add(measure(&shaped(&cost)?)?) > MAX_RESULT_BYTES,
-        has_unresolved_links: plan.links == LinkPolicy::Resolve
-            && projection::holds_goto_link(&fetched.raw),
+        is_resolving_links: plan.links == LinkPolicy::Resolve,
     };
     let mut extra = form_notes(plan.endpoint.tool_name(), &form);
     extra.extend(rewritten_note(&fetched.raw));
@@ -543,7 +542,7 @@ async fn fetch_or_join(
     cancellation: &CancellationToken,
 ) -> Result<Fetched> {
     let is_cacheable = plan.cache == CachePolicy::Use;
-    let key = cache_key(attempt.tool, attempt.args_hash);
+    let key = answer_key(context, plan.endpoint, &plan.body)?;
     let max_answer_age = max_answer_age(plan.default_window.as_deref());
     if is_cacheable && let Some((answer, age)) = context.cache.get_within(&key, max_answer_age) {
         return Ok(Fetched::shared(answer, age));
@@ -558,20 +557,13 @@ async fn fetch_or_join(
         lead.finish(&answer);
         return Ok(Fetched::shared(answer, age));
     }
-    let redirect_key = redirect_key(context, plan, attempt.tool)?;
+    let redirect_key = redirect_key(context, plan)?;
     if let Some(redirect_key) = &redirect_key
         && let Some((answer, age)) = context.cache.get_within(redirect_key, max_answer_age)
     {
         let found_at = Instant::now();
         let mut raw = Value::clone(&answer.body);
-        let is_settled = resolve_in_place(
-            context,
-            &mut raw,
-            SHORT_RESOLVE_WAIT,
-            plan.deadline,
-            cancellation,
-        )
-        .await;
+        let is_settled = resolve_in_place(context, &mut raw, plan.deadline, cancellation).await;
         let answer = CachedBody {
             bytes: measure(&raw)?,
             body: Arc::new(raw),
@@ -591,14 +583,7 @@ async fn fetch_or_join(
         .await;
     let mut raw = recorded(context, attempt, outcome).await?;
     let is_settled = plan.links == LinkPolicy::Keep
-        || resolve_in_place(
-            context,
-            &mut raw,
-            Duration::MAX,
-            plan.deadline,
-            cancellation,
-        )
-        .await;
+        || resolve_in_place(context, &mut raw, plan.deadline, cancellation).await;
     let paid = attempt.success(reported_credits(&raw), 0);
     let bytes = kept_or_recorded(context, paid, &mut reservation, measure(&raw)).await?;
     let answer = CachedBody {
@@ -620,7 +605,7 @@ async fn fetch_or_join(
 }
 
 /// Where a paid answer waits while some of its links are still Google redirects, which is also where a batch keeps it.
-fn redirect_key(context: &ToolContext, plan: &SearchPlan, tool: &str) -> Result<Option<String>> {
+fn redirect_key(context: &ToolContext, plan: &SearchPlan) -> Result<Option<String>> {
     if plan.cache == CachePolicy::Bypass || plan.links == LinkPolicy::Keep {
         return Ok(None);
     }
@@ -628,7 +613,42 @@ fn redirect_key(context: &ToolContext, plan: &SearchPlan, tool: &str) -> Result<
     if let Some(object) = body.as_object_mut() {
         object.remove("resolveLinks");
     }
-    Ok(Some(cache_key(tool, &args_hash(context, &body)?)))
+    answer_key(context, plan.endpoint, &body).map(Some)
+}
+
+/// Where the cache holds the answer of a request, the same for every way to write the same request.
+pub(super) fn answer_key(
+    context: &ToolContext,
+    endpoint: Endpoint,
+    body: &Value,
+) -> Result<String> {
+    let mut asked = body.clone();
+    if let Some(words) = body.get("q").and_then(Value::as_str)
+        && let Some(object) = asked.as_object_mut()
+    {
+        let words: Vec<&str> = words.split_whitespace().collect();
+        object.insert("q".to_owned(), Value::String(words.join(" ")));
+        if brings_one_page(endpoint, body) {
+            object.remove("num");
+        }
+    }
+    Ok(cache_key(
+        endpoint.tool_name(),
+        &args_hash(context, &asked)?,
+    ))
+}
+
+/// Whether Google answers with its usual page of 10 whatever `num` is: always for the first page of a web search, and
+/// for the other lists when `num` is 10.
+fn brings_one_page(endpoint: Endpoint, body: &Value) -> bool {
+    let num = body.get("num").and_then(Value::as_u64);
+    match endpoint {
+        Endpoint::Search => body.get("page").is_none(),
+        Endpoint::News | Endpoint::Images | Endpoint::Videos | Endpoint::Scholar => {
+            num == Some(u64::from(DEFAULT_RESULT_COUNT))
+        }
+        _ => false,
+    }
 }
 
 async fn project_or_record_failure(
@@ -683,12 +703,8 @@ fn search_notes(delivered: &Value, inputs: &SummaryInputs) -> Vec<Note> {
             )
         });
     }
-    if inputs.has_unresolved_links {
-        notes.push(Note::new(
-            note::LINKS_UNRESOLVED,
-            "some links are still Google redirects",
-            "pass them to the resolve tool to get their targets",
-        ));
+    if inputs.is_resolving_links {
+        notes.extend(unresolved_note(delivered));
     }
     notes
 }
@@ -737,7 +753,6 @@ fn summary_line(delivered: &Value, inputs: &SummaryInputs, notes: &[Note]) -> St
 async fn resolve_in_place(
     context: &ToolContext,
     raw: &mut Value,
-    longest_wait: Duration,
     deadline: Option<Instant>,
     cancellation: &CancellationToken,
 ) -> bool {
@@ -748,7 +763,13 @@ async fn resolve_in_place(
         tracing::warn!("no time was left in the call deadline to resolve the redirect links");
         return false;
     };
-    resolve_links_in(context, &mut [raw], timeout.min(longest_wait), cancellation).await;
+    resolve_links_in(
+        context,
+        &mut [raw],
+        ANSWER_WAIT.within(timeout),
+        cancellation,
+    )
+    .await;
     !projection::holds_goto_link(raw)
 }
 
@@ -784,7 +805,7 @@ mod tests {
     const CLIPPED_NOTE: &str = "; clipped to fit the response budget: lower num, narrow the query, or use fields=minimal to see the rest";
     const SHORTENED_NOTE: &str =
         "; long text or related lists are shortened: use fields=full to see them whole";
-    const UNRESOLVED_NOTE: &str = "; some links are still Google redirects: pass them to the resolve tool to get their targets";
+    const UNRESOLVED_NOTE: &str = "; 1 link is still a Google redirect, because";
 
     #[test]
     fn a_default_window_of_an_hour_caps_the_age_of_a_cached_answer() {
@@ -915,9 +936,12 @@ mod tests {
             is_unreadable: false,
             is_joined: false,
             is_over_budget: true,
-            has_unresolved_links: true,
+            is_resolving_links: true,
         };
-        let delivered = serde_json::json!({"truncated": true});
+        let delivered = serde_json::json!({
+            "results": [{"link": "https://www.google.com/goto?url=a"}],
+            "truncated": true
+        });
         let notes = search_notes(&delivered, &inputs);
         let codes: Vec<&str> = notes.iter().map(|note| note.code.as_str()).collect();
         assert_eq!(codes, ["answer_clipped", "links_unresolved"]);
@@ -959,7 +983,7 @@ mod tests {
                 is_unreadable: false,
                 is_joined: false,
                 is_over_budget: false,
-                has_unresolved_links: false,
+                is_resolving_links: false,
             };
             render_search(&serde_json::json!({}), &inputs)
         };
@@ -997,7 +1021,7 @@ mod tests {
             is_unreadable: false,
             is_joined: false,
             is_over_budget: false,
-            has_unresolved_links: false,
+            is_resolving_links: false,
         };
         let line = render_search(&serde_json::json!({"truncated": true}), &inputs);
         assert!(line.contains(SHORTENED_NOTE), "{line}");
@@ -1040,9 +1064,12 @@ mod tests {
             is_unreadable: false,
             is_joined: false,
             is_over_budget: true,
-            has_unresolved_links: true,
+            is_resolving_links: true,
         };
-        let delivered = serde_json::json!({"results": [{"title": "kept"}], "truncated": true});
+        let delivered = serde_json::json!({
+            "results": [{"title": "kept", "link": "https://www.google.com/goto?url=a"}],
+            "truncated": true
+        });
         let line = render_search(&delivered, &inputs);
         assert!(line.contains("kept"), "{line}");
         assert!(line.contains(CLIPPED_NOTE), "{line}");

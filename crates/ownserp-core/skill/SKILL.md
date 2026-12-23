@@ -29,9 +29,9 @@ Google results and page text through Serper.dev. The goal is a correct, cited an
 - MCP: `mcp__ownserp__search` with `{"q": "tokio select", "sites": ["docs.rs"]}`. Read `structuredContent`.
 - REST: `POST /v1/search` with `Authorization: Bearer TOKEN` and the same JSON.
 - Shell: `ownserp search --args '{"q": "tokio select"}'`. `ownserp tools --json` lists every schema, and `GET /v1/tools/search` returns one.
-- Searches: `sites`, `exactPhrases`, `gl`, `publishedAfter`, and `fields` `minimal` for short answers without sellers, sources, and citation counts. Web results cover the last year (`tbs` `all` lifts that) and come 10 a `page`.
+- Searches: `sites`, `exactPhrases`, `gl`, `publishedAfter`, and `fields` `minimal` for short answers without snippets, sellers, and citation counts. Web results cover the last year (`tbs` `all` lifts that) and come 10 a `page`.
 - A running server repeats an answer free for 6 hours by default, also with other `fields` and in `batch`. Any `tbs` and every shell call ask live.
-- A search or `batch` can wait up to 20 seconds for Google redirect links; pass any `google.com/goto` link left to `resolve`, never to `scrape`.
+- A `google.com/goto` link hides the address; `displayedLink` names the site. Give the one you will read to `resolve`, never to `scrape`.
 - `scrape`: read on with `offset` set to `nextOffset`.
 - `research`: `question`, `effort` (`quick`, `standard`, `deep`), and `isPlanOnly` for a free plan with its price.
 - Send a new `runOnceKey` with each paid job: for 24 hours, the same call and key return the stored answer free.

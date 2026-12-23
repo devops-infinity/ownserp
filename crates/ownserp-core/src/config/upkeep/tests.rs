@@ -199,9 +199,12 @@ fn a_damaged_memory_starts_again_and_a_newer_one_stops_the_upkeep() {
     let home = Home::with("upkeep-memory", OLD_TEXT);
     std::fs::create_dir(&home.state).expect("state");
     let memory = home.state.join(LOOKS_FILE);
-    std::fs::write(&memory, "{\"v\": 9, \"files\": {}}").expect("newer");
-    assert_eq!(home.start(NEW), None);
-    assert_eq!(home.text(), OLD_TEXT);
+    for newer in ["{\"v\": 9, \"files\": {}}", "{\"v\": 9, \"files\": []}"] {
+        std::fs::write(&memory, newer).expect("newer");
+        assert_eq!(home.start(NEW), None, "{newer}");
+        assert_eq!(home.text(), OLD_TEXT);
+        assert_eq!(std::fs::read_to_string(&memory).expect("memory"), newer);
+    }
     std::fs::write(&memory, "not json").expect("damaged");
     assert!(home.start(NEW).is_some());
     assert_eq!(home.start(NEW), None);

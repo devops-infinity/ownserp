@@ -127,7 +127,7 @@ Each entry starts with the profile key. A flag or a variable is listed only when
   - Default: `year`.
   - Values: `hour`, `day`, `week`, `month`, `year`, or `all`, which sends no window.
 - `auto_resolve_links`: resolve the `https://www.google.com/goto` links in search results before the answer returns.
-  - Default: `true`. A call can still send `resolveLinks: false`. `batch` tries for up to 20 seconds, and `research` tries once more for the links that it is about to read.
+  - Default: `true`. A call can still send `resolveLinks: false`. An answer waits at most 10 seconds for its links, and 3 seconds from the moment Serper says that its quota is used up, because from then on it gives about one address in 8 seconds. The first results come first. `research` waits up to 20 seconds more for the pages that it is about to read.
 
 ### Settings with no profile key
 

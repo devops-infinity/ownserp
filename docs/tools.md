@@ -120,7 +120,7 @@ An answer is capped at 256 KiB. Every string from Serper is untrusted data, and 
 - `answer_clipped`: the answer was cut to fit the size cap. Ask for less.
 - `fields_shortened`: long text was shortened under `minimal` or `standard`. Send `fields: full` to see it whole.
 - `input_adjusted`: an argument was changed before the call, such as a `num` below 10 raised to 10.
-- `links_unresolved`: some links are still Google redirects. Pass them to `resolve`, which is free. In `research` the note names the sources, and which of them it would have read.
+- `links_unresolved`: some links are still Google redirects. `displayedLink` or `source` names the site of each. Pass the one that you want to read to `resolve`, which is free and may take 8 seconds for a link. In `research` the note names the sources, and which of them it would have read.
 - `next_page`: more results may follow, or fewer came than `num` asked for because Google gave one page. The next step names the `page` to send and its price.
 - `page_text_cut`: the `scrape` text stops at `nextOffset`.
 - `page_empty`: `scrape` got no readable text from the page.
@@ -134,7 +134,7 @@ An answer is capped at 256 KiB. Every string from Serper is untrusted data, and 
 - `default_window`: only results inside the default time window were searched. Send `tbs: all` for every date.
 - `few_results`: fewer results came back than asked for.
 - `unknown_form`: Serper's answer has no list of results, so its form may have changed. This is not an empty result. The note names what the answer says and holds.
-- `rows_incomplete`: some rows came without a field that a result needs, such as its title or link.
+- `rows_incomplete`: some rows came without a field that a result needs, such as its title or link. A shopping offer needs no link, because Google sends about half of them without one.
 - `query_rewritten`: Google searched for other words than the ones in `q`.
 - `query_guessed`: an entry of `batch` does not name its query, so its place in the list is a guess.
 - `cost_estimated`: Serper did not report the whole cost, so the credits shown are an estimate.
@@ -167,7 +167,7 @@ An answer is capped at 256 KiB. Every string from Serper is untrusted data, and 
 - `usage` lists each number that is set in `referenceNumbers`, as `name`, `number`, `used`, and `counts`, which says what `used` counts. `budgetCredits` and `budgetRemaining` show `session_budget_credits`, or the caller's `powerCredits`, and what is left of it, credits held by running calls included. Without a number set, nothing is said.
 - Serper sets the only credit limit: with no credits left it answers `ownserp.credits_exhausted`.
 - A call Serper refuses before processing it is recorded at 0 credits. A timeout, a cancel, or any other failure is recorded at its estimate, because Serper may have billed it.
-- The same search within `cache_ttl_secs`, 6 hours by default, is answered from memory, alone or as a query of a `batch`. A search that kept to a default window of an hour or a day is reused for at most that long. To get a live answer from a tool that takes `tbs`, send it, such as `qdr:y` or `all`. `autocomplete` takes `tbs` for this alone, because suggestions carry no date.
+- The same search within `cache_ttl_secs`, 6 hours by default, is answered from memory, alone, as a query of a `batch`, or as a search of `research`. The spacing of `q`, the order of `sites` and `filetypes`, `page` 1, and for the first page of a web search `num` make no difference. A search that kept to a default window of an hour or a day is reused for at most that long. To get a live answer from a tool that takes `tbs`, send it, such as `qdr:y` or `all`. `autocomplete` takes `tbs` for this alone, because suggestions carry no date.
 - A cache hit, a call shared with an identical call in flight, and a `replayed` answer cost 0 credits.
 - The cache and the sharing of identical calls in flight are kept per bearer token, so a call only reuses an answer that the same token asked for. stdio and command-line calls share one scope.
 - `ownserp audit rotate` archives the chain, so the count starts again at 0. `docs/operations.md` covers the ledger.

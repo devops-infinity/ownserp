@@ -124,6 +124,16 @@ impl Client {
         }
     }
 
+    /// Waits for a message that the server sends right after the answer that already shows the change.
+    fn until_told(&mut self, is_wanted: impl Fn(&Value) -> bool) {
+        let started = Instant::now();
+        while !self.messages.iter().any(&is_wanted) {
+            assert!(started.elapsed() < HEAL_WAIT, "{:?}", self.messages);
+            std::thread::sleep(Duration::from_millis(50));
+            self.usage();
+        }
+    }
+
     fn tool_names(&mut self) -> Vec<String> {
         self.request("tools/list", json!({}))["result"]["tools"]
             .as_array()
@@ -175,23 +185,11 @@ fn a_broken_profile_closes_the_paid_tools_names_the_fix_and_opens_them_again_onc
     std::fs::write(&profile, "allowed_tools = [\"usage\"]\n").expect("a good profile");
     client.until_solved("settings.unusable");
     assert_eq!(client.tool_names(), ["usage"], "the corrected list counts");
-    assert!(
-        client
-            .messages
-            .iter()
-            .any(|message| message["method"] == "notifications/tools/list_changed"),
-        "{:?}",
-        client.messages
-    );
-    assert!(
-        client
-            .messages
-            .iter()
-            .any(|message| message["method"] == "notifications/message"
-                && message["params"]["data"]["code"] == "settings.unusable"),
-        "{:?}",
-        client.messages
-    );
+    client.until_told(|message| message["method"] == "notifications/tools/list_changed");
+    client.until_told(|message| {
+        message["method"] == "notifications/message"
+            && message["params"]["data"]["code"] == "settings.unusable"
+    });
     assert_eq!(client.close(), Some(0));
 }
 

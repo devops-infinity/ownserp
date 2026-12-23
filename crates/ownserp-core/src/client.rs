@@ -11,7 +11,7 @@ use url::Url;
 use crate::capped_body::{CappedBody, read_body_capped};
 use crate::config::Settings;
 use crate::cost::{Endpoint, Host};
-use crate::error::{CALLING_SERPER, Error, READING_SERPER, Result};
+use crate::error::{CALLING_SERPER, Error, READING_SERPER, Result, cancelled_unsent};
 use crate::live_key::{ApiKey, LiveKey};
 use crate::outbound::{AnswerLimit, Outbound, Route};
 use crate::projection::sanitize_value;
@@ -441,6 +441,9 @@ impl SerperClient {
     where
         F: Fn(&reqwest::Client, Option<&ApiKey>) -> RequestBuilder,
     {
+        if cancellation.is_cancelled() {
+            return Err(cancelled_unsent());
+        }
         let mut attempt = 0u32;
         let mut key = self.attached_key();
         let mut has_new_key = false;

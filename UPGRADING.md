@@ -239,7 +239,7 @@ This change is breaking for a checkout. The options of a script stand after `--`
 - `tools/install-local.sh` is `scripts/install.sh`, and `tools/reinstall.sh` is `scripts/install.sh reinstall`.
 - `tools/install-hooks.sh` is `scripts/setup.sh`, `tools/set-up-machine.sh` is `scripts/setup.sh machine`, and `tools/registry-auth.sh` is `scripts/setup.sh registries`.
 - `tools/smoke.sh URL` is `scripts/smoke.sh -- URL`.
-- `tools/npm-auth-setup.sh` is `bash scripts/tasks/npm-auth-setup.sh`.
+- `tools/npm-auth-setup.sh` is gone. Export the npm token as `NPM_TOKEN` in your shell profile, and let the `_authToken` line of npm's user settings name that variable, as `RELEASING.md` says.
 - `tools/release.sh --prepare` is `scripts/release.sh prepare`, and `--tag` is `scripts/release.sh tag`. `--package` is `scripts/verify.sh --strict`, then `scripts/rehearse.sh`, and `scripts/install.sh archive` when you want its binary installed.
 - `tools/publish-npm.sh --dry-run` is `scripts/publish.sh npm-preview`. The publish itself is `scripts/publish.sh npm --dry-run`, then the command it prints with `--approve`.
 

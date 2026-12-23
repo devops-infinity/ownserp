@@ -300,90 +300,12 @@ esac'
 	[ "$status" -eq 1 ]
 	[[ "$output" == *"the working tree is not clean"* ]]
 	rm "$PUBLISH_ROOT/untracked.txt"
+	unset NPM_TOKEN
 	FAKE_NPM_NO_AUTH=1 PATH="$FAKE_BIN:$PATH" run "$PUBLISH_ROOT/scripts/tasks/npm-preview.sh"
 	[ "$status" -eq 1 ]
-	[[ "$output" == *"npm is not authenticated"* ]]
-}
-
-npm_auth_fake() {
-	fake_tool npm 'if [ "$1" = "whoami" ]; then
-	if grep -qF "_authToken=good-token" "$NPM_CONFIG_USERCONFIG"; then
-		echo tester
-	else
-		echo "401 Unauthorized"
-		exit 1
-	fi
-fi'
-}
-
-@test "npm-auth-setup reads its options before it looks for npm" {
-	minimal_path
-	run env PATH="$MINIMAL_BIN" "$BASH" "$REPO/scripts/tasks/npm-auth-setup.sh" --help
-	[ "$status" -eq 0 ]
-	[[ "$output" == *"Bypass two-factor authentication"* ]]
-	run env PATH="$MINIMAL_BIN" "$BASH" "$REPO/scripts/tasks/npm-auth-setup.sh" --nonsense
-	[ "$status" -eq 2 ]
-}
-
-@test "npm-auth-setup keeps the other lines, sets owner-only permissions, and never prints the token" {
-	npm_auth_fake
-	printf 'registry=https://registry.npmjs.org/\n//registry.npmjs.org/:_authToken=old\n' >"$HOME/.npmrc"
-	PATH="$FAKE_BIN:$PATH" run bash -c 'printf "good-token\n" | "$1"' _ "$REPO/scripts/tasks/npm-auth-setup.sh"
-	[ "$status" -eq 0 ]
-	[[ "$output" == *"npm authenticated as tester"* ]]
-	[[ "$output" != *"good-token"* ]]
-	grep -qF 'registry=https://registry.npmjs.org/' "$HOME/.npmrc"
-	grep -qF '_authToken=good-token' "$HOME/.npmrc"
-	[ "$(grep -c '_authToken=' "$HOME/.npmrc")" -eq 1 ]
-	[[ "$(ls -ld "$HOME/.npmrc")" == "-rw-------"* ]]
-	[ -z "$(find "$HOME" -maxdepth 1 -name '.npmrc.*')" ]
-}
-
-@test "npm-auth-setup writes through a symlinked npmrc and keeps the link" {
-	npm_auth_fake
-	mkdir -p "$BATS_TEST_TMPDIR/dotfiles"
-	printf 'registry=https://registry.npmjs.org/\n' >"$BATS_TEST_TMPDIR/dotfiles/npmrc"
-	ln -s "$BATS_TEST_TMPDIR/dotfiles/npmrc" "$HOME/.npmrc"
-	PATH="$FAKE_BIN:$PATH" run bash -c 'printf "good-token\n" | "$1"' _ "$REPO/scripts/tasks/npm-auth-setup.sh"
-	[ "$status" -eq 0 ]
-	[ -L "$HOME/.npmrc" ]
-	grep -qF '_authToken=good-token' "$BATS_TEST_TMPDIR/dotfiles/npmrc"
-	grep -qF 'registry=https://registry.npmjs.org/' "$BATS_TEST_TMPDIR/dotfiles/npmrc"
-	[ -z "$(find "$HOME" "$BATS_TEST_TMPDIR/dotfiles" -maxdepth 1 -name '.npmrc.*')" ]
-}
-
-@test "npm-auth-setup leaves the npmrc unchanged and no temp file when npm rejects the token" {
-	npm_auth_fake
-	printf 'registry=https://registry.npmjs.org/\n' >"$HOME/.npmrc"
-	PATH="$FAKE_BIN:$PATH" run bash -c 'printf "bad-token\n" | "$1"' _ "$REPO/scripts/tasks/npm-auth-setup.sh"
+	[[ "$output" == *"NPM_TOKEN is not set in this shell"* ]]
+	NPM_TOKEN=refused-example FAKE_NPM_NO_AUTH=1 PATH="$FAKE_BIN:$PATH" run "$PUBLISH_ROOT/scripts/tasks/npm-preview.sh"
 	[ "$status" -eq 1 ]
-	[[ "$output" == *"the token was not accepted, so $HOME/.npmrc is unchanged"* ]]
-	[[ "$output" != *"bad-token"* ]]
-	[ "$(<"$HOME/.npmrc")" = "registry=https://registry.npmjs.org/" ]
-	[ -z "$(find "$HOME" -maxdepth 1 -name '.npmrc.*')" ]
-}
-
-@test "npm-auth-setup stops before asking for the token when the npmrc folder is missing" {
-	npm_auth_fake
-	local folder="$BATS_TEST_TMPDIR/missing"
-	NPM_CONFIG_USERCONFIG="$folder/npmrc" PATH="$FAKE_BIN:$PATH" run bash -c 'printf "good-token\n" | "$1"' _ "$REPO/scripts/tasks/npm-auth-setup.sh"
-	[ "$status" -eq 1 ]
-	[[ "$output" == *"create $folder, or point NPM_CONFIG_USERCONFIG at a file in an existing folder"* ]]
-	[[ "$output" != *"paste the granular token"* ]]
-	[[ "$output" != *"mktemp"* ]]
-	[ ! -e "$folder" ]
-}
-
-@test "npm-auth-setup leaves an npmrc it cannot read unchanged" {
-	[ "$(id -u)" -ne 0 ] || skip "root can read any file"
-	npm_auth_fake
-	printf 'registry=https://registry.npmjs.org/\n' >"$HOME/.npmrc"
-	chmod 000 "$HOME/.npmrc"
-	PATH="$FAKE_BIN:$PATH" run bash -c 'printf "good-token\n" | "$1"' _ "$REPO/scripts/tasks/npm-auth-setup.sh"
-	chmod 600 "$HOME/.npmrc"
-	[ "$status" -eq 1 ]
-	[[ "$output" == *"could not read "*".npmrc, so it is unchanged"* ]]
-	[[ "$output" != *"good-token"* ]]
-	[ "$(<"$HOME/.npmrc")" = "registry=https://registry.npmjs.org/" ]
-	[ -z "$(find "$HOME" -maxdepth 1 -name '.npmrc.*')" ]
+	[[ "$output" == *"although NPM_TOKEN is set"* ]]
+	[[ "$output" != *"refused-example"* ]]
 }

@@ -50,7 +50,7 @@ prepare_npm_package() {
 	PACKAGE_VERSION="$(jq -r .version "$PACKAGE_DIR/package.json")"
 	[[ "$PACKAGE_NAME" == "@$repository_slug" ]] || die "the generated package is $PACKAGE_NAME; check the dist config"
 	[[ "$PACKAGE_VERSION" == "$workspace_version" ]] || die "the generated package is at $PACKAGE_VERSION but the workspace is at $workspace_version; $fetch_hint"
-	npm whoami >/dev/null 2>&1 || die "npm is not authenticated; run bash scripts/tasks/npm-auth-setup.sh first"
+	npm whoami >/dev/null 2>&1 || die "$(npm_login_problem)"
 
 	mcp_name="io.github.$repository_slug"
 	staged="$(mktemp "$PACKAGE_DIR/package.json.XXXXXX")"

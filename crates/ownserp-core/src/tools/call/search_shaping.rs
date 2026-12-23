@@ -20,11 +20,7 @@ pub(super) fn shape_dates(envelope: &mut Value, dates: &DateShaping, now: u64) -
     let Some(results) = envelope.get_mut("results").and_then(Value::as_array_mut) else {
         return Vec::new();
     };
-    let age_of = |item: &Value| {
-        item.get("date")
-            .and_then(Value::as_str)
-            .and_then(|date| crate::eval::age_days(date, now))
-    };
+    let age_of = |item: &Value| age_range(item, now);
     let mut notes = Vec::new();
     let oldest = dates
         .after
@@ -37,8 +33,9 @@ pub(super) fn shape_dates(envelope: &mut Value, dates: &DateShaping, now: u64) -
     if oldest.is_some() || newest.is_some() {
         let before = results.len();
         results.retain(|item| {
-            age_of(item).is_none_or(|age| {
-                oldest.is_none_or(|limit| age <= limit) && newest.is_none_or(|limit| age >= limit)
+            age_of(item).is_none_or(|(least, most)| {
+                oldest.is_none_or(|limit| least <= limit)
+                    && newest.is_none_or(|limit| most >= limit)
             })
         });
         let kept_undated = results.iter().filter(|item| age_of(item).is_none()).count();
@@ -79,6 +76,18 @@ pub(super) fn shape_dates(envelope: &mut Value, dates: &DateShaping, now: u64) -
         }
     }
     notes
+}
+
+/// The least and the most days since a result was published, which are a year apart when only its year is known.
+fn age_range(item: &Value, now: u64) -> Option<(i64, i64)> {
+    let field = |key: &str| item.get(key).and_then(Value::as_str);
+    let date = field("date").or_else(|| field("publicationDate"));
+    if let Some(age) = date.and_then(|date| crate::eval::age_days(date, now)) {
+        return Some((age, age));
+    }
+    let year = field("year")?;
+    let day_of_year = |day: &str| crate::eval::age_days(&format!("{year}-{day}"), now);
+    Some((day_of_year("12-31")?, day_of_year("01-01")?))
 }
 
 pub(super) struct Projection {
@@ -224,6 +233,55 @@ pub(super) fn result_count(envelope: &Value) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_short_answer_a_paper_and_a_patent_are_filtered_by_the_date_they_have() {
+        let now = crate::utc::parse_rfc3339("2026-12-23T00:00:00Z").expect("now");
+        let since = DateShaping {
+            after: Some("2025-06-01".to_owned()),
+            ..DateShaping::default()
+        };
+        let row = |title: &str, key: &str, date: &Value| {
+            let mut row = serde_json::json!({"title": title, "link": "https://a.example/"});
+            row[key] = date.clone();
+            row
+        };
+        for (endpoint, list, key, old, new) in [
+            (
+                Endpoint::Search,
+                "organic",
+                "date",
+                "Mar 3, 2024".into(),
+                "Jul 1, 2026".into(),
+            ),
+            (
+                Endpoint::Scholar,
+                "organic",
+                "year",
+                2024.into(),
+                2025.into(),
+            ),
+            (
+                Endpoint::Patents,
+                "organic",
+                "publicationDate",
+                "2024-03-03".into(),
+                "2026-07-01".into(),
+            ),
+        ] {
+            let raw = serde_json::json!({ (list): [row("old", key, &old), row("new", key, &new)] });
+            let mut found = project(endpoint, &raw, Preset::Minimal)
+                .expect("projection")
+                .envelope;
+            let codes: Vec<String> = shape_dates(&mut found, &since, now)
+                .into_iter()
+                .map(|note| note.code.to_string())
+                .collect();
+            assert_eq!(codes, ["date_filtered"], "{found}");
+            assert_eq!(result_count(&found), 1, "{found}");
+            assert_eq!(found["results"][0]["title"], "new", "{found}");
+        }
+    }
 
     #[test]
     fn dates_filter_and_sort_only_what_they_can_prove() {

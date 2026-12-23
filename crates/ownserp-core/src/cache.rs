@@ -6,7 +6,7 @@ use serde_json::Value;
 use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 
-use crate::error::{Result, cancelled_waiting};
+use crate::error::{Result, cancelled_unsent};
 use crate::sync::lock;
 
 const ENTRY_OVERHEAD_BYTES: usize = 128;
@@ -70,7 +70,7 @@ impl FlightWait {
             }
             tokio::select! {
                 biased;
-                () = cancellation.cancelled() => return Err(cancelled_waiting()),
+                () = cancellation.cancelled() => return Err(cancelled_unsent()),
                 changed = self.0.changed() => {
                     if changed.is_err() {
                         return Ok(self.0.borrow().clone());

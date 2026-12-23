@@ -12,7 +12,8 @@ The maintainer cuts every release from this machine. `scripts/release.sh prepare
 - minisign, with the secret key at `~/.minisign/minisign.key`. It must match `minisign.pub` at the repository root.
 - A git signing key, as [Signing key](#signing-key) shows.
 - `gh auth login` with push access to `devops-infinity/ownserp`.
-- For publishing: `CARGO_REGISTRY_TOKEN`, an npm token stored with `bash scripts/tasks/npm-auth-setup.sh`, which you run by hand because it asks for the token, and `MCP_GITHUB_TOKEN` with the `read:org` scope. Run `scripts/setup.sh registries` once per shell to check them and refresh each login.
+- For publishing: `CARGO_REGISTRY_TOKEN`, `NPM_TOKEN`, and `MCP_GITHUB_TOKEN` with the `read:org` scope. Run `scripts/setup.sh registries` once per shell to check them and refresh each login.
+- The npm token lives in one place, the variable `NPM_TOKEN` that your shell profile exports. The `_authToken` line of [npm's user settings](https://docs.npmjs.com/cli/configuring-npm/npmrc) names that variable and holds no token, so npm reads it from the shell that starts it. Run the release from a shell that has loaded the profile. For the token, create a Granular Access Token on npmjs.com with read and write access to `@devops-infinity/ownserp` alone and "Bypass two-factor authentication" ticked, so `npm publish` asks for no one-time code. A new token is a change of the profile and of nothing else.
 - A GitHub environment named `release`, set up once under Settings, then Environments. Give it a required reviewer, a tag rule of `v*` with no branch rule, and the `MINISIGN_KEY` secret, which holds the content of `~/.minisign/minisign.key`. Keep no `MINISIGN_KEY` repository secret.
 
 ## Signing key

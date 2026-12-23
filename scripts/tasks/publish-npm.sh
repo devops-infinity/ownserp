@@ -108,7 +108,7 @@ fi
 log_line INFO "publishing $PACKAGE_NAME $PACKAGE_VERSION from ${TARBALL##*/}"
 if ! npm publish "$TARBALL" --access public --ignore-scripts 2>&1 | tee "$LOG" >&2; then
 	if grep -q EOTP "$LOG"; then
-		die "npm asked for a one-time code; run bash scripts/tasks/npm-auth-setup.sh once with a granular token that bypasses two-factor authentication"
+		die "npm asked for a one-time code; put a granular token that bypasses two-factor authentication into NPM_TOKEN"
 	fi
 	die "npm publish failed; read the output above"
 fi

@@ -69,7 +69,7 @@ impl PaidCall {
         lock(&self.sent).credits
     }
 
-    fn settle(&self, estimated: u32, billed: u32) {
+    pub(super) fn settle(&self, estimated: u32, billed: u32) {
         let mut sent = lock(&self.sent);
         sent.credits = sent
             .credits
@@ -110,14 +110,16 @@ impl PaidCall {
 
     /// Ends the call: an answered one is forgotten, and a cut off one is told to its caller later.
     pub(crate) fn end(&self, end: CallEnd) {
-        let key = {
+        let (key, credits) = {
             let mut sent = lock(&self.sent);
             sent.is_over = true;
-            sent.key.take()
+            (sent.key.take(), sent.credits)
         };
         let Some(key) = key else {
             return;
         };
+        // A call that left before its request was sent cost nothing, so there is nothing to tell.
+        let end = if credits == 0 { CallEnd::Answered } else { end };
         let message = store::change(&self.ledger_dir, false, |states| match end {
             CallEnd::Answered => states.remove(&key).map(|_| None),
             CallEnd::CutOff(cause) => {
