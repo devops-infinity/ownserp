@@ -8,8 +8,9 @@ use std::time::{Duration, Instant};
 
 use super::chain::{WriteFault, chain_hash};
 use super::reservations::{Claim, RESERVATION_STALE_AFTER, Timing, board_path, unix_millis};
-use super::{CallRecord, CallStatus, LOCK_WAIT_LIMIT, Ledger, LedgerRow};
+use super::{CallRecord, CallStatus, LOCK_WAIT_LIMIT, Ledger, LedgerRow, Queued};
 use crate::sync::lock;
+use crate::utc::unix_now;
 
 pub(super) const SHORT: Timing = Timing {
     refresh_after: Duration::from_millis(50),
@@ -34,7 +35,15 @@ pub(crate) fn exclusive_holder(path: &Path) -> File {
     holder
 }
 
-pub(super) fn busy_ledger(path: &Path) -> (Ledger, File) {
+/// Puts a row into the queue that has waited there for this long.
+pub(crate) fn queue_waiting_row(ledger: &Ledger, waited_secs: u64) {
+    ledger.inner.enqueue(Queued {
+        record: record(),
+        observed_unix: unix_now().saturating_sub(waited_secs),
+    });
+}
+
+pub(crate) fn busy_ledger(path: &Path) -> (Ledger, File) {
     let ledger = Ledger::open_within(path, Duration::from_millis(60)).expect("ledger");
     (ledger, exclusive_holder(path))
 }
@@ -89,6 +98,16 @@ pub(super) fn record() -> CallRecord {
     }
 }
 
+pub(crate) fn counted_by(ledger: &Ledger) -> u64 {
+    ledger.budget_view(None).expect("view").counted()
+}
+
+pub(crate) fn day_of(ledger: &Ledger, caller: &str) -> (u64, u64) {
+    let found = ledger.chain_use(&[caller.to_owned()]).expect("chain use");
+    let day = found.days.get(caller).expect("the caller's day");
+    (day.calls, day.credits)
+}
+
 pub(super) fn record_cost(credits: u32) -> CallRecord {
     let mut priced = record();
     priced.credits_estimated = credits;
@@ -135,7 +154,16 @@ pub(super) fn line_of(row: &LedgerRow) -> String {
 pub(super) fn plant_claim(ledger: &Path, owner: &str, credits: u64, ts_unix_ms: u64) {
     let claim = Claim::new(owner.to_owned(), credits, ts_unix_ms);
     let line = format!("{}\n", serde_json::to_string(&claim).expect("claim"));
-    std::fs::write(board_path(ledger), line).expect("plant a claim");
+    write_board(ledger, &line);
+}
+
+/// Writes the reservation file under the ledger lock, which the flusher of an earlier reservation takes too.
+pub(super) fn write_board(ledger: &Path, text: &str) {
+    let held = File::open(ledger).ok();
+    if let Some(held) = &held {
+        wait_until(Duration::from_secs(1), || held.try_lock().is_ok());
+    }
+    std::fs::write(board_path(ledger), text).expect("write the reservation file");
 }
 
 pub(super) fn append_claim(ledger: &Path, claim: &Claim) {
@@ -164,9 +192,7 @@ pub(super) fn claims_on_disk(ledger: &Path) -> Vec<Claim> {
 
 pub(super) fn assert_the_heartbeat_exits_with_the_last_handle(path: &Path, timing: Timing) {
     let ledger = open_timed(path, timing);
-    let held = ledger
-        .reserve(crate::Credits::new(3), crate::Credits::new(10))
-        .expect("reservation");
+    let held = ledger.reserve(crate::Credits::new(3)).expect("reservation");
     let running = Arc::clone(&ledger.inner.heartbeat);
     let inner = Arc::downgrade(&ledger.inner);
     assert!(running.load(Ordering::Acquire), "the reservation starts it");

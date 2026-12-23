@@ -1,17 +1,21 @@
 mod account;
 mod arguments;
 mod batch;
+mod conditions;
 mod pages;
+mod passed_numbers;
 mod record;
 mod research;
 mod research_notes;
 mod search;
 mod search_shaping;
+#[cfg(test)]
+mod told_tests;
 
+use std::sync::Arc;
 use std::time::Instant;
 
 use rmcp::model::CallToolResult;
-use secrecy::SecretBox;
 use serde_json::{Map, Value};
 use tokio_util::sync::CancellationToken;
 
@@ -20,6 +24,7 @@ use crate::client::SerperClient;
 use crate::config::Settings;
 use crate::cost::Endpoint;
 use crate::error::{Error, Result};
+use crate::hash_key::LiveHashKey;
 use crate::ledger::Ledger;
 use crate::text;
 use crate::tools::args::{
@@ -30,15 +35,16 @@ use crate::tools::recovery;
 use crate::tools::specs::{self, ToolKind};
 
 use arguments::parse;
+pub(crate) use conditions::{note_conditions, note_shared_files, settle_ledger_problem};
 
 /// Shared state for running tools: the Serper client, the settings, the ledger, and the response cache.
 pub struct ToolContext {
     pub(crate) client: SerperClient,
     pub(crate) settings: Settings,
     pub(crate) ledger: Ledger,
-    pub(crate) cache: ResponseCache,
-    pub(crate) scrape_cache: ResponseCache,
-    hash_key: SecretBox<[u8; 32]>,
+    pub(crate) cache: Arc<ResponseCache>,
+    pub(crate) scrape_cache: Arc<ResponseCache>,
+    hash_key: Arc<LiveHashKey>,
 }
 
 impl ToolContext {
@@ -64,19 +70,53 @@ impl ToolContext {
         &self.client
     }
 
+    /// Builds the context of a server, which starts although its ledger or its arguments key cannot be used yet.
+    pub(crate) fn for_server(settings: Settings) -> Result<Self> {
+        let client = SerperClient::new(&settings)?;
+        let ledger_dir = settings.ledger_dir();
+        let ledger = if ledger_dir.as_os_str().is_empty() {
+            Ledger::without_folder()
+        } else {
+            Ledger::open_or_wait(crate::ledger::ledger_file_path(ledger_dir))
+        };
+        let hash_key = LiveHashKey::stored_or_in_memory(ledger_dir)?;
+        Ok(Self::from_parts(settings, client, ledger, hash_key))
+    }
+
     fn assemble(settings: Settings, client: SerperClient) -> Result<Self> {
         let ledger = Ledger::open(crate::ledger::ledger_file_path(settings.ledger_dir()))?;
+        let hash_key = LiveHashKey::stored(settings.ledger_dir())?;
+        Ok(Self::from_parts(settings, client, ledger, hash_key))
+    }
+
+    fn from_parts(
+        settings: Settings,
+        client: SerperClient,
+        ledger: Ledger,
+        hash_key: LiveHashKey,
+    ) -> Self {
         let cache = ResponseCache::new(settings.cache_ttl_secs(), settings.cache_max_bytes());
         let scrape_cache = ResponseCache::new(SCRAPE_CACHE_TTL_SECS, SCRAPE_CACHE_MAX_BYTES);
-        let hash_key = crate::hash_key::load_hash_key(settings.ledger_dir())?;
-        Ok(Self {
+        Self {
             client,
             settings,
             ledger,
-            cache,
-            scrape_cache,
-            hash_key,
-        })
+            cache: Arc::new(cache),
+            scrape_cache: Arc::new(scrape_cache),
+            hash_key: Arc::new(hash_key),
+        }
+    }
+
+    /// The same client, ledger, and caches under changed settings.
+    pub(crate) fn with_settings(&self, settings: Settings) -> Self {
+        Self {
+            client: self.client.clone(),
+            settings,
+            ledger: self.ledger.clone(),
+            cache: Arc::clone(&self.cache),
+            scrape_cache: Arc::clone(&self.scrape_cache),
+            hash_key: Arc::clone(&self.hash_key),
+        }
     }
 }
 
@@ -104,9 +144,10 @@ pub async fn call(
     let stripped = without_run_once_key(given);
     let arguments = stripped.as_ref().or(given);
     match dispatch(context, tool_name, arguments, cancellation).await {
-        Ok(result) => result,
+        Ok(result) => passed_numbers::noted(context, tool_name, result).await,
         Err(error) => {
             log_failure(tool_name, &error);
+            note_own_fault(context, tool_name, &error).await;
             let mut body = error_body(tool_name, given, &error);
             recovery::drop_refused_calls(&mut body, tool_name, |tool| {
                 specs::find(tool).is_some_and(|spec| specs::enabled(spec, &context.settings))
@@ -143,6 +184,20 @@ fn log_own_fault(tool_name: &str, error: &Error) {
         causes = ?error.causes(),
         "tool call failed"
     );
+}
+
+async fn note_own_fault(context: &ToolContext, tool_name: &str, error: &Error) {
+    let Some(step) = error.own_fault_step().filter(|_| is_own_fault(error)) else {
+        return;
+    };
+    let ledger_dir = context.settings.ledger_dir().to_path_buf();
+    let place = format!("{} while {step}", text::tool_label(tool_name));
+    let noted = tokio::task::spawn_blocking(move || {
+        crate::work_states::note_internal_error(&ledger_dir, &place);
+    });
+    if let Err(error) = noted.await {
+        tracing::warn!(%error, "the task that keeps an error of ownserp itself failed");
+    }
 }
 
 fn is_own_fault(error: &Error) -> bool {
@@ -202,7 +257,6 @@ async fn dispatch(
         });
     }
     check_spec_arguments(spec, arguments)?;
-    record::check_caller_day(context, spec.name, arguments).await?;
     let deadline = Instant::now().checked_add(spec.call_deadline(&context.settings));
     if spec.requires_api_key() {
         context.client.require_key().await?;
@@ -330,8 +384,6 @@ pub(super) fn sub_call_refusal(context: &ToolContext, tool: &str) -> Option<Erro
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Arc;
-
     use super::*;
     use crate::config::test_support::settings_in;
     use crate::ledger::testing::{Releaser, exclusive_holder};
@@ -339,13 +391,9 @@ mod tests {
     use crate::test_upstream::delayed_search_upstream;
 
     #[test]
-    fn a_budget_refusal_body_carries_typed_next_calls() {
+    fn a_late_call_body_carries_typed_next_calls() {
         let arguments = serde_json::json!({"q": "cats", "num": 50});
-        let body = error_body(
-            "images",
-            arguments.as_object(),
-            &Error::budget(crate::error::BudgetCause::Spent, "2 credits"),
-        );
+        let body = error_body("images", arguments.as_object(), &Error::DeadlineExceeded);
         let calls = body
             .get("nextCalls")
             .and_then(Value::as_array)
@@ -412,8 +460,7 @@ mod tests {
         let body = error_body("images", arguments.as_object(), &limited);
         let retry = retry_entry(&body).expect("a rate limit carries a retry");
         assert_eq!(retry.get("arguments"), Some(&arguments));
-        let refused = Error::budget(crate::error::BudgetCause::Spent, "2 credits");
-        let body = error_body("images", arguments.as_object(), &refused);
+        let body = error_body("images", arguments.as_object(), &Error::DeadlineExceeded);
         let changed = body
             .pointer("/nextCalls/1/arguments")
             .expect("a cheaper call");
@@ -424,7 +471,6 @@ mod tests {
     #[tokio::test(flavor = "current_thread")]
     async fn a_held_ledger_lock_does_not_stall_the_async_thread() {
         let scratch = ScratchDir::new("reserve");
-        std::fs::write(scratch.profile(), "session_budget_credits = 100\n").expect("profile");
         let settings = settings_in(&scratch, &[], |overrides| overrides);
         let context = ToolContext::new(settings).expect("context");
         let releaser = Releaser::start(
@@ -441,11 +487,9 @@ mod tests {
             }
         });
 
-        let reservation = record::reserve_budget(&context, 1)
-            .await
-            .expect("reservation");
+        let reservation = record::reserve_credits(&context, 1).await;
         let observed = ticks.load(std::sync::atomic::Ordering::Relaxed);
-        assert!(reservation.is_some(), "a budget of 100 admits one credit");
+        assert!(reservation.is_some(), "the hold is published");
         assert!(
             observed >= 5,
             "the async thread stalled while the file lock was held: {observed} ticks"
@@ -951,7 +995,6 @@ mod tests {
         pairs: &[(&str, &str)],
     ) -> (ToolContext, ScratchDir) {
         let scratch = ScratchDir::new(label);
-        std::fs::write(scratch.profile(), "session_budget_credits = 100\n").expect("profile");
         let settings = settings_in(&scratch, pairs, |overrides| crate::config::Overrides {
             enable_batch: Some(true),
             ..overrides
@@ -1079,17 +1122,6 @@ mod tests {
         assert!(rows[0]["credits_actual"].is_null(), "{ledger}");
         assert_eq!(context.ledger.totals().expect("totals").credits, 2);
         assert_eq!(context.ledger.pending(), 0);
-    }
-
-    #[tokio::test]
-    async fn autocomplete_refuses_a_time_window_before_any_request() {
-        let server = wiremock::MockServer::start().await;
-        let (context, _scratch) = keyed_context("autocomplete-tbs", &server.uri(), 0);
-        let arguments = serde_json::json!({"q": "appl", "tbs": "all"});
-        let result = call_once(&context, "autocomplete", arguments).await;
-        assert_eq!(error_code(&result), Some("ownserp.bad_request"));
-        let requests = server.received_requests().await.expect("recording");
-        assert!(requests.is_empty(), "{requests:?}");
     }
 
     #[tokio::test]

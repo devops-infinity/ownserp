@@ -5,6 +5,8 @@ CALLER_DIR="$PWD"
 REPO="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd)"
 cd "$REPO"
 source "$REPO/scripts/tasks/lib.sh"
+INSTALL_PROGRAM="ownserp"
+source "$REPO/scripts/tasks/install-lib.sh"
 source "$REPO/scripts/tasks/release-lib.sh"
 require_bash 4.4
 shopt -s inherit_errexit
@@ -27,7 +29,8 @@ Usage: scripts/install.sh archive [-- --dir <path>]
 
 Install the host binary from the archive in dist/, which scripts/rehearse.sh
 built from HEAD, into ~/.local/bin. The new binary must answer --version before
-it replaces the old one.
+it replaces the old one. No running server is stopped: the script names each one
+that still runs the old program.
 
   --dir <path>  install into this folder instead; a relative path starts from
                 the project folder
@@ -80,6 +83,7 @@ install_host_binary() {
 	rm -rf "$stage"
 	STAGE=""
 	warn_unless_first_on_path "$install_dir"
+	list_servers_to_reconnect "$install_dir"
 }
 
 load_current_version

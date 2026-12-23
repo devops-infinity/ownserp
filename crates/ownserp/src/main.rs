@@ -136,7 +136,9 @@ mod tests {
             (ownserp_core::Error::InvalidArgs("num".to_owned()), 2),
             (ownserp_core::Error::MissingApiKey { cause: None }, 3),
             (
-                ownserp_core::Error::budget(ownserp_core::BudgetCause::Spent, "10"),
+                ownserp_core::Error::RateLimited {
+                    message: String::new(),
+                },
                 4,
             ),
             (ownserp_core::Error::DeadlineExceeded, 5),

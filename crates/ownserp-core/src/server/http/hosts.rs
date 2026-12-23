@@ -1,3 +1,5 @@
+use std::sync::{Arc, Mutex};
+
 use axum::extract::{Request, State};
 use axum::http::HeaderValue;
 use axum::middleware::Next;
@@ -6,8 +8,9 @@ use axum::response::Response;
 use super::{HttpState, refusal, request_id_of};
 use crate::config::{HostIdentity, bind_host, is_local_host, parse_host};
 use crate::error::{Error, code};
+use crate::sync::lock;
 
-pub(super) const HOST_REMEDY: &str = "Call the server by a name or address it accepts: every local address and local name when no list is set, else a host on the operator's list. For another name, the operator adds this Host to OWNSERP_ALLOWED_HOSTS or the profile's allowed_hosts and restarts the server.";
+pub(super) const HOST_REMEDY: &str = "Call the server by a name or address it accepts: every local address and local name when no list is set, else a host on the operator's list. For another name, the operator adds this Host to the profile's allowed_hosts, which a running server reads within a second, or to OWNSERP_ALLOWED_HOSTS, which needs a restart.";
 pub(super) const ORIGIN_REMEDY: &str = "Call the server from a page on a local address or name, from a client that sends no Origin header and no cross-site Sec-Fetch-Site header, or over stdio.";
 const SEC_FETCH_SITE: &str = "sec-fetch-site";
 
@@ -37,6 +40,36 @@ impl AcceptedHosts {
     fn accept(&self, host: &HostIdentity) -> bool {
         self.should_accept_local_hosts && is_local_host(&host.host)
             || self.hosts.iter().any(|allowed| host_matches(host, allowed))
+    }
+}
+
+/// The accepted hosts under the `allowed_hosts` of the profile as it is now.
+#[derive(Debug)]
+pub(super) struct LiveHosts {
+    bind: String,
+    built: Mutex<(Option<Vec<String>>, Arc<AcceptedHosts>)>,
+}
+
+impl LiveHosts {
+    pub(super) fn new(bind: &str, configured_hosts: Option<&[String]>) -> Self {
+        Self {
+            bind: bind.to_owned(),
+            built: Mutex::new((
+                configured_hosts.map(<[String]>::to_vec),
+                Arc::new(AcceptedHosts::new(bind, configured_hosts)),
+            )),
+        }
+    }
+
+    fn current(&self, configured_hosts: Option<&[String]>) -> Arc<AcceptedHosts> {
+        let mut built = lock(&self.built);
+        if built.0.as_deref() != configured_hosts {
+            *built = (
+                configured_hosts.map(<[String]>::to_vec),
+                Arc::new(AcceptedHosts::new(&self.bind, configured_hosts)),
+            );
+        }
+        Arc::clone(&built.1)
     }
 }
 
@@ -130,7 +163,11 @@ pub(super) async fn require_host(
     let Some(host) = host else {
         return host_refusal("the Host header is missing or malformed", &request);
     };
-    if state.accepted_hosts.accept(&host) {
+    let context = state.handler.context();
+    let accepted_hosts = state
+        .accepted_hosts
+        .current(context.settings.allowed_hosts());
+    if accepted_hosts.accept(&host) {
         next.run(request).await
     } else {
         host_refusal(
@@ -176,8 +213,6 @@ fn unspecified_bind(bind: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Arc;
-
     use super::super::test_support::{json_of, probe, state};
     use super::*;
     use crate::scratch_dir::ScratchDir;
@@ -199,7 +234,13 @@ mod tests {
     async fn host_status(allowed: &str, uri: &str, host_header: Option<&str>) -> StatusCode {
         let scratch = ScratchDir::new("host-status");
         let mut state = state(&scratch, &[]);
-        state.accepted_hosts = Arc::new(AcceptedHosts::new("", Some(&[allowed.to_owned()])));
+        state.accepted_hosts = Arc::new(LiveHosts {
+            bind: String::new(),
+            built: Mutex::new((
+                None,
+                Arc::new(AcceptedHosts::new("", Some(&[allowed.to_owned()]))),
+            )),
+        });
         let mut builder = HttpRequest::builder().uri(uri);
         if let Some(host) = host_header {
             builder = builder.header(axum::http::header::HOST, host);

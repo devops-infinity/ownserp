@@ -14,7 +14,7 @@ use crate::output::{finish_after_print, print, shell_word, tell, warn};
 use crate::ui::{Page, Row};
 
 const SHOWN_ONCE: &str = "this is the only time the token is shown, because the store keeps only its hash. Copy it now into the client's secret store, such as OWNSERP_BEARER_TOKEN.";
-const REFUSED_SOON: &str = "a running server refuses it within about one second once it can read the store. ownserp doctor and /metrics show when it cannot.";
+const REFUSED_SOON: &str = "a running server refuses it on its next request once it can read the store. ownserp doctor and /metrics show when it cannot.";
 const NOTHING_REMOVED: &str = "nothing was removed; pass --yes to remove the token shown above";
 
 pub(crate) fn run(args: TokenArgs) -> anyhow::Result<()> {

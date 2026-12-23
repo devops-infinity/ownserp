@@ -24,6 +24,7 @@ fn catalog_tools_have_unique_plain_names_and_complete_schemas() {
     let scratch = ScratchDir::new("catalog");
     let handler = OwnserpHandler::new(common::settings(&scratch)).expect("handler");
     let tools = handler.tools();
+    let tools = tools.as_slice();
     assert_eq!(tools.len(), 19, "every tool is on by default");
     let mut names = BTreeSet::new();
     let mut descriptions = BTreeSet::new();
@@ -135,10 +136,10 @@ fn the_server_info_declares_tools_and_both_protocol_versions() {
 fn catalog_fits_the_measured_budget() {
     let scratch = ScratchDir::new("budget");
     let handler = OwnserpHandler::new(common::settings(&scratch)).expect("handler");
-    let bytes = serde_json::to_vec(handler.tools()).expect("serialize catalog");
+    let bytes = serde_json::to_vec(handler.tools().as_ref()).expect("serialize catalog");
     assert!(
-        bytes.len() < 87_000,
-        "default tools list is {} bytes, above the 87 KB budget",
+        bytes.len() < 88_000,
+        "default tools list is {} bytes, above the 88 KB budget",
         bytes.len()
     );
 }
@@ -157,8 +158,8 @@ fn the_batch_tool_is_on_by_default_and_can_be_turned_off() {
 
     let base = ScratchDir::new("gate");
     let handler = OwnserpHandler::new(common::settings(&base)).expect("handler");
-    let batch = handler
-        .tools()
+    let tools = handler.tools();
+    let batch = tools
         .iter()
         .find(|tool| tool.name == "batch")
         .expect("batch is listed with nothing set");
@@ -284,6 +285,7 @@ fn autocomplete_publishes_only_the_arguments_it_accepts() {
             "q",
             "gl",
             "hl",
+            "tbs",
             "resolveLinks",
             "fields",
             "resultText",

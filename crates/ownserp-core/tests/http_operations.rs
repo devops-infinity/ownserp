@@ -1,4 +1,4 @@
-//! Tests for the HTTP server's metrics, rate limits, and operations routes.
+//! Tests for the HTTP server's metrics and operations routes.
 #![allow(
     clippy::unwrap_used,
     clippy::expect_used,
@@ -16,7 +16,7 @@ mod common;
 mod live_server;
 
 use common::{ScratchDir, settings_in};
-use live_server::{Reply, TOKEN, exchange, request, serving_settings, start, start_with_profile};
+use live_server::{Reply, TOKEN, exchange, request, serving_settings, start};
 
 const OTHER_TOKEN: &str = "ZQYRXSWTVU9081726354zqyrxswtvuJAIBHCGDFE";
 const UNBOUND_PORT: u16 = 0;
@@ -80,13 +80,12 @@ async fn metrics_report_routes_status_classes_and_the_ledger() {
         "statusClasses",
         "refusedConnections",
         "auth",
-        "rateLimited",
         "callers",
         "ledger",
     ] {
         assert!(body.get(member).is_some(), "{member} is missing");
     }
-    assert_eq!(body["rateLimited"], 0);
+    assert!(body.get("rateLimited").is_none());
     assert_eq!(body["routes"]["/v1/usage"]["requests"], 1);
     assert!(
         body["routes"]["/healthz"]["requests"]
@@ -161,34 +160,41 @@ async fn a_weak_static_token_is_skipped_and_the_good_one_works() {
 }
 
 #[tokio::test]
-async fn a_caller_past_its_rate_limit_gets_429_with_retry_after() {
-    let server = start_with_profile(
-        "rate-limit",
-        false,
-        "rate_limit_per_minute = 1\n",
-        env_lookup(&[named_tokens()]),
-    )
-    .await;
+async fn edited_files_count_on_a_running_server_without_a_restart() {
+    let files = ScratchDir::new("live-files");
+    let token_file = files.join("tokens.txt");
+    std::fs::write(&token_file, format!("ci:{TOKEN}\nops:{OTHER_TOKEN}\n")).expect("tokens");
+    let path = token_file.display().to_string();
+    let env = [("OWNSERP_BEARER_TOKEN_FILE", path)];
+    let server = start("live-edits", false, env_lookup(&env)).await;
     let port = server.port;
-    let ci_header = format!("Bearer {TOKEN}");
+    let status = async |token: &str| {
+        let header = format!("Bearer {token}");
+        get(port, "/v1/usage", &[("Authorization", &header)])
+            .await
+            .status
+    };
+    assert_eq!((status(TOKEN).await, status(OTHER_TOKEN).await), (200, 200));
+    std::fs::write(&token_file, format!("ops:{OTHER_TOKEN}\n")).expect("remove ci");
+    assert_eq!(status(TOKEN).await, 401, "a removed token stops at once");
+    assert_eq!(status(OTHER_TOKEN).await, 200);
+    std::fs::write(server.scratch.profile(), "allowed_tools = [\"news\"]\n").expect("profile");
     let ops = format!("Bearer {OTHER_TOKEN}");
-    for _ in 0..10 {
-        let reply = get(port, "/v1/usage", &[("Authorization", &ci_header)]).await;
-        assert_eq!(reply.status, 200, "{}", reply.text());
+    let mut names = Vec::new();
+    for _ in 0..60 {
+        let reply = get(port, "/v1/tools", &[("Authorization", &ops)]).await;
+        names = reply.json()["data"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|tool| tool["name"].as_str().map(str::to_owned))
+            .collect();
+        if names.len() == 1 {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
     }
-    let refused = get(port, "/v1/usage", &[("Authorization", &ci_header)]).await;
-    assert_eq!(refused.status, 429, "{}", refused.text());
-    let retry_after: u64 = refused
-        .header("retry-after")
-        .and_then(|value| value.parse().ok())
-        .expect("retry-after");
-    assert!((1..=60).contains(&retry_after), "{retry_after}");
-    assert_eq!(refused.json()["code"], "ownserp.rate_limited");
-    assert_eq!(get(port, "/healthz", &[]).await.status, 200);
-    let metrics = get(port, "/metrics", &[("Authorization", &ops)]).await;
-    let body = metrics.json();
-    assert_eq!(body["rateLimited"], 1);
-    assert_eq!(body["callers"]["ci"]["refused"], 1);
+    assert_eq!(names, ["news"], "the edited profile counts");
 }
 
 #[test]
@@ -247,8 +253,8 @@ async fn healthz_answers(port: u16) -> bool {
 }
 
 #[tokio::test]
-async fn an_open_bind_without_a_budget_starts_and_still_needs_a_token() {
-    let scratch = ScratchDir::new("spend-cap-open");
+async fn an_open_bind_starts_and_still_needs_a_token() {
+    let scratch = ScratchDir::new("open-bind");
     let listener = TcpListener::bind("0.0.0.0:0").await.expect("bind");
     let port = listener.local_addr().expect("address").port();
     let settings = open_bind_settings(&scratch, port, &[named_tokens()]).expect("settings load");
@@ -270,33 +276,24 @@ async fn an_open_bind_without_a_budget_starts_and_still_needs_a_token() {
 }
 
 #[tokio::test]
-async fn spend_cap_an_open_bind_with_a_budget_starts() {
-    let scratch = ScratchDir::new("spend-cap-budget");
-    std::fs::write(scratch.profile(), "session_budget_credits = 500\n").expect("profile");
+async fn an_open_bind_with_a_passed_budget_starts() {
+    let scratch = ScratchDir::new("open-bind-budget");
+    std::fs::write(scratch.profile(), "session_budget_credits = 0\n").expect("profile");
     let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
     let port = listener.local_addr().expect("address").port();
     let settings = open_bind_settings(&scratch, port, &[named_tokens()]).expect("settings load");
     assert!(settings.serve_refusals().is_empty());
     let server = tokio::spawn(serve_http_on(listener, settings));
-    assert!(
-        healthz_answers(port).await,
-        "the capped server did not start"
-    );
+    assert!(healthz_answers(port).await, "the server did not start");
     server.abort();
 }
 
 #[tokio::test]
-async fn spend_cap_a_loopback_bind_without_a_budget_starts() {
-    let scratch = ScratchDir::new("spend-cap-loopback");
+async fn a_loopback_bind_starts() {
+    let scratch = ScratchDir::new("loopback-bind");
     let settings = load(&scratch, &[named_tokens()]).expect("settings load");
-    assert!(!settings.spending_is_capped());
     assert!(settings.serve_refusals().is_empty());
-    let server = start(
-        "spend-cap-loopback-live",
-        false,
-        env_lookup(&[named_tokens()]),
-    )
-    .await;
+    let server = start("loopback-bind-live", false, env_lookup(&[named_tokens()])).await;
     assert_eq!(get(server.port, "/healthz", &[]).await.status, 200);
 }
 

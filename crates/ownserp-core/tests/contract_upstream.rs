@@ -80,6 +80,49 @@ async fn the_batch_tool_reports_each_query() {
 }
 
 #[tokio::test]
+async fn a_query_written_twice_in_a_batch_is_sent_and_paid_once() {
+    let server = serve(
+        "POST",
+        "/search",
+        ResponseTemplate::new(200).set_body_json(json!([
+            {"searchParameters": {"q": "a"}, "organic": [{"title": "one", "link": "l", "position": 1}], "credits": 1},
+            {"searchParameters": {"q": "b"}, "organic": [{"title": "two", "link": "l", "position": 1}], "credits": 1},
+            {"searchParameters": {"q": "a"}, "organic": [{"title": "three", "link": "l", "position": 1}], "credits": 1}
+        ])),
+    )
+    .await;
+    let context = context_with("batch-repeat", &server.uri(), 0, true);
+    let queries = json!([{"q": "a"}, {"q": "b"}, {"q": "a"}, {"q": "a", "gl": "gb"}]);
+    let value = call(
+        &context,
+        "batch",
+        json!({"kind": "search", "queries": queries}),
+    )
+    .await;
+    assert_eq!(value.get("isError"), Some(&Value::Bool(false)), "{value}");
+    let requests = server.received_requests().await.expect("recording");
+    let sent: Vec<Value> = requests
+        .iter()
+        .map(|request| request.body_json().expect("body"))
+        .collect();
+    assert_eq!(sent.len(), 1, "{sent:?}");
+    assert_eq!(sent[0].as_array().map(Vec::len), Some(3), "{sent:?}");
+    let body = value.get("structuredContent").expect("structured content");
+    let titles: Vec<Option<&str>> = body["entries"]
+        .as_array()
+        .expect("entries")
+        .iter()
+        .map(|entry| entry["results"][0]["title"].as_str())
+        .collect();
+    assert_eq!(
+        titles,
+        [Some("one"), Some("two"), Some("one"), Some("three")]
+    );
+    assert_eq!(body["cost"]["credits"], 3, "{body}");
+    assert_settled(&context, 3);
+}
+
+#[tokio::test]
 async fn a_batch_query_with_no_upstream_entry_is_named_and_still_charged() {
     let server = serve(
         "POST",
@@ -564,7 +607,6 @@ fn every_error_variant_carries_a_code_a_message_and_a_remedy() {
         ownserp_core::Error::CreditsExhausted {
             message: "empty".to_owned(),
         },
-        ownserp_core::Error::budget(ownserp_core::BudgetCause::Spent, "10 credits"),
         ownserp_core::Error::network("calling Serper", std::io::Error::other("reset")),
         ownserp_core::Error::Config("bad value".to_owned()),
         ownserp_core::Error::keychain("reading the key", std::io::Error::other("denied")),
@@ -756,4 +798,170 @@ async fn usage_reports_the_server_version_and_the_failed_calls() {
         usage.pointer("/structuredContent/errorCount"),
         Some(&json!(1))
     );
+}
+
+fn echoing(request: &wiremock::Request) -> ResponseTemplate {
+    let answer = |query: &Value| {
+        json!({
+            "searchParameters": {"q": query["q"], "gl": query["gl"]},
+            "organic": [{"title": query["q"], "link": "https://a.example/", "position": 1}],
+            "suggestions": [{"value": query["q"]}],
+            "credits": 1
+        })
+    };
+    let body: Value = request.body_json().expect("a JSON body");
+    let answered = match body.as_array() {
+        Some(queries) => Value::Array(queries.iter().map(answer).collect()),
+        None => answer(&body),
+    };
+    ResponseTemplate::new(200).set_body_json(answered)
+}
+
+async fn echoing_server() -> MockServer {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .respond_with(echoing)
+        .mount(&server)
+        .await;
+    server
+}
+
+async fn sent_bodies(server: &MockServer) -> Vec<Value> {
+    let requests = server.received_requests().await.expect("recording");
+    requests
+        .iter()
+        .map(|request| request.body_json().expect("body"))
+        .collect()
+}
+
+fn cached_entries(value: &Value) -> Vec<bool> {
+    value["structuredContent"]["entries"]
+        .as_array()
+        .expect("entries")
+        .iter()
+        .map(|entry| {
+            let is_cached = entry["cacheHit"] == true;
+            assert_eq!(entry["cachedAgeSecs"].is_u64(), is_cached, "{entry}");
+            is_cached
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn a_batch_reads_and_fills_the_cache_of_the_single_search() {
+    let server = echoing_server().await;
+    let context = context_with("batch-cache", &server.uri(), 600, true);
+    let batch = async |queries: Value| {
+        let arguments = json!({"kind": "search", "queries": queries});
+        let value = call(&context, "batch", arguments).await;
+        assert_eq!(value["isError"], false, "{value}");
+        value
+    };
+    call(&context, "search", json!({"q": "a"})).await;
+    let live = json!({"q": "live", "tbs": "all"});
+
+    let mixed = batch(json!([{"q": "a"}, {"q": "b"}, live, {"q": "a"}])).await;
+    assert_eq!(
+        cached_entries(&mixed),
+        [true, false, false, true],
+        "{mixed}"
+    );
+    let body = &mixed["structuredContent"];
+    assert_eq!(body["cost"]["credits"], 2, "{body}");
+    assert!(body["cost"].get("cacheHit").is_none(), "{body}");
+    let titles: Vec<&Value> = (0..4)
+        .map(|place| &body["entries"][place]["results"][0]["title"])
+        .collect();
+    assert_eq!(titles, ["a", "b", "live", "a"], "{body}");
+    let sent = sent_bodies(&server).await;
+    let asked: Vec<&Value> = sent[1].as_array().expect("a batch").iter().collect();
+    assert_eq!(asked.len(), 2, "{sent:?}");
+    assert_eq!(
+        (&asked[0]["q"], &asked[1]["q"]),
+        (&json!("b"), &json!("live"))
+    );
+    assert_settled(&context, 3);
+
+    let whole = batch(json!([{"q": "b"}, {"q": "a"}])).await;
+    assert_eq!(cached_entries(&whole), [true, true], "{whole}");
+    assert_eq!(whole["structuredContent"]["cost"]["credits"], 0, "{whole}");
+    assert_eq!(
+        whole["structuredContent"]["cost"]["cacheHit"], true,
+        "{whole}"
+    );
+    let text = whole["content"][0]["text"].as_str().expect("text");
+    assert!(
+        text.starts_with("2 queries, 2 from the cache; cost: 0 credits"),
+        "{text}"
+    );
+    let single = call(&context, "search", json!({"q": "b"})).await;
+    assert_eq!(
+        single["structuredContent"]["cost"]["cacheHit"], true,
+        "{single}"
+    );
+    assert_eq!(sent_bodies(&server).await.len(), 2, "nothing more was sent");
+    assert_settled(&context, 3);
+
+    let again = batch(json!([live])).await;
+    assert_eq!(cached_entries(&again), [false], "{again}");
+    let news = json!({"kind": "news", "queries": [{"q": "a"}]});
+    let news = call(&context, "batch", news).await;
+    assert_eq!(
+        cached_entries(&news),
+        [false],
+        "another kind has its own answers"
+    );
+    assert_settled(&context, 5);
+}
+
+#[tokio::test]
+async fn a_batch_keeps_no_answer_it_cannot_place_and_no_empty_one() {
+    let answer = |query: &str, results: Value| json!({"searchParameters": {"q": query}, "organic": results, "credits": 1});
+    let found = json!([{"title": "t", "link": "https://a.example/", "position": 1}]);
+    for (label, answers) in [
+        (
+            "batch-swapped",
+            json!([answer("b", found.clone()), answer("a", found.clone())]),
+        ),
+        (
+            "batch-empty",
+            json!([answer("a", json!([])), {"message": "failed", "statusCode": 500}]),
+        ),
+        ("batch-short", json!([answer("b", found.clone())])),
+    ] {
+        let template = ResponseTemplate::new(200).set_body_json(answers);
+        let server = serve("POST", "/search", template).await;
+        let context = context_with(label, &server.uri(), 600, true);
+        for sends in 1..=2 {
+            let arguments = json!({"kind": "search", "queries": [{"q": "a"}, {"q": "b"}]});
+            let value = call(&context, "batch", arguments).await;
+            assert!(cached_entries(&value).iter().all(|hit| !hit), "{value}");
+            assert_eq!(sent_bodies(&server).await.len(), sends, "{label}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn autocomplete_answers_from_the_cache_until_tbs_asks_for_a_live_answer() {
+    let server = echoing_server().await;
+    let context = context_with("autocomplete-live", &server.uri(), 600, true);
+    for (arguments, is_cached) in [
+        (json!({"q": "how to"}), false),
+        (json!({"q": "how to"}), true),
+        (json!({"q": "how to", "tbs": "all"}), false),
+        (json!({"q": "how to", "tbs": "qdr:d"}), false),
+        (json!({"q": "how to"}), true),
+    ] {
+        let value = call(&context, "autocomplete", arguments.clone()).await;
+        let body = &value["structuredContent"];
+        assert_eq!(body["results"][0]["value"], "how to", "{value}");
+        assert_eq!(body["cost"]["cacheHit"] == true, is_cached, "{arguments}");
+    }
+    let sent = sent_bodies(&server).await;
+    assert_eq!(sent.len(), 3, "{sent:?}");
+    assert!(
+        sent.iter().all(|body| body.get("tbs").is_none()),
+        "suggestions carry no time window: {sent:?}"
+    );
+    assert_settled(&context, 3);
 }

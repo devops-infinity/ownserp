@@ -1,5 +1,6 @@
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv6Addr, SocketAddr};
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -8,16 +9,18 @@ use axum::http::header::AUTHORIZATION;
 use axum::http::{HeaderValue, StatusCode};
 use axum::middleware::Next;
 use axum::response::Response;
-use secrecy::{ExposeSecret, SecretString};
+use secrecy::ExposeSecret;
 use sha2::{Digest, Sha256};
 
 use super::{HttpState, LogLimiter, refusal, request_id_of, token_store_refusal};
 use crate::config::Settings;
 use crate::error::{Error, code};
+use crate::static_tokens::{NamedToken, StaticTokens};
 use crate::sync::lock;
 use crate::token_store::{
     LiveTokens, StoreVerdict, StoreView, TokenStatus, constant_time_eq, looks_like_store_token,
 };
+use crate::work_states::{self, Report, TOKEN_FILE, TOKEN_STORE};
 
 const FAILED_AUTH_LIMIT: u32 = 5;
 const FAILED_AUTH_WINDOW_SECS: u64 = 60;
@@ -28,56 +31,78 @@ const LOCKOUT_REMEDY: &str = "Send an active token that ownserp token create pri
 const UNAUTHORIZED_REMEDY: &str = "Send an active token that ownserp token create printed, or the token part of an entry in OWNSERP_BEARER_TOKENS or in the file named by --bearer-token-file or OWNSERP_BEARER_TOKEN_FILE, as an Authorization: Bearer header. A token holder who believes the token should work asks the operator, who runs ownserp token list on the server host to see which store tokens are active.";
 const AUTHORIZATION_HEADER_REMEDY: &str = "Send exactly one Authorization header of the form Bearer <token>, with the token as one word and nothing after it, where the token is one that ownserp token create printed or an entry of OWNSERP_BEARER_TOKENS; this refusal does not count toward the lock on failed attempts.";
 const CHALLENGE: &str = "Bearer";
+
 const INVALID_TOKEN_CHALLENGE: &str = "Bearer error=\"invalid_token\"";
 const INVALID_REQUEST_CHALLENGE: &str = "Bearer error=\"invalid_request\"";
 
-pub(super) struct NamedToken {
-    name: Arc<str>,
-    secret: SecretString,
-}
-
-impl NamedToken {
-    pub(super) fn new(name: &str, secret: SecretString) -> Self {
-        Self {
-            name: Arc::from(name),
-            secret,
-        }
-    }
-}
-
 pub(super) struct Credentials {
-    static_tokens: Vec<NamedToken>,
+    static_tokens: StaticTokens,
     store: Option<LiveTokens>,
+    ledger_dir: Option<PathBuf>,
+    told_problems: Mutex<Option<[Option<String>; 2]>>,
 }
 
 impl Credentials {
     pub(super) fn from_settings(settings: &Settings) -> Self {
         Self {
-            static_tokens: settings
-                .bearer_tokens()
-                .iter()
-                .map(|(name, secret)| NamedToken::new(name, secret.clone()))
-                .collect(),
+            static_tokens: StaticTokens::from_settings(settings),
             store: settings
                 .token_store()
                 .map(|path| LiveTokens::new(path, settings.static_token_names())),
+            ledger_dir: Some(settings.ledger_dir().to_path_buf()),
+            told_problems: Mutex::default(),
         }
     }
 
     #[cfg(test)]
     pub(super) fn new(static_tokens: Vec<NamedToken>, store: Option<LiveTokens>) -> Self {
         Self {
-            static_tokens,
+            static_tokens: StaticTokens::fixed(static_tokens),
             store,
+            ledger_dir: None,
+            told_problems: Mutex::default(),
         }
     }
 
     pub(super) fn may_name_several_callers(&self) -> bool {
-        self.static_tokens.len() > 1 || self.store.is_some()
+        self.static_tokens.is_watched()
+            || self.static_tokens.current().len() > 1
+            || self.store.is_some()
     }
 
     pub(super) fn store_view(&self, now: Instant) -> Option<StoreView> {
-        self.store.as_ref().map(|live| live.current(now))
+        self.static_tokens.refresh();
+        let view = self.store.as_ref().map(|live| {
+            live.use_static_names(self.static_tokens.names());
+            live.reread(now)
+        });
+        self.note_problems(view.as_ref());
+        view
+    }
+
+    fn note_problems(&self, view: Option<&StoreView>) {
+        let Some(ledger_dir) = &self.ledger_dir else {
+            return;
+        };
+        let problems = [
+            self.static_tokens.problem(),
+            view.and_then(|view| view.problem.clone()),
+        ];
+        let mut told = lock(&self.told_problems);
+        if told.as_ref() == Some(&problems) {
+            return;
+        }
+        let reports = [
+            Report::new(&TOKEN_FILE, "reading the bearer token file"),
+            Report::new(&TOKEN_STORE, "reading the token store tokens.json"),
+        ];
+        for (report, problem) in reports.into_iter().zip(&problems) {
+            match problem {
+                Some(problem) => work_states::note_failure(ledger_dir, &report, problem),
+                None => work_states::note_success(ledger_dir, &[report]),
+            }
+        }
+        *told = Some(problems);
     }
 
     fn last_known_view(&self, now: Instant) -> Option<StoreView> {
@@ -86,13 +111,14 @@ impl Credentials {
 
     pub(super) fn usable_count(&self, view: Option<&StoreView>) -> usize {
         self.static_tokens
+            .current()
             .len()
             .saturating_add(view.map_or(0, |view| view.usable_store_tokens))
     }
 
     fn identify(&self, presented: &str, view: Option<&StoreView>, now: u64) -> StoreVerdict {
-        let from_static =
-            matching_token(&self.static_tokens, presented).map(|token| Arc::clone(&token.name));
+        let from_static = matching_token(&self.static_tokens.current(), presented)
+            .map(|token| Arc::clone(&token.name));
         let from_store = view
             .filter(|view| !view.should_refuse_store_tokens)
             .map_or(StoreVerdict::Unknown, |view| {
@@ -108,9 +134,17 @@ impl Credentials {
 pub(super) async fn current_view(
     credentials: &Arc<Credentials>,
     now: Instant,
+    is_token_sent: bool,
 ) -> Option<StoreView> {
-    let live = credentials.store.as_ref()?;
-    if let Some(view) = live.cached(now) {
+    let cached = credentials.store.as_ref().map(|live| live.cached(now));
+    // A sent token is judged by the files as they are now, so a removed one stops on its next request.
+    let has_files = credentials.store.is_some() || credentials.static_tokens.is_watched();
+    if !has_files {
+        return None;
+    }
+    if let Some(Some(view)) = cached
+        && !is_token_sent
+    {
         return Some(view);
     }
     let reading = Arc::clone(credentials);
@@ -153,10 +187,6 @@ pub(in crate::server) struct Caller(Arc<str>);
 impl Caller {
     pub(in crate::server) fn name(&self) -> &str {
         &self.0
-    }
-
-    pub(super) fn shared_name(&self) -> Arc<str> {
-        Arc::clone(&self.0)
     }
 }
 
@@ -327,9 +357,10 @@ pub(super) async fn require_bearer(
     next: Next,
 ) -> Response {
     let now = state.clock.now();
-    let view = current_view(&state.credentials, now).await;
     let client = client_ip(&request);
     let presented = bearer_token(&request);
+    let is_token_sent = matches!(presented, Presented::Token(_));
+    let view = current_view(&state.credentials, now, is_token_sent).await;
     let shaped = store_shaped(presented);
     let unix = state.clock.unix_secs();
     let locked = client.and_then(|address| state.failed_auth.locked_for(address, now));
@@ -516,6 +547,7 @@ mod tests {
     use axum::body::Body;
     use axum::http::Request as HttpRequest;
     use axum::http::header::RETRY_AFTER;
+    use secrecy::SecretString;
     use tower::ServiceExt;
 
     #[tokio::test]
@@ -1008,7 +1040,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_running_server_sees_a_revocation_and_a_new_token_after_one_second() {
+    async fn a_running_server_sees_a_revocation_and_a_new_token_on_the_next_request() {
         let scratch = ScratchDir::new("store-live-auth");
         let setup = store_router(&scratch, &[]);
         let first = create_in(&setup, "first", None);
@@ -1026,12 +1058,6 @@ mod tests {
         crate::token_store::revoke_token(&setup.path, "first", setup.clock.unix_secs())
             .expect("revoke");
         let second = create_in(&setup, "second", None);
-        assert_eq!(
-            ok(first.clone()).await,
-            StatusCode::OK,
-            "the store is checked at most once a second"
-        );
-        setup.clock.advance(Duration::from_secs(1));
         assert_eq!(ok(first).await, StatusCode::UNAUTHORIZED);
         assert_eq!(ok(second).await, StatusCode::OK);
     }
@@ -1214,8 +1240,9 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_store_that_stays_unreadable_refuses_store_tokens_but_not_static_ones() {
-        let scratch = ScratchDir::new("store-fail-closed");
+    async fn a_broken_store_keeps_its_last_good_version_and_after_a_start_only_static_tokens_work()
+    {
+        let scratch = ScratchDir::new("store-broken");
         let setup = store_router(&scratch, &[("deploy", "secret-static-token")]);
         let token = create_in(&setup, "ci", None);
         let address = SocketAddr::from(([198, 51, 100, 70], 4000));
@@ -1224,13 +1251,13 @@ mod tests {
             StatusCode::OK
         );
         std::fs::write(&setup.path, "{broken").expect("damage");
-        setup.clock.advance(Duration::from_secs(1));
+        setup.clock.advance(Duration::from_secs(3_600));
         assert_eq!(
             status_of(&setup.router, &token, address).await,
             StatusCode::OK,
-            "the last good copy serves while the reload has failed for under a minute"
+            "the last good version serves while the store cannot be read"
         );
-        setup.clock.advance(Duration::from_secs(61));
+        let setup = store_router(&scratch, &[("deploy", "secret-static-token")]);
         let refused = setup
             .router
             .clone()

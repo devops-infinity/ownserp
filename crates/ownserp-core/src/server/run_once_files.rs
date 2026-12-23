@@ -131,8 +131,20 @@ impl Files {
         }
     }
 
+    pub(super) fn folder(&self) -> &Path {
+        &self.dir
+    }
+
     fn store(&self) -> PathBuf {
         self.dir.join(STORE_FILE)
+    }
+
+    pub(super) fn has_folder(&self) -> bool {
+        !self.dir.as_os_str().is_empty()
+    }
+
+    pub(super) fn has_store(&self) -> bool {
+        std::fs::symlink_metadata(self.store()).is_ok()
     }
 
     fn answers(&self) -> PathBuf {
@@ -201,6 +213,12 @@ impl Files {
             kept = %file_label(&aside),
             damage,
             "the run-once store was damaged, so it was moved aside and every key that could be read was kept; a repeat of a lost key pays again"
+        );
+        crate::work_states::note_moved_file(
+            &self.dir,
+            STORE_FILE,
+            &file_label(&aside),
+            "every runOnceKey that could be read is kept, and a repeat of a lost key pays again",
         );
         Ok(())
     }

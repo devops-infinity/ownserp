@@ -10,6 +10,7 @@ use crate::error::{Error, Result, code, io};
 use crate::file_safety::{
     create_new_private_file, create_private_dir, open_regular_no_follow, sync_dir,
 };
+use crate::outbound::{AnswerLimit, Outbound};
 use crate::stale_files::{is_temporary_of, remove_stale_files, temporary_name};
 
 pub(super) const MODEL_REPOSITORY_URL: &str =
@@ -214,6 +215,10 @@ fn recorded_revision(directory: &Path) -> Option<String> {
     (!trimmed.is_empty()).then(|| trimmed.to_owned())
 }
 
+pub(super) fn holds_older_revision(directory: &Path) -> bool {
+    recorded_revision(directory).is_some_and(|recorded| recorded != MODEL_REVISION)
+}
+
 fn record_revision(directory: &Path, revision: &str) -> Result<()> {
     let temporary = TemporaryFile::new(directory.join(temporary_name(REVISION_FILE, stamp())));
     let mut output = create_new_private_file(temporary.path()).map_err(io(RECORDING_REVISION))?;
@@ -259,17 +264,17 @@ const fn report(file: &ModelFile, needs_download: bool) -> PassageModelFileRepor
     }
 }
 
-pub(super) fn download_client(silence: Duration) -> Result<reqwest::Client> {
-    crate::client::outbound_client(
-        crate::client::AnswerLimit::Silence(silence),
+pub(super) fn download_client(silence: Duration) -> Result<Outbound> {
+    Outbound::new(
+        AnswerLimit::Silence(silence),
         Duration::from_secs(CONNECT_TIMEOUT_SECS),
-        reqwest::redirect::Policy::limited(MAX_REDIRECTS),
+        || reqwest::redirect::Policy::limited(MAX_REDIRECTS),
         "building the passage model client",
     )
 }
 
 pub(super) async fn sync_files(
-    client: &reqwest::Client,
+    client: &Outbound,
     base_url: &str,
     directory: &Path,
     files: &[ModelFile],
@@ -300,15 +305,9 @@ async fn lacks_verified_copy(directory: &Path, file: &ModelFile) -> Result<bool>
         .map_err(|error| io("checking a passage model file")(std::io::Error::other(error)))
 }
 
-async fn download(
-    client: &reqwest::Client,
-    url: &str,
-    directory: &Path,
-    file: &ModelFile,
-) -> Result<()> {
+async fn download(client: &Outbound, url: &str, directory: &Path, file: &ModelFile) -> Result<()> {
     let mut response = client
-        .get(url)
-        .send()
+        .send(true, |http| http.get(url))
         .await
         .map_err(|error| Error::network("downloading the passage model", error))?;
     let status = response.status().as_u16();

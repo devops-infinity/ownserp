@@ -6,7 +6,7 @@ mod metrics;
 mod readiness;
 #[cfg(test)]
 mod test_support;
-mod watchdog;
+pub(super) mod watchdog;
 
 use std::collections::HashMap;
 use std::future::Future;
@@ -33,7 +33,7 @@ use tokio_util::sync::CancellationToken;
 use tower_http::timeout::RequestBodyDeadlineLayer;
 
 use super::signals::StopRequests;
-use super::{Metrics, OwnserpHandler, PROTOCOL_VERSIONS, rest, rest_problem};
+use super::{Metrics, OwnserpHandler, PROTOCOL_VERSIONS, live_serving, rest, rest_problem};
 use crate::caller_policy::CallerPolicy;
 use crate::client::call_deadline;
 use crate::config::{Settings, bind_is_loopback};
@@ -42,7 +42,7 @@ use crate::sync::lock;
 use crate::utc::unix_now;
 
 use auth::{AuthLog, Credentials, FailedAuth};
-use gate::{CallerGate, RateLimiter};
+use gate::CallerGate;
 use listener::{LimitedListener, ListenerLimits, connection_service};
 use metrics::HttpMetrics;
 use readiness::readyz;
@@ -59,8 +59,8 @@ const SHUTDOWN_GRACE_SECS: u64 = 10;
 const SHUTDOWN_CLOSE_SECS: u64 = 3;
 const IDLE_POLL_MS: u64 = 50;
 const READINESS_LOG_SECS: u64 = 60;
-const TOKEN_STORE_UNREADABLE_MESSAGE: &str = "the token store has not been read for over 60 seconds, so store tokens are refused; static tokens still work";
-const TOKEN_STORE_UNREADABLE_REMEDY: &str = "The operator runs `ownserp doctor` on the server host: it names why the token store does not read. Check that the store file is owner-only (chmod 600), owned by the user that runs the server, in a folder only that user can write (chmod 700), and holds valid token store JSON, and that no store token has the name of a static token in OWNSERP_BEARER_TOKENS or the bearer token file. The server rereads the store every second, and /readyz answers 200 again once it reads; static tokens keep working meanwhile.";
+const TOKEN_STORE_UNREADABLE_MESSAGE: &str = "the token store has not been readable since the server started, so no store token is accepted; static tokens still work";
+const TOKEN_STORE_UNREADABLE_REMEDY: &str = "The operator runs `ownserp doctor` on the server host: it names why the token store does not read. Check that the store file is owner-only (chmod 600), owned by the user that runs the server, in a folder only that user can write (chmod 700), and holds valid token store JSON. The server reads the store again on each request that sends a token, and static tokens keep working meanwhile.";
 const PROTOCOL_VERSION_HEADER: &str = "mcp-protocol-version";
 const PROTOCOL_VERSION_REMEDY: &str = "Send one of the versions in supportedVersions as the MCP-Protocol-Version header, or leave the header out and let initialize agree on a version.";
 const PROTOCOL_BODY_REMEDY: &str = "Send one complete JSON-RPC 2.0 message as the body with POST, and send MCP-Protocol-Version only with a version this server supports.";
@@ -109,11 +109,10 @@ pub(super) struct HttpState {
     auth_log: Arc<AuthLog>,
     gate: Arc<Semaphore>,
     caller_gate: Option<Arc<CallerGate>>,
-    rate_limiter: Option<Arc<RateLimiter>>,
     clock: Clock,
     readiness_log: Arc<LogLimiter>,
     draining: Arc<AtomicBool>,
-    accepted_hosts: Arc<hosts::AcceptedHosts>,
+    accepted_hosts: Arc<hosts::LiveHosts>,
     request_deadline: Duration,
     body_deadline: Duration,
     pub(super) handler: OwnserpHandler,
@@ -348,11 +347,10 @@ fn build_state(settings: &Settings, handler: OwnserpHandler, shared: Shared) -> 
         auth_log: Arc::default(),
         gate: shared.gate,
         caller_gate,
-        rate_limiter: RateLimiter::new(settings.rate_limit_per_minute()).map(Arc::new),
         clock: Clock::system(),
         readiness_log: Arc::new(LogLimiter::new(Duration::from_secs(READINESS_LOG_SECS))),
         draining: shared.draining,
-        accepted_hosts: Arc::new(hosts::AcceptedHosts::new(
+        accepted_hosts: Arc::new(hosts::LiveHosts::new(
             settings.bind(),
             settings.allowed_hosts(),
         )),
@@ -455,12 +453,12 @@ async fn start_handler(settings: &Settings) -> Result<OwnserpHandler> {
         .map_err(|error| Error::Io {
             context: "loading the caller policy",
             source: std::io::Error::other(error),
-        })??;
+        })?;
     let request_deadline = call_deadline(settings.request_timeout_secs());
     let handler = OwnserpHandler::start(settings.clone(), request_deadline)
         .await?
         .with_callers(callers);
-    crate::caller_policy::keep_fresh(&handler.callers);
+    live_serving::keep_fresh(&handler);
     Ok(handler)
 }
 
@@ -484,12 +482,6 @@ fn listener_is_loopback(listener: &TcpListener) -> bool {
         .is_ok_and(|address| bind_is_loopback(&address.to_string()))
 }
 
-fn warn_about_open_spending(settings: &Settings) {
-    if !settings.spending_is_capped() {
-        tracing::warn!(bind = %settings.bind(), "{}", Settings::UNCAPPED_SPEND_WARNING);
-    }
-}
-
 async fn serve_listener(
     listener: TcpListener,
     handler: OwnserpHandler,
@@ -499,7 +491,6 @@ async fn serve_listener(
     second_shutdown: impl Future<Output = ()>,
 ) -> Result<()> {
     let is_loopback = listener_is_loopback(&listener);
-    warn_about_open_spending(settings);
     let cancel = handler.cancellation_token();
     let shared = Shared::new(MAX_CONCURRENT_REQUESTS);
     let in_flight = InFlight {
@@ -508,7 +499,8 @@ async fn serve_listener(
         calls: handler.metrics(),
     };
     let flusher = handler.clone();
-    let _watchdog = watchdog::Watchdog::start(Duration::from_secs(STALL_EXIT_SECS));
+    let ledger_dir = settings.ledger_dir().to_path_buf();
+    let _watchdog = watchdog::Watchdog::start(Duration::from_secs(STALL_EXIT_SECS), ledger_dir);
     let app = build_app(handler, settings, shared.clone());
     let (stop_tx, mut stop_rx) = watch::channel(false);
     let listener = LimitedListener::new(
@@ -760,8 +752,8 @@ fn protocol_refusal(status: StatusCode, said: &str) -> (&'static str, &'static s
 }
 
 fn longest_call_deadline(settings: &Settings) -> Duration {
-    crate::tools::specs::enabled_specs(settings)
-        .into_iter()
+    crate::tools::specs::SPECS
+        .iter()
         .map(|spec| spec.call_deadline(settings))
         .fold(
             call_deadline(settings.request_timeout_secs()),
@@ -790,8 +782,7 @@ mod tests {
     const NEWER_ROW: &[u8] = b"{\"v\":9,\"lane\":\"x\"}\n";
     const PROBE_ID: &str = "0199c1d2-7c3e-7b4a-9f10-5e2d8a4b6c01";
     const MINIMAL_PROBLEM_KEYS: [&str; 5] = ["code", "detail", "status", "title", "type"];
-    const BUDGET_PROFILE: &str = "session_budget_credits = 1000\n";
-    pub(super) const SPEND_CAP_TOKENS: (&str, &str) = (
+    pub(super) const ALPHA_TOKENS: (&str, &str) = (
         "OWNSERP_BEARER_TOKENS",
         "alpha:alpha-token-0918273645akblcmdneofpgqhr",
     );
@@ -1111,11 +1102,7 @@ mod tests {
     #[tokio::test]
     async fn every_refusal_of_a_protected_route_is_a_documented_status() {
         let scratch = ScratchDir::new("documented-statuses");
-        let (router, _) = full_app(
-            &scratch,
-            &[KEY_ENV, SPEND_CAP_TOKENS],
-            MAX_CONCURRENT_REQUESTS,
-        );
+        let (router, _) = full_app(&scratch, &[KEY_ENV, ALPHA_TOKENS], MAX_CONCURRENT_REQUESTS);
         let document = crate::server::openapi::document(&[]);
         let refusals = [
             (rest::METRICS_PATH, "get", vec![401, 403, 405]),
@@ -1258,11 +1245,7 @@ mod tests {
     #[tokio::test]
     async fn a_wrong_method_on_an_operations_route_is_a_problem_that_names_the_allowed_ones() {
         let scratch = ScratchDir::new("operations-method");
-        let (router, _) = full_app(
-            &scratch,
-            &[KEY_ENV, SPEND_CAP_TOKENS],
-            MAX_CONCURRENT_REQUESTS,
-        );
+        let (router, _) = full_app(&scratch, &[KEY_ENV, ALPHA_TOKENS], MAX_CONCURRENT_REQUESTS);
         for path in ["/healthz", "/startupz", "/readyz", "/metrics"] {
             let mut request = probe_request("POST", path, Some(PROBE_ID));
             request.headers_mut().insert(
@@ -1347,17 +1330,7 @@ mod tests {
     }
 
     #[test]
-    fn spending_is_uncapped_only_without_a_budget_and_a_ceiling() {
-        let scratch = ScratchDir::new("uncapped");
-        assert!(!test_settings(&scratch, &[], false).spending_is_capped());
-        let scratch = ScratchDir::new("budget");
-        std::fs::write(scratch.profile(), "session_budget_credits = 40\n").expect("profile");
-        let budget = test_settings(&scratch, &[], false);
-        assert!(budget.spending_is_capped());
-    }
-
-    #[test]
-    fn spend_cap_every_startup_refusal_is_joined_into_one_error() {
+    fn every_startup_refusal_is_joined_into_one_error() {
         assert!(joined_refusal(Vec::new()).is_none());
         let joined = joined_refusal(vec![
             Error::Config("first".to_owned()),
@@ -1427,7 +1400,7 @@ mod tests {
         let scratch = ScratchDir::new("hangup");
         let upstream = delayed_search_upstream(Duration::from_millis(500), 200).await;
         let (handler, settings) =
-            handler_against(&scratch, &[KEY_ENV, SPEND_CAP_TOKENS], &upstream.uri());
+            handler_against(&scratch, &[KEY_ENV, ALPHA_TOKENS], &upstream.uri());
         let ledger = ledger_file(&settings);
         let (address, server) = start(
             handler,
@@ -1464,7 +1437,7 @@ mod tests {
     async fn an_idle_server_on_loopback_stops_without_the_drain() {
         let scratch = ScratchDir::new("idle-stop");
         let (handler, settings) =
-            handler_against(&scratch, &[KEY_ENV, SPEND_CAP_TOKENS], "http://127.0.0.1:9");
+            handler_against(&scratch, &[KEY_ENV, ALPHA_TOKENS], "http://127.0.0.1:9");
         let slow = ShutdownTiming {
             drain: Duration::from_secs(60),
             ..QUICK_STOP
@@ -1484,7 +1457,7 @@ mod tests {
         let scratch = ScratchDir::new("second-signal");
         let upstream = delayed_search_upstream(Duration::from_secs(60), 200).await;
         let (handler, settings) =
-            handler_against(&scratch, &[KEY_ENV, SPEND_CAP_TOKENS], &upstream.uri());
+            handler_against(&scratch, &[KEY_ENV, ALPHA_TOKENS], &upstream.uri());
         let ledger = ledger_file(&settings);
         let slow = ShutdownTiming {
             drain: Duration::from_secs(60),
@@ -1529,7 +1502,7 @@ mod tests {
         let scratch = ScratchDir::new("drain");
         let upstream = delayed_search_upstream(Duration::from_secs(1), 200).await;
         let (handler, settings) =
-            handler_against(&scratch, &[KEY_ENV, SPEND_CAP_TOKENS], &upstream.uri());
+            handler_against(&scratch, &[KEY_ENV, ALPHA_TOKENS], &upstream.uri());
         let ledger = ledger_file(&settings);
         let timing = ShutdownTiming {
             drain: Duration::from_millis(100),
@@ -1563,9 +1536,9 @@ mod tests {
                 for healthy in [false, true] {
                     let class = format!("draining={draining} key={key} healthy={healthy}");
                     let env: &[(&'static str, &'static str)] = if key {
-                        &[KEY_ENV, SPEND_CAP_TOKENS]
+                        &[KEY_ENV, ALPHA_TOKENS]
                     } else {
-                        &[SPEND_CAP_TOKENS]
+                        &[ALPHA_TOKENS]
                     };
                     let scratch = ScratchDir::new("ready-class");
                     let settings = test_settings(&scratch, env, false);
@@ -1577,13 +1550,13 @@ mod tests {
                         add_a_newer_row(&ledger);
                         assert!(
                             handler
-                                .context
+                                .context()
                                 .ledger
-                                .reserve(crate::Credits::new(1), crate::Credits::new(100))
+                                .reserve(crate::Credits::new(1))
                                 .is_err(),
                             "{class}"
                         );
-                        assert!(!handler.context.ledger.healthy(), "{class}");
+                        assert!(!handler.context().ledger.healthy(), "{class}");
                     }
                     shared.draining.store(draining, Ordering::SeqCst);
                     let ready = ask(&router, "/readyz").await;
@@ -1624,7 +1597,7 @@ mod tests {
         let scratch = ScratchDir::new("router-host-origin");
         let upstream = delayed_search_upstream(Duration::ZERO, 200).await;
         let (handler, settings) =
-            handler_against(&scratch, &[KEY_ENV, SPEND_CAP_TOKENS], &upstream.uri());
+            handler_against(&scratch, &[KEY_ENV, ALPHA_TOKENS], &upstream.uri());
         let router = build_app(handler, &settings, Shared::new(MAX_CONCURRENT_REQUESTS));
         let request = |method: &str, path: &str, host: &str, origin: Option<&str>| {
             let mut builder = HttpRequest::builder()
@@ -1673,7 +1646,7 @@ mod tests {
         let scratch = ScratchDir::new("router-local-host");
         let upstream = delayed_search_upstream(Duration::ZERO, 200).await;
         let (handler, settings) =
-            handler_against(&scratch, &[KEY_ENV, SPEND_CAP_TOKENS], &upstream.uri());
+            handler_against(&scratch, &[KEY_ENV, ALPHA_TOKENS], &upstream.uri());
         let router = build_app(handler, &settings, Shared::new(MAX_CONCURRENT_REQUESTS));
         let tools = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"}).to_string();
         let search = format!("{}/search", rest::REST_PREFIX);
@@ -1734,7 +1707,7 @@ mod tests {
         let scratch = ScratchDir::new("stalled-body");
         let upstream = delayed_search_upstream(Duration::ZERO, 200).await;
         let (handler, settings) =
-            handler_against(&scratch, &[KEY_ENV, SPEND_CAP_TOKENS], &upstream.uri());
+            handler_against(&scratch, &[KEY_ENV, ALPHA_TOKENS], &upstream.uri());
         let shared = Shared::new(MAX_CONCURRENT_REQUESTS);
         let mut state = build_state(&settings, handler, shared.clone());
         assert_eq!(state.body_deadline, Duration::from_secs(BODY_DEADLINE_SECS));
@@ -1781,7 +1754,7 @@ mod tests {
         let scratch = ScratchDir::new("broken-body");
         let upstream = delayed_search_upstream(Duration::ZERO, 200).await;
         let (handler, settings) =
-            handler_against(&scratch, &[KEY_ENV, SPEND_CAP_TOKENS], &upstream.uri());
+            handler_against(&scratch, &[KEY_ENV, ALPHA_TOKENS], &upstream.uri());
         let (address, server) = start(
             handler,
             settings,
@@ -1822,11 +1795,7 @@ mod tests {
     #[tokio::test]
     async fn a_plain_transport_refusal_becomes_a_problem_and_a_json_rpc_error_stays() {
         let scratch = ScratchDir::new("mcp-problem-fallback");
-        let (router, _) = full_app(
-            &scratch,
-            &[KEY_ENV, SPEND_CAP_TOKENS],
-            MAX_CONCURRENT_REQUESTS,
-        );
+        let (router, _) = full_app(&scratch, &[KEY_ENV, ALPHA_TOKENS], MAX_CONCURRENT_REQUESTS);
         let ping = r#"{"jsonrpc": "2.0", "id": 1, "method": "ping"}"#;
         let refused = router
             .clone()
@@ -1871,11 +1840,7 @@ mod tests {
     #[tokio::test]
     async fn an_unsupported_protocol_version_header_is_refused_with_the_supported_versions() {
         let scratch = ScratchDir::new("mcp-protocol-version");
-        let (router, _) = full_app(
-            &scratch,
-            &[KEY_ENV, SPEND_CAP_TOKENS],
-            MAX_CONCURRENT_REQUESTS,
-        );
+        let (router, _) = full_app(&scratch, &[KEY_ENV, ALPHA_TOKENS], MAX_CONCURRENT_REQUESTS);
         let ping = r#"{"jsonrpc": "2.0", "id": 1, "method": "ping"}"#;
         let refused = router
             .clone()
@@ -1955,7 +1920,7 @@ mod tests {
     async fn the_readiness_remedy_follows_the_fault_it_reports() {
         for board in [true, false] {
             let scratch = ScratchDir::new("ready-remedy");
-            let settings = test_settings(&scratch, &[KEY_ENV, SPEND_CAP_TOKENS], false);
+            let settings = test_settings(&scratch, &[KEY_ENV, ALPHA_TOKENS], false);
             let handler = OwnserpHandler::new(settings.clone()).expect("handler");
             let router = build_app(
                 handler.clone(),
@@ -1971,9 +1936,9 @@ mod tests {
             }
             assert!(
                 handler
-                    .context
+                    .context()
                     .ledger
-                    .reserve(crate::Credits::new(1), crate::Credits::new(100))
+                    .reserve(crate::Credits::new(1))
                     .is_err()
             );
             let metrics = ask_as(&router, "/metrics", Some(ALPHA)).await.json();
@@ -1992,12 +1957,12 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn readiness_drops_on_a_newer_ledger_row_and_returns_once_it_is_gone() {
+    async fn a_newer_ledger_row_stops_no_call_and_readiness_returns_once_it_is_gone() {
         let scratch = ScratchDir::new("ready-heal");
-        std::fs::write(scratch.profile(), BUDGET_PROFILE).expect("profile");
+        std::fs::write(scratch.profile(), "session_budget_credits = 1000\n").expect("profile");
         let upstream = delayed_search_upstream(Duration::ZERO, 200).await;
         let (handler, settings) =
-            handler_against(&scratch, &[KEY_ENV, SPEND_CAP_TOKENS], &upstream.uri());
+            handler_against(&scratch, &[KEY_ENV, ALPHA_TOKENS], &upstream.uri());
         let ledger = ledger_file(&settings);
         let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
         let (address, server) = start(
@@ -2018,10 +1983,9 @@ mod tests {
         assert_eq!(ledger_rows(&ledger).len(), 1);
 
         let length = add_a_newer_row(&ledger);
-        let refused = exchange(address, "POST", &search_path, search).await;
-        assert_eq!(refused.status, 503, "{}", refused.body);
-        assert_eq!(refused.json()["code"], code::LEDGER_FAULT);
-        assert_eq!(upstream_count(&upstream).await, 1, "no upstream call");
+        let unrecorded = exchange(address, "POST", &search_path, search).await;
+        assert_eq!(unrecorded.status, 200, "{}", unrecorded.body);
+        assert_eq!(upstream_count(&upstream).await, 2, "the call still runs");
 
         let ledger_path = ledger.display().to_string();
         let unready = exchange(address, "GET", "/readyz", "").await;
@@ -2043,8 +2007,12 @@ mod tests {
 
         let again = exchange(address, "POST", &search_path, search).await;
         assert_eq!(again.status, 200, "{}", again.body);
-        assert_eq!(upstream_count(&upstream).await, 2);
-        assert!(crate::ledger::verify(&ledger).expect("the chain verifies") >= 2);
+        assert_eq!(upstream_count(&upstream).await, 3);
+        assert_eq!(
+            crate::ledger::verify(&ledger).expect("the chain verifies"),
+            3,
+            "the row of the call without a ledger was kept"
+        );
         let _ = stop_tx.send(());
         let _ = tokio::time::timeout(Duration::from_secs(10), server).await;
     }
@@ -2054,7 +2022,7 @@ mod tests {
         let scratch = ScratchDir::new("mcp-hangup");
         let upstream = delayed_search_upstream(Duration::from_millis(500), 200).await;
         let (handler, settings) =
-            handler_against(&scratch, &[KEY_ENV, SPEND_CAP_TOKENS], &upstream.uri());
+            handler_against(&scratch, &[KEY_ENV, ALPHA_TOKENS], &upstream.uri());
         let ledger = ledger_file(&settings);
         let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
         let (address, server) = start(
@@ -2143,11 +2111,11 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn mcp_and_rest_share_run_once_keys_budget_and_ledger_per_caller() {
+    async fn mcp_and_rest_share_run_once_keys_and_the_ledger_per_caller() {
         let scratch = ScratchDir::new("mcp-rest-run-once");
         let upstream = delayed_search_upstream(Duration::ZERO, 200).await;
         let (handler, settings) =
-            handler_against(&scratch, &[KEY_ENV, SPEND_CAP_TOKENS], &upstream.uri());
+            handler_against(&scratch, &[KEY_ENV, ALPHA_TOKENS], &upstream.uri());
         let ledger = ledger_file(&settings);
         let router = app(handler, &settings);
         let arguments = json!({"q": "apple", "runOnceKey": "mcp-rest-shared-0001"});

@@ -1,68 +1,234 @@
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::marker::PhantomData;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use serde::Deserialize;
-use serde_json::{Map, Value};
+use serde::de::{IgnoredAny, MapAccess, Visitor};
+use serde::{Deserialize, Deserializer};
+use serde_json::Value;
 
-use crate::config::Settings;
-use crate::error::{Error, HELD_RETRY_SECS, Result, code};
+use crate::config::{Settings, read_token_file_entries};
+use crate::error::{Error, Result, code};
 use crate::file_safety::read_private_text_retrying;
 use crate::file_stamp::{FileStamp, stamp_of};
-use crate::holds::{least_hold, scrape_tool, worst_hold};
-use crate::ledger::CallerUse;
+use crate::ledger::{ChainUse, Ledger, ledger_file_path};
+use crate::numbers::{CallerNumbers, ReferenceNumber, shared_credits_number};
 use crate::sync::lock;
-use crate::text::{counted, tool_label};
+use crate::text::{LABEL_CHARS, clean, tool_label};
 use crate::token_store::TokenStore;
-use crate::tools::specs::{self, ToolKind};
-use crate::utc::whole_seconds_up;
+use crate::tools::specs;
+use crate::work_states::{self, CALLER_POLICY, CALLER_POLICY_ENTRY, Report};
 
 pub(crate) const POLICY_FILE: &str = "callers.json";
 const MAX_POLICY_BYTES: u64 = 64 * 1024;
-const MAX_CALLS_PER_MINUTE: u32 = 100_000;
-const MAX_CALLS_PER_DAY: u32 = 10_000_000;
-const MAX_CREDITS_PER_DAY: u64 = 1_000_000_000;
-const MAX_POWER_CREDITS: u64 = 1_000_000_000;
 const MINUTE: Duration = Duration::from_secs(60);
-const RECHECK_EVERY: Duration = Duration::from_secs(1);
-const WARN_EVERY: Duration = Duration::from_secs(60);
-const NEVER_FITS_REMEDY: &str = "This call reserves more credits than creditsPerDay lets this caller spend in a whole 24-hour window, so waiting does not help and sending it again fails the same way. Send a cheaper call instead, as the message names. Only the operator can raise creditsPerDay for this caller in callers.json, in the folder of tokens.json; the server reads a changed file within a second.";
 const POLICY_SHAPE: &str = r#"{"callers": {"<token name>": {"tools": ["search"], "callsPerMinute": 60, "callsPerDay": 5000, "creditsPerDay": 2000, "powerCredits": 5000}}}"#;
 
 #[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[serde(deny_unknown_fields)]
 struct PolicyFile {
-    callers: BTreeMap<String, CallerRule>,
+    callers: Members<GivenEntry>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+/// The members of a JSON object in their order, so a name that is written twice is seen.
+#[derive(Debug)]
+struct Members<T>(Vec<(String, T)>);
+
+struct MembersVisitor<T>(PhantomData<T>);
+
+impl<'de, T: Deserialize<'de>> Deserialize<'de> for Members<T> {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> std::result::Result<Self, D::Error> {
+        deserializer.deserialize_map(MembersVisitor(PhantomData))
+    }
+}
+
+impl<'de, T: Deserialize<'de>> Visitor<'de> for MembersVisitor<T> {
+    type Value = Members<T>;
+
+    fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("an object")
+    }
+
+    fn visit_map<A: MapAccess<'de>>(
+        self,
+        mut entries: A,
+    ) -> std::result::Result<Self::Value, A::Error> {
+        let mut found = Vec::new();
+        while let Some(member) = entries.next_entry()? {
+            found.push(member);
+        }
+        Ok(Members(found))
+    }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(untagged)]
+enum GivenEntry {
+    Members(Members<Value>),
+    Other(IgnoredAny),
+}
+
+/// What the `tools` of an entry say.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum GivenTools {
+    Unset,
+    Names(Vec<String>),
+    Unreadable,
+}
+
+impl GivenTools {
+    fn narrowed_by(self, other: Self) -> Self {
+        match (self, other) {
+            (Self::Unreadable, _) | (_, Self::Unreadable) => Self::Unreadable,
+            (Self::Unset, found) | (found, Self::Unset) => found,
+            (Self::Names(names), Self::Names(others)) => {
+                Self::Names(kept_among(names, Some(&others)))
+            }
+        }
+    }
+}
+
+fn kept_among(names: Vec<String>, allowed: Option<&Vec<String>>) -> Vec<String> {
+    names
+        .into_iter()
+        .filter(|name| allowed.is_none_or(|allowed| allowed.contains(name)))
+        .collect()
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 struct CallerRule {
     tools: Option<Vec<String>>,
-    calls_per_minute: Option<u32>,
-    calls_per_day: Option<u32>,
-    credits_per_day: Option<u64>,
-    power_credits: Option<u64>,
+    numbers: CallerNumbers,
 }
 
-impl CallerRule {
-    fn allows(&self, tool: &str) -> bool {
-        self.tools
-            .as_ref()
-            .is_none_or(|tools| tools.iter().any(|allowed| allowed == tool))
+/// One caller's entries while they are read; `problems` make its tool list uncertain, `remarks` do not.
+#[derive(Debug)]
+struct EntryReader<'a> {
+    caller: &'a str,
+    tools: GivenTools,
+    numbers: CallerNumbers,
+    problems: Vec<String>,
+    remarks: &'a mut Vec<String>,
+}
+
+impl EntryReader<'_> {
+    fn read(&mut self, entry: GivenEntry) {
+        let GivenEntry::Members(Members(members)) = entry else {
+            self.problems.push("is not an object".to_owned());
+            self.tools = GivenTools::Unreadable;
+            return;
+        };
+        let mut found = GivenTools::Unset;
+        let mut has_unknown_member = false;
+        for (name, value) in members {
+            match name.as_str() {
+                "tools" => {
+                    let given = self.tools_from(value);
+                    if found != GivenTools::Unset {
+                        self.problems.push("holds tools more than once".to_owned());
+                    }
+                    found = found.narrowed_by(given);
+                }
+                "callsPerMinute" => self.numbers.calls_per_minute = self.number(&name, &value),
+                "callsPerDay" => self.numbers.calls_per_day = self.number(&name, &value),
+                "creditsPerDay" => self.numbers.credits_per_day = self.number(&name, &value),
+                "powerCredits" => self.numbers.power_credits = self.number(&name, &value),
+                _ => {
+                    has_unknown_member = true;
+                    self.problems.push(format!(
+                        "holds {}, which is not a member of an entry",
+                        tool_label(&name)
+                    ));
+                }
+            }
+        }
+        // The unknown member may be a misspelled tools, so no list does not mean every tool.
+        if has_unknown_member && found == GivenTools::Unset {
+            found = GivenTools::Unreadable;
+        }
+        self.tools = std::mem::replace(&mut self.tools, GivenTools::Unset).narrowed_by(found);
     }
 
-    const fn counts_minute(&self) -> bool {
-        self.calls_per_minute.is_some()
+    fn tools_from(&mut self, value: Value) -> GivenTools {
+        let names = match value {
+            Value::Null => return GivenTools::Unset,
+            Value::Array(names) => names,
+            _ => {
+                self.problems
+                    .push("holds tools that are not a list".to_owned());
+                return GivenTools::Unreadable;
+            }
+        };
+        if names.is_empty() {
+            self.problems.push(
+                "holds an empty tools list, so it allows no tool; leave tools out to allow every tool"
+                    .to_owned(),
+            );
+        }
+        let mut known = Vec::new();
+        for name in names {
+            match name.as_str().filter(|name| specs::find(name).is_some()) {
+                Some(name) => known.push(name.to_owned()),
+                None => self.problems.push(format!(
+                    "lists {}, which is not a tool",
+                    clean(name.as_str().unwrap_or(&name.to_string()), LABEL_CHARS)
+                )),
+            }
+        }
+        GivenTools::Names(known)
     }
+
+    fn number(&mut self, name: &str, given: &Value) -> Option<u64> {
+        if given.is_null() {
+            return None;
+        }
+        let number = given.as_u64();
+        if number.is_none() {
+            self.remarks.push(format!(
+                "{name} of {} is {}, which is not a whole number of 0 or more, so it is left out",
+                tool_label(self.caller),
+                clean(&given.to_string(), LABEL_CHARS)
+            ));
+        }
+        number
+    }
+
+    // A broken entry never allows more than its last good version did, and without one only what it surely names.
+    fn rule(self, last_good: Option<&CallerRule>) -> (CallerRule, Vec<String>) {
+        let tools = match self.tools {
+            GivenTools::Unset => None,
+            GivenTools::Names(names) if self.problems.is_empty() => Some(names),
+            GivenTools::Names(names) => Some(kept_among(
+                names,
+                last_good.and_then(|rule| rule.tools.as_ref()),
+            )),
+            GivenTools::Unreadable => {
+                last_good.map_or_else(|| Some(Vec::new()), |rule| rule.tools.clone())
+            }
+        };
+        let rule = CallerRule {
+            tools,
+            numbers: self.numbers,
+        };
+        (rule, self.problems)
+    }
+}
+
+type Rules = BTreeMap<String, CallerRule>;
+
+#[derive(Debug, Default)]
+struct ReadPolicy {
+    rules: Rules,
+    broken_entries: BTreeMap<String, String>,
+    remarks: Vec<String>,
 }
 
 #[derive(Debug, Clone, Copy)]
 struct MinuteWindow {
     started: Instant,
-    calls: u32,
+    calls: u64,
 }
 
 impl MinuteWindow {
@@ -81,77 +247,48 @@ impl MinuteWindow {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct CallerCaps {
-    pub(crate) name: String,
-    calls_per_day: Option<u32>,
-    credits_per_day: Option<u64>,
-    pub(crate) power_credits: Option<u64>,
-}
-
-impl CallerCaps {
-    fn from_rule(caller: &str, rule: Option<&CallerRule>) -> Self {
-        Self {
-            name: caller.to_owned(),
-            calls_per_day: rule.and_then(|rule| rule.calls_per_day),
-            credits_per_day: rule.and_then(|rule| rule.credits_per_day),
-            power_credits: rule.and_then(|rule| rule.power_credits),
-        }
-    }
-
-    #[cfg(test)]
-    pub(crate) fn limited_to(
-        caller: &str,
-        calls_per_day: Option<u32>,
-        credits_per_day: Option<u64>,
-        power_credits: Option<u64>,
-    ) -> Self {
-        Self {
-            name: caller.to_owned(),
-            calls_per_day,
-            credits_per_day,
-            power_credits,
-        }
-    }
-
-    pub(crate) const fn counts_day(&self) -> bool {
-        self.calls_per_day.is_some() || self.credits_per_day.is_some()
-    }
-
-    pub(crate) const fn limits_spend(&self) -> bool {
-        self.counts_day() || self.power_credits.is_some()
-    }
-
-    pub(crate) fn refusal(&self, usage: &CallerUse, hold: u64) -> Option<Error> {
-        if let Some(limit) = self.calls_per_day
-            && let Some(error) = calls_refusal(&self.name, usage, u64::from(limit))
-        {
-            return Some(error);
-        }
-        let limit = self.credits_per_day.filter(|_| hold > 0)?;
-        let committed = usage.day_credits().saturating_add(usage.held.credits);
-        (committed.saturating_add(hold) > limit)
-            .then(|| credits_refusal(&self.name, usage, hold, limit))
-    }
-}
-
 #[derive(Debug, Default)]
 struct PolicyState {
-    rules: Arc<BTreeMap<String, CallerRule>>,
-    stamp: Option<FileStamp>,
-    store_stamp: Option<FileStamp>,
+    rules: Arc<Rules>,
+    last_good_rules: Rules,
+    broken_entries: BTreeMap<String, String>,
+    file_problem: Option<String>,
+    known_callers: BTreeSet<String>,
+    stamps: Stamps,
+    is_missing: bool,
     confirmed_at: Option<Instant>,
-    failing_since: Option<Instant>,
-    warned_at: Option<Instant>,
     minutes: HashMap<String, MinuteWindow>,
+}
+
+impl PolicyState {
+    // While the file cannot be read, a caller that is newer than its last good version may have an entry in it.
+    fn is_unknown(&self, caller: &str) -> bool {
+        self.file_problem.is_some()
+            && !self.rules.contains_key(caller)
+            && !self.known_callers.contains(caller)
+    }
+
+    fn tools_of(&self, caller: &str) -> Option<Vec<String>> {
+        if self.is_unknown(caller) {
+            return Some(Vec::new());
+        }
+        self.rules.get(caller).and_then(|rule| rule.tools.clone())
+    }
 }
 
 #[derive(Debug)]
 struct PolicySource {
     path: PathBuf,
     store: PathBuf,
-    static_names: Vec<String>,
-    enabled_tools: Vec<&'static str>,
+    ledger_dir: PathBuf,
+}
+
+/// When the policy and the two files that name the callers changed last.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct Stamps {
+    policy: Option<FileStamp>,
+    token_store: Option<FileStamp>,
+    token_file: Option<FileStamp>,
 }
 
 impl PolicySource {
@@ -160,11 +297,7 @@ impl PolicySource {
         Some(Self {
             path: policy_path(store)?,
             store: store.to_path_buf(),
-            static_names: settings.static_token_names(),
-            enabled_tools: specs::enabled_specs(settings)
-                .into_iter()
-                .map(|spec| spec.name)
-                .collect(),
+            ledger_dir: settings.ledger_dir().to_path_buf(),
         })
     }
 
@@ -172,139 +305,154 @@ impl PolicySource {
         policy_label(&self.path)
     }
 
-    fn stamps(&self) -> Result<(Option<FileStamp>, Option<FileStamp>)> {
-        let stamp = stamp_of(&self.path).map_err(|error| unreadable(&self.path, &error))?;
-        let store = stamp_of(&self.store).map_err(|error| unreadable(&self.store, &error))?;
-        Ok((stamp, store))
+    fn stamps(&self, settings: &Settings) -> Result<Stamps> {
+        let stamp = |path: &Path| stamp_of(path).map_err(|error| unreadable(path, &error));
+        Ok(Stamps {
+            policy: stamp(&self.path)?,
+            token_store: stamp(&self.store)?,
+            token_file: match settings.bearer_token_file() {
+                Some(path) => stamp(path)?,
+                None => None,
+            },
+        })
     }
 
-    fn read(&self) -> Result<BTreeMap<String, CallerRule>> {
+    fn read(&self, settings: &Settings, last_good: &Rules) -> Result<ReadPolicy> {
         if let Err(error) = std::fs::symlink_metadata(&self.path)
             && error.kind() == std::io::ErrorKind::NotFound
         {
-            return Ok(BTreeMap::new());
+            return Ok(ReadPolicy::default());
         }
+        let file = read_policy_file(&self.path, &self.label())?;
+        let mut entries: BTreeMap<String, Vec<GivenEntry>> = BTreeMap::new();
+        for (caller, entry) in file.callers.0 {
+            entries.entry(caller).or_default().push(entry);
+        }
+        let mut read = ReadPolicy::default();
+        for (caller, given) in entries {
+            let mut reader = EntryReader {
+                caller: &caller,
+                tools: GivenTools::Unset,
+                numbers: CallerNumbers::default(),
+                problems: Vec::new(),
+                remarks: &mut read.remarks,
+            };
+            if given.len() > 1 {
+                reader
+                    .problems
+                    .push("stands in the file more than once".to_owned());
+            }
+            for entry in given {
+                reader.read(entry);
+            }
+            let (rule, problems) = reader.rule(last_good.get(&caller));
+            read.remarks
+                .extend(turned_off_remark(settings, &caller, &rule));
+            if !problems.is_empty() {
+                let allowed = rule.tools.as_ref().map_or_else(
+                    || "every tool".to_owned(),
+                    |tools| {
+                        if tools.is_empty() {
+                            "no tool".to_owned()
+                        } else {
+                            tools.join(", ")
+                        }
+                    },
+                );
+                read.broken_entries.insert(
+                    caller.clone(),
+                    format!(
+                        "it {}; until it is fixed it allows {allowed}",
+                        problems.join(" and ")
+                    ),
+                );
+            }
+            read.rules.insert(caller, rule);
+        }
+        Ok(read)
+    }
+
+    // The entries stay loaded, so a token made later never answers one call without its tool list.
+    fn callers_without_token(rules: &Rules, names: &BTreeSet<String>) -> Vec<String> {
+        rules
+            .keys()
+            .filter(|caller| !names.contains(*caller))
+            .map(|caller| tool_label(caller))
+            .collect()
+    }
+
+    fn caller_names(&self, settings: &Settings) -> Option<BTreeSet<String>> {
+        let store = TokenStore::load(&self.store).ok()?;
+        let mut names: BTreeSet<String> = store
+            .tokens()
+            .iter()
+            .map(|token| token.name().to_owned())
+            .collect();
+        names.extend(match settings.bearer_token_file() {
+            Some(path) => read_token_file_entries(path)
+                .ok()?
+                .0
+                .into_iter()
+                .map(|(name, _)| name)
+                .collect(),
+            None => settings.static_token_names(),
+        });
+        Some(names)
+    }
+
+    fn warn_about(&self, read: &ReadPolicy, names: Option<&BTreeSet<String>>) {
         let label = self.label();
-        let file = read_policy_file(&self.path, &label)?;
-        for (caller, rule) in &file.callers {
-            self.check_rule(&label, caller, rule)?;
+        for remark in &read.remarks {
+            tracing::warn!("{label}: {remark}");
         }
-        let callers_without_token = self.callers_without_token(&file.callers);
+        let callers_without_token = names.map_or_else(Vec::new, |names| {
+            Self::callers_without_token(&read.rules, names)
+        });
         if !callers_without_token.is_empty() {
             tracing::warn!(
                 callers = %callers_without_token.join(", "),
                 "{label} has entries for callers no bearer token names, so those entries change nothing until a token with that name exists"
             );
         }
-        Ok(file.callers)
     }
 
-    // The entries stay loaded, so a token made later never answers one call without its limits.
-    fn callers_without_token(&self, rules: &BTreeMap<String, CallerRule>) -> Vec<String> {
-        let Ok(names) = self.caller_names() else {
-            return Vec::new();
-        };
-        rules
+    fn note_file(&self, problem: Option<&str>) {
+        let report = Report::new(&CALLER_POLICY, "reading the caller policy callers.json");
+        match problem {
+            Some(problem) => work_states::note_failure(&self.ledger_dir, &report, problem),
+            None => work_states::note_success(&self.ledger_dir, &[report]),
+        }
+    }
+
+    fn note_entries(&self, broken: &BTreeMap<String, String>, known: &BTreeMap<String, String>) {
+        for (caller, problem) in broken {
+            if known.get(caller) != Some(problem) {
+                work_states::note_failure(&self.ledger_dir, &Report::caller_entry(caller), problem);
+            }
+        }
+        let still_broken: Vec<Report> = broken
             .keys()
-            .filter(|caller| !names.contains(caller))
-            .map(|caller| tool_label(caller))
-            .collect()
-    }
-
-    fn caller_names(&self) -> Result<Vec<String>> {
-        let store = TokenStore::load(&self.store)?;
-        let mut names = self.static_names.clone();
-        names.extend(store.tokens().iter().map(|token| token.name().to_owned()));
-        Ok(names)
-    }
-
-    fn check_rule(&self, label: &str, caller: &str, rule: &CallerRule) -> Result<()> {
-        if let Some(tools) = &rule.tools {
-            self.check_tools(label, caller, tools)?;
-        }
-        check_bound(
-            label,
-            caller,
-            "callsPerMinute",
-            rule.calls_per_minute,
-            MAX_CALLS_PER_MINUTE,
-        )?;
-        check_bound(
-            label,
-            caller,
-            "callsPerDay",
-            rule.calls_per_day,
-            MAX_CALLS_PER_DAY,
-        )?;
-        check_bound(
-            label,
-            caller,
-            "creditsPerDay",
-            rule.credits_per_day,
-            MAX_CREDITS_PER_DAY,
-        )?;
-        check_bound(
-            label,
-            caller,
-            "powerCredits",
-            rule.power_credits,
-            MAX_POWER_CREDITS,
-        )
-    }
-
-    fn check_tools(&self, label: &str, caller: &str, tools: &[String]) -> Result<()> {
-        if tools.is_empty() {
-            return Err(Error::Config(format!(
-                "{label}: the tools list of {caller} is empty; name at least one tool, or leave tools out to allow every tool"
-            )));
-        }
-        if let Some(unknown) = tools.iter().find(|tool| specs::find(tool).is_none()) {
-            return Err(Error::Config(format!(
-                "{label}: {caller} lists {}, which is not a tool; use names that GET /v1/tools or ownserp tools shows",
-                tool_label(unknown)
-            )));
-        }
-        let turned_off: Vec<&str> = tools
-            .iter()
-            .map(String::as_str)
-            .filter(|tool| !self.enabled_tools.iter().any(|enabled| enabled == tool))
+            .map(|caller| Report::caller_entry(caller))
             .collect();
-        if turned_off.len() == tools.len() {
-            return Err(Error::Config(format!(
-                "{label}: every tool listed for {caller} ({}) is off on this server through allowed_tools or enable_batch, so that caller could call nothing; list a tool this server serves, or turn those tools on",
-                tools.join(", ")
-            )));
-        }
-        if !turned_off.is_empty() {
-            tracing::warn!(
-                caller,
-                turned_off = %turned_off.join(", "),
-                "callers.json lists tools this server keeps off, so that caller cannot call them"
-            );
-        }
-        Ok(())
+        work_states::note_success_except(&self.ledger_dir, &CALLER_POLICY_ENTRY, &still_broken);
     }
 }
 
-fn check_bound<T: PartialOrd + From<u8> + std::fmt::Display + Copy>(
-    label: &str,
-    caller: &str,
-    field: &str,
-    value: Option<T>,
-    most: T,
-) -> Result<()> {
-    match value {
-        Some(limit) if limit < T::from(1) || limit > most => Err(Error::Config(format!(
-            "{label}: {field} of {caller} is {limit}, outside 1 to {most}; set it in that range, or leave it out for no limit"
-        ))),
-        _ => Ok(()),
-    }
-}
-
-#[derive(Debug, Default)]
-struct RefusalCounts {
-    refused: AtomicU64,
-    rate_limited: AtomicU64,
+fn turned_off_remark(settings: &Settings, caller: &str, rule: &CallerRule) -> Option<String> {
+    let turned_off: Vec<&str> = rule
+        .tools
+        .iter()
+        .flatten()
+        .map(String::as_str)
+        .filter(|tool| specs::find(tool).is_some_and(|spec| !specs::enabled(spec, settings)))
+        .collect();
+    (!turned_off.is_empty()).then(|| {
+        format!(
+            "the entry of {} lists {}, which allowed_tools or enable_batch turns off on this server, so that caller cannot call it",
+            tool_label(caller),
+            turned_off.join(", ")
+        )
+    })
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -312,220 +460,195 @@ pub(crate) struct PolicyHealth {
     pub(crate) is_reload_failing: bool,
     pub(crate) last_good_age: Option<Duration>,
     pub(crate) refused_calls: u64,
-    pub(crate) rate_limited_calls: u64,
 }
 
 #[derive(Debug, Default)]
 pub(crate) struct CallerPolicy {
     source: Option<PolicySource>,
     state: Mutex<PolicyState>,
-    refusals: RefusalCounts,
-    is_scrape_off: bool,
+    refused_calls: AtomicU64,
 }
 
 impl CallerPolicy {
-    pub(crate) fn load(settings: &Settings) -> Result<Self> {
-        let is_scrape_off = specs::SPECS
-            .iter()
-            .filter(|spec| spec.kind == ToolKind::Scrape)
-            .all(|spec| {
-                settings
-                    .disabled_by(spec.name, specs::switch(spec))
-                    .is_some()
-            });
-        let Some(source) = PolicySource::from_settings(settings) else {
-            return Ok(Self {
-                is_scrape_off,
-                ..Self::default()
-            });
+    /// Reads the policy; an entry or a file that cannot be read stops nothing and allows only what is certain.
+    pub(crate) fn load(settings: &Settings) -> Self {
+        let policy = Self {
+            source: PolicySource::from_settings(settings),
+            ..Self::default()
         };
-        let (stamp, store_stamp) = source.stamps()?;
-        let rules = source.read()?;
-        Ok(Self {
-            state: Mutex::new(PolicyState {
-                rules: Arc::new(rules),
-                stamp,
-                store_stamp,
-                confirmed_at: Some(Instant::now()),
-                ..PolicyState::default()
-            }),
-            source: Some(source),
-            refusals: RefusalCounts::default(),
-            is_scrape_off,
-        })
+        if let Some(source) = &policy.source {
+            let now = Instant::now();
+            policy.reread(source, settings, source.stamps(settings), now);
+            let state = lock(&policy.state);
+            source.note_file(state.file_problem.as_deref());
+            source.note_entries(&state.broken_entries, &BTreeMap::new());
+        }
+        policy
     }
 
     pub(crate) fn has_rule(&self, caller: &str) -> bool {
-        self.rules().contains_key(caller)
+        let state = lock(&self.state);
+        state.rules.contains_key(caller) || state.is_unknown(caller)
     }
 
     pub(crate) fn tools_of(&self, caller: Option<&str>) -> Option<Vec<String>> {
-        let caller = caller?;
-        self.rules().get(caller).and_then(|rule| rule.tools.clone())
+        lock(&self.state).tools_of(caller?)
     }
 
     pub(crate) fn tool_refusal(&self, caller: Option<&str>, tool: &str) -> Option<Error> {
         let caller = caller?;
-        let rules = self.rules();
-        let rule = rules.get(caller)?;
-        let tools = rule.tools.as_ref()?;
-        if rule.allows(tool) {
+        let state = lock(&self.state);
+        let tools = state.tools_of(caller)?;
+        if tools.iter().any(|allowed| allowed == tool) {
             return None;
         }
-        Some(refused(caller, tool, tools))
-    }
-
-    pub(crate) fn can_ever_fit(&self, caller: Option<&str>, tool: &str) -> bool {
-        let Some(caller) = caller else {
-            return true;
-        };
-        let rules = self.rules();
-        let Some(limit) = rules.get(caller).and_then(|rule| rule.credits_per_day) else {
-            return true;
-        };
-        least_hold(tool) <= limit
-    }
-
-    fn caps_of(&self, caller: &str) -> CallerCaps {
-        CallerCaps::from_rule(caller, self.rules().get(caller))
-    }
-
-    pub(crate) fn credits_to_hold(
-        &self,
-        caller: Option<&str>,
-        name: &str,
-        arguments: Option<&Map<String, Value>>,
-    ) -> u64 {
-        let Some(caller) = caller else {
-            return 0;
-        };
-        let can_read_pages = !self.is_scrape_off
-            && self
-                .rules()
-                .get(caller)
-                .is_none_or(|rule| scrape_tool().is_some_and(|scrape| rule.allows(scrape)));
-        worst_hold(name, arguments, can_read_pages)
+        let is_uncertain = state.is_unknown(caller) || state.broken_entries.contains_key(caller);
+        Some(refused(caller, tool, &tools, is_uncertain))
     }
 
     pub(crate) fn note_refusal(&self, error: &Error) {
-        let counter = match error.code() {
-            code::CALLER_REFUSED => &self.refusals.refused,
-            code::CALLER_RATE_LIMITED => &self.refusals.rate_limited,
-            _ => return,
-        };
-        counter.fetch_add(1, Ordering::Relaxed);
+        if error.code() == code::CALLER_REFUSED {
+            self.refused_calls.fetch_add(1, Ordering::Relaxed);
+        }
     }
 
-    fn count_refusal(&self, error: Error) -> Error {
-        self.note_refusal(&error);
-        error
-    }
-
-    pub(crate) fn check_admit(
-        &self,
-        caller: Option<&str>,
-        tool: &str,
-        worst: u64,
-        now: Instant,
-    ) -> Result<()> {
+    /// Refuses a tool outside the caller's list, and counts the call in the caller's minute.
+    pub(crate) fn admit(&self, caller: Option<&str>, tool: &str, now: Instant) -> Result<()> {
+        if let Some(refusal) = self.tool_refusal(caller, tool) {
+            self.note_refusal(&refusal);
+            return Err(refusal);
+        }
         let Some(caller) = caller else {
             return Ok(());
         };
         let rules = self.rules();
-        let Some(rule) = rules.get(caller) else {
-            return Ok(());
-        };
-        let mut window = lock(&self.state)
-            .minutes
+        if rules
             .get(caller)
-            .copied()
-            .unwrap_or_else(|| MinuteWindow::starting(now));
-        window.roll(now);
-        check(caller, rule, tool, worst, &window, now).map_err(|error| self.count_refusal(error))
-    }
-
-    pub(crate) fn admit(
-        &self,
-        caller: Option<&str>,
-        tool: &str,
-        hold: u64,
-        now: Instant,
-    ) -> Result<()> {
-        let Some(caller) = caller else {
-            return Ok(());
-        };
-        let rules = self.rules();
-        let Some(rule) = rules.get(caller) else {
-            return Ok(());
-        };
-        if !rule.counts_minute() {
-            return check(caller, rule, tool, hold, &MinuteWindow::starting(now), now)
-                .map_err(|error| self.count_refusal(error));
+            .is_some_and(|rule| rule.numbers.calls_per_minute.is_some())
+        {
+            let mut state = lock(&self.state);
+            let window = state
+                .minutes
+                .entry(caller.to_owned())
+                .or_insert_with(|| MinuteWindow::starting(now));
+            window.roll(now);
+            window.calls = window.calls.saturating_add(1);
         }
-        let mut state = lock(&self.state);
-        let window = state
-            .minutes
-            .entry(caller.to_owned())
-            .or_insert_with(|| MinuteWindow::starting(now));
-        window.roll(now);
-        if let Err(error) = check(caller, rule, tool, hold, window, now) {
-            drop(state);
-            return Err(self.count_refusal(error));
-        }
-        window.calls = window.calls.saturating_add(1);
         Ok(())
     }
 
-    fn rules(&self) -> Arc<BTreeMap<String, CallerRule>> {
+    fn numbers_of(&self, caller: &str) -> CallerNumbers {
+        self.rules()
+            .get(caller)
+            .map(|rule| rule.numbers.clone())
+            .unwrap_or_default()
+    }
+
+    fn minute_calls(&self, caller: &str, now: Instant) -> u64 {
+        lock(&self.state)
+            .minutes
+            .get(caller)
+            .copied()
+            .map_or(0, |mut window| {
+                window.roll(now);
+                window.calls
+            })
+    }
+
+    pub(crate) fn callers_with_numbers(&self) -> Vec<String> {
+        self.rules()
+            .iter()
+            .filter(|(_, rule)| rule.numbers != CallerNumbers::default())
+            .map(|(caller, _)| caller.clone())
+            .collect()
+    }
+
+    pub(crate) fn numbers_with_use(
+        &self,
+        settings: &Settings,
+        caller: &str,
+        chain: Option<&ChainUse>,
+        now: Instant,
+    ) -> Vec<ReferenceNumber> {
+        let numbers = self.numbers_of(caller);
+        let minute_calls = Some(self.minute_calls(caller, now));
+        numbers_in_chain(settings, &numbers, minute_calls, caller, chain)
+    }
+
+    fn rules(&self) -> Arc<Rules> {
         Arc::clone(&lock(&self.state).rules)
     }
 
-    pub(crate) fn refresh(&self, now: Instant) {
+    pub(crate) fn refresh(&self, now: Instant, settings: &Settings) {
         let Some(source) = &self.source else {
             return;
         };
-        let (known, known_store, failing) = {
-            let state = lock(&self.state);
-            (
-                state.stamp.clone(),
-                state.store_stamp.clone(),
-                state.failing_since.is_some(),
-            )
+        let stamps = source.stamps(settings);
+        let (known_problem, known_entries) = {
+            let mut state = lock(&self.state);
+            if let Ok(stamps) = &stamps {
+                if state.file_problem.is_none() && *stamps == state.stamps {
+                    state.confirmed_at = Some(now);
+                    state.is_missing = false;
+                    return;
+                }
+                // An editor can take the file away for a moment while it saves, and that is no edit.
+                let has_vanished = stamps.policy.is_none() && state.stamps.policy.is_some();
+                if has_vanished && !std::mem::replace(&mut state.is_missing, true) {
+                    return;
+                }
+            }
+            state.is_missing = false;
+            (state.file_problem.clone(), state.broken_entries.clone())
         };
-        let reloaded = match source.stamps() {
-            Ok((stamp, store)) if !failing && stamp == known && store == known_store => None,
-            Ok((stamp, store)) => Some(source.read().map(|rules| (rules, stamp, store))),
-            Err(error) => Some(Err(error)),
-        };
+        self.reread(source, settings, stamps, now);
+        let state = lock(&self.state);
+        if state.file_problem != known_problem {
+            source.note_file(state.file_problem.as_deref());
+        }
+        if state.broken_entries != known_entries {
+            source.note_entries(&state.broken_entries, &known_entries);
+        }
+    }
+
+    fn reread(
+        &self,
+        source: &PolicySource,
+        settings: &Settings,
+        stamps: Result<Stamps>,
+        now: Instant,
+    ) {
+        let last_good = lock(&self.state).last_good_rules.clone();
+        let read = stamps.and_then(|stamps| Ok((source.read(settings, &last_good)?, stamps)));
+        let names = source.caller_names(settings);
+        if let Ok((read, _)) = &read {
+            source.warn_about(read, names.as_ref());
+        }
         let mut state = lock(&self.state);
-        match reloaded {
-            None => state.confirmed_at = Some(now),
-            Some(Ok((rules, stamp, store))) => {
-                let has_changed = state.rules.as_ref() != &rules || failing;
+        match read {
+            Ok((read, stamps)) => {
+                let ReadPolicy {
+                    rules,
+                    broken_entries,
+                    ..
+                } = read;
+                state
+                    .last_good_rules
+                    .retain(|caller, _| rules.contains_key(caller));
+                for (caller, rule) in &rules {
+                    if !broken_entries.contains_key(caller) {
+                        state.last_good_rules.insert(caller.clone(), rule.clone());
+                    }
+                }
                 state.rules = Arc::new(rules);
-                state.stamp = stamp;
-                state.store_stamp = store;
+                state.broken_entries = broken_entries;
+                state.known_callers = names.unwrap_or_default();
+                state.stamps = stamps;
+                state.file_problem = None;
                 state.confirmed_at = Some(now);
-                state.failing_since = None;
-                if has_changed {
-                    tracing::info!(callers = state.rules.len(), "reloaded the caller policy");
-                }
+                tracing::info!(callers = state.rules.len(), "read the caller policy");
             }
-            Some(Err(error)) => {
-                if state.failing_since.is_none() {
-                    state.failing_since = Some(now);
-                }
-                let quiet = state
-                    .warned_at
-                    .is_some_and(|last| now.saturating_duration_since(last) < WARN_EVERY);
-                if !quiet {
-                    state.warned_at = Some(now);
-                    tracing::warn!(
-                        %error,
-                        "the caller policy could not be reloaded, so the last good copy stays in use and serve --http refuses to start with this file; /metrics shows callerPolicy.reloadFailing; this warning repeats at most once a minute"
-                    );
-                }
-            }
+            Err(error) => state.file_problem = Some(error.problem_text()),
         }
     }
 
@@ -533,69 +656,28 @@ impl CallerPolicy {
         self.source.as_ref()?;
         let state = lock(&self.state);
         Some(PolicyHealth {
-            is_reload_failing: state.failing_since.is_some(),
+            is_reload_failing: state.file_problem.is_some(),
             last_good_age: state
                 .confirmed_at
                 .map(|confirmed| now.saturating_duration_since(confirmed)),
-            refused_calls: self.refusals.refused.load(Ordering::Relaxed),
-            rate_limited_calls: self.refusals.rate_limited.load(Ordering::Relaxed),
+            refused_calls: self.refused_calls.load(Ordering::Relaxed),
         })
     }
 }
 
-pub(crate) fn keep_fresh(policy: &Arc<CallerPolicy>) {
-    if policy.source.is_none() {
-        return;
-    }
-    let watched = Arc::downgrade(policy);
-    tokio::spawn(async move {
-        let mut ticks = tokio::time::interval(RECHECK_EVERY);
-        ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-        loop {
-            ticks.tick().await;
-            let Some(policy) = watched.upgrade() else {
-                break;
-            };
-            let reread = tokio::task::spawn_blocking(move || policy.refresh(Instant::now()));
-            if let Err(error) = reread.await {
-                tracing::warn!(
-                    %error,
-                    "the caller policy reload task failed; the last good copy stays in use"
-                );
-            }
-        }
-    });
-}
-
-fn check(
+fn numbers_in_chain(
+    settings: &Settings,
+    numbers: &CallerNumbers,
+    minute_calls: Option<u64>,
     caller: &str,
-    rule: &CallerRule,
-    tool: &str,
-    hold: u64,
-    window: &MinuteWindow,
-    now: Instant,
-) -> Result<()> {
-    if let Some(tools) = &rule.tools
-        && !rule.allows(tool)
-    {
-        return Err(refused(caller, tool, tools));
-    }
-    if let Some(limit) = rule.credits_per_day
-        && hold > limit
-    {
-        return Err(never_fits(caller, tool, hold, limit));
-    }
-    if let Some(limit) = rule.calls_per_minute
-        && window.calls >= limit
-    {
-        let wait = wait_secs(window.started, MINUTE, now);
-        return Err(limited(
-            caller,
-            &format!("used all {limit} calls that callsPerMinute allows in this minute"),
-            wait,
-        ));
-    }
-    Ok(())
+    chain: Option<&ChainUse>,
+) -> Vec<ReferenceNumber> {
+    let day = chain.and_then(|chain| chain.days.get(caller).copied());
+    let mut found = numbers.with_use(minute_calls, day);
+    found.extend(numbers.power_credits.and_then(|power| {
+        shared_credits_number(settings, Some(power), chain.map(|chain| chain.credits))
+    }));
+    found
 }
 
 // Lets a tool that makes sub-calls, such as research, check the same caller rule the dispatch did.
@@ -649,27 +731,33 @@ pub(crate) fn scoped_ruled_caller() -> Option<String> {
         .flatten()
 }
 
-pub(crate) fn scoped_caps() -> Option<CallerCaps> {
+/// The calling token's name, its numbers from callers.json, and its calls in this minute.
+#[derive(Debug, Clone)]
+pub(crate) struct ScopedNumbers {
+    pub(crate) caller: String,
+    pub(crate) numbers: CallerNumbers,
+    pub(crate) minute_calls: u64,
+}
+
+pub(crate) fn scoped_numbers() -> Option<ScopedNumbers> {
     CALLER_SCOPE
-        .try_with(|scope| scope.policy.caps_of(&scope.caller))
+        .try_with(|scope| ScopedNumbers {
+            caller: scope.caller.clone(),
+            numbers: scope.policy.numbers_of(&scope.caller),
+            minute_calls: scope.policy.minute_calls(&scope.caller, Instant::now()),
+        })
         .ok()
 }
 
-pub(crate) fn scoped_hold(tool: &str, arguments: Option<&Map<String, Value>>) -> u64 {
-    CALLER_SCOPE
-        .try_with(|scope| {
-            scope
-                .policy
-                .credits_to_hold(Some(&scope.caller), tool, arguments)
-        })
-        .unwrap_or(0)
+pub(crate) fn chain_use_on_disk(settings: &Settings, callers: &[String]) -> Option<ChainUse> {
+    let ledger = ledger_file_path(settings.ledger_dir());
+    match ledger.try_exists() {
+        Ok(false) => Some(ChainUse::unspent(callers)),
+        _ => Ledger::read_chain_use(&ledger, callers),
+    }
 }
 
-pub(crate) fn scoped_note_refusal(error: &Error) {
-    let _ = CALLER_SCOPE.try_with(|scope| scope.policy.note_refusal(error));
-}
-
-/// One line that says where the caller policy file is and what it holds, or the problem that stops serve --http.
+/// One line that says where the caller policy file is and what it holds, or why it cannot be read.
 pub fn caller_policy_note(settings: &Settings) -> Result<String> {
     let Some(source) = PolicySource::from_settings(settings) else {
         return Ok(format!(
@@ -678,13 +766,17 @@ pub fn caller_policy_note(settings: &Settings) -> Result<String> {
     };
     if !source.path.exists() {
         return Ok(format!(
-            "{}: not present; every bearer token may call every enabled tool with no per-caller window",
+            "{}: not present; every bearer token may call every enabled tool with no reference numbers",
             source.label()
         ));
     }
-    let rules = source.read()?;
+    let ReadPolicy { rules, remarks, .. } = source.read(settings, &Rules::new())?;
     let callers: Vec<&str> = rules.keys().map(String::as_str).collect();
-    let callers_without_token = source.callers_without_token(&rules);
+    let callers_without_token = source
+        .caller_names(settings)
+        .map_or_else(Vec::new, |names| {
+            PolicySource::callers_without_token(&rules, &names)
+        });
     let unused_entries_clause = if callers_without_token.is_empty() {
         String::new()
     } else {
@@ -693,12 +785,39 @@ pub fn caller_policy_note(settings: &Settings) -> Result<String> {
             callers_without_token.join(" or ")
         )
     };
-    Ok(format!(
-        "{}: rules for {} ({}){unused_entries_clause}; callsPerDay and creditsPerDay count the caller's rows and calls in flight in the shared ledger over the last 24 hours, across every process and restart, and each server process counts callsPerMinute in memory",
+    let mut text = format!(
+        "{}: rules for {} ({}){unused_entries_clause}",
         source.label(),
         callers.len(),
         callers.join(", ")
-    ))
+    );
+    for remark in remarks {
+        text.push_str(&format!("; {remark}"));
+    }
+    let names: Vec<String> = rules.keys().cloned().collect();
+    let chain = chain_use_on_disk(settings, &names);
+    for (caller, rule) in &rules {
+        for number in numbers_in_chain(settings, &rule.numbers, None, caller, chain.as_ref()) {
+            text.push_str(&format!("; for {}, {}", tool_label(caller), number.text()));
+        }
+    }
+    Ok(text)
+}
+
+/// One line for each entry of the caller policy that cannot be used as written, with what it allows until it is fixed.
+pub fn caller_policy_problems(settings: &Settings) -> Vec<String> {
+    PolicySource::from_settings(settings)
+        .and_then(|source| source.read(settings, &Rules::new()).ok())
+        .map(|read| read.broken_entries)
+        .unwrap_or_default()
+        .into_iter()
+        .map(|(caller, problem)| {
+            format!(
+                "the entry of {} in callers.json: {problem}; a running server never allows more than the last good version of the entry did",
+                tool_label(&caller)
+            )
+        })
+        .collect()
 }
 
 /// The caller policy file beside the token store when it holds an entry for the named caller.
@@ -712,7 +831,8 @@ pub fn caller_policy_naming(token_store: &Path, caller: &str) -> Result<Option<P
         return Ok(None);
     }
     let file = read_policy_file(&path, &policy_label(&path))?;
-    Ok(file.callers.contains_key(caller).then_some(path))
+    let has_entry = file.callers.0.iter().any(|(name, _)| name == caller);
+    Ok(has_entry.then_some(path))
 }
 
 fn policy_path(token_store: &Path) -> Option<PathBuf> {
@@ -727,101 +847,25 @@ fn read_policy_file(path: &Path, label: &str) -> Result<PolicyFile> {
     let raw = read_private_text_retrying(path, label, MAX_POLICY_BYTES)?;
     serde_json::from_str(&raw).map_err(|error| {
         Error::Config(format!(
-            "{label} is not valid caller policy JSON ({error}); write it as {POLICY_SHAPE}, leaving out any limit a caller does not need, or remove the file"
+            "{label} is not valid caller policy JSON ({error}); write it as {POLICY_SHAPE}, leaving out what a caller does not need, or remove the file"
         ))
     })
 }
 
-fn refused(caller: &str, tool: &str, tools: &[String]) -> Error {
-    Error::CallerRefused(format!(
-        "the caller {caller} may not call {}; this server allows it only these tools: {}",
-        tool_label(tool),
-        tools.join(", ")
-    ))
-}
-
-fn never_fits(caller: &str, tool: &str, hold: u64, limit: u64) -> Error {
-    let cheaper = match specs::find(tool).map(|spec| spec.kind) {
-        Some(ToolKind::Research) => {
-            "research with maxPages 0 reserves only its search angles, and fewer angles or isPlanOnly cost less"
-        }
-        Some(ToolKind::Scrape) => {
-            "scrape always reserves 10 credits, so this caller cannot scrape a page at this limit"
-        }
-        Some(ToolKind::Batch) => "a batch with fewer queries or a lower num reserves less",
-        _ => "a lower num or a cheaper tool reserves less",
+fn refused(caller: &str, tool: &str, tools: &[String], is_uncertain: bool) -> Error {
+    let tool = tool_label(tool);
+    let allowed = if tools.is_empty() {
+        "no tool".to_owned()
+    } else {
+        format!("only these tools: {}", tools.join(", "))
     };
-    Error::Refused {
-        code: code::CALLER_REFUSED,
-        message: format!(
-            "the caller {caller} may spend {} in a whole window (creditsPerDay), and this {} call reserves {}, so it can never fit; {cheaper}",
-            counted(limit, "credit", "credits"),
-            tool_label(tool),
-            counted(hold.max(1), "credit", "credits")
-        ),
-        remedy: NEVER_FITS_REMEDY,
-    }
-}
-
-fn limited(caller: &str, spent: &str, retry_after_secs: u64) -> Error {
-    let retry_after_secs = retry_after_secs.max(1);
-    Error::CallerRateLimited {
-        message: format!(
-            "the caller {caller} {spent}, and room opens again in {}",
-            counted(retry_after_secs, "second", "seconds")
-        ),
-        retry_after_secs,
-    }
-}
-
-fn calls_refusal(caller: &str, usage: &CallerUse, limit: u64) -> Option<Error> {
-    let recorded = usage.day_calls();
-    if recorded.saturating_add(usage.held.calls) < limit {
-        return None;
-    }
-    if recorded >= limit {
-        return Some(limited(
-            caller,
-            &format!("used all {limit} calls that callsPerDay allows in the last 24 hours"),
-            usage.secs_until_calls_below(limit),
-        ));
-    }
-    Some(Error::CallerRateLimited {
-        message: format!(
-            "the caller {caller} made {} in the last 24 hours and has {} still running in this or another ownserp process, which reach callsPerDay {limit} until a running call ends; try again in {}",
-            counted(recorded, "call", "calls"),
-            counted(usage.held.calls, "call", "calls"),
-            counted(HELD_RETRY_SECS, "second", "seconds")
-        ),
-        retry_after_secs: HELD_RETRY_SECS,
+    Error::CallerRefused(if is_uncertain {
+        format!(
+            "the caller {caller} may not call {tool} now: what callers.json says about it cannot be read as written, so until the operator fixes it this server allows it {allowed}"
+        )
+    } else {
+        format!("the caller {caller} may not call {tool}; this server allows it {allowed}")
     })
-}
-
-fn credits_refusal(caller: &str, usage: &CallerUse, hold: u64, limit: u64) -> Error {
-    let day_credits = usage.day_credits();
-    let spent = counted(day_credits, "credit", "credits");
-    if day_credits.saturating_add(hold) > limit {
-        let wait = usage.secs_until_credits_at_most(limit.saturating_sub(hold));
-        let reason = format!(
-            "has spent {spent} in the last 24 hours, and this call may cost up to {}, more than creditsPerDay {limit} leaves",
-            counted(hold, "credit", "credits")
-        );
-        return limited(caller, &reason, wait);
-    }
-    Error::CallerRateLimited {
-        message: format!(
-            "the caller {caller} has spent {spent} in the last 24 hours and holds {} for calls still running in this or another ownserp process, so this call, which may cost up to {}, does not fit creditsPerDay {limit} until a running call ends; try again in {}",
-            counted(usage.held.credits, "credit", "credits"),
-            counted(hold, "credit", "credits"),
-            counted(HELD_RETRY_SECS, "second", "seconds")
-        ),
-        retry_after_secs: HELD_RETRY_SECS,
-    }
-}
-
-fn wait_secs(window_started: Instant, window: Duration, now: Instant) -> u64 {
-    let remaining = window.saturating_sub(now.saturating_duration_since(window_started));
-    whole_seconds_up(remaining)
 }
 
 fn unreadable(path: &Path, error: &std::io::Error) -> Error {
@@ -846,15 +890,12 @@ pub(crate) fn write_policy(folder: &Path, body: &str) {
 
 #[cfg(test)]
 mod tests {
-    use serde_json::json;
-
     use super::*;
     use crate::config::test_support::settings_in;
-    use crate::ledger::callers::{Held, Spend};
     use crate::scratch_dir::ScratchDir;
-    use crate::tools::specs::ToolSpec;
 
     const ALPHA: &str = "alpha-token-0918273645akblcmdneofpgqhr";
+    const SECOND: Duration = Duration::from_secs(1);
     const BETA: &str = "beta-token-0918273645akblcmdneofpgqhri";
 
     fn settings_with_policy(scratch: &ScratchDir, body: Option<&str>) -> Settings {
@@ -874,29 +915,21 @@ mod tests {
         })
     }
 
-    fn loaded(label: &str, body: &str) -> (Result<CallerPolicy>, ScratchDir) {
+    fn loaded(label: &str, body: &str) -> (CallerPolicy, ScratchDir) {
         let scratch = ScratchDir::new(label);
         let settings = settings_with_policy(&scratch, Some(body));
         (CallerPolicy::load(&settings), scratch)
     }
 
-    fn config_message(result: Result<CallerPolicy>) -> String {
-        let error = result.expect_err("the policy must be refused");
-        assert_eq!(error.code(), "ownserp.config_error");
-        error.to_string()
-    }
-
     #[test]
-    fn a_missing_file_limits_no_caller() {
+    fn a_missing_file_refuses_no_caller() {
         let scratch = ScratchDir::new("policy-missing");
         let settings = settings_with_policy(&scratch, None);
-        let policy = CallerPolicy::load(&settings).expect("policy");
+        let policy = CallerPolicy::load(&settings);
         let now = Instant::now();
         assert!(policy.tool_refusal(Some("alpha"), "news").is_none());
         for _ in 0..5 {
-            policy
-                .admit(Some("alpha"), "news", 0, now)
-                .expect("admitted");
+            policy.admit(Some("alpha"), "news", now).expect("admitted");
         }
         let note = caller_policy_note(&settings).expect("note");
         assert!(note.contains("not present"), "{note}");
@@ -908,7 +941,6 @@ mod tests {
             "policy-tools",
             r#"{"callers": {"alpha": {"tools": ["search"]}}}"#,
         );
-        let policy = policy.expect("policy");
         let now = Instant::now();
         assert_eq!(
             policy.tools_of(Some("alpha")),
@@ -917,180 +949,109 @@ mod tests {
         assert_eq!(policy.tools_of(Some("beta")), None);
         assert_eq!(policy.tools_of(None), None);
         policy
-            .admit(Some("alpha"), "search", 0, now)
+            .admit(Some("alpha"), "search", now)
             .expect("search is allowed");
         let error = policy
-            .admit(Some("alpha"), "news", 0, now)
+            .admit(Some("alpha"), "news", now)
             .expect_err("news is refused");
         assert_eq!(error.code(), "ownserp.caller_refused");
         assert!(error.to_string().contains("search"), "{error}");
         assert!(policy.tool_refusal(Some("alpha"), "news").is_some());
         policy
-            .admit(Some("beta"), "news", 0, now)
+            .admit(Some("beta"), "news", now)
             .expect("beta has no rule");
         policy
-            .admit(None, "news", 0, now)
+            .admit(None, "news", now)
             .expect("stdio has no caller");
     }
 
     #[test]
-    fn calls_past_the_minute_window_wait_for_it_to_open() {
+    fn calls_past_the_minute_number_run_and_are_counted_until_the_minute_ends() {
         let (policy, _scratch) = loaded(
             "policy-minute",
             r#"{"callers": {"alpha": {"callsPerMinute": 2}}}"#,
         );
-        let policy = policy.expect("policy");
         let start = Instant::now();
-        policy
-            .admit(Some("alpha"), "news", 0, start)
-            .expect("first");
-        policy
-            .admit(Some("alpha"), "search", 0, start)
-            .expect("second");
-        let later = start + Duration::from_secs(20);
-        let error = policy
-            .admit(Some("alpha"), "search", 0, later)
-            .expect_err("third call in the minute");
-        assert_eq!(error.code(), "ownserp.caller_rate_limited");
-        assert_eq!(error.retry_after_secs(), Some(40));
-        policy
-            .admit(Some("alpha"), "search", 0, start + MINUTE)
-            .expect("the window opened again");
-    }
-
-    fn spent_at(ts_unix: u64, credits: u64) -> Spend {
-        Spend {
-            ts_unix,
-            credits,
-            calls: 1,
+        for calls in 1..=5 {
+            policy
+                .admit(Some("alpha"), "news", start)
+                .expect("no call is refused for a number");
+            assert_eq!(policy.minute_calls("alpha", start), calls);
         }
-    }
-
-    fn day_use(now_unix: u64, recent: Vec<Spend>, held: Held) -> CallerUse {
-        CallerUse {
-            now_unix,
-            recent,
-            held,
-        }
+        assert_eq!(policy.minute_calls("alpha", start + MINUTE), 0);
+        assert_eq!(policy.minute_calls("beta", start), 0);
     }
 
     #[test]
-    fn calls_past_the_day_window_are_refused_until_the_oldest_ages_out() {
-        let (policy, _scratch) = loaded(
-            "policy-day",
-            r#"{"callers": {"alpha": {"callsPerDay": 1}}}"#,
+    fn numbers_load_and_show_what_was_used() {
+        let scratch = ScratchDir::new("policy-numbers");
+        let body = r#"{"callers": {"alpha": {"powerCredits": 500, "creditsPerDay": 40, "callsPerDay": 1, "callsPerMinute": 0}}}"#;
+        let settings = settings_with_policy(&scratch, Some(body));
+        let policy = CallerPolicy::load(&settings);
+        assert_eq!(policy.callers_with_numbers(), ["alpha"]);
+        let now = Instant::now();
+        policy.admit(Some("alpha"), "search", now).expect("runs");
+        let day = crate::ledger::DayUse {
+            calls: 2,
+            credits: 7,
+        };
+        let chain = ChainUse {
+            credits: 9,
+            costliest_call: 5,
+            days: BTreeMap::from([("alpha".to_owned(), day)]),
+        };
+        let shown = |chain: Option<&ChainUse>| -> Vec<(String, u64, Option<u64>, bool)> {
+            policy
+                .numbers_with_use(&settings, "alpha", chain, now)
+                .into_iter()
+                .map(|found| {
+                    let is_passed = found.is_passed();
+                    (found.name, found.number, found.used, is_passed)
+                })
+                .collect()
+        };
+        let row = |name: &str, number, used, is_passed| (name.to_owned(), number, used, is_passed);
+        assert_eq!(
+            shown(Some(&chain)),
+            [
+                row("callsPerMinute", 0, Some(1), true),
+                row("callsPerDay", 1, Some(2), true),
+                row("creditsPerDay", 40, Some(7), false),
+                row("powerCredits", 500, Some(9), false),
+            ]
         );
-        let caps = policy.expect("policy").caps_of("alpha");
-        let now = 1_000_000;
-        let fresh = day_use(now, Vec::new(), Held::default());
-        assert!(caps.refusal(&fresh, 0).is_none());
-        let used = day_use(now, vec![spent_at(now - 3600, 0)], Held::default());
-        let error = caps.refusal(&used, 0).expect("second call in the day");
-        assert_eq!(error.code(), "ownserp.caller_rate_limited");
-        assert_eq!(error.retry_after_secs(), Some(82_800));
-        let running = caps
-            .refusal(&day_use(now, Vec::new(), Held::one_call(0)), 0)
-            .expect("a call in flight in another process counts");
-        assert_eq!(running.retry_after_secs(), Some(HELD_RETRY_SECS));
-        assert!(running.to_string().contains("still running"), "{running}");
-    }
-
-    #[test]
-    fn the_credits_a_call_charged_count_against_credits_per_day() {
-        let (policy, _scratch) = loaded(
-            "policy-credits",
-            r#"{"callers": {"alpha": {"creditsPerDay": 3}}}"#,
-        );
-        let policy = policy.expect("policy");
-        let caps = policy.caps_of("alpha");
-        let now = 1_000_000;
-        let spent = day_use(now, vec![spent_at(now - 20, 2)], Held::default());
-        assert!(caps.refusal(&spent, 1).is_none(), "one credit left");
-        let full = day_use(
-            now,
-            vec![spent_at(now - 20, 2), spent_at(now - 10, 1)],
-            Held::default(),
-        );
-        let error = caps.refusal(&full, 1).expect("the day's credits are spent");
-        assert_eq!(error.code(), "ownserp.caller_rate_limited");
-        assert!(error.to_string().contains("creditsPerDay 3"), "{error}");
-        assert!(error.retry_after_secs().is_some_and(|secs| secs > 0));
-        let beta = policy.caps_of("beta");
-        assert!(!beta.counts_day(), "beta has no rule");
-        assert!(beta.refusal(&full, 50).is_none());
-    }
-
-    #[test]
-    fn two_scrape_calls_running_at_once_cannot_both_hold_a_ten_credit_day() {
-        let (policy, _scratch) = loaded(
-            "policy-held",
-            r#"{"callers": {"alpha": {"creditsPerDay": 10}}}"#,
-        );
-        let policy = policy.expect("policy");
-        let page = json!({"url": "https://example.com"});
-        let hold = policy.credits_to_hold(Some("alpha"), "scrape", page.as_object());
-        assert_eq!(hold, 10);
-        let caps = policy.caps_of("alpha");
-        let now = 1_000_000;
-        let fresh = day_use(now, Vec::new(), Held::default());
-        assert!(caps.refusal(&fresh, hold).is_none());
-        let error = caps
-            .refusal(&day_use(now, Vec::new(), Held::one_call(hold)), hold)
-            .expect("the second read would pass the day");
-        assert_eq!(error.code(), "ownserp.caller_rate_limited");
-        assert!(error.to_string().contains("calls still running"), "{error}");
-        assert_eq!(error.retry_after_secs(), Some(HELD_RETRY_SECS));
-        let settled = day_use(now, vec![spent_at(now, 2)], Held::default());
+        assert_eq!(shown(None)[1], row("callsPerDay", 1, None, false));
         assert!(
-            caps.refusal(&settled, 8).is_none(),
-            "the settled read freed its hold"
+            policy
+                .numbers_with_use(&settings, "beta", None, now)
+                .is_empty()
         );
-        let error = caps
-            .refusal(&settled, hold)
-            .expect("two credits spent leave no room for a ten-credit hold");
-        assert!(error.to_string().contains("has spent 2 credits"), "{error}");
-        assert!(error.retry_after_secs().is_some_and(|secs| secs > 60));
     }
 
     #[test]
-    fn power_credits_load_with_the_other_limits_and_reach_the_caps() {
-        let (policy, _scratch) = loaded(
-            "policy-power",
-            r#"{"callers": {"alpha": {"powerCredits": 500, "creditsPerDay": 40}}}"#,
-        );
-        let policy = policy.expect("policy");
-        let caps = policy.caps_of("alpha");
-        assert_eq!(caps.power_credits, Some(500));
-        assert!(caps.limits_spend());
-        assert_eq!(policy.caps_of("beta").power_credits, None);
-        assert!(!policy.caps_of("beta").limits_spend());
-    }
-
-    #[test]
-    fn an_invalid_power_credits_refuses_the_load_and_names_the_field() {
-        for (label, power) in [
-            ("policy-power-zero", "0"),
-            ("policy-power-high", "1000000001"),
+    fn a_number_that_cannot_be_used_is_named_and_stops_no_start() {
+        let scratch = ScratchDir::new("policy-bad-numbers");
+        let body = r#"{"callers": {"alpha": {"tools": ["search"], "powerCredits": "many", "callsPerDay": -1, "creditsPerDay": 99999999999}}}"#;
+        let settings = settings_with_policy(&scratch, Some(body));
+        let warnings = crate::audit::capture::warnings_during(|| {
+            let policy = CallerPolicy::load(&settings);
+            let now = Instant::now();
+            assert!(policy.admit(Some("alpha"), "news", now).is_err());
+            assert_eq!(
+                policy.numbers_of("alpha").credits_per_day,
+                Some(99_999_999_999)
+            );
+            assert_eq!(policy.numbers_of("alpha").power_credits, None);
+        });
+        assert_eq!(warnings.len(), 2, "{warnings:?}");
+        let note = caller_policy_note(&settings).expect("note");
+        for part in [
+            "powerCredits of alpha is \"many\", which is not a whole number",
+            "callsPerDay of alpha is -1",
+            "for alpha, creditsPerDay is 99999999999, with 0 used",
         ] {
-            let (policy, _scratch) = loaded(
-                label,
-                &format!(r#"{{"callers": {{"alpha": {{"powerCredits": {power}}}}}}}"#),
-            );
-            let message = config_message(policy);
-            assert!(
-                message.contains(&format!("powerCredits of alpha is {power}")),
-                "{label}: {message}"
-            );
+            assert!(note.contains(part), "{part}: {note}");
         }
-        let (policy, _scratch) = loaded(
-            "policy-power-text",
-            r#"{"callers": {"alpha": {"powerCredits": "many"}}}"#,
-        );
-        let message = config_message(policy);
-        assert!(
-            message.contains("not valid caller policy JSON"),
-            "{message}"
-        );
     }
 
     #[test]
@@ -1100,10 +1061,9 @@ mod tests {
                 "policy-unknown-caller",
                 r#"{"callers": {"gamma": {"callsPerDay": 5}, "alpha": {"tools": ["search"]}}}"#,
             );
-            let policy = policy.expect("the server starts");
             let now = Instant::now();
-            assert!(policy.admit(Some("alpha"), "news", 1, now).is_err());
-            assert!(policy.admit(Some("alpha"), "search", 1, now).is_ok());
+            assert!(policy.admit(Some("alpha"), "news", now).is_err());
+            assert!(policy.admit(Some("alpha"), "search", now).is_ok());
         });
         let named_callers: Vec<_> = warnings
             .iter()
@@ -1112,40 +1072,162 @@ mod tests {
         assert_eq!(named_callers, ["gamma"], "{warnings:?}");
     }
 
+    fn tools_after_start(label: &str, body: &str) -> (Option<Vec<String>>, CallerPolicy) {
+        let (policy, _scratch) = loaded(label, body);
+        (policy.tools_of(Some("alpha")), policy)
+    }
+
     #[test]
-    fn a_bad_file_refuses_the_load() {
-        for (label, body, expected) in [
-            ("policy-json", "{", "not valid caller policy JSON"),
+    fn a_broken_entry_stops_no_start_and_allows_only_what_it_surely_names() {
+        for (index, (entry, expected)) in [
+            (r#"{"tools": ["search", "crawl"]}"#, vec!["search"]),
             (
-                "policy-field",
-                r#"{"callers": {"alpha": {"callsPerHour": 5}}}"#,
-                "not valid caller policy JSON",
+                r#"{"tools": ["search"], "callsPerHour": 5}"#,
+                vec!["search"],
             ),
+            (r#"{"toolz": ["search"]}"#, vec![]),
+            (r#"{"tools": "search"}"#, vec![]),
+            (r#"{"tools": []}"#, vec![]),
             (
-                "policy-tool",
-                r#"{"callers": {"alpha": {"tools": ["crawl"]}}}"#,
-                "crawl, which is not a tool",
+                r#"{"tools": ["search"], "tools": ["search", "news"]}"#,
+                vec!["search"],
             ),
-            (
-                "policy-empty-tools",
-                r#"{"callers": {"alpha": {"tools": []}}}"#,
-                "is empty",
-            ),
-            (
-                "policy-off-tools",
-                r#"{"callers": {"alpha": {"tools": ["batch"]}}}"#,
-                "is off on this server",
-            ),
-            (
-                "policy-zero",
-                r#"{"callers": {"alpha": {"callsPerMinute": 0}}}"#,
-                "callsPerMinute of alpha is 0",
-            ),
-        ] {
-            let (policy, _scratch) = loaded(label, body);
-            let message = config_message(policy);
-            assert!(message.contains(expected), "{label}: {message}");
+            (r#"["search"]"#, vec![]),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let body =
+                format!(r#"{{"callers": {{"alpha": {entry}, "beta": {{"tools": ["news"]}}}}}}"#);
+            let (tools, policy) = tools_after_start(&format!("policy-entry-{index}"), &body);
+            let expected: Vec<String> = expected.into_iter().map(str::to_owned).collect();
+            assert_eq!(tools, Some(expected), "{entry}");
+            assert_eq!(policy.tools_of(Some("beta")), Some(vec!["news".to_owned()]));
+            assert!(policy.has_rule("alpha"));
+            let refusal = policy
+                .tool_refusal(Some("alpha"), "images")
+                .expect("refused");
+            assert!(
+                refusal.to_string().contains("cannot be read as written"),
+                "{refusal}"
+            );
         }
+        let twice = r#"{"callers": {"alpha": {"tools": ["search"]}, "alpha": {}}}"#;
+        let (tools, _) = tools_after_start("policy-entry-twice", twice);
+        assert_eq!(
+            tools,
+            Some(vec!["search".to_owned()]),
+            "the wider twin adds nothing"
+        );
+    }
+
+    #[test]
+    fn a_file_that_cannot_be_read_at_the_start_lets_the_server_start_and_allows_no_tool() {
+        let scratch = ScratchDir::new("policy-file-start");
+        let settings = settings_with_policy(&scratch, Some("{"));
+        let policy = CallerPolicy::load(&settings);
+        for caller in ["alpha", "beta"] {
+            assert_eq!(policy.tools_of(Some(caller)), Some(Vec::new()));
+            assert!(policy.has_rule(caller));
+        }
+        assert_eq!(policy.tools_of(None), None, "stdio has no caller");
+        let error = caller_policy_note(&settings).expect_err("doctor names it");
+        assert!(
+            error.to_string().contains("not valid caller policy JSON"),
+            "{error}"
+        );
+        write_policy(&scratch, r#"{"callers": {"alpha": {"tools": ["search"]}}}"#);
+        policy.refresh(Instant::now(), &settings);
+        assert_eq!(
+            policy.tools_of(Some("alpha")),
+            Some(vec!["search".to_owned()])
+        );
+        assert_eq!(policy.tools_of(Some("beta")), None);
+    }
+
+    #[test]
+    fn a_broken_edit_never_allows_more_than_the_last_good_version_did() {
+        let scratch = ScratchDir::new("policy-broken-edit");
+        let entry = |tools: &str| format!(r#"{{"callers": {{"alpha": {tools}}}}}"#);
+        let good = entry(r#"{"tools": ["search", "news"]}"#);
+        let settings = settings_with_policy(&scratch, Some(&good));
+        let policy = CallerPolicy::load(&settings);
+        let mut now = Instant::now();
+        let mut after = |body: &str| {
+            write_policy(&scratch, body);
+            now += SECOND;
+            policy.refresh(now, &settings);
+            policy.tools_of(Some("alpha")).map(|tools| tools.join(" "))
+        };
+        let shown = |tools: &str| Some(tools.to_owned());
+        assert_eq!(
+            after(&entry(r#"{"tools": ["search", "images", "nope"]}"#)),
+            shown("search")
+        );
+        assert_eq!(after(&entry(r#"{"tools": 5}"#)), shown("search news"));
+        assert_eq!(after("{"), shown("search news"));
+        assert_eq!(after(&entry(r#"{"tools": ["images"]}"#)), shown("images"));
+        assert_eq!(
+            after(r#"{"callers": {}}"#),
+            None,
+            "a removed entry is an edit too"
+        );
+    }
+
+    #[test]
+    fn a_caller_newer_than_the_last_good_version_gets_no_tool_while_the_file_is_broken() {
+        let scratch = ScratchDir::new("policy-new-caller");
+        let settings = settings_with_policy(&scratch, Some(r#"{"callers": {}}"#));
+        let policy = CallerPolicy::load(&settings);
+        write_policy(&scratch, "{");
+        policy.refresh(Instant::now() + SECOND, &settings);
+        assert_eq!(policy.tools_of(Some("alpha")), None, "it was known before");
+        assert_eq!(policy.tools_of(Some("gamma")), Some(Vec::new()));
+    }
+
+    #[test]
+    fn a_file_that_vanishes_for_a_moment_keeps_its_rules_and_a_removed_one_ends_them() {
+        let scratch = ScratchDir::new("policy-vanishes");
+        let body = r#"{"callers": {"alpha": {"tools": ["search"]}}}"#;
+        let settings = settings_with_policy(&scratch, Some(body));
+        let policy = CallerPolicy::load(&settings);
+        let start = Instant::now();
+        std::fs::remove_file(scratch.join(POLICY_FILE)).expect("remove");
+        policy.refresh(start + SECOND, &settings);
+        assert!(policy.has_rule("alpha"));
+        policy.refresh(start + SECOND * 2, &settings);
+        assert!(!policy.has_rule("alpha"));
+    }
+
+    #[test]
+    fn a_broken_entry_is_told_to_its_caller_only_and_again_when_it_works() {
+        let scratch = ScratchDir::new("policy-told");
+        let settings = settings_with_policy(
+            &scratch,
+            Some(r#"{"callers": {"alpha": {"tools": ["search", "crawl"]}}}"#),
+        );
+        let policy = CallerPolicy::load(&settings);
+        let ledger_dir = settings.ledger_dir();
+        let sessions = work_states::Sessions::default();
+        let told = |caller: &str| sessions.take_news(ledger_dir, Some(caller), &|_| true);
+        assert!(told("beta").is_empty());
+        let notes = told("alpha");
+        assert_eq!(notes.len(), 1, "{notes:?}");
+        assert_eq!(notes[0].code, "caller_policy.entry_unusable");
+        assert!(
+            notes[0].message.contains("crawl, which is not a tool"),
+            "{notes:?}"
+        );
+        assert!(told("alpha").is_empty(), "once");
+        let problems = caller_policy_problems(&settings);
+        assert!(
+            problems[0].contains("until it is fixed it allows search"),
+            "{problems:?}"
+        );
+        write_policy(&scratch, r#"{"callers": {"alpha": {"tools": ["search"]}}}"#);
+        policy.refresh(Instant::now() + SECOND, &settings);
+        assert!(told("beta").is_empty());
+        assert_eq!(told("alpha")[0].level, work_states::ProblemLevel::Recovered);
     }
 
     #[cfg(unix)]
@@ -1157,7 +1239,7 @@ mod tests {
         let settings = settings_with_policy(&scratch, Some(body));
         let path = scratch.join(POLICY_FILE);
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).expect("chmod");
-        let policy = CallerPolicy::load(&settings).expect("policy");
+        let policy = CallerPolicy::load(&settings);
         assert!(policy.has_rule("alpha"));
         let mode = std::fs::metadata(&path).expect("stat").permissions().mode();
         assert_eq!(mode & 0o777, 0o600);
@@ -1168,30 +1250,30 @@ mod tests {
         let scratch = ScratchDir::new("policy-reload");
         let body = r#"{"callers": {"alpha": {"tools": ["search"]}}}"#;
         let settings = settings_with_policy(&scratch, Some(body));
-        let policy = CallerPolicy::load(&settings).expect("policy");
+        let policy = CallerPolicy::load(&settings);
         let start = Instant::now();
-        assert!(policy.admit(Some("alpha"), "news", 0, start).is_err());
+        assert!(policy.admit(Some("alpha"), "news", start).is_err());
         write_policy(
             &scratch,
             r#"{"callers": {"alpha": {"tools": ["search", "news"]}}}"#,
         );
         assert!(
-            policy.admit(Some("alpha"), "news", 0, start).is_err(),
+            policy.admit(Some("alpha"), "news", start).is_err(),
             "a call reads only the copy in memory"
         );
-        let later = start + RECHECK_EVERY;
-        policy.refresh(later);
+        let later = start + SECOND;
+        policy.refresh(later, &settings);
         policy
-            .admit(Some("alpha"), "news", 0, later)
+            .admit(Some("alpha"), "news", later)
             .expect("news is allowed now");
         let healthy = policy.health(later).expect("a policy source");
         assert!(!healthy.is_reload_failing);
         assert_eq!(healthy.last_good_age, Some(Duration::ZERO));
-        write_policy(&scratch, r#"{"callers": {"alpha": {"tools": ["crawl"]}}}"#);
-        let broken = later + RECHECK_EVERY;
-        policy.refresh(broken);
+        write_policy(&scratch, "{");
+        let broken = later + SECOND;
+        policy.refresh(broken, &settings);
         policy
-            .admit(Some("alpha"), "news", 0, broken)
+            .admit(Some("alpha"), "news", broken)
             .expect("the last good copy stays in use");
         assert_eq!(
             policy.tools_of(Some("alpha")),
@@ -1203,15 +1285,15 @@ mod tests {
         assert!(failing.is_reload_failing);
         assert_eq!(failing.last_good_age, Some(Duration::from_secs(31)));
         write_policy(&scratch, body);
-        let healed = broken + RECHECK_EVERY;
-        policy.refresh(healed);
+        let healed = broken + SECOND;
+        policy.refresh(healed, &settings);
         let health = policy.health(healed).expect("a policy source");
         assert!(!health.is_reload_failing);
-        assert!(policy.admit(Some("alpha"), "news", 0, healed).is_err());
+        assert!(policy.admit(Some("alpha"), "news", healed).is_err());
     }
 
     #[test]
-    fn a_removed_store_token_that_the_policy_names_stops_no_start_and_keeps_its_limits_for_a_new_one()
+    fn a_removed_store_token_that_the_policy_names_stops_no_start_and_keeps_its_tool_list_for_a_new_one()
      {
         let scratch = ScratchDir::new("policy-store-change");
         let store = scratch.join("tokens.json");
@@ -1219,7 +1301,7 @@ mod tests {
             .expect("create");
         let body = r#"{"callers": {"gamma": {"tools": ["search"]}}}"#;
         let settings = settings_with_policy(&scratch, Some(body));
-        let policy = CallerPolicy::load(&settings).expect("policy");
+        let policy = CallerPolicy::load(&settings);
         assert_eq!(
             caller_policy_naming(&store, "gamma").expect("readable"),
             Some(scratch.join(POLICY_FILE))
@@ -1229,19 +1311,19 @@ mod tests {
             None
         );
         crate::token_store::remove_token(&store, "gamma").expect("remove");
-        let now = Instant::now() + RECHECK_EVERY;
-        policy.refresh(now);
+        let now = Instant::now() + SECOND;
+        policy.refresh(now, &settings);
         let health = policy.health(now).expect("a policy source");
         assert!(!health.is_reload_failing);
-        let restarted = CallerPolicy::load(&settings).expect("a restart works");
+        let restarted = CallerPolicy::load(&settings);
         let note = caller_policy_note(&settings).expect("note");
         assert!(note.contains("no bearer token is named gamma"), "{note}");
         crate::token_store::create_token(&store, "gamma", None, 1_800_000_000, &[])
             .expect("create again");
         for policy in [policy, restarted] {
             assert!(
-                policy.admit(Some("gamma"), "news", 0, now).is_err(),
-                "a token made later never answers a call without its limits"
+                policy.admit(Some("gamma"), "news", now).is_err(),
+                "a token made later never answers a call without its tool list"
             );
         }
     }
@@ -1250,7 +1332,10 @@ mod tests {
     fn a_policy_without_a_source_reports_no_health_and_naming_without_a_file_is_none() {
         let policy = CallerPolicy::default();
         assert!(policy.health(Instant::now()).is_none());
-        policy.refresh(Instant::now());
+        policy.refresh(
+            Instant::now(),
+            &settings_in(&ScratchDir::new("policy-none"), &[], |overrides| overrides),
+        );
         let scratch = ScratchDir::new("policy-naming-absent");
         assert_eq!(
             caller_policy_naming(&scratch.join("tokens.json"), "alpha").expect("absent"),
@@ -1277,18 +1362,16 @@ mod tests {
     }
 
     #[test]
-    fn refusals_are_counted_by_kind() {
+    fn tool_refusals_are_counted() {
         let (policy, _scratch) = loaded(
             "policy-counts",
             r#"{"callers": {"alpha": {"tools": ["search"], "callsPerMinute": 1}}}"#,
         );
-        let policy = policy.expect("policy");
         let now = Instant::now();
-        assert!(policy.admit(Some("alpha"), "news", 0, now).is_err());
-        policy
-            .admit(Some("alpha"), "search", 0, now)
-            .expect("first");
-        assert!(policy.admit(Some("alpha"), "search", 0, now).is_err());
+        assert!(policy.admit(Some("alpha"), "news", now).is_err());
+        for _ in 0..2 {
+            policy.admit(Some("alpha"), "search", now).expect("runs");
+        }
         let outside = policy
             .tool_refusal(Some("alpha"), "news")
             .expect("a refusal made over MCP");
@@ -1296,245 +1379,25 @@ mod tests {
         policy.note_refusal(&Error::Cancelled);
         let health = policy.health(now).expect("a policy source");
         assert_eq!(health.refused_calls, 2);
-        assert_eq!(health.rate_limited_calls, 1);
         assert!(policy.has_rule("alpha"));
         assert!(!policy.has_rule("beta"));
     }
 
     #[test]
-    fn a_check_runs_the_same_rules_but_holds_and_counts_nothing() {
-        let (policy, _scratch) = loaded(
-            "policy-check",
-            r#"{"callers": {"alpha": {"callsPerMinute": 1, "creditsPerDay": 5}}}"#,
-        );
-        let policy = policy.expect("policy");
-        let now = Instant::now();
-        for _ in 0..3 {
-            policy
-                .check_admit(Some("alpha"), "search", 1, now)
-                .expect("a check takes no call from the window");
-        }
-        let never = policy
-            .check_admit(Some("alpha"), "scrape", 10, now)
-            .expect_err("a ten-credit hold never fits five");
-        assert_eq!(never.code(), "ownserp.caller_refused");
-        policy
-            .admit(Some("alpha"), "search", 1, now)
-            .expect("the real admit");
-        let limited = policy
-            .check_admit(Some("alpha"), "search", 1, now)
-            .expect_err("the minute window is used");
-        assert_eq!(limited.code(), "ownserp.caller_rate_limited");
-        policy
-            .check_admit(None, "search", 1, now)
-            .expect("stdio has no caller");
-        policy
-            .check_admit(Some("beta"), "search", 1, now)
-            .expect("beta has no rule");
-    }
-
-    #[test]
-    fn research_reserves_no_page_reads_for_a_caller_that_may_not_scrape() {
-        let (policy, _scratch) = loaded(
-            "policy-research-reads",
-            r#"{"callers": {"alpha": {"tools": ["research", "search"], "creditsPerDay": 10}}}"#,
-        );
-        let policy = policy.expect("policy");
-        let question = json!({"question": "tides"});
-        assert_eq!(
-            policy.credits_to_hold(Some("alpha"), "research", question.as_object()),
-            2
-        );
-        assert_eq!(
-            policy.credits_to_hold(Some("beta"), "research", question.as_object()),
-            2 + 6 * 10
-        );
-        assert_eq!(
-            policy.credits_to_hold(None, "research", question.as_object()),
-            0
-        );
-        policy
-            .admit(Some("alpha"), "research", 2, Instant::now())
-            .expect("two credits fit a ten-credit window");
-    }
-
-    #[test]
-    fn research_reserves_no_page_reads_when_allowed_tools_leaves_scrape_out() {
-        let scratch = ScratchDir::new("policy-research-allowed");
-        std::fs::write(scratch.profile(), "allowed_tools = [\"research\"]\n").expect("profile");
-        let body = r#"{"callers": {"alpha": {"tools": ["research", "scrape"]}}}"#;
-        let settings = settings_with_policy(&scratch, Some(body));
-        let policy = CallerPolicy::load(&settings).expect("policy");
-        let question = json!({"question": "tides"});
-        for caller in ["alpha", "beta"] {
-            let hold = policy.credits_to_hold(Some(caller), "research", question.as_object());
-            assert_eq!(hold, 2, "{caller}");
-        }
-        let (open, _open_scratch) = loaded("policy-research-open", body);
-        let open = open.expect("policy");
-        let hold = open.credits_to_hold(Some("alpha"), "research", question.as_object());
-        assert_eq!(hold, 2 + 6 * 10);
-    }
-
-    #[test]
-    fn a_call_whose_hold_passes_credits_per_day_is_refused_for_good_with_a_cheaper_call() {
-        let (policy, _scratch) = loaded(
-            "policy-never-fits",
-            r#"{"callers": {"alpha": {"creditsPerDay": 9}}}"#,
-        );
-        let policy = policy.expect("policy");
-        let now = Instant::now();
-        let error = policy
-            .admit(Some("alpha"), "scrape", 10, now)
-            .expect_err("a scrape reserves ten credits");
-        assert_eq!(error.code(), "ownserp.caller_refused");
-        assert!(!error.is_retryable());
-        assert!(error.retry_after_secs().is_none());
-        let text = error.to_string();
-        assert!(text.contains("reserves 10 credits"), "{text}");
-        assert!(text.contains("9 credits"), "{text}");
-        assert!(error.remedy().contains("operator"), "{}", error.remedy());
-        let research = policy
-            .admit(Some("alpha"), "research", 62, now)
-            .expect_err("default research reserves 62 credits");
-        assert!(research.to_string().contains("maxPages 0"), "{research}");
-        assert!(!policy.can_ever_fit(Some("alpha"), "scrape"));
-        for fits in ["research", "search", "maps", "status", "batch"] {
-            assert!(policy.can_ever_fit(Some("alpha"), fits), "{fits}");
-        }
-        assert!(policy.can_ever_fit(Some("beta"), "scrape"));
-        assert!(policy.can_ever_fit(None, "scrape"));
-    }
-
-    #[test]
-    fn every_tool_and_window_either_never_fits_or_admits_after_the_named_wait() {
-        let scratch = ScratchDir::new("policy-cross-product");
-        let settings = settings_with_policy(&scratch, None);
-        let tools: Vec<&'static ToolSpec> = specs::enabled_specs(&settings);
-        assert!(!tools.is_empty());
-        for limit in [1u64, 2, 3, 9, 10, 11, 61, 62, 63, 1000] {
-            write_policy(
-                &scratch,
-                &format!(
-                    r#"{{"callers": {{"alpha": {{"callsPerMinute": 3, "callsPerDay": 50, "creditsPerDay": {limit}}}}}}}"#
-                ),
-            );
-            let policy = CallerPolicy::load(&settings).expect("policy");
-            let caps = policy.caps_of("alpha");
-            for spec in &tools {
-                let mut cases: Vec<Value> = vec![json!({})];
-                cases.extend(serde_json::from_str::<Value>(spec.example).ok());
-                if spec.kind == ToolKind::Research {
-                    cases.push(json!({"question": "tides"}));
-                }
-                for arguments in &cases {
-                    let worst =
-                        policy.credits_to_hold(Some("alpha"), spec.name, arguments.as_object());
-                    let label = format!("{} limit={limit} worst={worst}", spec.name);
-                    for calls in [0, 3] {
-                        let minute = MinuteWindow {
-                            calls,
-                            ..MinuteWindow::starting(Instant::now())
-                        };
-                        assert_wait_then_admit(&policy, spec.name, worst, limit, minute, &label);
-                    }
-                    if worst <= limit {
-                        for usage in day_states(limit, 1_000_000) {
-                            assert_day_wait_then_fits(&caps, worst, usage, &label);
-                        }
-                    }
-                }
-                let least_fits = least_hold(spec.name) <= limit;
-                assert_eq!(policy.can_ever_fit(Some("alpha"), spec.name), least_fits);
-            }
-        }
-    }
-
-    #[test]
-    fn a_free_tool_works_when_the_day_credits_are_spent_and_still_counts_as_a_call() {
-        let now = 1_000_000;
-        let spent = |calls: usize| day_use(now, vec![spent_at(now, 5); calls], Held::default());
-        let caps = CallerCaps::limited_to("alpha", Some(3), Some(5), None);
-        assert!(caps.refusal(&spent(1), 0).is_none(), "status costs nothing");
-        assert!(caps.refusal(&spent(1), 1).is_some(), "a paid call waits");
-        let calls = caps.refusal(&spent(3), 0).expect("callsPerDay still holds");
-        assert!(calls.to_string().contains("callsPerDay"), "{calls}");
-    }
-
-    fn day_states(limit: u64, now: u64) -> Vec<CallerUse> {
-        let mut busy = vec![spent_at(now, limit - 1)];
-        busy.extend((1..50).map(|_| spent_at(now, 0)));
-        let running = Held {
-            credits: limit,
-            calls: 0,
-        };
-        vec![
-            day_use(now, Vec::new(), Held::default()),
-            day_use(now, vec![spent_at(now, limit / 2)], Held::default()),
-            day_use(now, vec![spent_at(now, limit)], Held::default()),
-            day_use(now, Vec::new(), running),
-            day_use(now, busy, Held::default()),
-        ]
-    }
-
-    fn assert_day_wait_then_fits(caps: &CallerCaps, worst: u64, mut usage: CallerUse, label: &str) {
-        let mut waits = 0;
-        while let Some(error) = caps.refusal(&usage, worst) {
-            let wait = error
-                .retry_after_secs()
-                .unwrap_or_else(|| panic!("{label}: a day refusal names its wait: {error}"));
-            assert!(error.is_retryable(), "{label}");
-            assert_eq!(error.code(), "ownserp.caller_rate_limited", "{label}");
-            waits += 1;
-            assert!(waits <= 3, "{label}: still refused after {waits} waits");
-            usage.held = Held::default();
-            usage.now_unix += wait;
-        }
-    }
-
-    fn assert_wait_then_admit(
-        policy: &CallerPolicy,
-        tool: &str,
-        worst: u64,
-        limit: u64,
-        minute: MinuteWindow,
-        label: &str,
-    ) {
-        lock(&policy.state).minutes = HashMap::from([("alpha".to_owned(), minute)]);
-        let mut now = minute.started;
-        let mut waits = 0;
-        loop {
-            match policy.admit(Some("alpha"), tool, worst, now) {
-                Ok(()) => {
-                    assert!(worst <= limit, "{label}: admitted past the limit");
-                    return;
-                }
-                Err(error) => match error.retry_after_secs() {
-                    None => {
-                        assert_eq!(error.code(), "ownserp.caller_refused", "{label}");
-                        assert!(!error.is_retryable(), "{label}");
-                        assert!(worst > limit, "{label}: {error}");
-                        return;
-                    }
-                    Some(wait) => {
-                        assert!(error.is_retryable(), "{label}");
-                        assert!(worst <= limit, "{label}: {error}");
-                        waits += 1;
-                        assert!(waits <= 3, "{label}: still refused after {waits} waits");
-                        now += Duration::from_secs(wait);
-                    }
-                },
-            }
-        }
-    }
-
-    #[test]
-    fn the_note_names_the_callers_the_file_limits() {
+    fn the_note_names_the_callers_and_their_numbers() {
         let scratch = ScratchDir::new("policy-note");
-        let body = r#"{"callers": {"alpha": {"tools": ["search"]}, "beta": {"callsPerDay": 9}}}"#;
+        let body = r#"{"callers": {"alpha": {"tools": ["search"]}, "beta": {"callsPerDay": 9, "callsPerMinute": 3}}}"#;
         let settings = settings_with_policy(&scratch, Some(body));
         let note = caller_policy_note(&settings).expect("note");
         assert!(note.contains("alpha, beta"), "{note}");
-        assert!(note.contains("in memory"), "{note}");
+        assert!(
+            note.contains("for beta, callsPerDay is 9, with 0 used"),
+            "{note}"
+        );
+        assert!(
+            note.contains("callsPerMinute is 3, and what was used is not known here"),
+            "{note}"
+        );
+        assert!(!note.contains("for alpha"), "{note}");
     }
 }

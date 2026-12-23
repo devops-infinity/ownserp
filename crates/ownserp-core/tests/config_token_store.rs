@@ -13,7 +13,7 @@ use std::path::{Path, PathBuf};
 
 use common::{ScratchDir, environment};
 use ownserp_core::{Overrides, SettingSource, Settings};
-use setting_loads::{SPEND_CAP_TOKEN, overrides, refusal_texts, row, strict};
+use setting_loads::{CI_TOKEN, overrides, refusal_texts, row, strict};
 
 fn store_overrides(dir: &Path, store: &Path) -> Overrides {
     let mut built = overrides(dir, "");
@@ -122,7 +122,7 @@ fn a_store_name_that_a_static_token_also_uses_stops_no_start() {
     let dir = ScratchDir::new("store-clash");
     let store = dir.join("config").join("tokens.json");
     ownserp_core::create_token(&store, "ci", None, ownserp_core::unix_now(), &[]).expect("create");
-    let settings = strict(store_overrides(&dir, &store), &[SPEND_CAP_TOKEN]).expect("settings");
+    let settings = strict(store_overrides(&dir, &store), &[CI_TOKEN]).expect("settings");
     assert!(
         refusal_texts(&settings).is_empty(),
         "the static token works"
@@ -150,14 +150,14 @@ fn a_store_others_can_read_is_closed_and_a_symlinked_one_refuses_a_start_without
     assert_eq!(refusals.len(), 2, "{refusals:?}");
     assert!(refusals[0].contains("is a symbolic link"), "{refusals:?}");
     assert!(refusals[0].contains("ownserp doctor"), "{refusals:?}");
-    let beside_static = strict(store_overrides(&dir, &link), &[SPEND_CAP_TOKEN]).expect("settings");
+    let beside_static = strict(store_overrides(&dir, &link), &[CI_TOKEN]).expect("settings");
     assert!(refusal_texts(&beside_static).is_empty());
 }
 
 #[test]
 fn token_sources_name_the_store_and_the_static_token_names() {
     let dir = ScratchDir::new("store-sources");
-    let variables = environment(&[SPEND_CAP_TOKEN, ("XDG_CONFIG_HOME", "/srv/conf")]);
+    let variables = environment(&[CI_TOKEN, ("XDG_CONFIG_HOME", "/srv/conf")]);
     let sources =
         Settings::token_sources_with(overrides(&dir, ""), |name| variables.get(name).cloned())
             .expect("sources");

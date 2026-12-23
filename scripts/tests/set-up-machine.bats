@@ -190,72 +190,19 @@ esac'
 	[[ "${lines[-1]}" == *"these steps did not finish: passage model, AI tools; fix what is listed above, then run: $REPO/scripts/setup.sh machine -- --binary $BINARY"* ]]
 }
 
-# A process number this high is never in /proc, so the script asks ps for the program, as it does on macOS.
-# shellcheck disable=SC2016 # the fake tool body expands in its own shell
-fake_unlisted_process() {
-	export FAKE_PROGRAM="$1"
-	fake_tool pgrep 'echo 999999999'
-	fake_tool ps 'case "$2" in comm=) echo "$FAKE_PROGRAM" ;; etime=) echo "01:00:00" ;; esac'
-}
-
-@test "set-up-machine names a running server that still runs the binary it replaced" {
-	fake_unlisted_process "$BINARY"
-	touch "$BINARY"
-	run setup_run --binary "$BINARY"
-	[ "$status" -eq 0 ]
-	[[ "$output" == *"[WARNING] 1 running ownserp process still runs the build it started with; reconnect or restart it to use this one (process ID 999999999)"* ]]
-	[[ "$output" != *"stopped the old ownserp servers"* ]]
-}
-
-@test "set-up-machine leaves a running server of another install unnamed" {
-	mkdir -p "$BATS_TEST_TMPDIR/other"
-	cp "$BINARY" "$BATS_TEST_TMPDIR/other/ownserp"
-	touch "$BINARY"
-	fake_unlisted_process "$BATS_TEST_TMPDIR/other/ownserp"
-	run setup_run --binary "$BINARY"
-	[ "$status" -eq 0 ]
-	[[ "$output" != *"still runs the build"* ]]
-}
-
-# The copy of bash carries the program path of an ownserp server, and runs the file named after its first argument.
-start_fake_ownserp() {
-	local program="$1" command="$2"
-	mkdir -p "${program%/*}"
-	cp "$BASH" "$program.copy"
-	mv -f "$program.copy" "$program"
-	printf 'trap "exit 0" TERM\nwhile :; do sleep 0.1; done\n' >"${program%/*}/$command"
-	(cd "${program%/*}" && exec "$program" "$command") >/dev/null 2>&1 3>&- &
-	STARTED_PROCESS_ID=$!
-}
-
-@test "set-up-machine stops only the ownserp serve processes whose binary this install replaced" {
-	local replaced_id other_install_id other_replaced_id other_command_id process_id
+@test "set-up-machine leaves a server alone that still runs the binary an install replaced" {
+	local is_alive=0
 	cp "$BINARY" "$BATS_TEST_TMPDIR/new-build"
 	start_fake_ownserp "$BINARY" serve
-	replaced_id=$STARTED_PROCESS_ID
-	start_fake_ownserp "$BINARY" research
-	other_command_id=$STARTED_PROCESS_ID
-	start_fake_ownserp "$BATS_TEST_TMPDIR/other/ownserp" serve
-	other_install_id=$STARTED_PROCESS_ID
-	start_fake_ownserp "$BATS_TEST_TMPDIR/third/ownserp" serve
-	other_replaced_id=$STARTED_PROCESS_ID
 	sleep 0.5
 	mv -f "$BATS_TEST_TMPDIR/new-build" "$BINARY"
-	cp "$BATS_TEST_TMPDIR/other/ownserp" "$BATS_TEST_TMPDIR/third/ownserp.copy"
-	mv -f "$BATS_TEST_TMPDIR/third/ownserp.copy" "$BATS_TEST_TMPDIR/third/ownserp"
-	touch -t 209901010000 "$BINARY"
-	link_tools "$SYSTEM_BIN" sleep
-	fake_tool pgrep "printf '%s\\n' $replaced_id $other_command_id $other_install_id $other_replaced_id"
+	fake_tool pgrep "echo $STARTED_PROCESS_ID"
 	run setup_run --binary "$BINARY"
-	local alive=""
-	for process_id in "$replaced_id" "$other_command_id" "$other_install_id" "$other_replaced_id"; do
-		kill -0 "$process_id" 2>/dev/null && alive+="$process_id "
-		kill -9 "$process_id" 2>/dev/null || true
-	done
+	sleep 0.3
+	kill -0 "$STARTED_PROCESS_ID" && is_alive=1
+	kill -9 "$STARTED_PROCESS_ID"
 	[ "$status" -eq 0 ]
-	[[ "$output" == *"(process IDs $replaced_id, $other_command_id)"* ]]
-	[[ "$output" == *"stopped the old ownserp servers (process ID $replaced_id)"* ]]
-	[ "$alive" = "$other_command_id $other_install_id $other_replaced_id " ]
+	[ "$is_alive" -eq 1 ]
 }
 
 @test "set-up-machine names the step and the rerun command when a termination signal stops it, and removes its staged file" {

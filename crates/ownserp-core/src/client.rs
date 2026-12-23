@@ -1,9 +1,8 @@
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use reqwest::Response;
 use reqwest::header::CONTENT_TYPE;
-use rustls::pki_types::CertificateDer;
+use reqwest::{RequestBuilder, Response};
 use secrecy::ExposeSecret;
 use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
@@ -14,8 +13,11 @@ use crate::config::Settings;
 use crate::cost::{Endpoint, Host};
 use crate::error::{CALLING_SERPER, Error, READING_SERPER, Result};
 use crate::live_key::{ApiKey, LiveKey};
+use crate::outbound::{AnswerLimit, Outbound, Route};
 use crate::projection::sanitize_value;
+use crate::sync::lock;
 use crate::text::{self, MESSAGE_CHARS};
+use crate::urls::local_address_advice;
 
 const MAX_UPSTREAM_BYTES: usize = 4 * 1024 * 1024;
 pub(crate) const MAX_ATTEMPTS: u32 = 3;
@@ -71,6 +73,15 @@ pub enum AccountProbe {
     Cancelled,
 }
 
+/// What the latest answer of Serper showed about the service and the account behind the API key.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Standing {
+    Working,
+    KeyRefused(u16),
+    NoCredits,
+    Failing(String),
+}
+
 enum Unsent {
     Cancelled,
     Failed(String),
@@ -79,11 +90,12 @@ enum Unsent {
 /// HTTP client for the Serper API that attaches the API key and applies the request timeouts.
 #[derive(Clone)]
 pub struct SerperClient {
-    http: reqwest::Client,
+    http: Outbound,
     key: Arc<LiveKey>,
     base_override: Option<Arc<str>>,
     should_send_key: bool,
     request_timeout_secs: u64,
+    standing_news: Arc<Mutex<Option<Standing>>>,
 }
 
 impl std::fmt::Debug for SerperClient {
@@ -108,10 +120,10 @@ impl std::fmt::Debug for SerperClient {
 impl SerperClient {
     /// Builds a client from the API key and the request timeout in the settings.
     pub fn new(settings: &Settings) -> Result<Self> {
-        let http = outbound_client(
+        let http = Outbound::new(
             AnswerLimit::Total(Duration::from_secs(settings.request_timeout_secs())),
             Duration::from_secs(CONNECT_TIMEOUT_SECS),
-            reqwest::redirect::Policy::none(),
+            reqwest::redirect::Policy::none,
             "building the HTTP client",
         )?;
         Ok(Self {
@@ -120,6 +132,7 @@ impl SerperClient {
             base_override: None,
             should_send_key: true,
             request_timeout_secs: settings.request_timeout_secs(),
+            standing_news: Arc::default(),
         })
     }
 
@@ -173,16 +186,53 @@ impl SerperClient {
             context: "encoding the request body",
             source: error,
         })?;
-        self.send_with_retry(cancellation, false, |key| {
-            let request = self
-                .http
-                .post(&url)
-                .timeout(timeout)
-                .header(CONTENT_TYPE, "application/json")
-                .body(bytes.clone());
-            with_key(request, key)
-        })
-        .await
+        let answer = self
+            .send_with_retry(cancellation, false, |http, key| {
+                let request = http
+                    .post(&url)
+                    .timeout(timeout)
+                    .header(CONTENT_TYPE, "application/json")
+                    .body(bytes.clone());
+                with_key(request, key)
+            })
+            .await;
+        // Serper answers 403 for a page it may not read too, so a local address says nothing about the key.
+        let is_local_read = body
+            .get("url")
+            .and_then(Value::as_str)
+            .is_some_and(|url| local_address_advice(url).is_some());
+        if !is_local_read {
+            self.note_standing(endpoint, &answer);
+        }
+        answer
+    }
+
+    fn note_standing(&self, endpoint: Endpoint, answer: &Result<Value>) {
+        let standing = match answer {
+            Ok(_) => Standing::Working,
+            Err(Error::Upstream { status, .. }) if matches!(status, 401 | 403) => {
+                Standing::KeyRefused(*status)
+            }
+            Err(Error::CreditsExhausted { .. }) => Standing::NoCredits,
+            Err(error) => match failure_of_the_service(endpoint, error) {
+                Some(cause) => Standing::Failing(cause),
+                None => return,
+            },
+        };
+        self.tell_standing(standing);
+    }
+
+    fn tell_standing(&self, standing: Standing) {
+        *lock(&self.standing_news) = Some(standing);
+    }
+
+    /// What the answers since the last question showed about Serper and the account, once.
+    pub(crate) fn take_standing_news(&self) -> Option<Standing> {
+        lock(&self.standing_news).take()
+    }
+
+    pub(crate) fn take_route_news(&self) -> Option<Route> {
+        self.http.take_route_news()
     }
 
     pub(crate) async fn get(
@@ -206,8 +256,8 @@ impl SerperClient {
         }
         let requires_key = endpoint.requires_key();
         let timeout = self.timeout_for(endpoint);
-        self.send_with_retry(cancellation, true, |key| {
-            let request = self.http.get(url.clone()).timeout(timeout);
+        self.send_with_retry(cancellation, true, |http, key| {
+            let request = http.get(url.clone()).timeout(timeout);
             with_key(request, key.filter(|_| requires_key))
         })
         .await
@@ -228,6 +278,11 @@ impl SerperClient {
         self.key.require().await
     }
 
+    /// Why no API key can be sent now, as a whole sentence; None while there is one.
+    pub(crate) fn key_problem(&self) -> Option<String> {
+        self.key.problem()
+    }
+
     pub(crate) fn scrub_key(&self, text: &str) -> String {
         scrubbed(self.key.current().as_deref(), text)
     }
@@ -243,11 +298,11 @@ impl SerperClient {
     /// Reads the Serper health route.
     pub async fn health(&self, cancellation: &CancellationToken) -> HealthProbe {
         let url = format!("{}{HEALTH_PATH}", self.base_for(Host::Api));
-        let request = self
-            .http
-            .get(&url)
-            .timeout(Duration::from_secs(HEALTH_TIMEOUT_SECS));
-        let response = match probe(request, cancellation, "health").await {
+        let ask = |http: &reqwest::Client| {
+            http.get(&url)
+                .timeout(Duration::from_secs(HEALTH_TIMEOUT_SECS))
+        };
+        let response = match self.probe(ask, cancellation, "health").await {
             Ok(response) => response,
             Err(Unsent::Cancelled) => return HealthProbe::Cancelled,
             Err(Unsent::Failed(reason)) => return HealthProbe::Failed { reason },
@@ -272,7 +327,29 @@ impl SerperClient {
         let Some(key) = first else {
             return AccountProbe::NoKey;
         };
-        let answer = self.account_probe_with(&key, cancellation).await;
+        let answer = self.probe_with_live_key(&key, cancellation).await;
+        match &answer {
+            AccountProbe::Answered {
+                status: status @ (401 | 403),
+                ..
+            } => self.tell_standing(Standing::KeyRefused(*status)),
+            AccountProbe::Answered {
+                credits: Some(0), ..
+            } => self.tell_standing(Standing::NoCredits),
+            AccountProbe::Answered {
+                credits: Some(_), ..
+            } => self.tell_standing(Standing::Working),
+            _ => {}
+        }
+        answer
+    }
+
+    async fn probe_with_live_key(
+        &self,
+        key: &ApiKey,
+        cancellation: &CancellationToken,
+    ) -> AccountProbe {
+        let answer = self.account_probe_with(key, cancellation).await;
         if !matches!(
             answer,
             AccountProbe::Answered {
@@ -282,7 +359,7 @@ impl SerperClient {
         ) {
             return answer;
         }
-        match self.replacement_for(Some(&key)).await {
+        match self.replacement_for(Some(key)).await {
             Some(newer) => self.account_probe_with(&newer, cancellation).await,
             None => answer,
         }
@@ -294,12 +371,12 @@ impl SerperClient {
         cancellation: &CancellationToken,
     ) -> AccountProbe {
         let url = format!("{}{ACCOUNT_PATH}", self.base_for(Host::Google));
-        let request = self
-            .http
-            .get(&url)
-            .header(API_KEY_HEADER, key.header.clone())
-            .timeout(Duration::from_secs(HEALTH_TIMEOUT_SECS));
-        let response = match probe(request, cancellation, "account").await {
+        let ask = |http: &reqwest::Client| {
+            http.get(&url)
+                .header(API_KEY_HEADER, key.header.clone())
+                .timeout(Duration::from_secs(HEALTH_TIMEOUT_SECS))
+        };
+        let response = match self.probe(ask, cancellation, "account").await {
             Ok(response) => response,
             Err(Unsent::Cancelled) => return AccountProbe::Cancelled,
             Err(Unsent::Failed(reason)) => return AccountProbe::Failed { reason },
@@ -323,6 +400,26 @@ impl SerperClient {
         }
     }
 
+    async fn probe(
+        &self,
+        ask: impl Fn(&reqwest::Client) -> RequestBuilder,
+        cancellation: &CancellationToken,
+        name: &str,
+    ) -> std::result::Result<Response, Unsent> {
+        let sent = tokio::select! {
+            result = self.http.send(true, ask) => result,
+            () = cancellation.cancelled() => {
+                tracing::warn!(probe = name, "the probe was cancelled");
+                return Err(Unsent::Cancelled);
+            }
+        };
+        sent.map_err(|error| {
+            let reason = probe_reason(&error.without_url());
+            tracing::warn!(probe = name, %reason, "the probe could not be sent");
+            Unsent::Failed(reason)
+        })
+    }
+
     async fn send_with_retry<F>(
         &self,
         cancellation: &CancellationToken,
@@ -330,7 +427,7 @@ impl SerperClient {
         build_request: F,
     ) -> Result<Value>
     where
-        F: Fn(Option<&ApiKey>) -> reqwest::RequestBuilder,
+        F: Fn(&reqwest::Client, Option<&ApiKey>) -> RequestBuilder,
     {
         let mut attempt = 0u32;
         let mut key = self.attached_key();
@@ -338,7 +435,7 @@ impl SerperClient {
         loop {
             attempt = attempt.saturating_add(1);
             let sent = tokio::select! {
-                result = build_request(key.as_deref()).send() => result,
+                result = self.http.send(attempt == 1, |http| build_request(http, key.as_deref())) => result,
                 () = cancellation.cancelled() => return Err(Error::Cancelled),
             };
             match sent {
@@ -383,23 +480,22 @@ impl SerperClient {
     }
 }
 
-async fn probe(
-    request: reqwest::RequestBuilder,
-    cancellation: &CancellationToken,
-    name: &str,
-) -> std::result::Result<Response, Unsent> {
-    let sent = tokio::select! {
-        result = request.send() => result,
-        () = cancellation.cancelled() => {
-            tracing::warn!(probe = name, "the probe was cancelled");
-            return Err(Unsent::Cancelled);
+// A page that Serper cannot read fails with a server error too, so only a search shows that Serper itself fails.
+fn failure_of_the_service(endpoint: Endpoint, error: &Error) -> Option<String> {
+    match error {
+        Error::RateLimited { .. } => Some("it answered 429, too many requests".to_owned()),
+        Error::Upstream { status, .. } if (200..300).contains(status) => {
+            Some("its answer cannot be read".to_owned())
         }
-    };
-    sent.map_err(|error| {
-        let reason = probe_reason(&error.without_url());
-        tracing::warn!(probe = name, %reason, "the probe could not be sent");
-        Unsent::Failed(reason)
-    })
+        Error::Upstream { status, .. } if *status >= 500 && endpoint != Endpoint::Scrape => {
+            Some(format!("it answered {status}"))
+        }
+        Error::ConnectFailed { .. } => Some("no connection could be made".to_owned()),
+        Error::Network { .. } => {
+            Some("the connection broke or timed out before the whole answer was there".to_owned())
+        }
+        _ => None,
+    }
 }
 
 async fn probe_body(response: Response, name: &str) -> std::result::Result<Value, String> {
@@ -428,7 +524,7 @@ fn probe_reason(error: &(dyn std::error::Error + 'static)) -> String {
     text::clean(&reason, MESSAGE_CHARS)
 }
 
-fn with_key(request: reqwest::RequestBuilder, key: Option<&ApiKey>) -> reqwest::RequestBuilder {
+fn with_key(request: RequestBuilder, key: Option<&ApiKey>) -> RequestBuilder {
     match key {
         Some(key) => request.header(API_KEY_HEADER, key.header.clone()),
         None => request,
@@ -580,133 +676,6 @@ fn status_text(code: u16) -> &'static str {
     }
 }
 
-// GitHub refuses a request without a user agent, and no request names this tool.
-const USER_AGENT: &str = "Mozilla/5.0";
-
-#[derive(Debug, Clone, Copy)]
-pub(crate) enum AnswerLimit {
-    Total(Duration),
-    /// The answer may take any time, as long as it is never silent for this long.
-    Silence(Duration),
-}
-
-pub(crate) fn outbound_client(
-    limit: AnswerLimit,
-    connect_timeout: Duration,
-    redirect: reqwest::redirect::Policy,
-    purpose: &'static str,
-) -> Result<reqwest::Client> {
-    let builder = reqwest::Client::builder();
-    let builder = match limit {
-        AnswerLimit::Total(time) => builder.timeout(time),
-        AnswerLimit::Silence(time) => builder.read_timeout(time),
-    };
-    builder
-        .connect_timeout(connect_timeout)
-        .redirect(redirect)
-        .user_agent(USER_AGENT)
-        .tls_backend_preconfigured(tls_client_config()?)
-        .no_proxy()
-        .build()
-        .map_err(|error| Error::network(purpose, error))
-}
-
-pub(crate) fn tls_client_config() -> Result<rustls::ClientConfig> {
-    let mut roots = rustls::RootCertStore::empty();
-    roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-    let native = rustls_native_certs::load_native_certs();
-    add_platform_roots(&mut roots, native.certs, &native.errors);
-    if roots.is_empty() {
-        return Err(Error::Config(
-            "no TLS root certificates could be loaded; install ca-certificates or use the release binary"
-                .into(),
-        ));
-    }
-    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
-    let mut config = rustls::ClientConfig::builder_with_provider(provider)
-        .with_safe_default_protocol_versions()
-        .map_err(|error| Error::Config(format!("no usable TLS protocol version: {error}")))?
-        .with_root_certificates(roots)
-        .with_no_client_auth();
-    config.alpn_protocols = vec![b"http/1.1".to_vec()];
-    Ok(config)
-}
-
-fn add_platform_roots(
-    roots: &mut rustls::RootCertStore,
-    certs: Vec<CertificateDer<'static>>,
-    errors: &[impl std::fmt::Display],
-) {
-    for error in errors {
-        tracing::warn!(%error, "a platform certificate could not be loaded");
-    }
-    let (_, ignored) = roots.add_parsable_certificates(certs);
-    if ignored > 0 {
-        tracing::warn!(
-            ignored,
-            "platform certificates could not be parsed and were ignored"
-        );
-    }
-}
-
-#[cfg(test)]
-pub(crate) mod direct_probe {
-    use std::process::{Command, Output};
-
-    const UPSTREAM_VAR: &str = "DIRECT_PROBE_UPSTREAM";
-    const PROXY_VARS: [&str; 6] = [
-        "HTTP_PROXY",
-        "http_proxy",
-        "HTTPS_PROXY",
-        "https_proxy",
-        "ALL_PROXY",
-        "all_proxy",
-    ];
-
-    pub(crate) fn child_upstream() -> Option<String> {
-        std::env::var(UPSTREAM_VAR).ok()
-    }
-
-    fn closed_port_url() -> String {
-        let closed = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
-        let port = closed.local_addr().expect("address").port();
-        drop(closed);
-        format!("http://127.0.0.1:{port}")
-    }
-
-    pub(crate) fn run_child(test_name: &str, upstream: &str) -> Output {
-        let closed = closed_port_url();
-        let mut command = Command::new(std::env::current_exe().expect("test binary"));
-        command
-            .args(["--exact", test_name, "--nocapture", "--test-threads", "1"])
-            .env(UPSTREAM_VAR, upstream)
-            .env_remove("NO_PROXY")
-            .env_remove("no_proxy");
-        for name in PROXY_VARS {
-            command.env(name, &closed);
-        }
-        command.output().expect("the child test runs")
-    }
-
-    pub(crate) fn assert_child_passed(output: &Output) {
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        assert!(output.status.success(), "{stdout}\n{stderr}");
-        assert!(stdout.contains("1 passed"), "{stdout}\n{stderr}");
-    }
-
-    pub(crate) async fn assert_a_proxied_client_fails(url: &str) {
-        let proxied = reqwest::Client::builder()
-            .tls_backend_preconfigured(super::tls_client_config().expect("tls"))
-            .build()
-            .expect("client");
-        assert!(
-            proxied.get(url).send().await.is_err(),
-            "a client that honors the proxy variables must fail through the closed proxy"
-        );
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use secrecy::SecretString;
@@ -734,12 +703,6 @@ mod tests {
             &[("SERPER_API_KEY", "test-key")],
             |overrides| overrides,
         )
-    }
-
-    #[test]
-    fn the_tls_config_carries_the_bundled_roots_and_alpn() {
-        let config = tls_client_config().expect("tls config");
-        assert_eq!(config.alpn_protocols, vec![b"http/1.1".to_vec()]);
     }
 
     #[test]
@@ -1064,13 +1027,15 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn the_serper_client_connects_directly_and_ignores_proxy_variables() {
+    async fn the_serper_client_connects_directly_while_a_proxy_is_set() {
         use wiremock::matchers::{method, path};
         use wiremock::{Mock, MockServer, ResponseTemplate};
 
-        if let Some(upstream) = direct_probe::child_upstream() {
+        use crate::outbound::proxy_probe;
+
+        if let Some(upstream) = proxy_probe::child_upstream() {
             let health = format!("{upstream}{HEALTH_PATH}");
-            direct_probe::assert_a_proxied_client_fails(&health).await;
+            proxy_probe::assert_a_proxied_client_fails(&health).await;
             let client = SerperClient::with_base_url(&settings(), &upstream).expect("client");
             let answer = client.health(&CancellationToken::new()).await;
             assert_eq!(answer, HealthProbe::Answered(json!({"status": "ok"})));
@@ -1084,14 +1049,15 @@ mod tests {
             .await;
         let upstream = server.uri();
         let output = tokio::task::spawn_blocking(move || {
-            direct_probe::run_child(
-                "client::tests::the_serper_client_connects_directly_and_ignores_proxy_variables",
+            proxy_probe::run_child(
+                "client::tests::the_serper_client_connects_directly_while_a_proxy_is_set",
                 &upstream,
+                &proxy_probe::closed_port_url(),
             )
         })
         .await
         .expect("join");
-        direct_probe::assert_child_passed(&output);
+        proxy_probe::assert_child_passed(&output);
         let seen = server.received_requests().await.unwrap_or_default();
         assert_eq!(
             seen.len(),
@@ -1175,22 +1141,6 @@ mod tests {
         client.account_probe(&running).await;
         let sent = crate::test_upstream::assert_requests_name_no_tool(&server).await;
         assert_eq!(sent, 6);
-    }
-
-    #[test]
-    fn every_platform_certificate_problem_is_warned() {
-        let mut roots = rustls::RootCertStore::empty();
-        let warnings = crate::audit::capture::warnings_during(|| {
-            add_platform_roots(
-                &mut roots,
-                vec![CertificateDer::from(vec![0_u8; 4])],
-                &["the store file is unreadable"],
-            );
-        });
-        assert_eq!(warnings.len(), 2, "{warnings:?}");
-        assert_eq!(warnings[0]["error"], "the store file is unreadable");
-        assert_eq!(warnings[1]["ignored"], "1");
-        assert!(roots.is_empty());
     }
 
     #[tokio::test]

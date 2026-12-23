@@ -504,7 +504,7 @@ fn possibly_billed_credits(case: &GoldenCase, answer: &Value) -> u64 {
         .map_or(0, u64::from)
 }
 
-/// Runs one golden case through the handler, so the call is budgeted and written to the ledger, and scores it.
+/// Runs one golden case through the handler, so the call is written to the ledger, and scores it.
 pub async fn run_case(
     handler: &OwnserpHandler,
     case: &GoldenCase,
@@ -825,7 +825,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn the_cases_run_through_the_budgeted_handler_and_are_scored() {
+    async fn the_cases_run_through_the_handler_and_are_scored() {
         let upstream = wiremock::MockServer::start().await;
         wiremock::Mock::given(wiremock::matchers::method("POST"))
             .and(wiremock::matchers::path("/search"))

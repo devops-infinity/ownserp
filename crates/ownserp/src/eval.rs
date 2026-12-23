@@ -19,7 +19,7 @@ struct Run {
     stopped_by: Option<u8>,
 }
 
-fn over_budget(planned: u64, max_credits: u64, case_count: usize) -> Option<String> {
+fn over_max_credits(planned: u64, max_credits: u64, case_count: usize) -> Option<String> {
     (planned > max_credits).then(|| {
         format!(
             "the golden file plans {planned} credits over {case_count} cases, more than --max-credits {max_credits}; raise --max-credits or remove cases. Nothing was spent."
@@ -31,7 +31,7 @@ pub(crate) fn run(args: EvalArgs) -> anyhow::Result<()> {
     let cases = ownserp_core::load_golden(&args.file)
         .map_err(|error| CommandExit::usage(error.to_string()))?;
     let planned = ownserp_core::planned_credits(&cases);
-    if let Some(refusal) = over_budget(planned, args.max_credits, cases.len()) {
+    if let Some(refusal) = over_max_credits(planned, args.max_credits, cases.len()) {
         return Err(CommandExit::usage(refusal));
     }
     let thresholds = args.thresholds();
@@ -284,8 +284,8 @@ mod tests {
 
     #[test]
     fn a_plan_over_the_credit_cap_is_refused_before_any_call() {
-        assert_eq!(over_budget(3, 3, 3), None);
-        let refusal = over_budget(4, 3, 2).expect("refused");
+        assert_eq!(over_max_credits(3, 3, 3), None);
+        let refusal = over_max_credits(4, 3, 2).expect("refused");
         assert!(
             refusal.contains("plans 4 credits over 2 cases"),
             "{refusal}"
@@ -317,7 +317,7 @@ mod tests {
     fn one_failed_call_exits_with_the_code_of_the_first_error() {
         let scores = vec![
             score(1, true, None),
-            score(2, false, Some("ownserp.budget_refused")),
+            score(2, false, Some("ownserp.rate_limited")),
             score(3, false, Some("ownserp.upstream_failed")),
         ];
         let summary = ownserp_core::summarize(&scores);
@@ -325,7 +325,7 @@ mod tests {
         let (code, message) = failure_of(&failed, &summary, 3, &[]).expect("a failure");
         assert_eq!(code, exit::REFUSED);
         assert!(message.starts_with("2 of 3 calls failed"), "{message}");
-        assert!(message.contains("ownserp.budget_refused"), "{message}");
+        assert!(message.contains("ownserp.rate_limited"), "{message}");
     }
 
     #[test]

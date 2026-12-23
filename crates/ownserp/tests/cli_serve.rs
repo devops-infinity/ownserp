@@ -28,7 +28,7 @@ fn conflicting_transport_flags_are_refused() {
 fn doctor_lists_every_check_and_every_problem_then_exits_one() {
     let (dir, profile) = scratch_with_profile_text(
         "doctor-problems",
-        "request_timeout_secs = 0\nrate_limit_per_minute = 100001\n",
+        "request_timeout_secs = 0\ncache_max_bytes = 2147483648\nrate_limit_per_minute = 100001\n",
     );
     let output = isolated(&dir)
         .args(["doctor"])
@@ -42,7 +42,11 @@ fn doctor_lists_every_check_and_every_problem_then_exits_one() {
         text.contains("failed: request_timeout_secs is 0\n     fix: Use 1 to 600"),
         "{text}"
     );
-    assert!(text.contains("rate_limit_per_minute is 100001"), "{text}");
+    assert!(text.contains("cache_max_bytes is 2147483648"), "{text}");
+    assert!(
+        text.contains("rate_limit_per_minute, which does nothing any more"),
+        "{text}"
+    );
     assert!(text.contains("2 problems, see below"), "{text}");
     assert!(
         text.lines()
@@ -100,12 +104,12 @@ fn doctor_previews_the_http_refusals() {
         text.contains("needs a bearer token on every bind"),
         "{text}"
     );
-    assert!(text.contains("spending is not capped"), "{text}");
+    assert!(!text.contains("budget"), "{text}");
 }
 
 #[test]
 fn serve_on_an_open_bind_asks_only_for_a_token() {
-    let (dir, profile) = scratch_with_profile("spend-cap-serve");
+    let (dir, profile) = scratch_with_profile("open-bind-serve");
     let output = isolated(&dir)
         .args(["serve", "--http", "--bind", "0.0.0.0:0"])
         .args(profile_flags(&dir, &profile))
@@ -114,51 +118,6 @@ fn serve_on_an_open_bind_asks_only_for_a_token() {
     assert_eq!(output.status.code(), Some(1), "{}", text_of(&output));
     let text = String::from_utf8_lossy(&output.stderr).to_string();
     assert!(text.contains("needs a bearer token"), "{text}");
-    assert!(!text.contains("spending cap"), "{text}");
-}
-
-#[test]
-fn spend_cap_serve_on_loopback_starts_uncapped_and_warns() {
-    use std::io::{BufRead, BufReader};
-    let (dir, profile) = scratch_with_profile("spend-cap-loopback");
-    let created = token(&dir, &profile, &["create", "loopback"]);
-    assert_eq!(created.status.code(), Some(0), "{}", text_of(&created));
-    let mut child = isolated(&dir)
-        .env("RUST_LOG", "warn")
-        .args(["serve", "--http", "--bind", "127.0.0.1:0"])
-        .args(profile_flags(&dir, &profile))
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::piped())
-        .spawn()
-        .expect("spawn");
-    let stderr = child.stderr.take().expect("stderr");
-    let (sender, receiver) = std::sync::mpsc::channel();
-    std::thread::spawn(move || {
-        for line in BufReader::new(stderr).lines().map_while(Result::ok) {
-            if sender.send(line).is_err() {
-                break;
-            }
-        }
-    });
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
-    let mut seen = Vec::new();
-    let mut was_warned = false;
-    while let Some(left) = deadline.checked_duration_since(std::time::Instant::now()) {
-        match receiver.recv_timeout(left) {
-            Ok(line) => {
-                was_warned = line.contains("spending is not capped");
-                seen.push(line);
-                if was_warned {
-                    break;
-                }
-            }
-            Err(_) => break,
-        }
-    }
-    let _ = child.kill();
-    let _ = child.wait();
-    assert!(was_warned, "{}", seen.join("\n"));
 }
 
 #[cfg(unix)]

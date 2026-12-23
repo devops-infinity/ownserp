@@ -136,12 +136,7 @@ fn ledger_rotate_keeps_the_reservation_file_and_inspect_ignores_it() {
     let ledger = Ledger::open(&path).expect("reopen");
     assert!(ledger.healthy());
     assert!(
-        ledger
-            .reserve(
-                ownserp_core::Credits::new(3),
-                ownserp_core::Credits::new(10)
-            )
-            .is_ok(),
+        ledger.reserve(ownserp_core::Credits::new(3)).is_ok(),
         "the new chain reserves"
     );
 }

@@ -4,9 +4,9 @@ expression: shown
 ---
 ===== 80 columns =====
 Credits:
-  Spent:        14 credits ($0.0140)
-  Budget:       100
-  Budget left:  86
+  Spent:                   14 credits ($0.0140)
+  session_budget_credits:  100, used 14 (credits all callers spent in this
+                           ledger chain)
 
 Calls:
   Calls:         12
@@ -24,11 +24,19 @@ Tools:
   Tool    Calls  Credits  Tokens  From memory
   search  10     10       4000    2
 
+Problems of ownserp:
+  Failed: the Serper API key fails: Serper refused it with status 401
+  (api_key.refused).
+    Effect: every paid call fails, and nothing is billed.
+    Fix: store a valid key with ownserp config set-api-key; the next call uses
+    it.
+
 ===== 40 columns =====
 Credits:
-  Spent:        14 credits ($0.0140)
-  Budget:       100
-  Budget left:  86
+  Spent: 14 credits ($0.0140)
+  session_budget_credits: 100, used 14
+      (credits all callers spent in this
+      ledger chain)
 
 Calls:
   Calls: 12
@@ -48,6 +56,16 @@ Tools:
     credits: 10
     tokens: 4000
     from memory: 2
+
+Problems of ownserp:
+  Failed: the Serper API key fails:
+  Serper refused it with status 401
+  (api_key.refused).
+    Effect: every paid call fails, and
+    nothing is billed.
+    Fix: store a valid key with ownserp
+    config set-api-key; the next call
+    uses it.
 
 ===== 80 columns =====
 Serper API:  ok

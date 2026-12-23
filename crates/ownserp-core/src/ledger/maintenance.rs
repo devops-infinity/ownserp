@@ -10,6 +10,7 @@ use super::chain::{
     ChainState, Cursor, GENESIS, LEDGER_VERSION, Line, MAX_LINE_BYTES, WriteFault, links,
     load_chain, parse_line, read_line_capped, read_rows, reader_from, settle_tail,
 };
+use super::convert::{convert_before_reading, convert_file, old_archive};
 use super::file::{
     ASIDE_TEMP_EXTENSION, ensure_regular_file, ensure_same_file, file_label, file_matches,
     open_for_rotate, remove_if_present, wait_for_lock,
@@ -24,7 +25,9 @@ use super::{
     ARGS_KEY_FILE, ARGS_KEY_LOCK_FILE, LEDGER_FILE, LOCK_WAIT_LIMIT, LedgerInspection, LedgerRow,
     LedgerState, ReservationState, ledger_stem,
 };
-use super::{RUN_ONCE_DIR, RUN_ONCE_LOCK_FILE, RUN_ONCE_STORE_FILE, RUN_ONCE_TEMP_FILE};
+use super::{
+    RUN_ONCE_DIR, RUN_ONCE_LOCK_FILE, RUN_ONCE_STORE_FILE, RUN_ONCE_TEMP_FILE, WORK_STATES_DIR,
+};
 
 const REMOVE_LOCK_WAIT: Duration = Duration::from_secs(1);
 const REMOVE_BUSY: &str = "so nothing was removed; stop the servers and commands that use this ledger, then run this again";
@@ -53,6 +56,15 @@ impl Abandoned {
 
 /// Checks the hash chain of the ledger file and returns the number of rows.
 pub fn verify(path: &Path) -> Result<u64> {
+    convert_before_reading(path, LOCK_WAIT_LIMIT);
+    if let Some((rows, is_intact)) = old_archive(path) {
+        return is_intact.then_some(rows).ok_or_else(|| {
+            Error::Ledger(format!(
+                "the hash chain of {} does not verify",
+                file_label(path)
+            ))
+        });
+    }
     ensure_regular_file(path)?;
     let file = open_read_no_follow(path).map_err(io("opening the ledger"))?;
     ensure_same_file(path, &file)?;
@@ -64,6 +76,7 @@ pub fn verify(path: &Path) -> Result<u64> {
 
 /// Archives a verified ledger and starts a fresh chain that keeps each caller's last 24 hours; returns the row count and the archive path.
 pub fn rotate(path: &Path) -> Result<(u64, PathBuf)> {
+    convert_file(path, LOCK_WAIT_LIMIT);
     let file = open_for_rotate(path)?;
     wait_for_lock(&file, path, Instant::now() + LOCK_WAIT_LIMIT, true)?;
     let rotated = ensure_same_file(path, &file).and_then(|()| {
@@ -113,6 +126,7 @@ fn book_expired_claims(
 
 /// Archives a damaged ledger and starts a fresh chain that keeps each caller's last 24 hours; returns the count of rows that verify and the archive path.
 pub fn rotate_damaged(path: &Path) -> Result<(u64, PathBuf)> {
+    convert_file(path, LOCK_WAIT_LIMIT);
     let file = open_for_rotate(path)?;
     wait_for_lock(&file, path, Instant::now() + LOCK_WAIT_LIMIT, true)?;
     let rotated = ensure_same_file(path, &file).and_then(|()| {
@@ -229,37 +243,40 @@ fn remove_all(
 }
 
 fn remove_ledger_file(path: &Path) -> Result<bool> {
-    if path.file_name().is_some_and(|name| name == RUN_ONCE_DIR) {
-        return remove_run_once_dir(path);
+    if path
+        .file_name()
+        .is_some_and(|name| name == RUN_ONCE_DIR || name == WORK_STATES_DIR)
+    {
+        return remove_owned_dir(path);
     }
     remove_if_present(path, "removing a ledger file")
 }
 
-fn remove_run_once_dir(path: &Path) -> Result<bool> {
+fn remove_owned_dir(path: &Path) -> Result<bool> {
     let found = match std::fs::symlink_metadata(path) {
         Ok(found) => found,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
         Err(source) => {
             return Err(Error::Io {
-                context: "inspecting the run-once folder",
+                context: "inspecting a ledger folder",
                 source,
             });
         }
     };
     if found.file_type().is_symlink() {
         return Err(Error::Io {
-            context: "removing the run-once folder",
+            context: "removing a ledger folder",
             source: std::io::Error::other(
                 "it is a symbolic link, so it was left in place; remove the link by hand",
             ),
         });
     }
     if !found.is_dir() {
-        return remove_if_present(path, "removing the run-once folder");
+        return remove_if_present(path, "removing a ledger folder");
     }
     std::fs::remove_dir_all(path)
         .map(|()| true)
-        .map_err(io("removing the run-once folder"))
+        .map_err(io("removing a ledger folder"))
 }
 
 fn remove_reservation_entry(path: &Path) -> Result<bool> {
@@ -350,6 +367,7 @@ fn is_ledger_owned(name: &str) -> bool {
         || name == ARGS_KEY_FILE
         || name == ARGS_KEY_LOCK_FILE
         || name == RUN_ONCE_DIR
+        || name == WORK_STATES_DIR
         || RUN_ONCE_FILES.contains(&name)
         || is_damaged_run_once_store(name)
         || crate::hash_key::is_key_temporary(name)
@@ -393,6 +411,21 @@ pub(super) fn inspect_reservations(ledger: &Path, timing: Timing) -> Reservation
 }
 
 pub(super) fn inspect_within(path: &Path, wait: Duration) -> LedgerInspection {
+    if let Some((rows, is_intact)) = old_archive(path) {
+        return if is_intact {
+            LedgerInspection::report(
+                LedgerState::Healthy,
+                rows,
+                format!("{rows} rows of an earlier release; the hash chain verifies"),
+            )
+        } else {
+            LedgerInspection::report(
+                LedgerState::DamagedChain,
+                rows,
+                "it holds rows of an earlier release, and the hash chain does not verify",
+            )
+        };
+    }
     let file = match open_for_inspection(path, wait) {
         Ok(file) => file,
         Err(report) => return report,
@@ -407,7 +440,15 @@ pub(super) fn inspect_within(path: &Path, wait: Duration) -> LedgerInspection {
     }
 }
 
+pub(super) fn read_cursor(path: &Path, wait: Duration) -> Option<Cursor> {
+    let file = open_for_inspection(path, wait).ok()?;
+    let read = load_chain(&file, path).ok();
+    let _ = file.unlock();
+    read
+}
+
 fn open_for_inspection(path: &Path, wait: Duration) -> std::result::Result<File, LedgerInspection> {
+    convert_before_reading(path, wait);
     let found = match std::fs::symlink_metadata(path) {
         Ok(found) => found,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
@@ -880,7 +921,7 @@ mod tests {
             board_path(&path),
             "{\"owner\":\"older\",\"credits\":3,\"ts_unix_ms\":1}\n",
         )
-        .expect("a claim from before the format field");
+        .expect("a claim without its format, which the next paid call repairs");
         assert!(inspect_reservations(&path, Timing::STANDARD).is_usable());
     }
 
@@ -894,7 +935,7 @@ mod tests {
         plant_claim(&path, "killed", 6, expired_stamp());
         drop(
             ledger
-                .reserve(crate::Credits::new(1), crate::Credits::new(100))
+                .reserve(crate::Credits::new(1))
                 .expect("the reservation records the claim"),
         );
         drop(ledger);
@@ -926,23 +967,17 @@ mod tests {
         let blocker = temp_path(&board_path(&path));
         std::fs::create_dir(&blocker).expect("block the rewrite");
         assert!(
-            first
-                .reserve(crate::Credits::new(1), crate::Credits::new(100))
-                .is_err(),
+            first.reserve(crate::Credits::new(1)).is_err(),
             "the rewrite is blocked"
         );
         assert!(
-            second
-                .reserve(crate::Credits::new(1), crate::Credits::new(100))
-                .is_err(),
+            second.reserve(crate::Credits::new(1)).is_err(),
             "the rewrite is blocked"
         );
         drop((first, second));
         let restarted = open_booking(&path);
         assert!(
-            restarted
-                .reserve(crate::Credits::new(1), crate::Credits::new(100))
-                .is_err(),
+            restarted.reserve(crate::Credits::new(1)).is_err(),
             "the rewrite is blocked"
         );
         drop(restarted);
@@ -963,7 +998,7 @@ mod tests {
         let fresh = open_booking(&path);
         drop(
             fresh
-                .reserve(crate::Credits::new(1), crate::Credits::new(100))
+                .reserve(crate::Credits::new(1))
                 .expect("the rewrite works again"),
         );
         drop(fresh);
@@ -989,9 +1024,7 @@ mod tests {
         let path = scratch.join("calls.jsonl");
         let short = SHORT;
         let ledger = open_timed(&path, short);
-        let held = ledger
-            .reserve(crate::Credits::new(4), crate::Credits::new(10))
-            .expect("reservation");
+        let held = ledger.reserve(crate::Credits::new(4)).expect("reservation");
         std::fs::write(board_path(&path), b"{not a record}\n").expect("damage");
         std::fs::write(temp_path(&board_path(&path)), b"x").expect("temp");
         let removed = clear_reservations(&path).expect("clear");
@@ -1242,9 +1275,7 @@ mod tests {
         let path = scratch.join("calls.jsonl");
         let ledger = Ledger::open(&path).expect("ledger");
         ledger.append(record()).expect("row");
-        let held = ledger
-            .reserve(crate::Credits::new(4), crate::Credits::new(10))
-            .expect("reservation");
+        let held = ledger.reserve(crate::Credits::new(4)).expect("reservation");
         let board = crate::ledger::reservations::board_path(&path);
         let before = std::fs::read(&board).expect("the claim is on disk");
         rotate(&path).expect("rotate");
@@ -1253,10 +1284,9 @@ mod tests {
             before
         );
         let other = Ledger::open(&path).expect("a handle on the new chain");
-        assert!(
-            other
-                .reserve(crate::Credits::new(7), crate::Credits::new(10))
-                .is_err(),
+        assert_eq!(
+            other.budget_view(None).expect("view").held_elsewhere,
+            4,
             "a claim held across the rotate still counts in the new chain"
         );
         drop(held);
@@ -1370,8 +1400,8 @@ mod tests {
     fn verify_reports_a_gap_in_the_sequence() {
         let scratch = ScratchDir::new("ledger-verify-gap");
         let path = scratch.join("calls.jsonl");
-        let first = row_with(1, GENESIS, 0);
-        let third = row_with(3, &first.hash, 0);
+        let first = row_with(1, GENESIS, 1);
+        let third = row_with(3, &first.hash, 1);
         std::fs::write(&path, format!("{}{}", line_of(&first), line_of(&third))).expect("write");
         assert!(
             verify(&path).is_err(),
@@ -1426,7 +1456,7 @@ mod tests {
                 Ok(ledger) => {
                     assert!(state.is_usable(), "{state} must not open");
                     ledger
-                        .reserve(crate::Credits::new(1), crate::Credits::new(100))
+                        .reserve(crate::Credits::new(1))
                         .expect("a usable ledger reserves");
                     drop(ledger);
                 }

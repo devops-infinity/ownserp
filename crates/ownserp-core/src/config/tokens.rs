@@ -4,7 +4,7 @@ use secrecy::{ExposeSecret, SecretString};
 
 use super::resolve::{Resolver, non_empty_env};
 use super::{BEARER_TOKEN_FILE_ENV, BEARER_TOKENS_ENV, SettingSource};
-use crate::error::{Error, Result};
+use crate::error::Result;
 use crate::file_safety::read_private_text;
 use crate::token_store::{MAX_TOKEN_NAME_CHARS, valid_token_name};
 
@@ -36,7 +36,7 @@ pub(super) fn bearer_tokens(
             Err(error) => {
                 resolver.skip(format!(
                     "{}; no token was read from it",
-                    config_message(error)
+                    error.problem_text()
                 ));
                 Vec::new()
             }
@@ -54,13 +54,6 @@ pub(super) fn bearer_tokens(
     )
 }
 
-fn config_message(error: Error) -> String {
-    match error {
-        Error::Config(message) => message,
-        other => other.to_string(),
-    }
-}
-
 fn read_token_file(path: &Path, label: &str) -> Result<String> {
     let raw = read_private_text(path, label, MAX_BEARER_FILE_BYTES)?;
     Ok(raw
@@ -69,6 +62,20 @@ fn read_token_file(path: &Path, label: &str) -> Result<String> {
         .filter(|line| !line.is_empty() && !line.starts_with('#'))
         .collect::<Vec<_>>()
         .join(","))
+}
+
+/// The usable entries of the bearer token file now, and why each other one was skipped; a missing file has none.
+pub(crate) fn read_token_file_entries(path: &Path) -> Result<(BearerTokens, Vec<String>)> {
+    if let Err(error) = std::fs::symlink_metadata(path)
+        && error.kind() == std::io::ErrorKind::NotFound
+    {
+        return Ok((Vec::new(), Vec::new()));
+    }
+    let label = format!("the bearer token file {}", path.display());
+    let raw = read_token_file(path, &label)?;
+    let mut resolver = Resolver::new(None);
+    let tokens = usable_tokens(&mut resolver, true, &label, &raw);
+    Ok((tokens, resolver.take_skipped_entries()))
 }
 
 pub(super) fn readable_static_names(

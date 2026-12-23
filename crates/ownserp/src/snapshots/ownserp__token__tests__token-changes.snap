@@ -27,7 +27,7 @@ Revoked the token ci.
   Id: 1a2b3c4d
   File: /home/sam/.config/ownserp/tokens.json
   Answers: 3 stored run-once answers of this caller were deleted.
-  Next: a running server refuses it within about one second once it can read the
+  Next: a running server refuses it on its next request once it can read the
       store. ownserp doctor and /metrics show when it cannot.
 
 ===== 40 columns =====
@@ -36,10 +36,10 @@ Revoked the token ci.
   File: /home/sam/.config/ownserp/tokens.json
   Answers: 3 stored run-once answers of
       this caller were deleted.
-  Next: a running server refuses it
-      within about one second once it
-      can read the store. ownserp doctor
-      and /metrics show when it cannot.
+  Next: a running server refuses it on
+      its next request once it can read
+      the store. ownserp doctor and
+      /metrics show when it cannot.
 
 ===== 80 columns =====
 The token ci was already revoked.
@@ -70,7 +70,7 @@ Removed the token ci.
   Id: 1a2b3c4d
   Status: revoked
   File: /home/sam/.config/ownserp/tokens.json
-  Next: a running server refuses it within about one second once it can read the
+  Next: a running server refuses it on its next request once it can read the
       store. ownserp doctor and /metrics show when it cannot.
 
 ===== 40 columns =====
@@ -78,7 +78,7 @@ Removed the token ci.
   Id: 1a2b3c4d
   Status: revoked
   File: /home/sam/.config/ownserp/tokens.json
-  Next: a running server refuses it
-      within about one second once it
-      can read the store. ownserp doctor
-      and /metrics show when it cannot.
+  Next: a running server refuses it on
+      its next request once it can read
+      the store. ownserp doctor and
+      /metrics show when it cannot.

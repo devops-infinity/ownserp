@@ -11,7 +11,7 @@ use super::rest::{
 };
 use super::rest_problem::{PROBLEM_CONTENT_TYPE, request_title};
 use super::tasks::TaskStage;
-use crate::error::{BudgetCause, code};
+use crate::error::code;
 use crate::tools::specs;
 use crate::{APP_NAME, VERSION};
 
@@ -301,7 +301,7 @@ fn insert_meta_paths(paths: &mut Map<String, Value>) {
         CAPABILITIES_PATH.to_owned(),
         read_operation(
             "capabilities",
-            "The price of each enabled tool, the budget and rate limits in force, the argument bounds, and the route map.",
+            "The price of each enabled tool, the request limits in force, the operator's reference numbers, the argument bounds, and the route map.",
             object,
             None,
         ),
@@ -451,16 +451,21 @@ fn insert_operations_paths(paths: &mut Map<String, Value>) {
         (
             READYZ_PATH,
             "readyz",
-            "Answers ready while the server takes new work.",
+            "Answers ready while the server takes new work, and names the open problems after it.",
             "ready",
         ),
     ] {
+        let schema = if answer == "ready" {
+            json!({ "type": "string", "pattern": "^ready" })
+        } else {
+            json!({ "type": "string", "const": answer })
+        };
         let mut responses = Map::new();
         responses.insert(
             "200".to_owned(),
             json!({
                 "description": summary,
-                "content": { "text/plain": { "schema": { "type": "string", "const": answer } } },
+                "content": { "text/plain": { "schema": schema } },
             }),
         );
         responses.insert("405".to_owned(), status_response(405));
@@ -641,7 +646,6 @@ fn problem_schema() -> Value {
             "mayBeBilled": { "type": "boolean", "description": "Whether the failed call may still have been billed; false means nothing was charged." },
             "retryAfterSecs": { "type": "integer", "minimum": 1, "description": "Seconds to wait before a retry, the same value as the Retry-After header." },
             "upstreamStatus": { "type": "integer", "description": "The HTTP status the upstream search API answered, when the failure came from it." },
-            "budgetCause": { "type": "string", "description": format!("Which cap refused a paid call, one of {}.", BudgetCause::ALL.map(BudgetCause::as_str).join(", ")) },
             "causes": { "type": "array", "description": "Up to three underlying errors, for a network, keychain, or file failure.", "items": { "type": "string" } },
             "errors": {
                 "type": "array",
@@ -892,21 +896,6 @@ mod tests {
         assert_eq!(problem["properties"]["isRetryable"]["type"], "boolean");
         assert_eq!(problem["properties"]["mayBeBilled"]["type"], "boolean");
         assert_eq!(problem["properties"]["retryAfterSecs"]["type"], "integer");
-        for cause in BudgetCause::ALL {
-            let refusal = crate::Error::BudgetRefused {
-                cause,
-                message: String::new(),
-                retry_after_secs: Some(5),
-            };
-            for member in refusal.to_json().as_object().expect("body").keys() {
-                assert!(problem["properties"][member].is_object(), "{member}");
-            }
-            assert!(
-                problem["properties"]["budgetCause"]["description"]
-                    .as_str()
-                    .is_some_and(|text| text.contains(cause.as_str()))
-            );
-        }
         assert_eq!(
             problem["properties"]["nextCalls"]["items"]["required"],
             json!(["tool", "arguments", "reason"])
@@ -1039,7 +1028,7 @@ mod tests {
         }
         let limited = responses["429"]["description"].as_str().expect("429");
         assert!(limited.contains(code::RATE_LIMITED), "{limited}");
-        assert!(limited.contains(code::BUDGET_REFUSED), "{limited}");
+        assert!(limited.contains(code::AUTH_RATE_LIMITED), "{limited}");
         let unsupported = responses["415"]["description"].as_str().expect("415");
         assert!(
             unsupported.starts_with("Unsupported media type"),

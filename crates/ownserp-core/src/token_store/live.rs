@@ -12,7 +12,6 @@ use crate::utc::unix_now;
 
 const RECHECK_EVERY: Duration = Duration::from_secs(1);
 const WARN_EVERY: Duration = Duration::from_secs(60);
-const FAIL_CLOSED_AFTER: Duration = Duration::from_secs(60);
 
 #[derive(Debug, Default)]
 struct LiveState {
@@ -20,20 +19,26 @@ struct LiveState {
     stamp: Option<FileStamp>,
     checked_at: Option<Instant>,
     confirmed_at: Option<Instant>,
-    failing_since: Option<Instant>,
-    is_failing_closed: bool,
+    problem: Option<String>,
+    has_good_version: bool,
     warned_at: Option<Instant>,
     empty_warned_at: Option<Instant>,
     usable_store_tokens: usize,
 }
 
 impl LiveState {
+    // Without one good version since the start, nobody knows which store tokens are active.
+    const fn is_unknown(&self) -> bool {
+        self.problem.is_some() && !self.has_good_version
+    }
+
     fn view(&self, now: Instant) -> StoreView {
         StoreView {
             store: Arc::clone(&self.store),
-            should_refuse_store_tokens: self.is_failing_closed,
+            should_refuse_store_tokens: self.is_unknown(),
             usable_store_tokens: self.usable_store_tokens,
-            is_reload_failing: self.failing_since.is_some(),
+            is_reload_failing: self.problem.is_some(),
+            problem: self.problem.clone(),
             last_good_age: self
                 .confirmed_at
                 .map(|confirmed| now.saturating_duration_since(confirmed)),
@@ -47,13 +52,14 @@ pub(crate) struct StoreView {
     pub(crate) should_refuse_store_tokens: bool,
     pub(crate) usable_store_tokens: usize,
     pub(crate) is_reload_failing: bool,
+    pub(crate) problem: Option<String>,
     pub(crate) last_good_age: Option<Duration>,
 }
 
 #[derive(Debug)]
 pub(crate) struct LiveTokens {
     path: PathBuf,
-    static_names: Vec<String>,
+    static_names: Mutex<Vec<String>>,
     state: Mutex<LiveState>,
 }
 
@@ -61,12 +67,12 @@ impl LiveTokens {
     pub(crate) fn new(path: &Path, static_names: Vec<String>) -> Self {
         let live = Self {
             path: path.to_path_buf(),
-            static_names,
+            static_names: Mutex::new(static_names),
             state: Mutex::new(LiveState::default()),
         };
         let now = Instant::now();
         let loaded = store_stamp(&live.path).and_then(|stamp| {
-            checked_load(&live.path, &live.static_names).map(|store| (store, stamp))
+            checked_load(&live.path, &live.static_names()).map(|store| (store, stamp))
         });
         {
             let mut state = lock(&live.state);
@@ -75,12 +81,26 @@ impl LiveTokens {
                     state.store = Arc::new(store);
                     state.stamp = stamp;
                     state.confirmed_at = Some(now);
+                    state.has_good_version = true;
                 }
                 Err(error) => live.note_failure(&mut state, &error, now),
             }
             state.usable_store_tokens = usable_in(&state);
         }
         live
+    }
+
+    fn static_names(&self) -> Vec<String> {
+        lock(&self.static_names).clone()
+    }
+
+    /// Takes over the names of the static tokens, which win over a store token of the same name.
+    pub(crate) fn use_static_names(&self, names: Vec<String>) {
+        let mut known = lock(&self.static_names);
+        if *known != names {
+            *known = names;
+            lock(&self.state).stamp = None;
+        }
     }
 
     pub(crate) fn cached(&self, now: Instant) -> Option<StoreView> {
@@ -95,22 +115,17 @@ impl LiveTokens {
         lock(&self.state).view(now)
     }
 
-    pub(crate) fn current(&self, now: Instant) -> StoreView {
+    /// Looks at the file now, so a token that was just revoked or made counts on this request.
+    pub(crate) fn reread(&self, now: Instant) -> StoreView {
         let (known_stamp, failing) = {
             let mut state = lock(&self.state);
-            let due = state
-                .checked_at
-                .is_none_or(|last| now.saturating_duration_since(last) >= RECHECK_EVERY);
-            if !due {
-                return state.view(now);
-            }
             state.checked_at = Some(now);
-            (state.stamp.clone(), state.failing_since.is_some())
+            (state.stamp.clone(), state.problem.is_some())
         };
         let loaded = match store_stamp(&self.path) {
             Ok(stamp) if !failing && stamp == known_stamp => None,
             Ok(stamp) => {
-                Some(checked_load(&self.path, &self.static_names).map(|store| (store, stamp)))
+                Some(checked_load(&self.path, &self.static_names()).map(|store| (store, stamp)))
             }
             Err(error) => Some(Err(error)),
         };
@@ -126,14 +141,13 @@ impl LiveTokens {
 
     fn recount(&self, state: &mut LiveState, now: Instant) {
         state.usable_store_tokens = usable_in(state);
-        let usable = self
-            .static_names
+        let usable = lock(&self.static_names)
             .len()
             .saturating_add(state.usable_store_tokens);
         if usable == 0 && admit(&mut state.empty_warned_at, now) {
             tracing::warn!(
                 path = %self.path.display(),
-                "no usable bearer token is left: the token store has no active token, or its tokens are refused while it does not read, and no static token is set, so the server refuses every request until ownserp token create <name> adds one; this warning repeats at most once a minute"
+                "no usable bearer token is left: the token store has no active token, or it has not been read since the start, and no static token is set, so the server refuses every request until ownserp token create <name> adds one; this warning repeats at most once a minute"
             );
         }
     }
@@ -145,18 +159,12 @@ impl LiveTokens {
         stamp: Option<FileStamp>,
         now: Instant,
     ) {
-        if state.is_failing_closed {
-            tracing::info!(
-                path = %self.path.display(),
-                "the token store reads again; store tokens are accepted again"
-            );
-        }
         let is_emptied = !state.store.is_empty() && store.is_empty();
         state.store = Arc::new(store);
         state.stamp = stamp;
         state.confirmed_at = Some(now);
-        state.failing_since = None;
-        state.is_failing_closed = false;
+        state.problem = None;
+        state.has_good_version = true;
         tracing::info!(
             path = %self.path.display(),
             tokens = state.store.tokens().len(),
@@ -168,7 +176,7 @@ impl LiveTokens {
     }
 
     fn warn_emptied(&self) {
-        if self.static_names.is_empty() {
+        if lock(&self.static_names).is_empty() {
             tracing::warn!(
                 path = %self.path.display(),
                 "the token store is now empty and no static token is set, so the server refuses every request until ownserp token create <name> adds one; this warning repeats at most once a minute"
@@ -182,25 +190,26 @@ impl LiveTokens {
     }
 
     fn note_failure(&self, state: &mut LiveState, error: &Error, now: Instant) {
-        let since = *state.failing_since.get_or_insert(now);
-        if admit(&mut state.warned_at, now) {
+        state.problem = Some(error.problem_text());
+        if !admit(&mut state.warned_at, now) {
+            return;
+        }
+        if state.has_good_version {
             tracing::warn!(
                 %error,
-                "the token store could not be reloaded; the last good copy stays in use for up to 60 seconds, then store tokens are refused until the store reads again; this warning repeats at most once a minute"
+                "the token store cannot be read, so its last good version stays in force: a token revoked in the file since then still works until the file is fixed; this warning repeats at most once a minute"
             );
-        }
-        if !state.is_failing_closed && now.saturating_duration_since(since) > FAIL_CLOSED_AFTER {
-            state.is_failing_closed = true;
+        } else {
             tracing::warn!(
-                path = %self.path.display(),
-                "the token store has not read for over 60 seconds; store tokens are refused until it reads again, and static tokens still work"
+                %error,
+                "the token store cannot be read since the start, so no store token is accepted until it can, and static tokens still work; this warning repeats at most once a minute"
             );
         }
     }
 }
 
 fn usable_in(state: &LiveState) -> usize {
-    if state.is_failing_closed {
+    if state.is_unknown() {
         0
     } else {
         state.store.usable(unix_now())
@@ -258,7 +267,7 @@ mod tests {
         let live = LiveTokens::new(&path, Vec::new());
         let start = Instant::now();
         assert!(live.cached(start).is_none(), "the first check is due");
-        assert_eq!(live.current(start).store.tokens().len(), 1);
+        assert_eq!(live.reread(start).store.tokens().len(), 1);
         std::fs::write(&path, "{broken").expect("damage");
         let cached = live
             .cached(start + Duration::from_millis(500))
@@ -270,6 +279,6 @@ mod tests {
             !known.is_reload_failing,
             "the last known view reads no file"
         );
-        assert!(live.current(start + RECHECK_EVERY).is_reload_failing);
+        assert!(live.reread(start + RECHECK_EVERY).is_reload_failing);
     }
 }

@@ -156,11 +156,11 @@ fn every_command_that_reads_settings_warns_about_a_removed_variable_once() {
 fn a_profile_of_another_version_works_and_names_its_unknown_keys_once() {
     let (dir, profile) = scratch_with_profile_text(
         "profile-version",
-        "version = 2\nper_call_credit_ceiling = 0\nnew_key = 1\nother_key = 2\n",
+        "version = 2\nallowed_tools = [\"usage\"]\nnew_key = 1\nother_key = 2\n",
     );
     let warning = "uses the keys it knows and ignores new_key, other_key";
     for (words, code) in [
-        (&["search", "rust"][..], 4),
+        (&["search", "rust"][..], 2),
         (&["token", "create", "ci"], 0),
         (&["token", "remove", "ci", "--yes"], 0),
         (&["config", "show"], 0),
@@ -193,7 +193,7 @@ fn a_profile_of_another_version_works_and_names_its_unknown_keys_once() {
 #[test]
 fn removed_variables_draw_one_warning_block_and_change_nothing() {
     let (dir, profile) =
-        scratch_with_profile_text("journey-renamed", "per_call_credit_ceiling = 0\n");
+        scratch_with_profile_text("journey-renamed", "allowed_tools = [\"usage\"]\n");
     let tool = isolated(&dir)
         .env("OWNSERP_DEFAULT_FRESHNESS", "/elsewhere")
         .env("OWNSERP_CACHE_TTL_SECS", "900")
@@ -203,12 +203,9 @@ fn removed_variables_draw_one_warning_block_and_change_nothing() {
         .args(profile_flags(&dir, &profile))
         .output()
         .expect("run");
-    assert_eq!(tool.status.code(), Some(4), "{}", text_of(&tool));
+    assert_eq!(tool.status.code(), Some(2), "{}", text_of(&tool));
     let stderr = String::from_utf8_lossy(&tool.stderr).to_string();
-    assert!(
-        stderr.contains("1 credits is above the per-call ceiling of 0"),
-        "{stderr}"
-    );
+    assert!(stderr.contains("ownserp.tool_disabled"), "{stderr}");
     assert_eq!(
         stderr.matches("ignored removed variables").count(),
         1,

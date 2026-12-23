@@ -90,14 +90,6 @@ pub(crate) fn next_calls(
 ) -> Vec<NextCall> {
     let mut calls = Vec::new();
     match error {
-        Error::BudgetRefused { cause, .. } if !cause.frees_by_waiting() => {
-            calls.extend(usage_check(
-                spec,
-                "Free: shows the credits spent and the budget left.",
-            ));
-            calls.extend(smaller_result_count(spec, arguments));
-            calls.extend(fewer_page_reads(spec, arguments));
-        }
         Error::CreditsExhausted { .. } => calls.extend(status_check(
             spec,
             "Free: confirms the search API is up once the account is topped up.",
@@ -166,7 +158,7 @@ pub(crate) fn add_local_address_advice(
 
 // Serper never says whether it billed a call that failed, so the counted price is all a caller can learn.
 fn counted_reason(spec: &ToolSpec, arguments: Option<&Map<String, Value>>) -> String {
-    let price = worst_hold(spec.name, arguments, true);
+    let price = worst_hold(spec.name, arguments);
     let is_sum = matches!(spec.kind, ToolKind::Batch | ToolKind::Research);
     let counted = if price == 0 {
         "at its price".to_owned()
@@ -279,14 +271,10 @@ mod tests {
     }
 
     #[test]
-    fn a_budget_refusal_suggests_usage_and_a_cheaper_image_search() {
+    fn a_late_call_suggests_usage_and_a_cheaper_image_search() {
         let spec = find("images").expect("images spec");
         let asked = arguments(json!({"q": "cats", "num": 40}));
-        let calls = next_calls(
-            spec,
-            Some(&asked),
-            &Error::budget(crate::error::BudgetCause::Spent, "2 credits"),
-        );
+        let calls = next_calls(spec, Some(&asked), &Error::DeadlineExceeded);
         assert_eq!(tools(&calls), vec!["usage", "images"]);
         let retry = calls.get(1).expect("retry");
         assert_eq!(
@@ -303,21 +291,21 @@ mod tests {
 
     #[test]
     fn a_smaller_count_is_offered_only_when_it_costs_less() {
-        let refused = Error::budget(crate::error::BudgetCause::Spent, "1 credit");
+        let late = Error::DeadlineExceeded;
         let search = find("search").expect("search spec");
         let asked = arguments(json!({"q": "apple", "num": 100}));
         assert_eq!(
-            tools(&next_calls(search, Some(&asked), &refused)),
+            tools(&next_calls(search, Some(&asked), &late)),
             vec!["usage"]
         );
         let images = find("images").expect("images spec");
         let small = arguments(json!({"q": "cats", "num": 5}));
         assert_eq!(
-            tools(&next_calls(images, Some(&small), &refused)),
+            tools(&next_calls(images, Some(&small), &late)),
             vec!["usage"]
         );
         let scrape = find("scrape").expect("scrape spec");
-        assert_eq!(tools(&next_calls(scrape, None, &refused)), vec!["usage"]);
+        assert_eq!(tools(&next_calls(scrape, None, &late)), vec!["usage"]);
     }
 
     #[test]
@@ -457,7 +445,6 @@ mod tests {
             Error::network("calling Serper", std::io::Error::other("reset")),
             Error::DeadlineExceeded,
             Error::Cancelled,
-            Error::budget(crate::error::BudgetCause::Spent, "2 credits"),
             Error::InvalidArgs("q".to_owned()),
             Error::CreditsExhausted {
                 message: String::new(),
@@ -477,11 +464,11 @@ mod tests {
     }
 
     #[test]
-    fn a_refused_research_run_offers_usage_and_a_run_without_page_reads() {
+    fn a_late_research_run_offers_usage_and_a_run_without_page_reads() {
         let research = find("research").expect("research spec");
-        let refused = Error::budget(crate::error::BudgetCause::Spent, "10 credits");
+        let late = Error::DeadlineExceeded;
         let asked = arguments(json!({"question": "tides", "effort": "deep", "isPlanOnly": false}));
-        let calls = next_calls(research, Some(&asked), &refused);
+        let calls = next_calls(research, Some(&asked), &late);
         assert_eq!(tools(&calls), vec!["usage", "research"]);
         let retry = calls.get(1).expect("retry");
         assert_eq!(
@@ -490,7 +477,7 @@ mod tests {
         );
         let without_reads = arguments(json!({"question": "tides", "maxPages": 0}));
         assert_eq!(
-            tools(&next_calls(research, Some(&without_reads), &refused)),
+            tools(&next_calls(research, Some(&without_reads), &late)),
             vec!["usage"]
         );
     }
@@ -499,12 +486,7 @@ mod tests {
     fn every_free_retryable_wait_gets_its_retry_call() {
         let search = find("search").expect("search spec");
         let waits = [
-            Error::CallerRateLimited {
-                message: "full".to_owned(),
-                retry_after_secs: 30,
-            },
             Error::LedgerBusy("held".to_owned()),
-            crate::error::budget_refused(crate::error::BudgetCause::HeldElsewhere, "held"),
             Error::Refused {
                 code: "ownserp.run_once_in_flight",
                 message: "in flight".to_owned(),
@@ -515,20 +497,12 @@ mod tests {
             let retry = retry_call(search, None, &error).expect("a free wait is retried");
             assert_eq!(retry.after_secs, error.retry_after_secs(), "{error:?}");
         }
-        assert!(
-            next_calls(
-                search,
-                None,
-                &crate::error::budget_refused(crate::error::BudgetCause::HeldHere, "held")
-            )
-            .is_empty()
-        );
     }
 
     #[test]
     fn a_refused_tool_is_dropped_from_the_suggested_calls() {
         let mut body = json!({
-            "code": "ownserp.budget_refused",
+            "code": "ownserp.deadline_exceeded",
             "nextCalls": [
                 {"tool": "usage", "arguments": {}, "reason": "free"},
                 {"tool": "images", "arguments": {"num": 10}, "reason": "cheaper"}

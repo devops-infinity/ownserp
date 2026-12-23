@@ -1,8 +1,12 @@
+use rmcp::model::{CallToolResult, ContentBlock};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{Map, Value};
 
+use crate::numbers::ReferenceNumber;
+use crate::projection;
 use crate::tools::args::{ResearchAngle, ResearchEffort};
+use crate::work_states::{Problem, ProblemLevel, RunningCall};
 
 pub(crate) mod note {
     pub(crate) const ANSWER_CLIPPED: &str = "answer_clipped";
@@ -31,7 +35,22 @@ pub(crate) mod note {
     pub(crate) const NO_NEXT_CALL: &str = "no_next_call";
     pub(crate) const PAGES_BACKFILLED: &str = "pages_backfilled";
     pub(crate) const PAGE_DATA_ADDED: &str = "page_data_added";
-    pub(crate) const LEDGER_MOVED_ASIDE: &str = "ledger_moved_aside";
+    pub(crate) const NUMBER_PASSED: &str = "number_passed";
+    pub(crate) const NUMBER_UNCHECKED: &str = "number_unchecked";
+    pub(crate) const UNKNOWN_FORM: &str = "unknown_form";
+    pub(crate) const ROWS_INCOMPLETE: &str = "rows_incomplete";
+    pub(crate) const COST_ESTIMATED: &str = "cost_estimated";
+    pub(crate) const FEW_RESULTS: &str = "few_results";
+    pub(crate) const DATES_UNCHECKED: &str = "dates_unchecked";
+    pub(crate) const QUERY_REWRITTEN: &str = "query_rewritten";
+    pub(crate) const QUERY_GUESSED: &str = "query_guessed";
+    pub(crate) const PAGE_BLOCKED: &str = "page_blocked";
+    pub(crate) const PAGE_READ_AGAIN: &str = "page_read_again";
+    pub(crate) const OFFSET_PAST_END: &str = "offset_past_end";
+    pub(crate) const ANSWER_NOT_STORED: &str = "answer_not_stored";
+    pub(crate) const ANGLE_EMPTY: &str = "angle_empty";
+    pub(crate) const ANGLE_NOTE: &str = "angle_note";
+    pub(crate) const SOURCE_CUT: &str = "source_cut";
 }
 
 pub(crate) const NOTE_CODES: &[&str] = &[
@@ -61,15 +80,87 @@ pub(crate) const NOTE_CODES: &[&str] = &[
     note::NO_NEXT_CALL,
     note::PAGES_BACKFILLED,
     note::PAGE_DATA_ADDED,
-    note::LEDGER_MOVED_ASIDE,
+    note::NUMBER_PASSED,
+    note::NUMBER_UNCHECKED,
+    note::UNKNOWN_FORM,
+    note::ROWS_INCOMPLETE,
+    note::COST_ESTIMATED,
+    note::FEW_RESULTS,
+    note::DATES_UNCHECKED,
+    note::QUERY_REWRITTEN,
+    note::QUERY_GUESSED,
+    note::PAGE_BLOCKED,
+    note::PAGE_READ_AGAIN,
+    note::OFFSET_PAST_END,
+    note::ANSWER_NOT_STORED,
+    note::ANGLE_EMPTY,
+    note::ANGLE_NOTE,
+    note::SOURCE_CUT,
 ];
+
+/// How much a note takes away from its answer; None is a hint that takes nothing away.
+fn note_level(code: &str) -> Option<ProblemLevel> {
+    match code {
+        note::ANGLE_FAILED
+        | note::ANSWER_NOT_STORED
+        | note::PAGE_BLOCKED
+        | note::PAGE_EMPTY
+        | note::QUERIES_FAILED
+        | note::READ_FAILED
+        | note::UNKNOWN_FORM => Some(ProblemLevel::Failed),
+        note::ANGLES_NOT_ALLOWED
+        | note::ANGLE_EMPTY
+        | note::ANSWER_CLIPPED
+        | note::COST_ESTIMATED
+        | note::DATES_UNCHECKED
+        | note::LINKS_UNRESOLVED
+        | note::PAGE_READ_AGAIN
+        | note::PASSAGES_BY_WORDS
+        | note::QUERY_GUESSED
+        | note::READS_NOT_ALLOWED
+        | note::RESEARCH_STOPPED
+        | note::ROWS_INCOMPLETE
+        | note::SOURCE_CUT => Some(ProblemLevel::Reduced),
+        _ => None,
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct Note {
     pub(crate) code: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "String")]
+    pub(crate) level: Option<ProblemLevel>,
     pub(crate) message: String,
     pub(crate) next_step: String,
+}
+
+/// A call that helps with what a problem says.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct NoteCall {
+    pub(crate) tool: String,
+    pub(crate) arguments: Map<String, Value>,
+    pub(crate) reason: String,
+}
+
+impl NoteCall {
+    pub(crate) fn new(tool: &str, arguments: Value, reason: &str) -> Self {
+        Self {
+            tool: tool.to_owned(),
+            arguments: match arguments {
+                Value::Object(members) => members,
+                _ => Map::new(),
+            },
+            reason: reason.to_owned(),
+        }
+    }
+
+    pub(crate) fn text(&self) -> String {
+        let arguments = Value::Object(self.arguments.clone());
+        format!("{} {arguments}, because {}", self.tool, self.reason)
+    }
 }
 
 impl Note {
@@ -84,6 +175,7 @@ impl Note {
         );
         Self {
             code: code.to_owned(),
+            level: note_level(code),
             message: message.into(),
             next_step: next_step.into(),
         }
@@ -98,20 +190,193 @@ pub(crate) fn note_clauses(notes: &[Note]) -> String {
     notes.iter().map(Note::clause).collect()
 }
 
+/// Edits a finished answer and adds one note to it, in the body and in its text.
+pub(crate) fn with_added_note(
+    result: CallToolResult,
+    added: &Note,
+    edit: impl FnOnce(&mut Map<String, Value>),
+) -> CallToolResult {
+    rewrite_body(
+        result,
+        |body| {
+            edit(body);
+            push_member(body, "notes", added);
+        },
+        Some(&added.clause()),
+    )
+}
+
+fn push_member(body: &mut Map<String, Value>, member: &str, added: &impl Serialize) {
+    let list = body
+        .entry(member.to_owned())
+        .or_insert_with(|| Value::Array(Vec::new()));
+    if let (Value::Array(list), Ok(value)) = (list, serde_json::to_value(added)) {
+        list.push(value);
+    }
+}
+
+fn is_cut(body: &Map<String, Value>) -> bool {
+    body.get("truncated").and_then(Value::as_bool) == Some(true)
+}
+
+/// Makes room for more members in a body that must stay within the size an answer may have.
+fn make_room(body: &mut Map<String, Value>, added_bytes: usize) {
+    let was_cut = is_cut(body);
+    let room = projection::MAX_RESULT_BYTES.saturating_sub(added_bytes);
+    if let Value::Object(fitted) =
+        projection::fit_to_budget(Value::Object(std::mem::take(body)), room)
+    {
+        *body = fitted;
+    }
+    if !was_cut && is_cut(body) {
+        push_member(body, "notes", &cut_for_notice());
+    }
+}
+
+fn cut_for_notice() -> Note {
+    Note::new(
+        note::ANSWER_CLIPPED,
+        "the end of this answer was left out to make room for what ownserp has to say",
+        "ask for less, such as a lower num or maxChars, to see the rest",
+    )
+}
+
+fn byte_count(added: &impl Serialize) -> usize {
+    // The cut note, a member name, and its brackets need room too.
+    const MARGIN: usize = 400;
+    serde_json::to_vec(added).map_or(0, |text| text.len().saturating_add(MARGIN))
+}
+
+/// Adds a note to a finished answer that stays within the size an answer may have.
+pub(crate) fn with_fitted_note(result: CallToolResult, added: &Note) -> CallToolResult {
+    with_added_note(result, added, |body| make_room(body, byte_count(added)))
+}
+
+fn problem_lines(problems: &[Problem]) -> String {
+    problems
+        .iter()
+        .map(|problem| format!("\nOwnSERP problem: {}", problem.line()))
+        .collect()
+}
+
+/// Adds the problems to the text alone, for an answer whose body lists them already.
+pub(crate) fn with_problem_lines(result: CallToolResult, problems: &[Problem]) -> CallToolResult {
+    if problems.is_empty() {
+        return result;
+    }
+    rewrite_body(result, |_| {}, Some(&problem_lines(problems)))
+}
+
+/// Adds the problems a listener has not heard yet to an answer or an error, in the body and in its text.
+pub(crate) fn with_problems(result: CallToolResult, problems: &[Problem]) -> CallToolResult {
+    if problems.is_empty() {
+        return result;
+    }
+    let lines = problem_lines(problems);
+    let is_error = result.is_error == Some(true);
+    rewrite_body(
+        result,
+        |body| {
+            if !is_error {
+                make_room(body, byte_count(&problems));
+            }
+            for problem in problems {
+                push_member(body, "problems", problem);
+            }
+        },
+        Some(&lines),
+    )
+}
+
+pub(crate) fn rewrite_body(
+    mut result: CallToolResult,
+    edit: impl FnOnce(&mut Map<String, Value>),
+    summary_clause: Option<&str>,
+) -> CallToolResult {
+    let Some(Value::Object(body)) = result.structured_content.as_mut() else {
+        return result;
+    };
+    let stored = Value::Object(body.clone());
+    edit(body);
+    let full_text = Value::Object(body.clone()).to_string();
+    for block in &mut result.content {
+        if let ContentBlock::Text(shown) = block {
+            let is_full =
+                serde_json::from_str::<Value>(&shown.text).is_ok_and(|text| text == stored);
+            if is_full {
+                shown.text.clone_from(&full_text);
+            } else if let Some(clause) = summary_clause {
+                let points_to_results = shown.text.ends_with(WHERE_RESULTS_ARE);
+                if points_to_results {
+                    let end = shown.text.len().saturating_sub(WHERE_RESULTS_ARE.len());
+                    shown.text.truncate(end);
+                }
+                shown.text.push_str(clause);
+                if points_to_results {
+                    shown.text.push_str(WHERE_RESULTS_ARE);
+                }
+            }
+        }
+    }
+    result
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct CostInfo {
     pub(crate) credits: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "f64")]
     pub(crate) usd: Option<f64>,
     pub(crate) session_credits: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "f64")]
     pub(crate) session_usd: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "bool")]
     pub(crate) cache_hit: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "u64")]
     pub(crate) cached_age_secs: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "bool")]
+    pub(crate) is_estimate: Option<bool>,
 }
+
+impl CostInfo {
+    /// Marks the credits as an estimate, for a call whose cost Serper did not report.
+    pub(crate) fn estimated(self, is_estimate: bool) -> Self {
+        Self {
+            is_estimate: is_estimate.then_some(true),
+            ..self
+        }
+    }
+
+    /// The word before "cost" in a text, so an estimate never reads as the real cost.
+    pub(crate) fn cost_word(&self) -> &'static str {
+        if self.is_estimate == Some(true) {
+            "estimated cost"
+        } else {
+            "cost"
+        }
+    }
+
+    pub(crate) fn estimate_note(&self) -> Option<Note> {
+        self.is_estimate?;
+        Some(Note::new(
+            note::COST_ESTIMATED,
+            format!(
+                "Serper did not report the whole cost, so {} is an estimate, and the real cost can differ",
+                crate::text::counted(self.credits.into(), "credit", "credits")
+            ),
+            "usage counts the estimate; compare the live balance before and after when the exact cost matters",
+        ))
+    }
+}
+
+/// What a text of a result says about the place of the whole result.
+pub(crate) const WHERE_RESULTS_ARE: &str =
+    "\nThe results are in structuredContent; pass resultText full to get them as text.";
 
 /// One organic web result from a Serper search.
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
@@ -135,6 +400,7 @@ pub struct OrganicItem {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) attributes: Option<Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "bool")]
     pub(crate) truncated: Option<bool>,
 }
 
@@ -156,6 +422,10 @@ pub(crate) struct ResolveOutput {
     pub(crate) cost: CostInfo,
     #[serde(default)]
     pub(crate) truncated: bool,
+    // Spelled out, its members would add 15 KB to the tool list that every client reads.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[schemars(with = "Vec<Value>")]
+    pub(crate) problems: Vec<Problem>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(crate) notes: Vec<Note>,
 }
@@ -188,6 +458,7 @@ pub(crate) struct ImageItem {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) position: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "bool")]
     pub(crate) truncated: Option<bool>,
 }
 
@@ -209,6 +480,7 @@ pub(crate) struct NewsItem {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) position: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "bool")]
     pub(crate) truncated: Option<bool>,
 }
 
@@ -254,6 +526,7 @@ pub(crate) struct PlaceItem {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) position: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "bool")]
     pub(crate) truncated: Option<bool>,
 }
 
@@ -281,6 +554,7 @@ pub(crate) struct VideoItem {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) position: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "bool")]
     pub(crate) truncated: Option<bool>,
 }
 
@@ -308,6 +582,7 @@ pub(crate) struct ShoppingItem {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) position: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "bool")]
     pub(crate) truncated: Option<bool>,
 }
 
@@ -337,6 +612,7 @@ pub(crate) struct ScholarItem {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) position: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "bool")]
     pub(crate) truncated: Option<bool>,
 }
 
@@ -370,6 +646,7 @@ pub(crate) struct PatentItem {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) position: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "bool")]
     pub(crate) truncated: Option<bool>,
 }
 
@@ -394,6 +671,7 @@ pub(crate) struct ReviewItem {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) position: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "bool")]
     pub(crate) truncated: Option<bool>,
 }
 
@@ -413,6 +691,7 @@ pub(crate) struct LensItem {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) position: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "bool")]
     pub(crate) truncated: Option<bool>,
 }
 
@@ -453,6 +732,7 @@ pub struct KnowledgeGraph {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) attributes: Option<Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "bool")]
     pub(crate) truncated: Option<bool>,
 }
 
@@ -472,6 +752,7 @@ pub struct AnswerBox {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) list: Option<Vec<String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "bool")]
     pub(crate) truncated: Option<bool>,
 }
 
@@ -489,6 +770,7 @@ pub struct PeopleAlsoAsk {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) link: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "bool")]
     pub(crate) truncated: Option<bool>,
 }
 
@@ -514,6 +796,9 @@ pub(crate) struct Envelope<T> {
     #[serde(default)]
     pub(crate) truncated: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[schemars(with = "Vec<Value>")]
+    pub(crate) problems: Vec<Problem>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(crate) notes: Vec<Note>,
 }
 
@@ -530,6 +815,7 @@ impl<T> Envelope<T> {
             next_page_token: None,
             cost,
             truncated: false,
+            problems: Vec::new(),
             notes: Vec::new(),
         }
     }
@@ -563,6 +849,9 @@ pub(crate) struct ScrapeOutput {
     #[serde(default)]
     pub(crate) truncated: bool,
     pub(crate) cost: CostInfo,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[schemars(with = "Vec<Value>")]
+    pub(crate) problems: Vec<Problem>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(crate) notes: Vec<Note>,
 }
@@ -623,23 +912,34 @@ pub(crate) struct UsageOutput {
     pub(crate) error_count: u64,
     pub(crate) credits: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "f64")]
     pub(crate) usd: Option<f64>,
     pub(crate) tokens: u64,
     pub(crate) tokens_saved: u64,
     pub(crate) cache_hits: u64,
     pub(crate) per_tool: Vec<ToolUsage>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "u64")]
     pub(crate) budget_credits: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "u64")]
     pub(crate) budget_remaining: Option<u64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) reference_numbers: Vec<ReferenceNumber>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "u64")]
     pub(crate) live_balance: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "String")]
     pub(crate) live_balance_error: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) ledger: Option<LedgerHealth>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub(crate) notes: Vec<Note>,
+    #[schemars(with = "Vec<Value>")]
+    pub(crate) running_calls: Vec<RunningCall>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[schemars(with = "Vec<Value>")]
+    pub(crate) problems: Vec<Problem>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
@@ -665,6 +965,10 @@ pub(crate) struct BatchEntry {
     pub(crate) search_information: Option<Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) error: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) cache_hit: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) cached_age_secs: Option<u64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
@@ -674,6 +978,9 @@ pub(crate) struct BatchOutput {
     pub(crate) cost: CostInfo,
     #[serde(default)]
     pub(crate) truncated: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[schemars(with = "Vec<Value>")]
+    pub(crate) problems: Vec<Problem>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(crate) notes: Vec<Note>,
 }
@@ -690,6 +997,9 @@ pub(crate) struct ListOutput<T> {
     #[serde(default)]
     pub(crate) truncated: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[schemars(with = "Vec<Value>")]
+    pub(crate) problems: Vec<Problem>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(crate) notes: Vec<Note>,
 }
 
@@ -701,6 +1011,7 @@ impl<T> ListOutput<T> {
             next_page_token: None,
             cost,
             truncated: false,
+            problems: Vec::new(),
             notes: Vec::new(),
         }
     }
@@ -714,6 +1025,9 @@ pub(crate) struct StatusOutput {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) info: Option<Value>,
     pub(crate) cost: CostInfo,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[schemars(with = "Vec<Value>")]
+    pub(crate) problems: Vec<Problem>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(crate) notes: Vec<Note>,
 }
@@ -822,8 +1136,6 @@ pub(crate) struct ResearchNextCall {
     pub(crate) tool: String,
     pub(crate) arguments: Value,
     pub(crate) reason: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) after_secs: Option<u64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
@@ -843,6 +1155,9 @@ pub(crate) struct ResearchOutput {
     pub(crate) cost: CostInfo,
     #[serde(default)]
     pub(crate) truncated: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[schemars(with = "Vec<Value>")]
+    pub(crate) problems: Vec<Problem>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(crate) notes: Vec<Note>,
 }
@@ -865,7 +1180,7 @@ mod tests {
             "; clipped: ask for less; more follows: pass page 2"
         );
         let value = serde_json::to_value(&notes[0]).expect("json");
-        let expected = serde_json::json!({"code": "answer_clipped", "message": "clipped", "nextStep": "ask for less"});
+        let expected = serde_json::json!({"code": "answer_clipped", "level": "reduced", "message": "clipped", "nextStep": "ask for less"});
         assert_eq!(value, expected);
     }
 }

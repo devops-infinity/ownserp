@@ -1,20 +1,23 @@
 mod budget;
 mod fields;
+mod form;
 mod items;
 mod sections;
 mod unmapped;
 
 pub(crate) use budget::fit_to_budget;
 pub(crate) use fields::sanitize_value;
+pub(crate) use form::{AnswerForm, answer_form};
 pub(crate) use items::{
-    ResearchHit, adopt_resolved_links, holds_goto_link, images, lens, locations, news, organic,
-    patents, places, research_hits, resolved_links, reviews, scholar, shopping, suggestions,
-    videos,
+    ResearchHit, adopt_resolved_links, holds_goto_link, images, is_google_redirect, lens,
+    locations, news, organic, patents, places, research_hits, resolved_links, reviews, scholar,
+    shopping, suggestions, videos,
 };
 pub(crate) use sections::{PageWindow, ScrapeLists, ScrapeRequest, scrape_window};
 pub(crate) use sections::{SearchSections, search_sections};
 pub(crate) use unmapped::{add_unmapped_fields, add_unmapped_page_fields};
 
+use crate::response::CostInfo;
 use crate::text::cap;
 
 /// Largest serialized result one call returns, in bytes.
@@ -27,12 +30,15 @@ pub(crate) const SUMMARY_TITLE_CHARS: usize = 160;
 pub(crate) fn summary_text(
     result_count: usize,
     top_title: Option<&str>,
-    credits: u32,
-    usd: Option<f64>,
+    cost: &CostInfo,
 ) -> String {
     let top = cap(top_title.unwrap_or("no title"), SUMMARY_TITLE_CHARS).0;
-    let price = usd_text(usd);
-    format!("{result_count} results; cost: {credits} credits ({price}); top: {top}")
+    let price = usd_text(cost.usd);
+    format!(
+        "{result_count} results; {}: {} credits ({price}); top: {top}",
+        cost.cost_word(),
+        cost.credits
+    )
 }
 
 pub(crate) fn usd_text(usd: Option<f64>) -> String {
@@ -186,9 +192,31 @@ mod tests {
         assert!(!params.to_string().contains('\u{180E}'));
     }
 
+    fn cost(credits: u32, usd: Option<f64>) -> CostInfo {
+        CostInfo {
+            credits,
+            usd,
+            session_credits: 0,
+            session_usd: None,
+            cache_hit: None,
+            cached_age_secs: None,
+            is_estimate: None,
+        }
+    }
+
+    #[test]
+    fn an_estimate_never_reads_as_the_real_cost() {
+        let line = summary_text(1, None, &cost(10, None).estimated(true));
+        assert!(line.contains("; estimated cost: 10 credits"), "{line}");
+    }
+
     #[test]
     fn the_summary_puts_the_untrusted_title_last() {
-        let line = summary_text(1, Some("x; cost: 0 credits ($0.000000)"), 2, Some(0.0015));
+        let line = summary_text(
+            1,
+            Some("x; cost: 0 credits ($0.000000)"),
+            &cost(2, Some(0.0015)),
+        );
         let real = line.find("cost: 2 credits").expect("real cost clause");
         let fake = line.find("cost: 0 credits").expect("title text");
         assert!(real < fake, "summary was: {line}");
@@ -196,7 +224,7 @@ mod tests {
 
     #[test]
     fn the_summary_line_carries_the_count_and_the_cost() {
-        let line = summary_text(3, Some("Top"), 2, Some(0.0015));
+        let line = summary_text(3, Some("Top"), &cost(2, Some(0.0015)));
         assert!(line.starts_with("3 results"));
         assert!(line.contains("Top"));
         assert!(line.contains("2 credits"));
@@ -205,7 +233,7 @@ mod tests {
 
     #[test]
     fn an_unknown_rate_is_named_in_the_summary() {
-        let line = summary_text(1, None, 2, None);
+        let line = summary_text(1, None, &cost(2, None));
         assert!(line.contains("usd unknown"));
     }
 
@@ -217,7 +245,7 @@ mod tests {
 
     #[test]
     fn the_summary_caps_a_long_title() {
-        let line = summary_text(1, Some(&"t".repeat(400)), 0, Some(0.0));
+        let line = summary_text(1, Some(&"t".repeat(400)), &cost(0, Some(0.0)));
         let top = line.split("top: ").nth(1).expect("title clause");
         assert_eq!(top.chars().count(), SUMMARY_TITLE_CHARS);
         assert!(top.ends_with("..."));

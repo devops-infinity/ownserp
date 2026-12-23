@@ -17,7 +17,8 @@ use crate::types::{PackTier, TimeFilter};
 
 const MAX_PROFILE_BYTES: u64 = 64 * 1024;
 const VERSION_KEY: &str = "version";
-static UNKNOWN_KEYS_LOG: Once = Once::new();
+const REQUEST_LIMIT_KEY: &str = "rate_limit_per_minute";
+static IDLE_KEYS_LOG: Once = Once::new();
 
 const REMOVED_PROFILE_KEYS: &[(&str, &str)] = &[
     (
@@ -40,21 +41,22 @@ pub(super) struct Profile {
     pub(super) cache_ttl_secs: Option<u64>,
     pub(super) cache_max_bytes: Option<usize>,
     pub(super) ledger_dir: Option<PathBuf>,
-    pub(super) per_call_credit_ceiling: Option<u32>,
-    pub(super) session_budget_credits: Option<u64>,
+    pub(super) per_call_credit_ceiling: Option<toml::Value>,
+    pub(super) session_budget_credits: Option<toml::Value>,
     pub(super) enable_batch: Option<bool>,
     pub(super) allowed_tools: Option<Vec<String>>,
     pub(super) http: Option<bool>,
     pub(super) bind: Option<String>,
     pub(super) token_store: Option<PathBuf>,
     pub(super) allowed_hosts: Option<Vec<String>>,
-    pub(super) rate_limit_per_minute: Option<u32>,
+    #[serde(default, rename = "rate_limit_per_minute")]
+    _rate_limit_per_minute: Option<IgnoredAny>,
     pub(super) request_timeout_secs: Option<u64>,
     #[serde(default, deserialize_with = "freshness_from_toml")]
     pub(super) default_freshness: Option<TimeFilter>,
     pub(super) auto_resolve_links: Option<bool>,
     #[serde(skip)]
-    pub(super) unknown_keys_warning: Option<String>,
+    pub(super) idle_keys_warning: Option<String>,
 }
 
 /// A profile of another version, read by its known keys, with the names of the others.
@@ -162,16 +164,16 @@ pub(super) fn resolve_profile(
     let profile = resolver
         .tolerate("profile", load_profile(path.as_deref(), is_path_given))?
         .unwrap_or_default();
-    if let Some(warning) = &profile.unknown_keys_warning
+    if let Some(warning) = &profile.idle_keys_warning
         && resolver.is_strict()
     {
         // One command can read the profile several times, and one warning is enough.
-        UNKNOWN_KEYS_LOG.call_once(|| tracing::warn!("{warning}"));
+        IDLE_KEYS_LOG.call_once(|| tracing::warn!("{warning}"));
     }
     Ok((path, profile))
 }
 
-fn load_profile(path: Option<&Path>, is_path_given: bool) -> Result<Profile> {
+pub(super) fn load_profile(path: Option<&Path>, is_path_given: bool) -> Result<Profile> {
     let Some(path) = path else {
         return Ok(Profile::default());
     };
@@ -244,7 +246,7 @@ fn read_profile(path: &Path) -> Result<Profile> {
             mut profile,
             unknown_keys,
         } = toml::from_str(&raw).map_err(|error| parse_problem(path, &raw, &error))?;
-        profile.unknown_keys_warning = unknown_keys_warning(path, &unknown_keys);
+        profile.idle_keys_warning = unknown_keys_warning(path, &unknown_keys);
         return Ok(profile);
     }
     if let Some((key, reason)) = REMOVED_PROFILE_KEYS
@@ -256,7 +258,15 @@ fn read_profile(path: &Path) -> Result<Profile> {
             path.display()
         )));
     }
-    toml::from_str::<Profile>(&raw).map_err(|error| parse_problem(path, &raw, &error))
+    let mut profile: Profile =
+        toml::from_str(&raw).map_err(|error| parse_problem(path, &raw, &error))?;
+    profile.idle_keys_warning = table.contains_key(REQUEST_LIMIT_KEY).then(|| {
+        format!(
+            "profile {} sets {REQUEST_LIMIT_KEY}, which does nothing any more, because ownserp does not limit requests; delete the key",
+            path.display()
+        )
+    });
+    Ok(profile)
 }
 
 fn unknown_keys_warning(path: &Path, unknown_keys: &[String]) -> Option<String> {
@@ -321,7 +331,7 @@ fn access_problem(
     let owner = metadata.uid();
     if owner != effective_uid() && owner != 0 {
         return Some(
-            "is owned by another user, who could change its budget, token store, and bind; chown it to the user that runs ownserp",
+            "is owned by another user, who could change its tool list, token store, and bind; chown it to the user that runs ownserp",
         );
     }
     if !writable_by_others(metadata) {
@@ -329,13 +339,14 @@ fn access_problem(
     }
     if owner != effective_uid() || restrict_to_owner(file).is_err() {
         return Some(
-            "is writable by the group or other users, who could change its budget, token store, and bind; run chmod 644 or chmod 600 on it",
+            "is writable by the group or other users, who could change its tool list, token store, and bind; run chmod 644 or chmod 600 on it",
         );
     }
     tracing::warn!(
         profile = %path.display(),
         "the group or other users could write the profile, so its mode was set to 600; check its settings if another user may have changed them"
     );
+    crate::file_safety::keep_shared_file("the profile");
     None
 }
 
@@ -409,7 +420,7 @@ mod tests {
         let pasted = "0123456789abcdef".repeat(3);
         for body in [
             format!("version = 1\n{pasted}\n"),
-            format!("version = 1\nsession_budget_credits = \"{pasted}\"\n"),
+            format!("version = 1\ncache_ttl_secs = \"{pasted}\"\n"),
             format!("version = 1\n{pasted} = 1\n"),
         ] {
             let error = load("pasted-line", &body, &[], base_overrides())
@@ -520,10 +531,12 @@ mod tests {
     #[test]
     fn every_profile_key_of_the_settings_table_is_known_in_another_version() {
         for key in KNOBS.iter().filter_map(|knob| knob.profile_key) {
-            let error = load_text(&format!("version = 2\n{key} = {{}}\n"))
-                .expect_err(key)
-                .to_string();
-            assert!(!error.contains("unknown field"), "{error}");
+            let text = match load_text(&format!("version = 2\n{key} = {{}}\n")) {
+                Ok(settings) => settings.skipped_entries().join("; "),
+                Err(error) => error.to_string(),
+            };
+            assert!(text.contains(key), "{key}: {text}");
+            assert!(!text.contains("unknown field"), "{text}");
         }
     }
 

@@ -16,9 +16,9 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::sync::Semaphore;
 
-use super::auth::{Credentials, FailedAuth, NamedToken, require_bearer};
+use super::auth::{Credentials, FailedAuth, require_bearer};
 use super::gate::assign_request_id;
-use super::hosts::AcceptedHosts;
+use super::hosts::LiveHosts;
 use super::metrics::HttpMetrics;
 use super::{
     Clock, HttpState, LogLimiter, MAX_CONCURRENT_REQUESTS, READINESS_LOG_SECS, Shared, build_app,
@@ -27,6 +27,7 @@ use crate::config::Settings;
 use crate::scratch_dir::ScratchDir;
 use crate::server::test_support::test_settings;
 use crate::server::{Metrics, OwnserpHandler};
+use crate::static_tokens::NamedToken;
 use crate::sync::lock;
 
 #[derive(Clone)]
@@ -139,11 +140,10 @@ pub(super) fn state_with(scratch: &ScratchDir, credentials: Credentials) -> Http
         auth_log: Arc::default(),
         gate: Arc::new(Semaphore::new(MAX_CONCURRENT_REQUESTS)),
         caller_gate: None,
-        rate_limiter: None,
         clock: Clock::system(),
         readiness_log: Arc::new(LogLimiter::new(Duration::from_secs(READINESS_LOG_SECS))),
         draining: Arc::new(AtomicBool::new(false)),
-        accepted_hosts: Arc::new(AcceptedHosts::new("127.0.0.1:8777", None)),
+        accepted_hosts: Arc::new(LiveHosts::new("127.0.0.1:8777", None)),
         request_deadline: Duration::from_secs(30),
         body_deadline: Duration::from_secs(30),
         handler: OwnserpHandler::new(test_settings(scratch, &[], false)).expect("handler"),

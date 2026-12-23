@@ -8,7 +8,7 @@ use secrecy::{ExposeSecret, SecretString};
 use super::dirs::{checked_process_env, ledger_dir, process_env, token_store};
 use super::keychain::{KEYCHAIN_DEADLINE, keychain_get, keychain_within};
 use super::network::is_host_entry;
-use super::profile::{Profile, resolve_profile};
+use super::profile::{Profile, load_profile, resolve_profile};
 use super::tokens::{bearer_tokens, readable_static_names};
 use super::{
     API_KEY_ENV, Access, BEARER_TOKENS_ENV, Costs, KNOBS, Overrides, SettingSource, Settings,
@@ -23,9 +23,8 @@ const DEFAULT_CACHE_MAX_BYTES: usize = 16 * 1024 * 1024;
 const DEFAULT_REQUEST_TIMEOUT_SECS: u64 = 30;
 const MAX_CACHE_BYTES: usize = 1024 * 1024 * 1024;
 const MAX_REQUEST_TIMEOUT_SECS: u64 = 600;
-const DEFAULT_RATE_LIMIT_PER_MINUTE: u32 = 600;
-const MAX_RATE_LIMIT_PER_MINUTE: u32 = 100_000;
 const API_KEY_MAX_CHARS: usize = 512;
+const KEYCHAIN_KEY: &str = "the API key in the OS keychain";
 
 const REMOVED_VARIABLES: &[(&str, Option<&str>)] = &[
     ("OWNSERP_TRUSTED_PROXIES", None),
@@ -47,10 +46,7 @@ const REMOVED_VARIABLES: &[(&str, Option<&str>)] = &[
         "OWNSERP_SESSION_BUDGET_CREDITS",
         Some("the session_budget_credits profile key"),
     ),
-    (
-        "OWNSERP_RATE_LIMIT_PER_MINUTE",
-        Some("the rate_limit_per_minute profile key"),
-    ),
+    ("OWNSERP_RATE_LIMIT_PER_MINUTE", None),
     ("OWNSERP_ENABLE_BATCH", Some("the enable_batch profile key")),
     (
         "OWNSERP_ALLOWED_TOOLS",
@@ -83,13 +79,17 @@ pub(super) struct Resolver<'a> {
 }
 
 impl<'a> Resolver<'a> {
-    fn new(tolerated: Option<&'a mut Vec<Error>>) -> Self {
+    pub(super) fn new(tolerated: Option<&'a mut Vec<Error>>) -> Self {
         Self {
             tolerated,
             sources: Vec::new(),
             failed: Vec::new(),
             skipped_entries: Vec::new(),
         }
+    }
+
+    pub(super) fn take_skipped_entries(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.skipped_entries)
     }
 
     pub(super) fn skip(&mut self, note: String) {
@@ -164,6 +164,25 @@ impl<'a> Resolver<'a> {
         Ok(default)
     }
 
+    fn reference_number(
+        &mut self,
+        name: &'static str,
+        profile: Option<toml::Value>,
+    ) -> Option<u64> {
+        let given = profile.and_then(|value| {
+            let number = value
+                .as_integer()
+                .and_then(|number| u64::try_from(number).ok());
+            if number.is_none() {
+                self.skip(format!(
+                    "{name} is not a whole number of 0 or more, so it is left out"
+                ));
+            }
+            number
+        });
+        self.pick(name, None, given)
+    }
+
     fn mark_profile_defaults_as_fallback(&mut self) {
         if !self.failed.contains(&"profile") {
             return;
@@ -199,6 +218,62 @@ impl Settings {
         let mut settings = Self::load_with(overrides, process_env)?;
         settings.key_reader = Some(std::sync::Arc::new(keychain_get));
         Ok(settings)
+    }
+
+    /// Resolves the settings of a stdio server, which starts in any case. The error, when there is one, says why its paid
+    /// tools stay closed: the list of allowed tools or the ledger folder is not known.
+    pub fn load_for_stdio(overrides: Overrides) -> Result<(Self, Option<Error>)> {
+        let refused = match Self::load(overrides.clone()) {
+            Ok(settings) => return Ok((settings, None)),
+            Err(error) => error,
+        };
+        if checked_process_env().is_err() {
+            return Ok((Self::closed()?, Some(refused)));
+        }
+        let mut settings = Self::tolerating(overrides, process_env, keychain_get)?;
+        settings.key_reader = Some(std::sync::Arc::new(keychain_get));
+        let fault = settings.close_what_is_unknown().then_some(refused);
+        Ok((settings, fault))
+    }
+
+    fn closed() -> Result<Self> {
+        let mut settings = Self::tolerating(Overrides::default(), |_| None, || Ok(None))?;
+        settings.close_what_is_unknown();
+        Ok(settings)
+    }
+
+    fn tolerating<F, K>(overrides: Overrides, env: F, keychain: K) -> Result<Self>
+    where
+        F: Fn(&str) -> Option<String>,
+        K: FnOnce() -> Result<Option<SecretString>> + Send + 'static,
+    {
+        let mut problems = Vec::new();
+        let is_key_given = setting_env(&env, "api_key").is_some();
+        let mut settings = Self::build(overrides, &env, keychain, Some(&mut problems))?;
+        for problem in problems.iter().map(Error::problem_text) {
+            if problem.starts_with(API_KEY_ENV) || problem.starts_with(KEYCHAIN_KEY) {
+                settings.api_key_error = Some(problem);
+            } else {
+                settings.skipped_entries.push(problem);
+            }
+        }
+        if is_key_given {
+            // A key in the keychain can belong to another account, so it never replaces a broken one of the environment.
+            settings.api_key_source = ApiKeySource::Environment;
+        }
+        Ok(settings)
+    }
+
+    // A default here could open a tool that the operator closed, or write to another ledger.
+    fn close_what_is_unknown(&mut self) -> bool {
+        let is_unknown = |name: &str| self.failed.contains(&name);
+        let is_closed = ["allowed_tools", "enable_batch", "ledger_dir"]
+            .into_iter()
+            .any(is_unknown);
+        if is_unknown("ledger_dir") {
+            self.costs.ledger_dir = PathBuf::new();
+        }
+        is_closed
     }
 
     /// Resolves the settings with a custom environment lookup.
@@ -336,14 +411,101 @@ impl Settings {
             costs,
             tools,
             profile_path,
-            profile_warning: profile.unknown_keys_warning.take(),
+            profile_warning: profile.idle_keys_warning.take(),
             removed_variables,
             sources: resolver.sources,
             failed: resolver.failed,
             skipped_entries: resolver.skipped_entries,
+            ignored_words: Vec::new(),
             key_reader: None,
         })
     }
+}
+
+impl Settings {
+    /// These settings under the profile as it is now; a key that a running server cannot change keeps its value.
+    pub(crate) fn with_profile_edits(&self) -> Result<Self> {
+        let is_path_given = self.source("profile") != SettingSource::Default;
+        let mut profile = load_profile(self.profile_path.as_deref(), is_path_given)?;
+        let mut resolver = Resolver::new(None);
+        checked_cache_bytes(&mut resolver, &profile)?;
+        checked_request_timeout(&mut resolver, &profile)?;
+        resolver.sources.clear();
+        let mut edited = self.clone();
+        let is_fixed = |name: &str| {
+            matches!(
+                self.source(name),
+                SettingSource::Flag | SettingSource::Environment
+            )
+        };
+        if !is_fixed("pack") {
+            edited.costs.pack = resolver
+                .pick("pack", None, profile.pack)
+                .unwrap_or_default();
+        }
+        edited.costs.usd_per_1k = resolve_usd_rate(&mut resolver, profile.usd_per_1k)?;
+        edited.costs.per_call_credit_ceiling = resolver.reference_number(
+            "per_call_credit_ceiling",
+            profile.per_call_credit_ceiling.take(),
+        );
+        edited.costs.session_budget_credits = resolver.reference_number(
+            "session_budget_credits",
+            profile.session_budget_credits.take(),
+        );
+        if !is_fixed("enable_batch") {
+            edited.tools.enable_batch = resolver
+                .pick("enable_batch", None, profile.enable_batch)
+                .unwrap_or(true);
+        }
+        if !is_fixed("allowed_tools") {
+            edited.tools.allowed_tools =
+                resolve_allowed_tools(&mut resolver, None, profile.allowed_tools.take())?;
+        }
+        if !is_fixed("allowed_hosts") {
+            edited.access.allowed_hosts =
+                resolve_allowed_hosts(&mut resolver, &|_| None, profile.allowed_hosts.take())?;
+        }
+        edited.tools.default_freshness =
+            resolve_freshness(&mut resolver, profile.default_freshness);
+        edited.tools.auto_resolve_links = resolver
+            .pick("auto_resolve_links", None, profile.auto_resolve_links)
+            .unwrap_or(true);
+        let skipped = resolver.take_skipped_entries();
+        if skipped
+            .iter()
+            .any(|entry| !self.skipped_entries.contains(entry))
+        {
+            tracing::warn!("{}", skipped.join("; "));
+        }
+        edited.skipped_entries = self.access.skipped_tokens.clone();
+        edited.skipped_entries.extend(skipped);
+        edited
+            .sources
+            .retain(|(name, _)| !resolver.sources.iter().any(|(read, _)| read == name));
+        edited.sources.extend(resolver.sources);
+        edited.profile_warning = profile.idle_keys_warning.take();
+        Ok(edited)
+    }
+}
+
+fn checked_cache_bytes(resolver: &mut Resolver<'_>, profile: &Profile) -> Result<usize> {
+    resolver.pick_bounded(
+        "cache_max_bytes",
+        profile.cache_max_bytes,
+        DEFAULT_CACHE_MAX_BYTES,
+        0..=MAX_CACHE_BYTES,
+        &format!("the cap is {MAX_CACHE_BYTES} bytes (1 GiB)"),
+    )
+}
+
+fn checked_request_timeout(resolver: &mut Resolver<'_>, profile: &Profile) -> Result<u64> {
+    resolver.pick_bounded(
+        "request_timeout_secs",
+        profile.request_timeout_secs,
+        DEFAULT_REQUEST_TIMEOUT_SECS,
+        1..=MAX_REQUEST_TIMEOUT_SECS,
+        &format!("use 1 to {MAX_REQUEST_TIMEOUT_SECS}"),
+    )
 }
 
 fn store_path(overrides: &mut Overrides, env: &impl Fn(&str) -> Option<String>) -> Result<PathBuf> {
@@ -425,13 +587,6 @@ fn resolve_access(
         env,
         profile.token_store.take(),
     )?;
-    let rate_limit_per_minute = resolver.pick_bounded(
-        "rate_limit_per_minute",
-        profile.rate_limit_per_minute,
-        DEFAULT_RATE_LIMIT_PER_MINUTE,
-        0..=MAX_RATE_LIMIT_PER_MINUTE,
-        &format!("use 0 to {MAX_RATE_LIMIT_PER_MINUTE}, where 0 turns the limit off"),
-    )?;
     Ok(Access {
         http: http.unwrap_or(false),
         bind: bind.unwrap_or_else(|| DEFAULT_BIND.to_owned()),
@@ -442,7 +597,6 @@ fn resolve_access(
         skipped_tokens,
         token_store,
         allowed_hosts: resolve_allowed_hosts(resolver, env, profile.allowed_hosts.take())?,
-        rate_limit_per_minute,
     })
 }
 
@@ -459,13 +613,7 @@ fn resolve_costs(
         overrides.cache_ttl_secs,
         profile.cache_ttl_secs,
     );
-    let cache_max_bytes = resolver.pick_bounded(
-        "cache_max_bytes",
-        profile.cache_max_bytes,
-        DEFAULT_CACHE_MAX_BYTES,
-        0..=MAX_CACHE_BYTES,
-        &format!("the cap is {MAX_CACHE_BYTES} bytes (1 GiB)"),
-    )?;
+    let cache_max_bytes = checked_cache_bytes(resolver, profile)?;
     let ledger_dir = ledger_dir(
         resolver,
         overrides.ledger_dir.take(),
@@ -478,15 +626,13 @@ fn resolve_costs(
         cache_ttl_secs: cache_ttl_secs.unwrap_or(DEFAULT_CACHE_TTL_SECS),
         cache_max_bytes,
         ledger_dir,
-        per_call_credit_ceiling: resolver.pick(
+        per_call_credit_ceiling: resolver.reference_number(
             "per_call_credit_ceiling",
-            None,
-            profile.per_call_credit_ceiling,
+            profile.per_call_credit_ceiling.take(),
         ),
-        session_budget_credits: resolver.pick(
+        session_budget_credits: resolver.reference_number(
             "session_budget_credits",
-            None,
-            profile.session_budget_credits,
+            profile.session_budget_credits.take(),
         ),
     })
 }
@@ -497,13 +643,7 @@ fn resolve_tool_defaults(
     profile: &Profile,
 ) -> Result<ToolDefaults> {
     let enable_batch = resolver.pick("enable_batch", overrides.enable_batch, profile.enable_batch);
-    let request_timeout_secs = resolver.pick_bounded(
-        "request_timeout_secs",
-        profile.request_timeout_secs,
-        DEFAULT_REQUEST_TIMEOUT_SECS,
-        1..=MAX_REQUEST_TIMEOUT_SECS,
-        &format!("use 1 to {MAX_REQUEST_TIMEOUT_SECS}"),
-    )?;
+    let request_timeout_secs = checked_request_timeout(resolver, profile)?;
     let allowed_tools = resolve_allowed_tools(
         resolver,
         overrides.allowed_tools.clone(),
@@ -688,9 +828,7 @@ pub fn api_key_problem(key: &str) -> Option<String> {
 fn key_shape_error(source: ApiKeySource, key: &str) -> Option<String> {
     let problem = api_key_problem(key)?;
     Some(if source == ApiKeySource::Keychain {
-        format!(
-            "the API key in the OS keychain {problem}; store it again with `ownserp config set-api-key`"
-        )
+        format!("{KEYCHAIN_KEY} {problem}; store it again with `ownserp config set-api-key`")
     } else {
         let step = if key.chars().count() > API_KEY_MAX_CHARS {
             "copy the key from https://serper.dev/api-keys again"
@@ -808,7 +946,6 @@ mod tests {
             "cache_max_bytes",
             "per_call_credit_ceiling",
             "session_budget_credits",
-            "rate_limit_per_minute",
             "enable_batch",
             "allowed_tools",
             "default_freshness",
@@ -1186,18 +1323,23 @@ mod tests {
     }
 
     #[test]
-    fn a_non_numeric_credit_limit_is_refused() {
-        let error = load(
-            "limits-bad",
-            "per_call_credit_ceiling = \"many\"\n",
+    fn a_credit_number_that_cannot_be_used_is_named_and_stops_no_start() {
+        let settings = load(
+            "numbers-bad",
+            "per_call_credit_ceiling = \"many\"\nsession_budget_credits = -5\n",
             &[("SERPER_API_KEY", "test-key")],
             base_overrides(),
         )
-        .expect_err("must fail");
-        assert_eq!(error.code(), "ownserp.config_error");
-        let text = error.to_string();
-        assert!(text.contains(" in per_call_credit_ceiling: "), "{text}");
-        assert!(text.contains("invalid type"), "{text}");
+        .expect("the settings load");
+        assert_eq!(settings.per_call_credit_ceiling(), None);
+        assert_eq!(settings.session_budget_credits(), None);
+        assert_eq!(
+            settings.skipped_entries(),
+            [
+                "per_call_credit_ceiling is not a whole number of 0 or more, so it is left out",
+                "session_budget_credits is not a whole number of 0 or more, so it is left out"
+            ]
+        );
     }
 
     #[test]

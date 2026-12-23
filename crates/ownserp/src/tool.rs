@@ -616,6 +616,7 @@ fn render_failure(outcome: Outcome, view: View) -> Rendered {
     let shown = if view.draws_errors() {
         drawn(Stream::Stderr, |page| {
             page.error(&results::problem_of_body(&error));
+            results::draw_problems(page, &error);
         })
     } else {
         Shown::Bytes(json_line(&error, view.is_stderr_terminal))
@@ -888,7 +889,7 @@ mod tests {
     fn a_signal_names_the_exit_code_of_a_cancelled_call_only() {
         for (error, expected) in [
             ("ownserp.cancelled", 143),
-            ("ownserp.budget_refused", exit::REFUSED),
+            ("ownserp.rate_limited", exit::REFUSED),
         ] {
             let stopped = Outcome {
                 stopped_by: Some(143),
@@ -1336,8 +1337,9 @@ mod tests {
 
     #[test]
     fn a_failure_goes_to_stderr_with_the_mapped_exit_code() {
-        let refused = json!({ "code": "ownserp.budget_refused", "message": "over the ceiling", "remedy": "Raise it." });
-        let failed = || outcome(Some(refused.clone()), Some("over the ceiling"), true);
+        let refused =
+            json!({ "code": "ownserp.rate_limited", "message": "slow down", "remedy": "Wait." });
+        let failed = || outcome(Some(refused.clone()), Some("slow down"), true);
         let in_a_pipe = rendered(failed(), PIPE);
         assert!(in_a_pipe.is_error);
         let (bytes, code) = bytes_and_code(in_a_pipe);
@@ -1347,7 +1349,7 @@ mod tests {
         assert_eq!(code, Some(exit::REFUSED));
         assert_eq!(
             page,
-            "error: over the ceiling\n  fix: Raise it.\n  code: ownserp.budget_refused\n"
+            "error: slow down\n  fix: Wait.\n  code: ownserp.rate_limited\n"
         );
         let asked = View {
             json: true,

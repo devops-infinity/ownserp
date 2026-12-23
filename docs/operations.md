@@ -26,7 +26,7 @@ ownserp serve --http
 - The server listens on `127.0.0.1:8777`. `--bind` picks another address.
 - It serves MCP over Streamable HTTP on `/mcp`, and the REST routes under `/v1`. It speaks MCP protocol versions `2026-07-28` and `2025-11-25`.
 - It requires a bearer token on every bind and refuses to start without one; a client on this machine that should need no token uses stdio.
-- `session_budget_credits` caps what all callers spend together, and `per_call_credit_ceiling` caps one call. Without a budget the server starts on every bind and warns that spending is not capped.
+- The credit and call numbers of the profile and of `callers.json` stop neither a start nor a call. `docs/tools.md` covers these reference numbers.
 - The server speaks plain HTTP, so tokens and results cross the network in clear text. Bind it to loopback, or to a private address that only trusted clients reach, and keep the port closed to the public internet.
 - `ownserp doctor --http` checks the settings as `serve --http` would, without starting a server.
 
@@ -42,12 +42,13 @@ ownserp token remove ci --yes
 - `token create <name>` prints the token once and stores only its SHA-256 hash. `--expires-in-days` takes 1 to 3650. Without it, the token never expires.
 - `token list` shows each token's id, name, status (`active`, `expired`, or `revoked`), creation time, and expiry. It never shows the token.
 - `token revoke` marks the token revoked and keeps the entry. `token remove --yes` deletes the entry. When no active store token or static token keeps that name, both also delete the name's stored `runOnceKey` answers, so a new token given the same name cannot replay them.
-- A running server reads the store again within about one second, so a change needs no restart.
+- A running server looks at the store and at the token file on every request that sends a token. A new token works at once, and a revoked or removed one stops on its next request.
+- A token store or token file that cannot be read keeps its last good version in force, also for a token that the broken file would have removed, so run `ownserp token list` after an edit by hand. A server that starts on a broken store accepts no store token until the file reads again. Neither file is ever moved aside, because every caller would lose its access.
 - To rotate a token, create the replacement, move the client to it, then revoke the first one.
 - Static tokens come from `OWNSERP_BEARER_TOKENS`, or from a file of `name:token` lines named by `--bearer-token-file` or `OWNSERP_BEARER_TOKEN_FILE`.
 - A bad entry in the token store, the token file, or `OWNSERP_BEARER_TOKENS` is skipped and lets nobody in, and the good entries work. The log and `ownserp doctor` name each one by its position or name, never by its token. Of two entries with one name, the first one counts, and a static token wins over a store token. `serve --http` refuses to start only when no usable token is left.
 - A token file, token store, or `callers.json` that the group or other users can read or write gets mode 600 when this user owns it, with a warning in the log. The folder of the token store and the ledger folder lose the write permission of others in the same way.
-- A change to the token file or to `OWNSERP_BEARER_TOKENS` needs a restart, while the token store is read again within a second.
+- A change to `OWNSERP_BEARER_TOKENS` needs a restart, as a change to every variable does.
 
 ## Routes
 
@@ -55,7 +56,7 @@ The probes need no token:
 
 - `GET /healthz`: answers `200 ok` while the process runs.
 - `GET /startupz`: answers the same.
-- `GET /readyz`: answers `200 ready`, or `503` with the code that blocks readiness. See Probes.
+- `GET /readyz`: answers `200` with `ready`, or `503` with the code that blocks readiness. See Probes.
 
 Every other route needs a bearer token and a `Host` header the server accepts. With no `allowed_hosts` list, that is the bind address and every local address and name: loopback, private, link-local, and 100.64.0.0/10 addresses, names without a dot, and names under `.localhost`, `.local`, `.lan`, `.home`, `.home.arpa`, `.internal`, `.corp`, and `.localdomain`. So a client on the same network reaches `http://192.168.1.5:8777/mcp` with nothing to set. A request with an `Origin` header, as a browser sends, passes when that origin is local too, and is refused from any public web page:
 
@@ -65,7 +66,7 @@ Every other route needs a bearer token and a `Host` header the server accepts. W
 - `GET /v1/tools/<tool>`: one tool, with its arguments and their bounds.
 - `/v1/<tool>`: calls a tool. Send `POST` with a JSON body. `status`, `usage`, `locations`, and `resolve` also take `GET` with query parameters.
 - `GET /v1/openapi.json`: the OpenAPI document.
-- `GET /v1/capabilities`: the prices, the limits, the argument bounds, and the route map.
+- `GET /v1/capabilities`: the prices, the reference numbers, the limits, the argument bounds, and the route map.
 - `GET /v1/skill`: the agent skill as Markdown.
 - `GET /v1/tasks/<taskId>`: an MCP task this token started. See Tasks.
 - `POST /v1/tasks/<taskId>/cancel`: cancels that task.
@@ -74,30 +75,32 @@ Every answer carries an `X-Request-Id` header, and a problem body names the same
 
 ## Limits
 
-- Rate limit: each caller gets `rate_limit_per_minute` requests a minute, 600 by default, with a burst of one tenth of that, at least 10. The caller is the bearer token name. A caller over the limit gets `429` with `ownserp.rate_limited` and `Retry-After`. Answers carry `RateLimit-Limit` and `RateLimit-Remaining`. The probes do not count. `/metrics` counts, but it skips the cap on calls in flight. `0` turns the limit off.
+- Requests: ownserp does not limit how many requests a caller sends in a time. A server that the internet can reach needs such a limit in its reverse proxy, such as Caddy.
 - Body size: a request body may be at most 1 MiB. A larger body gets `413`.
 - Timing: the headers must arrive within 10 seconds and the body within 30 seconds. A late body gets `408`.
-- In flight: the server runs 128 requests at once. With a token store or more than one static token, one caller may hold 112 of them. A request over either cap gets `503` with `ownserp.busy`.
+- In flight: the server runs 128 requests at once. With a token store or more than one static token, one caller may hold 112 of them. A request over either cap is refused at once with `503` and `ownserp.busy`, and does not wait for a free slot. `/metrics` and the health routes take no slot.
 - Connections: 256 at once, 16 for each client address (an IPv6 client counts as its /64), and 64 for each IPv6 /48. Loopback clients are exempt from both address caps. A connection closes after 10 minutes, or when its client stops reading for 30 seconds.
 - Lockout: five failed tokens from one address within 60 seconds lock that address for 30 seconds, with `429` and `ownserp.auth_rate_limited`. A correct token still works during the lock, both one that `ownserp token create` printed and a static one from `OWNSERP_BEARER_TOKENS` or a token file. Every wrong or missing token is refused until the lock ends. Behind a reverse proxy every client has the proxy's address, so a stranger can start this lock for all of them; it then costs a client with a correct token nothing. The remaining risk is that a static token can be guessed at during a lock too, which its 32 characters with at least 10 distinct ones make hopeless.
 - Deadline: a request that runs 10 seconds past the longest tool deadline gets `504` with `ownserp.deadline_exceeded`. `request_timeout_secs` sets the time for one request to Serper.
 
 ## Caller policy
 
-`callers.json`, in the folder of the token store, gives each bearer token name its own tools and limits:
+`callers.json`, in the folder of the token store, gives each bearer token name its own tools and reference numbers:
 
 ```json
 {"callers": {"ci": {"tools": ["search", "usage"], "callsPerMinute": 60, "callsPerDay": 5000, "creditsPerDay": 2000, "powerCredits": 5000}}}
 ```
 
 - `tools` lists the only tools the caller sees and calls. The MCP initialize instructions and `prompts/get` follow the same list. Leave it out to allow every enabled tool.
-- `callsPerMinute`, `callsPerDay`, and `creditsPerDay` cap the caller's calls and the credits they spend. Leave one out for no limit.
-- `powerCredits` lets this caller's paid calls run up to that many credits of the shared ledger spend, in place of the lowest session budget. Values are 1 to 1000000000.
-- A caller with no entry, and stdio, have no caller limits. The session budget still caps what all callers spend together.
+- `callsPerMinute`, `callsPerDay`, and `creditsPerDay` are numbers for reference. A call that passes one runs, and its answer carries one `number_passed` note. Leave one out, and nothing is said about it.
+- `powerCredits` is this caller's number for the credits all callers spent in the ledger chain, in place of `session_budget_credits`.
+- `usage` shows a caller its own numbers with what was used. `ownserp doctor` shows them for every caller in the file, and `/metrics` in `callerPolicy.referenceNumbers`. The log of the server names each call that passed one.
 - An entry whose name no token has changes nothing, and one warning names it. It holds again as soon as a token gets that name.
-- A free call still works when `creditsPerDay` is used up, and `usage` works when `callsPerDay` is used up too.
-- `callsPerDay` and `creditsPerDay` count the caller's ledger rows of the last 24 hours plus its calls in flight in every process on the ledger, so they hold across processes and restarts. A call is one recorded request, so each research angle and page read counts. Each server process counts `callsPerMinute` in memory. A free call (`locations`, `resolve`, `status`), and a search or scrape answered from the cache or shared with an identical call in flight, also writes a row. For a caller with `callsPerDay` or `creditsPerDay`, it holds one call with no credits under the ledger lock until its row is written. `usage` writes no row and holds nothing.
-- The file must be owner-only, owned by the user that runs the server, and at most 64 KiB. A broken file stops `serve --http` at startup. A running server reads a changed file within a second and keeps the last good copy when the change does not load.
+- A number that is not a whole number of 0 or more is left out, and the log and `ownserp doctor` name it. It stops no start.
+- `callsPerDay` and `creditsPerDay` count the caller's ledger rows of the last 24 hours, across every process on the ledger and every restart. A call is one recorded request, so each research angle and page read counts. Each server process counts `callsPerMinute` in memory. A free call (`locations`, `resolve`, `status`), and an answer from the cache or shared with an identical call in flight, also writes a row. `usage` writes no row.
+- The file must be owner-only, owned by the user that runs the server, and at most 64 KiB. A running server reads a changed file within a second.
+- A broken entry, such as one with an unknown tool or member, stops nothing, and the other callers keep their entries. Its caller gets the tools that the entry surely names and that the last good version of the entry allowed too. When the entry names none for sure, a running server keeps its last good version, and without one the caller gets no tool. The answers to that caller, the log, and `ownserp doctor` say so.
+- A file that cannot be read as a whole keeps its last good version in force, and a caller whose token is newer than that version gets no tool. A server that starts on such a file starts, and allows no caller a tool until the file is fixed, which counts within a second.
 
 ## Tasks
 
@@ -115,12 +118,14 @@ A client that declares the MCP tasks extension gets a task back from `batch`, `s
 
 ## Probes
 
-`/readyz` answers `503` with one of these codes:
+`/readyz` answers `200` with `ready` while the server takes new work. When problems are open, the text goes on with their codes, such as `ready, with open problems: ledger.busy (reduced)`, so a check compares the status or the start of the text. Anybody can read this route, so it names no more than codes.
+
+It answers `503` with one of these codes:
 
 - `ownserp.shutting_down`: the server is draining.
-- `ownserp.auth_missing`: no Serper API key was found at startup.
+- `ownserp.auth_missing`: no Serper API key is found.
 - `ownserp.ledger_fault`: the ledger or its reservation file failed its last read or write.
-- `ownserp.token_store_unreadable`: the token store has not loaded for over 60 seconds.
+- `ownserp.token_store_unreadable`: the token store has not been readable since the server started, and no static token is set.
 
 The `503` body names only the code. The detail goes to the log and to `readiness.problem` in `/metrics`. Readiness comes back on its own once the fault clears.
 
@@ -135,11 +140,11 @@ The `503` body names only the code. The detail goes to the log and to `readiness
 - `statusClasses`: answers counted from `1xx` to `5xx`.
 - `refusedConnections`: connections refused by each cap or timeout.
 - `auth`: failed tokens, lockouts, and the state of the token store.
-- `rateLimited`: requests refused by the rate limit.
 - `callers`: requests, refusals, and tool calls for each token name.
-- `callerPolicy`: the state of `callers.json`, or `null` without one.
+- `callerPolicy`: the state of `callers.json`, the calls it refused, and each caller's reference numbers with what was used, or `null` without one.
 - `readiness`: `ready`, and the full `problem` when not ready.
-- `ledger`: its health, rows, credits spent, and the budget left when a budget is set.
+- `ledger`: its health, rows, credits spent, and the reference numbers of the profile with what was used.
+- `openProblems`: the open problems of ownserp itself, each with `code`, `level`, `area`, `count`, `firstAt`, and `lastAt`.
 
 `/metrics` lists every caller, so a token whose caller has an entry in `callers.json` gets `403` with `ownserp.caller_refused`.
 
@@ -157,16 +162,18 @@ On Ctrl-C, SIGTERM, or SIGHUP, the server stops in steps:
 
 Together that is up to 19 seconds. A second signal cancels the running calls at once and goes straight to step 5. `docker stop` kills a container after 10 seconds, so give it more: `docker run --stop-timeout 30`, or `stop_grace_period: 30s` in a Compose file.
 
-When the server's async runtime makes no progress for 60 seconds, the process exits with code `75`, so its supervisor restarts it.
+When the async runtime of an HTTP server makes no progress for 60 seconds, the process exits with code `75`, so its supervisor restarts it. A stdio server has no supervisor, so it goes on, and after 120 seconds the problem `server.hung` tells it. Both are on record as that problem.
 
 ## The ledger
 
-The ledger is `calls.jsonl` in the ledger folder. Each line is one call: the tool, the credits, the duration, the status, and an HMAC of the arguments under the key in `args.key`. Each line holds the SHA-256 hash of the line before it, so an edit or a cut breaks the chain. The session budget counts the credits in one chain.
+The ledger is `calls.jsonl` in the ledger folder. Each line is one call: the tool, the credits, the duration, the status, and an HMAC of the arguments under the key in `args.key`. Each line holds the SHA-256 hash of the line before it, so an edit or a cut breaks the chain. Credits are counted per chain.
 
 - Several servers and commands may share one ledger. Each holds a file lock only while it reads or writes, and waits up to 5 seconds for it.
-- `calls.reservations.jsonl` holds the credits each process has reserved but not yet recorded, so the budget holds across processes. A claim not renewed for 600 seconds, because its process died, keeps counting, and a server that then sees it unrenewed for 120 seconds of its own running time records it once as an `abandoned` row. So a machine that slept, or a clock that jumped, never counts a live call twice. A damaged file is moved aside as `calls-<unix seconds>-reservations-damaged.jsonl` by the next paid call, and every claim that can still be read is kept.
-- `run-once.jsonl` holds each `runOnceKey` claim: the caller, the tool, the key, a hash of the arguments, whether it still runs, was answered, or has an unknown outcome, and its times. The `run-once` folder holds one file per stored answer, and `run-once.lock` makes the claims atomic across processes. All of them are owner-only. A damaged store is moved aside as `run-once-<unix seconds>-damaged.jsonl` by the next keyed call, and every key that can still be read is kept; a repeat of a lost key pays again. A store written by a newer ownserp build is refused, not damaged: run the newest build on every process on that ledger folder and keep the store.
-- A damaged ledger repairs itself: the next start or call moves the file aside as `calls-<unix seconds>-damaged.jsonl` and starts a new chain that carries the credits of every row that can still be read, and each caller's last 24 hours. The log, `ownserp doctor`, and for 24 hours a note in `usage` say so. A file that a newer ownserp build wrote, a link, and a file that is no ledger stay as they are, and paid calls stop.
+- `calls.reservations.jsonl` holds the credits each process has reserved but not yet recorded, so every process sees them. A claim not renewed for 600 seconds, because its process died, keeps counting, and a server that then sees it unrenewed for 120 seconds of its own running time records it once as an `abandoned` row. So a machine that slept, or a clock that jumped, never counts a live call twice. A damaged file is moved aside as `calls-<unix seconds>-reservations-damaged.jsonl` by the next paid call, and every claim that can still be read is kept.
+- `run-once.jsonl` holds each `runOnceKey` claim: the caller, the tool, the key, a hash of the arguments, whether it still runs, was answered, or has an unknown outcome, and its times. The `run-once` folder holds one file per stored answer, and `run-once.lock` makes the claims atomic across processes. All of them are owner-only. A damaged store is moved aside as `run-once-<unix seconds>-damaged.jsonl` at the next start or keyed call, and every key that can still be read is kept; a repeat of a lost key pays again. A store written by a newer ownserp build is refused, not damaged: run the newest build on every process on that ledger folder and keep the store.
+- A damaged ledger repairs itself: the next start or call moves the file aside as `calls-<unix seconds>-damaged.jsonl` and starts a new chain that carries the credits of every row that can still be read, and each caller's last 24 hours. The log, `ownserp doctor`, `usage`, and `problems` in the next answer say so. A file that a newer ownserp build wrote, a link, and a file that is no ledger stay as they are, and a start on them is refused. When that happens to the ledger of a running server, its paid calls go on, their rows wait in memory, and `/readyz` answers `503`.
+- A ledger or run-once store of an earlier release is converted by itself when a server or a command opens it, under the exclusive lock. Every row stays, and the old ledger is kept beside the new one as `calls-<unix seconds>.jsonl`.
+- `work-states` holds the list of the section "Problems of ownserp itself", the paid calls that run now, and who heard of what. It is owner-only and never holds arguments, results, or tokens. It drops a problem 7 days after it was over, and an open one that was not seen for 30 days. A damaged file in it is moved aside there.
 - A damaged `args.key` is moved aside as `args.key.damaged-<unix seconds>`, and a new one is made. The chain goes on.
 - A row that fails to write waits in memory, up to 256 rows, and is retried. Readiness stays off until a write succeeds.
 - The chain is not keyed, so a local user who can write the folder can rewrite it. Keep the folder owner-only.
@@ -174,12 +181,59 @@ The ledger is `calls.jsonl` in the ledger folder. Each line is one call: the too
 The commands:
 
 - `ownserp audit verify` checks the chain and the reservation file, and names the state (`absent`, `healthy`, `repairable_tail`, `damaged_chain`, `newer_format`, `foreign`, `not_regular`, or `busy`) with the next step. It exits `0` when the chain verifies and calls can be recorded, and `1` when not. `--json` prints the result as JSON, and `--ledger-file` checks another file, such as an archive.
-- `ownserp audit rotate` verifies the chain and archives it as `calls-<unix seconds>.jsonl`. The fresh chain starts with each caller's ledger rows of the last 24 hours, summed per hour, so `callsPerDay` and `creditsPerDay` keep holding, and the session budget starts again at zero. It deletes nothing. `--archive-damaged` archives a broken chain the same way, with each caller's last 24 hours carried and the session budget at zero. A running server on Linux or macOS picks up the fresh chain on its next write. On Windows, restart it. `--dry-run` shows the rows it would archive and changes nothing, and `--json` prints the result as JSON.
-- On Linux and macOS, the ledger rotates by itself when a write leaves it larger than 64 MiB. The archive is named the same way. The fresh chain carries the credits of the old one, so the session budget keeps counting, plus each caller's last 24 hours and any abandoned credits. `usage` counts calls, tokens, and each caller's own totals again from that point, and lists the carried credits under the `carried` tool.
-- `ownserp audit clear-reservations --yes` deletes the reservation file under the ledger lock. Use it when a folder or a link at `calls.reservations.jsonl.tmp` stands in the way of paid calls. Each running process writes its claim again within 60 seconds.
-- `ownserp audit remove --yes` deletes the ledger, its archives, every file that was moved aside, the reservation file, the run-once store, and `args.key`. It removes nothing while a server uses the ledger or the run-once store. This removes the spend history.
+- `ownserp audit rotate` verifies the chain and archives it as `calls-<unix seconds>.jsonl`. The fresh chain starts with each caller's ledger rows of the last 24 hours, summed per hour, so `callsPerDay` and `creditsPerDay` keep their count, and the credit count starts again at zero. It deletes nothing. `--archive-damaged` archives a broken chain the same way, with each caller's last 24 hours carried and the credit count at zero. A running server on Linux or macOS picks up the fresh chain on its next write. On Windows, restart it. `--dry-run` shows the rows it would archive and changes nothing, and `--json` prints the result as JSON.
+- On Linux and macOS, the ledger rotates by itself when a write leaves it larger than 64 MiB. The archive is named the same way. The fresh chain carries the credits of the old one, so the credit count goes on, plus each caller's last 24 hours and any abandoned credits. `usage` counts calls, tokens, and each caller's own totals again from that point, and lists the carried credits under the `carried` tool.
+- `ownserp audit clear-reservations --yes` deletes the reservation file under the ledger lock. Use it when a folder or a link at `calls.reservations.jsonl.tmp` stands in the way of the reservation file. Each running process writes its claim again within 60 seconds.
+- `ownserp audit remove --yes` deletes the ledger, its archives, every file that was moved aside, the reservation file, the run-once store, the work states, and `args.key`. It removes nothing while a server uses the ledger or the run-once store. This removes the spend history.
 
 Without `--yes`, `clear-reservations` and `remove` only list what they would delete, and exit `2` when the list is not empty. `--json` prints both lists. Every audit command takes `--profile` and `--ledger-dir`, and needs no API key and no token.
+
+## Problems of ownserp itself
+
+When a part of ownserp fails, works in a lesser way, loses something, or cuts work off, it says so. Nobody has to look for it, and nothing leaves the machine.
+
+- The next answer of any tool carries it in `problems`, also an answer that failed. The text of the answer ends with the same line. Each caller hears of a problem once, and once more when it is over. A new session hears of every open one again.
+- The `instructions` of a new MCP session begin with the two worst open problems.
+- A stdio client gets a log message (`notifications/message`) at once, and `notifications/tools/list_changed` when an edit changed its tools.
+- `usage` lists every open problem and the latest 10 that are over. `ownserp doctor` lists all of them, and `ownserp doctor --json` holds them in `recordedProblems`.
+- `/readyz` names the open ones by code and level, and `openProblems` in `/metrics` adds the area, the count, and the times.
+- The log of the server names each change.
+
+Each problem holds:
+
+- `code`: the stable code, from the list below.
+- `level`: `data_lost` (something that was kept is gone), `damaged` (a file could not be read or was open to others), `failed`, `reduced` (it works in a lesser way), or `recovered` (it works again, or ownserp repaired it).
+- `area`, `message`, and `effect`: the part of ownserp, what happened, and what it means for the caller.
+- `isOpen`, `firstAt`, `lastAt`, and `count`: whether it still counts, since when, when it was seen last, and how often.
+- `whoCanFix`: `agent`, `operator`, `tool_itself`, or `developer`. `remedy` names the step.
+- `place` and `version`: the place in the code or the part of the work, and the version that saw it last, for a report.
+- `nextCall`: a typed free call that helps, when there is one.
+
+A problem lasts until the same thing works again. One that nothing can solve, such as a lost row, counts as open for a day. The codes:
+
+- Paid calls: `call.cut_off` (its process ended, it was cancelled, or its answer is lost, and it may have been billed) and `call.finished_late` (a call with a `runOnceKey` finished after its client left: the same call with the same key gets the answer for 0 credits).
+- Ledger: `ledger.unwritten`, `ledger.busy` (another process holds it), `ledger.unrotated`, `ledger.rows_lost`, `ledger.row_cut` (the last row was half written), `ledger.replaced` (the file was removed, replaced, or cut short while ownserp ran), and `args_key.unusable`. Calls go on in each case.
+- Stored answers: `run_once.unwritten` and `run_once.answer_dropped`.
+- Serper: `serper.failing`, `serper.no_credits`, `serper.unknown_form` (its answers have a form this version does not know), `api_key.refused`, and `api_key.unusable`.
+- Settings and access: `settings.unusable`, `setting.without_effect`, `profile.unusable`, `token_store.unreadable`, `token_file.unreadable`, `caller_policy.unreadable`, `caller_policy.entry_unusable` (told to its caller only), and `file.was_shared` (other users could read or write a file until ownserp closed it).
+- Files: `file.moved_aside`, `file.converted`, `skill_copy.unwritten`, and `problem_list.unsaved`.
+- The rest: `connection.proxy` (no direct connection can be made), `passage_model.download`, `program.replaced` (a newer build is installed, and a reconnect loads it), `server.hung`, and `internal.error` (a bug, with its place in the code).
+
+`usage` also lists the paid calls that run now in `runningCalls`, each with `what` and `since`.
+
+The list lives in `work-states` in the ledger folder, so a restarted server and every other session know it. A named caller sees the shared problems and its own, never those of another caller. A problem never holds arguments, results, a token, a folder path, or a proxy address.
+
+## Start with a fault
+
+A stdio server that a client started always answers, because a line on standard error reaches no AI.
+
+- Without a usable API key, `usage`, `status`, and `locations` work, and every other call fails with `ownserp.auth_missing` until a key is stored.
+- When the list of allowed tools or the ledger folder is not known, because the profile, a flag, or a variable is broken, only `usage` and `status` work. Every other call answers `ownserp.config_error` with the fault and its fix. A corrected profile counts within a second. A corrected flag or variable of the client's entry needs a reconnect.
+- Any other setting that cannot be used gets its default, and `setting.without_effect` names it.
+- A flag that this version does not know is ignored and named. One that looks like a misspelled `--allowed-tools`, `--no-batch`, `--ledger-dir`, or `--profile` closes the tools as above, because the tools it was meant to close are not certain.
+- A ledger that cannot be opened stops no call. The rows wait in memory.
+
+`serve --http` and every other command still refuse such a fault, because a server for other machines must not run on guessed access rules, and a person reads the error of a command.
 
 ## Run in a container
 
@@ -208,7 +262,8 @@ docker run -d --name ownserp --stop-timeout 30 \
 - The first `docker run` prints the token once. Copy it into the client.
 - Set `SERPER_API_KEY` in your shell first, so the key stays out of your shell history.
 - Manage tokens while the server runs with `docker exec ownserp ownserp token list`, and the same for `create`, `revoke`, and `remove`.
-- To cap spending, put `session_budget_credits` and `per_call_credit_ceiling` in a profile on the data volume and name it with `-e OWNSERP_PROFILE=/var/lib/ownserp/profile.toml`.
+- For credit numbers to look at, put `session_budget_credits` and `per_call_credit_ceiling` in a profile on the data volume and name it with `-e OWNSERP_PROFILE=/var/lib/ownserp/profile.toml`. They refuse nothing.
+- A container behind a proxy takes `-e HTTPS_PROXY=<address>`. `docs/configuration.md` says when it is used.
 - The profile must belong to uid 10001 or root. One of uid 10001 that others can write gets mode 600, and one of root that others can write stops the start.
 - Publish the port on loopback, as above, or on a private address, such as `-p 10.0.0.5:8777:8777`. Clients that call it by a public host name need that name in `OWNSERP_ALLOWED_HOSTS`.
 
@@ -244,7 +299,7 @@ An expected URL matches a result only when the two are equal after both are norm
 
 Each case reports a hit when any expectation is met, its recall (the share of expectations met), its reciprocal rank (one over the rank of the first result that met one), and its freshness (the share of dated results within `maxAgeDays`). The summary averages them over the cases and adds the 50th and 95th percentile latency and the credits spent.
 
-Each case is a paid call at the price of its tool. It is reserved against the budget and written to the ledger like a tool command. The command refuses to start, and spends nothing, when the credits the cases plan pass `--max-credits`. These flags make it exit `1` when the run misses them:
+Each case is a paid call at the price of its tool. It is written to the ledger like a tool command. The command refuses to start, and spends nothing, when the credits the cases plan pass `--max-credits`. These flags make it exit `1` when the run misses them:
 
 - `--min-hit-rate`, `--min-recall`, `--min-reciprocal-rank`, and `--min-freshness`, each from 0 to 1. `--min-freshness` also fails when no case measured freshness.
 - `--max-p95-ms`, the highest 95th percentile latency in milliseconds.

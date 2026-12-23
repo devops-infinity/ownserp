@@ -1,6 +1,16 @@
 # Configuration
 
-OwnSERP reads each setting from a command line flag, an environment variable, the TOML profile, or a built-in default. `ownserp config show` prints every resolved value and where it came from, with the key masked. `ownserp doctor` adds every problem `serve` would refuse.
+OwnSERP reads each setting from a command line flag, an environment variable, the TOML profile, or a built-in default. `ownserp config show` prints every resolved value and where it came from, with the key masked. `ownserp doctor` adds every problem that would stop `serve --http` or close the tools of a stdio server.
+
+## Edits while a server runs
+
+A running server, over stdio or HTTP, reads a changed profile within a second. A call that runs keeps the settings it started with.
+
+- These keys count at once: `allowed_tools`, `enable_batch`, `per_call_credit_ceiling`, `session_budget_credits`, `allowed_hosts`, `pack`, `usd_per_1k`, `default_freshness`, and `auto_resolve_links`.
+- These keys need a restart, because the server builds its listener, its client, its cache, and its files from them: `http`, `bind`, `token_store`, `ledger_dir`, `cache_ttl_secs`, `cache_max_bytes`, and `request_timeout_secs`.
+- A flag or a variable still wins over the profile, and changing one needs a restart.
+- A profile that is broken or gone keeps its last good version in force, so an edit never opens a tool by mistake. The log, `ownserp doctor`, and `problems` in the next answer say so. Only a default `profile.toml` that you delete goes back to the defaults. A start on a broken profile never uses the defaults in its place, because they would open every tool and count in another ledger: `serve --http` and every command refuse it, and a stdio server that a client started opens only `usage` and `status` until the profile is correct. `docs/operations.md` covers a start with a fault.
+- The token store, the token file, and `callers.json` are read again too. See `docs/operations.md`.
 
 ## Precedence
 
@@ -9,7 +19,7 @@ OwnSERP reads each setting from a command line flag, an environment variable, th
 - A token file, from `--bearer-token-file` or `OWNSERP_BEARER_TOKEN_FILE`, wins over `OWNSERP_BEARER_TOKENS`. `config show` notes that the variable is ignored.
 - A variable that is set but empty counts as unset.
 - An `OWNSERP_*` variable, `SERPER_API_KEY`, `HOME`, `XDG_CONFIG_HOME`, `XDG_DATA_HOME`, `APPDATA`, or `LOCALAPPDATA` that holds bytes that are not UTF-8 is refused by name with `ownserp.config_error`.
-- `serve`, `config show`, and every tool command refuse a bad value with `ownserp.config_error`. `ownserp doctor` lists the problem and shows the default in its place.
+- `serve --http`, `config show`, and every tool command refuse a bad value with `ownserp.config_error`. A stdio server that a client started goes on with the default and names it. `ownserp doctor` lists the problem and shows the default in its place.
 - A list loads without its bad entries: a bearer token, an `allowed_hosts` entry, or an `allowed_tools` name that cannot be used is skipped, and the log and `ownserp doctor` name it. The error stays only when `allowed_hosts` or `allowed_tools` has no good entry left.
 
 ## The profile file
@@ -18,6 +28,7 @@ OwnSERP reads each setting from a command line flag, an environment variable, th
 - `--profile` or `OWNSERP_PROFILE` names another file. A missing default profile is fine. A missing profile that you named is refused.
 - Every key is optional. An unknown key is refused, so a typing mistake shows. `version = 1` is optional. The file may be at most 64 KiB.
 - A profile with any other `version` loads too. Its known keys are used, and the unknown ones are named in one warning, in the log of `serve` and the tool commands, in `ownserp doctor`, and in the notes of `ownserp config show`.
+- `rate_limit_per_minute` does nothing any more, because ownserp does not limit requests. A profile that still sets it loads, and one warning in the log and in `ownserp doctor` says to delete it.
 - In a profile of version 1, two removed keys are refused with `ownserp.config_error`, and the message says to delete the key:
   - `trusted_proxies`: the server reads each client address from its own TCP connection.
   - `require_token`: `serve --http` requires a bearer token on every bind. Delete the key, run `ownserp token create <name>`, and give the token to each HTTP client, or connect the client over stdio, which needs no token. `OWNSERP_REQUIRE_TOKEN` is removed with no replacement too, and a set value is named in the removed-variables warning.
@@ -56,11 +67,8 @@ Each entry starts with the profile key. A flag or a variable is listed only when
   - Variable: `OWNSERP_ALLOWED_HOSTS`, a comma list.
   - Default: every local address and local name, plus the bind host, the bind address, and the bind host with port 443. Local means loopback, private, link-local, and 100.64.0.0/10 addresses, names without a dot, and names under `.localhost`, `.local`, `.lan`, `.home`, `.home.arpa`, `.internal`, `.corp`, and `.localdomain`. Set the list for a public host name, or to accept fewer hosts.
   - Bounds: each entry is a host name, an IPv4 address, or an IPv6 address in brackets, with an optional port. An entry with a scheme, a path, or a wildcard is skipped. The list replaces the default, so name the local hosts you want to keep.
-- `rate_limit_per_minute`: the requests one HTTP caller may send a minute.
-  - Default: `600`.
-  - Bounds: 0 to 100000. `0` turns the limit off.
 
-### Costs and budget
+### Costs and reference numbers
 
 - `pack`: the Serper credit pack, used only for dollar figures.
   - Flag: `--pack`.
@@ -72,7 +80,7 @@ Each entry starts with the profile key. A flag or a variable is listed only when
 - `cache_ttl_secs`: how many seconds the response cache keeps an answer.
   - Flag: `--cache-ttl`.
   - Default: `21600`, which is 6 hours. `0` turns the cache off.
-  - A repeat of the same search within that time costs 0 credits, and its `cost` says `cacheHit` and `cachedAgeSecs`. A call that sends `tbs` is always answered live. `scrape` without `offset`, `lens`, `reviews`, `batch`, `status`, and `usage` are never answered from this cache.
+  - A repeat of the same search within that time costs 0 credits, and its `cost` says `cacheHit` and `cachedAgeSecs`. `batch` reads and fills the same answers for each of its queries. A call or a batch query that sends `tbs` is always answered live. `scrape` without `offset`, `lens`, `reviews`, `status`, and `usage` are never answered from this cache.
 - `cache_max_bytes`: the most memory the response cache uses.
   - Default: `16777216` (16 MiB).
   - Bounds: at most `1073741824` (1 GiB).
@@ -80,11 +88,13 @@ Each entry starts with the profile key. A flag or a variable is listed only when
   - Flag: `--ledger-dir`. Variable: `OWNSERP_LEDGER_DIR`.
   - Default: `ledger` in the data folder. That folder is `$XDG_DATA_HOME/ownserp`, else `$HOME/.local/share/ownserp`, and on Windows with no `HOME`, `%LOCALAPPDATA%\ownserp`.
   - Bounds: an absolute path.
-- `per_call_credit_ceiling`: the most credits one call may reserve.
-  - Default: unset, so there is no ceiling.
-- `session_budget_credits`: the most credits the ledger chain may hold. Processes that share a ledger are held to the lowest budget among this process and the processes holding credits in flight, and the refusal names both values, so set one value everywhere. A caller with `powerCredits` in `callers.json` is held to that cap instead.
-  - Default: unset, so there is no budget.
-  - No bind requires it. Without it, `doctor` and `serve --http` warn that spending is not capped.
+- `per_call_credit_ceiling`: the credits one call should cost at most, for reference. A call that costs more runs, and its answer carries one `number_passed` note.
+  - Default: unset, and nothing is said about it.
+  - `research` compares the whole cost of its run.
+- `session_budget_credits`: the credits the current ledger chain should cost at most, for reference. Once all callers together spent more, every call still runs, and its answer carries one `number_passed` note. A caller with `powerCredits` in `callers.json` gets that number in its place.
+  - Default: unset, and nothing is said about it.
+  - `usage`, `ownserp doctor`, and `/metrics` show both numbers with what was used. A running server reads a changed number within a second.
+  - Neither number stops a start. A value that is not a whole number of 0 or more is left out, and the log and `ownserp doctor` name it.
 
 ### Tools
 
@@ -148,7 +158,7 @@ ownserp skill auto-install on
 - `OWNSERP_BEARER_TOKEN` is not read by the server. `ownserp mcp-config --url <URL>` writes it into a client entry as the place where the client keeps its token.
 - `SOURCE_DATE_EPOCH`, in whole seconds, sets the timestamp `ownserp sbom` writes.
 - `RTEN_NUM_THREADS` sets how many threads the passage model uses.
-- Outbound connections never use a proxy. `HTTPS_PROXY`, `HTTP_PROXY`, `ALL_PROXY`, `NO_PROXY`, their lowercase forms, and the system proxy settings are ignored.
+- `HTTPS_PROXY`, `HTTP_PROXY`, `ALL_PROXY`, and `NO_PROXY`, in upper or lower case, name the proxy of this machine. Every request goes out directly first: to Serper, to GitHub for `ownserp update`, and to huggingface.co for the passage model. Only when no direct connection can be made is the request sent once through that proxy. A request that may have reached its server is never sent again. With a proxy set, the direct try waits at most 3 seconds. The process then uses the proxy for 10 minutes before it tries a direct connection again. `ALL_PROXY` may name a SOCKS proxy. The proxy settings of macOS and Windows are not read. A login in the proxy address never reaches a log or an answer.
 - The scripts under `scripts/` read two variables of their own: `OWNSERP_PROTOCOL_VERSION` (`scripts/smoke.sh`) and `OWNSERP_ALLOW_PARTIAL` (`scripts/rehearse.sh`). Their other options are flags: `--strict` on `scripts/verify.sh`, and after a `--`, `--dir` on `scripts/install.sh`, `scripts/install.sh reinstall`, and `scripts/install.sh archive`, and `--stale-days` on the first two.
 
 ## Removed variables

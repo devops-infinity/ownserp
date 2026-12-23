@@ -3,8 +3,8 @@
 Reference pages for configuring, calling, and running OwnSERP. `README.md` at the repository root covers the install and a first search.
 
 - [Configuration](configuration.md): the precedence order, the profile file, every setting with its profile key, flag, variable, default, and bounds, the agent skill switch, logging, other variables, and the removed variables.
-- [Tools](tools.md): how to call a tool, the catalog with prices and arguments, the common arguments, the result shape, the notes, the budget rules, and the prompts and skill.
-- [Operations](operations.md): running over stdio and HTTP, tokens, routes, limits, the caller policy, probes, metrics, shutdown, the ledger, running in a container, checking a deployment, and the passage model.
+- [Tools](tools.md): how to call a tool, the catalog with prices and arguments, the common arguments, the result shape, the notes, the credit rules, and the prompts and skill.
+- [Operations](operations.md): running over stdio and HTTP, tokens, routes, limits, the caller policy, probes, metrics, shutdown, the ledger, the problems of ownserp itself, a start with a fault, running in a container, checking a deployment, and the passage model.
 - [Troubleshooting](troubleshooting.md): the error body, every error code with its cause and fix, every exit code, and what happens when a removed variable is set.
 
 Project documents at the repository root:

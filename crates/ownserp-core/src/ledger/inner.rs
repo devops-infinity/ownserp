@@ -5,14 +5,14 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, PoisonError, Weak};
 use std::time::{Duration, Instant};
 
-use crate::caller_policy::CallerCaps;
 use crate::error::{Error, Result};
 use crate::sync::lock;
 use crate::utc::unix_now;
+use crate::work_states::{self, LEDGER_UNROTATED, Report};
 
-use super::callers::{CallerUse, Held};
+use super::callers::{ChainUse, DayUse, Held};
 use super::chain::{ChainState, Cursor, WriteFault, Written};
-use super::file::{FileId, Gate, file_len};
+use super::file::{FileId, Gate, file_len, prepare_dir};
 use super::heal::heal;
 use super::maintenance::archive_path;
 use super::reservations::{
@@ -20,11 +20,12 @@ use super::reservations::{
 };
 use super::rollover::{Carry, ROTATE_AFTER_BYTES, carried_rows, start_carried_chain};
 use super::{
-    BudgetLimit, BudgetView, CallRecord, CallStatus, LedgerRow, Recorded, Reservation, Totals,
-    record_credits,
+    BudgetView, CallRecord, CallStatus, LedgerRow, Recorded, Reservation, Totals, record_credits,
 };
 
 const QUEUE_CAPACITY: usize = 256;
+const QUEUE_FULL: &str =
+    "because the ledger could not be written and more rows waited than fit in memory";
 const FLUSH_FIRST_RETRY: Duration = Duration::from_millis(500);
 const FLUSH_MAX_RETRY: Duration = Duration::from_secs(30);
 const FLUSH_LOCK_WAIT: Duration = Duration::from_secs(1);
@@ -75,20 +76,20 @@ pub(super) struct Inner {
     board_dirty: AtomicBool,
     board_unwritable: AtomicBool,
     board_fault: Mutex<Option<String>>,
-    chain_damaged: AtomicBool,
     timing: Timing,
     lock_wait: Duration,
     chain: Mutex<ChainState>,
     snapshot: Mutex<Totals>,
     pending: AtomicU64,
     caller_holds: Mutex<BTreeMap<String, Held>>,
-    budget: Mutex<Option<u64>>,
     queue: Mutex<VecDeque<Queued>>,
     lost: AtomicU64,
     lost_credits: AtomicU64,
     lost_marked: AtomicU64,
     lost_credits_marked: AtomicU64,
     healthy: AtomicBool,
+    has_written: AtomicBool,
+    has_told_waiting_rows: AtomicBool,
     last_fault: Mutex<Option<String>>,
     last_recovery: Mutex<Option<Instant>>,
     pub(super) flusher: Arc<AtomicBool>,
@@ -116,9 +117,10 @@ impl Drop for Inner {
                 );
                 return;
             }
-            for item in &unwritten {
-                self.count_lost(record_credits(&item.record));
-            }
+            let why =
+                format!("because the ledger could not be written when ownserp stopped ({error})");
+            self.count_lost(&unwritten, &why);
+            self.tell_waiting_rows();
             tracing::warn!(
                 %error,
                 rows = unwritten.len(),
@@ -144,7 +146,6 @@ impl Inner {
             board_dirty: AtomicBool::new(false),
             board_unwritable: AtomicBool::new(false),
             board_fault: Mutex::new(None),
-            chain_damaged: AtomicBool::new(false),
             timing,
             path,
             lock_wait,
@@ -152,13 +153,14 @@ impl Inner {
             snapshot: Mutex::new(published),
             pending: AtomicU64::new(0),
             caller_holds: Mutex::new(BTreeMap::new()),
-            budget: Mutex::new(None),
             queue: Mutex::new(VecDeque::new()),
             lost: AtomicU64::new(0),
             lost_credits: AtomicU64::new(0),
             lost_marked: AtomicU64::new(0),
             lost_credits_marked: AtomicU64::new(0),
             healthy: AtomicBool::new(true),
+            has_written: AtomicBool::new(false),
+            has_told_waiting_rows: AtomicBool::new(false),
             last_fault: Mutex::new(None),
             last_recovery: Mutex::new(None),
             flusher: Arc::new(AtomicBool::new(false)),
@@ -181,52 +183,15 @@ impl Inner {
         &self.path
     }
 
-    pub(super) fn reserve(
-        &self,
-        credits: u32,
-        budget: Option<u64>,
-        caps: Option<&CallerCaps>,
-    ) -> Result<()> {
-        *lock(&self.budget) = budget;
-        let caller = caps.map(|caps| caps.name.as_str());
+    pub(super) fn reserve(&self, credits: u32, caller: Option<&str>) -> Result<()> {
         self.with_chain(true, self.deadline(), |chain, file| {
             let board = self.read_board_and_book_expired(chain, file)?;
-            let others = unrecorded_others(&self.owner, &board, &chain.cursor);
-            let limit = BudgetLimit::pick(budget, others.lowest_budget, caps);
-            let held = match self.caller_refusal(chain, &board, caps, credits) {
-                Some(refusal) => Err(refusal),
-                None => self.hold(credits, caller, limit.as_ref(), |held_here| {
-                    BudgetView::new(
-                        self.recorded(&chain.cursor.totals),
-                        held_here,
-                        &others,
-                        limit.as_ref().map(|limit| limit.credits),
-                    )
-                }),
-            };
-            if let Err(error) = self.publish_board(&board, chain) {
-                if held.is_ok() {
-                    self.settle(credits, caller, false);
-                }
-                return Err(error);
+            self.hold(credits, caller);
+            let published = self.publish_board(&board, chain);
+            if published.is_err() {
+                self.settle(credits, caller, false);
             }
-            held
-        })
-    }
-
-    pub(super) fn hold_call(&self, caps: &CallerCaps) -> Result<()> {
-        self.with_chain(true, self.deadline(), |chain, file| {
-            let board = self.read_board_and_book_expired(chain, file)?;
-            if let Some(refusal) = self.caller_refusal(chain, &board, Some(caps), 0) {
-                self.publish_board(&board, chain)?;
-                return Err(refusal);
-            }
-            self.note_caller_hold(&caps.name, 0);
-            if let Err(error) = self.publish_board(&board, chain) {
-                self.settle(0, Some(&caps.name), false);
-                return Err(error);
-            }
-            Ok(())
+            published
         })
     }
 
@@ -234,99 +199,50 @@ impl Inner {
         Recorded::from_totals(self.committed_from(totals.credits), totals)
     }
 
-    fn caller_refusal(
-        &self,
-        chain: &ChainState,
-        board: &Board,
-        caps: Option<&CallerCaps>,
-        credits: u32,
-    ) -> Option<Error> {
-        let caps = caps.filter(|caps| caps.counts_day())?;
-        let usage = self.caller_use_in(chain, board, &caps.name);
-        caps.refusal(&usage, u64::from(credits))
-    }
-
-    fn caller_use_in(&self, chain: &ChainState, board: &Board, caller: &str) -> CallerUse {
-        let now_unix = unix_now();
-        let elsewhere = board.caller_held(&self.owner, &chain.cursor.recorded_claim_ids, caller);
-        CallerUse {
-            now_unix,
-            recent: chain.cursor.callers.recent(caller, now_unix),
-            held: elsewhere.plus(self.held_here_for(caller)),
-        }
-    }
-
-    fn held_here_for(&self, caller: &str) -> Held {
-        let holding = lock(&self.caller_holds)
-            .get(caller)
-            .copied()
-            .unwrap_or_default();
-        lock(&self.queue)
-            .iter()
-            .filter(|queued| queued.record.caller.as_deref() == Some(caller))
-            .map(|queued| queued_held(&queued.record))
-            .fold(holding, Held::plus)
-    }
-
-    fn hold(
-        &self,
-        credits: u32,
-        caller: Option<&str>,
-        limit: Option<&BudgetLimit>,
-        view: impl Fn(u64) -> BudgetView,
-    ) -> Result<()> {
+    fn hold(&self, credits: u32, caller: Option<&str>) {
         let wanted = u64::from(credits);
-        loop {
-            let held = self.pending.load(Ordering::Acquire);
-            if let Some(refusal) = limit.and_then(|limit| view(held).refusal(credits, limit)) {
-                return Err(refusal);
-            }
-            let swapped = self.pending.compare_exchange_weak(
-                held,
-                held.saturating_add(wanted),
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            );
-            if swapped.is_ok() {
-                break;
-            }
-        }
+        self.pending.fetch_add(wanted, Ordering::AcqRel);
         if let Some(caller) = caller {
-            self.note_caller_hold(caller, wanted);
+            let mut holds = lock(&self.caller_holds);
+            let entry = holds.entry(caller.to_owned()).or_default();
+            *entry = entry.plus(Held::one_call(wanted));
         }
-        Ok(())
     }
 
-    fn note_caller_hold(&self, caller: &str, credits: u64) {
-        let mut holds = lock(&self.caller_holds);
-        let entry = holds.entry(caller.to_owned()).or_default();
-        *entry = entry.plus(Held::one_call(credits));
-    }
-
-    pub(super) fn budget_view(
-        &self,
-        budget: Option<u64>,
-        caps: Option<&CallerCaps>,
-    ) -> Result<BudgetView> {
+    pub(super) fn budget_view(&self, budget: Option<u64>) -> Result<BudgetView> {
         self.with_chain(false, self.deadline(), |chain, _| {
             let board = self.read_board()?;
-            let others = unrecorded_others(&self.owner, &board, &chain.cursor);
-            let limit = BudgetLimit::pick(budget, others.lowest_budget, caps);
             Ok(BudgetView::new(
                 self.recorded(&chain.cursor.totals),
                 self.pending.load(Ordering::Acquire),
-                &others,
-                limit.map(|limit| limit.credits),
+                &unrecorded_others(&self.owner, &board, &chain.cursor),
+                budget,
             ))
         })
     }
 
-    pub(super) fn caller_use(&self, caller: &str) -> Result<CallerUse> {
-        self.with_chain(true, self.deadline(), |chain, file| {
-            self.sync_board(chain, file);
-            let board = self.read_board()?;
-            Ok(self.caller_use_in(chain, &board, caller))
+    pub(super) fn chain_use(&self, callers: &[String]) -> Result<ChainUse> {
+        self.with_chain(false, self.deadline(), |chain, _| {
+            let mut found = chain.cursor.chain_use(callers);
+            found.credits = self.committed_from(found.credits);
+            for (caller, day) in &mut found.days {
+                *day = day.plus(self.queued_for(caller));
+            }
+            Ok(found)
         })
+    }
+
+    fn queued_for(&self, caller: &str) -> DayUse {
+        lock(&self.queue)
+            .iter()
+            .filter(|queued| queued.record.caller.as_deref() == Some(caller))
+            .map(|queued| queued_held(&queued.record))
+            .fold(DayUse::default(), |sum, held| {
+                sum.plus(DayUse {
+                    calls: held.calls,
+                    credits: held.credits,
+                })
+            })
     }
 
     pub(super) fn recovery_due(&self, interval: Duration) -> bool {
@@ -352,12 +268,12 @@ impl Inner {
             && !self.has_unmarked_loss()
     }
 
-    pub(super) fn reservation_fault(&self) -> bool {
-        lock(&self.board_fault).is_some()
+    pub(super) fn has_written(&self) -> bool {
+        self.has_written.load(Ordering::Acquire)
     }
 
-    pub(super) fn heals_by_itself(&self) -> bool {
-        !self.reservation_fault() && !self.chain_damaged.load(Ordering::Acquire)
+    pub(super) fn reservation_fault(&self) -> bool {
+        lock(&self.board_fault).is_some()
     }
 
     pub(super) fn last_fault(&self) -> Option<String> {
@@ -426,12 +342,11 @@ impl Inner {
     ) -> Result<T> {
         let gate = self
             .synced_gate(is_exclusive, deadline)
-            .map_err(|error| self.chain_unreadable(error))?;
+            .map_err(ledger_fault)?;
         let mut chain = lock(&self.chain);
         chain
             .sync_with(&gate.file, &self.path, is_exclusive)
-            .map_err(|error| self.chain_unreadable(error))?;
-        self.chain_damaged.store(false, Ordering::Release);
+            .map_err(ledger_fault)?;
         self.publish(&chain.cursor.totals);
         let outcome = work(&mut chain, &gate.file);
         self.publish(&chain.cursor.totals);
@@ -439,6 +354,15 @@ impl Inner {
     }
 
     fn synced_gate(&self, is_exclusive: bool, deadline: Instant) -> Result<Gate> {
+        if self.path.as_os_str().is_empty() {
+            return Err(Error::Ledger(
+                "no ledger folder is known until the settings can be used".into(),
+            ));
+        }
+        // A ledger that could not be opened at the start is opened here, once the fault is gone.
+        if lock(&self.chain).identity.is_none() {
+            prepare_dir(&self.path)?;
+        }
         for _ in 0..MAX_HEALS {
             let gate = Gate::open(&self.path, is_exclusive, deadline)?;
             let synced = lock(&self.chain).sync_with(&gate.file, &self.path, is_exclusive);
@@ -455,14 +379,6 @@ impl Inner {
             }
         }
         Gate::open(&self.path, is_exclusive, deadline)
-    }
-
-    // An I/O failure can clear by itself; a chain or file the ledger refuses waits for the operator.
-    fn chain_unreadable(&self, error: Error) -> Error {
-        if matches!(error, Error::Ledger(_)) {
-            self.chain_damaged.store(true, Ordering::Release);
-        }
-        ledger_fault(error)
     }
 
     pub(super) fn write_queued(
@@ -489,10 +405,29 @@ impl Inner {
         if let Some(queued) = own.take() {
             self.enqueue(queued);
         }
+        self.tell_waiting_rows();
         outcome
     }
 
-    fn roll_over_if_large(&self, chain: &ChainState, file: &File) {
+    /// Keeps on disk how many rows only this process holds, so a process that dies with them is noticed.
+    pub(super) fn tell_waiting_rows(&self) {
+        let rows = self.queued_len();
+        let was_told = self.has_told_waiting_rows.swap(rows > 0, Ordering::AcqRel);
+        if (rows > 0 || was_told)
+            && let Some(ledger_dir) = self.ledger_dir()
+        {
+            work_states::note_waiting_rows(ledger_dir, || {
+                let rows = u64::try_from(self.queued_len()).unwrap_or(u64::MAX);
+                (rows, self.queued_credits())
+            });
+        }
+    }
+
+    fn ledger_dir(&self) -> Option<&std::path::Path> {
+        self.path.parent()
+    }
+
+    fn roll_over_if_large(&self, chain: &mut ChainState, file: &File) {
         let limit = self.rotate_after.load(Ordering::Acquire);
         // Off Unix a waiting process cannot see that the path now names another file.
         if !cfg!(unix) || !file_len(file).is_ok_and(|length| length > limit) {
@@ -505,15 +440,29 @@ impl Inner {
             return;
         };
         let rows = carried_rows(&chain.cursor, Some(&board), Carry::Everything, unix_now());
-        match start_carried_chain(file, &self.path, archive_path(&self.path), rows) {
-            Ok(archive) => tracing::info!(
-                archive = %archive.display(),
-                "the ledger passed its size limit, so it was archived and a new chain carries its spend and each caller's last 24 hours"
-            ),
-            Err(error) => tracing::warn!(
-                %error,
-                "the ledger passed its size limit and could not be archived; the next write tries again"
-            ),
+        let started = start_carried_chain(file, &self.path, archive_path(&self.path), rows);
+        let Some(ledger_dir) = self.ledger_dir() else {
+            return;
+        };
+        let report = Report::new(
+            &LEDGER_UNROTATED,
+            "archiving the ledger past its size limit",
+        );
+        match started {
+            Ok(archive) => {
+                tracing::info!(
+                    archive = %archive.display(),
+                    "the ledger passed its size limit, so it was archived and a new chain carries its spend and each caller's last 24 hours"
+                );
+                // Read now, so a new file that somebody removes before the next write is missed.
+                if let Ok(fresh) = File::open(&self.path) {
+                    let _ = chain.sync_with(&fresh, &self.path, false);
+                }
+                work_states::note_success(ledger_dir, &[report]);
+            }
+            Err(error) => {
+                work_states::note_condition(ledger_dir, &report, &error.problem_text());
+            }
         }
     }
 
@@ -581,8 +530,11 @@ impl Inner {
                     last = Some(Ok(row));
                 }
                 Written::Rejected(error, credits) => {
-                    self.count_lost(credits);
-                    tracing::error!(%error, "a call could not be encoded as a ledger row and was not recorded");
+                    self.count_lost_credits(
+                        1,
+                        u64::from(credits),
+                        &format!("because a row could not be written as text ({error})"),
+                    );
                     last = Some(Err(error));
                 }
                 Written::Unwritten(queued) => {
@@ -727,7 +679,6 @@ impl Inner {
         }
         Share {
             credits: self.own_credits(),
-            budget: *lock(&self.budget),
             callers,
         }
     }
@@ -759,6 +710,7 @@ impl Inner {
 
     pub(super) fn mark_healthy(&self) {
         self.healthy.store(true, Ordering::Release);
+        self.has_written.store(true, Ordering::Release);
         *lock(&self.last_fault) = None;
     }
 
@@ -798,27 +750,40 @@ impl Inner {
         Some(unix_now().saturating_sub(oldest))
     }
 
-    fn count_lost(&self, credits: u32) {
-        self.lost_credits
-            .fetch_add(u64::from(credits), Ordering::AcqRel);
-        self.lost.fetch_add(1, Ordering::AcqRel);
+    fn count_lost(&self, rows: &[Queued], why: &str) {
+        let credits = rows
+            .iter()
+            .map(|row| u64::from(record_credits(&row.record)))
+            .fold(0u64, u64::saturating_add);
+        self.count_lost_credits(u64::try_from(rows.len()).unwrap_or(u64::MAX), credits, why);
+    }
+
+    fn count_lost_credits(&self, rows: u64, credits: u64, why: &str) {
+        if rows == 0 {
+            return;
+        }
+        let credits = self
+            .lost_credits
+            .fetch_add(credits, Ordering::AcqRel)
+            .saturating_add(credits);
+        let rows = self
+            .lost
+            .fetch_add(rows, Ordering::AcqRel)
+            .saturating_add(rows);
+        if let Some(ledger_dir) = self.ledger_dir() {
+            work_states::note_lost_rows(ledger_dir, rows, credits, why);
+        }
         self.wake_flusher(FLUSH_FIRST_RETRY);
     }
 
     pub(super) fn enqueue(&self, item: Queued) {
-        {
+        let dropped: Vec<Queued> = {
             let mut queue = lock(&self.queue);
-            if queue.len() >= QUEUE_CAPACITY
-                && let Some(dropped) = queue.pop_front()
-            {
-                self.count_lost(record_credits(&dropped.record));
-                tracing::error!(
-                    lost = self.lost.load(Ordering::Acquire),
-                    "the ledger queue is full; the oldest waiting row was dropped"
-                );
-            }
             queue.push_back(item);
-        }
+            let surplus = queue.len().saturating_sub(QUEUE_CAPACITY);
+            queue.drain(..surplus).collect()
+        };
+        self.count_lost(&dropped, QUEUE_FULL);
         self.wake_flusher(FLUSH_FIRST_RETRY);
     }
 
@@ -826,21 +791,19 @@ impl Inner {
         if batch.is_empty() {
             return;
         }
-        {
+        let dropped: Vec<Queued> = {
             let mut queue = lock(&self.queue);
             for item in batch.into_iter().rev() {
                 queue.push_front(item);
             }
-            while queue.len() > QUEUE_CAPACITY {
-                if let Some(dropped) = queue.pop_front() {
-                    self.count_lost(record_credits(&dropped.record));
-                }
-            }
-        }
+            let surplus = queue.len().saturating_sub(QUEUE_CAPACITY);
+            queue.drain(..surplus).collect()
+        };
+        self.count_lost(&dropped, QUEUE_FULL);
         self.wake_flusher(FLUSH_FIRST_RETRY);
     }
 
-    fn take_queued(&self) -> Vec<Queued> {
+    pub(super) fn take_queued(&self) -> Vec<Queued> {
         lock(&self.queue).drain(..).collect()
     }
 
@@ -1163,12 +1126,12 @@ mod tests {
     use std::sync::atomic::Ordering;
     use std::time::{Duration, Instant};
 
-    use super::{QUEUE_CAPACITY, Queued, STUCK_QUEUE_WARNING, stuck_warning_due};
+    use super::{QUEUE_CAPACITY, QUEUE_FULL, Queued, STUCK_QUEUE_WARNING, stuck_warning_due};
     use crate::error::Error;
     use crate::ledger::chain::{GENESIS, MAX_LINE_BYTES, WriteFault};
     use crate::ledger::reservations::{Claim, board_path, temp_path, unix_millis};
     use crate::ledger::testing::{
-        SHORT, append_claim, append_raw, busy_ledger, claims_on_disk, exclusive_holder,
+        SHORT, append_claim, append_raw, busy_ledger, claims_on_disk, counted_by, exclusive_holder,
         expired_stamp, finishes_under_a_held_lock, inject, line_of, open_booking, open_timed,
         plant_claim, record, record_cost, row_with, wait_until,
     };
@@ -1181,9 +1144,7 @@ mod tests {
         let scratch = ScratchDir::new("ledger-heartbeat-queued");
         let path = scratch.join("calls.jsonl");
         let ledger = open_timed(&path, SHORT);
-        let held = ledger
-            .reserve(crate::Credits::new(6), crate::Credits::new(10))
-            .expect("reservation");
+        let held = ledger.reserve(crate::Credits::new(6)).expect("reservation");
         append_raw(&path, b"{not a row}\n");
         assert!(
             ledger
@@ -1252,16 +1213,14 @@ mod tests {
             "the marker row carries credits but is not a call"
         );
         assert!(
-            reopened
-                .reserve(crate::Credits::new(1), crate::Credits::new(10_000))
-                .is_ok(),
+            reopened.reserve(crate::Credits::new(1)).is_ok(),
             "a marker row does not refuse calls after a restart"
         );
         drop(reopened);
     }
 
     #[test]
-    fn a_lost_row_refuses_calls_and_reads_not_ready_until_its_marker_is_written() {
+    fn a_lost_row_fails_the_next_claim_and_reads_not_ready_until_its_marker_is_written() {
         let scratch = ScratchDir::new("ledger-lost-unmarked");
         let path = scratch.join("calls.jsonl");
         let (ledger, holder) = busy_ledger(&path);
@@ -1277,7 +1236,7 @@ mod tests {
             "an unwritten marker must show in readiness"
         );
         let message = ledger
-            .reserve(crate::Credits::new(1), crate::Credits::new(10_000))
+            .reserve(crate::Credits::new(1))
             .expect_err("the marker cannot be written while the lock is held")
             .to_string();
         assert!(message.contains("1 earlier calls (2 credits)"), "{message}");
@@ -1294,11 +1253,7 @@ mod tests {
             .flush()
             .expect("the queue and the marker are written");
         assert!(ledger.healthy(), "a written marker lifts the refusal");
-        assert!(
-            ledger
-                .reserve(crate::Credits::new(1), crate::Credits::new(10_000))
-                .is_ok()
-        );
+        assert!(ledger.reserve(crate::Credits::new(1)).is_ok());
         assert_eq!(ledger.lost(), 1, "the loss stays reported");
         ledger.inner.flusher.store(false, Ordering::Release);
         drop(ledger);
@@ -1361,17 +1316,16 @@ mod tests {
     }
 
     #[test]
-    fn a_queued_row_counts_against_the_budget() {
-        let scratch = ScratchDir::new("ledger-queue-budget");
+    fn a_queued_row_counts_as_spent() {
+        let scratch = ScratchDir::new("ledger-queue-spent");
         let path = scratch.join("calls.jsonl");
         let (ledger, holder) = busy_ledger(&path);
         assert!(ledger.append(record()).is_err());
         let _ = holder.unlock();
-        assert!(
-            ledger
-                .reserve(crate::Credits::new(1), crate::Credits::new(1))
-                .is_err(),
-            "a queued credit is still going to be spent"
+        assert_eq!(
+            ledger.committed_credits(),
+            1,
+            "a queued credit is already spent"
         );
         drop(ledger);
     }
@@ -1418,9 +1372,19 @@ mod tests {
         }
         assert_eq!(ledger.lost(), 1);
         assert_eq!(ledger.lost_credits(), 2);
+        let problems = crate::work_states::recorded_problems(&scratch);
+        let told = problems
+            .iter()
+            .find(|problem| problem.code == "ledger.rows_lost")
+            .expect("the dropped row is told");
+        assert!(told.is_open);
+        assert_eq!(
+            told.message,
+            format!("missing from the ledger: 1 call with 2 credits, {QUEUE_FULL}")
+        );
         let message = ledger
-            .reserve(crate::Credits::new(1), crate::Credits::new(10_000))
-            .expect_err("a lost row must stop budget checks until it is marked")
+            .reserve(crate::Credits::new(1))
+            .expect_err("a lost row keeps the ledger unhealthy until it is marked")
             .to_string();
         assert!(message.contains("could not be recorded"), "{message}");
         let _ = holder.unlock();
@@ -1444,21 +1408,15 @@ mod tests {
         assert_eq!((ledger.lost(), ledger.lost_credits()), (1, 4));
         assert!(!ledger.healthy());
         let held = ledger
-            .reserve(crate::Credits::new(1), crate::Credits::new(100))
-            .expect("the marker row is written first, so the budget counts again");
+            .reserve(crate::Credits::new(1))
+            .expect("the marker row is written first, so its credits count again");
         assert_eq!(
             ledger.totals().expect("totals").credits,
             4,
             "the marker row carries the lost credits"
         );
         assert!(ledger.healthy());
-        assert!(
-            matches!(
-                ledger.reserve(crate::Credits::new(96), crate::Credits::new(100)),
-                Err(Error::BudgetRefused { .. })
-            ),
-            "4 lost, 1 held, and 96 more pass 100"
-        );
+        assert_eq!(counted_by(&ledger), 5, "4 lost and 1 held");
         ledger
             .append_reserved(record(), Some(held))
             .expect("later calls are still recorded");
@@ -1491,9 +1449,7 @@ mod tests {
         let blocker = temp_path(&board_path(&path));
         std::fs::create_dir(&blocker).expect("block the temporary file");
         assert!(
-            ledger
-                .reserve(crate::Credits::new(3), crate::Credits::new(10))
-                .is_err(),
+            ledger.reserve(crate::Credits::new(3)).is_err(),
             "the claim cannot be written"
         );
         assert_eq!(ledger.pending(), 0, "a failed reservation holds nothing");
@@ -1501,8 +1457,8 @@ mod tests {
         assert!(claims_on_disk(&path).is_empty());
         std::fs::remove_dir(&blocker).expect("unblock");
         let whole = ledger
-            .reserve(crate::Credits::new(10), crate::Credits::new(10))
-            .expect("the whole budget is free once the file can be written");
+            .reserve(crate::Credits::new(10))
+            .expect("the hold is published once the file can be written");
         drop(whole);
         drop(ledger);
     }
@@ -1514,11 +1470,7 @@ mod tests {
         let ledger = Ledger::open(&path).expect("ledger");
         let blocker = temp_path(&board_path(&path));
         std::fs::create_dir(&blocker).expect("block the temporary file");
-        assert!(
-            ledger
-                .reserve(crate::Credits::new(3), crate::Credits::new(10))
-                .is_err()
-        );
+        assert!(ledger.reserve(crate::Credits::new(3)).is_err());
         assert!(
             !ledger.recover_if_unhealthy(),
             "a recovery with nothing to publish must still probe the write"
@@ -1542,11 +1494,7 @@ mod tests {
         plant_expired(&path, 6);
         inject(&ledger, WriteFault::Sync);
         inject(&ledger, WriteFault::Sync);
-        assert!(
-            ledger
-                .reserve(crate::Credits::new(1), crate::Credits::new(100))
-                .is_err()
-        );
+        assert!(ledger.reserve(crate::Credits::new(1)).is_err());
         assert!(
             !ledger.recover_if_unhealthy(),
             "the claim still cannot be recorded"
@@ -1588,11 +1536,7 @@ mod tests {
         append_claim(&path, &live);
         let blocker = temp_path(&board_path(&path));
         std::fs::create_dir(&blocker).expect("block the temporary file");
-        assert!(
-            ledger
-                .reserve(crate::Credits::new(1), crate::Credits::new(100))
-                .is_err()
-        );
+        assert!(ledger.reserve(crate::Credits::new(1)).is_err());
         for _ in 0..3 {
             let left = ledger
                 .flush()

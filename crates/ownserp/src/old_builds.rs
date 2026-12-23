@@ -20,7 +20,7 @@ pub(crate) fn running(binary: &Path) -> Vec<OldBuild> {
     }
 }
 
-pub(crate) fn warning(old_builds: &[OldBuild], binary: &Path) -> Option<String> {
+pub(crate) fn warning(old_builds: &[OldBuild]) -> Option<String> {
     if old_builds.is_empty() {
         return None;
     }
@@ -49,21 +49,9 @@ pub(crate) fn warning(old_builds: &[OldBuild], binary: &Path) -> Option<String> 
             "each one",
         )
     };
-    let other_way = if is_local_install(binary) {
-        ", or run scripts/install.sh in the ownserp checkout, which stops old ownserp servers"
-    } else {
-        ", or stop the processes listed here"
-    };
     Some(format!(
-        "{subject}: {listed}; restart the client session that started {pronoun}, because an older process cannot read the ledger rows this build writes{other_way}"
+        "{subject}: {listed}; {pronoun} goes on with the old version until ownserp is reconnected in the client session that started {pronoun} (/mcp in Claude Code), or until an HTTP server is restarted"
     ))
-}
-
-// scripts/install.sh installs into ~/.local/bin; npm, Homebrew, and Docker use other folders.
-fn is_local_install(binary: &Path) -> bool {
-    binary
-        .parent()
-        .is_some_and(|folder| folder.ends_with(".local/bin"))
 }
 
 #[cfg(target_os = "linux")]
@@ -166,8 +154,6 @@ fn elapsed_secs(text: &str) -> Option<u64> {
 
 #[cfg(test)]
 mod tests {
-    use std::path::Path;
-
     use super::{OldBuild, elapsed_secs, ps_line, warning};
 
     #[test]
@@ -186,14 +172,12 @@ mod tests {
 
     #[test]
     fn the_warning_names_each_old_process_and_a_fix_the_reader_has() {
-        let local = Path::new("/home/sam/.local/bin/ownserp");
-        let brew = Path::new("/opt/homebrew/bin/ownserp");
         let process = |pid, arguments: &str| OldBuild {
             pid,
             arguments: arguments.to_owned(),
         };
-        assert_eq!(warning(&[], local), None);
-        let one = warning(&[process(7, "ownserp serve")], local).expect("one old process");
+        assert_eq!(warning(&[]), None);
+        let one = warning(&[process(7, "ownserp serve")]).expect("one old process");
         assert!(
             one.starts_with(
                 "1 ownserp process still runs the build this install replaced: 7 (ownserp serve);"
@@ -201,17 +185,13 @@ mod tests {
             "{one}"
         );
         assert!(
-            one.contains("restart the client session that started it"),
+            one.contains("until ownserp is reconnected in the client session that started it"),
             "{one}"
         );
-        assert!(one.contains("scripts/install.sh"), "{one}");
-        let two = warning(
-            &[
-                process(7, "ownserp serve"),
-                process(9, "ownserp serve --http\u{1b}[2J"),
-            ],
-            brew,
-        )
+        let two = warning(&[
+            process(7, "ownserp serve"),
+            process(9, "ownserp serve --http\u{1b}[2J"),
+        ])
         .expect("two old processes");
         assert!(
             two.starts_with("2 ownserp processes still run the build this install replaced: 7 (ownserp serve), 9 (ownserp serve --http"),
@@ -219,7 +199,6 @@ mod tests {
         );
         assert!(two.contains("each one"), "{two}");
         assert!(!two.contains('\u{1b}'), "{two}");
-        assert!(!two.contains("install-local.sh"), "{two}");
     }
 
     #[cfg(target_os = "linux")]

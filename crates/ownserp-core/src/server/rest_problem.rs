@@ -219,7 +219,7 @@ mod tests {
             Some(&HeaderValue::from_static("42"))
         );
         for refused in [
-            Error::budget(crate::error::BudgetCause::Spent, "").to_json(),
+            Error::CallerRefused(String::new()).to_json(),
             json!({ "code": code::SHUTTING_DOWN }),
         ] {
             let response = problem(&refused, None);

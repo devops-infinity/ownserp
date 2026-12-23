@@ -11,7 +11,7 @@ Setup:
 API key and account:
   failed   API key   not set
 
-Budget and ledger:
+Credits and ledger:
   ok       ledger    readable and writable in /data/ledger
   reservation file: 1 live claim.
 
@@ -37,7 +37,7 @@ API key and account:
   failed   API key
     not set
 
-Budget and ledger:
+Credits and ledger:
   ok       ledger
     readable and writable in
     /data/ledger
@@ -67,7 +67,7 @@ API key and account:
   ok       Serper API       api.serper.dev/health answered ok
   warning  account balance  0 credits
 
-Budget and ledger:
+Credits and ledger:
   ok       ledger           readable and writable in /data/ledger
   reservation file: 1 live claim.
 
@@ -93,7 +93,7 @@ API key and account:
   warning  account balance
     0 credits
 
-Budget and ledger:
+Credits and ledger:
   ok       ledger
     readable and writable in
     /data/ledger

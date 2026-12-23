@@ -158,7 +158,7 @@ Exit codes:
   1    a failure not listed below, such as a bad setting or a ledger fault
   2    a bad command line, or a removal that still needs --yes
   3    the API key is missing or was rejected
-  4    refused by the budget, the credits, a rate limit, or a held run-once key
+  4    refused for no Serper credits, a rate limit, or a held run-once key
   5    Serper did not answer, or the deadline passed
   75   the HTTP server made no progress for 60 seconds and stopped
   129  stopped by SIGHUP

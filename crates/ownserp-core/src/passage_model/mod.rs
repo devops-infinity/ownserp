@@ -22,11 +22,11 @@ pub use files::{
     PassageModelFileReport, PassageModelState, passage_model_plan,
     remove_stale_passage_model_downloads,
 };
-pub(crate) use install::download_if_needed;
 pub use install::{
     PassageModelDownload, passage_model_download, passage_model_download_is_unfinished,
-    sync_passage_model,
+    resume_passage_model_download, sync_passage_model,
 };
+pub(crate) use install::{download_if_needed, note_download_state};
 
 use crate::error::{Error, Result, code};
 use crate::sync::lock;

@@ -371,10 +371,7 @@ expression: contract
             ]
           },
           "truncated": {
-            "type": [
-              "boolean",
-              "null"
-            ]
+            "type": "boolean"
           }
         }
       },
@@ -385,31 +382,22 @@ expression: contract
             "type": "integer"
           },
           "usd": {
-            "type": [
-              "number",
-              "null"
-            ]
+            "type": "number"
           },
           "sessionCredits": {
             "type": "integer"
           },
           "sessionUsd": {
-            "type": [
-              "number",
-              "null"
-            ]
+            "type": "number"
           },
           "cacheHit": {
-            "type": [
-              "boolean",
-              "null"
-            ]
+            "type": "boolean"
           },
           "cachedAgeSecs": {
-            "type": [
-              "integer",
-              "null"
-            ]
+            "type": "integer"
+          },
+          "isEstimate": {
+            "type": "boolean"
           }
         },
         "required": [
@@ -421,6 +409,9 @@ expression: contract
         "type": "object",
         "properties": {
           "code": {
+            "type": "string"
+          },
+          "level": {
             "type": "string"
           },
           "message": {
@@ -458,6 +449,10 @@ expression: contract
       "truncated": {
         "type": "boolean",
         "default": false
+      },
+      "problems": {
+        "type": "array",
+        "items": true
       },
       "notes": {
         "type": "array",

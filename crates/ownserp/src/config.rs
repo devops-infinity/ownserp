@@ -100,7 +100,7 @@ fn draw_stored(page: &mut Page, is_environment_set: bool) {
     }
     details.push(Row::new(
         "Next",
-        "restart a running server, because it reads the key when it starts. Check it with:",
+        "nothing to restart: a running server uses the new key once Serper refuses the old one, or when it has none. Check it with:",
     ));
     page.change("Stored the API key in the OS keychain.", details);
     page.command(4, "ownserp doctor");
@@ -212,7 +212,6 @@ const SECTIONS: [(&str, &[&str]); 5] = [
             "http",
             "bind",
             "allowed_hosts",
-            "rate_limit_per_minute",
             "bearer_token_file",
             "bearer_tokens",
             "token_store",

@@ -71,11 +71,13 @@ pub(crate) type KeyReader = Arc<dyn Fn() -> Result<Option<SecretString>> + Send 
 pub(crate) fn read_stored_key(
     reader: KeyReader,
 ) -> std::result::Result<Option<SecretString>, String> {
-    let found = keychain_within(move || reader(), KEYCHAIN_DEADLINE)?;
-    Ok(found
+    let found = keychain_within(move || reader(), KEYCHAIN_DEADLINE)?
         .map(|key| key.expose_secret().trim().to_owned())
-        .filter(|key| super::api_key_problem(key).is_none() && !key.is_empty())
-        .map(SecretString::from))
+        .filter(|key| !key.is_empty());
+    match found.as_deref().and_then(super::api_key_problem) {
+        Some(problem) => Err(format!("the key in the OS keychain {problem}")),
+        None => Ok(found.map(SecretString::from)),
+    }
 }
 
 /// Checks whether the OS keychain holds an API key, giving up after five seconds.

@@ -49,7 +49,7 @@ pub(crate) fn row<'a>(rows: &'a [SettingRow], name: &str) -> &'a SettingRow {
 }
 
 #[allow(dead_code, reason = "some test binaries never call it")]
-pub(crate) const SPEND_CAP_TOKEN: (&str, &str) = (
+pub(crate) const CI_TOKEN: (&str, &str) = (
     "OWNSERP_BEARER_TOKENS",
     "ci:jjjjjjjj-0918273645AKBLCMDNEOFPGQHR",
 );

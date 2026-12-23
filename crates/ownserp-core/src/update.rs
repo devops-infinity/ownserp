@@ -6,6 +6,7 @@ use serde_json::Value;
 use crate::capped_body::{CappedBody, read_body_capped};
 use crate::config::{config_dir_from, local_app_data_dir_from, process_env};
 use crate::error::{Error, GITHUB_RETRY_REMEDY, Result, code};
+use crate::outbound::{AnswerLimit, Outbound};
 
 const OWNER: &str = "devops-infinity";
 const REPO: &str = "ownserp";
@@ -77,24 +78,21 @@ pub async fn check_for_update() -> Result<UpdateStatus> {
     check_within(&update_client()?, &url, is_in_container).await
 }
 
-fn update_client() -> Result<reqwest::Client> {
-    crate::client::outbound_client(
-        crate::client::AnswerLimit::Total(Duration::from_secs(TIMEOUT_SECS)),
+fn update_client() -> Result<Outbound> {
+    Outbound::new(
+        AnswerLimit::Total(Duration::from_secs(TIMEOUT_SECS)),
         Duration::from_secs(CONNECT_TIMEOUT_SECS),
-        reqwest::redirect::Policy::default(),
+        reqwest::redirect::Policy::default,
         "building the update client",
     )
 }
 
-async fn check_within(
-    client: &reqwest::Client,
-    url: &str,
-    is_in_container: bool,
-) -> Result<UpdateStatus> {
+async fn check_within(client: &Outbound, url: &str, is_in_container: bool) -> Result<UpdateStatus> {
     let response = client
-        .get(url)
-        .header("accept", "application/vnd.github+json")
-        .send()
+        .send(true, |http| {
+            http.get(url)
+                .header("accept", "application/vnd.github+json")
+        })
         .await
         .map_err(|error| Error::network("asking GitHub for the latest release", error))?;
     let status = response.status().as_u16();
@@ -313,11 +311,11 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn the_update_client_connects_directly_and_ignores_proxy_variables() {
-        use crate::client::direct_probe;
+    async fn the_update_client_connects_directly_while_a_proxy_is_set() {
+        use crate::outbound::proxy_probe;
 
-        if let Some(url) = direct_probe::child_upstream() {
-            direct_probe::assert_a_proxied_client_fails(&url).await;
+        if let Some(url) = proxy_probe::child_upstream() {
+            proxy_probe::assert_a_proxied_client_fails(&url).await;
             let status = check_within(&update_client().expect("client"), &url, false)
                 .await
                 .expect("the direct lookup succeeds");
@@ -329,14 +327,15 @@ mod tests {
         )
         .await;
         let output = tokio::task::spawn_blocking(move || {
-            direct_probe::run_child(
-                "update::tests::the_update_client_connects_directly_and_ignores_proxy_variables",
+            proxy_probe::run_child(
+                "update::tests::the_update_client_connects_directly_while_a_proxy_is_set",
                 &url,
+                &proxy_probe::closed_port_url(),
             )
         })
         .await
         .expect("join");
-        direct_probe::assert_child_passed(&output);
+        proxy_probe::assert_child_passed(&output);
         let seen = server.received_requests().await.unwrap_or_default();
         assert_eq!(
             seen.len(),

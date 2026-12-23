@@ -301,11 +301,15 @@ pub(crate) fn locations(raw: &Value) -> Vec<LocationItem> {
         .collect()
 }
 
+pub(crate) fn is_google_redirect(link: &str) -> bool {
+    link.starts_with(GOOGLE_REDIRECT_PREFIX)
+}
+
 pub(crate) fn holds_goto_link(value: &Value) -> bool {
     match value {
         Value::Array(items) => items.iter().any(holds_goto_link),
         Value::Object(map) => map.iter().any(|(key, field)| match field {
-            Value::String(text) => key == "link" && text.starts_with(GOOGLE_REDIRECT_PREFIX),
+            Value::String(text) => key == "link" && is_google_redirect(text),
             other => holds_goto_link(other),
         }),
         _ => false,

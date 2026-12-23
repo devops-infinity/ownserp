@@ -35,7 +35,7 @@ Read and research:
   locations      Location names for --location (free)
 
 Credits and service:
-  usage          Calls, credits, and the budget left (free)
+  usage          Calls, credits, and the reference numbers (free)
   status         Whether the Serper API is up (free)
   audit          Verify, rotate, or remove the call ledger
 

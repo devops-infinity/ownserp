@@ -100,7 +100,7 @@ pub(crate) fn finish_download_detached() {
     if !passage_model_download_is_unfinished() {
         return;
     }
-    if let Err(error) = std::env::current_exe().and_then(start_detached_sync) {
+    if let Err(error) = ownserp_core::program_file().and_then(start_detached_sync) {
         tracing::warn!(%error, "the passage model download was cut off; the next research call starts it again");
     }
 }
@@ -153,6 +153,9 @@ fn state_detail(state: &PassageModelState, download: &PassageModelDownload) -> S
         PassageModelDownload::Failed { failed_at, reason } => {
             format!("{detail}; the last download failed at {failed_at}: {reason}")
         }
+        PassageModelDownload::Interrupted { started_at } => {
+            format!("{detail}; the download that started at {started_at} was cut off")
+        }
         _ => detail,
     }
 }
@@ -161,6 +164,7 @@ const fn download_word(download: &PassageModelDownload) -> &'static str {
     match download {
         PassageModelDownload::Running => "running",
         PassageModelDownload::Failed { .. } => "failed",
+        PassageModelDownload::Interrupted { .. } => "interrupted",
         _ => "idle",
     }
 }
@@ -232,7 +236,10 @@ pub(crate) fn doctor_warning(
     let is_fault = match (state, download) {
         (PassageModelState::Ready, _) | (_, PassageModelDownload::Running) => false,
         (PassageModelState::Absent, download) => {
-            matches!(download, PassageModelDownload::Failed { .. })
+            matches!(
+                download,
+                PassageModelDownload::Failed { .. } | PassageModelDownload::Interrupted { .. }
+            )
         }
         _ => true,
     };

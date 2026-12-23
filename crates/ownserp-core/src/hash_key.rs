@@ -1,19 +1,22 @@
 use std::fs::{File, Metadata, TryLockError};
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 use std::time::{Duration, Instant, SystemTime};
 
-use secrecy::SecretBox;
+use secrecy::{ExposeSecret, SecretBox};
 
 use crate::error::{Error, Result, code, file_label, io};
 use crate::file_safety::{
     close_folder_to_others, create_new_private_file, create_private_dir, file_shared_with_others,
-    hard_links_unsupported, lock_down_dir, open_private_read_write, restrict_path_to_owner,
-    sync_dir, writable_by_others,
+    hard_links_unsupported, keep_shared_file, lock_down_dir, open_private_read_write,
+    restrict_path_to_owner, sync_dir, writable_by_others,
 };
 use crate::ledger::{ARGS_KEY_LOCK_FILE, args_key_path};
 use crate::stale_files::remove_stale_files;
+use crate::sync::lock;
 use crate::utc::unix_now;
+use crate::work_states::{self, ARGS_KEY, Report};
 
 const KEY_BYTES: usize = 32;
 const TEMPORARY_PREFIX: &str = "args.key.";
@@ -22,6 +25,7 @@ const TAG_HEX_LEN: usize = TAG_BYTES * 2;
 const STALE_TEMPORARY_AGE: Duration = Duration::from_secs(60);
 const LOCK_WAIT: Duration = Duration::from_secs(5);
 const LOCK_STEP: Duration = Duration::from_millis(10);
+const TRY_AGAIN_AFTER: Duration = Duration::from_secs(1);
 const RANDOM_SOURCE_REMEDY: &str = "Let this process read the OS random source: allow the getrandom system call or /dev/urandom in the sandbox or seccomp profile, or run on a kernel that provides it, then start ownserp again.";
 const DAMAGED_PREFIX: &str = "args.key.damaged-";
 
@@ -33,8 +37,72 @@ impl Drop for PendingKeyFile {
     }
 }
 
-pub(crate) fn load_hash_key(ledger_dir: &Path) -> Result<SecretBox<[u8; KEY_BYTES]>> {
-    load_key_bytes(ledger_dir).map(|key| SecretBox::new(Box::new(key)))
+#[derive(Debug)]
+struct KeyInUse {
+    key: SecretBox<[u8; KEY_BYTES]>,
+    is_stored: bool,
+    tried_at: Instant,
+}
+
+/// The arguments key: the stored one, or one in memory until the stored one can be read.
+#[derive(Debug)]
+pub(crate) struct LiveHashKey {
+    ledger_dir: PathBuf,
+    in_use: Mutex<KeyInUse>,
+}
+
+impl LiveHashKey {
+    /// The stored key, for a command that fails when it cannot be read.
+    pub(crate) fn stored(ledger_dir: &Path) -> Result<Self> {
+        load_key_bytes(ledger_dir).map(|key| Self::using(ledger_dir, key, true))
+    }
+
+    /// The stored key, or one in memory, for a server that starts in any case.
+    pub(crate) fn stored_or_in_memory(ledger_dir: &Path) -> Result<Self> {
+        if ledger_dir.as_os_str().is_empty() {
+            return Ok(Self::using(ledger_dir, random_bytes()?, true));
+        }
+        match load_key_bytes(ledger_dir) {
+            Ok(key) => Ok(Self::using(ledger_dir, key, true)),
+            Err(error) => {
+                work_states::note_condition(ledger_dir, &unusable_key(), &error.problem_text());
+                Ok(Self::using(ledger_dir, random_bytes()?, false))
+            }
+        }
+    }
+
+    fn using(ledger_dir: &Path, key: [u8; KEY_BYTES], is_stored: bool) -> Self {
+        Self {
+            ledger_dir: ledger_dir.to_path_buf(),
+            in_use: Mutex::new(KeyInUse {
+                key: SecretBox::new(Box::new(key)),
+                is_stored,
+                tried_at: Instant::now(),
+            }),
+        }
+    }
+
+    /// Moves from the key in memory to the stored one, once that can be read.
+    pub(crate) fn settle(&self) {
+        let mut in_use = lock(&self.in_use);
+        if in_use.is_stored || in_use.tried_at.elapsed() < TRY_AGAIN_AFTER {
+            return;
+        }
+        in_use.tried_at = Instant::now();
+        if let Ok(key) = load_key_bytes(&self.ledger_dir) {
+            in_use.key = SecretBox::new(Box::new(key));
+            in_use.is_stored = true;
+            work_states::note_success(&self.ledger_dir, &[unusable_key()]);
+        }
+    }
+
+    pub(crate) fn with_key<T>(&self, use_key: impl FnOnce(&[u8; KEY_BYTES]) -> T) -> T {
+        use_key(lock(&self.in_use).key.expose_secret())
+    }
+}
+
+fn unusable_key() -> Report {
+    Report::new(&ARGS_KEY, "reading the ledger's arguments key").of_this_process()
 }
 
 fn load_key_bytes(ledger_dir: &Path) -> Result<[u8; KEY_BYTES]> {
@@ -265,6 +333,12 @@ fn move_damaged_key_aside(ledger_dir: &Path, path: &Path) -> Result<()> {
         damage,
         "the arguments key was damaged, so it was moved aside and a new one is made; the ledger chain goes on, and argument hashes from before the new key no longer match new calls"
     );
+    crate::work_states::note_moved_file(
+        ledger_dir,
+        &file_label(path),
+        &file_label(&aside),
+        "a new key is in place, the ledger goes on, and argument hashes from before it no longer match new calls",
+    );
     Ok(())
 }
 
@@ -296,9 +370,12 @@ fn close_key_to_others(path: &Path) {
         return;
     }
     match restrict_path_to_owner(path) {
-        Ok(()) => tracing::warn!(
-            "the arguments key was readable or writable by another user, so its mode was set to 600"
-        ),
+        Ok(()) => {
+            tracing::warn!(
+                "the arguments key was readable or writable by another user, so its mode was set to 600"
+            );
+            keep_shared_file("the arguments key args.key");
+        }
         Err(error) => tracing::warn!(
             %error,
             "the arguments key is readable or writable by another user and its mode could not be set to 600"
@@ -467,7 +544,7 @@ mod tests {
         std::fs::write(&stale, b"x").expect("stale temp");
         std::fs::write(&fresh, b"x").expect("fresh temp");
         age(&stale);
-        load_hash_key(&ledger_dir).expect("key");
+        LiveHashKey::stored(&ledger_dir).expect("key");
         assert!(
             !stale.exists(),
             "a temporary older than a minute is removed"
@@ -496,7 +573,7 @@ mod tests {
             std::fs::write(path, b"x").expect("seed");
             age(path);
         }
-        load_hash_key(&ledger_dir).expect("key");
+        LiveHashKey::stored(&ledger_dir).expect("key");
         for path in &kept {
             assert!(path.exists(), "{} was swept", path.display());
         }
@@ -523,7 +600,7 @@ mod tests {
             let ledger_dir = fresh_dir(&format!("writable-{mode:o}"));
             std::fs::set_permissions(&ledger_dir, std::fs::Permissions::from_mode(mode))
                 .expect("open the dir");
-            load_hash_key(&ledger_dir).expect("a key");
+            LiveHashKey::stored(&ledger_dir).expect("a key");
             assert_eq!(mode_of(&ledger_dir), expected, "{mode:o}");
             assert!(args_key_path(&ledger_dir).exists());
         }
@@ -537,7 +614,7 @@ mod tests {
         if foreign_owner(&metadata).is_none() || !writable_by_others(&metadata) {
             return;
         }
-        let Err(error) = load_hash_key(shared) else {
+        let Err(error) = LiveHashKey::stored(shared) else {
             panic!("another user's open folder was accepted");
         };
         assert!(error.to_string().contains("chmod go-w"), "{error}");
@@ -619,7 +696,7 @@ mod tests {
         let ledger_dir = fresh_dir("not-a-file");
         let path = args_key_path(&ledger_dir);
         std::fs::create_dir(&path).expect("a folder");
-        load_hash_key(&ledger_dir).expect("a new key");
+        LiveHashKey::stored(&ledger_dir).expect("a new key");
         assert_eq!(std::fs::read(&path).expect("key").len(), KEY_BYTES);
         #[cfg(unix)]
         {
@@ -627,7 +704,7 @@ mod tests {
             std::fs::write(&target, [9u8; KEY_BYTES]).expect("target");
             std::fs::remove_file(&path).expect("remove");
             std::os::unix::fs::symlink(&target, &path).expect("link");
-            load_hash_key(&ledger_dir).expect("a new key");
+            LiveHashKey::stored(&ledger_dir).expect("a new key");
             assert_ne!(std::fs::read(&path).expect("key"), [9u8; KEY_BYTES]);
             assert_eq!(std::fs::read(&target).expect("target"), [9u8; KEY_BYTES]);
         }

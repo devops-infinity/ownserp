@@ -397,9 +397,9 @@ mod tests {
         let ok = CallToolResult::structured(json!({"results": []}));
         assert_eq!(outcome_of(&ok), "ok");
         let refused = CallToolResult::structured_error(
-            crate::error::Error::budget(crate::error::BudgetCause::Spent, "2 credits").to_json(),
+            crate::error::Error::CallerRefused("news".to_owned()).to_json(),
         );
-        assert_eq!(outcome_of(&refused), "ownserp.budget_refused");
+        assert_eq!(outcome_of(&refused), "ownserp.caller_refused");
         let unnamed = CallToolResult::structured_error(json!({"code": "other"}));
         assert_eq!(outcome_of(&unnamed), "ownserp.internal_error");
     }

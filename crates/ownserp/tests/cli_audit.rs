@@ -181,7 +181,7 @@ fn rotating_twice_reports_that_nothing_is_left_to_rotate() {
     assert!(text.contains("Windows"), "{text}");
     assert!(
         text.contains(
-            "  Budget: The session budget counts per ledger chain, so the fresh chain starts the budget at zero.\n"
+            "  Credits: Counted per ledger chain, so the fresh chain starts the count at zero.\n"
         ),
         "{text}"
     );

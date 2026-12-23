@@ -1,4 +1,4 @@
-//! Tests how the tool contract books credits against the session budget and the ledger.
+//! Tests how the tool contract books credits in the ledger and names a passed reference number.
 #![allow(
     clippy::unwrap_used,
     clippy::expect_used,
@@ -14,11 +14,10 @@ mod tool_calls;
 use ownserp_core::ToolContext;
 use serde_json::{Value, json};
 use tool_calls::{
-    assert_settled, call, context_with_profile, error_code, error_message, remedy_text, retryable,
-    serve, tool_context,
+    assert_settled, call, context_with_profile, error_code, remedy_text, retryable, serve,
+    tool_context,
 };
-use wiremock::matchers::{method, path};
-use wiremock::{Mock, MockServer, ResponseTemplate};
+use wiremock::{MockServer, ResponseTemplate};
 
 async fn assert_booked_free_and_counted(context: &ToolContext, failure: &str) {
     let ledger = std::fs::read_to_string(context.ledger().path()).expect("ledger");
@@ -73,131 +72,113 @@ async fn scrape_reports_the_credits_the_response_names() {
     );
 }
 
+fn passed_notes(value: &Value) -> Vec<&str> {
+    value
+        .pointer("/structuredContent/notes")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter(|note| note["code"] == "number_passed")
+        .filter_map(|note| note["message"].as_str())
+        .collect()
+}
+
+fn a_review() -> ResponseTemplate {
+    ResponseTemplate::new(200).set_body_json(json!({
+        "reviews": [
+            {"rating": 4.5, "date": "2026-01-02", "snippet": "fine", "author": "A", "title": "T", "position": 1}
+        ]
+    }))
+}
+
 #[tokio::test]
-async fn scraping_above_the_ceiling_is_refused_before_spending() {
-    let server = MockServer::start().await;
-    Mock::given(method("POST"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"markdown": "x"})))
-        .expect(0)
-        .mount(&server)
-        .await;
+async fn a_scrape_above_the_ceiling_runs_and_carries_one_note() {
+    let page = ResponseTemplate::new(200).set_body_json(json!({"markdown": "x", "credits": 10}));
+    let server = serve("POST", "/", page).await;
     let context = context_with_profile("ceiling", &server.uri(), "per_call_credit_ceiling = 5\n");
-    let value = call(
-        &context,
-        "scrape",
-        json!({"url": "https://example.org/hard"}),
-    )
-    .await;
-    assert_eq!(error_code(&value), Some("ownserp.budget_refused"));
+    let arguments = json!({"url": "https://example.org/hard"});
+    let value = call(&context, "scrape", arguments).await;
+    assert_eq!(error_code(&value), None, "{value}");
     assert_eq!(
-        value
-            .pointer("/structuredContent/nextCalls/0/tool")
-            .and_then(Value::as_str),
-        Some("usage")
+        passed_notes(&value),
+        [
+            "1 reference number is passed: per_call_credit_ceiling is 5, with 10 used (credits of this call)"
+        ]
     );
+    let text = value["content"][0]["text"].as_str().expect("text");
+    assert!(text.contains("per_call_credit_ceiling is 5"), "{text}");
+    assert_settled(&context, 10);
 }
 
 #[tokio::test]
-async fn a_one_credit_call_fits_a_one_credit_budget() {
-    let server = serve(
-        "POST",
-        "/reviews",
-        ResponseTemplate::new(200).set_body_json(json!({
-            "reviews": [
-                {"rating": 4.5, "date": "2026-01-02", "snippet": "fine", "author": "A", "title": "T", "position": 1}
-            ]
-        })),
-    )
-    .await;
-    let context =
-        context_with_profile("budget-once", &server.uri(), "session_budget_credits = 1\n");
-    let value = call(&context, "reviews", json!({"cid": "123"})).await;
-    assert_eq!(
-        error_code(&value),
-        None,
-        "a one-credit call must fit a one-credit budget"
-    );
-    assert_eq!(
-        value
-            .get("structuredContent")
-            .and_then(|body| body.get("cost"))
-            .and_then(|cost| cost.get("credits"))
-            .and_then(Value::as_u64),
-        Some(1)
-    );
-}
-
-fn assert_budget_refused(value: &Value) {
-    assert_eq!(error_code(value), Some("ownserp.budget_refused"), "{value}");
-    assert_eq!(
-        value
-            .pointer("/structuredContent/nextCalls/0/tool")
-            .and_then(Value::as_str),
-        Some("usage"),
-        "{value}"
-    );
-}
-
-async fn expect_no_post() -> MockServer {
-    let server = MockServer::start().await;
-    Mock::given(method("POST"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(json!({})))
-        .expect(0)
-        .mount(&server)
-        .await;
-    server
-}
-
-#[tokio::test]
-async fn a_spent_session_budget_refuses_the_next_call_before_any_request() {
-    let server = MockServer::start().await;
-    Mock::given(method("POST"))
-        .and(path("/reviews"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"reviews": []})))
-        .expect(1)
-        .mount(&server)
-        .await;
+async fn a_spent_session_budget_refuses_nothing_and_the_note_starts_once_it_is_passed() {
+    let server = serve("POST", "/reviews", a_review()).await;
     let context = context_with_profile(
         "budget-spent",
         &server.uri(),
         "session_budget_credits = 1\n",
     );
-    let first = call(&context, "reviews", json!({"cid": "123"})).await;
-    assert_eq!(error_code(&first), None, "{first}");
-    assert_settled(&context, 1);
-
-    let second = call(&context, "reviews", json!({"cid": "456"})).await;
-    assert_budget_refused(&second);
-    assert_settled(&context, 1);
+    for (cid, spent) in [("123", 1), ("456", 2), ("789", 3)] {
+        let value = call(&context, "reviews", json!({"cid": cid})).await;
+        assert_eq!(error_code(&value), None, "{value}");
+        let notes = passed_notes(&value);
+        assert_eq!(notes.len(), usize::from(spent > 1), "{value}");
+        if let Some(note) = notes.first() {
+            let expected = format!("session_budget_credits is 1, with {spent} used");
+            assert!(note.contains(&expected), "{note}");
+        }
+        assert_settled(&context, spent);
+    }
+    let usage = call(&context, "usage", json!({})).await;
+    let report = &usage["structuredContent"];
+    assert_eq!(report["budgetCredits"], 1, "{usage}");
+    assert_eq!(report["budgetRemaining"], 0, "{usage}");
+    assert_eq!(report["referenceNumbers"][0]["used"], 3, "{usage}");
 }
 
 #[tokio::test]
-async fn a_batch_above_the_session_budget_is_refused_before_any_request() {
-    let server = expect_no_post().await;
+async fn nothing_is_said_about_numbers_that_are_not_set() {
+    let server = serve("POST", "/reviews", a_review()).await;
+    let context = tool_context("no-numbers", &server.uri(), 0);
+    let value = call(&context, "reviews", json!({"cid": "123"})).await;
+    assert!(passed_notes(&value).is_empty(), "{value}");
+    let usage = call(&context, "usage", json!({})).await;
+    for member in ["budgetCredits", "budgetRemaining", "referenceNumbers"] {
+        assert!(usage["structuredContent"].get(member).is_none(), "{usage}");
+    }
+    let text = usage["content"][0]["text"].as_str().expect("text");
+    assert!(!text.contains("budget"), "{text}");
+}
+
+#[tokio::test]
+async fn a_batch_past_every_number_runs_and_its_full_text_carries_the_note() {
+    let answer =
+        |query: &str| json!({"searchParameters": {"q": query}, "organic": [], "credits": 1});
+    let answers = ResponseTemplate::new(200).set_body_json(json!([answer("a"), answer("b")]));
+    let server = serve("POST", "/search", answers).await;
     let context = context_with_profile(
         "budget-batch",
         &server.uri(),
-        "enable_batch = true\nsession_budget_credits = 1\n",
+        "session_budget_credits = 0\nper_call_credit_ceiling = 1\n",
     );
     let value = call(
         &context,
         "batch",
-        json!({"kind": "search", "queries": [{"q": "a"}, {"q": "b"}]}),
+        json!({"kind": "search", "queries": [{"q": "a"}, {"q": "b"}], "resultText": "full"}),
     )
     .await;
-    assert_budget_refused(&value);
-    assert!(
-        error_message(&value).contains("2 more"),
-        "two queries hold two credits: {value}"
-    );
-    let requests = server.received_requests().await.expect("recording");
-    assert!(requests.is_empty(), "no query may reach the upstream");
-    assert_settled(&context, 0);
+    let notes = passed_notes(&value);
+    assert_eq!(notes.len(), 1, "{value}");
+    assert!(notes[0].starts_with("2 reference numbers are passed"));
+    let text = value["content"][0]["text"].as_str().expect("text");
+    let full: Value = serde_json::from_str(text).expect("the full text is JSON");
+    assert_eq!(full, value["structuredContent"]);
+    assert_settled(&context, 2);
 }
 
 #[tokio::test]
-async fn usage_shows_the_budget_other_processes_hold_and_reserve_agrees() {
-    let server = expect_no_post().await;
+async fn usage_shows_what_other_processes_hold_and_a_call_beside_them_runs() {
+    let server = serve("POST", "/reviews", a_review()).await;
     let context = context_with_profile(
         "budget-elsewhere",
         &server.uri(),
@@ -205,121 +186,19 @@ async fn usage_shows_the_budget_other_processes_hold_and_reserve_agrees() {
     );
     let other = ownserp_core::Ledger::open(context.ledger().path()).expect("another process");
     let held = other
-        .reserve(
-            ownserp_core::Credits::new(6),
-            ownserp_core::Credits::new(10),
-        )
+        .reserve(ownserp_core::Credits::new(12))
         .expect("held elsewhere");
     let usage = call(&context, "usage", json!({})).await;
-    assert_eq!(
-        usage
-            .pointer("/structuredContent/budgetRemaining")
-            .and_then(Value::as_u64),
-        Some(4),
-        "{usage}"
-    );
-    let value = call(
-        &context,
-        "scrape",
-        json!({"url": "https://example.org/page"}),
-    )
-    .await;
-    assert_eq!(
-        error_code(&value),
-        Some("ownserp.budget_refused"),
-        "{value}"
-    );
-    let body = value.get("structuredContent").expect("body");
-    assert_eq!(body["budgetCause"], "heldElsewhere", "{value}");
-    assert_eq!(body["isRetryable"], true, "{value}");
-    let wait = body["retryAfterSecs"].as_u64().expect("a wait");
-    assert!((1..=600).contains(&wait), "{value}");
-    assert_eq!(
-        body.pointer("/nextCalls/0/tool"),
-        Some(&json!("scrape")),
-        "{value}"
-    );
-    assert_eq!(
-        body.pointer("/nextCalls/0/afterSecs"),
-        Some(&json!(wait)),
-        "{value}"
-    );
+    assert_eq!(usage["structuredContent"]["budgetRemaining"], 0, "{usage}");
+    let text = usage["content"][0]["text"].as_str().expect("text");
     assert!(
-        error_message(&value).contains("6 held by other processes"),
-        "{value}"
+        text.contains("12 credits held by other processes"),
+        "{text}"
     );
-    assert!(error_message(&value).contains("expires in"), "{value}");
+    let value = call(&context, "reviews", json!({"cid": "123"})).await;
+    assert_eq!(error_code(&value), None, "{value}");
     drop(held);
     drop(other);
-}
-
-#[tokio::test]
-async fn a_lower_budget_in_another_process_caps_this_one_while_its_claim_lives() {
-    let server = expect_no_post().await;
-    let context = context_with_profile(
-        "budget-lowest",
-        &server.uri(),
-        "session_budget_credits = 100\n",
-    );
-    let other = ownserp_core::Ledger::open(context.ledger().path()).expect("another process");
-    let held = other
-        .reserve(
-            ownserp_core::Credits::new(2),
-            ownserp_core::Credits::new(10),
-        )
-        .expect("held under a budget of 10");
-    let usage = call(&context, "usage", json!({})).await;
-    let report = usage.get("structuredContent").expect("body");
-    assert_eq!(report["budgetCredits"], 10, "{usage}");
-    assert_eq!(report["budgetRemaining"], 8, "{usage}");
-    let value = call(
-        &context,
-        "scrape",
-        json!({"url": "https://example.org/page"}),
-    )
-    .await;
-    assert_eq!(
-        error_code(&value),
-        Some("ownserp.budget_refused"),
-        "{value}"
-    );
-    let message = error_message(&value);
-    for part in [
-        "the lowest budget among the processes that share this ledger applies",
-        "session_budget_credits 10, and",
-        "session_budget_credits 100, so",
-    ] {
-        assert!(message.contains(part), "{part}: {value}");
-    }
-    drop(held);
-    drop(other);
-}
-
-#[tokio::test]
-async fn a_scrape_holds_its_maximum_price_against_the_session_budget() {
-    let server = expect_no_post().await;
-    let context = context_with_profile(
-        "budget-scrape",
-        &server.uri(),
-        "session_budget_credits = 5\n",
-    );
-    let value = call(
-        &context,
-        "scrape",
-        json!({"url": "https://example.org/page"}),
-    )
-    .await;
-    assert_budget_refused(&value);
-    assert!(
-        error_message(&value).contains("10 more"),
-        "a scrape reserves ten credits: {value}"
-    );
-    let requests = server.received_requests().await.expect("recording");
-    assert!(
-        requests.is_empty(),
-        "the scrape must not reach the upstream"
-    );
-    assert_settled(&context, 0);
 }
 
 #[tokio::test]
@@ -553,7 +432,7 @@ async fn reported_credits_replace_the_estimate() {
 }
 
 #[tokio::test]
-async fn a_gateway_timeout_on_a_paid_search_books_the_estimate_against_the_budget() {
+async fn a_gateway_timeout_on_a_paid_search_books_the_estimate() {
     let server = serve(
         "POST",
         "/search",
@@ -583,14 +462,8 @@ async fn a_gateway_timeout_on_a_paid_search_books_the_estimate_against_the_budge
     );
     assert_settled(&context, 1);
 
-    let refused = call(&context, "search", json!({"q": "y"})).await;
-    assert_budget_refused(&refused);
     let requests = server.received_requests().await.expect("recording");
-    assert_eq!(
-        requests.len(),
-        1,
-        "the spent budget must refuse before a second request"
-    );
+    assert_eq!(requests.len(), 1, "a 504 is not sent again");
 }
 
 #[tokio::test]
@@ -627,5 +500,5 @@ async fn a_service_unavailable_answer_on_a_paid_search_books_nothing() {
         "{again}"
     );
     let requests = server.received_requests().await.expect("recording");
-    assert_eq!(requests.len(), 2, "a 503 must leave the budget untouched");
+    assert_eq!(requests.len(), 2, "both calls reached the upstream");
 }

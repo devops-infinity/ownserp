@@ -41,6 +41,7 @@ pub(super) fn shape_dates(envelope: &mut Value, dates: &DateShaping, now: u64) -
                 oldest.is_none_or(|limit| age <= limit) && newest.is_none_or(|limit| age >= limit)
             })
         });
+        let kept_undated = results.iter().filter(|item| age_of(item).is_none()).count();
         let dropped = before.saturating_sub(results.len());
         if dropped > 0 {
             notes.push(Note::new(
@@ -49,6 +50,20 @@ pub(super) fn shape_dates(envelope: &mut Value, dates: &DateShaping, now: u64) -
                     "{dropped} results dated outside publishedAfter and publishedBefore were dropped; undated results were kept"
                 ),
                 "widen publishedAfter or publishedBefore to see them, and check the date on each page you cite",
+            ));
+        }
+        if kept_undated > 0 {
+            notes.push(Note::new(
+                note::DATES_UNCHECKED,
+                format!(
+                    "{} no date, so publishedAfter and publishedBefore could not be checked",
+                    text::counted(
+                        u64::try_from(kept_undated).unwrap_or(u64::MAX),
+                        "result has",
+                        "results have"
+                    )
+                ),
+                "check the date on each of these pages before you cite it",
             ));
         }
     }

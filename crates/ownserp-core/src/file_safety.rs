@@ -1,10 +1,12 @@
 use std::fs::{File, Metadata, OpenOptions};
 use std::path::Path;
+use std::sync::Mutex;
 
 #[cfg(unix)]
 use crate::error::file_label;
 use crate::error::{Error, Result};
 use crate::fs_read::read_capped_text;
+use crate::sync::lock;
 
 /// Creates a folder and its missing parents, each open to its owner alone.
 #[doc(hidden)]
@@ -241,6 +243,18 @@ fn owner_problem(_metadata: &Metadata, path: &Path) -> Option<String> {
     None
 }
 
+// These files are read before the ledger folder with the problem list is known.
+static SHARED_FILES: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+/// Keeps the name of a file that other users could read or write until now.
+pub(crate) fn keep_shared_file(label: &str) {
+    lock(&SHARED_FILES).push(label.to_owned());
+}
+
+pub(crate) fn take_shared_files() -> Vec<String> {
+    std::mem::take(&mut *lock(&SHARED_FILES))
+}
+
 pub(crate) fn read_private_text(path: &Path, label: &str, cap: u64) -> Result<String> {
     read_attempt(path, label, cap).map_err(|failure| failure.into_error(label))
 }
@@ -306,6 +320,7 @@ fn read_attempt(path: &Path, label: &str, cap: u64) -> std::result::Result<Strin
         tracing::warn!(
             "{label} was readable or writable by the group or other users, so its mode was set to 600; replace any token or rule in it that another user may have read or written"
         );
+        keep_shared_file(label);
     }
     if metadata.len() > cap {
         return Err(refused(format!("is larger than {cap} bytes")));

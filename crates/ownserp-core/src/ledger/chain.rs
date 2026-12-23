@@ -1,4 +1,5 @@
 use std::collections::BTreeMap;
+use std::ffi::OsStr;
 use std::fs::File;
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::Path;
@@ -7,8 +8,9 @@ use sha2::{Digest, Sha256};
 
 use crate::error::{Error, Result, io};
 use crate::utc::unix_now;
+use crate::work_states::{self, LEDGER_REPLACED, LEDGER_ROW_CUT, Report};
 
-use super::callers::{CallerBook, Spend};
+use super::callers::{CallerBook, ChainUse, Spend};
 use super::file::{FileId, file_identity, file_label, file_len, lock_down_file};
 use super::heal::newer_format_error;
 use super::inner::{Queued, is_abandoned, is_bookkeeping, is_carried};
@@ -27,6 +29,7 @@ pub(super) struct Cursor {
     pub(super) recorded_claim_ids: Vec<String>,
     pub(super) callers: CallerBook,
     pub(super) per_caller: BTreeMap<String, Totals>,
+    costliest_call: u64,
 }
 
 impl Cursor {
@@ -39,11 +42,15 @@ impl Cursor {
             recorded_claim_ids: Vec::new(),
             callers: CallerBook::default(),
             per_caller: BTreeMap::new(),
+            costliest_call: 0,
         }
     }
 
     pub(super) fn absorb(&mut self, row: &LedgerRow) {
         accumulate(&mut self.totals, row);
+        if !is_bookkeeping(&row.tool, &row.status) {
+            self.costliest_call = self.costliest_call.max(row_credits(row));
+        }
         if is_abandoned(&row.tool, &row.status) && !row.args_hash.is_empty() {
             self.recorded_claim_ids.push(row.args_hash.clone());
         }
@@ -51,12 +58,28 @@ impl Cursor {
             accumulate(self.per_caller.entry(caller.clone()).or_default(), row);
             let spend = Spend {
                 ts_unix: row.ts_unix,
-                credits: u64::from(row.credits_actual.unwrap_or(row.credits_estimated)),
+                credits: row_credits(row),
                 calls: row_calls(row),
             };
             self.callers.note(caller, spend, unix_now());
         }
     }
+
+    pub(super) fn chain_use(&self, callers: &[String]) -> ChainUse {
+        let now_unix = unix_now();
+        ChainUse {
+            credits: self.totals.credits,
+            costliest_call: self.costliest_call,
+            days: callers
+                .iter()
+                .map(|caller| (caller.clone(), self.callers.day(caller, now_unix)))
+                .collect(),
+        }
+    }
+}
+
+fn row_credits(row: &LedgerRow) -> u64 {
+    u64::from(row.credits_actual.unwrap_or(row.credits_estimated))
 }
 
 #[derive(Debug)]
@@ -130,7 +153,13 @@ impl ChainState {
     ) -> Result<()> {
         let identity = file_identity(file)?;
         if identity != self.identity {
-            return self.reload(file, path, should_repair, identity);
+            let old = self.identity;
+            let read = (self.cursor.offset, self.cursor.last_hash.clone());
+            self.reload(file, path, should_repair, identity)?;
+            if old.is_some_and(|old| !is_archived(path, old, &read)) {
+                tell_replaced(path, "the ledger file was removed or replaced");
+            }
+            return Ok(());
         }
         self.catch_up(file, path, should_repair)
     }
@@ -159,8 +188,9 @@ impl ChainState {
                 read = self.cursor.offset,
                 "the ledger is shorter than the part this process already read; reading its chain again from the start"
             );
-            let identity = self.identity;
-            return self.reload(file, path, should_repair, identity);
+            self.reload(file, path, should_repair, self.identity)?;
+            tell_replaced(path, "the ledger file is shorter than it was");
+            return Ok(());
         }
         if file_len == self.cursor.offset {
             return Ok(());
@@ -174,8 +204,9 @@ impl ChainState {
                 %error,
                 "the ledger does not continue the part this process already read; reading its chain again from the start"
             );
-            let identity = self.identity;
-            return self.reload(file, path, should_repair, identity);
+            self.reload(file, path, should_repair, self.identity)?;
+            tell_replaced(path, "the ledger file was written anew by something else");
+            return Ok(());
         }
         self.cursor = next;
         Ok(())
@@ -230,6 +261,57 @@ impl ChainState {
                 }),
             ),
         }
+    }
+}
+
+/// Whether a rotation or a repair kept the old file beside the new one, as a link or as a copy of what was read.
+fn is_archived(path: &Path, old: FileId, read: &(u64, String)) -> bool {
+    let (Some(folder), Some(stem)) = (path.parent(), path.file_stem().and_then(OsStr::to_str))
+    else {
+        return false;
+    };
+    let Ok(listing) = std::fs::read_dir(folder) else {
+        return false;
+    };
+    let prefix = format!("{stem}-");
+    listing.flatten().any(|found| {
+        let is_named_so = found
+            .file_name()
+            .to_str()
+            .is_some_and(|name| name.starts_with(&prefix));
+        if !is_named_so {
+            return false;
+        }
+        File::open(found.path()).is_ok_and(|kept| {
+            let is_linked = file_identity(&kept).is_ok_and(|identity| identity == Some(old));
+            is_linked || holds_what_was_read(&kept, read).unwrap_or(false)
+        })
+    })
+}
+
+/// Whether the row that this process read last ends at the same place of this file.
+fn holds_what_was_read(kept: &File, (end, last_hash): &(u64, String)) -> std::io::Result<bool> {
+    // A row ends with its hash, so the last part of the row is enough.
+    const TAIL_BYTES: u64 = 256;
+    let start = end.saturating_sub(TAIL_BYTES);
+    let mut tail = Vec::new();
+    let mut reader = kept;
+    reader.seek(SeekFrom::Start(start))?;
+    reader
+        .take(end.saturating_sub(start))
+        .read_to_end(&mut tail)?;
+    let row_end = format!("\"{last_hash}\"}}\n");
+    Ok(*end == 0 || tail.ends_with(row_end.as_bytes()))
+}
+
+// `ownserp audit remove` also takes the mark of every running server away, and that is no loss.
+fn tell_replaced(path: &Path, what: &str) {
+    let Some(ledger_dir) = path.parent() else {
+        return;
+    };
+    if work_states::has_own_mark(ledger_dir) == Some(true) {
+        let message = format!("{what} while ownserp ran, so what it held before is gone");
+        work_states::note_event(ledger_dir, &Report::new(&LEDGER_REPLACED, ""), &message);
     }
 }
 
@@ -603,6 +685,13 @@ pub(super) fn settle_tail(
         removed = file_len.saturating_sub(cursor.offset),
         "truncated a partial final ledger line before appending"
     );
+    if let Some(ledger_dir) = path.parent() {
+        work_states::note_event(
+            ledger_dir,
+            &Report::new(&LEDGER_ROW_CUT, ""),
+            "the last row of the ledger was only half written when a process stopped, so it was removed",
+        );
+    }
     Ok(())
 }
 
@@ -648,7 +737,7 @@ pub(super) fn accumulate(totals: &mut Totals, row: &LedgerRow) {
     if row.caller.is_some() && is_carried(&row.tool, &row.status) {
         return;
     }
-    let credits = u64::from(row.credits_actual.unwrap_or(row.credits_estimated));
+    let credits = row_credits(row);
     if !is_bookkeeping(&row.tool, &row.status) {
         totals.calls = totals.calls.saturating_add(1);
         if super::CallStatus::is_error_text(&row.status) {
@@ -670,8 +759,9 @@ pub(super) fn accumulate(totals: &mut Totals, row: &LedgerRow) {
     }
 }
 
-pub(super) fn chain_hash(prev: &str, row: &LedgerRow) -> String {
-    let mut payload = format!(
+/// The part of a row that its hash covered in every release.
+pub(super) fn link_payload(prev: &str, row: &LedgerRow) -> String {
+    format!(
         "{prev}\u{1f}{}\u{1f}{}\u{1f}{}\u{1f}{}\u{1f}{}\u{1f}{}\u{1f}{}\u{1f}{}\u{1f}{}\u{1f}{}\u{1f}{}\u{1f}{}\u{1f}{}\u{1f}{}",
         row.seq,
         row.ts_unix,
@@ -688,11 +778,13 @@ pub(super) fn chain_hash(prev: &str, row: &LedgerRow) -> String {
         row.tokens,
         row.tokens_saved,
         row.cache_hit,
-    );
-    if row.v != 0 {
-        payload.push('\u{1f}');
-        payload.push_str(&row.v.to_string());
-    }
+    )
+}
+
+pub(super) fn chain_hash(prev: &str, row: &LedgerRow) -> String {
+    let mut payload = link_payload(prev, row);
+    payload.push('\u{1f}');
+    payload.push_str(&row.v.to_string());
     if let Some(caller) = &row.caller {
         payload.push_str("\u{1f}caller:");
         payload.push_str(caller);
@@ -701,6 +793,10 @@ pub(super) fn chain_hash(prev: &str, row: &LedgerRow) -> String {
         payload.push_str("\u{1f}calls:");
         payload.push_str(&row.carried_calls.to_string());
     }
+    hash_of(&payload)
+}
+
+pub(super) fn hash_of(payload: &str) -> String {
     let mut hasher = Sha256::new();
     hasher.update(payload.as_bytes());
     hex::encode(hasher.finalize())
@@ -713,7 +809,9 @@ mod tests {
 
     use std::path::Path;
 
-    use super::{GENESIS, MAX_LINE_BYTES, WriteFault, append_and_sync, chain_hash};
+    use super::{
+        GENESIS, MAX_LINE_BYTES, WriteFault, append_and_sync, chain_hash, hash_of, link_payload,
+    };
     use crate::ledger::testing::{append_raw, line_of, record, row_with, write_rows};
     use crate::ledger::{Ledger, LedgerRow, LedgerState, verify};
     use crate::scratch_dir::ScratchDir;
@@ -747,9 +845,7 @@ mod tests {
         rewrite_in_place(&path, lines[..2].concat().as_bytes());
         assert_eq!(ledger.totals().expect("totals").calls, 2);
         assert!(
-            ledger
-                .reserve(crate::Credits::new(1), crate::Credits::new(100))
-                .is_ok(),
+            ledger.reserve(crate::Credits::new(1)).is_ok(),
             "the shorter chain reserves"
         );
         assert_eq!(ledger.append(record()).expect("append").seq, 3);
@@ -780,9 +876,7 @@ mod tests {
         );
         rewrite_in_place(&path, text.as_bytes());
         assert!(
-            ledger
-                .reserve(crate::Credits::new(1), crate::Credits::new(100))
-                .is_ok(),
+            ledger.reserve(crate::Credits::new(1)).is_ok(),
             "the rewritten chain reserves"
         );
         let totals = ledger.totals().expect("totals");
@@ -805,7 +899,7 @@ mod tests {
         rewrite_in_place(&path, format!("{}{}", lines[0], lines[2]).as_bytes());
         drop(
             ledger
-                .reserve(crate::Credits::new(1), crate::Credits::new(100))
+                .reserve(crate::Credits::new(1))
                 .expect("paid calls go on"),
         );
         assert_eq!(ledger.totals().expect("totals").credits, 2);
@@ -879,7 +973,7 @@ mod tests {
             hash: String::new(),
         };
         assert_eq!(
-            chain_hash(GENESIS, &row),
+            hash_of(&link_payload(GENESIS, &row)),
             "48d677ada3909643d37e7463954b5efa3e6b07713cb351131b740dc7f1992908",
             "a row from before the version field must keep its hash"
         );

@@ -34,7 +34,7 @@ mod tests {
 
     async fn get(url: &str) -> Response {
         reqwest::Client::builder()
-            .tls_backend_preconfigured(crate::client::tls_client_config().expect("tls"))
+            .tls_backend_preconfigured(crate::outbound::tls_client_config().expect("tls"))
             .no_proxy()
             .build()
             .expect("client")

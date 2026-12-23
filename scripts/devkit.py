@@ -13,7 +13,6 @@ except ModuleNotFoundError:
 import argparse
 import contextlib
 import errno
-import fcntl
 import http.client
 import ipaddress
 import json
@@ -39,6 +38,12 @@ from hashlib import sha256
 from pathlib import Path
 from urllib.parse import parse_qsl, unquote, urlsplit
 
+IS_WINDOWS = sys.platform == "win32"
+if IS_WINDOWS:
+    import msvcrt
+else:
+    import fcntl
+
 # Contract: verbs, exit codes, config keys, result schema
 
 VERBS = ("setup", "doctor", "dev", "verify", "install", "smoke", "rehearse", "release", "publish", "db")
@@ -57,7 +62,10 @@ EXIT_REFUSED = 7
 EXIT_TIMEOUT = 8
 EXIT_INTERRUPTED = 130
 EXIT_TERMINATED = 143
-STOP_SIGNALS = (signal.SIGINT, signal.SIGTERM, signal.SIGHUP, signal.SIGQUIT)
+STOP_SIGNALS = tuple(getattr(signal, name) for name in ("SIGINT", "SIGTERM", "SIGHUP", "SIGQUIT") if hasattr(signal, name))
+# Windows locks bytes against reading too, so the lock sits far behind the text that names the holder.
+WINDOWS_LOCK_PLACE = 1 << 30
+LOCK_TAKEN = PermissionError if IS_WINDOWS else BlockingIOError
 EXIT_NAMES = {
     EXIT_OK: "ok",
     EXIT_FAILURE: "step_failed",
@@ -107,6 +115,7 @@ STEP_KEYS = {
     "ready_url": str,
     "ready_status": int,
 }
+NAME_OR_LIST_KEYS = ("database_env",)
 VERB_ONLY_KEYS = {"check": ("setup",), "exclusive": ("verify",), "paths": ("verify",), "critical": ("dev",)}
 REMOVED_STEP_KEYS = {"dry_run_flag": "delete the dry_run_flag line: --dry-run now executes nothing, so make a preview command its own manual step"}
 STEP_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]*")
@@ -595,10 +604,11 @@ def folder_links(root, patterns):
 def state_directory(root):
     path = git(root, "rev-parse", "--git-path", "devkit")
     if path is None:
-        base = Path(tempfile.gettempdir()) / f"devkit-{os.getuid()}"
+        user = 0 if IS_WINDOWS else os.getuid()
+        base = Path(tempfile.gettempdir()) / f"devkit-{user}"
         base.mkdir(parents=True, exist_ok=True, mode=0o700)
         found = base.lstat()
-        if not stat.S_ISDIR(found.st_mode) or found.st_uid != os.getuid():
+        if not stat.S_ISDIR(found.st_mode) or found.st_uid != user:
             raise Stop(EXIT_REFUSED, f"{base} is a link or belongs to another user", "remove it, or set TMPDIR to a private folder, then run this again")
         directory = base / sha256(str(root).encode()).hexdigest()[:16]
     else:
@@ -631,18 +641,38 @@ def result_directory(base, chain):
     return base
 
 
-def try_lock(handle, kind):
+def windows_lock(handle, mode):
+    before = os.lseek(handle.fileno(), 0, os.SEEK_CUR)
+    os.lseek(handle.fileno(), WINDOWS_LOCK_PLACE, os.SEEK_SET)
     try:
-        fcntl.flock(handle, kind | fcntl.LOCK_NB)
-    except BlockingIOError:
+        msvcrt.locking(handle.fileno(), mode, 1)
+    finally:
+        os.lseek(handle.fileno(), before, os.SEEK_SET)
+
+
+def try_lock(handle, is_shared=False):
+    try:
+        if IS_WINDOWS:
+            windows_lock(handle, msvcrt.LK_NBLCK)
+        else:
+            fcntl.flock(handle, (fcntl.LOCK_SH if is_shared else fcntl.LOCK_EX) | fcntl.LOCK_NB)
+    except LOCK_TAKEN:
         return False
     return True
+
+
+def unlock(handle):
+    if IS_WINDOWS:
+        windows_lock(handle, msvcrt.LK_UNLCK)
 
 
 def lock_is_held(path):
     try:
         with open(path, encoding="utf-8") as handle:
-            return not try_lock(handle, fcntl.LOCK_SH)
+            is_free = try_lock(handle, is_shared=True)
+            if is_free:
+                unlock(handle)
+            return not is_free
     except FileNotFoundError:
         return False
 
@@ -654,7 +684,7 @@ def lock(state, name, verb=""):
     path = directory / "lock"
     with open(path, "a+", encoding="utf-8") as handle:
         deadline = time.monotonic() + LOCK_WAIT
-        while not try_lock(handle, fcntl.LOCK_EX):
+        while not try_lock(handle):
             if time.monotonic() >= deadline:
                 holder = read_saved(path)
                 raise Stop(EXIT_REFUSED, f"another run holds the {name} lock: {holder.get('verb') or 'unknown'} (PID {holder.get('pid', 'unknown')})", "wait for that run to finish, then run this again")
@@ -664,7 +694,10 @@ def lock(state, name, verb=""):
         handle.truncate()
         handle.write(json.dumps({"pid": os.getpid(), "verb": verb or name, "token": token}))
         handle.flush()
-        yield token
+        try:
+            yield token
+        finally:
+            unlock(handle)
 
 
 def parent_lock_token(base):
@@ -680,6 +713,9 @@ def process_fields(pid):
 
 
 def process_alive(pid):
+    if IS_WINDOWS:
+        # Signal 0 is Ctrl-C on Windows, so there the lock alone says whether a run still goes on.
+        return True
     try:
         os.kill(pid, 0)
     except ProcessLookupError:
@@ -794,6 +830,11 @@ def ready_port(step):
     return urlsplit(step["ready_url"]).port or 80 if "ready_url" in step else step.get("ready_port")
 
 
+def database_names(step):
+    named = step.get("database_env", [])
+    return [named] if isinstance(named, str) else named
+
+
 def validate_step(verb, step):
     label = f"[[{verb}]] {step.get('name', '(unnamed)')}"
     for key, value in step.items():
@@ -801,8 +842,9 @@ def validate_step(verb, step):
             raise Stop(EXIT_CONFIG, f"{label} has a removed key: {key}", REMOVED_STEP_KEYS[key])
         if key not in STEP_KEYS:
             raise Stop(EXIT_CONFIG, f"{label} has an unknown key: {key}", f"allowed keys: {', '.join(sorted(STEP_KEYS))}")
-        if type(value) is not STEP_KEYS[key]:
-            raise Stop(EXIT_CONFIG, f"{label} key {key} must be a {STEP_KEYS[key].__name__}")
+        kinds = (STEP_KEYS[key], list) if key in NAME_OR_LIST_KEYS else (STEP_KEYS[key],)
+        if type(value) not in kinds:
+            raise Stop(EXIT_CONFIG, f"{label} key {key} must be a {' or a '.join(kind.__name__ for kind in kinds)}")
         if verb not in VERB_ONLY_KEYS.get(key, VERBS):
             raise Stop(EXIT_CONFIG, f"{label} has {key}, which belongs on a {' or '.join(VERB_ONLY_KEYS[key])} step")
     if not step.get("name") or not step.get("run"):
@@ -861,9 +903,10 @@ def validate_guards(verb, step, label):
             raise Stop(EXIT_CONFIG, f"{label} has a count, but a dev or background step never ends with a result")
     if "min_count" in step and "count" not in step:
         raise Stop(EXIT_CONFIG, f"{label} has min_count without count")
-    if "database_env" in step and not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", step["database_env"]):
-        raise Stop(EXIT_CONFIG, f"{label} database_env must be the name of one variable", 'for example database_env = "DATABASE_URL"')
-    if "env_file" in step and ("database_env" not in step or not step["env_file"]):
+    names = database_names(step)
+    if not all(isinstance(name, str) and re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", name) for name in names) or len(set(names)) != len(names):
+        raise Stop(EXIT_CONFIG, f"{label} database_env must be the name of one variable, or a list of different names", 'for example database_env = "DATABASE_URL", or database_env = ["DATABASE_URL", "TEST_DATABASE_URL"]; a step that uses no database says database_env = []')
+    if "env_file" in step and (not names or not step["env_file"]):
         raise Stop(EXIT_CONFIG, f"{label} env_file is the file that holds database_env, so it needs both")
     if "artifacts" in step:
         if step.get("effect") != "remote":
@@ -1619,35 +1662,45 @@ def database_places(value, environment):
 
 
 def database_refusal(root, config, step, environment):
-    name = step["database_env"]
-    value = environment.get(name)
-    source = "the environment"
-    if value is None and "env_file" in step:
-        source = step["env_file"]
-        try:
-            value = env_file_value(root / source, name)
-        except FileNotFoundError:
-            return Stop(EXIT_REFUSED, f"{name} is not set, and {source} does not exist", "create the env file, or set the variable, then run this again"), None
-        except (OSError, UnicodeDecodeError):
-            return Stop(EXIT_REFUSED, f"{name} is not set, and {source} could not be read", "fix the file or its permissions, then run this again"), None
-        except ValueError:
-            return Stop(EXIT_REFUSED, f"{name} in {source} cannot be read safely", f"write {name} once, as one plain or single-quoted value with no $ reference"), None
-    if not value:
-        return Stop(EXIT_REFUSED, f"{name} is not set, so the database of this step is unknown", "set it in the environment, or name the file that holds it with env_file on the step"), None
-    learn_secrets({name: value})
+    names, found, missing_file = database_names(step), {}, ""
+    for name in names:
+        value, source = environment.get(name), "the environment"
+        if value is None and "env_file" in step:
+            source = step["env_file"]
+            try:
+                value = env_file_value(root / source, name)
+            except FileNotFoundError:
+                missing_file = source
+            except (OSError, UnicodeDecodeError):
+                return Stop(EXIT_REFUSED, f"{name} is not set, and {source} could not be read", "fix the file or its permissions, then run this again"), None
+            except ValueError:
+                return Stop(EXIT_REFUSED, f"{name} in {source} cannot be read safely", f"write {name} once, as one plain or single-quoted value with no $ reference"), None
+        if value:
+            learn_secrets({name: value})
+            found[name] = value, source
+    unset = f"{' and '.join(names)} {'is' if len(names) == 1 else 'are'} not set"
+    if not found and missing_file:
+        return Stop(EXIT_REFUSED, f"{unset}, and {missing_file} does not exist", "create the env file, or set the variable, then run this again"), None
+    if not found:
+        return Stop(EXIT_REFUSED, f"{unset}, so the database of this step is unknown", "set it in the environment, or name the file that holds it with env_file on the step"), None
+    refusals = (address_refusal(config, name, source, value, environment) for name, (value, source) in found.items())
+    return next(filter(None, refusals), None), {name: value for name, (value, _) in found.items()}
+
+
+def address_refusal(config, name, source, value, environment):
     try:
         places = database_places(value, environment)
     except ValueError:
-        return Stop(EXIT_REFUSED, f"{name} from {source} is not a database address this guard can read", "use one plain URL with a single loopback host"), None
+        return Stop(EXIT_REFUSED, f"{name} from {source} is not a database address this guard can read", "use one plain URL with a single loopback host")
     if places is None:
-        return None, value
+        return None
     hosts, ports = places
     if not all(host.startswith("/") or is_loopback(host) for host in hosts):
-        return Stop(EXIT_REFUSED, f"{name} from {source} does not point at this machine", 'point it at the local database; a step for a database elsewhere is effect = "remote" with no database_env', who="owner"), None
+        return Stop(EXIT_REFUSED, f"{name} from {source} does not point at this machine", 'point it at the local database; a step for a database elsewhere is effect = "remote" with no database_env', who="owner")
     services = config.get("service", [])
     if not all(any(service["port"] == port and same_host(host, service.get("host", "127.0.0.1")) for service in services) for host in hosts for port in ports):
-        return Stop(EXIT_REFUSED, f"{name} from {source} points at a host and port that no [[service]] declares", "add the local database as a [[service]] in scripts/devkit.toml, or fix the variable"), None
-    return None, value
+        return Stop(EXIT_REFUSED, f"{name} from {source} points at a host and port that no [[service]] declares", "add the local database as a [[service]] in scripts/devkit.toml, or fix the variable")
+    return None
 
 
 # Machine: ports, services, tools, and env keys
@@ -1893,6 +1946,8 @@ class LogWriter(threading.Thread):
             line = cleaner.clean(raw.decode("utf-8", "replace"))
             if self.echo:
                 put(sys.stderr, f"[{self.echo}] {line}\n")
+            elif line.startswith("[PLAN] "):
+                explain(line.removeprefix("[PLAN] "), 4)
             try:
                 if self.limit and size > self.limit:
                     self.handle.seek(0)
@@ -2200,11 +2255,11 @@ class Run:
             problem = service_problem(service) if service["name"] in step.get("services", []) else ""
             if problem:
                 return Stop(EXIT_SERVICE_DOWN, f"service {service['name']}: {problem}", service.get("hint", "start the service, then run this again"))
-        if "database_env" in step:
-            refused, value = database_refusal(self.root, self.config, step, self.environment(step))
+        if database_names(step):
+            refused, values = database_refusal(self.root, self.config, step, self.environment(step))
             if refused:
                 return refused
-            self.databases[step["name"]] = {step["database_env"]: value}
+            self.databases[step["name"]] = values
         return None
 
     def artifact_refusal(self, step):
@@ -2797,14 +2852,18 @@ class Run:
             return None
         return {**(verify_facts(self.root, self.config) if self.verb == "verify" else tree_facts(self.root)), "manual": manual}
 
+    def is_partial(self):
+        configured = {step["name"] for step in self.config.get(self.verb, []) if not step.get("manual")}
+        only_manual = bool(self.options.steps) and not configured
+        return bool(self.options.changed or self.options.skip or only_manual or not configured <= {item["name"] for item in self.steps})
+
     def why_not_full(self):
-        configured = [step for step in self.config.get(self.verb, []) if not step.get("manual")]
         done = {item["name"] for item in self.steps if item["status"] in DONE_STATUSES}
         if self.options.changed:
             return "--changed checks only the part that changed"
         if self.options.args and any(step.get("pass_args") for step in self.config.get(self.verb, [])):
             return "words after -- changed a command"
-        if self.options.skip or not {step["name"] for step in configured} <= {item["name"] for item in self.steps}:
+        if self.is_partial():
             return "only some steps ran"
         return "" if len(done) == len(self.steps) else "not every step passed, or an optional step was skipped"
 
@@ -2946,8 +3005,8 @@ class Run:
             done = {item["name"] for item in self.steps if item["status"] == "passed"}
             return [*self.resumes, *(action(None, f"{name} {'already did its remote work' if name in done else 'may have done part of its remote work: read its log'}, and check the remote before anything else", "owner") for name in self.sent())]
         actions = [*self.hints, *self.resumes, *([] if self.options.dry_run else self.rerun_action())]
-        if self.code == EXIT_OK and not self.options.dry_run and self.verb in FOLLOWING:
-            later = [verb for verb in FOLLOWING[FOLLOWING.index(self.verb) + 1:] if verb != "doctor" and self.config.get(verb)]
+        if self.code == EXIT_OK and not self.options.dry_run and self.verb in FOLLOWING and not self.is_partial():
+            later = [verb for verb in FOLLOWING[FOLLOWING.index(self.verb) + 1:] if verb != "doctor" and any(not step.get("manual") for step in self.config.get(verb, []))]
             actions += [action(f"scripts/{verb}.sh", f"the next script after {self.verb}") for verb in later[:1]]
         return [entry for index, entry in enumerate(actions) if entry not in actions[:index]]
 
@@ -3121,6 +3180,8 @@ def dispatch(root, options, started):
     if options.last:
         show_last(root, options)
         return EXIT_OK
+    if IS_WINDOWS and config.get(options.verb) and not options.dry_run:
+        raise Stop(EXIT_REFUSED, "steps do not run on Windows itself, because the publish guard and the stop of everything a step started need Linux or macOS", "open the project in WSL and run this script there; --list, --dry-run, --last, and a doctor without steps of its own work on Windows too", who="owner")
     run = Run(root, config, options.verb, options, started)
     try:
         if options.dry_run:
@@ -3155,7 +3216,7 @@ def main(argv=None, root=None):
     started = datetime.now().astimezone()
     Held.count = Held.signum = 0
     learn_secrets(os.environ)
-    caught = [number for number in STOP_SIGNALS if number != signal.SIGHUP or signal.getsignal(number) is not signal.SIG_IGN]
+    caught = [number for number in STOP_SIGNALS if number != getattr(signal, "SIGHUP", None) or signal.getsignal(number) is not signal.SIG_IGN]
     previous = {number: signal.signal(number, on_signal) for number in caught}
     options = argparse.Namespace(verb=arguments[0] if arguments and arguments[0] in VERBS else "", json="--json" in arguments)
     try:

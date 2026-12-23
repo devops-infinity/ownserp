@@ -63,12 +63,8 @@ fn two_wide_head(output_weights: Vec<f32>) -> Result<ScoringHead> {
     )
 }
 
-fn test_client() -> reqwest::Client {
-    reqwest::Client::builder()
-        .tls_backend_preconfigured(crate::client::tls_client_config().expect("tls"))
-        .no_proxy()
-        .build()
-        .expect("client")
+fn test_client() -> crate::outbound::Outbound {
+    files::download_client(files::DOWNLOAD_SILENCE).expect("client")
 }
 
 #[test]
@@ -604,13 +600,33 @@ fn a_download_whose_runtime_stopped_is_unfinished_and_leaves_the_lock_free() {
     drop(_entered);
     short_command.shutdown_timeout(Duration::from_millis(500));
     assert!(passage_model_download_is_unfinished());
-    assert_eq!(
+    assert!(matches!(
         passage_model_download(&directory),
-        PassageModelDownload::Idle
+        PassageModelDownload::Interrupted { .. }
+    ));
+    let session = crate::work_states::Sessions::default();
+    let told = |ledger_dir: &Path| -> Vec<String> {
+        install::note_download_state(&directory, ledger_dir);
+        session
+            .take_news(ledger_dir, None, &|_| true)
+            .into_iter()
+            .map(|note| note.message)
+            .collect()
+    };
+    let interrupted = told(&scratch);
+    assert_eq!(interrupted.len(), 1, "{interrupted:?}");
+    assert!(
+        interrupted[0].contains("the download of the passage model fails"),
+        "{interrupted:?}"
     );
     let finished = server_runtime
         .block_on(async { install_source(&server)()?.sync(&directory, |_| {}).await });
     assert_eq!(finished.expect("the next process finishes it").len(), 1);
+    let recovered = told(&scratch);
+    assert!(
+        recovered[0].contains("the download of the passage model works again since"),
+        "{recovered:?}"
+    );
 }
 
 #[tokio::test]

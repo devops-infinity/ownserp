@@ -6,10 +6,13 @@
 
 mod common;
 
+use std::collections::BTreeSet;
+
 use ownserp_core::{
-    ERROR_CODES, OwnserpHandler, SKILL_NAME, SKILL_URI, SPECS, read_skill_resource, skill_markdown,
-    skill_resources,
+    ERROR_CODES, OwnserpHandler, PROBLEM_CODES, Problem, SKILL_NAME, SKILL_URI, SPECS,
+    read_skill_resource, skill_markdown, skill_resources,
 };
+use serde_json::Value;
 
 fn frontmatter() -> &'static str {
     let rest = skill_markdown()
@@ -65,7 +68,6 @@ const CODES_THAT_NEED_MORE_THAN_THEIR_REMEDY: &[&str] = &[
     "ownserp.upstream_failed",
     "ownserp.deadline_exceeded",
     "ownserp.cancelled",
-    "ownserp.budget_refused",
     "ownserp.auth_missing",
     "ownserp.auth_failed",
     "ownserp.unauthorized",
@@ -109,6 +111,113 @@ fn the_skill_names_only_error_codes_the_server_can_return() {
         assert!(
             ERROR_CODES.contains(&code),
             "{code} is not a code the server returns"
+        );
+    }
+}
+
+const WORDS_OF_ANSWERS_AND_PROTOCOLS: [&str; 7] = [
+    "structuredContent",
+    "mcp__ownserp__search",
+    "afterSecs",
+    "mayBeBilled",
+    "creditsAtRisk",
+    "all",
+    "@lat,lng,zoomz",
+];
+
+fn collect_words(schema: &Value, words: &mut BTreeSet<String>) {
+    match schema {
+        Value::Object(members) => {
+            for (name, member) in members {
+                match (name.as_str(), member) {
+                    ("properties", Value::Object(properties)) => {
+                        words.extend(properties.keys().cloned());
+                    }
+                    ("enum", Value::Array(values)) => {
+                        words.extend(values.iter().filter_map(Value::as_str).map(str::to_owned));
+                    }
+                    ("const", Value::String(value)) => {
+                        words.insert(value.clone());
+                    }
+                    _ => {}
+                }
+                collect_words(member, words);
+            }
+        }
+        Value::Array(items) => {
+            for item in items {
+                collect_words(item, words);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn note_codes() -> impl Iterator<Item = &'static str> {
+    let source = include_str!("../src/response.rs");
+    let registry = source
+        .split_once("pub(crate) mod note {")
+        .and_then(|(_, rest)| rest.split_once("\n}"))
+        .expect("the note registry")
+        .0;
+    registry.split('"').skip(1).step_by(2)
+}
+
+#[test]
+fn every_tool_argument_and_code_that_the_skill_names_exists() {
+    let scratch = common::ScratchDir::new("skill-words");
+    let handler = OwnserpHandler::new(common::settings(&scratch)).expect("handler");
+    let mut known: BTreeSet<String> = WORDS_OF_ANSWERS_AND_PROTOCOLS
+        .into_iter()
+        .chain(SPECS.iter().map(|spec| spec.name))
+        .chain(ERROR_CODES.iter().copied())
+        .chain(PROBLEM_CODES.iter().copied())
+        .chain(note_codes())
+        .map(str::to_owned)
+        .collect();
+    for tool in handler.tools().iter() {
+        collect_words(&serde_json::to_value(tool).expect("json"), &mut known);
+    }
+    let problem = schemars::schema_for!(Problem);
+    collect_words(problem.as_value(), &mut known);
+    let search = handler.tools();
+    let search = search
+        .iter()
+        .find(|tool| tool.name == "search")
+        .expect("search");
+    let (_, body) = skill_markdown().split_once("\n---\n").expect("the body");
+    for word in body.split('`').skip(1).step_by(2) {
+        if word.starts_with('{') {
+            let example: Value = serde_json::from_str(word).expect("an example is JSON");
+            for name in example.as_object().expect("arguments").keys() {
+                let is_argument = search.input_schema["properties"].get(name).is_some();
+                assert!(is_argument, "search takes no {name}");
+            }
+        } else if !word.contains([' ', '/']) {
+            assert!(known.contains(word), "{word} does not exist");
+        }
+    }
+}
+
+#[test]
+fn the_skill_says_how_to_act_on_every_kind_of_problem() {
+    let text = skill_markdown();
+    for word in [
+        "problems",
+        "agent",
+        "operator",
+        "tool_itself",
+        "developer",
+        "data_lost",
+        "damaged",
+        "unknown_form",
+        "page_blocked",
+        "call.finished_late",
+        "program.replaced",
+    ] {
+        assert!(
+            text.contains(&format!("`{word}`")),
+            "the skill does not say what to do on {word}"
         );
     }
 }

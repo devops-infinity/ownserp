@@ -31,7 +31,46 @@ pub(crate) fn draw(page: &mut Page, tool: &str, arguments: &Map<String, Value>, 
         "batch" => draw_batch(page, body),
         _ => draw_results(page, tool, arguments, body),
     }
-    draw_notes(page, body);
+    draw_problems(page, body);
+    draw_messages(page, "Notes", entries_at(body, "notes"));
+}
+
+/// Draws what ownserp says about itself: the open problems in full, and one line for those that are over.
+pub(crate) fn draw_problems(page: &mut Page, body: &Value) {
+    let problems = entries_at(body, "problems");
+    if problems.is_empty() {
+        return;
+    }
+    page.heading("Problems of ownserp");
+    let mut over_count = 0usize;
+    for problem in problems {
+        let level = text_at(problem, "level").unwrap_or_default();
+        if problem.get("isOpen").and_then(Value::as_bool) == Some(false) && level != "recovered" {
+            over_count = over_count.saturating_add(1);
+            continue;
+        }
+        let part = |key: &str| text_at(problem, key).unwrap_or_default();
+        indented(
+            page,
+            2,
+            &as_sentence(&format!("{level}: {} ({})", part("message"), part("code"))),
+        );
+        for (label, key) in [("Effect", "effect"), ("Fix", "remedy")] {
+            if let Some(words) = text_at(problem, key) {
+                indented(page, 4, &as_sentence(&format!("{label}: {words}")));
+            }
+        }
+    }
+    if over_count > 0 {
+        indented(
+            page,
+            2,
+            &format!(
+                "{} over; --json shows them.",
+                counted(over_count, "problem is", "problems are")
+            ),
+        );
+    }
 }
 
 /// The error body of a tool call as the shared error shape.
@@ -104,8 +143,10 @@ fn cost_text(body: &Value) -> String {
         return "0 credits, from memory".to_owned();
     }
     let usd = body.pointer("/cost/usd").and_then(Value::as_f64);
+    let is_estimate = body.pointer("/cost/isEstimate").and_then(Value::as_bool) == Some(true);
     format!(
-        "{}{}",
+        "{}{}{}",
+        if is_estimate { "an estimated " } else { "" },
         plural(number_at(body, "/cost/credits"), "credit"),
         dollars(usd)
     )
@@ -138,13 +179,12 @@ fn draw_item(page: &mut Page, label: &str, title: &str, address: Option<&str>, d
     }
 }
 
-fn draw_notes(page: &mut Page, body: &Value) {
-    let notes = entries_at(body, "notes");
-    if notes.is_empty() {
+fn draw_messages(page: &mut Page, heading: &str, messages: &[Value]) {
+    if messages.is_empty() {
         return;
     }
-    page.heading("Notes");
-    for note in notes {
+    page.heading(heading);
+    for note in messages {
         let message = as_sentence(&text_at(note, "message").unwrap_or_default());
         indented(page, 2, &message);
         if let Some(step) = text_at(note, "nextStep") {
@@ -346,6 +386,9 @@ fn draw_batch(page: &mut Page, body: &Value) {
         let query = text_at(entry, "query").unwrap_or_else(|| "a query without words".to_owned());
         let results = entries_at(entry, "results");
         page.heading(&query);
+        if entry.get("cacheHit").and_then(Value::as_bool) == Some(true) {
+            indented(page, 2, "0 credits, from memory");
+        }
         if let Some(error) = text_at(entry, "error") {
             page.table(2, &[], &[vec!["failed:".to_owned(), error]]);
         } else if results.is_empty() {
@@ -547,6 +590,15 @@ fn draw_status(page: &mut Page, body: &Value) {
     page.record(&[("", rows)]);
 }
 
+fn number_row(entry: &Value) -> Row {
+    let part = |key: &str| text_at(entry, key).unwrap_or_default();
+    let used = text_at(entry, "used").unwrap_or_else(|| "unknown".to_owned());
+    Row::new(
+        &part("name"),
+        &format!("{}, used {used} ({})", part("number"), part("counts")),
+    )
+}
+
 fn draw_usage(page: &mut Page, body: &Value) {
     let count = |key: &str| text_at(body, key).unwrap_or_else(|| "0".to_owned());
     let spent = format!(
@@ -555,9 +607,7 @@ fn draw_usage(page: &mut Page, body: &Value) {
         dollars(body.get("usd").and_then(Value::as_f64))
     );
     let mut money = vec![Row::new("Spent", &spent)];
-    let limit = text_at(body, "budgetCredits").unwrap_or_else(|| "not set".to_owned());
-    money.push(Row::new("Budget", &limit));
-    money.extend(text_at(body, "budgetRemaining").map(|left| Row::new("Budget left", &left)));
+    money.extend(entries_at(body, "referenceNumbers").iter().map(number_row));
     money.extend(text_at(body, "liveBalance").map(|left| Row::new("Account balance", &left)));
     money.extend(
         text_at(body, "liveBalanceError").map(|reason| Row::new("Account balance", &reason)),
@@ -739,7 +789,15 @@ mod tests {
             "tokensSaved": 900, "cacheHits": 2,
             "perTool": [{"tool": "search", "calls": 10, "credits": 10, "tokens": 4000, "cacheHits": 2}],
             "budgetCredits": 100, "budgetRemaining": 86,
-            "ledger": {"healthy": true, "queued": 0, "lost": 0, "lostCredits": 0, "creditsStale": false}
+            "referenceNumbers": [{"name": "session_budget_credits", "number": 100, "used": 14, "counts": "credits all callers spent in this ledger chain"}],
+            "ledger": {"healthy": true, "queued": 0, "lost": 0, "lostCredits": 0, "creditsStale": false},
+            "problems": [{
+                "code": "api_key.refused", "level": "failed", "area": "API key", "isOpen": true, "count": 1,
+                "firstAt": "2026-12-23T07:00:00Z", "lastAt": "2026-12-23T07:00:00Z", "whoCanFix": "operator", "version": "7.0.1",
+                "message": "the Serper API key fails: Serper refused it with status 401",
+                "effect": "every paid call fails, and nothing is billed",
+                "remedy": "store a valid key with ownserp config set-api-key; the next call uses it"
+            }]
         });
         let status = json!({"status": "ok", "info": {"region": "us"}, "cost": {"credits": 0}});
         let batch = json!({

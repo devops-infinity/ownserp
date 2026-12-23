@@ -1,7 +1,7 @@
 use anyhow::Context;
-use ownserp_core::{Settings, serve_http, serve_stdio};
+use ownserp_core::{Error, Overrides, Settings, StartFault, serve_http, serve_stdio};
 
-use crate::cli::ServeArgs;
+use crate::cli::{ServeArgs, UnknownWords};
 use crate::exit::{self, CommandExit};
 use crate::output::{core_problem, tell};
 use crate::runtime;
@@ -29,9 +29,60 @@ fn draw_refusals(page: &mut Page, problems: Vec<Problem>) {
     }
 }
 
-pub(crate) fn run(args: ServeArgs) -> anyhow::Result<()> {
+/// Loads the settings again for a stdio server, and fails until all that its paid tools need is known.
+fn stdio_settings(
+    overrides: &Overrides,
+    unknown_words: &[String],
+) -> ownserp_core::Result<Settings> {
+    match Settings::load_for_stdio(overrides.clone())? {
+        (settings, None) => Ok(settings.with_ignored_words(unknown_words.to_vec())),
+        (_, Some(error)) => Err(error),
+    }
+}
+
+/// The settings to start with. A stdio server that a client started also starts with a fault, and tells it.
+fn settings_to_start(
+    overrides: Overrides,
+    unknown_words: Vec<String>,
+    has_client: bool,
+) -> anyhow::Result<(Settings, Option<StartFault>)> {
+    let refused = match Settings::load(overrides.clone()) {
+        Ok(settings) => return Ok((settings.with_ignored_words(unknown_words), None)),
+        Err(error) => error,
+    };
+    if !has_client || overrides.http == Some(true) {
+        return Err(refused).context("resolving settings");
+    }
+    let (settings, fault) = Settings::load_for_stdio(overrides.clone())?;
+    // A server for other machines never starts on guessed access rules.
+    if settings.http() {
+        return Err(refused).context("resolving settings");
+    }
+    tracing::error!(error = %refused, "the settings have a fault; the server starts and tells its client");
+    let settings = settings.with_ignored_words(unknown_words.clone());
+    let fault = fault
+        .map(|error| StartFault::new(error, move || stdio_settings(&overrides, &unknown_words)));
+    Ok((settings, fault))
+}
+
+/// A fault that lasts until the client starts the server with a corrected command.
+fn fault_of_the_command(misspelled: String) -> StartFault {
+    let fault = move || Error::Config(misspelled.clone());
+    StartFault::new(fault(), move || Err(fault()))
+}
+
+pub(crate) fn run(mut args: ServeArgs) -> anyhow::Result<()> {
     let is_bind_given = args.bind.is_some();
-    let settings = Settings::load(args.into_overrides()).context("resolving settings")?;
+    let UnknownWords { names, misspelled } = std::mem::take(&mut args.unknown_words);
+    ownserp_core::watch_program_file(crate::build_info::version_line());
+    let named = names.join(", ");
+    let (settings, fault) = settings_to_start(args.into_overrides(), names, runtime::has_client())?;
+    let fault = misspelled.map(fault_of_the_command).or(fault);
+    if settings.http() && !named.is_empty() {
+        return Err(CommandExit::usage(format!(
+            "serve does not know {named}; remove it, because an HTTP server starts only with a command line that it understands whole"
+        )));
+    }
     refused_start(&settings)?;
     let http = settings.http();
     if bind_is_ignored(is_bind_given, http) {
@@ -39,7 +90,7 @@ pub(crate) fn run(args: ServeArgs) -> anyhow::Result<()> {
             "--bind is ignored because the transport is stdio; pass --http to serve Streamable HTTP"
         );
     }
-    crate::skill::auto_install_on_serve();
+    crate::skill::auto_install_on_serve(settings.ledger_dir());
     if let Ok(directory) = ownserp_core::passage_model_directory() {
         ownserp_core::remove_stale_passage_model_downloads(&directory);
     }
@@ -49,10 +100,11 @@ pub(crate) fn run(args: ServeArgs) -> anyhow::Result<()> {
         runtime::current_thread()?
     };
     runtime::block_on_and_stop(runtime, async move {
+        ownserp_core::resume_passage_model_download(settings.ledger_dir());
         if http {
             serve_http(settings).await?;
         } else {
-            serve_stdio(settings).await?;
+            serve_stdio(settings, fault).await?;
         }
         Ok(())
     })

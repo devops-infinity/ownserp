@@ -231,6 +231,7 @@ pub(crate) fn search_body(
         body.insert("page".to_owned(), json!(page));
     }
     let tbs = match fields.tbs {
+        _ if endpoint == Endpoint::Autocomplete => None,
         Some(filter) => Some(filter),
         None if endpoint.accepts_freshness() && !fields.shaping.has_dates() => default_freshness,
         None => None,

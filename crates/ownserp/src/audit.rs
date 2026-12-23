@@ -16,8 +16,7 @@ use crate::ui::{Check, Page, Problem, Report, Row, Section, Status};
 
 const REWRITE_NOTE: &str = "each running ownserp process that holds credits writes its claim again at its next heartbeat, within 60 seconds";
 const NOTHING_REMOVED: &str = "nothing was removed; pass --yes to remove the files listed above";
-const FRESH_BUDGET: &str =
-    "The session budget counts per ledger chain, so the fresh chain starts the budget at zero.";
+const FRESH_COUNT: &str = "Counted per ledger chain, so the fresh chain starts the count at zero.";
 
 pub(crate) fn run(args: AuditArgs) -> anyhow::Result<()> {
     match args.action {
@@ -141,7 +140,7 @@ impl Rotation {
                 vec![
                     Row::path("File", &self.ledger),
                     Row::new("Rows", &rows),
-                    Row::new("Budget", FRESH_BUDGET),
+                    Row::new("Credits", FRESH_COUNT),
                 ],
             );
             return;
@@ -151,7 +150,7 @@ impl Rotation {
             vec![
                 Row::path("File", archive),
                 Row::new("Rows", &rows),
-                Row::new("Budget", FRESH_BUDGET),
+                Row::new("Credits", FRESH_COUNT),
                 Row::new("Next", &next_write_message(&self.ledger)),
             ],
         );
@@ -730,12 +729,12 @@ mod tests {
     }
 
     #[test]
-    fn the_rotation_message_names_the_next_write_the_restart_and_the_budget() {
+    fn the_rotation_message_names_the_next_write_the_restart_and_the_credit_count() {
         let message = next_write_message(std::path::Path::new("/tmp/calls.jsonl"));
         assert!(message.contains("next write"));
         assert!(!message.contains("next start"));
         assert!(message.contains("Windows it needs a restart"), "{message}");
-        assert!(FRESH_BUDGET.contains("starts the budget at zero"));
+        assert!(FRESH_COUNT.contains("starts the count at zero"));
     }
 
     #[test]
@@ -937,7 +936,7 @@ mod tests {
         std::fs::write(
             &board,
             format!(
-                "{{\"owner\":\"live\",\"credits\":4,\"ts_unix_ms\":{now}}}\n{{\"owner\":\"killed\",\"credits\":6,\"ts_unix_ms\":{expired}}}\n"
+                "{{\"v\":1,\"owner\":\"live\",\"credits\":4,\"ts_unix_ms\":{now}}}\n{{\"v\":1,\"owner\":\"killed\",\"credits\":6,\"ts_unix_ms\":{expired}}}\n"
             ),
         )
         .expect("plant claims");
@@ -976,7 +975,7 @@ mod tests {
     }
 
     #[test]
-    fn a_rotation_preview_changes_nothing_and_names_the_budget() {
+    fn a_rotation_preview_changes_nothing_and_names_the_credit_count() {
         let dir = scratch_folder("audit", "rotate-preview");
         let path = dir.join("calls.jsonl");
         assert_eq!(
@@ -1139,7 +1138,7 @@ mod tests {
         std::fs::write(
             dir.join("calls.reservations.jsonl"),
             format!(
-                "{{\"owner\":\"killed\",\"credits\":6,\"ts_unix_ms\":{}}}\n",
+                "{{\"v\":1,\"owner\":\"killed\",\"credits\":6,\"ts_unix_ms\":{}}}\n",
                 now - 700_000
             ),
         )

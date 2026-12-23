@@ -101,7 +101,8 @@ expression: body
     "credits": 1,
     "usd": 0.001,
     "sessionCredits": 1,
-    "sessionUsd": 0.001
+    "sessionUsd": 0.001,
+    "isEstimate": true
   },
   "truncated": true,
   "notes": [
@@ -111,9 +112,20 @@ expression: body
       "nextStep": "use fields=full to see them whole"
     },
     {
+      "code": "cost_estimated",
+      "level": "reduced",
+      "message": "Serper did not report the whole cost, so 1 credit is an estimate, and the real cost can differ",
+      "nextStep": "usage counts the estimate; compare the live balance before and after when the exact cost matters"
+    },
+    {
       "code": "next_page",
       "message": "the page holds 8 of the 10 results asked for, as when an answer box takes a slot, so more may follow",
       "nextStep": "call search again with the same arguments and page 2 for the next results; it costs 1 credit"
+    },
+    {
+      "code": "default_window",
+      "message": "the search kept to the default date window tbs qdr:y",
+      "nextStep": "call search again with tbs all to search every date; it costs 1 credit"
     }
   ]
 }

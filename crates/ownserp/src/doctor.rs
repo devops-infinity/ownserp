@@ -12,12 +12,14 @@ use ownserp_core::{
 use crate::audit::{ledger_flag, scoped};
 use crate::cli::DoctorArgs;
 use crate::exit::{self, CommandExit};
-use crate::output::{finish_after_print, plural, print, problem_from, removed_variables_warning};
+use crate::output::{
+    as_sentence, commands_in, finish_after_print, plural, print, problem_from,
+    removed_variables_warning,
+};
 use crate::runtime;
 use crate::ui::{self, Check, Page, Problem, Section, Status};
 
 const LARGE_LEDGER_BYTES: u64 = 64 * 1024 * 1024;
-const UNCAPPED_SPEND_WARNING: &str = Settings::UNCAPPED_SPEND_WARNING;
 const EXPIRY_WARNING_SECS: u64 = 7 * 86_400;
 
 const fn key_rejected(account: &AccountProbe) -> bool {
@@ -143,6 +145,7 @@ struct Report {
     is_key_missing: bool,
     upstream: Upstream,
     groups: Vec<Group>,
+    recorded: Vec<ownserp_core::Problem>,
 }
 
 /// One row of the report: what was checked, and what its findings say.
@@ -158,7 +161,7 @@ struct Group {
 
 const SETUP: &str = "Setup";
 const API: &str = "API key and account";
-const MONEY: &str = "Budget and ledger";
+const MONEY: &str = "Credits and ledger";
 const ACCESS: &str = "Tokens and HTTP";
 
 impl Group {
@@ -284,7 +287,7 @@ fn binary_findings() -> Findings {
         let old_builds = crate::old_builds::running(binary);
         findings
             .warnings
-            .extend(crate::old_builds::warning(&old_builds, binary));
+            .extend(crate::old_builds::warning(&old_builds));
     }
     findings
 }
@@ -373,19 +376,33 @@ fn resolve(
         "every setting is valid; ownserp config show lists them",
         setting_findings(&settings, problems),
     );
-    gathered.add(
-        MONEY,
-        "spending",
-        "a session budget caps the paid calls",
-        spending_findings(&settings),
-    );
+    let numbers = ownserp_core::reference_numbers_text(&settings);
+    if !numbers.is_empty() {
+        let numbers = Findings {
+            notes: numbers,
+            ..Findings::default()
+        };
+        gathered.add(
+            MONEY,
+            "reference numbers",
+            "read, and they refuse no call",
+            numbers,
+        );
+    }
     let ledger_dir = settings.ledger_dir();
+    let recorded = ownserp_core::recorded_problems(ledger_dir);
     if !ledger_dir.as_os_str().is_empty() {
         gathered.add(
             MONEY,
             "ledger",
             format!("readable and writable in {}", ledger_dir.display()),
             ledger_checks(ledger_dir),
+        );
+        gathered.add(
+            MONEY,
+            "recorded problems",
+            "none is open",
+            recorded_findings(&recorded),
         );
     }
     gathered.add(
@@ -402,7 +419,7 @@ fn resolve(
     );
     let has_problems = !gathered.findings.problems.is_empty();
     let is_key_missing = settings.api_key_source() == ApiKeySource::Missing;
-    let report = gathered.into_report(
+    let mut report = gathered.into_report(
         Some(&settings),
         Upstream::Skipped(if has_problems {
             "the settings have problems; fix them first"
@@ -410,6 +427,7 @@ fn resolve(
             "no API key is configured"
         }),
     );
+    report.recorded = recorded;
     if has_problems || is_key_missing {
         return Resolved::Done(report);
     }
@@ -430,8 +448,22 @@ impl Gathered {
             warnings: self.findings.warnings,
             notes: self.findings.notes,
             groups: self.groups,
+            recorded: Vec::new(),
         }
     }
+}
+
+fn recorded_findings(recorded: &[ownserp_core::Problem]) -> Findings {
+    let mut findings = Findings::default();
+    for problem in recorded {
+        let line = problem.line();
+        if problem.is_open {
+            findings.warnings.push(line);
+        } else {
+            findings.notes.push(line);
+        }
+    }
+    findings
 }
 
 fn setting_findings(settings: &Settings, mut problems: Vec<String>) -> Findings {
@@ -449,36 +481,17 @@ fn setting_findings(settings: &Settings, mut problems: Vec<String>) -> Findings 
     }
 }
 
-fn spending_findings(settings: &Settings) -> Findings {
-    let mut warnings = Vec::new();
-    if !settings.spending_is_capped() {
-        warnings.push(UNCAPPED_SPEND_WARNING.to_owned());
-    }
-    warnings.extend(settings.per_call_ceiling_warning());
-    warnings.extend(
-        ownserp_core::tools_closed_by_limits(settings)
-            .into_iter()
-            .map(|(tool, reason)| {
-                format!(
-                    "{tool} {reason}, so every {tool} call is refused before it is sent; raise the limit, or turn {tool} off with allowed_tools"
-                )
-            }),
-    );
-    Findings {
-        warnings,
-        ..Findings::default()
-    }
-}
-
 fn policy_findings(settings: &Settings) -> Findings {
     let mut findings = Findings::default();
     match ownserp_core::caller_policy_note(settings) {
         Ok(note) => findings.notes.push(note),
-        Err(error) if settings.http() => findings.problems.push(error.to_string()),
         Err(error) => findings.warnings.push(format!(
-            "{error}; serve --http refuses to start until it is fixed"
+            "{error}; a running serve --http keeps the last good version of it, and one that starts now lets no caller use a tool until it is fixed"
         )),
     }
+    findings
+        .warnings
+        .extend(ownserp_core::caller_policy_problems(settings));
     findings
 }
 
@@ -526,7 +539,7 @@ fn usable_tokens(settings: &Settings, store: Option<&TokenStore>, now: u64) -> u
         .saturating_add(store.map_or(0, |store| store.usable(now)))
 }
 
-const STORE_UNREADABLE_CONSEQUENCE: &str = "a server already running on this store keeps its last good copy for 60 seconds, then refuses store tokens and its /readyz answers 503 with ownserp.token_store_unreadable until the store reads again";
+const STORE_UNREADABLE_CONSEQUENCE: &str = "a server already running on this store keeps its last good version, so a token revoked in the file since then still works until the file is fixed, and a server that starts now refuses its tokens with ownserp.token_store_unreadable";
 
 fn name_store_consequence(problems: &mut [String], settings: &Settings) {
     let Some(path) = settings.token_store() else {
@@ -613,7 +626,7 @@ fn ledger_checks(ledger_dir: &Path) -> Findings {
             ledger.display(),
             metadata.len() / (1024 * 1024),
             scoped(
-                "run `ownserp audit rotate` to archive it and start a fresh chain, which also resets the session budget",
+                "run `ownserp audit rotate` to archive it and start a fresh chain, which also starts the credit count again",
                 flag.as_deref()
             )
         ));
@@ -770,7 +783,7 @@ impl Report {
         problems.extend(
             self.warnings
                 .iter()
-                .map(|warning| (Status::Warning, setting_problem(warning))),
+                .map(|warning| (Status::Warning, self.warning_problem(warning))),
         );
         let result = match (self.outcome_code(), problems.is_empty()) {
             (Some(_), _) => Status::Failed,
@@ -785,6 +798,15 @@ impl Report {
             problems,
             result,
         }
+    }
+
+    /// A warning as a problem of the page; a recorded problem keeps its own parts.
+    fn warning_problem(&self, warning: &str) -> Problem {
+        let recorded = self
+            .recorded
+            .iter()
+            .find(|recorded| recorded.line() == warning);
+        recorded.map_or_else(|| setting_problem(warning), recorded_problem)
     }
 
     fn section(&self, heading: &'static str) -> Section {
@@ -882,6 +904,7 @@ impl Report {
             "problems": self.problems,
             "warnings": self.warnings,
             "notes": self.notes,
+            "recordedProblems": self.recorded,
             "upstream": upstream,
         })
     }
@@ -928,6 +951,30 @@ impl Report {
             Some((code, _)) => Err(CommandExit::silent(code)),
             None => Ok(()),
         }
+    }
+}
+
+fn recorded_problem(recorded: &ownserp_core::Problem) -> Problem {
+    let times = if recorded.count == 1 {
+        "once".to_owned()
+    } else {
+        format!("{} times", recorded.count)
+    };
+    let mut causes = vec![format!(
+        "{} since {}, seen {times}, last at {}",
+        recorded.level.as_str(),
+        recorded.first_at,
+        recorded.last_at
+    )];
+    causes.extend(recorded.place.iter().map(|place| format!("place: {place}")));
+    causes.push(format!("effect: {}", recorded.effect));
+    Problem {
+        what: recorded.message.clone(),
+        causes,
+        fix: as_sentence(&recorded.remedy),
+        commands: commands_in(&recorded.remedy),
+        code: recorded.code.clone(),
+        ..Problem::default()
     }
 }
 
@@ -1160,6 +1207,7 @@ mod tests {
             notes: Vec::new(),
             is_key_missing,
             upstream,
+            recorded: Vec::new(),
             groups: vec![
                 group(
                     SETUP,
@@ -1243,6 +1291,7 @@ mod tests {
             is_key_missing: false,
             upstream: Upstream::Skipped("test"),
             groups: Vec::new(),
+            recorded: Vec::new(),
         };
         let answered = |status, credits| AccountProbe::Answered { status, credits };
         let health_answered = || HealthProbe::Answered(json!({"status": "ok"}));
@@ -1369,36 +1418,27 @@ mod tests {
     }
 
     #[test]
-    fn uncapped_spending_is_one_warning_and_leaves_the_exit_code_alone() {
-        let open = finished(report(
-            "uncapped",
-            &[("SERPER_API_KEY", "abcdefgh-test-key")],
-            Overrides::default(),
-        ));
+    fn credit_numbers_are_shown_with_their_use_and_nothing_is_said_without_them() {
+        let pairs = [("SERPER_API_KEY", "abcdefgh-test-key")];
+        let open = finished(report("numbers-none", &pairs, Overrides::default()));
         assert!(open.problems.is_empty(), "{:?}", open.problems);
-        assert_eq!(open.warnings, vec![UNCAPPED_SPEND_WARNING.to_owned()]);
-        assert!(open.outcome_code().is_none());
-        let text = text_of(&open);
-        assert!(text.contains("  1. warning: "), "{text}");
-        assert!(text.contains("Result: warning. "), "{text}");
-        assert_eq!(open.to_json()["warnings"][0], UNCAPPED_SPEND_WARNING);
-        let capped = finished(report_with_profile(
-            "capped-budget",
-            &[("SERPER_API_KEY", "abcdefgh-test-key")],
-            "session_budget_credits = 10\n",
+        assert!(open.warnings.is_empty(), "{:?}", open.warnings);
+        assert!(!open.to_json().to_string().contains("reference numbers"));
+        let set = finished(report_with_profile(
+            "numbers-set",
+            &pairs,
+            "session_budget_credits = 10\nper_call_credit_ceiling = 3\n",
             Overrides::default(),
         ));
-        assert!(capped.warnings.is_empty(), "{:?}", capped.warnings);
-        let ceiling_only = finished(report_with_profile(
-            "capped-ceiling",
-            &[("SERPER_API_KEY", "abcdefgh-test-key")],
-            "per_call_credit_ceiling = 10\n",
-            Overrides::default(),
-        ));
-        assert_eq!(
-            ceiling_only.warnings,
-            vec![UNCAPPED_SPEND_WARNING.to_owned()]
-        );
+        assert!(set.warnings.is_empty(), "{:?}", set.warnings);
+        let notes = set.notes.join("\n");
+        for part in [
+            "session_budget_credits is 10, with 0 used",
+            "per_call_credit_ceiling is 3, with 0 used",
+        ] {
+            assert!(notes.contains(part), "{part}: {notes}");
+            assert!(text_of(&set).contains(part), "{part}: {}", text_of(&set));
+        }
     }
 
     const CI_TOKEN: (&str, &str) = (
@@ -1417,45 +1457,15 @@ mod tests {
     }
 
     #[test]
-    fn the_http_preview_of_an_open_bind_without_a_budget_is_a_warning() {
-        let uncapped = open_bind_report("spend-cap-uncapped", "");
-        assert!(uncapped.problems.is_empty(), "{:?}", uncapped.problems);
-        assert_eq!(uncapped.warnings, [UNCAPPED_SPEND_WARNING.to_owned()]);
-    }
-
-    #[test]
-    fn spend_cap_a_budget_lifts_the_open_bind_refusal_and_the_loopback_only_warns() {
-        let budget_only = open_bind_report("spend-cap-budget", "session_budget_credits = 500\n");
-        assert!(
-            budget_only.problems.is_empty(),
-            "{:?}",
-            budget_only.problems
-        );
-        assert_eq!(budget_only.warnings.len(), 1, "{:?}", budget_only.warnings);
-        assert!(
-            budget_only.warnings[0].contains("set the per_call_credit_ceiling profile key"),
-            "{:?}",
-            budget_only.warnings
-        );
-
-        let both = open_bind_report(
-            "spend-cap-both",
-            "session_budget_credits = 500\nper_call_credit_ceiling = 100\n",
-        );
-        assert!(both.problems.is_empty(), "{:?}", both.problems);
-        assert!(both.warnings.is_empty(), "{:?}", both.warnings);
-
-        let loopback = finished(report(
-            "spend-cap-loopback",
-            &[("SERPER_API_KEY", "abcdefgh-test-key"), DOCTOR_TOKEN],
-            {
-                let mut overrides = Overrides::default();
-                overrides.http = Some(true);
-                overrides
-            },
-        ));
-        assert!(loopback.problems.is_empty(), "{:?}", loopback.problems);
-        assert_eq!(loopback.warnings, vec![UNCAPPED_SPEND_WARNING.to_owned()]);
+    fn the_http_preview_of_an_open_bind_with_a_token_is_clean_with_or_without_numbers() {
+        for (label, profile) in [
+            ("open-bind", ""),
+            ("open-bind-numbers", "session_budget_credits = 0\n"),
+        ] {
+            let report = open_bind_report(label, profile);
+            assert!(report.problems.is_empty(), "{:?}", report.problems);
+            assert!(report.warnings.is_empty(), "{:?}", report.warnings);
+        }
     }
 
     #[test]
@@ -1813,7 +1823,7 @@ mod tests {
         assert!(joined.contains(&create), "{joined}");
         assert!(!joined.contains("require_token"), "{joined}");
         assert!(
-            !joined.contains("keeps its last good copy"),
+            !joined.contains("keeps its last good version"),
             "a missing token is not a store read failure: {joined}"
         );
         assert!(
@@ -1862,7 +1872,7 @@ mod tests {
             problem.contains("ownserp.token_store_unreadable"),
             "{problem}"
         );
-        assert!(problem.contains("/readyz answers 503"), "{problem}");
+        assert!(problem.contains("keeps its last good version"), "{problem}");
         let stdio = finished(report_stdio(&store));
         let warning = stdio
             .warnings
@@ -1952,7 +1962,7 @@ mod tests {
     }
 
     #[test]
-    fn the_caller_policy_is_a_note_when_it_reads_and_a_problem_for_http_when_it_does_not() {
+    fn the_caller_policy_is_a_note_when_it_reads_and_a_warning_when_it_does_not() {
         let dir = scratch_folder("doctor", "caller-policy");
         let store = dir.join("tokens.json");
         let policy = dir.join("callers.json");
@@ -1990,9 +2000,27 @@ mod tests {
         );
         let notes = caller_without_token.notes.join("\n");
         assert!(notes.contains("no bearer token is named gamma"), "{notes}");
-        write(r#"{"callers": {"ci": {"callsPerDay": 0}}}"#);
-        let bad = http("caller-policy-bad");
-        let problems = bad.problems.join("\n");
-        assert!(problems.contains("callsPerDay of ci is 0"), "{problems}");
+        write(r#"{"callers": {"ci": {"callsPerDay": "many", "creditsPerDay": 0}}}"#);
+        let odd = http("caller-policy-odd-numbers");
+        assert!(odd.problems.is_empty(), "{:?}", odd.problems);
+        let notes = odd.notes.join("\n");
+        assert!(notes.contains("callsPerDay of ci is \"many\""), "{notes}");
+        assert!(
+            notes.contains("for ci, creditsPerDay is 0, with 0 used"),
+            "{notes}"
+        );
+        write(r#"{"callers": {"ci": {"tools": []}}}"#);
+        let empty = http("caller-policy-empty");
+        assert!(empty.problems.is_empty(), "{:?}", empty.problems);
+        let warnings = empty.warnings.join("\n");
+        assert!(
+            warnings.contains("the entry of ci in callers.json: it holds an empty tools list"),
+            "{warnings}"
+        );
+        write("{");
+        let broken = http("caller-policy-broken");
+        assert!(broken.problems.is_empty(), "{:?}", broken.problems);
+        let warnings = broken.warnings.join("\n");
+        assert!(warnings.contains("lets no caller use a tool"), "{warnings}");
     }
 }

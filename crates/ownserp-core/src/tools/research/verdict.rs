@@ -1,12 +1,12 @@
 use serde_json::{Map, Value, json};
 
-use crate::cost::{Endpoint, SCRAPE_RESERVATION_CREDITS};
+use crate::cost::Endpoint;
 use crate::response::{
     Assessment, Note, ResearchCoverage, ResearchNextCall, ResearchPlan, Verdict, note,
 };
 use crate::text::counted;
 use crate::tools::args::{QUERY_SHAPING_ARGUMENTS, ResearchAngle, ResearchEffort};
-use crate::tools::specs::{RESEARCH_TOOL, USAGE_TOOL};
+use crate::tools::specs::RESEARCH_TOOL;
 
 pub(crate) const MIN_ORIGINS: usize = 3;
 const MIN_PAGES_WITH_PASSAGES: usize = 2;
@@ -166,23 +166,6 @@ fn stopped_early(why: &str) -> String {
     format!("research stopped early: {why}")
 }
 
-/// Why a run stopped before it finished its plan.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum StopKind {
-    Budget,
-    /// A day limit or a busy ledger, with the seconds until it frees.
-    Wait(u64),
-    Deadline,
-}
-
-/// Whether the caller can read pages with scrape at all.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum ReadAccess {
-    Open,
-    Withheld,
-    Ceiling,
-}
-
 pub(crate) struct NextCallInputs<'a> {
     pub(crate) given: &'a Map<String, Value>,
     pub(crate) question: &'a str,
@@ -191,31 +174,20 @@ pub(crate) struct NextCallInputs<'a> {
     pub(crate) max_pages: u8,
     pub(crate) verdict: Verdict,
     pub(crate) unread_url: Option<&'a str>,
-    pub(crate) stop: Option<StopKind>,
-    pub(crate) reads: ReadAccess,
+    pub(crate) is_late: bool,
+    pub(crate) can_read_pages: bool,
     pub(crate) permits: &'a dyn Fn(&str) -> bool,
 }
 
 pub(crate) fn next_calls(inputs: &NextCallInputs<'_>) -> Vec<ResearchNextCall> {
     let mut calls = Vec::new();
-    if inputs.stop == Some(StopKind::Budget) {
-        calls.push(call(
-            USAGE_TOOL,
-            json!({}),
-            "Free: shows the credits spent and the budget left.",
-        ));
-    }
-    if let Some(StopKind::Wait(after_secs)) = inputs.stop {
-        return after_the_wait(inputs, after_secs);
-    }
-    calls.extend(without_reads(inputs));
-    if inputs.stop == Some(StopKind::Deadline) {
+    if inputs.is_late {
         calls.extend(lighter(inputs));
     }
     match inputs.verdict {
         Verdict::Sufficient => calls.extend(read_unread(inputs)),
         Verdict::Thin => {
-            if inputs.stop.is_none() {
+            if !inputs.is_late {
                 calls.extend(wider(inputs));
             }
             calls.extend(unfiltered(inputs));
@@ -224,7 +196,7 @@ pub(crate) fn next_calls(inputs: &NextCallInputs<'_>) -> Vec<ResearchNextCall> {
         Verdict::Empty => {
             calls.extend(unfiltered(inputs));
             calls.extend(web_search(inputs));
-            if inputs.stop.is_none() {
+            if !inputs.is_late {
                 calls.extend(wider(inputs));
             }
         }
@@ -235,23 +207,6 @@ pub(crate) fn next_calls(inputs: &NextCallInputs<'_>) -> Vec<ResearchNextCall> {
     }
     calls.truncate(MAX_NEXT_CALLS);
     calls
-}
-
-// The refused call was one this run needed, so more reads or a wider run would only be refused too.
-fn after_the_wait(inputs: &NextCallInputs<'_>, after_secs: u64) -> Vec<ResearchNextCall> {
-    if inputs.verdict == Verdict::Sufficient {
-        return Vec::new();
-    }
-    let mut again = call(
-        RESEARCH_TOOL,
-        Value::Object(repeated(inputs.given)),
-        &format!(
-            "Runs the research again after {}, when the refused call can fit.",
-            counted(after_secs, "second", "seconds")
-        ),
-    );
-    again.after_secs = Some(after_secs);
-    vec![again]
 }
 
 pub(crate) fn dead_end_note(verdict: Verdict, calls: &[ResearchNextCall]) -> Option<Note> {
@@ -280,7 +235,6 @@ fn call(tool: &str, arguments: Value, reason: &str) -> ResearchNextCall {
         tool: tool.to_owned(),
         arguments,
         reason: reason.to_owned(),
-        after_secs: None,
     }
 }
 
@@ -346,21 +300,6 @@ fn lighter(inputs: &NextCallInputs<'_>) -> Option<ResearchNextCall> {
     ))
 }
 
-fn without_reads(inputs: &NextCallInputs<'_>) -> Option<ResearchNextCall> {
-    if inputs.reads != ReadAccess::Ceiling || inputs.max_pages == 0 {
-        return None;
-    }
-    let mut arguments = repeated(inputs.given);
-    arguments.insert("maxPages".to_owned(), json!(0));
-    Some(call(
-        RESEARCH_TOOL,
-        Value::Object(arguments),
-        &format!(
-            "Repeats the research without page reads, because each read reserves {SCRAPE_RESERVATION_CREDITS} credits and the per-call credit ceiling is lower."
-        ),
-    ))
-}
-
 fn unfiltered(inputs: &NextCallInputs<'_>) -> Option<ResearchNextCall> {
     let narrowing: Vec<&str> = QUERY_SHAPING_ARGUMENTS
         .into_iter()
@@ -384,7 +323,7 @@ fn unfiltered(inputs: &NextCallInputs<'_>) -> Option<ResearchNextCall> {
 }
 
 fn read_unread(inputs: &NextCallInputs<'_>) -> Option<ResearchNextCall> {
-    if inputs.reads != ReadAccess::Open || inputs.stop == Some(StopKind::Budget) {
+    if !inputs.can_read_pages {
         return None;
     }
     let url = inputs.unread_url?;
@@ -419,13 +358,8 @@ fn other_angles(inputs: &NextCallInputs<'_>) -> Option<ResearchNextCall> {
     }
     let mut arguments = repeated(inputs.given);
     arguments.insert("angles".to_owned(), json!(unused));
-    let is_plan_only = inputs.stop == Some(StopKind::Budget);
-    if is_plan_only {
-        arguments.insert(PLAN_ONLY.to_owned(), json!(true));
-    }
     let reason = format!(
-        "{} the research with the {} {}, which this run did not search.",
-        if is_plan_only { "Plans" } else { "Repeats" },
+        "Repeats the research with the {} {}, which this run did not search.",
         unused.join(" and "),
         if unused.len() == 1 { "angle" } else { "angles" }
     );
@@ -482,11 +416,7 @@ mod tests {
             angles_failed: 1,
             ..coverage()
         };
-        let assessment = assess(
-            &narrow,
-            needs(6, true),
-            Some("the budget refused a sub-call"),
-        );
+        let assessment = assess(&narrow, needs(6, true), Some("too little time was left"));
         assert_eq!(assessment.verdict, Verdict::Thin);
         assert_eq!(assessment.reasons.len(), 4, "{:?}", assessment.reasons);
         let names = |wanted: &str| {
@@ -501,9 +431,7 @@ mod tests {
             assessment.reasons
         );
         assert!(names("1 angle failed"), "{:?}", assessment.reasons);
-        assert!(names(
-            "research stopped early: the budget refused a sub-call"
-        ));
+        assert!(names("research stopped early: too little time was left"));
         let undated = ResearchCoverage {
             dated_sources: 0,
             ..coverage()
@@ -589,8 +517,8 @@ mod tests {
         true
     }
 
-    fn no_reads_or_usage(tool: &str) -> bool {
-        !matches!(tool, "scrape" | "usage")
+    fn no_reads(tool: &str) -> bool {
+        tool != "scrape"
     }
 
     fn inputs<'a>(given: &'a Map<String, Value>, verdict: Verdict) -> NextCallInputs<'a> {
@@ -602,8 +530,8 @@ mod tests {
             max_pages: 6,
             verdict,
             unread_url: Some("https://a.example/unread"),
-            stop: None,
-            reads: ReadAccess::Open,
+            is_late: false,
+            can_read_pages: true,
             permits: &every_tool,
         }
     }
@@ -632,17 +560,19 @@ mod tests {
     }
 
     #[test]
-    fn an_empty_result_offers_the_web_search_and_a_budget_stop_offers_usage_and_no_read() {
+    fn an_empty_result_offers_the_web_search_and_a_late_run_a_lighter_one() {
         let given = json!({"question": "solid state battery"});
         let given = given.as_object().cloned().expect("object");
         let calls = next_calls(&inputs(&given, Verdict::Empty));
         assert_eq!(tools(&calls), ["search", "research"]);
         assert_eq!(calls[0].arguments, json!({"q": "solid state battery"}));
         let stopped = NextCallInputs {
-            stop: Some(StopKind::Budget),
+            is_late: true,
             ..inputs(&given, Verdict::Thin)
         };
-        assert_eq!(tools(&next_calls(&stopped)), ["usage"]);
+        let lighter = next_calls(&stopped);
+        assert_eq!(tools(&lighter), ["research", "scrape"]);
+        assert_eq!(lighter[0].arguments["effort"], "quick");
         let sufficient = next_calls(&inputs(&given, Verdict::Sufficient));
         assert_eq!(tools(&sufficient), ["scrape"]);
     }
@@ -652,8 +582,7 @@ mod tests {
         let given = json!({"question": "solid state battery"});
         let given = given.as_object().cloned().expect("object");
         let refused = NextCallInputs {
-            stop: Some(StopKind::Budget),
-            permits: &no_reads_or_usage,
+            permits: &no_reads,
             ..inputs(&given, Verdict::Sufficient)
         };
         assert!(next_calls(&refused).is_empty());
@@ -663,21 +592,6 @@ mod tests {
             ..inputs(&given, Verdict::Empty)
         };
         assert_eq!(tools(&next_calls(&empty)), ["research"]);
-    }
-
-    #[test]
-    fn a_ceiling_below_a_read_offers_the_run_without_reads_and_no_scrape() {
-        let given = json!({"question": "solid state battery"});
-        let given = given.as_object().cloned().expect("object");
-        let capped = NextCallInputs {
-            stop: Some(StopKind::Budget),
-            reads: ReadAccess::Ceiling,
-            ..inputs(&given, Verdict::Thin)
-        };
-        let calls = next_calls(&capped);
-        assert_eq!(tools(&calls), ["usage", "research"]);
-        assert_eq!(calls[1].arguments["maxPages"], 0);
-        assert!(calls[1].reason.contains("per-call credit ceiling"));
     }
 
     #[test]
@@ -725,12 +639,7 @@ mod tests {
     #[test]
     fn every_next_call_respects_the_stop_the_reads_and_the_callers_tools() {
         let verdicts = [Verdict::Empty, Verdict::Thin, Verdict::Sufficient];
-        let stops = [
-            None,
-            Some(StopKind::Budget),
-            Some(StopKind::Wait(9)),
-            Some(StopKind::Deadline),
-        ];
+        let lateness = [false, true];
         let efforts = [
             ResearchEffort::Quick,
             ResearchEffort::Standard,
@@ -747,18 +656,18 @@ mod tests {
             &[ResearchAngle::Scholar],
         ];
         let unread = [None, Some("https://a.example/unread")];
-        let access = [ReadAccess::Open, ReadAccess::Withheld, ReadAccess::Ceiling];
-        let permit_sets: [&dyn Fn(&str) -> bool; 2] = [&every_tool, &no_reads_or_usage];
-        let total = 3 * 4 * 3 * 2 * 3 * 2 * 3 * 2;
+        let access = [true, false];
+        let permit_sets: [&dyn Fn(&str) -> bool; 2] = [&every_tool, &no_reads];
+        let total = 3 * 2 * 3 * 2 * 3 * 2 * 2 * 2;
         for case_number in 0..total {
             let mut number = case_number;
             let verdict = pick(&verdicts, &mut number);
-            let stop = pick(&stops, &mut number);
+            let is_late = pick(&lateness, &mut number);
             let effort = pick(&efforts, &mut number);
             let is_narrowed = pick(&narrowing, &mut number);
             let angles = pick(&angle_sets, &mut number);
             let unread_url = pick(&unread, &mut number);
-            let reads = pick(&access, &mut number);
+            let can_read_pages = pick(&access, &mut number);
             let permits = pick(&permit_sets, &mut number);
             let mut given = json!({"question": "q", "effort": effort.as_str()});
             if is_narrowed {
@@ -773,8 +682,8 @@ mod tests {
                 max_pages: effort.page_reads(),
                 verdict,
                 unread_url,
-                stop,
-                reads,
+                is_late,
+                can_read_pages,
                 permits,
             });
         }
@@ -784,25 +693,20 @@ mod tests {
         let calls = next_calls(case);
         let label = format!(
             "{:?} {:?} {:?} {:?} {:?} {:?}",
-            case.verdict, case.stop, case.effort, case.angles, case.reads, case.unread_url
+            case.verdict,
+            case.is_late,
+            case.effort,
+            case.angles,
+            case.can_read_pages,
+            case.unread_url
         );
         assert!(calls.len() <= MAX_NEXT_CALLS, "{label}");
         assert!(
             calls.iter().all(|offered| (case.permits)(&offered.tool)),
             "{label}"
         );
-        if matches!(case.stop, Some(StopKind::Wait(_))) {
-            assert!(
-                calls
-                    .iter()
-                    .all(|offered| offered.tool == "research" && offered.after_secs == Some(9)),
-                "{label}: {calls:?}"
-            );
-            assert_eq!(calls.is_empty(), case.verdict == Verdict::Sufficient);
-            return;
-        }
         let given_rank = effort_rank(case.effort.as_str());
-        if case.stop == Some(StopKind::Deadline) {
+        if case.is_late {
             for offered in calls.iter().filter(|offered| offered.tool == "research") {
                 let effort = offered.arguments["effort"].as_str().unwrap_or("standard");
                 assert!(effort_rank(effort) <= given_rank, "{label}: {offered:?}");
@@ -818,29 +722,15 @@ mod tests {
             };
             assert!(calls.iter().any(is_lighter), "{label}: {calls:?}");
         }
-        if case.stop == Some(StopKind::Budget) || case.reads != ReadAccess::Open {
+        if !case.can_read_pages {
             assert!(
                 calls.iter().all(|offered| offered.tool != "scrape"),
                 "{label}"
             );
         }
-        if case.stop == Some(StopKind::Budget) && (case.permits)("usage") {
-            assert_eq!(
-                calls.first().map(|offered| offered.tool.as_str()),
-                Some("usage")
-            );
-        }
-        if case.reads == ReadAccess::Ceiling {
-            assert!(
-                calls
-                    .iter()
-                    .any(|offered| offered.arguments["maxPages"] == json!(0)),
-                "{label}: {calls:?}"
-            );
-        }
         let is_dead_end = case.verdict != Verdict::Sufficient && calls.is_empty();
         assert_eq!(dead_end_note(case.verdict, &calls).is_some(), is_dead_end);
-        if case.verdict == Verdict::Empty && case.stop.is_none() {
+        if case.verdict == Verdict::Empty && !case.is_late {
             assert!(!calls.is_empty(), "{label}");
         }
     }

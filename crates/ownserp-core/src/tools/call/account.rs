@@ -1,25 +1,28 @@
+use std::path::Path;
+
 use rmcp::model::CallToolResult;
 use serde_json::{Map, Value};
 use tokio_util::sync::CancellationToken;
 
-use super::ToolContext;
 use super::record::{
-    Attempt, Payload, args_hash, finish_free, hold_caller_call, measure, placeholder_cost,
-    recorded_holding, shaped, tool_result,
+    Attempt, Payload, args_hash, finish_free, measure, placeholder_cost, recorded, shaped,
+    tool_result,
 };
-use crate::caller_policy;
+use super::{ToolContext, sub_call_refusal};
+use crate::caller_policy::{self, ScopedNumbers};
 use crate::client::{AccountProbe, HEALTH_PATH, HealthProbe};
 use crate::cost::usd_for_credits;
 use crate::error::{Error, HEALTH_RETRY_REMEDY, Result, code};
-use crate::ledger::{BudgetView, Totals};
+use crate::ledger::{BudgetView, ChainUse, Totals};
+use crate::numbers::{ReferenceNumber, settings_numbers};
 use crate::projection::usd_text;
-use crate::response::{
-    LedgerHealth, Note, StatusOutput, ToolUsage, UsageOutput, note, note_clauses,
-};
+use crate::response::{LedgerHealth, StatusOutput, ToolUsage, UsageOutput};
 use crate::text::{self, LABEL_CHARS};
 use crate::tools::args::{StatusArgs, UsageArgs};
-use crate::tools::specs::STATUS_TOOL;
-use crate::utc::SECONDS_PER_DAY;
+use crate::tools::specs::{STATUS_TOOL, USAGE_TOOL};
+use crate::work_states::{self, Problem, RunningCall};
+
+const MOST_OVER_SHOWN: usize = 10;
 
 pub(super) async fn status(
     context: &ToolContext,
@@ -28,7 +31,6 @@ pub(super) async fn status(
 ) -> Result<CallToolResult> {
     let hashed = args_hash(context, &Value::Object(Map::new()))?;
     let attempt = Attempt::new(STATUS_TOOL, HEALTH_PATH, &hashed, 0);
-    let mut hold = hold_caller_call(context).await?;
     let outcome = match context.client.health(cancellation).await {
         HealthProbe::Answered(answer) => Ok(answer),
         HealthProbe::Cancelled => Err(Error::Cancelled),
@@ -39,7 +41,7 @@ pub(super) async fn status(
             "api.serper.dev/health did not answer: {reason}"
         ))),
     };
-    let health = recorded_holding(context, &attempt, &mut hold, outcome).await?;
+    let health = recorded(context, &attempt, outcome).await?;
     let service_status = health
         .get("status")
         .and_then(Value::as_str)
@@ -50,15 +52,16 @@ pub(super) async fn status(
         status: service_status.clone(),
         info,
         cost: placeholder_cost(),
+        problems: Vec::new(),
         notes: Vec::new(),
     };
     let payload = Payload::measured(shaped(&output)?)?;
     finish_free(
         context,
         &attempt,
-        hold,
         response_bytes as u64,
         payload,
+        Vec::new(),
         |_| {
             format!(
                 "service status: {}",
@@ -82,12 +85,18 @@ pub(super) async fn usage(
     args: UsageArgs,
     cancellation: &CancellationToken,
 ) -> Result<CallToolResult> {
-    let budget = context
-        .settings
-        .session_budget_credits()
-        .map(crate::Credits::get);
+    let scoped = caller_policy::scoped_numbers();
+    let power_credits = scoped
+        .as_ref()
+        .and_then(|scoped| scoped.numbers.power_credits);
+    let budget = power_credits.or_else(|| {
+        context
+            .settings
+            .session_budget_credits()
+            .map(crate::Credits::get)
+    });
     let own = caller_policy::scoped_ruled_caller();
-    let reads = read_totals(context, budget, own.clone()).await;
+    let mut reads = read_totals(context, budget, own.clone()).await;
     let per_tool = tool_usage(&reads.totals);
     let (live_balance, live_balance_error) = match (args.live.unwrap_or(false), &own) {
         (false, _) => (None, None),
@@ -95,13 +104,13 @@ pub(super) async fn usage(
         (true, Some(caller)) => (
             None,
             Some(format!(
-                "the account balance is the operator's, and the caller {caller} has an entry in callers.json"
+                "not read: the account balance is the operator's, and the caller {caller} has an entry in callers.json"
             )),
         ),
     };
     let ledger = ledger_health(context, reads.is_stale());
     let lost = ledger.lost;
-    let totals = &reads.totals;
+    let totals = reads.totals.clone();
     let output = UsageOutput {
         version: crate::VERSION.to_owned(),
         calls: totals.calls,
@@ -118,18 +127,29 @@ pub(super) async fn usage(
         per_tool,
         budget_credits: reads.view.budget,
         budget_remaining: reads.view.remaining,
+        reference_numbers: reference_numbers(context, scoped.as_ref(), reads.chain.as_ref()),
         live_balance,
         live_balance_error,
         ledger: Some(ledger),
-        notes: reads
-            .moved_aside_ledger
-            .as_deref()
-            .map(moved_aside_note)
-            .into_iter()
-            .collect(),
+        running_calls: std::mem::take(&mut reads.running_calls),
+        problems: std::mem::take(&mut reads.problems),
     };
     let payload = shaped(&output)?;
     Ok(tool_result(payload, usage_text(&output, &reads, lost)))
+}
+
+fn reference_numbers(
+    context: &ToolContext,
+    scoped: Option<&ScopedNumbers>,
+    chain: Option<&ChainUse>,
+) -> Vec<ReferenceNumber> {
+    let mut found = scoped.map_or_else(Vec::new, |scoped| {
+        let day = chain.and_then(|chain| chain.days.get(&scoped.caller).copied());
+        scoped.numbers.with_use(Some(scoped.minute_calls), day)
+    });
+    let power_credits = scoped.and_then(|scoped| scoped.numbers.power_credits);
+    found.extend(settings_numbers(&context.settings, power_credits, chain));
+    found
 }
 
 fn tool_usage(totals: &Totals) -> Vec<ToolUsage> {
@@ -150,10 +170,13 @@ fn tool_usage(totals: &Totals) -> Vec<ToolUsage> {
 struct Reads {
     totals: Totals,
     view: BudgetView,
+    chain: Option<ChainUse>,
     are_totals_stale: bool,
     is_own: bool,
     claims_unread: Option<String>,
-    moved_aside_ledger: Option<String>,
+    running_calls: Vec<RunningCall>,
+    problems: Vec<Problem>,
+    left_out_problems: usize,
 }
 
 impl Reads {
@@ -171,7 +194,25 @@ fn usage_text(output: &UsageOutput, reads: &Reads, lost: u64) -> String {
         output.tokens,
         output.tokens_saved
     );
-    line.push_str(&budget_text(reads));
+    for number in &output.reference_numbers {
+        line.push_str(&format!("; {}", number.text()));
+    }
+    if !output.reference_numbers.is_empty() && reads.chain.is_none() {
+        line.push_str("; how much of these numbers is used could not be read from the ledger");
+    }
+    if let Some(credits) = output.live_balance {
+        line.push_str(&format!("; the account holds {credits} credits"));
+    }
+    if let Some(reason) = &output.live_balance_error {
+        line.push_str(&format!("; the account balance was {reason}"));
+    }
+    if let Some(ledger) = output.ledger.as_ref().filter(|ledger| !ledger.healthy) {
+        line.push_str(&format!(
+            "; the ledger cannot be written now, and {} rows wait in memory",
+            ledger.queued
+        ));
+    }
+    line.push_str(&held_text(reads));
     if reads.are_totals_stale {
         line.push_str(if reads.is_own {
             "; this caller's rows could not be read, so its figures show 0 here; call usage again in a moment"
@@ -182,29 +223,37 @@ fn usage_text(output: &UsageOutput, reads: &Reads, lost: u64) -> String {
     if lost > 0 {
         line.push_str(&format!("; {lost} earlier calls could not be recorded"));
     }
-    line.push_str(&note_clauses(&output.notes));
+    if !output.running_calls.is_empty() {
+        line.push_str(&format!(
+            "; {} paid calls run now",
+            output.running_calls.len()
+        ));
+    }
+    let open = || output.problems.iter().filter(|problem| problem.is_open);
+    if open().next().is_none() {
+        line.push_str("; no open problems");
+    }
+    for problem in open() {
+        line.push_str(&format!("\nOwnSERP problem: {}", problem.line()));
+    }
+    let over = output.problems.len().saturating_sub(open().count());
+    if over > 0 {
+        line.push_str(&format!(
+            "\n{over} of the problems in the member problems are over"
+        ));
+        if reads.left_out_problems > 0 {
+            line.push_str(&format!(
+                ", and ownserp doctor --json holds {} older ones",
+                reads.left_out_problems
+            ));
+        }
+    }
     line
 }
 
-fn moved_aside_note(archive: &str) -> Note {
-    Note::new(
-        note::LEDGER_MOVED_ASIDE,
-        format!(
-            "the ledger was damaged in the last 24 hours, so it was moved aside as {archive} and a new chain carries the credits of every row that could still be read"
-        ),
-        "go on as usual; a call whose row could not be read is missing from these totals",
-    )
-}
-
-fn budget_text(reads: &Reads) -> String {
+fn held_text(reads: &Reads) -> String {
     let view = &reads.view;
     let mut text = String::new();
-    if let Some(remaining) = view.remaining {
-        text.push_str(&format!("; {remaining} credits left in the budget"));
-        if reads.claims_unread.is_some() {
-            text.push_str(" by this process's count alone");
-        }
-    }
     if let Some(reason) = &reads.claims_unread {
         text.push_str(&format!(
             "; other processes' claims could not be read: {reason}"
@@ -233,24 +282,38 @@ fn budget_text(reads: &Reads) -> String {
 
 async fn read_totals(context: &ToolContext, budget: Option<u64>, own: Option<String>) -> Reads {
     let ledger = context.ledger.clone();
-    let caps = caller_policy::scoped_caps();
+    let callers: Vec<String> = caller_policy::scoped_caller().into_iter().collect();
     let is_own = own.is_some();
+    let callable: Vec<&str> = [STATUS_TOOL, USAGE_TOOL]
+        .into_iter()
+        .filter(|tool| sub_call_refusal(context, tool).is_none())
+        .collect();
     let read = tokio::task::spawn_blocking(move || {
         let totals = match &own {
             Some(caller) => ledger.caller_totals(caller),
             None => ledger.totals(),
         };
-        let view = ledger.budget_view_for(budget, caps.as_ref());
-        let moved_aside_ledger =
-            crate::ledger::newest_damaged_ledger_within(ledger.path(), SECONDS_PER_DAY);
-        (totals, view, moved_aside_ledger)
+        let view = ledger.budget_view(budget);
+        let chain = ledger.chain_use(&callers).ok();
+        let caller = callers.first().map(String::as_str);
+        let ledger_dir = ledger.path().parent().unwrap_or_else(|| Path::new(""));
+        let problems =
+            work_states::problems_for(ledger_dir, caller, &|tool| callable.contains(&tool));
+        let running_calls = work_states::running_calls(ledger_dir, caller);
+        (totals, view, chain, problems, running_calls)
     })
     .await;
     match read {
-        Ok((totals, view, moved_aside_ledger)) => Reads {
-            moved_aside_ledger,
-            ..settle_reads(context, budget, totals, view, is_own)
-        },
+        Ok((totals, view, chain, problems, running_calls)) => {
+            let (problems, left_out_problems) = open_and_latest(problems);
+            Reads {
+                problems,
+                left_out_problems,
+                running_calls,
+                chain,
+                ..settle_reads(context, budget, totals, view, is_own)
+            }
+        }
         Err(join_error) => {
             tracing::warn!(
                 %join_error,
@@ -259,13 +322,27 @@ async fn read_totals(context: &ToolContext, budget: Option<u64>, own: Option<Str
             Reads {
                 totals: last_known_totals(context, is_own),
                 view: context.ledger.last_known_budget_view(budget),
+                chain: None,
                 are_totals_stale: true,
                 is_own,
                 claims_unread: Some("the ledger task failed".to_owned()),
-                moved_aside_ledger: None,
+                left_out_problems: 0,
+                problems: Vec::new(),
+                running_calls: Vec::new(),
             }
         }
     }
+}
+
+/// Every open problem and the latest ones that are over, with the count of the older ones, so the answer stays short.
+fn open_and_latest(problems: Vec<Problem>) -> (Vec<Problem>, usize) {
+    let (mut shown, mut over): (Vec<Problem>, Vec<Problem>) =
+        problems.into_iter().partition(|problem| problem.is_open);
+    over.sort_by(|left, right| right.last_at.cmp(&left.last_at));
+    let left_out = over.len().saturating_sub(MOST_OVER_SHOWN);
+    over.truncate(MOST_OVER_SHOWN);
+    shown.extend(over);
+    (shown, left_out)
 }
 
 fn settle_reads(
@@ -287,7 +364,7 @@ fn settle_reads(
         Err(error) => {
             tracing::warn!(
                 %error,
-                "the budget could not be read with the other processes' claims; reporting this process's share only"
+                "the other processes' claims could not be read; reporting this process's share only"
             );
             (
                 context.ledger.last_known_budget_view(budget),
@@ -300,8 +377,11 @@ fn settle_reads(
         is_own,
         totals: totals.unwrap_or_else(|_| last_known_totals(context, is_own)),
         view,
+        chain: None,
         claims_unread,
-        moved_aside_ledger: None,
+        left_out_problems: 0,
+        problems: Vec::new(),
+        running_calls: Vec::new(),
     }
 }
 
@@ -394,8 +474,7 @@ mod tests {
             ("OWNSERP_TOKEN_STORE", store.to_str().expect("utf-8 path")),
         ];
         let settings = settings_in(&scratch, &pairs, |overrides| overrides);
-        let policy =
-            std::sync::Arc::new(caller_policy::CallerPolicy::load(&settings).expect("policy"));
+        let policy = std::sync::Arc::new(caller_policy::CallerPolicy::load(&settings));
         let context = ToolContext::new(settings).expect("context");
         for (caller, credits) in [("alpha", 2), ("beta", 3)] {
             caller_policy::acting_for(&policy, Some(caller), async {
@@ -444,29 +523,28 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn usage_says_that_a_damaged_ledger_was_moved_aside_for_one_day() {
+    async fn usage_lists_a_damaged_ledger_that_was_moved_aside() {
         use super::super::record::{Attempt, append_call_or_log};
         let (scratch, context) = budgeted("usage-moved-aside");
         let attempt = Attempt::new("search", "/search", "hash", 3);
         append_call_or_log(&context, attempt.success(Some(3), 0), None).await;
         let (_, clean) = usage_of(&context).await;
-        assert!(clean["notes"].is_null(), "{clean}");
+        assert!(clean["problems"].is_null(), "{clean}");
         let path = context.ledger.path().to_path_buf();
         let text = std::fs::read_to_string(&path).expect("ledger");
         std::fs::write(&path, format!("{text}{{broken}}\n")).expect("damage");
         let (text, body) = usage_of(&context).await;
         assert_eq!(body["credits"], 3, "{body}");
         assert_eq!(body["budgetRemaining"], 7, "{body}");
-        assert_eq!(body["notes"][0]["code"], "ledger_moved_aside", "{body}");
+        let problem = &body["problems"][0];
+        assert_eq!(problem["code"], "file.moved_aside", "{body}");
+        assert_eq!(problem["level"], "damaged", "{body}");
+        assert_eq!(problem["isOpen"], true, "{body}");
         assert!(text.contains("-damaged.jsonl"), "{text}");
         assert!(
             !text.contains(&scratch.path().display().to_string()),
             "{text}"
         );
-        let moved = crate::ledger::damaged_ledgers(&path);
-        std::fs::rename(&moved[0], scratch.join("calls-1-damaged.jsonl")).expect("an old one");
-        let (_, later) = usage_of(&context).await;
-        assert!(later["notes"].is_null(), "{later}");
     }
 
     #[test]
@@ -479,7 +557,7 @@ mod tests {
                 &context,
                 None,
                 Err(Error::LedgerBusy("held".to_owned())),
-                context.ledger.budget_view_for(None, None),
+                context.ledger.budget_view(None),
                 is_own,
             );
             let output = UsageOutput {
@@ -494,10 +572,12 @@ mod tests {
                 per_tool: Vec::new(),
                 budget_credits: None,
                 budget_remaining: None,
+                reference_numbers: Vec::new(),
                 live_balance: None,
                 live_balance_error: None,
                 ledger: None,
-                notes: Vec::new(),
+                running_calls: Vec::new(),
+                problems: Vec::new(),
             };
             usage_text(&output, &reads, 0)
         };
@@ -507,13 +587,13 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn usage_names_the_unread_claims_instead_of_a_silent_budget() {
+    async fn usage_names_the_unread_claims_instead_of_hiding_them() {
         let (scratch, context) = budgeted("usage-claims-unread");
         let board = scratch.path().join("calls.reservations.jsonl");
         std::fs::write(&board, b"{\"v\":9,\"lane\":\"x\"}\n").expect("a newer claim");
         let (text, body) = usage_of(&context).await;
         assert!(
-            text.contains("10 credits left in the budget by this process's count alone"),
+            text.contains("session_budget_credits is 10, with 0 used"),
             "{text}"
         );
         assert!(
@@ -543,13 +623,13 @@ mod tests {
             - 700_000;
         std::fs::write(
             scratch.path().join("calls.reservations.jsonl"),
-            format!("{{\"owner\":\"killed\",\"credits\":2,\"ts_unix_ms\":{stamp}}}\n"),
+            format!("{{\"v\":1,\"owner\":\"killed\",\"credits\":2,\"ts_unix_ms\":{stamp}}}\n"),
         )
         .expect("plant an expired claim");
         drop(
             context
                 .ledger
-                .reserve(crate::Credits::new(1), crate::Credits::new(10))
+                .reserve(crate::Credits::new(1))
                 .expect("the claim becomes an abandoned row"),
         );
         let attempt = Attempt::new("search", "/search", "hash", 1);
@@ -580,7 +660,7 @@ mod tests {
         let stamp = now - 700_000;
         std::fs::write(
             scratch.path().join("calls.reservations.jsonl"),
-            format!("{{\"owner\":\"killed\",\"credits\":4,\"ts_unix_ms\":{stamp}}}\n"),
+            format!("{{\"v\":1,\"owner\":\"killed\",\"credits\":4,\"ts_unix_ms\":{stamp}}}\n"),
         )
         .expect("plant an expired claim");
         let (text, _) = usage_of(&context).await;
@@ -591,7 +671,7 @@ mod tests {
         drop(
             context
                 .ledger
-                .reserve(crate::Credits::new(1), crate::Credits::new(10))
+                .reserve(crate::Credits::new(1))
                 .expect("the reservation records the claim"),
         );
         let (text, body) = usage_of(&context).await;

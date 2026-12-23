@@ -248,7 +248,7 @@ gate_pass_recorded() {
 
 gate_reads_path() {
 	case "$1" in
-	skills/* | scripts/* | crates/* | README.md | docs/configuration.md | docs/tools.md | docs/troubleshooting.md) return 0 ;;
+	skills/* | scripts/* | crates/* | README.md | docs/configuration.md | docs/operations.md | docs/tools.md | docs/troubleshooting.md) return 0 ;;
 	*.md) return 1 ;;
 	esac
 }
@@ -322,64 +322,21 @@ existing_tag_advice() {
 	esac
 }
 
-STAGED_BINARY=""
-
-discard_staged_binary() {
-	[[ -z "$STAGED_BINARY" ]] || rm -f -- "$STAGED_BINARY"
-	STAGED_BINARY=""
-}
-
-require_install_directory() {
-	local directory="$1" hint="${2:-pass --dir with a folder you own}" existing="$1"
-	while [[ ! -e "$existing" && "$existing" != / ]]; do
-		existing="$(dirname -- "$existing")"
-	done
-	[[ -d "$existing" && -w "$existing" ]] || die "cannot write to $directory; $hint"
-	[[ ! -d "$directory/ownserp" ]] || die "$directory/ownserp is a folder, so no binary can be installed there; move that folder away, or $hint"
-}
-
-install_binary() {
-	local binary="$1" directory="$2" version version_status=0
-	[[ -x "$binary" ]] || die "the build did not produce $binary; if cargo wrote it to target/TRIPLE/PROFILE because CARGO_BUILD_TARGET or build.target in .cargo/config.toml is set, unset that setting and run this again"
-	require_install_directory "$directory"
-	mkdir -p -- "$directory" || die "cannot create $directory; pass --dir with a folder you own"
-	find "$directory" -maxdepth 1 -type f -name '.ownserp.new.*' -mmin +60 -exec rm -f -- {} + 2>/dev/null || true
-	find_timeout_runner
-	STAGED_BINARY="$(mktemp "$directory/.ownserp.new.XXXXXX")" || die "cannot stage the binary in $directory"
-	install -m 0755 -- "$binary" "$STAGED_BINARY" || {
-		discard_staged_binary
-		die "could not copy $binary into $directory"
-	}
-	version="$(with_timeout 30 "$STAGED_BINARY" --version 2>&1)" || version_status=$?
-	if [[ $version_status -ne 0 ]]; then
-		discard_staged_binary
-		if command_timed_out "$version_status"; then
-			die "the new binary did not answer --version within 30 seconds, so $directory/ownserp was left as it was; run $(shell_command "$binary" --version) by hand to see why"
-		fi
-		die "the new binary does not run, so $directory/ownserp was left as it was: ${version:-no output}"
-	fi
-	mv -f -- "$STAGED_BINARY" "$directory/ownserp" || {
-		discard_staged_binary
-		die "could not replace $directory/ownserp"
-	}
-	STAGED_BINARY=""
-	log_line SUCCESS "installed $version to $directory/ownserp"
-}
-
-warn_unless_first_on_path() {
-	local directory="$1" path_binary
-	case ":$PATH:" in
-	*":$directory:"*) ;;
-	*) warn "$directory is not on PATH; add this line to your shell profile: export PATH=\"$directory:\$PATH\"" ;;
-	esac
-	path_binary="$(command -v ownserp 2>/dev/null || true)"
-	if [[ -n "$path_binary" && ! "$path_binary" -ef "$directory/ownserp" ]]; then
-		warn "the shell runs $path_binary, not $directory/ownserp; remove that copy, or put $directory first on PATH"
-	fi
-}
-
 cargo_running() {
 	pgrep -x cargo >/dev/null 2>&1
+}
+
+list_servers_to_reconnect() {
+	local listing line action
+	listing="$(list_old_servers "$1" 2>&1)"
+	while IFS= read -r line; do
+		if [[ "$line" =~ \ old\ ownserp\ ([0-9]+\.[0-9]+\.[0-9]+[^\ ,]*) && "$(version_order "${BASH_REMATCH[1]}" 4.0.0)" != newer ]]; then
+			action="restart it"
+			[[ "$line" != *", over stdio, "* ]] || action="reconnect this session"
+			line+="; $action soon, because ownserp 4.0.0 and older cannot read today's run-once store, so a call with a runOnceKey fails there"
+		fi
+		printf '%s\n' "$line" >&2
+	done <<<"$listing"
 }
 
 dir_kb() {
@@ -471,36 +428,6 @@ use_pinned_toolchain() {
 	else
 		warn "Rust $pinned from rust-toolchain.toml is not installed through rustup, so the cargo on PATH $purpose; run: rustup toolchain install $pinned"
 	fi
-}
-
-host_platform() {
-	local system
-	system="$(uname -s)"
-	case "$system" in
-	Linux) printf 'linux\n' ;;
-	Darwin) printf 'macos\n' ;;
-	MINGW* | MSYS* | CYGWIN* | Windows_NT)
-		die "Windows is not supported; this script installs on Linux and macOS only"
-		;;
-	*)
-		die "unknown platform: $system; this script installs on Linux and macOS only"
-		;;
-	esac
-}
-
-host_arch() {
-	local machine system
-	machine="$(uname -m)"
-	system="$(uname -s)"
-	if [[ "$system" == Darwin && "$machine" == x86_64 && "$(sysctl -in sysctl.proc_translated 2>/dev/null || true)" == 1 ]]; then
-		printf 'aarch64\n'
-		return 0
-	fi
-	case "$machine" in
-	x86_64 | amd64) printf 'x86_64\n' ;;
-	arm64 | aarch64) printf 'aarch64\n' ;;
-	*) die "unknown architecture: $machine; supported: x86_64 and aarch64" ;;
-	esac
 }
 
 workspace_field() {
