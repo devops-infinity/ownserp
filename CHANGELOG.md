@@ -6,8 +6,11 @@ The minimum supported Rust version is 1.94. Raising it is recorded in this file 
 
 ## [Unreleased]
 
+A client that closed the error output of `ownserp serve` set off thousands of crashes a second; that is fixed. Only a Rust program that uses `ownserp-core` has a step to upgrade, and `UPGRADING.md` gives it.
+
 ### Changed
 
+- The gate, the installer, and the tag step clean old build data out of `target/` in each run.
 - **Breaking for a program that uses `ownserp-core`:** `note_panic` takes the message of the panic as its third argument.
 - The gate of the repository keeps passes per Bats file and per crate, so a change reruns only the steps that read it.
 - An `internal.error` says what failed, not only where. Quoted values, addresses, long keys, and folder paths are left out. One place is written at most once a second, with the count of what happened in between.
