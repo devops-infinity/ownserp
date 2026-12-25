@@ -129,7 +129,6 @@ struct Shared {
 }
 
 impl HttpState {
-    /// How long a request may wait for a place: as long as its call may take.
     fn longest_wait(&self, request: &Request) -> Duration {
         full_path(request)
             .strip_prefix(rest::REST_PREFIX)
@@ -375,7 +374,6 @@ fn mcp_service(state: &HttpState) -> McpService {
     config.json_response = true;
     config.legacy_session_mode = false;
     config.max_request_body_bytes = MAX_BODY_BYTES;
-    // require_host and reject_origin already checked every request that reaches this service.
     config.allowed_hosts = Vec::new();
     let handler = state.handler.clone();
     StreamableHttpService::new(
@@ -399,7 +397,6 @@ fn protected_router(state: HttpState, service: McpService) -> Router {
             state.clone(),
             gate::count_mcp_tool_calls,
         ))
-        // A body gets its time once its request has a place, not while it waits for one.
         .layer(RequestBodyDeadlineLayer::new(state.body_deadline))
         .layer(middleware::from_fn_with_state(
             state.clone(),

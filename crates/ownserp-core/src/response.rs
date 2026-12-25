@@ -98,7 +98,6 @@ pub(crate) const NOTE_CODES: &[&str] = &[
     note::SOURCE_CUT,
 ];
 
-/// How much a note takes away from its answer; None is a hint that takes nothing away.
 fn note_level(code: &str) -> Option<ProblemLevel> {
     match code {
         note::ANGLE_FAILED
@@ -136,7 +135,6 @@ pub(crate) struct Note {
     pub(crate) next_step: String,
 }
 
-/// A call that helps with what a problem says.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct NoteCall {
@@ -190,7 +188,6 @@ pub(crate) fn note_clauses(notes: &[Note]) -> String {
     notes.iter().map(Note::clause).collect()
 }
 
-/// Edits a finished answer and adds one note to it, in the body and in its text.
 pub(crate) fn with_added_note(
     result: CallToolResult,
     added: &Note,
@@ -219,7 +216,6 @@ fn is_cut(body: &Map<String, Value>) -> bool {
     body.get("truncated").and_then(Value::as_bool) == Some(true)
 }
 
-/// Makes room for more members in a body that must stay within the size an answer may have.
 fn make_room(body: &mut Map<String, Value>, added_bytes: usize) {
     let was_cut = is_cut(body);
     let room = projection::MAX_RESULT_BYTES.saturating_sub(added_bytes);
@@ -242,12 +238,10 @@ fn cut_for_notice() -> Note {
 }
 
 fn byte_count(added: &impl Serialize) -> usize {
-    // The cut note, a member name, and its brackets need room too.
     const MARGIN: usize = 400;
     serde_json::to_vec(added).map_or(0, |text| text.len().saturating_add(MARGIN))
 }
 
-/// Adds a note to a finished answer that stays within the size an answer may have.
 pub(crate) fn with_fitted_note(result: CallToolResult, added: &Note) -> CallToolResult {
     with_added_note(result, added, |body| make_room(body, byte_count(added)))
 }
@@ -259,7 +253,6 @@ fn problem_lines(problems: &[Problem]) -> String {
         .collect()
 }
 
-/// Adds the problems to the text alone, for an answer whose body lists them already.
 pub(crate) fn with_problem_lines(result: CallToolResult, problems: &[Problem]) -> CallToolResult {
     if problems.is_empty() {
         return result;
@@ -267,7 +260,6 @@ pub(crate) fn with_problem_lines(result: CallToolResult, problems: &[Problem]) -
     rewrite_body(result, |_| {}, Some(&problem_lines(problems)))
 }
 
-/// Adds the problems a listener has not heard yet to an answer or an error, in the body and in its text.
 pub(crate) fn with_problems(result: CallToolResult, problems: &[Problem]) -> CallToolResult {
     if problems.is_empty() {
         return result;
@@ -344,7 +336,6 @@ pub(crate) struct CostInfo {
 }
 
 impl CostInfo {
-    /// Marks the credits as an estimate, for a call whose cost Serper did not report.
     pub(crate) fn estimated(self, is_estimate: bool) -> Self {
         Self {
             is_estimate: is_estimate.then_some(true),
@@ -352,7 +343,6 @@ impl CostInfo {
         }
     }
 
-    /// The word before "cost" in a text, so an estimate never reads as the real cost.
     pub(crate) fn cost_word(&self) -> &'static str {
         if self.is_estimate == Some(true) {
             "estimated cost"
@@ -374,7 +364,6 @@ impl CostInfo {
     }
 }
 
-/// What a text of a result says about the place of the whole result.
 pub(crate) const WHERE_RESULTS_ARE: &str =
     "\nThe results are in structuredContent; pass resultText full to get them as text.";
 
@@ -422,7 +411,6 @@ pub(crate) struct ResolveOutput {
     pub(crate) cost: CostInfo,
     #[serde(default)]
     pub(crate) truncated: bool,
-    // Spelled out, its members would add 15 KB to the tool list that every client reads.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     #[schemars(with = "Vec<Value>")]
     pub(crate) problems: Vec<Problem>,

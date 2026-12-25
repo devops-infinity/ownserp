@@ -10,10 +10,8 @@ use crate::utc::unix_now;
 
 const MAX_AT_ONCE: usize = 5;
 const SHOWN_AT_THE_OPENING: usize = 2;
-// Each command is a process of its own, so an open problem is said again after a while and not in every one.
 const SHELL_SAYS_AGAIN_AFTER_SECS: u64 = 3_600;
 
-/// The key of each problem a listener heard of, with the news id it heard.
 type Heard = BTreeMap<String, u64>;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -23,17 +21,14 @@ pub(super) struct ShellMark {
     heard_at: u64,
 }
 
-/// What each caller of one server heard, so every new session hears of what is still open.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct Sessions(Arc<Mutex<BTreeMap<String, Heard>>>);
 
 impl Sessions {
-    /// A client of this caller opened a session, which has heard nothing yet.
     pub(crate) fn begin(&self, caller: Option<&str>) {
         lock(&self.0).remove(caller.unwrap_or(OPERATOR));
     }
 
-    /// The problems this caller has not heard yet, the worst first; each is told once until it changes.
     pub(crate) fn take_news(
         &self,
         ledger_dir: &Path,
@@ -46,7 +41,6 @@ impl Sessions {
         shown(&news, may_call)
     }
 
-    /// The same for log messages, which a client may drop, so an answer still tells each of them.
     pub(crate) fn take_messages(
         &self,
         ledger_dir: &Path,
@@ -72,7 +66,6 @@ impl Sessions {
         news
     }
 
-    /// The same problems without marking them as heard, for an answer that perhaps nobody reads.
     pub(crate) fn peek_news(
         &self,
         ledger_dir: &Path,
@@ -85,7 +78,6 @@ impl Sessions {
     }
 }
 
-/// Who a problem is told to: a client of a running server, or a single command in a shell.
 #[derive(Debug, Clone)]
 pub(crate) enum Listener {
     Session(Sessions),
@@ -157,7 +149,6 @@ fn mark_told(ledger_dir: &Path, caller: &str, news: &[(String, Entry)]) {
         store::change(ledger_dir, is_of_this_process, |states| {
             let mut has_marked = false;
             for (key, seen) in &told {
-                // A state that changed meanwhile is news again.
                 if let Some(entry) = states
                     .get_mut(key)
                     .filter(|entry| entry.news_id == seen.news_id)
@@ -205,7 +196,6 @@ fn take_shell_news(ledger_dir: &Path, may_call: &dyn Fn(&str) -> bool) -> Vec<Pr
     shown(&news, may_call)
 }
 
-/// The lines that open the instructions of a session while problems are open; an answer tells them too.
 pub(crate) fn opening_problems(
     ledger_dir: &Path,
     caller: Option<&str>,

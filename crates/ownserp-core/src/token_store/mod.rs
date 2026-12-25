@@ -235,7 +235,6 @@ impl TokenStore {
         crate::server::run_once::RunOnceStore::in_ledger_dir(ledger_dir).forget_caller(name)
     }
 
-    // A skipped entry with the same id or name would let its holder in once the first one is gone.
     fn drop_skipped(&mut self, gone: &StoredToken) {
         self.skipped_tokens
             .retain(|entry| !entry.is_called(&gone.id) && !entry.is_called(&gone.name));

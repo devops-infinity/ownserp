@@ -187,7 +187,6 @@ pub fn remove(ledger_dir: &Path) -> (Vec<PathBuf>, Option<Error>) {
 
 fn hold_run_once_lock(ledger_dir: &Path) -> Result<Option<File>> {
     let path = ledger_dir.join(RUN_ONCE_LOCK_FILE);
-    // A link or a folder there is no lock any server can hold.
     if !std::fs::symlink_metadata(&path).is_ok_and(|found| found.is_file()) {
         return Ok(None);
     }

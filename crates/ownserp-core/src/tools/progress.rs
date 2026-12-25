@@ -54,7 +54,6 @@ pub(crate) async fn reporting<F: Future>(progress: Progress, call: F) -> F::Outp
     CURRENT.scope(progress, call).await
 }
 
-/// Reports one finished unit of the running call when its caller asked for progress.
 pub(crate) fn step(total: Option<usize>, message: &str) {
     let _ = CURRENT.try_with(|progress| progress.step(total, message));
 }

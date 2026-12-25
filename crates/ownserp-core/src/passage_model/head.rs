@@ -74,7 +74,6 @@ fn dot(left: &[f32], right: &[f32]) -> f32 {
     left.iter().zip(right).map(|(one, other)| one * other).sum()
 }
 
-// The exact error-function GELU, through the Abramowitz and Stegun 7.1.26 approximation of erf.
 pub(super) fn gelu(x: f32) -> f32 {
     let scaled = x / std::f32::consts::SQRT_2;
     let magnitude = scaled.abs();

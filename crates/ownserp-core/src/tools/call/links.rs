@@ -13,24 +13,19 @@ use crate::projection;
 use crate::response::{Note, note};
 use crate::text::counted;
 
-// Serper answered one of 15 requests at once with 429, too many requests.
 const REQUESTS_SIDE_BY_SIDE: usize = 5;
 
-/// How long the links of an answer may hold it up.
 #[derive(Debug, Clone, Copy)]
 pub(super) struct LinkWait {
     longest: Duration,
-    /// What is left once Serper says that the quota is used up. From then on it gives about one address in 8 seconds.
     after_quota: Duration,
 }
 
-/// For an answer that is there already: its open links name their site, and `resolve` gets the one that is needed.
 pub(super) const ANSWER_WAIT: LinkWait = LinkWait {
     longest: Duration::from_secs(10),
     after_quota: Duration::from_secs(3),
 };
 
-/// For pages that are read next, which cannot be read without their address.
 pub(super) const READING_WAIT: LinkWait = LinkWait {
     longest: Duration::from_secs(20),
     after_quota: Duration::from_secs(20),
@@ -45,8 +40,6 @@ impl LinkWait {
     }
 }
 
-/// Asks the free resolver for every Google redirect link in these answers, the first results first, and puts the
-/// addresses it gives in their place. A link without an answer in time stays as it is.
 pub(super) async fn resolve_links_in(
     context: &ToolContext,
     answers: &mut [&mut Value],
@@ -68,7 +61,6 @@ pub(super) async fn resolve_links_in(
     }
 }
 
-/// Says how many links of an answer are still redirects, and what to do with the one that is needed.
 pub(super) fn unresolved_note(answer: &Value) -> Option<Note> {
     let mut links = Vec::new();
     projection::collect_goto_links(answer, &mut links);
@@ -95,7 +87,6 @@ enum Told {
     Nothing,
 }
 
-// One link for each request, because a link that Serper holds back keeps the others of its request waiting too.
 async fn addresses_of(
     context: &ToolContext,
     mut open: VecDeque<String>,

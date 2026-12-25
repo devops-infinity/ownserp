@@ -51,7 +51,6 @@ impl StartFault {
         self.error.problem_text()
     }
 
-    /// The refusal of a tool that depends on the settings.
     pub(super) fn refusal_of(&self, tool: &str) -> Option<Error> {
         (!matches!(tool, STATUS_TOOL | USAGE_TOOL)).then(|| Error::Refused {
             code: code::CONFIG_ERROR,
@@ -60,7 +59,6 @@ impl StartFault {
         })
     }
 
-    /// The settings once they can be used; without a call, only a changed profile is worth another try.
     pub(super) fn try_again(&self, settings: &Settings, is_called: bool) -> Option<Settings> {
         let profile = settings
             .profile_path()

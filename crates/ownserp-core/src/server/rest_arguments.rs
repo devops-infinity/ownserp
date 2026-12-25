@@ -183,7 +183,6 @@ pub(super) async fn read_arguments(request: Request) -> Result<Map<String, Value
     }
 }
 
-/// Whether the GET route at this path does something with the query parameter, or refuses it by name.
 fn reads_parameter(path: &str, name: &str) -> bool {
     let kind = path
         .strip_prefix(REST_PREFIX)
@@ -214,7 +213,6 @@ fn unread_parameters(path: &str, query: &str) -> String {
     names.join(", ")
 }
 
-/// Names each query parameter that a GET route does not read, so nobody takes its answer for a filtered one.
 pub(super) async fn name_unread_parameters(request: Request, next: Next) -> Response {
     let unread = match request.uri().query() {
         Some(query) if matches!(*request.method(), Method::GET | Method::HEAD) => {

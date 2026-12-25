@@ -16,7 +16,6 @@ pub(crate) const STATUS_TOOL: &str = "status";
 pub(crate) const USAGE_TOOL: &str = "usage";
 pub(crate) const BATCH_TOOL: &str = "batch";
 pub(crate) const RESEARCH_TOOL: &str = "research";
-// A research run chains several searches and page reads inside one call deadline.
 const RESEARCH_TIMEOUT_FACTOR: u64 = 4;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

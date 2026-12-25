@@ -141,14 +141,11 @@ fn stop(error: &clap::Error) -> ! {
     std::process::exit(error.exit_code())
 }
 
-/// Flags whose loss could open a tool that the operator closed, or count in another ledger.
 const GUARDING_FLAGS: [&str; 4] = ["--allowed-tools", "--no-batch", "--ledger-dir", "--profile"];
 
-/// The words of a serve command that this build does not know.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct UnknownWords {
     pub(crate) names: Vec<String>,
-    /// Why the tools stay closed: a word looks like a misspelled flag that guards them.
     pub(crate) misspelled: Option<String>,
 }
 
@@ -163,7 +160,6 @@ fn misspelled_guard(error: &clap::Error, name: &str) -> Option<String> {
     })
 }
 
-/// The place of the word that this build does not know, in the words of a serve command.
 fn unknown_word(error: &clap::Error, words: &[OsString]) -> Option<usize> {
     if error.kind() != ErrorKind::UnknownArgument || subcommand_word(words) != Some("serve") {
         return None;
@@ -181,7 +177,6 @@ fn unknown_word(error: &clap::Error, words: &[OsString]) -> Option<usize> {
     })
 }
 
-/// Reads the words, and leaves out each one that an update removed when an MCP client started the server, because nobody reads the refusal then.
 fn matches_of(
     command: &clap::Command,
     words: &mut Vec<OsString>,
@@ -207,7 +202,6 @@ fn matches_of(
     }
 }
 
-// The value of a flag can be a secret, so only the name of the flag is repeated.
 fn flag_name(word: &str) -> String {
     match word.split_once('=') {
         Some((name, _)) => name.to_owned(),

@@ -210,7 +210,6 @@ pub(super) fn cost_info(context: &ToolContext, credits: u32, cache_age: Option<u
     }
 }
 
-/// Holds the credits of a call in flight; a claim that cannot be written never stops the call.
 pub(super) async fn reserve_credits(context: &ToolContext, credits: u32) -> Option<Reservation> {
     let ledger = context.ledger.clone();
     let caller = caller_policy::scoped_caller();

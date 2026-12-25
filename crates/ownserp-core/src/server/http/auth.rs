@@ -137,7 +137,6 @@ pub(super) async fn current_view(
     is_token_sent: bool,
 ) -> Option<StoreView> {
     let cached = credentials.store.as_ref().map(|live| live.cached(now));
-    // A sent token is judged by the files as they are now, so a removed one stops on its next request.
     let has_files = credentials.store.is_some() || credentials.static_tokens.is_watched();
     if !has_files {
         return None;
@@ -293,7 +292,6 @@ impl Default for AuthLog {
 }
 
 impl AuthLog {
-    // Only a token whose secret matches the store reaches this map, so a stranger cannot grow it.
     fn admit_store_refusal(&self, id: &str, now: Instant) -> Option<u64> {
         lock(&self.store_refusals)
             .entry(id.to_owned())

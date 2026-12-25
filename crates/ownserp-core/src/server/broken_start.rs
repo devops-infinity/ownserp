@@ -14,7 +14,6 @@ use super::{APP_NAME, VERSION};
 use crate::error::{Error, Result};
 use crate::tools::specs::STATUS_TOOL;
 
-/// Answers a client in place of a server whose own parts could not be built, so the fault is not a silent end.
 #[derive(Clone)]
 struct BrokenStart {
     error: Arc<Error>,

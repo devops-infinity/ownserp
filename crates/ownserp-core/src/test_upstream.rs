@@ -16,7 +16,6 @@ pub(crate) async fn delayed_search_upstream(delay: Duration, status: u16) -> wir
     server
 }
 
-/// Fails when a request sends no user agent, or a header that names this tool.
 pub(crate) async fn assert_requests_name_no_tool(server: &wiremock::MockServer) -> usize {
     let requests = server.received_requests().await.expect("recording");
     for request in &requests {

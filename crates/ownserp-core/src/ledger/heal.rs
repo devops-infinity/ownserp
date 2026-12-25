@@ -18,7 +18,6 @@ use super::rollover::{Carry, carried_rows, start_carried_chain};
 const ROW_START: &[u8] = b"{\"seq\":";
 pub(super) const DAMAGED_MARK: &str = "damaged";
 
-/// What can still be read from a ledger file, whatever its chain says.
 #[derive(Debug)]
 pub(super) struct Salvage {
     pub(super) cursor: Cursor,
@@ -64,7 +63,6 @@ pub(super) fn salvage(file: &File) -> Result<Salvage> {
             Line::Blank => {}
             Line::Garbage(_) => found.unreadable_lines = found.unreadable_lines.saturating_add(1),
             Line::Row(row) => {
-                // The same row written twice is one call, so its credits count once.
                 if hashes.insert(row.hash.clone()) {
                     found.cursor.absorb(&row);
                     found.rows = found.rows.saturating_add(1);
@@ -93,7 +91,6 @@ fn is_cut_row(raw: &[u8]) -> bool {
     raw.starts_with(ROW_START) || ROW_START.starts_with(raw) || raw.iter().all(|byte| *byte == 0)
 }
 
-/// Moves a damaged ledger aside and starts a chain that carries every readable row; the caller holds the exclusive lock.
 pub(super) fn heal(file: &File, path: &Path) -> Result<bool> {
     if convert_old_form(file, path)? {
         return Ok(true);
@@ -128,7 +125,6 @@ pub(super) fn heal(file: &File, path: &Path) -> Result<bool> {
     Ok(true)
 }
 
-// Off Unix a process that waited for the lock can hold a file that another process already replaced.
 fn is_still_in_place(file: &File, path: &Path) -> Result<bool> {
     if !file_matches(path, file)? {
         return Ok(false);

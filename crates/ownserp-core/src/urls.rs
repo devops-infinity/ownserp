@@ -84,7 +84,6 @@ pub(crate) fn dedupe_key(raw: &str) -> String {
     key
 }
 
-/// What to say when Serper could not read a URL on this machine or a private network.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct LocalAddressAdvice {
     pub(crate) reason: String,

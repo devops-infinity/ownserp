@@ -20,7 +20,6 @@ pub(crate) fn multi_thread() -> anyhow::Result<Runtime> {
         .context("building the multithread runtime")
 }
 
-/// Whether an MCP client holds the other end of the standard input, and not a terminal, a file, or /dev/null.
 #[cfg(unix)]
 pub(crate) fn has_client() -> bool {
     use std::os::fd::AsFd;

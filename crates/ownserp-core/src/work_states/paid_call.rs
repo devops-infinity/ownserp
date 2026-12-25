@@ -14,12 +14,9 @@ tokio::task_local! {
     static PAID_CALL: Arc<PaidCall>;
 }
 
-/// How a paid call ended for the caller that sent it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum CallEnd {
-    /// The caller got an answer or an error.
     Answered,
-    /// Nobody waited for the answer any more.
     CutOff(&'static str),
 }
 
@@ -31,7 +28,6 @@ struct Sent {
     is_over: bool,
 }
 
-/// A call that sends paid requests, kept as running from its first one, so a killed process leaves a trace of it.
 #[derive(Debug)]
 pub(crate) struct PaidCall {
     ledger_dir: PathBuf,
@@ -64,7 +60,6 @@ impl PaidCall {
             ))
     }
 
-    /// The most credits that the requests of this call can have cost so far.
     pub(crate) fn at_risk(&self) -> u64 {
         lock(&self.sent).credits
     }
@@ -94,7 +89,6 @@ impl PaidCall {
         let now = unix_now();
         let run = store::own_run(&self.ledger_dir);
         store::change(&self.ledger_dir, false, |states| {
-            // A call that ended while this write waited never sent the request.
             if lock(&self.sent).is_over {
                 return None;
             }
@@ -108,7 +102,6 @@ impl PaidCall {
         });
     }
 
-    /// Ends the call: an answered one is forgotten, and a cut off one is told to its caller later.
     pub(crate) fn end(&self, end: CallEnd) {
         let (key, credits) = {
             let mut sent = lock(&self.sent);
@@ -118,7 +111,6 @@ impl PaidCall {
         let Some(key) = key else {
             return;
         };
-        // A call that left before its request was sent cost nothing, so there is nothing to tell.
         let end = if credits == 0 { CallEnd::Answered } else { end };
         let message = store::change(&self.ledger_dir, false, |states| match end {
             CallEnd::Answered => states.remove(&key).map(|_| None),
@@ -148,7 +140,6 @@ impl Drop for PaidCall {
 
 fn new_key() -> String {
     let mut bytes = [0u8; CALL_ID_BYTES];
-    // Without random bytes the time still tells two calls apart.
     if getrandom::fill(&mut bytes).is_err() {
         bytes = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -158,12 +149,10 @@ fn new_key() -> String {
     format!("call:{}", hex::encode(bytes))
 }
 
-/// Replaces the estimate of one sent request with what it cost, once that is known.
 pub(crate) fn note_billed(estimated: u32, billed: u32) {
     let _ = PAID_CALL.try_with(|call| call.settle(estimated, billed));
 }
 
-/// The call that sends a paid request now, for a write on a thread that may block.
 pub(crate) fn note_paid_request() -> Option<impl FnOnce(u32) + Send + 'static> {
     let call = PAID_CALL.try_with(Arc::clone).ok()?;
     Some(move |credits| call.send(credits))

@@ -66,7 +66,6 @@ impl ProgramFile {
         })
     }
 
-    /// What changed at the path since the last look; a new file is judged once it stayed the same between two looks.
     pub(super) fn look(&self) -> Option<ProgramNews> {
         let now = target_stamp_of(&self.path).ok()??;
         let mut seen = lock(&self.seen);

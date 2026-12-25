@@ -97,7 +97,6 @@ pub(super) struct Inner {
     pub(super) flusher: Arc<AtomicBool>,
     pub(super) heartbeat: Arc<AtomicBool>,
     heartbeat_signal: Arc<Signal>,
-    /// The time in this process's claim as it stands on disk; 0 is no claim.
     claimed_at_ms: AtomicU64,
     expired_since_by_claim_id: Mutex<BTreeMap<String, Instant>>,
     #[cfg(test)]
@@ -329,7 +328,6 @@ impl Inner {
         self.lost_credits.load(Ordering::Acquire)
     }
 
-    // A writer drains the queue under the ledger lock, so an empty queue is final only once it is free.
     pub(super) fn wait_for_writer(&self) -> Result<()> {
         if !self.path.exists() {
             return Ok(());
@@ -364,7 +362,6 @@ impl Inner {
                 "no ledger folder is known until the settings can be used".into(),
             ));
         }
-        // A ledger that could not be opened at the start is opened here, once the fault is gone.
         if lock(&self.chain).identity.is_none() {
             prepare_dir(&self.path)?;
         }
@@ -414,7 +411,6 @@ impl Inner {
         outcome
     }
 
-    /// Keeps on disk how many rows only this process holds, so a process that dies with them is noticed.
     pub(super) fn tell_waiting_rows(&self) {
         let rows = self.queued_len();
         let was_told = self.has_told_waiting_rows.swap(rows > 0, Ordering::AcqRel);
@@ -434,7 +430,6 @@ impl Inner {
 
     fn roll_over_if_large(&self, chain: &mut ChainState, file: &File) {
         let limit = self.rotate_after.load(Ordering::Acquire);
-        // Off Unix a waiting process cannot see that the path now names another file.
         if !cfg!(unix) || !file_len(file).is_ok_and(|length| length > limit) {
             return;
         }
@@ -459,7 +454,6 @@ impl Inner {
                     archive = %archive.display(),
                     "the ledger passed its size limit, so it was archived and a new chain carries its spend and each caller's last 24 hours"
                 );
-                // Read now, so a new file that somebody removes before the next write is missed.
                 if let Ok(fresh) = File::open(&self.path) {
                     let _ = chain.sync_with(&fresh, &self.path, false);
                 }
@@ -616,7 +610,6 @@ impl Inner {
         Ok(())
     }
 
-    // A sleep or a clock jump makes a live claim look expired until its owner's next heartbeat.
     fn long_expired_claims(&self, expired_claims: Vec<Claim>) -> Vec<Claim> {
         let now = Instant::now();
         let mut expired_since_by_claim_id = lock(&self.expired_since_by_claim_id);
@@ -646,7 +639,6 @@ impl Inner {
     fn store_board(&self, board: &Board, recorded_claim_ids: Option<&[String]>) -> Result<()> {
         self.board_dirty.store(false, Ordering::Release);
         let share = self.own_share();
-        // A publish with nothing to change writes nothing, so it cannot show that a failed write cleared.
         let probed = if self.board_unwritable.load(Ordering::Acquire) {
             probe_write(&self.board_path)
         } else {
@@ -1097,7 +1089,6 @@ fn abandoned_row(claim: &Claim, credits: u64, caller: Option<&str>) -> Queued {
     let mut row = ledger_written_row(ABANDONED_TOOL, ABANDONED_STATUS, credits);
     row.record.args_hash = claim.ledger_id();
     row.record.caller = caller.map(str::to_owned);
-    // The claim's own time, so a caller's day ends 24 hours after the call and not after this row.
     row.observed_unix = row.observed_unix.min(claim.ts_unix_ms / 1_000);
     row
 }

@@ -172,7 +172,6 @@ async fn a_chunked_body_over_the_limit_is_a_payload_too_large_problem() {
     let server = serve("chunked").await;
     let port = server.port;
     let size = 1024 * 1024 + 1;
-    // The chunk stays open, so the server has no unread bytes left when it answers and closes.
     let request = format!(
         "POST /v1/search HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\nAuthorization: Bearer {TOKEN}\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\n\r\n{size:x}\r\n{}",
         "x".repeat(size)

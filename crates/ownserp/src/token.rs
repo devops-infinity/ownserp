@@ -181,7 +181,6 @@ fn create(
     })
 }
 
-// A closed pipe is a failure here, because the token would be lost without a word.
 fn write_secret(output: &SecretString) -> io::Result<()> {
     let mut stdout = io::stdout().lock();
     stdout.write_all(output.expose_secret().as_bytes())?;

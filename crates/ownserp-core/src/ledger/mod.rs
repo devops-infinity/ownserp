@@ -163,7 +163,6 @@ pub struct LedgerRow {
     pub(crate) caller: Option<String>,
     #[serde(default, skip_serializing_if = "is_zero")]
     pub(crate) carried_calls: u64,
-    // No part of the hash, so a build that does not know it still verifies the chain.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) settles: Option<Settles>,
     pub(crate) v: u64,
@@ -172,8 +171,6 @@ pub struct LedgerRow {
     pub(crate) hash: String,
 }
 
-/// The credits that a row takes out of the claim its process had on disk, so a process that was killed before it could
-/// rewrite the claim never counts them twice.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct Settles {
     pub(crate) owner: String,
@@ -562,7 +559,6 @@ impl fmt::Debug for Reservation {
 }
 
 impl Reservation {
-    /// The credits that this process's claim still holds for the call.
     fn unsettled_credits(&self) -> u64 {
         if self.hold.settled.load(Ordering::Acquire) {
             0
@@ -613,7 +609,6 @@ impl Ledger {
         Self::open_within(path, LOCK_WAIT_LIMIT)
     }
 
-    /// Opens the ledger for a server, which starts in any case: rows wait in memory until the file can be opened.
     pub(crate) fn open_or_wait(path: PathBuf) -> Self {
         Self::open(&path).unwrap_or_else(|error| {
             let ledger = Self::unopened(path);
@@ -622,7 +617,6 @@ impl Ledger {
         })
     }
 
-    /// A ledger without a file, for a server that does not know its ledger folder yet.
     pub(crate) fn without_folder() -> Self {
         let ledger = Self::unopened(PathBuf::new());
         ledger.inner.mark_fault(&Error::Ledger(
@@ -638,7 +632,6 @@ impl Ledger {
         }
     }
 
-    /// Takes over the rows that wait in another ledger, so a server that finds its folder late loses none.
     pub(crate) fn adopt_rows(&self, other: &Self) {
         for queued in other.inner.take_queued() {
             self.inner.enqueue(queued);
@@ -646,7 +639,6 @@ impl Ledger {
         self.tell_waiting_rows();
     }
 
-    /// Keeps on disk how many rows wait in the memory of this process.
     pub(crate) fn tell_waiting_rows(&self) {
         self.inner.tell_waiting_rows();
     }
@@ -885,7 +877,6 @@ impl Ledger {
         self.inner.is_healthy()
     }
 
-    /// Whether this process wrote to the ledger, so its health says something.
     pub(crate) fn has_written(&self) -> bool {
         self.inner.has_written()
     }

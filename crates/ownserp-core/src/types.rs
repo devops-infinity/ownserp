@@ -146,7 +146,6 @@ pub enum TimeFilter {
     All,
 }
 
-// Hand-written so the variant docs stay out of the served schema.
 impl JsonSchema for TimeFilter {
     fn schema_name() -> Cow<'static, str> {
         Cow::Borrowed("TimeFilter")

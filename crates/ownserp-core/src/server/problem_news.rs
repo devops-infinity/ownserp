@@ -26,7 +26,6 @@ use crate::work_states::{self, Listener, Problem, ProblemLevel, Sessions};
 const SEND_WAIT: Duration = Duration::from_secs(1);
 const MOST_ROUNDS: usize = 64;
 
-/// The client of a stdio session, and what each caller heard of the problems.
 #[derive(Debug, Default)]
 pub(super) struct Audience {
     told: Sessions,
@@ -59,13 +58,11 @@ const fn logging_level(level: ProblemLevel) -> LoggingLevel {
 }
 
 impl Audience {
-    /// A client opened a session, which has heard nothing yet.
     pub(super) fn begin(&self, caller: Option<&str>) {
         self.told.begin(caller);
         self.messaged.begin(caller);
     }
 
-    /// Keeps the client that takes messages at any time, which only a stdio session has.
     pub(super) fn follow(&self, client: Peer<RoleServer>) {
         *lock(&self.client) = Some(client);
     }
@@ -96,7 +93,6 @@ async fn send_problem(client: &Peer<RoleServer>, problem: &Problem, least_weight
 }
 
 impl OwnserpHandler {
-    /// Sends the client what is new since the last look: the problems, and that the tools changed.
     pub(super) async fn send_news(&self) {
         let Some(client) = self.audience.client() else {
             return;
@@ -127,7 +123,6 @@ impl OwnserpHandler {
         }
     }
 
-    /// Sends one client the problems that this caller was not sent yet.
     pub(super) async fn send_problems(
         &self,
         client: &Peer<RoleServer>,
@@ -167,7 +162,6 @@ impl OwnserpHandler {
         }
     }
 
-    /// The problems for this answer: what the caller has not heard yet, and what every answer says while it lasts.
     pub(super) fn problems_for_answer(
         &self,
         identity: &CallIdentity,
@@ -193,7 +187,6 @@ impl OwnserpHandler {
         self.with_lasting(&context, news, &may_call)
     }
 
-    /// Adds what every answer says while it lasts: rows that wait in memory, and settings that cannot be used.
     fn with_lasting(
         &self,
         context: &ToolContext,
@@ -230,7 +223,6 @@ impl OwnserpHandler {
         self.with_lasting(&context, news, &may_call)
     }
 
-    /// Adds the problems to an answer or an error that goes to its caller now.
     pub(super) async fn with_problems(
         &self,
         identity: &CallIdentity,
@@ -241,7 +233,6 @@ impl OwnserpHandler {
             .structured_content
             .as_ref()
             .is_some_and(Value::is_object);
-        // Nobody waits for the answer of a cancelled call, so its problems wait for the next one.
         let is_unread = is_cancelled(&call_result) && identity.surface() != Surface::Cli;
         if !can_carry || is_unread {
             return call_result;
@@ -258,7 +249,6 @@ impl OwnserpHandler {
         }
     }
 
-    /// The same for the answer of a task, which perhaps nobody asks for, so an answer tells them again.
     pub(super) async fn with_problems_unmarked(
         &self,
         identity: &CallIdentity,
@@ -275,7 +265,6 @@ impl OwnserpHandler {
     }
 }
 
-/// Adds to an answer that lists the open problems what it does not say: one that came up since then, and what is over.
 fn with_unlisted(call_result: CallToolResult, news: Vec<Problem>) -> CallToolResult {
     let (open, over): (Vec<Problem>, Vec<Problem>) =
         news.into_iter().partition(|problem| problem.is_open);

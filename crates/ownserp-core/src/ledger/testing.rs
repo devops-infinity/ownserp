@@ -35,7 +35,6 @@ pub(crate) fn exclusive_holder(path: &Path) -> File {
     holder
 }
 
-/// Puts a row into the queue that has waited there for this long.
 pub(crate) fn queue_waiting_row(ledger: &Ledger, waited_secs: u64) {
     ledger.inner.enqueue(Queued {
         record: record(),
@@ -159,7 +158,6 @@ pub(super) fn plant_claim(ledger: &Path, owner: &str, credits: u64, ts_unix_ms: 
     write_board(ledger, &line);
 }
 
-/// Writes the reservation file under the ledger lock, which the flusher of an earlier reservation takes too.
 pub(super) fn write_board(ledger: &Path, text: &str) {
     let held = File::open(ledger).ok();
     if let Some(held) = &held {

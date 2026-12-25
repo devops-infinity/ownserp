@@ -44,7 +44,6 @@ pub(super) const READYZ_PATH: &str = "/readyz";
 pub(super) const METRICS_PATH: &str = "/metrics";
 pub(super) const MCP_PATH: &str = "/mcp";
 const PROBE_PATHS: [&str; 3] = [HEALTHZ_PATH, STARTUPZ_PATH, READYZ_PATH];
-// Nesting under the prefix does not match its trailing-slash form, so the outer router names it.
 pub(super) const REST_ROOT_SLASH_PATH: &str = "/v1/";
 const TOOL_LIST_REMEDY: &str = "GET /v1/tools lists every tool route this server answers.";
 const ARGUMENT_REMEDY: &str = "Fix the field that errors names and send the request again; GET /v1/tools/{name} lists each argument, its type, and its bounds.";

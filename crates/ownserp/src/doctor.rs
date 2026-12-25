@@ -148,7 +148,6 @@ struct Report {
     recorded: Vec<ownserp_core::Problem>,
 }
 
-/// One row of the report: what was checked, and what its findings say.
 #[derive(Debug)]
 struct Group {
     heading: &'static str,
@@ -181,7 +180,6 @@ impl Group {
         }
     }
 
-    /// The note that starts with `lead` becomes the value of a row without findings.
     fn stating(mut self, lead: &str) -> Self {
         if self.problem_count > 0 || self.warning_count > 0 {
             return self;
@@ -800,7 +798,6 @@ impl Report {
         }
     }
 
-    /// A warning as a problem of the page; a recorded problem keeps its own parts.
     fn warning_problem(&self, warning: &str) -> Problem {
         let recorded = self
             .recorded

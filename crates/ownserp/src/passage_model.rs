@@ -95,7 +95,6 @@ pub(crate) fn run(args: PassageModelArgs) -> anyhow::Result<()> {
     })
 }
 
-/// Hands a download that this process started and cannot finish to a process of its own, so a short command still installs the model.
 pub(crate) fn finish_download_detached() {
     if !passage_model_download_is_unfinished() {
         return;
@@ -105,7 +104,6 @@ pub(crate) fn finish_download_detached() {
     }
 }
 
-// Its own process group keeps a Ctrl-C at the terminal away from it.
 fn start_detached_sync(binary: PathBuf) -> std::io::Result<Child> {
     let mut command = Command::new(binary);
     command
@@ -134,7 +132,6 @@ fn download_line(file: &PassageModelFileReport) -> String {
     )
 }
 
-// Dropping the sync on a stop signal removes the temporary file it was writing.
 async fn until_stopped<T>(
     work: impl Future<Output = anyhow::Result<T>>,
     stop: impl Future<Output = u8>,

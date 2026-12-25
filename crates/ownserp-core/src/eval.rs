@@ -492,7 +492,6 @@ fn returned_results(structured: &Value) -> Vec<ReturnedResult> {
         .unwrap_or_default()
 }
 
-// An error carries no cost, and the ledger counts a call that may have been billed at its price.
 fn possibly_billed_credits(case: &GoldenCase, answer: &Value) -> u64 {
     let may_be_billed = answer
         .get(crate::error::MAY_BE_BILLED)

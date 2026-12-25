@@ -14,7 +14,6 @@ pub(super) const HOST_REMEDY: &str = "Call the server by a name or address it ac
 pub(super) const ORIGIN_REMEDY: &str = "Call the server from a page on a local address or name, from a client that sends no Origin header and no cross-site Sec-Fetch-Site header, or over stdio.";
 const SEC_FETCH_SITE: &str = "sec-fetch-site";
 
-/// The Host headers the server takes: the operator's list, or each local host and the bind address.
 #[derive(Debug, Clone)]
 pub(super) struct AcceptedHosts {
     hosts: Vec<HostIdentity>,
@@ -43,7 +42,6 @@ impl AcceptedHosts {
     }
 }
 
-/// The accepted hosts under the `allowed_hosts` of the profile as it is now.
 #[derive(Debug)]
 pub(super) struct LiveHosts {
     bind: String,
@@ -73,7 +71,6 @@ impl LiveHosts {
     }
 }
 
-/// An `http` or `https` origin on this machine or a private network, which no public web page can send.
 fn is_local_origin(value: &HeaderValue) -> bool {
     value
         .to_str()

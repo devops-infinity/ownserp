@@ -78,7 +78,6 @@ pub(super) fn shape_dates(envelope: &mut Value, dates: &DateShaping, now: u64) -
     notes
 }
 
-/// The least and the most days since a result was published, which are a year apart when only its year is known.
 fn age_range(item: &Value, now: u64) -> Option<(i64, i64)> {
     let field = |key: &str| item.get(key).and_then(Value::as_str);
     let date = field("date").or_else(|| field("publicationDate"));
@@ -105,7 +104,6 @@ struct Shaped {
 }
 
 pub(super) fn project(endpoint: Endpoint, raw: &Value, preset: Preset) -> Result<Projection> {
-    // Only a web search shows these, so only a web search may be marked as shortened by them.
     let sections = if endpoint == Endpoint::Search {
         projection::search_sections(raw, preset)
     } else {

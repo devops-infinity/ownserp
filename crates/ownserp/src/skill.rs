@@ -261,7 +261,6 @@ impl InstallOutcome {
     }
 }
 
-/// What happened to the copy of one client, or to the one folder that `--to` named.
 #[derive(Debug)]
 struct Placed {
     client: Option<&'static str>,
@@ -493,7 +492,6 @@ fn unreadable(file: &Path, error: &str, trigger: InstallTrigger) -> anyhow::Erro
     ))
 }
 
-// A cloned project can carry a SKILL.md link to any file of the user, such as a shell profile.
 fn link_out_of_project(file: &Path, real_file: Option<&Path>, project: &Path) -> Option<PathBuf> {
     let is_link = std::fs::symlink_metadata(file).is_ok_and(|found| found.file_type().is_symlink());
     let real_file = real_file.filter(|_| is_link)?;

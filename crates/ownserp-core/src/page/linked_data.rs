@@ -284,7 +284,6 @@ impl<'a> Graph<'a> {
         self.open.push(id);
         let resolved = self.clean_object(target, depth);
         self.open.pop();
-        // A result cut short by a cycle or the budget depends on the path, so it is not reused.
         if self.cuts == cuts {
             let weight = self.visits.saturating_sub(visits);
             self.resolved

@@ -9,7 +9,6 @@ use ownserp_core::{
 
 use crate::ui::{Check, Section, Status};
 
-/// Whether a person asked for the install or `serve` runs it at startup.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum InstallTrigger {
     Command,

@@ -7,7 +7,6 @@ use tokio::sync::oneshot;
 use super::{release_slot, take_slot};
 use crate::sync::lock;
 
-/// The places for running requests. One that finds none free waits its turn, and callers take turns.
 #[derive(Debug)]
 pub(super) struct RequestQueue {
     capacity: usize,
@@ -22,7 +21,6 @@ struct Lines {
     turn: u64,
 }
 
-/// The waiting requests of one caller, the oldest first.
 #[derive(Debug)]
 struct Line {
     caller: String,
@@ -31,7 +29,6 @@ struct Line {
     places: VecDeque<oneshot::Sender<Slot>>,
 }
 
-/// A place that a running request holds until it is dropped.
 #[derive(Debug)]
 pub(super) struct Slot {
     queue: Arc<RequestQueue>,
@@ -46,7 +43,6 @@ impl Drop for Slot {
             release_slot(&mut lines.held, &self.caller);
             self.queue.admit(&mut lines)
         };
-        // A client that left between the look and the handover gives its place back here, outside the lock.
         drop(refused);
     }
 }
@@ -59,7 +55,6 @@ impl RequestQueue {
         }
     }
 
-    /// The most places that one of several callers may hold, so the others always find one.
     pub(super) fn share(&self) -> usize {
         self.capacity.saturating_sub(self.capacity / 8).max(1)
     }
@@ -81,7 +76,6 @@ impl RequestQueue {
         self.running() == 0 && self.waiting() == 0
     }
 
-    /// Waits for a place at most as long as `wait`; the caller holds no more than `most` of them.
     pub(super) async fn enter(
         self: &Arc<Self>,
         caller: &str,
@@ -100,7 +94,6 @@ impl RequestQueue {
         tokio::time::timeout(wait, place).await.ok()?.ok()
     }
 
-    // Whoever waits was looked at when the last place came free, so a free place here is nobody else's.
     fn take(self: &Arc<Self>, lines: &mut Lines, caller: &str, most: usize) -> Option<Slot> {
         if lines.running >= self.capacity || !take_slot(&mut lines.held, caller.to_owned(), most) {
             return None;
@@ -112,7 +105,6 @@ impl RequestQueue {
         })
     }
 
-    /// Hands free places to those who wait, and returns the ones whose taker is gone.
     fn admit(self: &Arc<Self>, lines: &mut Lines) -> Vec<Slot> {
         let mut refused = Vec::new();
         while lines.running < self.capacity {
@@ -143,7 +135,6 @@ impl Lines {
         });
     }
 
-    /// The oldest request of the caller that runs the least, and among equals of the one served longest ago.
     fn next_in_turn(&mut self) -> Option<(String, usize, oneshot::Sender<Slot>)> {
         for line in &mut self.waiting {
             line.places.retain(|place| !place.is_closed());
@@ -176,7 +167,6 @@ mod tests {
             .expect("a place")
     }
 
-    /// Lets a request of this caller wait, and names the caller in `order` once it gets its place.
     async fn wait_in_line(
         queue: &Arc<RequestQueue>,
         caller: &'static str,

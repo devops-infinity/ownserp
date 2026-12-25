@@ -4,7 +4,7 @@ bats_require_minimum_version 1.5.0
 
 load helpers
 
-# shellcheck disable=SC2016 # the fake tool bodies expand in their own shell
+# shellcheck disable=SC2016
 setup() {
 	common_setup
 	unset CARGO_TARGET_DIR
@@ -81,7 +81,7 @@ install_run() {
 @test "install-local exits 2 on an unknown option, a missing value, and bad stale days" {
 	local arguments
 	for arguments in --mystery --dir --stale-days "--stale-days abc" --build-limit-gb "--build-limit-gb lots"; do
-		# shellcheck disable=SC2086 # each case is split into its flag and value on purpose
+		# shellcheck disable=SC2086
 		run --separate-stderr install_run $arguments
 		[ "$status" -eq 2 ]
 		[ -z "$output" ]

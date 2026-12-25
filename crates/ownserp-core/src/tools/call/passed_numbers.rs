@@ -8,7 +8,6 @@ use crate::ledger::ChainUse;
 use crate::numbers::{ReferenceNumber, call_cost_number, passed_note, shared_credits_number};
 use crate::response::{Note, note, with_fitted_note};
 
-/// Adds one note to an answer when a number the operator set for reference is passed.
 pub(super) async fn noted(
     context: &ToolContext,
     tool: &str,
@@ -49,7 +48,6 @@ fn unchecked_note() -> Note {
     )
 }
 
-/// The numbers with their use now, and whether the use of the day could not be read.
 async fn numbers_after(
     context: &ToolContext,
     credits: u64,

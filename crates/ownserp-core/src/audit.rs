@@ -40,7 +40,6 @@ pub(crate) async fn on_surface<F: std::future::Future>(surface: Surface, call: F
     SURFACE.scope(surface, call).await
 }
 
-/// The command line prints each failure itself, so a log line above it would repeat it.
 pub(crate) fn prints_its_own_failures() -> bool {
     SURFACE
         .try_with(|surface| *surface == Surface::Cli)

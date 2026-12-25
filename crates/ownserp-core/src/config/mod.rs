@@ -523,7 +523,6 @@ impl Settings {
         self
     }
 
-    /// Every setting that is given and changes nothing, each as one clause that names it and the cause.
     pub(crate) fn without_effect(&self) -> Vec<String> {
         let removed = self.removed_variables.iter().map(|(name, instead)| {
             let instead = instead.as_ref().map_or_else(String::new, |instead| {
@@ -561,7 +560,6 @@ impl Settings {
         self.api_key_source
     }
 
-    // SERPER_API_KEY wins over the keychain for the life of the process.
     pub(crate) fn key_reader(&self) -> Option<KeyReader> {
         self.key_reader
             .clone()

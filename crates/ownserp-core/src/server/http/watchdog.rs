@@ -40,7 +40,6 @@ impl Watchdog {
         })
     }
 
-    /// Watches a stdio server, whose client has no other process to turn to, so a hang is told and ends nothing.
     pub(in crate::server) fn telling(stale_after: Duration, ledger_dir: PathBuf) -> Self {
         Self::start_with(stale_after, BEAT_EVERY, move || {
             let message = format!(
@@ -73,7 +72,6 @@ impl Watchdog {
     }
 }
 
-// The hung part can hold the lock of the problem list, and the exit must not wait for that.
 fn tell_hang(ledger_dir: PathBuf, message: String) {
     let (done, wait) = std::sync::mpsc::channel();
     std::thread::spawn(move || {

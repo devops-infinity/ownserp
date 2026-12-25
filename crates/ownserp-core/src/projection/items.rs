@@ -254,7 +254,6 @@ pub(crate) fn suggestions(raw: &Value) -> Vec<Suggestion> {
 
 pub(crate) fn reviews(raw: &Value, preset: Preset) -> (Vec<ReviewItem>, bool) {
     shape_items(array(raw, "reviews"), |value| {
-        // The words of a review are what the call is for, so the short form keeps them too.
         let words = match preset {
             Preset::Minimal => Preset::Standard,
             other => other,
@@ -283,7 +282,6 @@ pub(crate) fn lens(raw: &Value, preset: Preset) -> (Vec<LensItem>, bool) {
             image_url: unless_minimal(preset, || text_field(value, "imageUrl")),
             link: text_field(value, "link"),
             source: text_field(value, "source"),
-            // The thumbnail is a small copy of the image, and lens answers with up to 60 of both.
             thumbnail_url: if text_field(value, "imageUrl").is_some() {
                 full_only(preset, || text_field(value, "thumbnailUrl"))
             } else {
@@ -328,7 +326,6 @@ pub(crate) fn holds_goto_link(value: &Value) -> bool {
     }
 }
 
-/// Adds every link that `holds_goto_link` would find.
 pub(crate) fn collect_goto_links(value: &Value, links: &mut Vec<String>) {
     match value {
         Value::Array(items) => items
@@ -348,7 +345,6 @@ pub(crate) fn collect_goto_links(value: &Value, links: &mut Vec<String>) {
     }
 }
 
-/// Puts each known address in the place of its link.
 pub(crate) fn replace_links(value: &mut Value, addresses: &BTreeMap<String, String>) {
     match value {
         Value::Array(items) => items

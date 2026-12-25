@@ -270,7 +270,6 @@ impl ChainState {
     }
 }
 
-/// Whether a rotation or a repair kept the old file beside the new one, as a link or as a copy of what was read.
 fn is_archived(path: &Path, old: FileId, read: &(u64, String)) -> bool {
     let (Some(folder), Some(stem)) = (path.parent(), path.file_stem().and_then(OsStr::to_str))
     else {
@@ -295,9 +294,7 @@ fn is_archived(path: &Path, old: FileId, read: &(u64, String)) -> bool {
     })
 }
 
-/// Whether the row that this process read last ends at the same place of this file.
 fn holds_what_was_read(kept: &File, (end, last_hash): &(u64, String)) -> std::io::Result<bool> {
-    // A row ends with its hash, so the last part of the row is enough.
     const TAIL_BYTES: u64 = 256;
     let start = end.saturating_sub(TAIL_BYTES);
     let mut tail = Vec::new();
@@ -310,7 +307,6 @@ fn holds_what_was_read(kept: &File, (end, last_hash): &(u64, String)) -> std::io
     Ok(*end == 0 || tail.ends_with(row_end.as_bytes()))
 }
 
-// `ownserp audit remove` also takes the mark of every running server away, and that is no loss.
 fn tell_replaced(path: &Path, what: &str) {
     let Some(ledger_dir) = path.parent() else {
         return;
@@ -405,7 +401,6 @@ fn encode_row(queued: &Queued, seq: u64, previous: &str) -> Result<(LedgerRow, S
 
 fn write_at_end(file: &File, bytes: &[u8]) -> std::io::Result<()> {
     let mut writer = file;
-    // A Windows handle is not in append mode, so the position is set under the exclusive lock.
     writer.seek(SeekFrom::End(0))?;
     writer.write_all(bytes)
 }
@@ -766,7 +761,6 @@ pub(super) fn accumulate(totals: &mut Totals, row: &LedgerRow) {
     }
 }
 
-/// The part of a row that its hash covered in every release.
 pub(super) fn link_payload(prev: &str, row: &LedgerRow) -> String {
     format!(
         "{prev}\u{1f}{}\u{1f}{}\u{1f}{}\u{1f}{}\u{1f}{}\u{1f}{}\u{1f}{}\u{1f}{}\u{1f}{}\u{1f}{}\u{1f}{}\u{1f}{}\u{1f}{}\u{1f}{}",

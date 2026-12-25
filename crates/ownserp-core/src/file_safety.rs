@@ -11,7 +11,6 @@ use crate::sync::lock;
 
 const LOCK_STEP: Duration = Duration::from_millis(5);
 
-/// Creates a folder and its missing parents, each open to its owner alone.
 #[doc(hidden)]
 pub fn create_private_dir(path: &Path) -> std::io::Result<()> {
     let mut builder = std::fs::DirBuilder::new();
@@ -39,7 +38,6 @@ pub(crate) fn no_follow(options: &mut OpenOptions) {
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        // The open must not follow a symlink planted between the check and this call.
         options.custom_flags(rustix::fs::OFlags::NOFOLLOW.bits().cast_signed());
     }
     #[cfg(not(unix))]
@@ -58,7 +56,6 @@ pub(crate) fn open_private_read_write(path: &Path) -> std::io::Result<File> {
     open_private(path, &mut options)
 }
 
-/// Takes the exclusive lock of a file, and fails with `TimedOut` when another process keeps it longer than `wait`.
 pub(crate) fn lock_within(file: &File, wait: Duration) -> std::io::Result<()> {
     let started = Instant::now();
     loop {
@@ -165,13 +162,11 @@ pub(crate) fn hard_links_unsupported(error: &std::io::Error) -> bool {
     error.kind() == std::io::ErrorKind::Unsupported || is_platform_link_refusal(error)
 }
 
-// Linux answers EPERM, not "unsupported", for a file system that has no link operation.
 #[cfg(any(target_os = "linux", target_os = "android"))]
 fn is_platform_link_refusal(error: &std::io::Error) -> bool {
     rustix::io::Errno::from_io_error(error) == Some(rustix::io::Errno::PERM)
 }
 
-// Windows answers ERROR_INVALID_FUNCTION (1) on FAT and exFAT volumes.
 #[cfg(windows)]
 fn is_platform_link_refusal(error: &std::io::Error) -> bool {
     error.raw_os_error() == Some(1)
@@ -261,10 +256,8 @@ fn owner_problem(_metadata: &Metadata, path: &Path) -> Option<String> {
     None
 }
 
-// These files are read before the ledger folder with the problem list is known.
 static SHARED_FILES: Mutex<Vec<String>> = Mutex::new(Vec::new());
 
-/// Keeps the name of a file that other users could read or write until now.
 pub(crate) fn keep_shared_file(label: &str) {
     lock(&SHARED_FILES).push(label.to_owned());
 }

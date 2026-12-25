@@ -62,14 +62,10 @@ impl WhoCanFix {
     }
 }
 
-/// How long a problem counts as open.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Lifetime {
-    /// Until the same thing works again.
     UntilSolved,
-    /// It happened and nothing solves it, so it is told for a day.
     OneDay,
-    /// It concerns one call, so its caller hears of it once.
     ToldOnce,
 }
 

@@ -6,21 +6,16 @@ use crate::text::{LABEL_CHARS, MESSAGE_CHARS, clean};
 
 const MAX_NAMED_MEMBERS: usize = 12;
 
-/// Whether an answer of Serper has the form that ownserp reads.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub(crate) struct AnswerForm {
     pub(crate) fault: Option<FormFault>,
     pub(crate) row_count: usize,
-    /// Rows that lack a field without which a result of this kind is of no use.
     pub(crate) incomplete_count: usize,
 }
 
-/// Why the results of an answer cannot be read, so its missing results say nothing.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct FormFault {
-    /// What is wrong, with nothing that the user sent.
     pub(crate) cause: String,
-    /// What the answer says and holds, for the caller alone.
     pub(crate) facts: String,
 }
 
@@ -62,7 +57,6 @@ fn holds_what_is_needed(endpoint: Endpoint, row: &Value) -> bool {
     let has = |key: &str| text_field(row, key).is_some();
     match endpoint {
         Endpoint::Images => has("imageUrl"),
-        // A counted citation has no link of its own, and Google sends about half of the offers without one.
         Endpoint::Places | Endpoint::Maps | Endpoint::Scholar | Endpoint::Shopping => has("title"),
         Endpoint::Autocomplete => row.is_string() || has("value"),
         Endpoint::Reviews => has("snippet") || row.get("rating").is_some(),

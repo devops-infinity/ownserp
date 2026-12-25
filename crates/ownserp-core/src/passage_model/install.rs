@@ -29,7 +29,6 @@ const RETRY_AFTER_SECS: u64 = 600;
 const LOCK_POLL: Duration = Duration::from_millis(500);
 
 static RUNNING_DOWNLOAD_COUNT: AtomicUsize = AtomicUsize::new(0);
-// A full disk also refuses the failure file, so the failure is kept here until the file takes it.
 static UNRECORDED_FAILURES: Mutex<BTreeMap<PathBuf, (Instant, String)>> =
     Mutex::new(BTreeMap::new());
 
@@ -73,7 +72,6 @@ pub fn passage_model_download(directory: &Path) -> PassageModelDownload {
     last_failure(directory).unwrap_or(PassageModelDownload::Idle)
 }
 
-/// Brings the problem list in the ledger folder in line with what the model folder shows about the last download.
 pub(crate) fn note_download_state(directory: &Path, ledger_dir: &Path) {
     let report = Report::passage_model();
     match passage_model_download(directory) {
@@ -149,7 +147,6 @@ fn recent_failure_reason(directory: &Path) -> Option<String> {
     };
     let failed_at = parse_rfc3339(&failed_at)?;
     let now = unix_now();
-    // A time in the future comes from a clock that was set back since, and says nothing about now.
     (failed_at <= now && now < failed_at.saturating_add(RETRY_AFTER_SECS)).then_some(reason)
 }
 
@@ -189,7 +186,6 @@ fn record_outcome<T>(directory: &Path, outcome: &Result<T>) {
     }
 }
 
-/// Held while one process downloads, so several servers on a machine download the model once.
 #[derive(Debug)]
 struct DownloadLock(#[allow(dead_code, reason = "the open file holds the lock")] File);
 
@@ -221,7 +217,6 @@ impl DownloadLock {
     }
 }
 
-/// Where the pinned files come from.
 #[derive(Debug, Clone)]
 pub(super) struct Source {
     pub(super) client: Outbound,
@@ -272,7 +267,6 @@ pub async fn sync_passage_model(
     source.sync(directory, starting).await
 }
 
-/// Starts the download that `fallback` calls for in the background, and returns what the caller of research is told.
 pub(crate) fn download_if_needed(fallback: Fallback, directory: Option<PathBuf>) -> Fallback {
     match directory {
         Some(directory) if needs_download(&fallback) => start_download(Source::pinned, directory),

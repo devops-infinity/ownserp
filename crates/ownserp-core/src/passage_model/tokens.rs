@@ -10,7 +10,6 @@ pub(super) const MAX_TOKENS: usize = 512;
 const SPECIAL_TOKENS_PER_PAIR: usize = 3;
 pub(super) const FIRST_UNUSED_TOKEN: u64 = 1_000_000;
 
-// The byte-level alphabet of GPT-2 style tokenizers: printable bytes map to themselves, the rest to U+0100 onward.
 pub(super) fn byte_symbols() -> Vec<char> {
     let mut substitute_code_point = 256u32;
     (0..256u32)
@@ -28,7 +27,6 @@ pub(super) fn byte_symbols() -> Vec<char> {
         .collect()
 }
 
-// rten-text refuses a byte-level vocabulary that lacks any byte symbol, and this tokenizer lacks a few.
 pub(super) fn with_unused_byte_entries(tokenizer_json: &str) -> Result<String> {
     let mut document: serde_json::Value = serde_json::from_str(tokenizer_json)
         .map_err(|error| unusable(&format!("the tokenizer is not JSON: {error}")))?;
@@ -61,7 +59,6 @@ pub(super) fn paired_tokens(question_tokens: &[u32], passage_tokens: &[u32]) -> 
     tokens
 }
 
-// The longer side is cut first; when both are long, they share the room evenly.
 fn kept_counts(question: usize, passage: usize, room: usize) -> (usize, usize) {
     if question.saturating_add(passage) <= room {
         return (question, passage);

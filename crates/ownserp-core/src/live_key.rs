@@ -34,7 +34,6 @@ struct KeyState {
     error: Option<String>,
 }
 
-/// The API key in use, read again from the OS keychain when it is missing or refused.
 pub(crate) struct LiveKey {
     state: Mutex<KeyState>,
     reader: Option<KeyReader>,
@@ -82,7 +81,6 @@ impl LiveKey {
         })
     }
 
-    /// A key other than the refused one: the one another call already found, or the one the keychain holds now.
     pub(crate) async fn replacement_for(&self, refused: Option<&ApiKey>) -> Option<Arc<ApiKey>> {
         let mut last_read_at = self.last_read_at.lock().await;
         if let Some(newer) = self.other_than(refused) {

@@ -30,7 +30,6 @@ const STALE_TEMPORARY: Duration = Duration::from_secs(60);
 const KEEP_OLD_FILE_DAYS: u64 = 30;
 const MAX_NAMES_A_DAY: u32 = 100;
 
-/// Which version looked at each settings file last.
 #[derive(Debug, Default, Serialize, Deserialize)]
 struct Looks {
     v: u64,
@@ -41,7 +40,6 @@ struct Looks {
 #[serde(rename_all = "camelCase")]
 struct Look {
     version: String,
-    /// The SHA-256 of the file as that version left it.
     fingerprint: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     old_files: Vec<OldFile>,
@@ -59,14 +57,12 @@ impl OldFile {
     }
 }
 
-/// What the upkeep did to a file, for the one line that tells the user.
 #[derive(Debug, PartialEq, Eq)]
 pub(super) struct Update {
     pub(super) message: String,
     pub(super) effect: String,
 }
 
-/// The program that looks: its version, what it knows of earlier releases, and where it remembers.
 #[derive(Debug, Clone, Copy)]
 pub(super) struct Upkeep<'a> {
     pub(super) version: &'a str,
@@ -75,8 +71,6 @@ pub(super) struct Upkeep<'a> {
 }
 
 impl Upkeep<'_> {
-    /// Brings one settings file into the form of this version, once for each version, and leaves a file that it cannot
-    /// read, replace, or judge exactly as it is.
     pub(super) fn bring_up_to_date(self, path: &Path, now: SystemTime) -> Option<Update> {
         let file = std::fs::canonicalize(path).ok()?;
         let key = file.to_string_lossy().into_owned();
@@ -121,13 +115,11 @@ impl Upkeep<'_> {
         update
     }
 
-    /// The looks so far; None is a list that a newer version wrote.
     fn looks(self) -> Option<Looks> {
         let found: Value = std::fs::read(self.state_dir.join(LOOKS_FILE))
             .ok()
             .and_then(|bytes| serde_json::from_slice(&bytes).ok())
             .unwrap_or_default();
-        // The format is read first, because a newer one may hold its files in another shape.
         let format = found.get("v").and_then(Value::as_u64);
         if format.is_some_and(|format| format > LOOKS_FORMAT) {
             return None;
@@ -215,18 +207,15 @@ struct Done {
     old_file: Option<OldFile>,
 }
 
-/// Whether the file holds an old default because the release of that time wrote or needed it, and not by choice.
 fn is_left_over(old: &OldDefault, look: Option<&Look>, fingerprint: &str, changed_at: u64) -> bool {
     let is_older_than_the_change = parse_rfc3339(old.until.at).is_some_and(|at| changed_at < at);
     match look {
         None => is_older_than_the_change,
         Some(look) if is_newer(old.until.version, &look.version) => true,
-        // An edit after the last look is a choice; without one, only the table of this version is new.
         Some(look) => look.fingerprint == fingerprint && is_older_than_the_change,
     }
 }
 
-/// Removes an old file whose time is over, and says whether it could not.
 fn is_still_there(old_file: &Path) -> bool {
     std::fs::remove_file(old_file).is_err_and(|error| error.kind() != std::io::ErrorKind::NotFound)
 }
@@ -246,7 +235,6 @@ fn is_ours_to_write(metadata: &Metadata) -> bool {
     !metadata.permissions().readonly()
 }
 
-/// Writes the old text beside the file and returns its name, which carries the day.
 fn keep_old_file(file: &Path, text: &str, now: u64) -> Option<String> {
     let stem = file.file_stem()?.to_string_lossy();
     let extension = file
@@ -272,7 +260,6 @@ fn keep_old_file(file: &Path, text: &str, now: u64) -> Option<String> {
                 }
                 return Some(name);
             }
-            // A start that was killed after this step left the same copy.
             Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
                 if std::fs::read(&kept).is_ok_and(|bytes| bytes == text.as_bytes()) {
                     return Some(name);
@@ -284,7 +271,6 @@ fn keep_old_file(file: &Path, text: &str, now: u64) -> Option<String> {
     None
 }
 
-/// Replaces a file in one step, with the mode and the group of the old one.
 fn replace_file(
     file: &Path,
     bytes: &[u8],

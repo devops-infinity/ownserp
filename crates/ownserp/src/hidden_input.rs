@@ -45,7 +45,6 @@ struct Unechoed {
 
 #[cfg(unix)]
 impl Unechoed {
-    // Ctrl+C arrives as a byte that ends the line, so the terminal always gets its echo back.
     fn start() -> io::Result<Self> {
         use std::ops::IndexMut;
 
@@ -74,7 +73,6 @@ impl Drop for Unechoed {
     }
 }
 
-/// Reads one line from the terminal and shows none of it.
 #[cfg(unix)]
 pub(crate) fn read_line() -> io::Result<Typed> {
     let _unechoed = Unechoed::start()?;

@@ -57,7 +57,6 @@ pub(crate) fn settings_in(
         pairs,
     )
     .expect("settings load");
-    // Under umask 002 a test writes its profile open to the group, which is not what it tests.
     let _ = crate::file_safety::take_shared_files();
     settings
 }

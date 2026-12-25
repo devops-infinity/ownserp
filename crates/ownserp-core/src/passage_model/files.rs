@@ -161,7 +161,6 @@ fn verified_payload(directory: &Path, file: &ModelFile) -> std::result::Result<V
     Ok(payload)
 }
 
-// Payloads in the order of `files`, or the state that keeps them from loading.
 pub(super) fn verified_files(
     directory: &Path,
     files: &[ModelFile],
@@ -297,7 +296,6 @@ pub(super) async fn sync_files(
     Ok(reports)
 }
 
-// Hashing the largest file takes a while, so it never runs on a thread that serves requests.
 async fn lacks_verified_copy(directory: &Path, file: &ModelFile) -> Result<bool> {
     let (directory, file) = (directory.to_path_buf(), *file);
     tokio::task::spawn_blocking(move || !holds_verified_copy(&directory, &file))
@@ -346,14 +344,12 @@ async fn send_chunks(
             return Err(larger_than_pinned(file));
         }
         if chunks.send(chunk).await.is_err() {
-            // The writer stopped, and its own error says why.
             return Ok(());
         }
     }
     Ok(())
 }
 
-// Removed when dropped, so an error or an interrupted download leaves no partial file.
 #[derive(Debug)]
 pub(super) struct TemporaryFile {
     path: PathBuf,
@@ -385,7 +381,6 @@ impl Drop for TemporaryFile {
     }
 }
 
-// Writing and hashing the largest file takes a while, so this runs on a thread that serves no request.
 fn save_verified(
     mut chunks: mpsc::Receiver<Bytes>,
     directory: &Path,

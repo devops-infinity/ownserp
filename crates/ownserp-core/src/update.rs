@@ -206,7 +206,6 @@ fn parse_version(text: &str) -> Option<(u64, u64, u64)> {
     Some((major, minor, patch))
 }
 
-// The shell and PowerShell installers record where they put the binary in this receipt.
 fn installer_prefix(env: &impl Fn(&str) -> Option<String>) -> Option<PathBuf> {
     let folder = if cfg!(windows) {
         local_app_data_dir_from(env)

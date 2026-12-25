@@ -248,7 +248,6 @@ fn setting_rows(row: &SettingRow) -> Vec<Row> {
     rows
 }
 
-/// JSON keeps `<unset>` and `<none>`; a person reads `not set` and `none`.
 fn value_words(value: &str) -> String {
     let Some(inner) = value
         .strip_prefix('<')

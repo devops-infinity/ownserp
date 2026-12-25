@@ -10,7 +10,6 @@ use crate::fs_read::read_capped;
 const MAX_BUILD_RECORD_BYTES: u64 = 256;
 const MAX_SKILL_COPY_BYTES: u64 = 1024 * 1024;
 const RECORD_DIGEST_PREFIX: &str = "sha256:";
-// The skill file, its folder, the skills folder, and the client folder, such as .claude.
 const CLIENT_PATH_DEPTH: usize = 4;
 
 /// File in a skills folder that names the ownserp build that wrote the skill there.
@@ -206,7 +205,6 @@ pub fn inspect_skill_copy(
     let present = match read_capped(&mut handle, cap)? {
         Some(present) if present == document.as_bytes() => return Ok(SkillCopy::Current),
         Some(present) => Some(present),
-        // A longer copy differs, but a newer build's copy still needs its digest checked.
         None => {
             handle.rewind()?;
             read_capped(&mut handle, MAX_SKILL_COPY_BYTES)?

@@ -190,7 +190,6 @@ fn to_json(text: &str, shape: &Shape, flag: &str) -> anyhow::Result<Value> {
             .map_err(|_| CommandExit::usage(format!("--{flag} takes true or false"))),
         Shape::Json { wrap_key } => {
             let parsed = serde_json::from_str::<Value>(text);
-            // A broken object or an array would be sent, and billed, as the search words.
             let is_structured =
                 text.trim_start().starts_with('{') || matches!(parsed, Ok(Value::Array(_)));
             match (parsed, wrap_key) {
@@ -306,7 +305,6 @@ fn write_stderr(bytes: &[u8]) {
     let _ = std::io::stderr().lock().write_all(bytes);
 }
 
-/// How one tool command answers: a page for a person, or the JSON document for a script.
 #[derive(Debug, Clone, Copy)]
 struct View {
     json: bool,
@@ -506,7 +504,6 @@ pub(crate) fn flush_before_exit(ledger: &Ledger) {
     }
 }
 
-/// Runs the work to its end. The first stop signal cancels it, and the second one ends the process after a short grace.
 pub(crate) async fn run_until_stopped<T>(
     work: impl Future<Output = T>,
     mut next_stop: impl AsyncFnMut() -> u8,
@@ -808,7 +805,6 @@ mod tests {
             record
         };
         drop(ledger.pending_row(record, None));
-        // The ledger itself gives up on a held lock after 5 seconds, so a flush without a bound takes that long.
         let started = std::time::Instant::now();
         assert!(!flush_within(&ledger, Duration::from_millis(100)));
         assert!(started.elapsed() < Duration::from_secs(4));

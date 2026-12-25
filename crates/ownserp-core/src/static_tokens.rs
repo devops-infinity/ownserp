@@ -31,7 +31,6 @@ struct FileState {
     problem: Option<String>,
 }
 
-/// The tokens of `OWNSERP_BEARER_TOKENS`, or of the bearer token file, which is read again when it changes.
 pub(crate) struct StaticTokens {
     file: Option<PathBuf>,
     state: Mutex<FileState>,
@@ -74,12 +73,10 @@ impl StaticTokens {
             .collect()
     }
 
-    /// Why the file cannot be read now, while the last good version stays in force.
     pub(crate) fn problem(&self) -> Option<String> {
         lock(&self.state).problem.clone()
     }
 
-    /// Reads the file again when it changed; a file that is gone holds no token any more.
     pub(crate) fn refresh(&self) {
         let Some(path) = &self.file else {
             return;

@@ -29,7 +29,6 @@ fn draw_refusals(page: &mut Page, problems: Vec<Problem>) {
     }
 }
 
-/// Loads the settings again for a stdio server, and fails until all that its paid tools need is known.
 fn stdio_settings(
     overrides: &Overrides,
     unknown_words: &[String],
@@ -40,7 +39,6 @@ fn stdio_settings(
     }
 }
 
-/// The settings to start with. A stdio server that a client started also starts with a fault, and tells it.
 fn settings_to_start(
     overrides: Overrides,
     unknown_words: Vec<String>,
@@ -54,7 +52,6 @@ fn settings_to_start(
         return Err(refused).context("resolving settings");
     }
     let (settings, fault) = Settings::load_for_stdio(overrides.clone())?;
-    // A server for other machines never starts on guessed access rules.
     if settings.http() {
         return Err(refused).context("resolving settings");
     }
@@ -65,7 +62,6 @@ fn settings_to_start(
     Ok((settings, fault))
 }
 
-/// A fault that lasts until the client starts the server with a corrected command.
 fn fault_of_the_command(misspelled: String) -> StartFault {
     let fault = move || Error::Config(misspelled.clone());
     StartFault::new(fault(), move || Err(fault()))

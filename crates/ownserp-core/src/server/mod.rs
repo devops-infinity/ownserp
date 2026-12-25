@@ -237,9 +237,7 @@ impl OwnserpHandler {
         }
     }
 
-    /// Stops the calls without a run-once key, and waits for the keyed ones up to their own deadlines.
     pub(crate) async fn finish_keyed_calls(&self) {
-        // A request read just before the end of the input starts its call on the next turns of the runtime.
         tokio::time::sleep(DISPATCH_SETTLE).await;
         self.client_gone.cancel();
         self.keyed_running.close();
@@ -316,7 +314,6 @@ impl OwnserpHandler {
         }
     }
 
-    /// Keeps the paid tools closed until the settings can be used.
     pub(crate) fn with_start_fault(self, fault: StartFault) -> Self {
         self.live.close(fault);
         self
@@ -949,7 +946,6 @@ impl OwnserpHandler {
             })
     }
 
-    /// Stores the answer for a repeat, and says so in the answer when it could not be stored.
     async fn settle_run_once(
         &self,
         ticket: run_once::Ticket,
@@ -1336,7 +1332,6 @@ impl OwnserpHandler {
         call_result
     }
 
-    // The command line tells its user about a stop itself, so only a cut off server call waits for a notice.
     fn end_of(&self, identity: &CallIdentity, call_result: &CallToolResult) -> CallEnd {
         if !is_cancelled(call_result) || identity.surface() == Surface::Cli {
             CallEnd::Answered
@@ -1558,7 +1553,6 @@ fn with_next_calls(
     CallToolResult::structured_error(tools::error_body(name, arguments, &error))
 }
 
-/// Says in a failed answer how many credits it can have cost, also when only an earlier part of it was billed.
 fn with_credits_at_risk(call_result: CallToolResult, credits: u64) -> CallToolResult {
     if credits == 0 {
         return call_result;

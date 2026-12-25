@@ -70,7 +70,6 @@ pub(crate) enum ResultOrder {
     Relevance,
     Date,
 }
-// The term lists come first, in the order of QueryShaping::lists.
 pub(crate) const QUERY_SHAPING_ARGUMENTS: [&str; 10] = [
     "exactPhrases",
     "anyWords",

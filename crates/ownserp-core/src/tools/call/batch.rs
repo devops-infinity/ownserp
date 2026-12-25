@@ -219,7 +219,6 @@ pub(super) async fn batch(
     )
 }
 
-/// The form of an answer that lost its results, or of any other one; a failed query says nothing about it.
 fn telling_form(responses: &[Value], endpoint: Endpoint) -> Option<AnswerForm> {
     let mut forms: Vec<AnswerForm> = responses
         .iter()
@@ -251,7 +250,6 @@ fn listed(positions: &[usize]) -> String {
     numbers.join(", ")
 }
 
-/// What the entries of a batch do not say themselves.
 fn batch_extra_notes(
     asked: &[AskedQuery],
     responses: &[Value],
@@ -314,7 +312,6 @@ fn batch_extra_notes(
     notes
 }
 
-/// Names the queries that asked for more results than the one page that Google gave.
 fn one_page_note(asked: &[AskedQuery], entries: &[BatchEntry]) -> Option<Note> {
     let cut: Vec<&str> = asked
         .iter()
@@ -353,7 +350,6 @@ struct AskedQuery {
     cached: Option<(CachedBody, u64)>,
 }
 
-/// Where the cache holds the answer of one query: under the key a single search uses by default, or under its plain key.
 struct CacheSlot {
     resolved: Option<String>,
     plain: String,
@@ -388,7 +384,6 @@ impl CacheSlot {
             .find_map(|key| context.cache.get_within(key, self.max_age))
     }
 
-    // An answer that still holds Google redirect links never stands under the key of a resolved one.
     fn key_for(&self, response: &Value) -> String {
         self.resolved
             .as_ref()
@@ -430,13 +425,11 @@ fn bodies_of<'a>(queries: impl Iterator<Item = &'a AskedQuery>) -> Value {
 }
 
 impl AskedQuery {
-    /// The cached answer when some of its links are still Google redirects.
     fn waiting_answer(&self) -> Option<Value> {
         let (answer, _) = self.cached.as_ref()?;
         projection::holds_goto_link(&answer.body).then(|| Value::clone(&answer.body))
     }
 
-    /// The cached answer with the links that were resolved now, which later calls get too.
     fn kept_answer(
         &self,
         context: &ToolContext,
@@ -481,7 +474,6 @@ fn cached_entry(
 
 const ECHOED_ARGUMENTS: [&str; 5] = ["gl", "hl", "num", "page", "tbs"];
 
-// Only an answer that is surely this query's is kept: it stands in the query's place and repeats its arguments.
 fn keep_answers(
     context: &ToolContext,
     endpoint: Endpoint,
@@ -607,7 +599,6 @@ fn answered_by(responses: &[Value], sent: &[String]) -> Vec<Option<usize>> {
             None => unechoed.push(position),
         }
     }
-    // An entry that echoes no sent query is taken to answer the earliest one left.
     let mut spare = unechoed.into_iter();
     for answer in answers.iter_mut().filter(|answer| answer.is_none()) {
         *answer = spare.next();

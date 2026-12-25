@@ -334,7 +334,6 @@ async fn read_totals(context: &ToolContext, budget: Option<u64>, own: Option<Str
     }
 }
 
-/// Every open problem and the latest ones that are over, with the count of the older ones, so the answer stays short.
 fn open_and_latest(problems: Vec<Problem>) -> (Vec<Problem>, usize) {
     let (mut shown, mut over): (Vec<Problem>, Vec<Problem>) =
         problems.into_iter().partition(|problem| problem.is_open);

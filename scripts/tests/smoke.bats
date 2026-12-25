@@ -126,7 +126,7 @@ PYSERVER
 	[[ "$output" == *"Exit codes:"* ]]
 }
 
-# shellcheck disable=SC2016 # the pattern names a variable of the script
+# shellcheck disable=SC2016
 @test "smoke asks only for routes the server has" {
 	local core="$REPO/crates/ownserp-core/src" path tool probed=0
 	while IFS= read -r path; do

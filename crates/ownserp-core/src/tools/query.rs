@@ -117,7 +117,6 @@ fn compiled_query(raw: &str, shaping: &QueryShaping<'_>) -> Result<String> {
     Ok(query)
 }
 
-/// Hosts or file types in another order are the same search, so they get the same words and one cached answer.
 fn in_one_order(items: &[String], valid: impl Fn(&str) -> Result<String>) -> Result<Vec<String>> {
     let mut valid_items = items
         .iter()
@@ -243,7 +242,6 @@ pub(crate) fn search_body(
         if page == 0 {
             return Err(Error::InvalidArgs("page starts at 1".into()));
         }
-        // Page 1 is what comes without it, and the cache keeps one answer for both.
         if page > 1 {
             body.insert("page".to_owned(), json!(page));
         }
@@ -274,7 +272,6 @@ fn default_result_count(endpoint: Endpoint) -> Option<u8> {
     (endpoint == Endpoint::Search).then_some(DEFAULT_RESULT_COUNT)
 }
 
-// Every call asks for US English unless the caller names another country or language.
 pub(crate) fn insert_region(
     body: &mut Map<String, Value>,
     gl: Option<&String>,

@@ -61,7 +61,6 @@ fn retry_is_free(error: &Error) -> bool {
     }
 }
 
-/// Drops each suggested call whose tool the caller may not call; a call to the failed tool itself stays.
 pub(crate) fn drop_refused_calls(
     body: &mut Value,
     failed_tool: &str,
@@ -118,7 +117,6 @@ pub(crate) fn next_calls(
     calls
 }
 
-/// The advice for a `scrape` or `lens` call on a local address that Serper took and could not answer.
 pub(crate) fn failed_local_read_advice(
     spec: &ToolSpec,
     arguments: Option<&Map<String, Value>>,
@@ -136,7 +134,6 @@ pub(crate) fn failed_local_read_advice(
     local_address_advice(arguments?.get("url")?.as_str()?)
 }
 
-/// Puts the advice in the body, and drops the calls that would only send the same read again.
 pub(crate) fn add_local_address_advice(
     body: &mut Value,
     advice: &LocalAddressAdvice,
@@ -145,7 +142,6 @@ pub(crate) fn add_local_address_advice(
     let Some(object) = body.as_object_mut() else {
         return;
     };
-    // A 401 or 403 can also be a bad API key, so its own fix stays.
     let remedy = if error.code() == code::AUTH_FAILED {
         format!("{} {}", advice.remedy(), error.remedy())
     } else {
@@ -156,7 +152,6 @@ pub(crate) fn add_local_address_advice(
     drop_refused_calls(body, "", |tool| tool == USAGE_TOOL);
 }
 
-// Serper never says whether it billed a call that failed, so the counted price is all a caller can learn.
 fn counted_reason(spec: &ToolSpec, arguments: Option<&Map<String, Value>>) -> String {
     let price = worst_hold(spec.name, arguments);
     let is_sum = matches!(spec.kind, ToolKind::Batch | ToolKind::Research);

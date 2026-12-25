@@ -221,7 +221,6 @@ fn has_page_text(delivered: &Value) -> bool {
     })
 }
 
-/// Whether a note already says why there is no page text, so no second cause is guessed.
 fn explains_missing_text(found: &Note) -> bool {
     [
         note::UNKNOWN_FORM,
@@ -231,7 +230,6 @@ fn explains_missing_text(found: &Note) -> bool {
     .contains(&found.code.as_str())
 }
 
-/// What the whole answer of Serper says about the page, before one part of it is cut out.
 fn raw_page_notes(raw: &Value, window: PageWindow, cache_age: Option<u64>) -> Vec<Note> {
     let form = projection::answer_form(Endpoint::Scrape, raw);
     let mut notes = form_notes(Endpoint::Scrape.tool_name(), &form);
@@ -383,7 +381,6 @@ fn free_cost() -> CostInfo {
     }
 }
 
-// Serper sends a link back as it came when it could not follow it.
 fn is_resolved(item: &ResolvedLink) -> bool {
     item.resolved
         .as_ref()
@@ -513,7 +510,6 @@ mod tests {
                     body: Arc::new(page),
                 },
             );
-            // The first read ends without handing its answer over, so the waiting one takes the lead.
             drop(first);
         };
         let (answer, ()) = tokio::join!(waiting, stored);

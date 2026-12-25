@@ -13,7 +13,6 @@ use crate::response::{
 };
 use crate::text::sanitize;
 
-// A declared field that was left out had a type the output schema does not allow, so it stays out.
 pub(crate) fn add_unmapped_fields(endpoint: Endpoint, raw: &Value, envelope: &mut Value) {
     match endpoint {
         Endpoint::Search => {
@@ -49,7 +48,6 @@ pub(crate) fn add_unmapped_page_fields(raw: &Value, output: &mut Value) {
     extend_top_level(output, raw, &declared_fields::<ScrapeOutput>(), &[]);
 }
 
-// The lists already shown as results, which must not appear a second time.
 fn list_keys(endpoint: Endpoint, raw: &Value) -> &'static [&'static str] {
     match endpoint {
         Endpoint::Search | Endpoint::Scholar => &["organic"],
@@ -78,7 +76,6 @@ fn extend_top_level(output: &mut Value, raw: &Value, declared: &BTreeSet<String>
             || value.as_str().is_some_and(str::is_empty)
             || value.as_array().is_some_and(Vec::is_empty)
             || value.as_object().is_some_and(Map::is_empty);
-        // The credit figure is already reported in the cost object.
         if is_empty
             || name == "credits"
             || shown.contains(&name.as_str())

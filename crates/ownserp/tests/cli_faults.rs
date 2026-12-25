@@ -127,7 +127,6 @@ impl Client {
         }
     }
 
-    /// Waits for a message that the server sends right after the answer that already shows the change.
     fn until_told(&mut self, is_wanted: impl Fn(&Value) -> bool) {
         let started = Instant::now();
         while !self.messages.iter().any(&is_wanted) {

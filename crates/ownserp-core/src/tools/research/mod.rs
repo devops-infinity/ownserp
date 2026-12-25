@@ -92,7 +92,6 @@ impl ResearchRequest {
         })
     }
 
-    // Named sites lift the per-host cap, so a run within one site can read enough of it.
     pub(crate) fn redirects_to_read(&self, kept: &[Candidate]) -> Vec<usize> {
         redirects_to_read(kept, usize::from(self.max_pages), self.pages_per_host())
     }
@@ -251,7 +250,6 @@ const fn widening_reason(angle: ResearchAngle) -> &'static str {
     }
 }
 
-/// A page research read: its ranked passages, a hash of its text, and the day it names as published.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct ReadPage {
     pub(crate) passages: Vec<String>,
@@ -259,7 +257,6 @@ pub(crate) struct ReadPage {
     pub(crate) published_on: Option<String>,
 }
 
-/// Each picked page by its source index; None marks a read that failed.
 pub(crate) type Reads = BTreeMap<usize, Option<ReadPage>>;
 
 pub(crate) fn text_hash(text: &str) -> Option<String> {
@@ -267,7 +264,6 @@ pub(crate) fn text_hash(text: &str) -> Option<String> {
     (!words.is_empty()).then(|| hex::encode(Sha256::digest(words.join(" ").to_lowercase())))
 }
 
-/// What the sources add to the coverage.
 #[derive(Debug, Default)]
 pub(crate) struct SourceCounts {
     pub(crate) hosts: usize,
@@ -289,7 +285,6 @@ struct Tally {
 }
 
 impl Tally {
-    // A page whose text matches an earlier read is a mirror of it and takes that read's origin.
     fn mirror(&mut self, id: &str, origin: &mut String, page: Option<&ReadPage>) -> Option<String> {
         let hash = page?.text_hash.clone()?;
         match self.first_by_hash.get(&hash) {
