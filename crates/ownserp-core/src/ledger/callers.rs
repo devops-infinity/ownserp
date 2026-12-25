@@ -99,7 +99,6 @@ impl CallerBook {
     }
 }
 
-/// What one caller's rows in the shared ledger add up to over the last 24 hours.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct DayUse {
     pub(crate) calls: u64,
@@ -115,7 +114,6 @@ impl DayUse {
     }
 }
 
-/// What the current ledger chain holds against the numbers an operator set for reference.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct ChainUse {
     pub(crate) credits: u64,

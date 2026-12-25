@@ -29,7 +29,6 @@ use crate::tools::args::{
 use crate::tools::specs::{ToolKind, ToolSpec};
 
 const MAX_RESULT_SIZE_KEY: &str = "anthropic/maxResultSizeChars";
-/// Argument that makes a repeated paid call over one server replay its first answer.
 pub(crate) const RUN_ONCE_KEY: &str = "runOnceKey";
 const RUN_ONCE_DESCRIPTION: &str =
     "A repeat with this key within 24 hours replays the answer at 0 credits.";

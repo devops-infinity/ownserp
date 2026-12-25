@@ -12,7 +12,6 @@ pub(crate) const CALLING_SERPER: &str = "calling Serper";
 pub(crate) const READING_SERPER: &str = "reading the Serper response";
 pub(crate) const RUNNING_TOOL_CALL: &str = "running a tool call";
 pub(crate) const MAY_BE_BILLED: &str = "mayBeBilled";
-/// The most credits that a failed call can have cost.
 pub(crate) const CREDITS_AT_RISK: &str = "creditsAtRisk";
 pub(crate) const HEALTH_RETRY_REMEDY: &str = "The health route is free, so nothing was billed. Wait, call `status` again, and check https://serper.betteruptime.com if it repeats.";
 pub(crate) const GITHUB_RETRY_REMEDY: &str = "The lookup is free and nothing was changed. Wait a minute and run the command again, and check https://www.githubstatus.com if it repeats.";
@@ -275,7 +274,6 @@ impl Error {
         }
     }
 
-    /// The message without the word that names its kind, for text that names the kind itself.
     pub(crate) fn problem_text(&self) -> String {
         match self {
             Self::Config(message) | Self::Ledger(message) => message.clone(),
@@ -283,7 +281,6 @@ impl Error {
         }
     }
 
-    /// The step that failed inside ownserp, which holds nothing of what the user sent.
     pub(crate) const fn own_fault_step(&self) -> Option<&'static str> {
         match self {
             Self::Io { context, .. } | Self::Json { context, .. } => Some(context),

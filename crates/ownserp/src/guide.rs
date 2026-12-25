@@ -460,7 +460,6 @@ const TOOL_LINES: &[(&str, &str)] = &[
     ("status", "Whether the Serper API is up (free)"),
 ];
 
-/// What a tool does and what one call costs, on one line.
 pub(crate) fn tool_line(name: &str) -> Option<&'static str> {
     TOOL_LINES
         .iter()
@@ -578,7 +577,6 @@ const ARGUMENTS: &[ArgumentGuide] = &[
     argument("runOnceKey", "KEY", OUTPUT, "A repeat of this key is free"),
 ];
 
-/// How the help shows one tool argument.
 pub(crate) fn argument_guide(name: &str) -> Option<&'static ArgumentGuide> {
     ARGUMENTS.iter().find(|known| known.name == name)
 }

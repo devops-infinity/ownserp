@@ -29,7 +29,6 @@ fn tools_of(prompt: &str) -> &'static [&'static str] {
     }
 }
 
-/// The prompts whose tools the caller may all call.
 pub(crate) fn list_for(may_call: &dyn Fn(&str) -> bool) -> Vec<Prompt> {
     list()
         .into_iter()
@@ -88,7 +87,6 @@ pub(crate) fn list() -> Vec<Prompt> {
     ]
 }
 
-/// The prompt, refused when it needs a tool the caller may not call.
 pub(crate) fn get_for(
     name: &str,
     arguments: Option<&JsonObject>,

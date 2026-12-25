@@ -845,7 +845,6 @@ fn a_permission_change_on_a_healthy_store_or_its_folder_is_noticed() {
     let start = Instant::now();
     assert!(!live.reread(start).is_reload_failing);
     let chmod = |target: &Path, mode: u32| {
-        // Linux file times are coarse, so a change in the same tick keeps the old ctime.
         std::thread::sleep(Duration::from_millis(50));
         std::fs::set_permissions(target, std::fs::Permissions::from_mode(mode)).expect("chmod");
     };

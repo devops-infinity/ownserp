@@ -61,7 +61,6 @@ impl ShutdownSignals {
     }
 }
 
-/// The first stop signal asks a server to finish, and the second one asks it to stop at once.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct StopRequests {
     pub(crate) first: CancellationToken,

@@ -71,7 +71,6 @@ impl ToolContext {
         &self.client
     }
 
-    /// Builds the context of a server, which starts although its ledger or its arguments key cannot be used yet.
     pub(crate) fn for_server(settings: Settings) -> Result<Self> {
         let client = SerperClient::new(&settings)?;
         let ledger_dir = settings.ledger_dir();
@@ -108,7 +107,6 @@ impl ToolContext {
         }
     }
 
-    /// The same client, ledger, and caches under changed settings.
     pub(crate) fn with_settings(&self, settings: Settings) -> Self {
         Self {
             client: self.client.clone(),
@@ -193,8 +191,9 @@ async fn note_own_fault(context: &ToolContext, tool_name: &str, error: &Error) {
     };
     let ledger_dir = context.settings.ledger_dir().to_path_buf();
     let place = format!("{} while {step}", text::tool_label(tool_name));
+    let error_text = error.to_string();
     let noted = tokio::task::spawn_blocking(move || {
-        crate::work_states::note_internal_error(&ledger_dir, &place);
+        crate::work_states::note_internal_error(&ledger_dir, &place, &error_text, 1);
     });
     if let Err(error) = noted.await {
         tracing::warn!(%error, "the task that keeps an error of ownserp itself failed");
@@ -940,7 +939,6 @@ mod tests {
         server
     }
 
-    /// Answers like the resolver: each link it was asked for, or the address it knows for it.
     fn resolver(known: &'static [(&'static str, &'static str)]) -> impl wiremock::Respond {
         move |request: &wiremock::Request| {
             let mut body: Value = serde_json::from_slice(&request.body).expect("json");
@@ -1052,7 +1050,6 @@ mod tests {
             .mount(&server)
             .await;
         let known = links.clone();
-        // As Serper does: the first address at once, two requests held back, and the others refused with a time.
         wiremock::Mock::given(wiremock::matchers::path("/resolve"))
             .respond_with(move |request: &wiremock::Request| {
                 let mut body: Value = serde_json::from_slice(&request.body).expect("json");

@@ -34,7 +34,6 @@ const RUN_ID_BYTES: usize = 8;
 
 type Unsaved = BTreeMap<String, Option<Entry>>;
 
-// A full disk also refuses this file, so a change waits here until the file takes it.
 static UNSAVED: Mutex<BTreeMap<PathBuf, Unsaved>> = Mutex::new(BTreeMap::new());
 static OF_THIS_PROCESS: Mutex<BTreeMap<PathBuf, States>> = Mutex::new(BTreeMap::new());
 static LIVE_MARKS: Mutex<BTreeMap<PathBuf, LiveMark>> = Mutex::new(BTreeMap::new());
@@ -46,7 +45,6 @@ struct StatesFile {
     states: States,
 }
 
-/// A file this process holds locked while it lives, so others can tell its running work from cut-off work.
 #[derive(Debug)]
 struct LiveMark {
     run: String,
@@ -107,14 +105,12 @@ fn is_unknown(ledger_dir: &Path) -> bool {
     ledger_dir.as_os_str().is_empty()
 }
 
-/// Every known state, with the work of a process that is gone shown as cut off.
 pub(super) fn current(ledger_dir: &Path) -> States {
     let mut states = part(ledger_dir, false);
     states.extend(part(ledger_dir, true));
     states
 }
 
-/// The states of this process alone, or the ones that every process on the ledger folder shares.
 pub(super) fn part(ledger_dir: &Path, is_of_this_process: bool) -> States {
     if is_of_this_process || is_unknown(ledger_dir) {
         return lock(&OF_THIS_PROCESS)
@@ -156,7 +152,6 @@ fn mark_cut_off(ledger_dir: &Path, states: &mut States) -> Vec<String> {
     cut_off
 }
 
-/// Why the list cannot be written now; None is another process that holds its lock for a moment.
 type Unwritable = Option<String>;
 
 fn readable_states(
@@ -176,7 +171,6 @@ fn readable_states(
     }
 }
 
-/// Changes the states under their lock; `change` returns None when it changed nothing.
 pub(super) fn change<T>(
     ledger_dir: &Path,
     is_of_this_process: bool,
@@ -199,11 +193,10 @@ pub(super) fn change<T>(
         held => readable_states(ledger_dir, held.is_ok()),
     };
     let mut states = with_unsaved(on_disk.clone(), all_unsaved.get(ledger_dir));
-    for key in mark_cut_off(ledger_dir, &mut states) {
-        if let Some(entry) = states.get(&key) {
-            tracing::warn!("{}", entry.message());
-        }
-    }
+    let cut_off: Vec<String> = mark_cut_off(ledger_dir, &mut states)
+        .iter()
+        .filter_map(|key| states.get(key).map(super::Entry::message))
+        .collect();
     let changed = change(&mut states);
     if changed.is_none() && states == on_disk {
         return None;
@@ -219,6 +212,9 @@ pub(super) fn change<T>(
     }
     drop(held);
     drop(all_unsaved);
+    for message in cut_off {
+        tracing::warn!("{message}");
+    }
     match saved {
         Ok(()) => super::note_success(ledger_dir, &[Report::problem_list()]),
         Err(Some(cause)) => super::note_condition(ledger_dir, &Report::problem_list(), &cause),
@@ -323,19 +319,16 @@ fn live_path(ledger_dir: &Path, run: &str) -> PathBuf {
     folder(ledger_dir).join(format!("{run}{LIVE_SUFFIX}"))
 }
 
-/// Shows other processes that this one lives, and lets it notice that the whole folder was removed.
 pub(crate) fn make_own_mark(ledger_dir: &Path) {
     let _ = own_run(ledger_dir);
 }
 
-/// Whether the mark of this process is still in the folder; None when it never made one.
 pub(crate) fn has_own_mark(ledger_dir: &Path) -> Option<bool> {
     lock(&LIVE_MARKS)
         .get(ledger_dir)
         .map(|mark| live_path(ledger_dir, &mark.run).exists())
 }
 
-/// The mark of this process in the folder, made on first use and again when somebody deleted it.
 pub(super) fn own_run(ledger_dir: &Path) -> Option<String> {
     if is_unknown(ledger_dir) {
         return None;
@@ -349,7 +342,6 @@ pub(super) fn own_run(ledger_dir: &Path) -> Option<String> {
     let mut bytes = [0u8; RUN_ID_BYTES];
     getrandom::fill(&mut bytes).ok()?;
     let run = hex::encode(bytes);
-    // Under this lock no other process sweeps the new mark away before it is locked itself.
     let _held = lock_folder(ledger_dir);
     let file = create_private_dir(&folder(ledger_dir))
         .and_then(|()| open_private_read_write(&live_path(ledger_dir, &run)))

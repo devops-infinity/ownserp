@@ -221,7 +221,6 @@ repository_version() {
 }
 
 detect_brew_formula() {
-	# Without this, Homebrew leaves a usage report running in the background, which outlives a short check.
 	if command -v brew >/dev/null 2>&1 && HOMEBREW_NO_ANALYTICS=1 brew list --formula ownserp >/dev/null 2>&1; then
 		HAS_BREW_FORMULA=1
 	fi

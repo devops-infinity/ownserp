@@ -167,7 +167,6 @@ impl Files {
             let file = open_private_read_write(&path)
                 .map_err(|error| Fault::failed(LOCK_FILE, "opening the lock file", &error))?;
             wait_for_lock(&file, deadline)?;
-            // `ownserp audit remove` can delete the file while this process waits for it.
             if path_names_file(&path, &file)
                 .map_err(|error| Fault::failed(LOCK_FILE, "inspecting the lock file", &error))?
             {
@@ -176,7 +175,6 @@ impl Files {
         }
     }
 
-    /// The store's text, or what makes the whole file unreadable.
     pub(super) fn read_store(&self) -> Result<Result<String, String>, Fault> {
         let path = self.store();
         match inspect(&path, STORE_FILE)? {

@@ -21,7 +21,6 @@ const DETAIL_KEYS: &[&str] = &[
 ];
 const ADDRESS_KEYS: &[&str] = &["link", "website", "url"];
 
-/// Draws the result of one tool call as a page for a person.
 pub(crate) fn draw(page: &mut Page, tool: &str, arguments: &Map<String, Value>, body: &Value) {
     match tool {
         "scrape" => draw_scrape(page, arguments, body),
@@ -35,7 +34,6 @@ pub(crate) fn draw(page: &mut Page, tool: &str, arguments: &Map<String, Value>, 
     draw_messages(page, "Notes", entries_at(body, "notes"));
 }
 
-/// Draws what ownserp says about itself: the open problems in full, and one line for those that are over.
 pub(crate) fn draw_problems(page: &mut Page, body: &Value) {
     let problems = entries_at(body, "problems");
     if problems.is_empty() {
@@ -73,7 +71,6 @@ pub(crate) fn draw_problems(page: &mut Page, body: &Value) {
     }
 }
 
-/// The error body of a tool call as the shared error shape.
 pub(crate) fn problem_of_body(body: &Value) -> Problem {
     let remedy = text_at(body, "remedy").unwrap_or_default();
     let mut commands = commands_in(&remedy);
@@ -404,7 +401,6 @@ fn is_failed(entry: &Value) -> bool {
     entry.get("error").is_some_and(|error| !error.is_null())
 }
 
-/// Whether a batch answer holds queries and every one of them failed.
 pub(crate) fn every_query_failed(body: &Value) -> bool {
     let entries = entries_at(body, "entries");
     !entries.is_empty() && entries.iter().all(is_failed)

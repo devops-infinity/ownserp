@@ -120,7 +120,6 @@ pub(crate) fn core_problem(error: &ownserp_core::Error) -> Problem {
     }
 }
 
-/// A message in the form `what is wrong; what to do` becomes a problem with both parts.
 pub(crate) fn problem_from(message: &str) -> Problem {
     let (what, fix) = split_advice(message);
     Problem {
@@ -163,7 +162,6 @@ pub(crate) fn as_sentence(words: &str) -> String {
     format!("{first}{rest}{end}")
 }
 
-/// The ownserp commands a sentence tells the reader to run: those in backticks, or else those after `run` or `with`.
 pub(crate) fn commands_in(text: &str) -> Vec<String> {
     let mut found: Vec<String> = text
         .split('`')
@@ -206,7 +204,6 @@ fn plain_command(rest: &str) -> String {
     words.join(" ")
 }
 
-/// A count with its word, such as `1 credit` or `3 credits`.
 pub(crate) fn plural<N: std::fmt::Display + PartialEq + From<u8>>(count: N, one: &str) -> String {
     counted(count, one, &format!("{one}s"))
 }

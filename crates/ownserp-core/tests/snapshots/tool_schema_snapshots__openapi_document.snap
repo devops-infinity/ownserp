@@ -9769,11 +9769,6 @@ expression: document
         ]
       },
       "usage.output.ReferenceNumber": {
-        "required": [
-          "name",
-          "number",
-          "counts"
-        ],
         "type": "object",
         "properties": {
           "name": {
@@ -9791,7 +9786,12 @@ expression: document
           "counts": {
             "type": "string"
           }
-        }
+        },
+        "required": [
+          "name",
+          "number",
+          "counts"
+        ]
       },
       "usage.output.LedgerHealth": {
         "type": "object",

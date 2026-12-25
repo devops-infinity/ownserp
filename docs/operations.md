@@ -218,7 +218,7 @@ A problem lasts until the same thing works again. One that nothing can solve, su
 - Serper: `serper.failing`, `serper.no_credits`, `serper.unknown_form` (its answers have a form this version does not know), `api_key.refused`, and `api_key.unusable`.
 - Settings and access: `settings.updated` (a new version brought the profile up to date, told once), `settings.unusable`, `setting.without_effect`, `profile.unusable`, `token_store.unreadable`, `token_file.unreadable`, `caller_policy.unreadable`, `caller_policy.entry_unusable` (told to its caller only), and `file.was_shared` (other users could read or write a file until ownserp closed it).
 - Files: `file.moved_aside`, `file.converted`, `skill_copy.unwritten`, and `problem_list.unsaved`.
-- The rest: `connection.proxy` (no direct connection can be made), `passage_model.download`, `program.replaced` (a newer build is installed, and a reconnect loads it), `server.hung`, and `internal.error` (a bug, with its place in the code).
+- The rest: `connection.proxy` (no direct connection can be made), `passage_model.download`, `program.replaced` (a newer build is installed, and a reconnect loads it), `server.hung`, and `internal.error` (a bug, with its place in the code and the text of the error, from which quoted values, addresses, and long keys are left out).
 
 `usage` also lists the paid calls that run now in `runningCalls`, each with `what` and `since`.
 

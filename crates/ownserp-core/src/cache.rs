@@ -158,7 +158,6 @@ impl ResponseCache {
         self.get_within(key, self.ttl)
     }
 
-    /// The stored answer when it is no older than `max_age`; an older one stays for a caller that takes it.
     pub(crate) fn get_within(&self, key: &str, max_age: Duration) -> Option<(CachedBody, u64)> {
         if !self.enabled() {
             return None;
@@ -191,7 +190,6 @@ impl ResponseCache {
         self.put_aged(key, body, Duration::ZERO);
     }
 
-    /// Stores an answer that Serper gave `age` ago, so it ends when the first copy would have.
     pub(crate) fn put_aged(&self, key: String, body: CachedBody, age: Duration) {
         if !self.enabled() {
             return;

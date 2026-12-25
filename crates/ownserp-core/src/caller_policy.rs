@@ -32,7 +32,6 @@ struct PolicyFile {
     callers: Members<GivenEntry>,
 }
 
-/// The members of a JSON object in their order, so a name that is written twice is seen.
 #[derive(Debug)]
 struct Members<T>(Vec<(String, T)>);
 
@@ -70,7 +69,6 @@ enum GivenEntry {
     Other(IgnoredAny),
 }
 
-/// What the `tools` of an entry say.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum GivenTools {
     Unset,
@@ -103,7 +101,6 @@ struct CallerRule {
     numbers: CallerNumbers,
 }
 
-/// One caller's entries while they are read; `problems` make its tool list uncertain, `remarks` do not.
 #[derive(Debug)]
 struct EntryReader<'a> {
     caller: &'a str,
@@ -144,7 +141,6 @@ impl EntryReader<'_> {
                 }
             }
         }
-        // The unknown member may be a misspelled tools, so no list does not mean every tool.
         if has_unknown_member && found == GivenTools::Unset {
             found = GivenTools::Unreadable;
         }
@@ -195,7 +191,6 @@ impl EntryReader<'_> {
         number
     }
 
-    // A broken entry never allows more than its last good version did, and without one only what it surely names.
     fn rule(self, last_good: Option<&CallerRule>) -> (CallerRule, Vec<String>) {
         let tools = match self.tools {
             GivenTools::Unset => None,
@@ -261,7 +256,6 @@ struct PolicyState {
 }
 
 impl PolicyState {
-    // While the file cannot be read, a caller that is newer than its last good version may have an entry in it.
     fn is_unknown(&self, caller: &str) -> bool {
         self.file_problem.is_some()
             && !self.rules.contains_key(caller)
@@ -283,7 +277,6 @@ struct PolicySource {
     ledger_dir: PathBuf,
 }
 
-/// When the policy and the two files that name the callers changed last.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 struct Stamps {
     policy: Option<FileStamp>,
@@ -372,7 +365,6 @@ impl PolicySource {
         Ok(read)
     }
 
-    // The entries stay loaded, so a token made later never answers one call without its tool list.
     fn callers_without_token(rules: &Rules, names: &BTreeSet<String>) -> Vec<String> {
         rules
             .keys()
@@ -470,7 +462,6 @@ pub(crate) struct CallerPolicy {
 }
 
 impl CallerPolicy {
-    /// Reads the policy; an entry or a file that cannot be read stops nothing and allows only what is certain.
     pub(crate) fn load(settings: &Settings) -> Self {
         let policy = Self {
             source: PolicySource::from_settings(settings),
@@ -512,7 +503,6 @@ impl CallerPolicy {
         }
     }
 
-    /// Refuses a tool outside the caller's list, and counts the call in the caller's minute.
     pub(crate) fn admit(&self, caller: Option<&str>, tool: &str, now: Instant) -> Result<()> {
         if let Some(refusal) = self.tool_refusal(caller, tool) {
             self.note_refusal(&refusal);
@@ -592,7 +582,6 @@ impl CallerPolicy {
                     state.is_missing = false;
                     return;
                 }
-                // An editor can take the file away for a moment while it saves, and that is no edit.
                 let has_vanished = stamps.policy.is_none() && state.stamps.policy.is_some();
                 if has_vanished && !std::mem::replace(&mut state.is_missing, true) {
                     return;
@@ -680,7 +669,6 @@ fn numbers_in_chain(
     found
 }
 
-// Lets a tool that makes sub-calls, such as research, check the same caller rule the dispatch did.
 #[derive(Debug, Clone)]
 pub(crate) struct CallerScope {
     policy: Arc<CallerPolicy>,
@@ -731,7 +719,6 @@ pub(crate) fn scoped_ruled_caller() -> Option<String> {
         .flatten()
 }
 
-/// The calling token's name, its numbers from callers.json, and its calls in this minute.
 #[derive(Debug, Clone)]
 pub(crate) struct ScopedNumbers {
     pub(crate) caller: String,

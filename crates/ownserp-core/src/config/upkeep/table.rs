@@ -5,7 +5,6 @@ const V6_0_0: Release = Release {
     at: "2026-12-22T14:07:26Z",
 };
 
-/// Everything that an earlier release wrote or read in the profile and today's release does not.
 pub(crate) const TABLE: Table = Table {
     form_key: "version",
     form: 1,
@@ -59,7 +58,6 @@ const OLD_DEFAULTS: &[OldDefault] = &[
         new_value: None,
         why: "0 was the default until 6.0.0, and today it is 6 hours",
     },
-    // 900 was never a default: it is how a profile turned the cache on while it was off by default.
     OldDefault {
         key: "cache_ttl_secs",
         value: "900",
@@ -69,7 +67,6 @@ const OLD_DEFAULTS: &[OldDefault] = &[
     },
 ];
 
-/// The entry of a profile key that an earlier release read and today's does not.
 pub(crate) fn gone_key(key: &str) -> Option<&'static GoneKey> {
     GONE_KEYS.iter().find(|gone| gone.key == key)
 }
@@ -83,7 +80,6 @@ mod tests {
     use crate::config::test_support::load_overrides;
     use crate::utc::parse_rfc3339;
 
-    /// Every profile key with every default it ever had, as `ownserp config show` prints it. A row is only ever added.
     const EVERY_DEFAULT: &[(&str, &str)] = &[
         ("pack", "starter"),
         ("usd_per_1k", "<unset; the starter pack rate $1.00 applies>"),
@@ -116,7 +112,6 @@ mod tests {
         ("rate_limit_per_minute", "600"),
     ];
 
-    /// Keys that open or close access or name data: an old default of one stays in the file.
     const KEYS_THAT_STAY: &[&str] = &[
         "allowed_hosts",
         "allowed_tools",

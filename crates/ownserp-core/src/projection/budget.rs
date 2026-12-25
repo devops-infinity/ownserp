@@ -5,7 +5,6 @@ use serde_json::Value;
 use crate::text::cap;
 
 const SHRINK_ITEM_BUDGET: usize = 20;
-// Every other top-level key of a content answer, such as an unmapped section or the scrape page facts, goes before the page text.
 const SHAPED_KEYS: [&str; 20] = [
     "results",
     "cost",
@@ -138,7 +137,6 @@ fn shrink_result_items(value: &mut Value, string_budget: usize) {
                 }
             }
         }
-        // How many results a batch entry keeps is decided evenly later, so none is capped here.
         let entries = map.get_mut("entries").and_then(Value::as_array_mut);
         for entry in entries.into_iter().flatten() {
             let results = entry.get_mut("results").and_then(Value::as_array_mut);
@@ -224,7 +222,6 @@ fn shrink_nested(value: &mut Value, string_budget: usize, item_budget: usize) ->
     }
 }
 
-// Video objects can be large enough to push out the page text, which matters more.
 fn cap_videos(value: &mut Value, max_bytes: usize) {
     if let Some(videos) = value.get_mut("videos").and_then(Value::as_array_mut) {
         let fitting = longest_prefix(videos, "[]".len(), max_bytes / 4);
@@ -232,7 +229,6 @@ fn cap_videos(value: &mut Value, max_bytes: usize) {
     }
 }
 
-// Every batch query is billed, so each keeps its top results before any query is left out.
 fn trim_entry_results(value: &mut Value, max_bytes: usize) {
     let longest = value
         .get("entries")
@@ -269,7 +265,6 @@ fn keep_top_results(value: &mut Value, keep: usize) {
     }
 }
 
-// A failed batch entry is small and names a query the caller must see, so answered ones go first.
 fn drop_answered_entries(value: &mut Value, max_bytes: usize) {
     let mut size = byte_len(value).unwrap_or(usize::MAX);
     let Some(entries) = value.get_mut("entries").and_then(Value::as_array_mut) else {

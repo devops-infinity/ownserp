@@ -4,7 +4,6 @@ use crate::utc::{SECONDS_PER_DAY, iso_day, rfc3339};
 
 const ISO_DAY_CHARS: usize = 10;
 
-// A search date such as "3 days ago", "Mar 1, 2026", or "2026-03-01", as the ISO day it names.
 pub(crate) fn search_day(text: &str, now_unix: u64) -> Option<String> {
     let lowered = text.trim().to_ascii_lowercase();
     if let Some(day) = iso_day(&lowered) {

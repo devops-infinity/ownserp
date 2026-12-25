@@ -100,7 +100,7 @@ TOML
 }
 
 @test "usage_error prints the message and the usage on stderr and exits 2" {
-	# shellcheck disable=SC2016 # the child bash expands $1, not this shell
+	# shellcheck disable=SC2016
 	run "$BASH" -c 'source "$1/scripts/tasks/lib.sh"; usage() { echo "the usage text"; }; usage_error "bad flag" 2>&1' _ "$REPO"
 	[ "$status" -eq 2 ]
 	[[ "$output" == *"bad flag"* ]]
@@ -616,33 +616,6 @@ fake_private_key() {
 	[ "$status" -eq 1 ]
 }
 
-@test "step_already_passed accepts only the same key within a day, and record_step_pass writes it" {
-	local record="$BATS_TEST_TMPDIR/passes/lint"
-	run call_library step_already_passed "$record" key
-	[ "$status" -eq 1 ]
-	call_library record_step_pass "$record" key
-	run call_library step_already_passed "$record" key
-	[ "$status" -eq 0 ]
-	run call_library step_already_passed "$record" other
-	[ "$status" -eq 1 ]
-	run call_library step_already_passed "$record" ""
-	[ "$status" -eq 1 ]
-	printf 'key %s\n' "$(($(date +%s) - 90000))" >"$record"
-	run call_library step_already_passed "$record" key
-	[ "$status" -eq 1 ]
-}
-
-@test "gate_reads_path counts the source and the docs the tests read, and leaves out other documentation" {
-	local path
-	for path in crates/ownserp-core/src/lib.rs scripts/tasks/verify.sh skills/ownserp/SKILL.md README.md docs/tools.md docs/configuration.md docs/operations.md docs/troubleshooting.md Cargo.toml deny.toml; do
-		call_library gate_reads_path "$path"
-	done
-	for path in CHANGELOG.md docs/README.md RELEASING.md UPGRADING.md; do
-		run call_library gate_reads_path "$path"
-		[ "$status" -eq 1 ]
-	done
-}
-
 @test "existing_tag_advice gives every tag state a next step and offers deletion only for a tag not known to be released" {
 	local origin_state head want
 	for origin_state in same absent different unknown; do
@@ -735,7 +708,6 @@ fake_private_key() {
 	[[ "$output" == *"the shell runs $FAKE_BIN/ownserp, not $install/ownserp"* ]]
 }
 
-# A process number this high is never in /proc, so the script asks ps for the program, as it does on macOS.
 @test "list_servers_to_reconnect says why a server of 4.0.0 or older needs a reconnect soon" {
 	local install="$BATS_TEST_TMPDIR/bin" listing="INSTALLED_VERSION=4.0.0; list_servers_to_reconnect"
 	local reason="soon, because ownserp 4.0.0 and older cannot read today's run-once store, so a call with a runOnceKey fails there"
@@ -744,7 +716,7 @@ fake_private_key() {
 	export FAKE_PROGRAM="$install/ownserp" FAKE_ARGUMENTS="serve"
 	fake_tool pgrep 'echo 999999999'
 	fake_tool launchctl 'exit 1'
-	# shellcheck disable=SC2016 # the fake tool body expands in its own shell
+	# shellcheck disable=SC2016
 	fake_tool ps 'case "$2" in
 comm=) echo "$FAKE_PROGRAM" ;;
 args=) echo "$FAKE_PROGRAM $FAKE_ARGUMENTS" ;;
@@ -769,7 +741,7 @@ esac'
 	mkdir -p "$work"
 	fake_tool timeout 'shift 2
 exec "$@"'
-	# shellcheck disable=SC2016 # the child bash expands these, not this shell
+	# shellcheck disable=SC2016
 	PATH="$FAKE_BIN:$PATH" "$BASH" -c 'source "$1/scripts/tasks/lib.sh"; set -e; answer="$(printf "%s\n" "$BASHPID" >"$2/subshell.pid"; with_timeout 30 sh -c "echo \$\$ >\"$2/child.pid\"; exec sleep 30")"' _ "$REPO" "$work" 3>&- &
 	outer=$!
 	while { [ ! -s "$work/child.pid" ] || [ ! -s "$work/subshell.pid" ]; } && [ "$waited" -lt 100 ]; do

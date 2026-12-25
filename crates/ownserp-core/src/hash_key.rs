@@ -44,7 +44,6 @@ struct KeyInUse {
     tried_at: Instant,
 }
 
-/// The arguments key: the stored one, or one in memory until the stored one can be read.
 #[derive(Debug)]
 pub(crate) struct LiveHashKey {
     ledger_dir: PathBuf,
@@ -52,12 +51,10 @@ pub(crate) struct LiveHashKey {
 }
 
 impl LiveHashKey {
-    /// The stored key, for a command that fails when it cannot be read.
     pub(crate) fn stored(ledger_dir: &Path) -> Result<Self> {
         load_key_bytes(ledger_dir).map(|key| Self::using(ledger_dir, key, true))
     }
 
-    /// The stored key, or one in memory, for a server that starts in any case.
     pub(crate) fn stored_or_in_memory(ledger_dir: &Path) -> Result<Self> {
         if ledger_dir.as_os_str().is_empty() {
             return Ok(Self::using(ledger_dir, random_bytes()?, true));
@@ -82,7 +79,6 @@ impl LiveHashKey {
         }
     }
 
-    /// Moves from the key in memory to the stored one, once that can be read.
     pub(crate) fn settle(&self) {
         let mut in_use = lock(&self.in_use);
         if in_use.is_stored || in_use.tried_at.elapsed() < TRY_AGAIN_AFTER {
@@ -125,7 +121,6 @@ fn load_key_linking(
     close_key_to_others(&path);
     move_damaged_key_aside(ledger_dir, &path)?;
     if let Some(key) = existing_key(&path)? {
-        // A crash can leave the lock behind, and it guards nothing once the key exists.
         let _ = std::fs::remove_file(ledger_dir.join(ARGS_KEY_LOCK_FILE));
         return Ok(key);
     }
@@ -157,7 +152,6 @@ fn load_key_linking(
     }
 }
 
-// A rename replaces its target, so the check and the rename share one lock.
 fn rename_under_lock(
     ledger_dir: &Path,
     temporary: &Path,
@@ -167,7 +161,6 @@ fn rename_under_lock(
     let lock_path = ledger_dir.join(ARGS_KEY_LOCK_FILE);
     let _lock = match lock_key_creation(&lock_path, wait) {
         Ok(lock) => lock,
-        // The open can lose a race with the removal below, which only happens once the key exists.
         Err(error) => return existing_key(path)?.ok_or(error),
     };
     let key = match existing_key(path)? {
@@ -178,7 +171,6 @@ fn rename_under_lock(
             read_key(path)?
         }
     };
-    // Removed only after the key exists, so a waiter on the old lock writes nothing.
     let _ = std::fs::remove_file(&lock_path);
     Ok(key)
 }
@@ -253,7 +245,6 @@ fn inspect_key(ledger_dir: &Path, data_dir: &Path) -> Result<()> {
     {
         return Ok(());
     }
-    // Serve makes a folder under the default data directory owner-only before it checks it.
     if !ledger_dir.starts_with(data_dir) {
         check_ledger_directory(ledger_dir, |_, metadata| {
             foreign_owner(metadata).is_none() || !writable_by_others(metadata)
@@ -278,7 +269,6 @@ fn random_source_failed(error: getrandom::Error) -> Error {
 
 type KeyOrDamage = std::result::Result<[u8; KEY_BYTES], String>;
 
-// Another starter can move a damaged key aside between any two steps here, and a file that is gone is no damage.
 fn key_or_damage(path: &Path) -> Result<Option<KeyOrDamage>> {
     let found =
         std::fs::symlink_metadata(path).and_then(|metadata| inspect_key_file(path, &metadata));
@@ -321,7 +311,6 @@ fn move_damaged_key_aside(ledger_dir: &Path, path: &Path) -> Result<()> {
         return Ok(());
     }
     let _lock = lock_key_creation(&ledger_dir.join(ARGS_KEY_LOCK_FILE), LOCK_WAIT)?;
-    // Another starter can have put a good key in place while this one waited.
     let Some(damage) = key_damage(path)? else {
         return Ok(());
     };
@@ -808,7 +797,6 @@ mod tests {
     #[test]
     fn without_hard_links_concurrent_starts_agree_on_one_key() {
         let ledger_dir = fresh_dir("no-links-concurrent");
-        // No key can appear before every starter has found it absent and reached the link.
         let barrier = std::sync::Arc::new(std::sync::Barrier::new(8));
         let workers: Vec<_> = (0..8)
             .map(|_| {

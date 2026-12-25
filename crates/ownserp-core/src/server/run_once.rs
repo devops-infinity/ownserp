@@ -128,7 +128,6 @@ struct Shared {
     turn: Mutex<()>,
 }
 
-/// The answers of keyed paid calls, kept in the ledger folder so every process on it and a restarted server replay a repeat instead of paying again.
 #[derive(Debug)]
 pub(crate) struct RunOnceStore {
     shared: Arc<Shared>,
@@ -160,7 +159,6 @@ impl std::fmt::Debug for Ticket {
 }
 
 impl Ticket {
-    /// From here on the call may be billed, so a ticket dropped without an answer holds its key.
     pub(crate) const fn start(&mut self) {
         self.has_started = true;
     }
@@ -316,7 +314,6 @@ impl RunOnceStore {
         }
     }
 
-    /// Converts the store of an earlier release and moves a damaged one aside, before the first call needs it.
     pub(crate) fn prepare(&self) {
         let shared = &self.shared;
         if !shared.files.has_folder() || !shared.files.has_store() {
@@ -399,7 +396,6 @@ impl RunOnceStore {
         })
     }
 
-    /// Keeps the answer for a repeat; false says that this answer cannot be replayed.
     pub(crate) fn settle(&self, mut ticket: Ticket, result: &CallToolResult) -> bool {
         ticket.is_settled = true;
         let ledger_dir = self.shared.files.folder();
@@ -417,7 +413,6 @@ impl RunOnceStore {
     }
 }
 
-/// What an answer says when it could not be stored for its runOnceKey.
 pub(super) fn not_stored_note() -> Note {
     Note::new(
         note::ANSWER_NOT_STORED,
@@ -540,7 +535,6 @@ impl Shared {
             .map_err(|_| Fault::answer_lost(answer_label(claim_id), "it is not a stored answer"))
     }
 
-    /// Frees a slot, and returns the callers whose oldest stored answer had to go for it.
     fn make_slot(
         &self,
         entries: &mut Vec<Entry>,
@@ -565,7 +559,6 @@ impl Shared {
         Ok(dropped)
     }
 
-    /// Tells each caller that a stored answer went before its 24 hours were over.
     fn tell_dropped(&self, callers: &[String]) {
         for caller in callers {
             let owner = Some(caller.as_str()).filter(|name| !name.is_empty());
@@ -673,7 +666,6 @@ fn newer_version(line: &str) -> Option<u64> {
         .filter(|version| *version > STORE_FORMAT)
 }
 
-/// The text with every entry of the first store format in the one of today, when it holds any.
 fn in_the_current_format(text: &str) -> Option<String> {
     let mut has_changed = false;
     let lines: Vec<String> = text
@@ -824,7 +816,6 @@ fn evict(
     true
 }
 
-// Only an answered entry is a victim: dropping a running or unknown one would let a repeat pay again.
 fn victim(entries: &[Entry], caller: Option<&str>, weight: fn(&Entry) -> usize) -> Option<String> {
     let mut held: HashMap<&str, usize> = HashMap::new();
     for entry in entries {

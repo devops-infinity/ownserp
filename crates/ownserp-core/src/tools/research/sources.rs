@@ -89,7 +89,6 @@ pub(crate) fn host_of(url: &str) -> String {
         .unwrap_or_default()
 }
 
-// Hosts that share a registrable domain, such as docs.python.org and python.org, are one origin.
 pub(crate) fn origin_of(host: &str) -> String {
     let bare = host.trim().trim_matches('.').to_ascii_lowercase();
     let is_address = bare
@@ -158,7 +157,6 @@ pub(crate) fn pick_pages(candidates: &[Candidate], budget: usize, per_host: usiz
     picks_after(candidates, &[], &BTreeSet::new(), budget, per_host)
 }
 
-/// The sources whose pages would be read if their Google redirect links were real addresses.
 pub(crate) fn redirects_to_read(
     candidates: &[Candidate],
     budget: usize,
@@ -176,7 +174,6 @@ pub(crate) fn redirects_to_read(
     picked
 }
 
-/// Gives each source its real address, and joins two that turn out to be the same page.
 pub(crate) fn with_addresses(
     mut candidates: Vec<Candidate>,
     addresses: Vec<(usize, String)>,
@@ -206,7 +203,6 @@ pub(crate) fn with_addresses(
     kept
 }
 
-// Replacement reads after failed ones: never a host that failed, never a page already picked.
 pub(crate) fn replacement_picks(
     candidates: &[Candidate],
     picked: &[usize],

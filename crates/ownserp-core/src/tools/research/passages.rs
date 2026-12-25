@@ -20,7 +20,6 @@ const MAX_CANDIDATES: usize = 400;
 const MAX_JUDGED_PASSAGES: usize = 16;
 const MIN_MODEL_SCORE: f32 = 6.0;
 
-/// Scores candidate passages against a question; None marks a passage that does not answer it.
 pub(crate) trait PassageScorer {
     fn scores(&self, question: &str, passages: &[String]) -> Vec<Option<f64>>;
 }
@@ -42,7 +41,6 @@ impl PassageScorer for WordOverlap {
     }
 }
 
-// The model judges only the passages that share words with the question; a failed model falls back to word overlap.
 impl PassageScorer for ModelJudge<'_> {
     fn scores(&self, question: &str, passages: &[String]) -> Vec<Option<f64>> {
         let by_words = WordOverlap.scores(question, passages);
@@ -78,7 +76,6 @@ impl PassageScorer for ModelJudge<'_> {
     }
 }
 
-// The scorer reads each passage with its section heading in front when it is short; the caller gets it without.
 pub(crate) fn rank_passages(scorer: &dyn PassageScorer, question: &str, page: &str) -> Vec<String> {
     let (texts, shapes): (Vec<String>, Vec<(usize, bool)>) = split_passages(page)
         .into_iter()
@@ -225,7 +222,6 @@ fn blocks(text: &str) -> Vec<(String, Option<String>)> {
     sections.found
 }
 
-// A list line, or each short line under a heading, is its own candidate; other lines join into a paragraph.
 #[derive(Debug, Default)]
 struct Sections<'a> {
     found: Vec<(String, Option<String>)>,
@@ -375,7 +371,6 @@ fn sentences(block: &str) -> Vec<&str> {
     found
 }
 
-// A link keeps its label and loses its target; an image loses both.
 fn without_link_targets(text: &str) -> String {
     let mut kept = String::with_capacity(text.len());
     let mut rest = text;

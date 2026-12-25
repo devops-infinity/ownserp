@@ -420,7 +420,6 @@ fn install_source(server: &MockServer) -> impl FnOnce() -> Result<install::Sourc
     }
 }
 
-/// Answers one request with these bytes and a pause after each, then holds the connection open when `should_go_silent` is set.
 fn dripping_server(body: &'static [u8], pause: Duration, should_go_silent: bool) -> String {
     use std::io::{Read, Write};
     let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");

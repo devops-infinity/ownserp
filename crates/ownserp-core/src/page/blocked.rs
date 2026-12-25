@@ -1,4 +1,3 @@
-// A real article can speak about these things, so only a short page is judged by its words.
 const LONGEST_JUDGED_CHARS: usize = 1_500;
 
 const SIGNS: [(&str, &[&str]); 3] = [
@@ -54,7 +53,6 @@ const SIGNS: [(&str, &[&str]); 3] = [
     ),
 ];
 
-/// What a page shows in place of its content, such as a bot check, or None when it looks like a real page.
 pub(crate) fn shown_instead(title: Option<&str>, text: &str) -> Option<&'static str> {
     if text.chars().count() > LONGEST_JUDGED_CHARS {
         return None;

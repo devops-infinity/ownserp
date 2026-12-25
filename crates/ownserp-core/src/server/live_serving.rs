@@ -18,7 +18,6 @@ use crate::work_states::{
 
 const RECHECK_EVERY: Duration = Duration::from_secs(1);
 
-/// The settings and tools that a call uses from its start to its end.
 #[derive(Debug, Clone)]
 pub(super) struct Serving {
     pub(super) context: Arc<ToolContext>,
@@ -49,7 +48,6 @@ struct ProfileWatch {
     problem: Option<String>,
 }
 
-/// What the server serves now; an edited profile replaces it for the calls that start later.
 #[derive(Debug)]
 pub(super) struct LiveServing {
     serving: Mutex<Serving>,
@@ -77,7 +75,6 @@ impl LiveServing {
         lock(&self.serving).context = Arc::new(context);
     }
 
-    /// Keeps the paid tools closed until the settings can be used.
     pub(super) fn close(&self, fault: StartFault) {
         let ledger_dir = self.current().context.settings.ledger_dir().to_path_buf();
         work_states::note_condition(&ledger_dir, &settings_report(), &fault.message());
@@ -88,21 +85,18 @@ impl LiveServing {
         lock(&self.fault).is_some()
     }
 
-    /// What a server says at its end when its settings could never be used.
     pub(super) fn fault_error(&self) -> Option<Error> {
         lock(&self.fault)
             .as_ref()
             .map(|fault| Error::Config(fault.message()))
     }
 
-    /// Why this tool stays closed; a call tries the settings again first.
     pub(super) fn closed_tool(&self, tool: &str) -> Option<Error> {
         let fault = lock(&self.fault).clone()?;
         let refusal = fault.refusal_of(tool)?;
         (!self.open_again(true)).then_some(refusal)
     }
 
-    /// Opens every tool once the settings that failed at the start can be used.
     fn open_again(&self, is_called: bool) -> bool {
         let Some(fault) = lock(&self.fault).clone() else {
             return true;
@@ -127,7 +121,6 @@ impl LiveServing {
             current.context.settings.ledger_dir(),
         );
         if before != now {
-            // The list of the folder that is known only now must know what it says is over.
             work_states::note_condition(now, &settings_report(), &fault.message());
             work_states::note_success(before, &[settings_report()]);
         }
@@ -135,7 +128,6 @@ impl LiveServing {
         true
     }
 
-    /// Reads the profile again when it changed; a broken one keeps the last good version in force.
     pub(super) fn refresh_profile(&self) {
         if !self.open_again(false) {
             return;
@@ -154,7 +146,6 @@ impl LiveServing {
             watch.is_missing = false;
             return;
         }
-        // An editor can take the file away for a moment while it saves, and that is no edit.
         let has_vanished = watch.stamp.is_some() && matches!(stamp, Ok(None));
         if has_vanished && !std::mem::replace(&mut watch.is_missing, true) {
             return;
@@ -195,7 +186,6 @@ impl LiveServing {
         Ok(())
     }
 
-    /// Tells each setting that has no effect, and ends the ones that were corrected.
     fn tell_skipped_settings(&self, settings: &Settings) {
         let now = settings.without_effect();
         let mut told = lock(&self.told_settings);
@@ -231,7 +221,6 @@ fn note_program(ledger_dir: &std::path::Path) {
     }
 }
 
-/// Looks at everything that can change without a call: the edited files, the ledger, and the program file.
 fn look_again(handler: &OwnserpHandler) {
     handler.live.refresh_profile();
     let context = handler.context();
@@ -247,7 +236,6 @@ fn reread_report() -> Report {
     Report::new(&INTERNAL_ERROR, "").at_place("reading the edited files again")
 }
 
-/// Looks again every second until the server stops, and sends what is new to a client that takes messages.
 pub(super) fn keep_fresh(handler: &OwnserpHandler) {
     let stop = handler.cancellation_token();
     let handler = handler.clone();

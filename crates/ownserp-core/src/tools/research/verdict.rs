@@ -25,7 +25,6 @@ const OTHER_ANGLES: [ResearchAngle; 5] = [
     ResearchAngle::Patents,
 ];
 
-/// What a run must reach to be sufficient, beside the coverage it gathered.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Needs {
     pub(crate) page_budget: u8,
@@ -78,7 +77,6 @@ pub(crate) fn assess(
     }
 }
 
-// With page reads, only the origins whose pages were read count; without them, the origins seen in results.
 fn origin_shortfall(coverage: &ResearchCoverage, needs: Needs) -> Option<String> {
     let reads = needs.page_budget > 0;
     let (origins, needed) = if reads {
@@ -270,7 +268,6 @@ fn wider(inputs: &NextCallInputs<'_>) -> Option<ResearchNextCall> {
     ))
 }
 
-// After a deadline stop the same question is offered smaller, never wider.
 fn lighter(inputs: &NextCallInputs<'_>) -> Option<ResearchNextCall> {
     let mut arguments = repeated(inputs.given);
     let fewer_pages = inputs.max_pages / 2;

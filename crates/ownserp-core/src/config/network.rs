@@ -36,7 +36,6 @@ pub(super) fn is_host_entry(entry: &str) -> bool {
     let Some(rest) = entry.strip_prefix(host) else {
         return false;
     };
-    // The URI parser keeps a bad port as "no port", which would match every port.
     let is_port_valid = rest.is_empty()
         || rest
             .strip_prefix(':')
@@ -103,7 +102,6 @@ pub fn is_local_host(host: &str) -> bool {
     is_plain_name(&name) && (!name.contains('.') || LOCAL_NAMES.iter().any(is_under))
 }
 
-/// A bare number such as `0x08080808` is a public IPv4 address to many clients, so it is no name.
 fn is_plain_name(name: &str) -> bool {
     let is_number = name.bytes().all(|byte| byte.is_ascii_digit())
         || name

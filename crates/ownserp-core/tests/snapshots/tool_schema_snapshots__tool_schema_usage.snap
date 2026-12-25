@@ -57,11 +57,6 @@ expression: contract
         ]
       },
       "ReferenceNumber": {
-        "required": [
-          "name",
-          "number",
-          "counts"
-        ],
         "type": "object",
         "properties": {
           "name": {
@@ -79,7 +74,12 @@ expression: contract
           "counts": {
             "type": "string"
           }
-        }
+        },
+        "required": [
+          "name",
+          "number",
+          "counts"
+        ]
       },
       "LedgerHealth": {
         "type": "object",

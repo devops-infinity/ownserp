@@ -52,7 +52,6 @@ struct Progress {
     is_over: bool,
 }
 
-/// Tells the caller of a keyed call, which goes on without its client, how it ended when that client left.
 #[derive(Debug, Clone)]
 pub(super) struct Delivery {
     ledger_dir: PathBuf,
@@ -77,7 +76,6 @@ impl Delivery {
         }
     }
 
-    /// The call ended; `has_left` is true when its client is known to be gone.
     pub(super) fn end(&self, call_result: &CallToolResult, has_left: bool) {
         self.change(|progress| {
             progress.ending = Some(Ending::of(call_result));
@@ -125,14 +123,12 @@ impl Delivery {
     }
 }
 
-/// Held by the request that waits for the answer; dropping it early means that the client left.
 #[derive(Debug)]
 pub(super) struct Waiting {
     delivery: Delivery,
 }
 
 impl Waiting {
-    /// The answer goes to the client now.
     pub(super) fn hand_over(self) {
         lock(&self.delivery.progress).is_over = true;
     }

@@ -73,7 +73,6 @@ pub enum AccountProbe {
     Cancelled,
 }
 
-/// What the latest answer of Serper showed about the service and the account behind the API key.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Standing {
     Working,
@@ -184,7 +183,6 @@ impl SerperClient {
         let answer = self
             .post_unnoted(endpoint, body, timeout, cancellation)
             .await;
-        // Serper answers 403 for a page it may not read too, so a local address says nothing about the key.
         let is_local_read = body
             .get("url")
             .and_then(Value::as_str)
@@ -195,7 +193,6 @@ impl SerperClient {
         answer
     }
 
-    /// Sends a request whose failure costs the answer nothing that its notes do not say, so it is no problem of Serper.
     pub(crate) async fn post_unnoted(
         &self,
         endpoint: Endpoint,
@@ -238,7 +235,6 @@ impl SerperClient {
         *lock(&self.standing_news) = Some(standing);
     }
 
-    /// What the answers since the last question showed about Serper and the account, once.
     pub(crate) fn take_standing_news(&self) -> Option<Standing> {
         lock(&self.standing_news).take()
     }
@@ -290,7 +286,6 @@ impl SerperClient {
         self.key.require().await
     }
 
-    /// Why no API key can be sent now, as a whole sentence; None while there is one.
     pub(crate) fn key_problem(&self) -> Option<String> {
         self.key.problem()
     }
@@ -455,7 +450,6 @@ impl SerperClient {
             };
             match sent {
                 Ok(response) => {
-                    // Serper refuses a bad key before it does any work, so the second send costs nothing extra.
                     if matches!(response.status().as_u16(), 401 | 403)
                         && !has_new_key
                         && let Some(newer) = self.replacement_for(key.as_deref()).await
@@ -477,7 +471,6 @@ impl SerperClient {
                     };
                 }
                 Err(error) => {
-                    // A stop during this pause keeps the connect error: nothing was sent, so nothing was billed.
                     if attempt < MAX_ATTEMPTS
                         && retryable_error(&error)
                         && pause(attempt, cancellation).await.is_ok()
@@ -495,7 +488,6 @@ impl SerperClient {
     }
 }
 
-// A page that Serper cannot read fails with a server error too, so only a search shows that Serper itself fails.
 fn failure_of_the_service(endpoint: Endpoint, error: &Error) -> Option<String> {
     match error {
         Error::RateLimited { .. } => Some("it answered 429, too many requests".to_owned()),
@@ -583,7 +575,6 @@ fn mentions_exhausted_credits(message: &str) -> bool {
 }
 
 fn retryable_error(error: &reqwest::Error) -> bool {
-    // A timeout can follow a request the upstream already billed, so only a failed connect is retried.
     error.is_connect()
 }
 
@@ -1027,7 +1018,6 @@ mod tests {
             .expect("client");
         let cancellation = CancellationToken::new();
         let body = json!({"q": "x"});
-        // The refusal is immediate and the first pause lasts at least 250 ms.
         let (outcome, ()) =
             tokio::join!(client.post(Endpoint::Search, &body, &cancellation), async {
                 tokio::time::sleep(Duration::from_millis(150)).await;

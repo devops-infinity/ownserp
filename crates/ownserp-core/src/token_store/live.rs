@@ -27,7 +27,6 @@ struct LiveState {
 }
 
 impl LiveState {
-    // Without one good version since the start, nobody knows which store tokens are active.
     const fn is_unknown(&self) -> bool {
         self.problem.is_some() && !self.has_good_version
     }
@@ -94,7 +93,6 @@ impl LiveTokens {
         lock(&self.static_names).clone()
     }
 
-    /// Takes over the names of the static tokens, which win over a store token of the same name.
     pub(crate) fn use_static_names(&self, names: Vec<String>) {
         let mut known = lock(&self.static_names);
         if *known != names {
@@ -115,7 +113,6 @@ impl LiveTokens {
         lock(&self.state).view(now)
     }
 
-    /// Looks at the file now, so a token that was just revoked or made counts on this request.
     pub(crate) fn reread(&self, now: Instant) -> StoreView {
         let (known_stamp, failing) = {
             let mut state = lock(&self.state);

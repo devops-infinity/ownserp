@@ -40,7 +40,6 @@ fn is_invisible(character: char) -> bool {
     )
 }
 
-// Punctuation, signs and currency marks inside those blocks never need a joiner after them.
 fn is_script_symbol(character: char) -> bool {
     matches!(
         character,
@@ -109,8 +108,6 @@ fn takes_emoji_style(character: char) -> bool {
     )
 }
 
-// Words in Indic and Arabic scripts and joined emoji read wrong without these; a
-// neighbor that does not need one, or a second one in a row, still marks hidden text.
 fn is_needed_joiner(previous: Option<char>, character: char, next: Option<char>) -> bool {
     let Some(previous) = previous else {
         return false;
@@ -275,7 +272,6 @@ pub(crate) fn age_text(seconds: u64) -> String {
     counted(count, one, many)
 }
 
-// A config parser's message can quote a pasted value; no key name it may cite is this long.
 pub(crate) fn hide_long_words(message: &str) -> String {
     let in_word = |character: char| {
         character.is_alphanumeric() || matches!(character, '_' | '-' | '+' | '/' | '=')

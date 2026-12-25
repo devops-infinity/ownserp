@@ -26,7 +26,6 @@ const KEPT_REMEDY: &str = "The server keeps each finished task for 1 hour after 
 pub(super) const UNKNOWN_TASK_REMEDY: &str = "If the earlier call carried a runOnceKey, send the same call with the same key and the same bearer token within 24 hours, to this or any ownserp process on the same ledger folder: it returns the stored answer at 0 credits, across restarts, or ownserp.run_once_unknown when the call ended with no stored answer and may have been billed. When it carried no key, start it again only if its answer is worth paying for twice: usage already counts the earlier call, and nothing says whether Serper billed it. The server keeps a finished task for 1 hour, forgets every task when it restarts, and lets only the caller that started a task read it.";
 const FAILED_TASK_REMEDY: &str = "The task stopped inside the server before the call could answer, and the call may already have been billed: usage counts it, and Serper does not say whether it billed it. If the call carried a runOnceKey, send the same call with the same key: a stored answer comes back at 0 credits, and ownserp.run_once_unknown means that no answer was stored, so a new key pays again. Otherwise start the call again.";
 const FAILED_TASK_MESSAGE: &str = "the task stopped inside the server before the call answered";
-// rmcp fails a task that outlives its ttlMs with an internal error that starts with this text.
 const EXPIRED_TASK_PREFIX: &str = "task expired";
 
 pub(super) fn is_task_tool(name: &str) -> bool {
@@ -219,7 +218,6 @@ impl Drop for RunningSlot {
     }
 }
 
-/// A running task's place in the cap; the task holds it until its work, not only its future, ends.
 pub(super) struct TaskSlot {
     _slot: RunningSlot,
 }

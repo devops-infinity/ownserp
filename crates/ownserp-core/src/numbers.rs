@@ -6,7 +6,6 @@ use crate::ledger::{ChainUse, DayUse};
 use crate::response::{Note, note};
 use crate::text::counted;
 
-/// A number the operator set for reference, with what was used; passing it refuses nothing.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct ReferenceNumber {
@@ -45,7 +44,6 @@ impl ReferenceNumber {
     }
 }
 
-/// The numbers one caller has in callers.json.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct CallerNumbers {
     pub(crate) calls_per_minute: Option<u64>,

@@ -388,7 +388,7 @@ log_position() {
 	package_repository
 	local arguments
 	for arguments in "release-prepare --patch --version 9.9.9" "release-prepare --version 9.9.9 --patch" "release-prepare --patch --minor" "release-prepare --unsigned --patch" "build-artifacts --unsigned" "build-artifacts --dir bin" "install-archive --dir"; do
-		# shellcheck disable=SC2086 # each case is split into its flags on purpose
+		# shellcheck disable=SC2086
 		run --separate-stderr release_run $arguments
 		[ "$status" -eq 2 ]
 		[[ "$stderr" == *"Usage: scripts/"* ]]

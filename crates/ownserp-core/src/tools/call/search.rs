@@ -26,7 +26,6 @@ use crate::tools::args::{
 use crate::types::{Preset, TextMode};
 use crate::urls::local_address_advice;
 
-// The server's deadline starts before the call's, and the paid answer still has to be recorded.
 const RESOLVE_DEADLINE_MARGIN: Duration = Duration::from_secs(5);
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -104,7 +103,6 @@ const fn is_nearly_full(result_count: usize, size: usize) -> bool {
     result_count > 0 && result_count.saturating_mul(5) >= size.saturating_mul(4)
 }
 
-/// Whether more results were asked for than came back, and one page of Google is what came.
 pub(super) fn is_one_page(result_count: usize, size: usize) -> bool {
     let page = usize::from(DEFAULT_RESULT_COUNT);
     size > page && result_count <= page && is_nearly_full(result_count, page)
@@ -225,7 +223,6 @@ fn thin_result_note(
     ))
 }
 
-/// The other words that Google searched in place of the ones it got.
 pub(super) fn rewritten_query(raw: &Value) -> Option<String> {
     raw.pointer("/searchInformation/showingResultsFor")
         .and_then(Value::as_str)
@@ -242,7 +239,6 @@ fn rewritten_note(raw: &Value) -> Option<Note> {
     ))
 }
 
-// The answer is asked for with its Google links as they are, and ownserp resolves them itself.
 pub(super) fn mark_links_as_ours(body: &mut Value) {
     if let Some(object) = body.as_object_mut() {
         object.insert("resolveLinks".to_owned(), Value::Bool(false));
@@ -522,7 +518,6 @@ async fn search_and_record(
     )
 }
 
-// An answer about the last hour is out of date once it is an hour old, whatever the cache keeps.
 pub(super) fn max_answer_age(default_window: Option<&str>) -> Duration {
     match default_window {
         Some("qdr:h") => Duration::from_secs(60 * 60),
@@ -604,7 +599,6 @@ async fn fetch_or_join(
     })
 }
 
-/// Where a paid answer waits while some of its links are still Google redirects, which is also where a batch keeps it.
 fn redirect_key(context: &ToolContext, plan: &SearchPlan) -> Result<Option<String>> {
     if plan.cache == CachePolicy::Bypass || plan.links == LinkPolicy::Keep {
         return Ok(None);
@@ -616,7 +610,6 @@ fn redirect_key(context: &ToolContext, plan: &SearchPlan) -> Result<Option<Strin
     answer_key(context, plan.endpoint, &body).map(Some)
 }
 
-/// Where the cache holds the answer of a request, the same for every way to write the same request.
 pub(super) fn answer_key(
     context: &ToolContext,
     endpoint: Endpoint,
@@ -638,8 +631,6 @@ pub(super) fn answer_key(
     ))
 }
 
-/// Whether Google answers with its usual page of 10 whatever `num` is: always for the first page of a web search, and
-/// for the other lists when `num` is 10.
 fn brings_one_page(endpoint: Endpoint, body: &Value) -> bool {
     let num = body.get("num").and_then(Value::as_u64);
     match endpoint {

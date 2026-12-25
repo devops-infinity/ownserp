@@ -75,7 +75,6 @@ pub(crate) fn scratch_with_profile_text(
     let dir = scratch_folder("cli", name);
     let profile = dir.join("profile.toml");
     std::fs::write(&profile, text).expect("profile");
-    // Under umask 002 the first command would log that it closed the file.
     #[cfg(unix)]
     std::fs::set_permissions(
         &profile,

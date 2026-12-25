@@ -80,7 +80,6 @@ pub(crate) fn code_for_error(error: &ownserp_core::Error) -> u8 {
     code_for(error.code())
 }
 
-/// The exit code a failed command ends with.
 pub(crate) fn code_of(error: &anyhow::Error) -> u8 {
     if let Some(command_exit) = error.downcast_ref::<CommandExit>() {
         return command_exit.code;

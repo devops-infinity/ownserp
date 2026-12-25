@@ -33,7 +33,6 @@ pub(super) struct Claim {
     pub(super) owner: String,
     pub(super) credits: u64,
     pub(super) ts_unix_ms: u64,
-    // Part of the claim format: another build may write it, and it goes back to the file as read.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     budget: Option<u64>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -61,7 +60,6 @@ impl Claim {
         self.credits == share.credits && self.callers == share.callers
     }
 
-    /// This claim without the calls whose rows stand in the chain already: its process died between the two writes.
     pub(super) fn without_settled(mut self, settled: &SettledClaims) -> Self {
         let Some(found) = settled
             .by_owner
@@ -92,7 +90,6 @@ impl Claim {
     }
 }
 
-/// What the rows of each process took out of the claim that it had on disk last.
 #[derive(Clone, Debug, Default)]
 pub(super) struct SettledClaims {
     by_owner: BTreeMap<String, SettledClaim>,
@@ -304,7 +301,6 @@ impl Board {
             .collect()
     }
 
-    /// Writes the owner's share; another process's claim leaves only once the chain holds its credits.
     pub(super) fn publish(
         &self,
         path: &Path,
@@ -344,7 +340,6 @@ impl Board {
         let mut next: Vec<Claim> = others.cloned().collect();
         let mut claimed_at_ms = 0;
         if share.holds() {
-            // Two writes within one millisecond still get two times, because a row names the claim by its time.
             claimed_at_ms = self
                 .now_ms
                 .unwrap_or(0)
@@ -840,7 +835,6 @@ mod tests {
         first
             .append_reserved(record_cost(2), Some(settled))
             .expect("its row");
-        // This is what a kill right after the row leaves: the claim still holds both calls.
         write_board(&path, &before);
         let soon_stale = Timing {
             stale_after: Duration::from_millis(50),

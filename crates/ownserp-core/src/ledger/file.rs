@@ -112,7 +112,6 @@ pub(super) fn file_len(file: &File) -> Result<u64> {
 }
 
 fn read_and_write(options: &mut OpenOptions) {
-    // A Windows append handle may not set the length, so a repair could not trim the file.
     if cfg!(windows) {
         options.read(true).write(true).truncate(false);
     } else {

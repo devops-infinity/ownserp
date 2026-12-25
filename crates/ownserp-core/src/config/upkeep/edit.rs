@@ -2,48 +2,38 @@ use std::ops::Range;
 
 use toml::de::DeTable;
 
-/// A release that changed a default, and when.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Release {
     pub(crate) version: &'static str,
     pub(crate) at: &'static str,
 }
 
-/// A key that an earlier release read and today's release does not.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct GoneKey {
     pub(crate) key: &'static str,
     pub(crate) gone_in: &'static str,
-    /// The name that took its place and keeps its value; None removes the line.
     pub(crate) new_key: Option<&'static str>,
     pub(crate) why: &'static str,
-    /// What is left for the user to do, or nothing.
     pub(crate) step: &'static str,
 }
 
-/// A value that says nothing today, because it only wrote down how an earlier release worked.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct OldDefault {
     pub(crate) key: &'static str,
-    /// The value as TOML text, such as `900` or `"year"`.
     pub(crate) value: &'static str,
     pub(crate) until: Release,
-    /// The form of today, as TOML text; None removes the line, so that today's default counts.
     pub(crate) new_value: Option<&'static str>,
     pub(crate) why: &'static str,
 }
 
-/// What earlier releases knew about one settings file.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Table {
-    /// The key that names the form of the file, and the only form this program edits.
     pub(crate) form_key: &'static str,
     pub(crate) form: i64,
     pub(crate) gone_keys: &'static [GoneKey],
     pub(crate) old_defaults: &'static [OldDefault],
 }
 
-/// A settings file in the form of today, with what changed and why, for the user.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct Edited {
     pub(super) text: String,
@@ -53,7 +43,6 @@ pub(super) struct Edited {
 
 #[derive(Debug, PartialEq, Eq)]
 pub(super) enum Reading {
-    /// It has no form that this program may edit: it cannot be parsed, or another version wrote it.
     NotOurs,
     Current,
     Edited(Edited),
@@ -66,7 +55,6 @@ struct Line<'a> {
     number: usize,
 }
 
-/// Reads the file and edits only the lines that the table names; every other byte stays.
 pub(super) fn read(
     text: &str,
     table: &Table,
@@ -129,7 +117,6 @@ impl Edit<'_> {
         is_left_over: &impl Fn(&OldDefault) -> bool,
     ) {
         let (key, number) = (line.key, line.number);
-        // No setting was ever a section, so one with the name of a setting is not ours to edit.
         let Some(value) = self
             .before
             .get(key)
@@ -147,7 +134,6 @@ impl Edit<'_> {
             ));
         }
         let new_key = gone.and_then(|gone| gone.new_key);
-        // When the new name stands in the file too, its value is the newer choice.
         let is_replaced = new_key.is_some_and(|new_key| self.before.contains_key(new_key));
         if gone.is_some() && (new_key.is_none() || is_replaced) {
             self.changes.push(format!("removed {key} (line {number})"));
@@ -223,7 +209,6 @@ impl Edit<'_> {
             copied_to = span.end;
         }
         text.push_str(self.text.get(copied_to..).unwrap_or_default());
-        // A file that does not read back as exactly the wanted settings is never written.
         if text.parse::<toml::Table>().ok() != Some(self.after) {
             return Reading::NotOurs;
         }

@@ -16,7 +16,6 @@ const LEDGER_HELD: &str =
     "another process holds the ledger, so the rows of finished calls wait in memory";
 const HELD_TOO_LONG: Duration = Duration::from_secs(10);
 
-/// Brings the problem list in line with what the calls so far showed; reads and writes files.
 pub(crate) fn note_conditions(context: &ToolContext) {
     note_ledger(context);
     context.hash_key.settle();
@@ -35,7 +34,6 @@ pub(crate) fn note_conditions(context: &ToolContext) {
     note_standing(context);
     note_missing_key(context);
     note_shared_files(ledger_dir);
-    // A test server stands in for Serper only in tests, which never look at the real model folder.
     if context.client.calls_serper()
         && let Ok(directory) = crate::passage_model::research_directory()
     {
@@ -43,7 +41,6 @@ pub(crate) fn note_conditions(context: &ToolContext) {
     }
 }
 
-/// Keeps that the answers of one address have an unknown form, or that they read again.
 pub(super) async fn note_form(context: &ToolContext, endpoint: Endpoint, form: &AnswerForm) {
     let report = Report::new(&SERPER_UNKNOWN_FORM, "").at_place(endpoint.path());
     let cause = match &form.fault {
@@ -65,7 +62,6 @@ pub(super) async fn note_form(context: &ToolContext, endpoint: Endpoint, form: &
     }
 }
 
-/// What the form of an answer means for its reader.
 pub(super) fn form_notes(tool: &str, form: &AnswerForm) -> Vec<Note> {
     let mut notes = Vec::new();
     if let Some(fault) = &form.fault {
@@ -117,7 +113,6 @@ fn note_standing(context: &ToolContext) {
     }
 }
 
-/// Ends the open ledger problem once the ledger works again, also when no call follows.
 pub(crate) fn settle_ledger_problem(context: &ToolContext) {
     let ledger_dir = context.settings.ledger_dir();
     if context.ledger.healthy()
@@ -127,7 +122,6 @@ pub(crate) fn settle_ledger_problem(context: &ToolContext) {
     }
 }
 
-/// Tells which files other users could read or write until ownserp closed them.
 pub(crate) fn note_shared_files(ledger_dir: &Path) {
     for label in take_shared_files() {
         work_states::note_event(
@@ -149,7 +143,6 @@ fn note_missing_key(context: &ToolContext) {
 
 fn note_ledger(context: &ToolContext) {
     let ledger_dir = context.settings.ledger_dir();
-    // Settings that cannot be used name no ledger folder, and their own problem already says so.
     if ledger_dir.as_os_str().is_empty() {
         return;
     }

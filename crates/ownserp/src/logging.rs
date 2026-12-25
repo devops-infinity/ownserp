@@ -27,6 +27,7 @@ pub(crate) fn init_tracing(fallback: &str) {
         tracing_subscriber::fmt()
             .with_env_filter(filter)
             .with_writer(std::io::stderr)
+            .log_internal_errors(false)
             .json()
             .init();
     } else {
@@ -34,6 +35,7 @@ pub(crate) fn init_tracing(fallback: &str) {
         tracing_subscriber::fmt()
             .with_env_filter(filter)
             .with_writer(std::io::stderr)
+            .log_internal_errors(false)
             .with_ansi(has_color)
             .init();
     }
@@ -43,7 +45,8 @@ pub(crate) fn install_panic_hook() {
     let previous = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |panic_details| {
         if let Some(place) = panic_details.location() {
-            ownserp_core::note_panic(place.file(), place.line());
+            let message = panic_details.payload_as_str().unwrap_or_default();
+            ownserp_core::note_panic(place.file(), place.line(), message);
         }
         let has_backtrace = backtrace_requested();
         if LOG_FORMAT.get() == Some(&LogFormat::Json) {
@@ -102,7 +105,6 @@ fn backtrace_requested() -> bool {
 }
 
 fn flag_filter(level: &str) -> tracing_subscriber::EnvFilter {
-    // rmcp logs whole requests and results, queries included, below info.
     if matches!(level, "debug" | "trace") {
         tracing_subscriber::EnvFilter::new(format!("{level},rmcp=info"))
     } else {

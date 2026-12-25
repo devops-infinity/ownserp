@@ -148,7 +148,6 @@ run_limited() {
 	return "$status"
 }
 
-# The command stops by itself when the line stays silent, so a slow download gets all the time it needs.
 sync_passage_model() {
 	local status=0
 	wait_for_timed_command "$BINARY" passage-model sync || status=$?

@@ -4,7 +4,7 @@ bats_require_minimum_version 1.5.0
 
 load helpers
 
-# shellcheck disable=SC2016 # the fake tool bodies expand in their own shell
+# shellcheck disable=SC2016
 setup() {
 	common_setup
 	BINARY="$BATS_TEST_TMPDIR/bin/ownserp"
@@ -33,7 +33,7 @@ setup_run() {
 	PATH="$FAKE_BIN:$SYSTEM_BIN" "$BASH" "$REPO/scripts/tasks/set-up-machine.sh" "$@"
 }
 
-# shellcheck disable=SC2016 # the fake tool body expands in its own shell
+# shellcheck disable=SC2016
 fake_claude() {
 	fake_tool claude 'echo "claude $*" >>"$CALL_LOG"
 case "$2" in
@@ -137,7 +137,7 @@ esac'
 	[ "$status" -ne 0 ]
 }
 
-# shellcheck disable=SC2016 # the entry holds a literal variable reference
+# shellcheck disable=SC2016
 @test "set-up-machine warns when a kept Claude Code HTTP entry sends no Authorization header" {
 	fake_claude
 	printf '{"mcpServers":{"ownserp":{"type":"http","url":"http://127.0.0.1:8777/mcp"}}}\n' >"$HOME/.claude.json"

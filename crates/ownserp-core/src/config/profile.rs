@@ -49,7 +49,6 @@ pub(super) struct Profile {
     pub(super) idle_keys_warning: Option<String>,
 }
 
-/// A profile of another version, read by its known keys, with the names of the others.
 struct OtherVersionProfile {
     profile: Profile,
     unknown_keys: Vec<String>,
@@ -139,7 +138,6 @@ where
     .transpose()
 }
 
-/// The profile that these flags and variables name, or the default one.
 pub(super) fn chosen_path(
     flag: Option<PathBuf>,
     env: &impl Fn(&str) -> Option<String>,
@@ -170,7 +168,6 @@ pub(super) fn resolve_profile(
     if let Some(warning) = &profile.idle_keys_warning
         && resolver.is_strict()
     {
-        // One command can read the profile several times, and one warning is enough.
         IDLE_KEYS_LOG.call_once(|| tracing::warn!("{warning}"));
     }
     Ok((path, profile))
@@ -291,7 +288,6 @@ fn unknown_keys_warning(path: &Path, unknown_keys: &[String]) -> Option<String> 
     })
 }
 
-// The error's Display quotes the source line, which may hold a pasted key.
 fn parse_problem(path: &Path, raw: &str, error: &toml::de::Error) -> Error {
     let place = error
         .span()
@@ -316,7 +312,6 @@ fn parse_problem(path: &Path, raw: &str, error: &toml::de::Error) -> Error {
     ))
 }
 
-// Only a registered key name is repeated, so pasted text on the line stays hidden.
 fn known_key_at(raw: &str, start: usize) -> Option<&'static str> {
     let line_start = raw
         .get(..start)?

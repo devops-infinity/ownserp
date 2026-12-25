@@ -27,7 +27,6 @@ use crate::error::{Error, code};
 use crate::server::{BUSY_REMEDY, rest_problem};
 use crate::sync::lock;
 
-// Twice the running requests and as many again that wait for a place, so a probe finds a connection.
 const MAX_CONNECTIONS: usize = 512;
 const MAX_CONNECTIONS_PER_IP: usize = 16;
 const MAX_CONNECTIONS_PER_IPV6_48: usize = 64;
@@ -145,7 +144,6 @@ async fn mark_in_flight(
     let _in_flight = InFlightRequest::enter(connection.requests_in_flight);
     let mut response = next.run(request).await;
     if TokioInstant::now() >= retire_at {
-        // axum::serve gives no per-connection handle; hyper sends this answer, then closes.
         response
             .headers_mut()
             .insert(CONNECTION, HeaderValue::from_static("close"));
@@ -541,7 +539,6 @@ impl AsyncRead for LimitedStream {
         if this.is_header_done && this.has_response_started {
             this.restart_header_clock();
         }
-        // hyper also reads while a pipelined request runs, when no header is being awaited.
         if this.is_header_done || this.requests_in_flight.load(Ordering::SeqCst) > 0 {
             return Pin::new(&mut this.inner).poll_read(context, buffer);
         }

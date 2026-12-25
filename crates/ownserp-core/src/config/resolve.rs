@@ -213,7 +213,6 @@ impl<'a> Resolver<'a> {
     }
 }
 
-/// Checks the environment of this process and brings its settings file up to date, before anything reads it.
 fn prepare_process(overrides: &Overrides) -> Result<()> {
     checked_process_env()?;
     keep_settings_up_to_date(overrides, &process_env);
@@ -257,8 +256,7 @@ impl Settings {
         Self::load_with_keychain(overrides, process_env, || Ok(None))
     }
 
-    /// Resolves the settings of a stdio server, which starts in any case. The error, when there is one, says why its paid
-    /// tools stay closed: the list of allowed tools or the ledger folder is not known.
+    /// Resolves the settings of a stdio server, which starts in any case. The error, when there is one, says why its paid tools stay closed: the list of allowed tools or the ledger folder is not known.
     pub fn load_for_stdio(overrides: Overrides) -> Result<(Self, Option<Error>)> {
         let refused = match Self::load(overrides.clone()) {
             Ok(settings) => return Ok((settings, None)),
@@ -295,13 +293,11 @@ impl Settings {
             }
         }
         if is_key_given {
-            // A key in the keychain can belong to another account, so it never replaces a broken one of the environment.
             settings.api_key_source = ApiKeySource::Environment;
         }
         Ok(settings)
     }
 
-    // A default here could open a tool that the operator closed, or write to another ledger.
     fn close_what_is_unknown(&mut self) -> bool {
         let is_unknown = |name: &str| self.failed.contains(&name);
         let is_closed = ["allowed_tools", "enable_batch", "ledger_dir"]
@@ -436,7 +432,6 @@ impl Settings {
         let tools = resolve_tool_defaults(&mut resolver, &overrides, &profile)?;
         resolver.mark_profile_defaults_as_fallback();
         if resolver.is_strict() && !resolver.skipped_entries.is_empty() {
-            // One command can read the settings several times, and one warning is enough.
             SKIPPED_ENTRIES_LOG
                 .call_once(|| tracing::warn!("{}", resolver.skipped_entries.join("; ")));
         }
@@ -460,7 +455,6 @@ impl Settings {
 }
 
 impl Settings {
-    /// These settings under the profile as it is now; a key that a running server cannot change keeps its value.
     pub(crate) fn with_profile_edits(&self) -> Result<Self> {
         let is_path_given = self.source("profile") != SettingSource::Default;
         let mut profile = load_profile(self.profile_path.as_deref(), is_path_given)?;

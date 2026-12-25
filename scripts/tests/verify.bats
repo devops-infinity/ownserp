@@ -10,12 +10,13 @@ setup() {
 gate_repository() {
 	local repository="$BATS_TEST_TMPDIR/repo"
 	mkdir -p "$repository/scripts/tasks" "$repository/scripts/tests" "$repository/.githooks"
-	cp "$REPO"/scripts/*.sh "$repository/scripts/"
+	cp "$REPO"/scripts/*.sh "$REPO/scripts/gate_cache.py" "$repository/scripts/"
 	cp "$REPO"/scripts/tasks/*.sh "$repository/scripts/tasks/"
 	cp "$REPO"/.githooks/* "$repository/.githooks/"
 	cp "$REPO/scripts/tests/helpers.bash" "$REPO"/scripts/tests/*.bats "$repository/scripts/tests/"
 	printf '[workspace.package]\nversion = "1.0.0"\nrust-version = "1.89"\n' >"$repository/Cargo.toml"
 	printf 'VERSION=1.0.0\n' >"$repository/README.md"
+	git -C "$repository" init -q
 	printf '%s\n' "$repository"
 }
 
@@ -23,7 +24,6 @@ gate_git_repository() {
 	local repository
 	repository="$(gate_repository)"
 	printf '/target\n' >"$repository/.gitignore"
-	link_tools "$BATS_TEST_TMPDIR/bare" git
 	commit_all "$repository" first
 	printf '%s\n' "$repository"
 }
@@ -31,6 +31,9 @@ gate_git_repository() {
 fake_gate_tools() {
 	export GATE_LOG="$BATS_TEST_TMPDIR/gate.log"
 	fake_tool cargo '[ "$1 $2" != "nextest --version" ] || { echo "cargo-nextest ${FAKE_NEXTEST_VERSION:-0.9.150}"; exit 0; }
+[ "$1" != -V ] || { echo "cargo 1.0.0"; exit 0; }
+[ "$1 $2" != "llvm-cov --version" ] || { echo "cargo-llvm-cov 0.6.0"; exit 0; }
+[ "$1" != metadata ] || { printf "{\"packages\":[{\"name\":\"ownserp\",\"manifest_path\":\"%s/crates/app/Cargo.toml\",\"dependencies\":[{\"path\":\"%s/crates/core\"}]},{\"name\":\"ownserp-core\",\"manifest_path\":\"%s/crates/core/Cargo.toml\",\"dependencies\":[]}]}" "$PWD" "$PWD" "$PWD"; exit 0; }
 echo "cargo $*" >>"$GATE_LOG"
 [ "$1" != clippy ] || echo "incremental ${CARGO_INCREMENTAL:-unset}" >>"$GATE_LOG"
 [ "$1" != llvm-cov ] || echo "build-dir ${CARGO_BUILD_BUILD_DIR:-unset}" >>"$GATE_LOG"
@@ -58,7 +61,11 @@ version) echo "${FAKE_GITLEAKS_VERSION:-8.24.2}" ;;
 esac'
 	fake_tool bats 'echo "bats $*" >>"$GATE_LOG"'
 	fake_tool ruff 'echo "ruff $*" >>"$GATE_LOG"'
+	REAL_PYTHON="$(program_path python3)"
+	export REAL_PYTHON
+	fake_tool rustc 'echo "rustc 1.0.0"'
 	fake_tool python3 '[ "$1" != --version ] || { echo "${FAKE_PYTHON_VERSION:-Python 3.12.4}"; exit 0; }
+case "$1" in */gate_cache.py) exec "$REAL_PYTHON" "$@" ;; esac
 [ -z "${FAKE_SUPPRESSION_WARNING:-}" ] || echo "WARNING: $FAKE_SUPPRESSION_WARNING" >&2'
 	fake_tool jq '[ "$1" != --version ] || { echo "${FAKE_JQ_VERSION:-jq-1.7.1}"; exit 0; }
 echo "jq $*" >>"$GATE_LOG"'
@@ -66,7 +73,7 @@ echo "jq $*" >>"$GATE_LOG"'
 	for tool in cargo-nextest cargo-llvm-cov cargo-semver-checks cargo-audit cargo-deny cargo-machete shellcheck shfmt; do
 		fake_tool "$tool" 'echo "'"$tool"' $*" >>"$GATE_LOG"'
 	done
-	link_tools "$BATS_TEST_TMPDIR/bare" awk basename cat cp date dirname env find grep head mkdir mktemp mv rm sed tail uname xargs
+	link_tools "$BATS_TEST_TMPDIR/bare" awk basename cat cp date dirname env find git grep head mkdir mktemp mv rm sed tail uname xargs
 }
 
 gate() {
@@ -87,7 +94,7 @@ line_of() {
 	[[ "$output" == *"--fresh"* ]]
 	[[ "$output" == *"--build-limit-gb <n|off>"* ]]
 	[[ "$output" == *".git/ownserp-gate-passed"* ]]
-	[[ "$output" == *".git/ownserp-step-passes"* ]]
+	[[ "$output" == *".git/gate-cache"* ]]
 	[[ "$output" == *"Exit codes:"* ]]
 }
 
@@ -296,7 +303,7 @@ line_of() {
 	run gate "$repository"
 	[ "$status" -eq 0 ]
 	[ ! -e "$repository/target/verify-failed.log" ]
-	FAKE_CARGO_FAILS_ON=clippy run gate "$repository"
+	FAKE_CARGO_FAILS_ON=clippy run gate "$repository" --fresh
 	[ "$status" -eq 1 ]
 	[[ "$output" == *"full output: $repository/target/verify-failed.log"* ]]
 	grep -q 'the clippy step broke' "$repository/target/verify-failed.log"
@@ -492,7 +499,10 @@ line_of() {
 	local repository
 	repository="$(gate_repository)"
 	fake_gate_tools
-	fake_tool git '[ "$1" = tag ] && [ -n "${FAKE_TAG:-}" ] && echo "$FAKE_TAG"; exit 0'
+	REAL_GIT="$(program_path git)"
+	export REAL_GIT
+	fake_tool git '[ "$1" = tag ] || exec "$REAL_GIT" "$@"
+[ -z "${FAKE_TAG:-}" ] || echo "$FAKE_TAG"'
 	FAKE_PUBLISHED_VERSION="" FAKE_TAG=v1.0.0 run gate "$repository" --strict
 	[ "$status" -eq 0 ]
 	grep -q '^cargo semver-checks check-release --package ownserp-core --color never --baseline-rev v1.0.0 --release-type major$' "$GATE_LOG"
@@ -574,7 +584,7 @@ case "$1" in *smoke.bats) echo "not ok 1 the smoke file broke"; exit 1 ;; esac'
 	[ "$status" -eq 0 ]
 	run grep -q '^stdin ' "$GATE_LOG"
 	[ "$status" -ne 0 ]
-	run gate "$repository"
+	run gate "$repository" --fresh
 	[[ "$output" =~ \[SUCCESS\]\ shellcheck\ \([0-9]+s\) ]]
 	[[ "$output" =~ \[SUCCESS\]\ docs\ \([0-9]+s\) ]]
 }
@@ -643,6 +653,7 @@ case "$1" in *smoke.bats) echo "not ok 1 the smoke file broke"; exit 1 ;; esac'
 	local repository
 	repository="$(gate_git_repository)"
 	fake_gate_tools
+	mkdir "$repository/.git/gate-cache"
 	chmod 500 "$repository/.git"
 	run gate "$repository"
 	chmod 755 "$repository/.git"
@@ -695,18 +706,89 @@ slow_step_runs() {
 	[ "$(slow_step_runs)" -eq 3 ]
 }
 
-@test "verify runs the slow steps again when a tool version changes" {
+@test "verify runs the steps that use a tool again when its version changes" {
 	local repository
 	repository="$(gate_git_repository)"
 	fake_gate_tools
 	run gate "$repository"
 	[ "$status" -eq 0 ]
-	FAKE_PYTHON_VERSION="Python 3.13.1" run gate "$repository"
+	FAKE_NEXTEST_VERSION=0.9.151 run gate "$repository"
 	[ "$status" -eq 0 ]
 	[ "$(slow_step_runs)" -eq 2 ]
-	FAKE_PYTHON_VERSION="Python 3.13.1" FAKE_NEXTEST_VERSION=0.9.151 run gate "$repository"
+	[[ "$output" == *"shell tests (not run again"* ]]
+	FAKE_NEXTEST_VERSION=0.9.151 FAKE_PYTHON_VERSION="Python 3.13.1" run gate "$repository"
 	[ "$status" -eq 0 ]
-	[ "$(slow_step_runs)" -eq 3 ]
+	[ "$(slow_step_runs)" -eq 2 ]
+	[[ "$output" == *"SUCCESS] shell tests ("* ]]
+}
+
+@test "the gate cache writes nothing on a dry run and reads a damaged pass record as empty" {
+	local repository="$BATS_TEST_TMPDIR/runner"
+	mkdir -p "$repository"
+	printf 'one\n' >"$repository/input"
+	git -C "$repository" init -q
+	cd "$repository"
+	run python3 -B "$REPO/scripts/gate_cache.py" --name demo --inputs '^input$' --dry-run -- true
+	[ "$status" -eq 0 ]
+	[ ! -e "$repository/.git/gate-cache" ]
+	run python3 -B "$REPO/scripts/gate_cache.py" --name demo --inputs '^input$' -- true
+	[ "$status" -eq 0 ]
+	local damaged
+	for damaged in 'not json' '[1]' '{"version":1,"passes":[1]}' '{"version":1,"passes":{"step":1}}'; do
+		printf '%s' "$damaged" >"$repository/.git/gate-cache/demo.json"
+		run python3 -B "$REPO/scripts/gate_cache.py" --name demo --inputs '^input$' -- echo ran
+		[ "$status" -eq 0 ]
+		[[ "$output" == *"0 of 1 passed before"* ]]
+		[[ "$output" == *ran* ]]
+	done
+}
+
+@test "verify runs only the Bats file that changed" {
+	local repository count
+	repository="$(gate_git_repository)"
+	fake_gate_tools
+	run gate "$repository"
+	[ "$status" -eq 0 ]
+	count="$(grep -c '^bats scripts/' "$GATE_LOG")"
+	printf '\n' >>"$repository/scripts/tests/lib.bats"
+	run gate "$repository"
+	[ "$status" -eq 0 ]
+	[ "$(grep -c '^bats scripts/' "$GATE_LOG")" -eq "$((count + 1))" ]
+	[ "$(tail -n +1 "$GATE_LOG" | grep -c '^bats scripts/tests/lib\.bats$')" -eq 2 ]
+}
+
+@test "verify runs a Bats file again when it skipped a test" {
+	local repository
+	repository="$(gate_git_repository)"
+	fake_gate_tools
+	fake_tool bats 'echo "bats $*" >>"$GATE_LOG"
+case "$1" in *lib.bats) echo "ok 1 a test # skip no tool" ;; esac'
+	run gate "$repository"
+	[ "$status" -eq 0 ]
+	run gate "$repository"
+	[ "$status" -eq 0 ]
+	[ "$(grep -c '^bats scripts/tests/lib\.bats$' "$GATE_LOG")" -eq 2 ]
+	[ "$(grep -c '^bats scripts/tests/npm\.bats$' "$GATE_LOG")" -eq 1 ]
+}
+
+@test "verify lints only the crate that changed, and both when the crate they share changed" {
+	local repository
+	repository="$(gate_git_repository)"
+	fake_gate_tools
+	mkdir -p "$repository/crates/app/src" "$repository/crates/core/src"
+	printf 'fn main() {}\n' >"$repository/crates/app/src/main.rs"
+	printf 'pub fn one() {}\n' >"$repository/crates/core/src/lib.rs"
+	run gate "$repository"
+	[ "$status" -eq 0 ]
+	grep -q '^cargo clippy --workspace ' "$GATE_LOG"
+	printf 'fn main() { one() }\n' >"$repository/crates/app/src/main.rs"
+	run gate "$repository"
+	[ "$status" -eq 0 ]
+	grep -q '^cargo clippy -p ownserp --all-targets ' "$GATE_LOG"
+	printf 'pub fn two() {}\n' >"$repository/crates/core/src/lib.rs"
+	run gate "$repository"
+	[ "$status" -eq 0 ]
+	[ "$(grep -c '^cargo clippy --workspace ' "$GATE_LOG")" -eq 2 ]
 }
 
 @test "verify prints the test count of a run, and prints it again for a pass it reuses" {
@@ -787,10 +869,8 @@ slow_step_runs() {
 	repository="$(gate_repository)"
 	fake_gate_tools
 	cp "$REPO/scripts/tasks/clean-build-data.py" "$repository/scripts/tasks/"
-	REAL_PYTHON="$(program_path python3)"
-	export REAL_PYTHON
 	fake_tool python3 '[ "$1" != --version ] || { echo "Python 3.12.4"; exit 0; }
-case "$1" in *clean-build-data.py) exec "$REAL_PYTHON" "$@" ;; esac'
+case "$1" in *clean-build-data.py | */gate_cache.py) exec "$REAL_PYTHON" "$@" ;; esac'
 	mkdir -p "$repository/target/llvm-cov-target" "$repository/target/abandoned"
 	: >"$repository/target/llvm-cov-target/ownserp-1.profraw"
 	touch -t 202001010000 "$repository/target/abandoned"

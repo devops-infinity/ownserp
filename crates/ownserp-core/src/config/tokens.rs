@@ -64,7 +64,6 @@ fn read_token_file(path: &Path, label: &str) -> Result<String> {
         .join(","))
 }
 
-/// The usable entries of the bearer token file now, and why each other one was skipped; a missing file has none.
 pub(crate) fn read_token_file_entries(path: &Path) -> Result<(BearerTokens, Vec<String>)> {
     if let Err(error) = std::fs::symlink_metadata(path)
         && error.kind() == std::io::ErrorKind::NotFound

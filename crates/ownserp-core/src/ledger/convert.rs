@@ -18,7 +18,6 @@ use super::rollover::start_carried_chain;
 
 const FIRST_VERSION: u64 = 0;
 
-/// A row of any release: the first ones wrote no version, and their hash covers none.
 fn row_of_any_release(raw: &[u8]) -> Option<LedgerRow> {
     let mut row: Value = serde_json::from_slice(raw).ok()?;
     row.as_object_mut()?
@@ -35,7 +34,6 @@ fn hash_in_any_release(previous: &str, row: &LedgerRow) -> String {
     }
 }
 
-/// The rows of a file with rows of any release, in the form of today.
 #[derive(Debug)]
 struct Scan {
     rows: Vec<LedgerRow>,
@@ -69,7 +67,6 @@ fn scan(file: &File) -> Result<Scan> {
             continue;
         }
         let Some(row) = row_of_any_release(&raw) else {
-            // A line without its end is what an interrupted write leaves, and it was never recorded.
             found.is_intact = found.is_intact && raw.last() != Some(&b'\n');
             continue;
         };
@@ -91,7 +88,6 @@ fn scan(file: &File) -> Result<Scan> {
     }
 }
 
-/// Rewrites a ledger that holds rows of the first releases in the form of today, with every row it can read; the caller holds the exclusive lock.
 pub(super) fn convert_old_form(file: &File, path: &Path) -> Result<bool> {
     let Scan {
         rows,
@@ -125,7 +121,6 @@ pub(super) fn convert_old_form(file: &File, path: &Path) -> Result<bool> {
     Ok(true)
 }
 
-/// The row count of an archive of the first releases, and whether its chain verifies; the archive stays as it is.
 pub(super) fn old_archive(path: &Path) -> Option<(u64, bool)> {
     if is_live_ledger(path) || !starts_with_old_row(path) {
         return None;
@@ -140,14 +135,12 @@ fn is_live_ledger(path: &Path) -> bool {
         .is_some_and(|name| name == super::LEDGER_FILE)
 }
 
-/// Converts an old ledger before a command that only reads looks at it, and leaves an archive as it is.
 pub(super) fn convert_before_reading(path: &Path, wait: Duration) {
     if is_live_ledger(path) {
         convert_file(path, wait);
     }
 }
 
-/// Converts the file when it starts with an old row; a failure leaves it as it is.
 pub(super) fn convert_file(path: &Path, wait: Duration) {
     if !starts_with_old_row(path) {
         return;

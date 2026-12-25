@@ -158,7 +158,6 @@ impl Endpoint {
     }
 }
 
-// Returns the usual price of a research run and the price it holds while it runs.
 pub(crate) fn research_credits(searches: &[Endpoint], num: u8, page_reads: u8) -> (u32, u32) {
     let search_credits = searches.iter().fold(0u32, |sum, endpoint| {
         sum.saturating_add(endpoint.estimated_cost(Some(num)).get())

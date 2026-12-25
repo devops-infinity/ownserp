@@ -394,7 +394,6 @@ fn build_document(lock_text: &str, members: &[Member], timestamp: &str) -> anyho
                 }],
             },
             "component": root_component(root, &root_reference),
-            // The author is whoever runs this command, and no input names that entity.
             "properties": [unknown_property("ownserp:sbom:author")],
         },
         "components": components.into_values().collect::<Vec<Value>>(),
@@ -407,7 +406,6 @@ fn build_document(lock_text: &str, members: &[Member], timestamp: &str) -> anyho
     Ok(document)
 }
 
-// Derived from the content, so a repeat run with the same SOURCE_DATE_EPOCH keeps the serial.
 fn serial_number(content: &[u8]) -> String {
     const OFFSET: u128 = 0x6c62_272e_07bb_0142_62b8_2175_6295_c58d;
     const PRIME: u128 = 0x0000_0000_0100_0000_0000_0000_0000_013b;

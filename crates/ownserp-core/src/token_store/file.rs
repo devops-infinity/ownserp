@@ -149,7 +149,6 @@ fn unique_among(
     token: StoredToken,
 ) -> std::result::Result<StoredToken, String> {
     if let Some(first) = tokens.iter_mut().find(|known| known.id == token.id) {
-        // Two entries of one token: a revocation or an earlier expiry in either one holds.
         first.revoked_at = first.revoked_at.or(token.revoked_at);
         first.expires_at = match (first.expires_at, token.expires_at) {
             (Some(one), Some(other)) => Some(one.min(other)),

@@ -137,7 +137,6 @@ where
             deadline.as_secs()
         )
     };
-    // Gated per reader type, so an injected test reader never blocks the OS keychain gate.
     let source = TypeId::of::<K>();
     if lock(&ABANDONED_READERS)
         .iter()

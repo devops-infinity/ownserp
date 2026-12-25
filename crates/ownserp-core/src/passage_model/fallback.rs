@@ -12,7 +12,6 @@ const SCORING_TIME_STEP: &str =
 const CANCELLED_STEP: &str = "call research again and let it finish";
 const ISSUES_URL: &str = "https://github.com/devops-infinity/ownserp/issues";
 
-/// Why research picked passages by word match instead of the passage model.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Fallback {
     Model(PassageModelState),

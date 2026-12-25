@@ -168,7 +168,6 @@ impl Rotation {
 }
 
 pub(crate) fn ledger_flag(path: &Path) -> Option<String> {
-    // Only a comparison, so it never brings the default profile up to date.
     let default =
         Settings::ledger_dir_only_with(Overrides::default(), |name| std::env::var(name).ok())
             .ok()
@@ -1111,7 +1110,6 @@ mod tests {
                     check,
                 };
                 let case = format!("{state} {}", board.as_str());
-                // The next call repairs a damaged chain, and verify still says that it does not verify.
                 let is_verified = doctor.problems.is_empty() && state != LedgerState::DamagedChain;
                 assert_eq!(audit.healthy(), is_verified, "{case}");
                 let text = text_of(&audit);

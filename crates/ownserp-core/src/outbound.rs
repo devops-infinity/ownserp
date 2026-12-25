@@ -11,12 +11,10 @@ use crate::sync::lock;
 
 const DIRECT_WAIT_BESIDE_A_PROXY: Duration = Duration::from_secs(3);
 const DIRECT_AGAIN_AFTER: Duration = Duration::from_secs(600);
-// GitHub refuses a request without a user agent, and no request names this tool.
 const USER_AGENT: &str = "Mozilla/5.0";
 
 static DIRECT_BLOCK: DirectBlock = DirectBlock::new();
 
-/// The route that the latest requests showed to work.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Route {
     Direct,
@@ -26,11 +24,9 @@ pub(crate) enum Route {
 #[derive(Debug, Clone, Copy)]
 pub(crate) enum AnswerLimit {
     Total(Duration),
-    /// The answer may take any time, as long as it is never silent for this long.
     Silence(Duration),
 }
 
-/// Sends every request directly, and through the machine's proxy only when no direct connection can be made.
 #[derive(Clone)]
 pub(crate) struct Outbound {
     direct: Client,
@@ -98,12 +94,10 @@ impl Outbound {
         })
     }
 
-    /// What the requests since the last question showed about the route, once.
     pub(crate) fn take_route_news(&self) -> Option<Route> {
         lock(&self.block.news).take()
     }
 
-    /// Sends a request once; the other route is tried only when `may_switch` and no connection was made, so nothing was sent.
     pub(crate) async fn send(
         &self,
         may_switch: bool,
@@ -156,7 +150,6 @@ fn has_connected(answer: &reqwest::Result<Response>) -> bool {
     !matches!(answer, Err(error) if error.is_connect())
 }
 
-// A network that drops packets never answers, so the direct try is short when a proxy stands ready.
 fn direct_wait_beside_a_proxy(limit: AnswerLimit, connect_timeout: Duration) -> Duration {
     let (AnswerLimit::Total(answer) | AnswerLimit::Silence(answer)) = limit;
     DIRECT_WAIT_BESIDE_A_PROXY
@@ -164,7 +157,6 @@ fn direct_wait_beside_a_proxy(limit: AnswerLimit, connect_timeout: Duration) -> 
         .min(answer / 2)
 }
 
-/// Since when no direct connection could be made, for the whole process.
 #[derive(Debug)]
 struct DirectBlock {
     since: Mutex<Option<Instant>>,
@@ -199,7 +191,6 @@ impl DirectBlock {
     }
 }
 
-/// Which addresses the proxy variables of this machine cover; the HTTP library reads the proxy itself.
 #[derive(Debug, PartialEq, Eq)]
 struct ProxyRules {
     is_set_for_http: bool,

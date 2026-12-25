@@ -12,7 +12,6 @@ remove_npm_package() {
 	fi
 }
 
-# Unpacks the signed archive of dist/ into PACKAGE_DIR and adds mcpName, after every check a publish needs.
 prepare_npm_package() {
 	local archive="$REPO/dist/$ARCHIVE_NAME" checksums="$REPO/dist/sha256.sum"
 	local workspace_version repository_url repository_slug tag_commit expected_hash mcp_name staged

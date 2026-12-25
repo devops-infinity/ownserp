@@ -103,7 +103,6 @@ struct Deadlines {
     run: Option<Instant>,
 }
 
-/// What a search says that changes how far its results can be trusted.
 const ANGLE_NOTE_CODES: [&str; 6] = [
     note::DATE_FILTERED,
     note::DATES_UNCHECKED,
@@ -115,7 +114,6 @@ const ANGLE_NOTE_CODES: [&str; 6] = [
 const UNKNOWN_FORM_CODE: &str = "its answer has an unknown form";
 const MAX_READ_CAUSE_CHARS: usize = 160;
 
-/// One note of the searches, with every angle that carries it.
 #[derive(Debug)]
 pub(super) struct AngleNote {
     pub(super) angles: Vec<ResearchAngle>,
@@ -131,7 +129,6 @@ fn notes_of(body: &Value) -> impl Iterator<Item = Note> + '_ {
         .filter_map(|note| serde_json::from_value(note.clone()).ok())
 }
 
-/// Why a page that came back is no source: it holds no text, or something else than the page.
 fn unusable_page(body: &Value) -> Option<String> {
     notes_of(body)
         .find(|found| {
@@ -177,7 +174,6 @@ impl Run {
         self.is_estimate |= body.pointer("/cost/isEstimate").and_then(Value::as_bool) == Some(true);
     }
 
-    /// Keeps what one search says about its results, which the sources alone do not show.
     fn hear(&mut self, angle: ResearchAngle, body: &Value) {
         let cached = body
             .pointer("/cost/cachedAgeSecs")
@@ -221,7 +217,6 @@ impl Run {
     fn absorb(&mut self, error: Error, estimate: u32) -> Absorbed {
         self.credits = self.credits.saturating_add(error.billed_credits(estimate));
         match error {
-            // An earlier part of the run may be billed, also when this part was never sent.
             error if error.code() == code::CANCELLED => Absorbed::Fatal(Error::Cancelled),
             other => {
                 let code = other.code();
@@ -421,7 +416,6 @@ async fn run_searches(
     Ok(found)
 }
 
-/// Asks the free resolver once more for the links that are about to be read, because it often has them by now.
 async fn resolve_links_to_read(
     context: &ToolContext,
     request: &ResearchRequest,
@@ -430,7 +424,6 @@ async fn resolve_links_to_read(
     cancellation: &CancellationToken,
 ) -> Vec<Candidate> {
     let wanted = request.redirects_to_read(&kept);
-    // Half of the time stays for the pages themselves.
     let left = deadlines
         .run
         .or(deadlines.call)
@@ -496,7 +489,6 @@ impl PageRun<'_> {
         Ok(reads)
     }
 
-    // A replacement read never lifts the page credits past what the plan holds for its reads.
     fn replacement_room(&self, run: &Run, failed: usize) -> usize {
         if failed == 0 || run.is_late {
             return 0;
@@ -613,7 +605,6 @@ impl PageRun<'_> {
                 judged.value
             }
             Err(fallback) => {
-                // A test server stands in for Serper only in tests, which never download the model.
                 let directory = directory
                     .ok()
                     .filter(|_| self.context.client.calls_serper());
@@ -1036,7 +1027,6 @@ mod tests {
             "https://gamma.example/attention",
         ]);
         let server = upstream_with(200, results, scraped).await;
-        // The search asks once for each of the two links and gets no address.
         for (answer, times) in [(json!({"organic": []}), 2), (second_answer, 9)] {
             Mock::given(method("POST"))
                 .and(path("/resolve"))

@@ -66,7 +66,6 @@ pub fn passage_model_state(directory: &Path) -> PassageModelState {
 }
 
 pub(crate) fn research_directory() -> std::result::Result<PathBuf, Fallback> {
-    // Unit tests never load a model that a developer synced into the real data folder.
     if cfg!(test) {
         return Err(Fallback::Model(PassageModelState::Absent));
     }
@@ -188,7 +187,6 @@ impl PassageModel {
     }
 }
 
-// rten-text 0.28 tokenizers hold trait objects that are neither Send nor Sync, so each session builds its own.
 struct ScoringSession<'model> {
     model: &'model PassageModel,
     tokenizer: Tokenizer,
@@ -216,7 +214,6 @@ impl ScoringSession<'_> {
 
 type ScoreFn<'a> = Box<dyn Fn(&str, &[String]) -> Result<Vec<f32>> + 'a>;
 
-/// Scores passages with the model until a failure, a cancel, or the time budget stops it, then keeps the reason.
 pub(crate) struct ModelJudge<'a> {
     score: ScoreFn<'a>,
     cancellation: CancellationToken,
@@ -284,7 +281,6 @@ impl<'a> ModelJudge<'a> {
     }
 }
 
-/// What a model run returned, why it stopped partway if it did, and how many judged pages kept no passage.
 #[derive(Debug)]
 pub(crate) struct Judged<T> {
     pub(crate) value: T,
@@ -321,7 +317,6 @@ fn remembered_failure(directory: &Path, print: &Fingerprint) -> Option<PassageMo
         .map(|(_, state)| state.clone())
 }
 
-// A failed load is remembered by the files' sizes and modified times, so unchanged files are not read again.
 fn load_model(directory: &Path) -> std::result::Result<Arc<PassageModel>, PassageModelState> {
     let _loading = lock(&LOAD_GUARD);
     if let Some(model) = cached(directory) {
@@ -376,9 +371,6 @@ async fn bounded<F: Future>(
     }
 }
 
-/// Runs `work` with the shared model on a blocking thread, at most two at a time, within `budget`.
-/// The model load and the wait for a scoring slot count inside the budget and stop on a cancel.
-/// Err names why the model did not run at all.
 pub(crate) async fn judged<T: Send + 'static>(
     directory: std::result::Result<PathBuf, Fallback>,
     budget: Duration,
