@@ -1,6 +1,5 @@
 #!/usr/bin/env bash
 
-# The dev kit reads [WARNING] and [HINT] only at the start of a line, so a step prints no time.
 log_line() {
 	if [[ -n "${DEVKIT_VERB:-}" ]]; then
 		printf '[%s] %s\n' "$1" "$2" >&2
@@ -246,54 +245,6 @@ gate_pass_recorded() {
 	return 1
 }
 
-gate_reads_path() {
-	case "$1" in
-	skills/* | scripts/* | crates/* | README.md | docs/configuration.md | docs/operations.md | docs/tools.md | docs/troubleshooting.md) return 0 ;;
-	*.md) return 1 ;;
-	esac
-}
-
-working_tree_id() {
-	local repository="$1" scratch_index="$2" index
-	index="$(git -C "$repository" rev-parse --path-format=absolute --git-path index)" || return 1
-	[[ -n "$index" ]] || return 1
-	rm -f -- "$scratch_index"
-	[[ ! -f "$index" ]] || cp -p -- "$index" "$scratch_index" || return 1
-	GIT_INDEX_FILE="$scratch_index" git -C "$repository" add -A >/dev/null 2>&1 || return 1
-	GIT_INDEX_FILE="$scratch_index" git -C "$repository" write-tree
-}
-
-gate_inputs_key() {
-	local repository="$1" scratch_index="$2" tree entry
-	shift 2
-	tree="$(working_tree_id "$repository" "$scratch_index")" || return 1
-	[[ -n "$tree" ]] || return 1
-	{
-		printf '%s\n' "$@"
-		git -C "$repository" ls-tree -r --full-tree "$tree" | while IFS= read -r entry; do
-			if gate_reads_path "${entry#*$'\t'}"; then
-				printf '%s\n' "$entry"
-			fi
-		done
-	} | git -C "$repository" hash-object --stdin
-}
-
-step_already_passed() {
-	local record="$1" key="$2" saved_key="" saved_epoch="" now
-	[[ -n "$key" && -f "$record" ]] || return 1
-	read -r saved_key saved_epoch <"$record" || return 1
-	[[ "$saved_key" == "$key" && "$saved_epoch" =~ ^[0-9]+$ ]] || return 1
-	now="$(date +%s)"
-	((saved_epoch <= now && now - saved_epoch <= GATE_PASS_MAX_AGE_SECS))
-}
-
-record_step_pass() {
-	local record="$1" key="$2"
-	[[ -n "$key" ]] || return 1
-	mkdir -p -- "${record%/*}" 2>/dev/null || return 1
-	printf '%s %s\n' "$key" "$(date +%s)" 2>/dev/null >"$record"
-}
-
 existing_tag_advice() {
 	local tag="$1" tag_commit="$2" head_commit="$3" origin_state="$4" place="elsewhere" found
 	found="tag $tag already exists at ${tag_commit:0:12}"
@@ -350,7 +301,6 @@ clean_build_data() {
 		warn "the build data in $repository/target was not cleaned; the run goes on"
 }
 
-# rustup run leaves a cargo and rustc installed outside rustup first on PATH, so use the toolchain folder itself
 toolchain_bin() {
 	local cargo_path
 	cargo_path="$(rustup which --toolchain "$1" cargo 2>/dev/null)" || return 1
@@ -409,10 +359,8 @@ sha256_line_of() {
 list_installer_checksums() {
 	local dir="$1" sums="$1/sha256.sum" name
 	[[ -f "$sums" ]] || die "missing $sums; dist did not produce the installer checksums"
-	# dist ends its list with an empty line, which sha256sum reports as malformed once lines follow it
 	sed -i.bak '/^[[:space:]]*$/d' "$sums"
 	rm -f "$sums.bak"
-	# cargo-dist gives its installers no checksum, so its sha256.sum leaves them out
 	for name in ownserp-installer.sh ownserp-installer.ps1 ownserp.rb ownserp-npm-package.tar.gz; do
 		[[ -f "$dir/$name" ]] || die "missing $dir/$name; dist did not produce every installer"
 		if ! awk -v name="$name" '$2 == name || $2 == "*" name { found = 1 } END { exit !found }' "$sums"; then

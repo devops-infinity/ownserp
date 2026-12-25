@@ -54,7 +54,7 @@ Use the path of your own key. Without a signing key, `tag` stops. A key that `al
 
    ```sh
    git switch main && git pull
-   scripts/verify.sh --strict
+   scripts/verify.sh --strict -- --fresh
    OWNSERP_ALLOW_PARTIAL=1 scripts/rehearse.sh
    ```
 
@@ -67,7 +67,7 @@ Use the path of your own key. Without a signing key, `tag` stops. A key that `al
    git push origin vX.Y.Z
    ```
 
-   `tag` needs a clean `main` equal to `origin/main`, changelog entries for the version, a `dist/` packaged from `HEAD`, no tag for the version yet, a signing key, and the strict gate pass of step 3. A pass is good for 24 hours; after that, run `scripts/verify.sh --strict` again.
+   `tag` needs a clean `main` equal to `origin/main`, changelog entries for the version, a `dist/` packaged from `HEAD`, no tag for the version yet, a signing key, and the strict gate pass of step 3. A pass is good for 24 hours; after that, run `scripts/verify.sh --strict -- --fresh` again.
 
 5. Open the run at https://github.com/devops-infinity/ownserp/actions/workflows/release.yml and approve the `release` environment once the builds finish.
 

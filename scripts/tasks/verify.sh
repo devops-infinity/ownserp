@@ -34,13 +34,15 @@ sets the next version, an unplanned break fails.
 The gate needs python3 3.11 or newer, jq 1.6 or newer, gitleaks 8.19.0 or
 newer, and, when it is installed, cargo-nextest 0.9.150 or newer.
 
-A slow step is not run again when nothing it reads has changed since it passed
-in the last 24 hours: every file but the documentation no test reads, and the
-tool versions. The passes are kept in .git/ownserp-step-passes. The cheap
+A slow step goes through scripts/gate_cache.py, which runs only what has not
+passed on the same inputs in the last 24 hours. Shell tests are kept per Bats
+file; clippy, the MSRV build, and the docs per crate; the tests and the doc
+tests as one step each. The passes are kept in .git/gate-cache. The cheap
 checks, the secret scans, the advisories, and the semver check run every time.
 
   --strict                fail on a skipped check
-  --fresh                 run every step, also one that passed before
+  --fresh                 run every step, also one that passed before;
+                          GATE_FRESH=1 does the same
   --build-limit-gb <n|off>
                           drop the oldest builds until target/ is this many GB
                           (default 60), or off to leave the build data alone
@@ -131,75 +133,44 @@ run_check() {
 	log_line SUCCESS "$STEP ($((SECONDS - started))s)"
 }
 
-STEP_PASS_DIRECTORY=""
-INPUT_FACTS=()
-PENDING_STEP=""
-PENDING_KEY=""
+GATE_RUNNER=(python3 "$REPO/scripts/gate_cache.py" --max-age-days 1)
+[[ $FRESH -eq 0 ]] || GATE_RUNNER+=(--fresh)
+STEP_RAN=0
+SUMMARY_DIRECTORY=""
 
-inputs_key() {
-	gate_inputs_key "$REPO" "$GATE_TEMP_DIRECTORY/inputs-index" "$1" "${INPUT_FACTS[@]}"
-}
-
-step_is_unchanged() {
-	PENDING_STEP="" PENDING_KEY=""
-	[[ -n "$STEP_PASS_DIRECTORY" ]] || return 1
-	PENDING_KEY="$(inputs_key "$1")" || return 1
-	[[ -n "$PENDING_KEY" ]] || return 1
-	PENDING_STEP="$1"
-	if [[ $FRESH -eq 0 ]] && step_already_passed "$STEP_PASS_DIRECTORY/${1// /-}" "$PENDING_KEY"; then
-		log_line SUCCESS "$1 (not run again: nothing it reads changed since it passed)"
-		return 0
-	fi
-	rm -f -- "$STEP_PASS_DIRECTORY/${1// /-}" 2>/dev/null || true
-	return 1
-}
-
-# The dev kit counts the tests from these lines, so a reused pass prints the ones it was recorded with.
-show_test_summary() {
-	local summary="$GATE_TEMP_DIRECTORY/summary"
-	sed $'s/\x1b\\[[0-9;]*[A-Za-z]//g' -- "$LOG" | grep -E '^[[:space:]]*Summary \[|^test result: ok\.' >"$summary" || true
-	cat -- "$summary"
-	[[ -n "$STEP_PASS_DIRECTORY" ]] || return 0
-	mkdir -p -- "$STEP_PASS_DIRECTORY" 2>/dev/null && cp -- "$summary" "$STEP_PASS_DIRECTORY/${1// /-}.summary" 2>/dev/null || true
-}
-
-tests_are_unchanged() {
-	step_is_unchanged "$1" || return 1
-	cat -- "$STEP_PASS_DIRECTORY/${1// /-}.summary" 2>/dev/null || true
-}
-
-run_plain_tests() {
-	! tests_are_unchanged "tests" || return 0
-	run_check "tests" "tests failed" "$@"
-	show_test_summary "tests"
-	remember_step_pass
-}
-
-remember_step_pass() {
-	[[ -n "$PENDING_STEP" ]] || return 0
-	[[ "$(inputs_key "$PENDING_STEP")" == "$PENDING_KEY" ]] || return 0
-	record_step_pass "$STEP_PASS_DIRECTORY/${PENDING_STEP// /-}" "$PENDING_KEY" || warn "could not keep the pass of $PENDING_STEP, so the next run repeats it"
+step_is_pending() {
+	local report
+	report="$("${GATE_RUNNER[@]}" --dry-run "$@" 2>&1 </dev/null)" || die "the gate cache could not tell what has to run: $report"
+	[[ "$report" != *"so 0 run now"* ]]
 }
 
 run_cached_check() {
-	! step_is_unchanged "$1" || return 0
-	run_check "$@"
-	remember_step_pass
+	local name="$1" hint="$2"
+	shift 2
+	STEP_RAN=0
+	if ! step_is_pending --name "$name" "$@"; then
+		log_line SUCCESS "$name (not run again: nothing it reads changed since it passed)"
+		return 0
+	fi
+	STEP_RAN=1
+	run_check "$name" "$hint" "${GATE_RUNNER[@]}" --name "$name" "$@"
 }
 
-run_shell_tests() {
-	local log_directory file status=0
-	if ! command -v xargs >/dev/null 2>&1; then
-		bats "$@"
-		return
+show_test_summary() {
+	local saved="$SUMMARY_DIRECTORY/${1// /-}.summary" summary="$GATE_TEMP_DIRECTORY/summary"
+	if [[ $STEP_RAN -eq 0 ]]; then
+		cat -- "$saved" 2>/dev/null || true
+		return 0
 	fi
-	log_directory="$(mktemp -d "$GATE_TEMP_DIRECTORY/shell-tests.XXXXXX")" || return 1
-	# shellcheck disable=SC2016 # the child bash expands $1 and $2, not this shell
-	printf '%s\0' "$@" | xargs -0 -n 1 -P "$SHELL_TEST_JOBS" "$BASH" -c 'bats "$2" >"$1/${2##*/}.log" 2>&1' _ "$log_directory" || status=1
-	for file in "$@"; do
-		cat -- "$log_directory/${file##*/}.log"
-	done
-	return "$status"
+	sed $'s/\x1b\\[[0-9;]*[A-Za-z]//g' -- "$LOG" | grep -E '^[[:space:]]*Summary \[|^test result: ok\.' >"$summary" || true
+	cat -- "$summary"
+	[[ -n "$SUMMARY_DIRECTORY" ]] || return 0
+	mkdir -p -- "$SUMMARY_DIRECTORY" 2>/dev/null && cp -- "$summary" "$saved" 2>/dev/null || true
+}
+
+run_cached_tests() {
+	run_cached_check "$@"
+	show_test_summary "$1"
 }
 
 SKIPPED=()
@@ -330,36 +301,31 @@ else
 	skip_check "msrv" "Rust $MSRV is not installed through rustup, so the MSRV check was skipped; run: rustup toolchain install $MSRV"
 fi
 
-STEP_PASS_DIRECTORY="$(git rev-parse --git-path ownserp-step-passes 2>/dev/null || true)"
-if [[ -n "$STEP_PASS_DIRECTORY" ]]; then
-	STEP_PASS_DIRECTORY="$(absolute_path "$STEP_PASS_DIRECTORY" "$REPO")"
-	COVERAGE_REPORT=""
-	BATS_REPORT=""
-	if [[ $HAVE_COVERAGE -eq 1 ]]; then
-		COVERAGE_REPORT="$(cargo llvm-cov --version 2>/dev/null </dev/null || true)"
-	fi
-	if [[ $HAVE_BATS -eq 1 ]]; then
-		BATS_REPORT="$(bats --version 2>/dev/null </dev/null || true)"
-	fi
-	INPUT_FACTS=(
-		"$(uname -sm)"
-		"$(rustc -vV 2>/dev/null </dev/null || true)"
-		"msrv $HAVE_MSRV $MSRV $MSRV_BIN"
-		"nextest $HAVE_NEXTEST $NEXTEST_REPORT"
-		"coverage $HAVE_COVERAGE $COVERAGE_REPORT"
-		"bats $HAVE_BATS $BATS_REPORT"
-		"$PYTHON_REPORT"
-		"$JQ_REPORT"
-		"${RUSTFLAGS:-} ${RUSTDOCFLAGS:-}"
-	)
+SUMMARY_DIRECTORY="$(git rev-parse --git-path ownserp-test-summaries 2>/dev/null || true)"
+[[ -z "$SUMMARY_DIRECTORY" ]] || SUMMARY_DIRECTORY="$(absolute_path "$SUMMARY_DIRECTORY" "$REPO")"
+
+SHELL_TEST_OPTIONS=(
+	--units files
+	--shared '^(?!crates/|docs/|scripts/tests/[^/]*\.bats$)'
+	--key-command 'bats --version'
+	--key-command 'jq --version'
+	--key-command 'python3 --version'
+)
+SHELL_TEST_COMMAND=("$BASH" scripts/tasks/run-shell-tests.sh "$SHELL_TEST_JOBS" '{units}')
+CARGO_OPTIONS=(--units cargo --env RUSTFLAGS)
+TEST_OPTIONS=(--inputs '^(crates|skills)/|^docs/(configuration|operations|tools|troubleshooting)\.md$|^README\.md$' --env RUSTFLAGS --key-command 'rustc -vV')
+DOC_TEST_OPTIONS=("${TEST_OPTIONS[@]}" --env RUSTDOCFLAGS)
+if [[ $HAVE_NEXTEST -eq 1 ]]; then
+	TEST_OPTIONS+=(--key-command 'cargo nextest --version')
+fi
+if [[ $HAVE_COVERAGE -eq 1 ]]; then
+	TEST_OPTIONS+=(--key-command 'cargo llvm-cov --version')
 fi
 
 run_check "shellcheck" "fix the reported shell problem" shellcheck -x "${SHELL_FILES[@]}"
-if [[ $HAVE_BATS -eq 1 ]] && ! step_is_unchanged "shell tests"; then
-	run_check "shell tests" "fix the failing shell test" run_shell_tests "${BATS_FILES[@]}"
-	if ! grep -q '# skip' "$LOG"; then
-		remember_step_pass
-	fi
+if [[ $HAVE_BATS -eq 1 ]]; then
+	run_cached_check "shell tests" "fix the failing shell test" "${SHELL_TEST_OPTIONS[@]}" --match '^scripts/tests/.*\.bats$' --exclude '^scripts/tests/smoke\.bats$' -- "${SHELL_TEST_COMMAND[@]}"
+	run_cached_check "shell tests (smoke)" "fix the failing shell test" "${SHELL_TEST_OPTIONS[@]}" --match '^scripts/tests/smoke\.bats$' --shared '^crates/ownserp-core/src/' -- "${SHELL_TEST_COMMAND[@]}"
 fi
 run_check "shfmt" "run: shfmt -w scripts .githooks" shfmt -d "${SHELL_FILES[@]}"
 run_check "shfmt (bats)" "run: shfmt -ln bats -w scripts/tests" shfmt -ln bats -d "${BATS_FILES[@]}"
@@ -383,30 +349,29 @@ run_check "secret scan (history)" "gitleaks found a credential pattern in the co
 run_check "advisories" "a dependency advisory is open; see deny.toml" cargo audit --deny warnings
 run_check "policy" "cargo deny failed" cargo deny check
 
-run_cached_check "lint" "clippy found problems" cargo clippy --workspace --all-targets --all-features --locked --color=never -- -D warnings
+run_cached_check "lint" "clippy found problems" "${CARGO_OPTIONS[@]}" -- cargo clippy '{packages}' --all-targets --all-features --locked --color=never -- -D warnings
 if [[ $HAVE_COVERAGE -eq 1 ]]; then
 	COVERAGE_RUNNER=()
 	if [[ $HAVE_NEXTEST -eq 1 ]]; then
 		COVERAGE_RUNNER=(nextest)
 	fi
 	COVERAGE_ENV=(env "CARGO_BUILD_BUILD_DIR=$REPO/target/llvm-cov-build")
-	if ! tests_are_unchanged "tests and coverage"; then
+	COVERAGE_TESTS=("${TEST_OPTIONS[@]}" -- "${COVERAGE_ENV[@]}" cargo llvm-cov "${COVERAGE_RUNNER[@]}" --workspace --all-features --locked --fail-under-lines "$COVERAGE_FLOOR" --summary-only)
+	if step_is_pending --name "tests and coverage" "${COVERAGE_TESTS[@]}"; then
 		run_check "coverage cleanup" "old coverage data could not be removed, so the coverage figure would be wrong" "${COVERAGE_ENV[@]}" cargo llvm-cov clean --workspace
-		run_check "tests and coverage" "a test failed or ran too long, or line coverage is below the $COVERAGE_FLOOR percent floor; read the log, and add a test for the changed code only when the floor is the cause" "${COVERAGE_ENV[@]}" cargo llvm-cov "${COVERAGE_RUNNER[@]}" --workspace --all-features --locked --fail-under-lines "$COVERAGE_FLOOR" --summary-only
-		show_test_summary "tests and coverage"
-		remember_step_pass
 	fi
+	run_cached_tests "tests and coverage" "a test failed or ran too long, or line coverage is below the $COVERAGE_FLOOR percent floor; read the log, and add a test for the changed code only when the floor is the cause" "${COVERAGE_TESTS[@]}"
 elif [[ $HAVE_NEXTEST -eq 1 ]]; then
-	run_plain_tests cargo nextest run --workspace --all-features --locked --no-tests=warn --color=never
+	run_cached_tests "tests" "tests failed" "${CARGO_OPTIONS[@]}" --shared '^skills/' -- cargo nextest run '{packages}' --all-features --locked --no-tests=warn --color=never
 else
-	run_plain_tests cargo test --workspace --all-features --locked --color=never
+	run_cached_tests "tests" "tests failed" "${CARGO_OPTIONS[@]}" --shared '^skills/' -- cargo test '{packages}' --all-features --locked --color=never
 fi
 if [[ $HAVE_MSRV -eq 1 ]]; then
-	run_cached_check "msrv" "the declared minimum Rust version does not build; fix the code or raise rust-version" env PATH="$MSRV_BIN:$PATH" cargo check --workspace --all-targets --all-features --locked --color=never
+	run_cached_check "msrv" "the declared minimum Rust version does not build; fix the code or raise rust-version" "${CARGO_OPTIONS[@]}" --ignore-argument '^PATH=' --key-command "$(printf '%q' "$MSRV_BIN/cargo") -V" -- env PATH="$MSRV_BIN:$PATH" cargo check '{packages}' --all-targets --all-features --locked --color=never
 fi
 check_semver
-run_cached_check "doc tests" "doc tests failed" cargo test --workspace --all-features --locked --doc
-run_cached_check "docs" "the docs do not build" env RUSTDOCFLAGS="-D warnings" cargo doc --workspace --all-features --no-deps --locked
+run_cached_check "doc tests" "doc tests failed" "${DOC_TEST_OPTIONS[@]}" -- cargo test --workspace --all-features --locked --doc
+run_cached_check "docs" "the docs do not build" "${CARGO_OPTIONS[@]}" --env RUSTDOCFLAGS -- env RUSTDOCFLAGS="-D warnings" cargo doc '{packages}' --all-features --no-deps --locked
 
 stage_gate_record() {
 	local end_tree end_status verdict mode=plain
