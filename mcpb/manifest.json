@@ -2,7 +2,7 @@
   "manifest_version": "0.4",
   "name": "ownserp",
   "display_name": "OwnSERP",
-  "version": "9.0.1",
+  "version": "10.0.0",
   "description": "Serper.dev search tools for MCP clients, with credit accounting",
   "author": {
     "name": "Md. Sazzad Hossain Sharkar",

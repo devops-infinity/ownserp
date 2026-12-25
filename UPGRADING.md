@@ -1,6 +1,6 @@
 # Upgrading OwnSERP
 
-This page holds the steps to move from 9.0.1 to [Unreleased], from 8.0.0 to 9.0.0, from 7.0.1 to 8.0.0, from 5.0.0 to 7.0.0, and from 4.0.0 to 5.0.0. `CHANGELOG.md` lists every change, including the ones that need no step.
+This page holds the steps to move from 9.0.1 to 10.0.0, from 8.0.0 to 9.0.0, from 7.0.1 to 8.0.0, from 5.0.0 to 7.0.0, and from 4.0.0 to 5.0.0. `CHANGELOG.md` lists every change, including the ones that need no step.
 
 6.0.0 was tagged and never published, and 7.0.0 carries its changes, so there is one step from 5.0.0.
 
@@ -8,7 +8,7 @@ On 4.0.0? Do the steps of both parts, and skip the two that changed again: they 
 
 On 3.x? Follow the [UPGRADING.md of the v4.0.0 release](https://github.com/devops-infinity/ownserp/blob/v4.0.0/UPGRADING.md) first, then come back here.
 
-## From 9.0.1 to [Unreleased]
+## From 9.0.1 to 10.0.0
 
 Only a program that uses `ownserp-core` has a step.
 
