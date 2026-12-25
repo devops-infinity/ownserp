@@ -6,6 +6,18 @@ The minimum supported Rust version is 1.94. Raising it is recorded in this file 
 
 ## [Unreleased]
 
+### Changed
+
+- **Breaking for a program that uses `ownserp-core`:** `note_panic` takes the message of the panic as its third argument.
+- The gate of the repository keeps passes per Bats file and per crate, so a change reruns only the steps that read it.
+- An `internal.error` says what failed, not only where. Quoted values, addresses, long keys, and folder paths are left out. One place is written at most once a second, with the count of what happened in between.
+
+### Fixed
+
+- A client that closed the error output of a stdio server, by leaving or by closing the pipe, set off an endless chain of crashes: thousands of `internal.error` records in a few seconds, and exit code 101 or 1. A log line that cannot be written is now dropped, and a crash while a crash is recorded is not recorded.
+- A failure to read stdin is logged before the input is treated as ended.
+- The log line for work that was cut off is written after the problem list is unlocked, so a client that does not read stderr holds up no other process.
+
 ## [9.0.1] - 2026-12-24
 
 Nothing has to be done to upgrade. A search that is written in another way is no longer paid twice, the date filters work with `fields: minimal`, and an answer with Google redirect links comes back sooner.

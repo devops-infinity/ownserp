@@ -23,8 +23,7 @@ const QUEUED_LINES: usize = 64;
 const STALL_TELL_SECS: u64 = 120;
 const MAX_PARSE_REASON_CHARS: usize = 200;
 
-/// Serves MCP over stdin and stdout until the client disconnects or a shutdown signal arrives. With a fault, only usage
-/// and status work until the settings can be used.
+/// Serves MCP over stdin and stdout until the client disconnects or a shutdown signal arrives. With a fault, only usage and status work until the settings can be used.
 pub async fn serve_stdio(settings: Settings, fault: Option<StartFault>) -> Result<()> {
     let stops = StopRequests::listen();
     let deadline = crate::client::call_deadline(settings.request_timeout_secs());
@@ -138,7 +137,6 @@ enum Inbound<'a> {
     Ignore,
 }
 
-/// The id of a request whose line cannot be parsed to its end, so its caller can match the error.
 fn readable_id(line: &[u8]) -> Option<Value> {
     let mut depth = 0u32;
     let mut index = 0usize;
@@ -240,8 +238,12 @@ async fn screen_input<R: AsyncRead + Unpin>(
     loop {
         line.clear();
         match (&mut reader).take(limit).read_until(b'\n', &mut line).await {
-            Ok(0) | Err(_) => return,
+            Ok(0) => return,
             Ok(_) => {}
+            Err(error) => {
+                tracing::warn!(%error, "reading stdin failed, so the input is treated as ended");
+                return;
+            }
         }
         let content = line.strip_suffix(b"\n").unwrap_or(&line);
         let verdict = if content.len() > max_line_bytes {

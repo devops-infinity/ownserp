@@ -99,7 +99,6 @@ async fn token_problem(state: &HttpState) -> Option<Value> {
     )
 }
 
-/// The recorded problems that are still open.
 pub(super) async fn open_problems(state: &HttpState) -> Vec<Problem> {
     let context = state.handler.context();
     let read = tokio::task::spawn_blocking(move || {
@@ -111,7 +110,6 @@ pub(super) async fn open_problems(state: &HttpState) -> Vec<Problem> {
     read.await.unwrap_or_default()
 }
 
-/// The open problems for a page that every token without rules may read, so no message of a caller stands in it.
 pub(super) fn problem_counts(open: &[Problem]) -> Value {
     open.iter()
         .map(|problem| {
@@ -127,7 +125,6 @@ pub(super) fn problem_counts(open: &[Problem]) -> Value {
         .collect()
 }
 
-// Everybody can read this route, so it names codes only.
 fn ready_text(open: &[Problem]) -> String {
     if open.is_empty() {
         return "ready".to_owned();
@@ -249,7 +246,12 @@ mod tests {
         let scratch = ScratchDir::new("ready-problems");
         let clock = ManualClock::new();
         let state = clocked_state(&[KEY_ENV, ALPHA_TOKENS], &scratch, &clock);
-        crate::work_states::note_internal_error(&scratch, "crates/ownserp-core/src/client.rs:7");
+        crate::work_states::note_internal_error(
+            &scratch,
+            "crates/ownserp-core/src/client.rs:7",
+            "",
+            1,
+        );
         let served = ask(&readyz_only(state.clone()), "/readyz").await;
         assert_eq!(served.status, 200);
         assert_eq!(

@@ -154,6 +154,54 @@ fn a_stop_signal_ends_a_stdio_server_whose_client_stays() {
 }
 
 #[test]
+fn a_client_that_leaves_during_a_call_ends_a_stdio_server_without_a_problem() {
+    use std::io::{BufRead, Write};
+    for closes_stdout in [false, true] {
+        let (dir, profile) = scratch_with_profile("stdio-client-gone");
+        let mut child = isolated(&dir)
+            .env("RUST_LOG", "info")
+            .arg("serve")
+            .args(profile_flags(&dir, &profile))
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .expect("spawn");
+        let mut input = child.stdin.take().expect("stdin");
+        let mut output = std::io::BufReader::new(child.stdout.take().expect("stdout"));
+        input
+            .write_all(concat!(
+                r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","#,
+                r#""capabilities":{},"clientInfo":{"name":"gone","version":"0"}}}"#,
+                "\n",
+            ).as_bytes())
+            .expect("initialize");
+        let mut answer = String::new();
+        output.read_line(&mut answer).expect("an answer");
+        assert!(answer.contains("serverInfo"), "{answer}");
+        drop(child.stderr.take());
+        let output = (!closes_stdout).then_some(output);
+        input
+            .write_all(concat!(
+                r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#,
+                "\n",
+                r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"usage","arguments":{}}}"#,
+                "\n",
+            ).as_bytes())
+            .expect("a call");
+        drop(input);
+        let ended = child.wait().expect("the server ends");
+        drop(output);
+        assert_eq!(ended.code(), Some(0), "stdout closed: {closes_stdout}");
+        let kept = ownserp_core::recorded_problems(&dir.join("ledger"));
+        assert!(
+            kept.iter().all(|problem| problem.code != "internal.error"),
+            "{kept:?}"
+        );
+    }
+}
+
+#[test]
 fn serve_refuses_to_start_without_a_token_on_every_bind() {
     let (dir, profile) = scratch_with_profile("serve-require");
     let output = isolated(&dir)
@@ -217,7 +265,6 @@ fn a_removed_key_leaves_the_profile_at_the_first_start_and_opens_nothing() {
     }
 }
 
-/// A profile that the upkeep may not change is told as it is.
 fn make_read_only(profile: &std::path::Path) {
     let mut access = std::fs::metadata(profile).expect("stat").permissions();
     access.set_readonly(true);

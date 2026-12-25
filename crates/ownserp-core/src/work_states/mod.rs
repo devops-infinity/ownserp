@@ -11,7 +11,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use crate::VERSION;
-use crate::redact::client_text;
+use crate::redact::{client_text, fault_text};
 use crate::response::NoteCall;
 use crate::text::{MESSAGE_CHARS, counted};
 use crate::tools::specs::{STATUS_TOOL, USAGE_TOOL};
@@ -34,22 +34,18 @@ pub(crate) use store::{has_own_mark, make_own_mark};
 
 use kinds::Lifetime;
 
-/// The caller of stdio and of the command line, which have no bearer token name.
 const OPERATOR: &str = "";
 const WAITING_ROWS_KEY: &str = "rows:";
+const OWN_BUG: &str = "ownserp hit an error of its own, which is a bug";
 
 type States = BTreeMap<String, Entry>;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 enum WorkState {
-    /// It runs now, which is no problem.
     Running,
-    /// It fails until the same thing works again.
     Failing,
-    /// It happened and is over.
     Happened,
-    /// What failed works again.
     Recovered,
 }
 
@@ -133,7 +129,6 @@ impl Problem {
     }
 }
 
-/// A paid call that runs now.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 #[schemars(description = "")]
@@ -142,7 +137,6 @@ pub(crate) struct RunningCall {
     pub(crate) since: String,
 }
 
-/// What the code reports: which kind of problem it is, and what it concerns.
 #[derive(Debug, Clone)]
 pub(crate) struct Report {
     kind: &'static ProblemKind,
@@ -154,10 +148,10 @@ pub(crate) struct Report {
     caller: Option<String>,
     next_call: Option<NoteCall>,
     is_of_this_process: bool,
+    times: u64,
 }
 
 impl Report {
-    /// `subject` fills "<subject> fails: <cause>"; an empty one makes the cause the whole message.
     pub(crate) fn new(kind: &'static ProblemKind, subject: &str) -> Self {
         Self {
             kind,
@@ -169,7 +163,12 @@ impl Report {
             caller: None,
             next_call: None,
             is_of_this_process: false,
+            times: 1,
         }
+    }
+
+    fn seen(self, times: u64) -> Self {
+        Self { times, ..self }
     }
 
     pub(crate) fn at_place(self, place: &str) -> Self {
@@ -189,7 +188,6 @@ impl Report {
         }
     }
 
-    /// Another process can be fine, so the problem never reaches the shared file.
     pub(crate) fn of_this_process(self) -> Self {
         Self {
             is_of_this_process: true,
@@ -294,7 +292,6 @@ struct Entry {
     version: String,
     first_at: u64,
     last_at: u64,
-    // Grows with each change that is news, so a listener can tell what it heard.
     news_id: u64,
     count: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -341,7 +338,7 @@ impl Entry {
             first_at: now,
             last_at: now,
             news_id: next_news_id(0),
-            count: 1,
+            count: report.times,
             open_until: None,
             is_told_once: report.kind.lifetime == Lifetime::ToldOnce,
             next_call: report.next_call.clone(),
@@ -368,7 +365,6 @@ impl Entry {
         if !subject.is_empty() {
             self.cause = format!("{subject} was cut off, because {why}, {}", self.cause);
         }
-        // Every reader works this out for itself until one saves it, so all must get the same id.
         self.news_id = self.news_id.saturating_add(1);
         self.told.clear();
         self.happen(self.last_at);
@@ -440,12 +436,10 @@ impl Entry {
     }
 }
 
-/// Counts a failure of something that should work, until `note_success` ends it.
 pub(crate) fn note_failure(ledger_dir: &Path, report: &Report, cause: &str) {
     count_failure(ledger_dir, report, cause, unix_now());
 }
 
-/// Counts a failure that another process may have found, once for the time it happened.
 pub(crate) fn note_failure_at(ledger_dir: &Path, report: &Report, cause: &str, failed_at: u64) {
     let is_known = store::current(ledger_dir)
         .get(&report.key)
@@ -455,7 +449,6 @@ pub(crate) fn note_failure_at(ledger_dir: &Path, report: &Report, cause: &str, f
     }
 }
 
-/// Keeps a condition that is looked at again and again, and counts it only when it is new.
 pub(crate) fn note_condition(ledger_dir: &Path, report: &Report, cause: &str) {
     let is_known = store::current(ledger_dir)
         .get(&report.key)
@@ -502,7 +495,6 @@ fn count_failure(ledger_dir: &Path, report: &Report, cause: &str, now: u64) {
     }
 }
 
-/// Keeps something that happened and that nothing solves; `message` says it in a whole sentence.
 pub(crate) fn note_event(ledger_dir: &Path, report: &Report, message: &str) {
     let now = unix_now();
     store::change(ledger_dir, report.is_of_this_process, |states| {
@@ -510,7 +502,7 @@ pub(crate) fn note_event(ledger_dir: &Path, report: &Report, message: &str) {
         let mut entry = Entry::new(report, WorkState::Happened, message, now);
         if let Some(before) = before {
             entry.first_at = before.first_at;
-            entry.count = before.count.saturating_add(1);
+            entry.count = before.count.saturating_add(report.times);
             entry.news_id = before.news_id;
         }
         entry.is_news();
@@ -526,14 +518,12 @@ pub(crate) fn note_event(ledger_dir: &Path, report: &Report, message: &str) {
     }
 }
 
-/// Ends each failure of these reports; only a listener that heard of one is told.
 pub(crate) fn note_success(ledger_dir: &Path, reports: &[Report]) {
     recover_where(ledger_dir, |key| {
         reports.iter().any(|report| report.key == key)
     });
 }
 
-/// Ends the failures of one kind whose keys are not in `still_failing`.
 pub(crate) fn note_success_except(ledger_dir: &Path, kind: &ProblemKind, still_failing: &[Report]) {
     recover_where(ledger_dir, |key| {
         key.split_once('@')
@@ -569,7 +559,6 @@ fn recover_where(ledger_dir: &Path, is_meant: impl Fn(&str) -> bool) {
     }
 }
 
-/// Keeps that a file was moved aside; `effect` says what goes on without it.
 pub(crate) fn note_moved_file(ledger_dir: &Path, name: &str, kept: &str, effect: &str) {
     let report = Report::new(&kinds::FILE_MOVED_ASIDE, "")
         .at_place(kept)
@@ -578,7 +567,6 @@ pub(crate) fn note_moved_file(ledger_dir: &Path, name: &str, kept: &str, effect:
     note_event(ledger_dir, &report, &message);
 }
 
-/// Keeps that a file of an earlier release was converted.
 pub(crate) fn note_converted_file(ledger_dir: &Path, name: &str, kept: &str) {
     let report = Report::new(&kinds::FILE_CONVERTED, "").at_place(kept);
     let message = format!(
@@ -587,24 +575,22 @@ pub(crate) fn note_converted_file(ledger_dir: &Path, name: &str, kept: &str) {
     note_event(ledger_dir, &report, &message);
 }
 
-/// Keeps that a settings file was brought into the form of this version; `effect` says why.
 pub(crate) fn note_updated_settings(ledger_dir: &Path, message: &str, effect: &str) {
     let report = Report::new(&kinds::SETTINGS_UPDATED, "").with_effect(effect);
     note_event(ledger_dir, &report, message);
 }
 
-/// Keeps an error of ownserp itself with its place in the code, and nothing of what the user sent.
-pub(crate) fn note_internal_error(ledger_dir: &Path, place: &str) {
-    let report = Report::new(&INTERNAL_ERROR, "").at_place(place);
-    note_event(
-        ledger_dir,
-        &report,
-        "ownserp hit an error of its own, which is a bug",
-    );
+pub(crate) fn note_internal_error(ledger_dir: &Path, place: &str, error_text: &str, times: u64) {
+    let report = Report::new(&INTERNAL_ERROR, "").at_place(place).seen(times);
+    let cause = fault_text(error_text);
+    let message = if cause.is_empty() {
+        OWN_BUG.to_owned()
+    } else {
+        format!("{OWN_BUG}: {cause}")
+    };
+    note_event(ledger_dir, &report, &message);
 }
 
-/// Keeps how many rows wait in the memory of this process, so a process that dies with them leaves a trace.
-/// `waiting` gives the rows and their credits, and is asked under the lock of the list, so the last writer is right.
 pub(crate) fn note_waiting_rows(ledger_dir: &Path, waiting: impl Fn() -> (u64, u64)) {
     let Some(run) = store::own_run(ledger_dir) else {
         return;
@@ -627,7 +613,6 @@ pub(crate) fn note_waiting_rows(ledger_dir: &Path, waiting: impl Fn() -> (u64, u
     });
 }
 
-/// Keeps that finished calls will never reach the ledger.
 pub(crate) fn note_lost_rows(ledger_dir: &Path, rows: u64, credits: u64, why: &str) {
     let report = Report::new(&LEDGER_ROWS_LOST, "");
     note_event(ledger_dir, &report, &lost_rows_message(rows, credits, why));
@@ -641,7 +626,6 @@ fn lost_rows_message(rows: u64, credits: u64, why: &str) -> String {
     )
 }
 
-/// Turns the running work of processes that are gone into problems, and names them in the log.
 pub(crate) fn mark_cut_off_work(ledger_dir: &Path) {
     if store::has_cut_off_work(ledger_dir) {
         store::change::<()>(ledger_dir, false, |_| None);
@@ -668,7 +652,6 @@ fn sorted(mut problems: Vec<Problem>) -> Vec<Problem> {
     problems
 }
 
-/// Every recorded problem that concerns this caller, open ones first; None is the operator, who sees all.
 pub(crate) fn problems_for(
     ledger_dir: &Path,
     caller: Option<&str>,
@@ -699,7 +682,6 @@ pub(crate) fn running_calls(ledger_dir: &Path, caller: Option<&str>) -> Vec<Runn
         .collect()
 }
 
-/// The open problem with this code, for a caller that hears of it in every answer.
 pub(crate) fn open_problem(
     ledger_dir: &Path,
     code: &str,

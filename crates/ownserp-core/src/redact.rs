@@ -5,6 +5,67 @@ pub(crate) fn client_text(raw: &str, max_chars: usize) -> String {
     text::clean(&redact_paths(&visible), max_chars)
 }
 
+const LEFT_OUT: &str = "..";
+const KEY_LIKE_CHARS: usize = 20;
+
+pub(crate) fn fault_text(raw: &str) -> String {
+    let line = raw.trim().lines().next().unwrap_or_default();
+    without_quoted_values(line)
+        .split_whitespace()
+        .map(|word| {
+            if is_private_word(word) {
+                LEFT_OUT
+            } else {
+                word
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn without_quoted_values(text: &str) -> String {
+    let mut kept = String::with_capacity(text.len());
+    let mut closer: Option<char> = None;
+    let mut previous: Option<char> = None;
+    for character in text.chars() {
+        match closer {
+            Some(end) if character == end => closer = None,
+            Some(_) => {}
+            None => {
+                let is_apostrophe =
+                    character == '\'' && previous.is_some_and(char::is_alphanumeric);
+                closer = match character {
+                    '"' | '`' => Some(character),
+                    '\'' if !is_apostrophe => Some(character),
+                    '{' => Some('}'),
+                    '[' => Some(']'),
+                    _ => None,
+                };
+                if closer.is_some() {
+                    kept.push_str(LEFT_OUT);
+                } else {
+                    kept.push(character);
+                }
+            }
+        }
+        previous = Some(character);
+    }
+    kept
+}
+
+fn is_private_word(word: &str) -> bool {
+    let bare = word.trim_matches(|character: char| !character.is_ascii_alphanumeric());
+    let is_key_like = bare.len() >= KEY_LIKE_CHARS
+        && bare.chars().any(|character| character.is_ascii_digit())
+        && bare
+            .chars()
+            .all(|character| character.is_ascii_alphanumeric() || "-_+=.".contains(character));
+    word.contains("://")
+        || word.contains('@')
+        || bare.parse::<std::net::SocketAddr>().is_ok()
+        || is_key_like
+}
+
 const PATH_OPENERS: [char; 12] = ['"', '\'', '`', '(', '[', '{', '<', '=', ':', ',', ';', '|'];
 
 fn redact_paths(text: &str) -> String {
@@ -133,6 +194,37 @@ mod tests {
         );
         assert!(text.contains("?<redacted>)"));
         assert!(!text.contains("dhaka"));
+    }
+
+    #[test]
+    fn a_fault_text_keeps_the_cause_and_leaves_out_what_a_caller_could_have_sent() {
+        let cases = [
+            (
+                "failed printing to stderr: Broken pipe (os error 32)",
+                "failed printing to stderr: Broken pipe (os error 32)",
+            ),
+            ("can't read it\nleft: secret words", "can't read it"),
+            (
+                r#"invalid type: string "dhaka hotels", expected u32"#,
+                "invalid type: string .., expected u32",
+            ),
+            ("unknown tool 'dhaka hotels' here", "unknown tool .. here"),
+            ("out of bounds of `dhaka hotels`", "out of bounds of .."),
+            ("Query { q: 1, gl: 2 } and [100, 104]", "Query .. and .."),
+            (
+                "proxy http://me:pw@10.0.0.1:3128 or 10.0.0.1:3128 refused",
+                "proxy .. or .. refused",
+            ),
+            (
+                "key 0123456789abcdef0123456789abcdef. refused",
+                "key .. refused",
+            ),
+            ("an unclosed \"dhaka hotels", "an unclosed .."),
+            ("", ""),
+        ];
+        for (input, expected) in cases {
+            assert_eq!(fault_text(input), expected, "{input}");
+        }
     }
 
     #[test]
