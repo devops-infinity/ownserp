@@ -8,12 +8,12 @@
     "url": "https://github.com/devops-infinity/ownserp",
     "source": "github"
   },
-  "version": "9.0.1",
+  "version": "10.0.0",
   "packages": [
     {
       "registryType": "npm",
       "identifier": "@devops-infinity/ownserp",
-      "version": "9.0.1",
+      "version": "10.0.0",
       "packageArguments": [
         {
           "type": "positional",

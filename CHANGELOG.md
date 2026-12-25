@@ -6,6 +6,8 @@ The minimum supported Rust version is 1.94. Raising it is recorded in this file 
 
 ## [Unreleased]
 
+## [10.0.0] - 2026-12-25
+
 A client that closed the error output of `ownserp serve` set off thousands of crashes a second; that is fixed. Only a Rust program that uses `ownserp-core` has a step to upgrade, and `UPGRADING.md` gives it.
 
 ### Changed
@@ -1024,7 +1026,8 @@ The main change: ownserp says by itself when something fails, is lost, or is mis
 - The workspace README in both packages, so crates.io renders it.
 - A registry manifest, a bundle manifest, and a Dockerfile.
 
-[Unreleased]: https://github.com/devops-infinity/ownserp/compare/v9.0.1...HEAD
+[Unreleased]: https://github.com/devops-infinity/ownserp/compare/v10.0.0...HEAD
+[10.0.0]: https://github.com/devops-infinity/ownserp/compare/v9.0.1...v10.0.0
 [9.0.1]: https://github.com/devops-infinity/ownserp/compare/v9.0.0...v9.0.1
 [9.0.0]: https://github.com/devops-infinity/ownserp/compare/v8.0.0...v9.0.0
 [8.0.0]: https://github.com/devops-infinity/ownserp/compare/v7.0.1...v8.0.0
