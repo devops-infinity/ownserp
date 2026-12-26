@@ -55,8 +55,11 @@ Use the path of your own key. Without a signing key, `tag` stops. A key that `al
    ```sh
    git switch main && git pull
    scripts/verify.sh --strict -- --fresh
+   scripts/verify.sh --strict
    OWNSERP_ALLOW_PARTIAL=1 scripts/rehearse.sh
    ```
+
+   The second run takes about a minute, because it reuses what the first one passed. `scripts/release.sh tag` needs it: the dev kit records no pass for a run with words after `--`.
 
    The rehearsal builds every target the host supports into `dist/`, writes the checksums, SBOM, and MCPB bundle, and signs `sha256.sum` when the key is present. Then it checks each file against its checksum, runs the host binary in an empty home folder, and reads the version out of the npm package and the bundle. It refuses a tree without a strict gate pass from the last 24 hours. After a rehearsal that built the files, `scripts/install.sh archive` installs the host binary from `dist/` into `~/.local/bin`; at the tag of a published release `dist/` holds only a part of the files, so run plain `scripts/install.sh` there. A Mac can't build the Windows target, so `OWNSERP_ALLOW_PARTIAL=1` lets the build skip it. The workflow builds every target on its own.
 
@@ -67,7 +70,7 @@ Use the path of your own key. Without a signing key, `tag` stops. A key that `al
    git push origin vX.Y.Z
    ```
 
-   `tag` needs a clean `main` equal to `origin/main`, changelog entries for the version, a `dist/` packaged from `HEAD`, no tag for the version yet, a signing key, and the strict gate pass of step 3. A pass is good for 24 hours; after that, run `scripts/verify.sh --strict -- --fresh` again.
+   `tag` needs a clean `main` equal to `origin/main`, changelog entries for the version, a `dist/` packaged from `HEAD`, no tag for the version yet, a signing key, and the strict gate pass of step 3. A pass is good for 24 hours; after that, run both gate commands of step 3 again.
 
 5. Open the run at https://github.com/devops-infinity/ownserp/actions/workflows/release.yml and wait until it is done. It publishes the GitHub release by itself, with no approval, so the pushed tag is the last step you can hold back.
 
