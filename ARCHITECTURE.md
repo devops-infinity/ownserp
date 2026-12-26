@@ -124,4 +124,4 @@ Ledger writes and the reservation heartbeat run on their own threads. Each tool 
 
 ### Releases
 
-The maintainer orders every release, and `RELEASING.md` holds the steps. Pushing an annotated `v*` tag on a commit on `main` starts `.github/workflows/release.yml`, which builds every target and publishes after a reviewer approves. `UPGRADING.md` holds the steps a breaking change needs.
+The maintainer orders every release, and `RELEASING.md` holds the steps. Pushing an annotated `v*` tag on a commit on `main` starts `.github/workflows/release.yml`, which builds every target and publishes the GitHub release with no approval step. `UPGRADING.md` holds the steps a breaking change needs.

@@ -14,7 +14,7 @@ The maintainer cuts every release from this machine. `scripts/release.sh prepare
 - `gh auth login` with push access to `devops-infinity/ownserp`.
 - For publishing: `CARGO_REGISTRY_TOKEN`, `NPM_TOKEN`, and `MCP_GITHUB_TOKEN` with the `read:org` scope. Run `scripts/setup.sh registries` once per shell to check them and refresh each login.
 - The npm token lives in one place, the variable `NPM_TOKEN` that your shell profile exports. The `_authToken` line of [npm's user settings](https://docs.npmjs.com/cli/configuring-npm/npmrc) names that variable and holds no token, so npm reads it from the shell that starts it. Run the release from a shell that has loaded the profile. For the token, create a Granular Access Token on npmjs.com with read and write access to `@devops-infinity/ownserp` alone and "Bypass two-factor authentication" ticked, so `npm publish` asks for no one-time code. A new token is a change of the profile and of nothing else.
-- A GitHub environment named `release`, set up once under Settings, then Environments. Give it a required reviewer, a tag rule of `v*` with no branch rule, and the `MINISIGN_KEY` secret, which holds the content of `~/.minisign/minisign.key`. Keep no `MINISIGN_KEY` repository secret.
+- A GitHub environment named `release`, set up once under Settings, then Environments. Give it a tag rule of `v*` with no branch rule, and the `MINISIGN_KEY` secret, which holds the content of `~/.minisign/minisign.key`. Set no required reviewer, because the release would then wait for an approval. Keep no `MINISIGN_KEY` repository secret.
 
 ## Signing key
 
@@ -69,7 +69,7 @@ Use the path of your own key. Without a signing key, `tag` stops. A key that `al
 
    `tag` needs a clean `main` equal to `origin/main`, changelog entries for the version, a `dist/` packaged from `HEAD`, no tag for the version yet, a signing key, and the strict gate pass of step 3. A pass is good for 24 hours; after that, run `scripts/verify.sh --strict -- --fresh` again.
 
-5. Open the run at https://github.com/devops-infinity/ownserp/actions/workflows/release.yml and approve the `release` environment once the builds finish.
+5. Open the run at https://github.com/devops-infinity/ownserp/actions/workflows/release.yml and wait until it is done. It publishes the GitHub release by itself, with no approval, so the pushed tag is the last step you can hold back.
 
 6. Publish the other channels after the GitHub release exists, from a clean checkout of the signed tag, because `cargo publish`, `mcp-publisher publish`, and `docker buildx build` read the working tree. Switch to the tag, then run the guard line: it must print `vX.Y.Z`. Stop if it prints anything else or fails.
 
@@ -103,7 +103,7 @@ Use the path of your own key. Without a signing key, `tag` stops. A key that `al
 
 - `verify-tag` fails the run unless the tag is `vX.Y.Z`, annotated, and on a commit in `main`.
 - `build` builds each target in its own job with `cargo auditable`: Linux and Windows on a machine of the same architecture, and both macOS targets on an Intel Mac, which cross-builds the Apple Silicon binary. No step runs a macOS binary, so run the installed one on a Mac after the release. The Apple Silicon job checks the signature of its binary with `codesign`, because such a Mac refuses a binary without a good one. The x86_64 Linux job also writes the CycloneDX SBOM.
-- `release` waits for a reviewer, then builds the installers and the MCPB bundle, lists every file in `sha256.sum`, and signs it with `MINISIGN_KEY`. It fails when the key or the changelog section for the version is missing.
+- `release` starts by itself once every build passed. It builds the installers and the MCPB bundle, lists every file in `sha256.sum`, and signs it with `MINISIGN_KEY`. It fails when the key or the changelog section for the version is missing.
 - The release notes are the `## [X.Y.Z]` section of `CHANGELOG.md`. The job uploads into a draft and publishes it only once every file is attached. It never replaces a published release, so fix a bad one with a higher version.
 
 ## Withdraw a release
