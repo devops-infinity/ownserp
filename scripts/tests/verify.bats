@@ -10,8 +10,8 @@ setup() {
 gate_repository() {
 	local repository="$BATS_TEST_TMPDIR/repo"
 	mkdir -p "$repository/scripts/tasks" "$repository/scripts/tests" "$repository/.githooks"
-	cp "$REPO"/scripts/*.sh "$REPO/scripts/gate_cache.py" "$repository/scripts/"
-	cp "$REPO"/scripts/tasks/*.sh "$repository/scripts/tasks/"
+	cp "$REPO"/scripts/*.sh "$repository/scripts/"
+	cp "$REPO"/scripts/tasks/*.sh "$REPO/scripts/tasks/gate_cache.py" "$repository/scripts/tasks/"
 	cp "$REPO"/.githooks/* "$repository/.githooks/"
 	cp "$REPO/scripts/tests/helpers.bash" "$REPO"/scripts/tests/*.bats "$repository/scripts/tests/"
 	printf '[workspace.package]\nversion = "1.0.0"\nrust-version = "1.89"\n' >"$repository/Cargo.toml"
@@ -720,6 +720,10 @@ slow_step_runs() {
 	[ "$status" -eq 0 ]
 	[ "$(slow_step_runs)" -eq 2 ]
 	[[ "$output" == *"SUCCESS] shell tests ("* ]]
+	FAKE_NEXTEST_VERSION=0.9.151 FAKE_PYTHON_VERSION="Python 3.13.1" FAKE_GITLEAKS_VERSION=8.25.0 run gate "$repository"
+	[ "$status" -eq 0 ]
+	[ "$(slow_step_runs)" -eq 2 ]
+	[[ "$output" == *"SUCCESS] shell tests ("* ]]
 }
 
 @test "the gate cache writes nothing on a dry run and reads a damaged pass record as empty" {
@@ -728,19 +732,35 @@ slow_step_runs() {
 	printf 'one\n' >"$repository/input"
 	git -C "$repository" init -q
 	cd "$repository"
-	run python3 -B "$REPO/scripts/gate_cache.py" --name demo --inputs '^input$' --dry-run -- true
+	run python3 -B "$REPO/scripts/tasks/gate_cache.py" --name demo --inputs '^input$' --dry-run -- true
 	[ "$status" -eq 0 ]
 	[ ! -e "$repository/.git/gate-cache" ]
-	run python3 -B "$REPO/scripts/gate_cache.py" --name demo --inputs '^input$' -- true
+	run python3 -B "$REPO/scripts/tasks/gate_cache.py" --name demo --inputs '^input$' -- true
 	[ "$status" -eq 0 ]
 	local damaged
 	for damaged in 'not json' '[1]' '{"version":1,"passes":[1]}' '{"version":1,"passes":{"step":1}}'; do
 		printf '%s' "$damaged" >"$repository/.git/gate-cache/demo.json"
-		run python3 -B "$REPO/scripts/gate_cache.py" --name demo --inputs '^input$' -- echo ran
+		run python3 -B "$REPO/scripts/tasks/gate_cache.py" --name demo --inputs '^input$' -- echo ran
 		[ "$status" -eq 0 ]
 		[[ "$output" == *"0 of 1 passed before"* ]]
 		[[ "$output" == *ran* ]]
 	done
+}
+
+@test "the gate cache runs a step again when a file it reads stops being executable" {
+	local repository="$BATS_TEST_TMPDIR/runner"
+	mkdir -p "$repository"
+	printf '#!/bin/sh\n' >"$repository/input"
+	chmod 755 "$repository/input"
+	git -C "$repository" init -q
+	cd "$repository"
+	run python3 -B "$REPO/scripts/tasks/gate_cache.py" --name demo --inputs '^input$' -- true
+	[ "$status" -eq 0 ]
+	run python3 -B "$REPO/scripts/tasks/gate_cache.py" --name demo --inputs '^input$' --dry-run -- true
+	[[ "$output" == *"1 of 1 passed before"* ]]
+	chmod 644 "$repository/input"
+	run python3 -B "$REPO/scripts/tasks/gate_cache.py" --name demo --inputs '^input$' --dry-run -- true
+	[[ "$output" == *"0 of 1 passed before"* ]]
 }
 
 @test "verify runs only the Bats file that changed" {

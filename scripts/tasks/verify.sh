@@ -34,9 +34,9 @@ sets the next version, an unplanned break fails.
 The gate needs python3 3.11 or newer, jq 1.6 or newer, gitleaks 8.19.0 or
 newer, and, when it is installed, cargo-nextest 0.9.150 or newer.
 
-A slow step goes through scripts/gate_cache.py, which runs only what has not
-passed on the same inputs in the last 24 hours. Shell tests are kept per Bats
-file; clippy, the MSRV build, and the docs per crate; the tests and the doc
+A slow step goes through scripts/tasks/gate_cache.py, which runs only what has
+not passed on the same inputs in the last 24 hours. Shell tests are kept per
+Bats file; clippy, the MSRV build, and the docs per crate; the tests and the doc
 tests as one step each. The passes are kept in .git/gate-cache. The cheap
 checks, the secret scans, the advisories, and the semver check run every time.
 
@@ -133,7 +133,7 @@ run_check() {
 	log_line SUCCESS "$STEP ($((SECONDS - started))s)"
 }
 
-GATE_RUNNER=(python3 "$REPO/scripts/gate_cache.py" --max-age-days 1)
+GATE_RUNNER=(python3 "$REPO/scripts/tasks/gate_cache.py" --max-age-days 1)
 [[ $FRESH -eq 0 ]] || GATE_RUNNER+=(--fresh)
 STEP_RAN=0
 SUMMARY_DIRECTORY=""
@@ -307,7 +307,10 @@ SUMMARY_DIRECTORY="$(git rev-parse --git-path ownserp-test-summaries 2>/dev/null
 SHELL_TEST_OPTIONS=(
 	--units files
 	--shared '^(?!crates/|docs/|scripts/tests/[^/]*\.bats$)'
+	--key-command "$(printf '%q' "$BASH") --version"
 	--key-command 'bats --version'
+	--key-command 'git --version'
+	--key-command 'gitleaks version'
 	--key-command 'jq --version'
 	--key-command 'python3 --version'
 )
