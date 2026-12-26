@@ -67,8 +67,7 @@ Release order on this machine:
   3. scripts/verify.sh --strict, then scripts/rehearse.sh on macOS, so the two
      Darwin targets are built and tested
   4. scripts/release.sh tag, then push the tag; the release workflow checks the
-     tag, builds, waits for approval of the release environment, signs, and
-     publishes the release
+     tag, builds, signs, and publishes the release, with no approval step
 
 Exit codes:
   0      the step finished

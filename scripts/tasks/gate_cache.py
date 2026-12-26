@@ -103,8 +103,9 @@ def snapshot(root):
         elif os.path.isdir(absolute):
             hashes[path] = digest(["submodule", git(absolute, "rev-parse", "HEAD")])
         elif os.path.isfile(absolute):
+            kind = "program" if os.access(absolute, os.X_OK) else "file"
             with open(absolute, "rb") as handle:
-                hashes[path] = digest([handle.read()])
+                hashes[path] = digest([kind, handle.read()])
     return hashes
 
 

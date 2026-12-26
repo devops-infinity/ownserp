@@ -36,33 +36,44 @@ pub enum KeychainLookup {
     Failed(String),
 }
 
+fn open_entry() -> Result<keyring::Entry> {
+    if let Err(cause) = keyring::Entry::store_status() {
+        return Err(keychain_failure(cause));
+    }
+    keyring::Entry::new(KEYRING_SERVICE, KEYRING_USER).map_err(|error| keychain_failure(&error))
+}
+
+fn keychain_failure(error: &keyring::Error) -> Error {
+    Error::keychain(
+        "using the OS keychain",
+        std::io::Error::other(error.to_string()),
+    )
+}
+
 pub(crate) fn keychain_get() -> Result<Option<SecretString>> {
-    let entry = keyring::Entry::new(KEYRING_SERVICE, KEYRING_USER)
-        .map_err(|error| Error::keychain("using the OS keychain", error))?;
+    let entry = open_entry()?;
     match entry.get_password() {
         Ok(secret) => Ok(Some(SecretString::from(secret))),
         Err(keyring::Error::NoEntry) => Ok(None),
-        Err(error) => Err(Error::keychain("using the OS keychain", error)),
+        Err(error) => Err(keychain_failure(&error)),
     }
 }
 
 /// Stores the Serper API key in the OS keychain, replacing any stored key.
 pub fn keychain_set(secret: &SecretString) -> Result<()> {
-    let entry = keyring::Entry::new(KEYRING_SERVICE, KEYRING_USER)
-        .map_err(|error| Error::keychain("using the OS keychain", error))?;
+    let entry = open_entry()?;
     entry
         .set_password(secret.expose_secret())
-        .map_err(|error| Error::keychain("using the OS keychain", error))
+        .map_err(|error| keychain_failure(&error))
 }
 
 /// Deletes the Serper API key from the OS keychain.
 pub fn keychain_delete() -> Result<KeychainDeletion> {
-    let entry = keyring::Entry::new(KEYRING_SERVICE, KEYRING_USER)
-        .map_err(|error| Error::keychain("using the OS keychain", error))?;
+    let entry = open_entry()?;
     match entry.delete_credential() {
         Ok(()) => Ok(KeychainDeletion::Removed),
         Err(keyring::Error::NoEntry) => Ok(KeychainDeletion::NoStoredKey),
-        Err(error) => Err(Error::keychain("using the OS keychain", error)),
+        Err(error) => Err(keychain_failure(&error)),
     }
 }
 
@@ -190,6 +201,17 @@ mod tests {
             std::io::Error::other("the secret service is not running"),
         );
         assert!(keychain_error_text(&error).contains("the secret service is not running"));
+    }
+
+    #[test]
+    fn a_keychain_failure_is_told_once() {
+        let error = keychain_failure(&keyring::Error::PlatformFailure(
+            std::io::Error::other("the session bus is gone").into(),
+        ));
+        assert_eq!(
+            error.causes(),
+            ["Platform failure: the session bus is gone".to_owned()]
+        );
     }
 
     #[test]
