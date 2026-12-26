@@ -6,6 +6,17 @@ The minimum supported Rust version is 1.94. Raising it is recorded in this file 
 
 ## [Unreleased]
 
+Nothing has to be done to upgrade. A keychain that cannot be reached now says why, and every dependency with a newer release is updated.
+
+### Changed
+
+- A pushed release tag publishes the GitHub release by itself once every build passed. The `release` environment has no required reviewer any more.
+- Dependencies: `thiserror` 2.0.24, `psl` 2.1.284, `keyring-core` 1.1.1, and every other crate in `Cargo.lock` that had a newer release.
+
+### Fixed
+
+- When the OS keychain cannot be reached, the message names the reason, such as a missing session bus. It said only "No default store has been set". Each reason is told once.
+
 ## [10.0.0] - 2026-12-25
 
 A client that closed the error output of `ownserp serve` set off thousands of crashes a second; that is fixed. Only a Rust program that uses `ownserp-core` has a step to upgrade, and `UPGRADING.md` gives it.
