@@ -287,6 +287,25 @@ fn removed_variables_draw_one_warning_block_and_change_nothing() {
     assert_eq!(budget["source"], "profile", "{budget}");
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn an_unreachable_keychain_names_the_reason_and_not_the_library_state() {
+    let dir = scratch_folder("cli", "no-session-bus");
+    let output = isolated(&dir)
+        .env(
+            "DBUS_SESSION_BUS_ADDRESS",
+            "unix:path=/nonexistent/ownserp-test-bus",
+        )
+        .args(["config", "delete-api-key"])
+        .output()
+        .expect("run");
+    assert_eq!(output.status.code(), Some(1));
+    let told = String::from_utf8_lossy(&output.stderr);
+    assert!(told.contains("keychain failure"), "{told}");
+    assert_eq!(told.matches("Failed to connect").count(), 1, "{told}");
+    assert!(!told.contains("No default store"), "{told}");
+}
+
 #[test]
 fn an_existing_bill_of_materials_is_kept_without_force() {
     let dir = scratch_folder("cli", "journey-sbom");
